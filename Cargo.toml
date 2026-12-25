@@ -11,6 +11,9 @@ smithay = { version = "=0.7.1", default-features = false, features = ["wayland_f
 wayland-server = "=0.31.14"
 wayland-protocols = { version = "=0.32.8", features = ["server", "client"] }
 rustix = { version = "1.0.7", features = ["fs", "mm", "net", "pipe", "process", "event", "time", "system"] }
+# Optional direct dependency for the feature-gated guest DRM ioctl probe.
+# Pinned to the version already present in Cargo.lock (no new crate fetch).
+libc = { version = "=0.2.192", optional = true }
 
 [features]
 default = []
@@ -28,6 +31,9 @@ accelerated-seam = [
 # Non-default: validates the process split, restoration plumbing, texture
 # import/compose/readback and recovery contract without claiming acceleration.
 accelerated-gl = ["accelerated-seam"]
+# Guest-local DRM/VKMS capability probe and fixture for the synthetic QEMU TCG
+# court. Non-default: never linked into the production authority or worker.
+drm-court = ["dep:libc"]
 
 [dev-dependencies]
 wayland-client = "=0.31.14"

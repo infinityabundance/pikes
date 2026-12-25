@@ -126,6 +126,37 @@ _r_docker_run() {
             -v "$ROOT:/pikes:rw" \
             -v "$LAB/exec.sh:/lab/exec.sh:ro" \
             "$_R_IMAGE" sh /lab/exec.sh "$@"
+    elif [ "$_R_REPO" = "drm" ]; then
+        # Bounded DRM guest court: repo read-only, pinned immutable guest
+        # artifacts mounted read-only, no devices and no network.
+        docker run -d --name "$_R_CNAME" --label "$LABEL" \
+            --init --memory="$BUDGET_MEM_BYTES" --memory-swap="$BUDGET_MEM_BYTES" \
+            --cpus="$BUDGET_CPUS" --pids-limit="$BUDGET_PIDS" \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --network="$_R_NET" --user "$_R_USER" \
+            --ulimit nofile=4096:4096 --ulimit core=0:0 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m \
+            --tmpfs /dev/shm:rw,nosuid,nodev,size=128m \
+            --workdir /pikes \
+            --env "HOME=/lab/home" --env "CARGO_HOME=/lab/cargo" \
+            --env "CARGO_TARGET_DIR=/lab/target" \
+            --env "CARGO_BUILD_JOBS=$PIKES_CARGO_JOBS" \
+            --env "RUST_TEST_THREADS=$PIKES_TEST_THREADS" \
+            --env "CARGO_INCREMENTAL=0" \
+            --env "XDG_RUNTIME_DIR=/lab/run" \
+            --env "XDG_CACHE_HOME=/lab/home/.cache" \
+            --env "TMPDIR=/tmp" \
+            --env "PIKES_ARTIFACT_DIR=/lab/out" \
+            --env "PIKES_RUN_ID=$_R_NAME" --env "RUST_BACKTRACE=1" \
+            -v "$STATE/cargo:/lab/cargo:rw" \
+            -v "$STATE/target:/lab/target:rw" \
+            -v "$_R_DIR/home:/lab/home:rw" \
+            -v "$_R_DIR/run:/lab/run:rw" \
+            -v "$_R_OUT:/lab/out:rw" \
+            -v "$STATE/guest:/lab/guest:ro" \
+            -v "$ROOT:/pikes:ro" \
+            -v "$LAB/exec.sh:/lab/exec.sh:ro" \
+            "$_R_IMAGE" sh /lab/exec.sh "$@"
     else
         docker run -d --name "$_R_CNAME" --label "$LABEL" \
             --init --memory="$BUDGET_MEM_BYTES" --memory-swap="$BUDGET_MEM_BYTES" \
@@ -375,7 +406,7 @@ echo "state_writable=$(test -w /lab/out && echo yes || echo no)"
         _rv_out="$_probe_out/rustc"
         mkdir -p "$_rv_out"
         run_bounded "doctor-toolchain" "$PIKES_IMAGE_TAG" "1000:1000" "none" 60 "$_rv_out" "none" -- \
-            sh -c 'echo "rustc=$(rustc --version)"; echo "cargo=$(cargo --version)"; echo "clippy=$(command -v cargo-clippy || echo missing)"; echo "rustfmt=$(command -v rustfmt || echo missing)"; echo "jq=$(command -v jq || echo missing)"; echo "node=$(command -v node || echo missing)"; echo "pkgconf=$(command -v pkg-config || echo missing)"; for pc in gbm egl glesv2 libdrm libseat libudev libinput; do echo "pc_$pc=$(pkg-config --modversion "$pc" 2>/dev/null || echo missing)"; done; echo "omarchy_path=${OMARCHY_PATH-unset}"; echo "omarchy_release=$(cat /etc/pikes-lab-omarchy 2>/dev/null || echo missing)"; echo "omarchy_bin=$(test -x /usr/share/omarchy/bin/omarchy && echo yes || echo no)"; echo "omarchy_test=$(test -f /usr/share/omarchy/test/all && echo yes || echo no)"; echo "omarchy_shell=$(test -d /usr/share/omarchy/shell && echo yes || echo no)"' >/dev/null 2>&1 || true
+            sh -c 'echo "rustc=$(rustc --version)"; echo "cargo=$(cargo --version)"; echo "clippy=$(command -v cargo-clippy || echo missing)"; echo "rustfmt=$(command -v rustfmt || echo missing)"; echo "jq=$(command -v jq || echo missing)"; echo "node=$(command -v node || echo missing)"; echo "pkgconf=$(command -v pkg-config || echo missing)"; echo "qemu=$(command -v qemu-system-x86_64 >/dev/null && qemu-system-x86_64 --version | head -n1 || echo missing)"; echo "qemu_img=$(command -v qemu-img >/dev/null && qemu-img --version | head -n1 || echo missing)"; echo "cpio=$(command -v cpio || echo missing)"; echo "bsdtar=$(command -v bsdtar || echo missing)"; echo "mke2fs=$(command -v mke2fs || echo missing)"; echo "zstd=$(command -v zstd || echo missing)"; echo "dev_kvm=$(test -e /dev/kvm && echo present || echo absent)"; for pc in gbm egl glesv2 libdrm libseat libudev libinput; do echo "pc_$pc=$(pkg-config --modversion "$pc" 2>/dev/null || echo missing)"; done; echo "omarchy_path=${OMARCHY_PATH-unset}"; echo "omarchy_release=$(cat /etc/pikes-lab-omarchy 2>/dev/null || echo missing)"; echo "omarchy_bin=$(test -x /usr/share/omarchy/bin/omarchy && echo yes || echo no)"; echo "omarchy_test=$(test -f /usr/share/omarchy/test/all && echo yes || echo no)"; echo "omarchy_shell=$(test -d /usr/share/omarchy/shell && echo yes || echo no)"' >/dev/null 2>&1 || true
         _tc() { awk -v k="$1" -F= '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_rv_out/console.log"; }
         _rv="$(_tc rustc)"
         case "$_rv" in
@@ -405,10 +436,31 @@ echo "state_writable=$(test -w /lab/out && echo yes || echo no)"
             log "doctor: PASS no python package in image"
         fi
         log "doctor: toolchain: $(_tc rustc); $(_tc cargo); clippy=$(_tc clippy); rustfmt=$(_tc rustfmt); jq=$(_tc jq); node=$(_tc node)"
+        log "doctor: guest tools: $(_tc qemu); $(_tc qemu_img); cpio=$(_tc cpio); bsdtar=$(_tc bsdtar); mke2fs=$(_tc mke2fs); zstd=$(_tc zstd)"
         if [ "$(_tc pkgconf)" = missing ]; then
             log "doctor: FAIL pkg-config missing"; _fail=1
         else
             log "doctor: PASS pkg-config=$(_tc pkgconf)"
+        fi
+        if [ "$(_tc qemu)" != missing ] && [ -n "$(_tc qemu)" ]; then
+            log "doctor: PASS qemu=$(_tc qemu)"
+        else
+            log "doctor: FAIL qemu-system-x86_64 missing"; _fail=1
+        fi
+        if [ "$(_tc qemu_img)" != missing ] && [ -n "$(_tc qemu_img)" ]; then
+            log "doctor: PASS qemu-img=$(_tc qemu_img)"
+        else
+            log "doctor: FAIL qemu-img missing"; _fail=1
+        fi
+        if [ "$(_tc cpio)" != missing ] && [ -n "$(_tc cpio)" ]; then
+            log "doctor: PASS cpio=$(_tc cpio)"
+        else
+            log "doctor: FAIL cpio missing"; _fail=1
+        fi
+        if [ "$(_tc dev_kvm)" = absent ]; then
+            log "doctor: PASS no /dev/kvm in bounded container (QEMU must use -accel tcg)"
+        else
+            log "doctor: FAIL /dev/kvm unexpectedly present in bounded container"; _fail=1
         fi
         for _pc in gbm egl glesv2 libdrm libseat libudev libinput; do
             _pcv="$(_tc "pc_$_pc")"
@@ -484,6 +536,8 @@ cmd_image() {
             pacman -Q > /lab/out/packages.txt
             rustc --version > /lab/out/rustc.txt
             cargo --version > /lab/out/cargo.txt
+            qemu-system-x86_64 --version > /lab/out/qemu.txt
+            qemu-img --version >> /lab/out/qemu.txt
             find /usr/share/omarchy -maxdepth 2 -type d | sort > /lab/out/omarchy-tree.txt
             du -sh /usr/share/omarchy > /lab/out/omarchy-size.txt
             pacman -Scc --noconfirm >/dev/null
@@ -533,6 +587,8 @@ cmd_image() {
     docker rm -f "$_cid" >/dev/null 2>&1 || true
     _pkgs_sha="$(sha256sum "$_out/packages.txt" | awk '{print $1}')"
     _rust_ver="$(awk '{print $2}' "$_out/rustc.txt" 2>/dev/null || true)"
+    _qemu_ver="$(sed -n '1p' "$_out/qemu.txt" 2>/dev/null || true)"
+    _qemu_img_ver="$(sed -n '3p' "$_out/qemu.txt" 2>/dev/null || true)"
     _pc_ver() { awk -v k="$1" -F= '$1 == k { print $2; exit }' "$_out/pkgconfig-versions.txt" 2>/dev/null || true; }
     _pkg_ver() { awk -v k="$1" '$1 == k { print $2; exit }' "$_out/packages.txt" 2>/dev/null || true; }
     {
@@ -550,6 +606,10 @@ cmd_image() {
         printf 'omarchy_tag=%s\n' "$PIKES_OMARCHY_TAG"
         printf 'omarchy_commit=%s\n' "$PIKES_OMARCHY_COMMIT"
         printf 'packages_sha256=%s\n' "$_pkgs_sha"
+        printf 'qemu_version=%s\n' "$(_pkg_ver qemu-system-x86)"
+        printf 'qemu_banner=%s\n' "$_qemu_ver"
+        printf 'qemu_img_version=%s\n' "$(_pkg_ver qemu-img)"
+        printf 'qemu_img_banner=%s\n' "$_qemu_img_ver"
         printf 'mesa_version=%s\n' "$(_pkg_ver mesa)"
         printf 'libdrm_version=%s\n' "$(_pkg_ver libdrm)"
         printf 'seatd_version=%s\n' "$(_pkg_ver seatd)"
@@ -719,6 +779,234 @@ cmd_egl_caps() {
         cargo run --quiet --locked --offline -j "$PIKES_CARGO_JOBS" --features accelerated-gl -- egl-caps
 }
 
+guest_lock_get() {
+    [ -f "$LAB/guest.lock" ] || return 0
+    awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$LAB/guest.lock" 2>/dev/null || true
+}
+
+# Verify cached immutable guest artifacts against lab/guest.lock.
+# Returns 0 ok; 1 hash mismatch; 2 artifact missing; 3 lock missing; 4 pin mismatch.
+verify_guest_artifacts() {
+    [ -f "$LAB/guest.lock" ] || return 3
+    [ "$(guest_lock_get guest_format)" = "1" ] || return 4
+    [ "$(guest_lock_get arch_snapshot)" = "$PIKES_ARCH_SNAPSHOT" ] || return 4
+    _swant="$(guest_lock_get builder_script_sha256)"
+    [ -n "$_swant" ] || return 4
+    _sgot="$(sha256sum "$LAB/drm_image.sh" | awk '{print $1}')"
+    [ "$_sgot" = "$_swant" ] || return 4
+    for _pair in \
+        "kernel_image_sha256:vmlinuz" \
+        "initramfs_sha256:initramfs.cpio.zst" \
+        "kernel_config_sha256:kernel-config.txt" \
+        "packages_sha256:packages.txt"
+    do
+        _field="${_pair%%:*}"
+        _file="${_pair#*:}"
+        [ -s "$STATE/guest/$_file" ] || return 2
+        _want="$(guest_lock_get "$_field")"
+        [ -n "$_want" ] || return 4
+        _got="$(sha256sum "$STATE/guest/$_file" | awk '{print $1}')"
+        [ "$_got" = "$_want" ] || return 1
+    done
+    grep -qx 'CONFIG_DRM_VKMS=m' "$STATE/guest/kernel-config.txt" || return 1
+    grep -qx 'CONFIG_UDMABUF=y' "$STATE/guest/kernel-config.txt" || return 1
+    grep -qx 'CONFIG_DMABUF_HEAPS=y' "$STATE/guest/kernel-config.txt" || return 1
+    grep -qx 'CONFIG_NET_9P_VIRTIO=m' "$STATE/guest/kernel-config.txt" || return 1
+    return 0
+}
+
+cmd_drm_image() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    _force=0
+    for _a in "$@"; do
+        case "$_a" in
+            --force) _force=1 ;;
+            *) die "unknown drm-image option: $_a" ;;
+        esac
+    done
+    require_image; compute_budget; refuse_budget; check_disk
+    _guest="$STATE/guest"
+    mkdir -p "$STATE" "$RUNS" "$LAB/artifacts" "$_guest"
+    chmod 0777 "$_guest"
+    if [ "$_force" = "0" ] && [ -f "$LAB/guest.lock" ]; then
+        _rc=0
+        verify_guest_artifacts || _rc=$?
+        if [ "$_rc" = "0" ]; then
+            log "drm-image: cached and verified against lab/guest.lock (snapshot=$PIKES_ARCH_SNAPSHOT release=$(guest_lock_get kernel_release) initramfs_sha256=$(guest_lock_get initramfs_sha256)); use --force to rebuild"
+            return 0
+        fi
+        log "drm-image: cached artifacts invalid or pins changed (rc=$_rc); rebuilding"
+    fi
+    _out="$(artifact_dir drm-image)"
+    mkdir -p "$_out"
+    chmod 0777 "$_out"
+    _conf="$STATE/pacman.conf"
+    sed "s|@SNAPSHOT@|$PIKES_ARCH_SNAPSHOT|g" "$LAB/pacman.conf.in" > "$_conf"
+    rm -f "$_guest/vmlinuz" "$_guest/initramfs.cpio.zst" "$_guest/kernel-config.txt" \
+        "$_guest/packages.txt" "$_guest/guest-meta.txt"
+    log "drm-image: building pinned guest artifacts at snapshot=$PIKES_ARCH_SNAPSHOT packages=$PIKES_GUEST_PACKAGES (bounded network phase)"
+    _cname="pikes-lab-drm-image-$(date +%s)-$$"
+    _cid=""
+    if ! _cid="$(docker run -d --name "$_cname" --label "$LABEL" \
+        --init --memory="$BUDGET_MEM_BYTES" --memory-swap="$BUDGET_MEM_BYTES" \
+        --cpus="$BUDGET_CPUS" --pids-limit="$BUDGET_PIDS" \
+        --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --network=host --user 0:0 --ulimit core=0:0 \
+        --tmpfs /tmp:rw,nosuid,nodev,exec,size=768m \
+        -v "$_conf:/etc/pacman.conf:ro" \
+        -v "$_guest:/lab/guest:rw" \
+        -v "$_out:/lab/out:rw" \
+        -v "$ROOT:/pikes:ro" \
+        -v "$LAB/exec.sh:/lab/exec.sh:ro" \
+        --workdir / \
+        "$PIKES_IMAGE_TAG" sh /lab/exec.sh sh /pikes/lab/drm_image.sh 2>&1)"; then
+        printf 'lab: failed to start drm-image container: %s\n' "$_cid" >&2
+        docker rm -f "$_cname" >/dev/null 2>&1 || true
+        return 1
+    fi
+    _cid="$(printf '%s' "$_cid" | tail -n1)"
+    _W_CID="$_cid"; _W_CNAME="$_cname"; _W_DIR="$RUNS/drm-image"
+    _W_OUT="$_out"; _W_TIMEOUT="$PIKES_DRM_IMAGE_TIMEOUT"
+    _W_STARTED=$(date +%s); _W_NAME="drm-image"; _W_IMAGE="$PIKES_IMAGE_TAG"
+    mkdir -p "$_W_DIR"
+    _wait_finish
+    _status="$LAST_STATUS"
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_out/metrics.txt" 2>/dev/null || true)"
+    if [ "$_status" != "0" ] || [ "$_timed" = "yes" ]; then
+        log "drm-image: FAIL (status=$_status timed_out=${_timed:-no}); artifacts: $_out"
+        return 1
+    fi
+    for _f in vmlinuz initramfs.cpio.zst kernel-config.txt packages.txt guest-meta.txt; do
+        [ -s "$_guest/$_f" ] || { log "drm-image: FAIL missing artifact $_guest/$_f"; return 1; }
+    done
+    _meta() { awk -F= -v k="$1" '$1 == k { print $2; exit }' "$_guest/guest-meta.txt" 2>/dev/null || true; }
+    _rel="$(_meta kernel_release)"
+    _linux_ver="$(_meta kernel_package_version)"
+    _busybox_ver="$(_meta busybox_package_version)"
+    [ -n "$_rel" ] && [ -n "$_linux_ver" ] && [ -n "$_busybox_ver" ] || { log "drm-image: FAIL incomplete guest metadata"; return 1; }
+    _vmlinuz_sha="$(sha256sum "$_guest/vmlinuz" | awk '{print $1}')"
+    _initramfs_sha="$(sha256sum "$_guest/initramfs.cpio.zst" | awk '{print $1}')"
+    _config_sha="$(sha256sum "$_guest/kernel-config.txt" | awk '{print $1}')"
+    _packages_sha="$(sha256sum "$_guest/packages.txt" | awk '{print $1}')"
+    _initramfs_size="$(stat -c %s "$_guest/initramfs.cpio.zst" 2>/dev/null || wc -c < "$_guest/initramfs.cpio.zst")"
+    _builder_id="$(awk -F= '$1 == "image_id" { print $2; exit }' "$IMAGE_LOCK" 2>/dev/null || true)"
+    {
+        printf 'guest_format=1\n'
+        printf 'arch_snapshot=%s\n' "$PIKES_ARCH_SNAPSHOT"
+        printf 'kernel_package=%s\n' linux
+        printf 'kernel_package_version=%s\n' "$_linux_ver"
+        printf 'kernel_release=%s\n' "$_rel"
+        printf 'busybox_package=%s\n' busybox
+        printf 'busybox_package_version=%s\n' "$_busybox_ver"
+        printf 'guest_packages=%s\n' "$PIKES_GUEST_PACKAGES"
+        printf 'guest_modules=%s\n' "$(_meta guest_modules)"
+        printf 'packages_sha256=%s\n' "$_packages_sha"
+        printf 'kernel_config_sha256=%s\n' "$_config_sha"
+        printf 'kernel_image_sha256=%s\n' "$_vmlinuz_sha"
+        printf 'initramfs_sha256=%s\n' "$_initramfs_sha"
+        printf 'initramfs_size_bytes=%s\n' "$_initramfs_size"
+        printf 'builder_image=%s\n' "$PIKES_IMAGE_TAG"
+        printf 'builder_image_id=%s\n' "$_builder_id"
+        printf 'builder_script_sha256=%s\n' "$(sha256sum "$LAB/drm_image.sh" | awk '{print $1}')"
+        printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$LAB/guest.lock"
+    cp "$LAB/guest.lock" "$_out/guest.lock.txt"
+    _rc=0
+    verify_guest_artifacts || _rc=$?
+    if [ "$_rc" != "0" ]; then
+        log "drm-image: FAIL post-write verification rc=$_rc"
+        return 1
+    fi
+    log "drm-image: PASS release=$_rel linux=$_linux_ver busybox=$_busybox_ver config_sha256=$_config_sha vmlinuz_sha256=$_vmlinuz_sha initramfs_sha256=$_initramfs_sha size=$_initramfs_size"
+    log "drm-image: wrote lab/guest.lock; artifacts cached under $STATE/guest (immutable for drm-court)"
+    log "drm-image: artifacts: $_out"
+}
+
+cmd_drm_court() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    [ $# -eq 0 ] || die "drm-court takes no arguments (bounds come from lab/manifest.env)"
+    require_image; compute_budget; refuse_budget; check_disk
+    _rc=0
+    verify_guest_artifacts || _rc=$?
+    case "$_rc" in
+        0) ;;
+        3) log "drm-court: SKIP: lab/guest.lock missing; run ./lab/run drm-image (explicit network phase)"; return 3 ;;
+        2) log "drm-court: SKIP: cached guest artifacts missing under $STATE/guest; run ./lab/run drm-image"; return 3 ;;
+        4) log "drm-court: FAIL: lab/guest.lock pins do not match manifest (snapshot=$PIKES_ARCH_SNAPSHOT); run ./lab/run drm-image --force"; return 1 ;;
+        1) log "drm-court: FAIL: cached guest artifact hash/config mismatch against lab/guest.lock; run ./lab/run drm-image --force"; return 1 ;;
+        *) log "drm-court: FAIL: guest artifact verification error rc=$_rc"; return 1 ;;
+    esac
+    _out="$(artifact_dir drm-court)"
+    _status=0
+    run_bounded "drm-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_DRM_COURT_TIMEOUT" "$_out" "drm" -- \
+        sh /pikes/lab/drm_court.sh || _status=$?
+    _receipt="$_out/receipt.txt"
+    if [ -f "$_out/serial.log" ]; then
+        grep -a '^PIKES-DRM' "$_out/serial.log" 2>/dev/null | tr -d '\r' > "$_receipt" || true
+    elif [ -f "$_out/serial-receipt.txt" ]; then
+        cp "$_out/serial-receipt.txt" "$_receipt"
+    fi
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_out/metrics.txt" 2>/dev/null || true)"
+    _gm() { awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_out/guest-metrics.txt" 2>/dev/null || true; }
+    _rv() { grep -a "^PIKES-DRM-PROBE: $1=" "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed "s/^[^=]*=//" || true; }
+    _result="$(_rv result)"
+    _probe_exit="$(grep -a '^PIKES-DRM: probe_exit=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[^=]*=//' || true)"
+    _qemu_exit="$(_gm qemu_exit)"
+    _guest_wall="$(_gm guest_wall_s)"
+    _build_s="$(_gm build_s)"
+    _serial_bytes="$(_gm serial_bytes)"
+    _binary_sha="$(_gm binary_sha256)"
+    _verdict=""
+    _reason=""
+    if [ "$_status" = "124" ]; then
+        _verdict="FAIL"; _reason="guest timeout after ${PIKES_GUEST_TIMEOUT}s (QEMU killed by timeout)"
+    elif [ "$_timed" = "yes" ]; then
+        _verdict="FAIL"; _reason="container timed out after ${PIKES_DRM_COURT_TIMEOUT}s"
+    elif [ "$_status" = "2" ]; then
+        _verdict="FAIL"; _reason="harness error (build/staging/qemu launch); see console.log"
+    elif [ "$_status" != "0" ]; then
+        _verdict="FAIL"; _reason="container exit=$_status (qemu_exit=${_qemu_exit:-?})"
+    elif [ "$_result" != "PASS" ]; then
+        _verdict="FAIL"; _reason="probe result=${_result:-missing} (probe_exit=${_probe_exit:-missing})"
+    elif [ "$_probe_exit" != "0" ]; then
+        _verdict="FAIL"; _reason="probe exited ${_probe_exit:-missing}"
+    elif [ "$(_gm guest_oversize 2>/dev/null || true)" = "yes" ]; then
+        _verdict="FAIL"; _reason="serial log exceeded bound"
+    else
+        _verdict="PASS"; _reason="qualification suite completed (synthetic/virtual-kernel VKMS+virtio-gpu evidence)"
+    fi
+    {
+        printf 'verdict=%s\n' "$_verdict"
+        printf 'reason=%s\n' "$_reason"
+        printf 'container_exit=%s\n' "$_status"
+        printf 'qemu_exit=%s\n' "${_qemu_exit:-}"
+        printf 'probe_result=%s\n' "${_result:-}"
+        printf 'probe_exit=%s\n' "${_probe_exit:-}"
+        printf 'guest_wall_s=%s\n' "${_guest_wall:-}"
+        printf 'build_s=%s\n' "${_build_s:-}"
+        printf 'serial_bytes=%s\n' "${_serial_bytes:-}"
+        printf 'binary_sha256=%s\n' "${_binary_sha:-}"
+        printf 'kernel_release=%s\n' "$(guest_lock_get kernel_release)"
+        printf 'kernel_image_sha256=%s\n' "$(guest_lock_get kernel_image_sha256)"
+        printf 'initramfs_sha256=%s\n' "$(guest_lock_get initramfs_sha256)"
+        printf 'kernel_config_sha256=%s\n' "$(guest_lock_get kernel_config_sha256)"
+        printf 'receipt=%s\n' "$_receipt"
+    } > "$_out/summary.txt"
+    log "drm-court: result=$_verdict ($_reason)"
+    log "drm-court: qemu_version=$(_gm qemu_version); guest_wall=${_guest_wall:-?}s build=${_build_s:-?}s qemu_exit=${_qemu_exit:-?} serial_bytes=${_serial_bytes:-?}"
+    log "drm-court: guest kernel=$(guest_lock_get kernel_release) config_sha256=$(guest_lock_get kernel_config_sha256) binary_sha256=${_binary_sha:-?}"
+    if [ -f "$_receipt" ]; then
+        log "drm-court: receipt lines ($(wc -l < "$_receipt")):"
+        sed -n '/^PIKES-DRM-PROBE: \(result\|summary\|card\|test_\|cap\)/p; /^PIKES-DRM: \(init\|dev_dri\|node_\|module_load=FAIL\|\.*FAIL\)/p' "$_receipt" | head -n 160 || true
+        grep -aE '=(FAIL|ERROR)( |$)' "$_receipt" | head -n 80 || true
+    fi
+    log "drm-court: artifacts: $_out"
+    if [ "$_verdict" = "PASS" ]; then
+        return 0
+    fi
+    return 1
+}
+
 cmd_oom_court() {
     need_cmd docker
     require_image; compute_budget; refuse_budget; check_disk
@@ -830,6 +1118,8 @@ case "$cmd" in
     seam)    cmd_seam "$@" ;;
     gl-seam) cmd_gl_seam "$@" ;;
     egl-caps) cmd_egl_caps "$@" ;;
+    drm-image) cmd_drm_image "$@" ;;
+    drm-court) cmd_drm_court "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
     clean)   cmd_clean "$@" ;;
     shell)   cmd_shell "$@" ;;
@@ -856,6 +1146,8 @@ commands:
   seam        offline feature-gated accelerated-seam clippy + compile probe tests
   gl-seam     feature-gated software-GL worker pixel/recovery/control court
   egl-caps    feature-gated EGL/software-GL capability probe (read-only, no devices)
+  drm-image [--force]  explicit network phase: build/cache pinned QEMU guest artifacts
+  drm-court   offline bounded QEMU TCG guest DRM/VKMS capability qualification
   omarchy     pinned Omarchy shell fixture court (unavailable at M0)
   shell -- .. run a command inside the bounded container (source read-only)
   clean [--image] [--target] [--cargo]   remove only pikes-lab resources

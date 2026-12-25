@@ -138,6 +138,44 @@ fn accelerated_gl_worker_is_cfg_gated_and_only_under_backend() {
 }
 
 #[test]
+fn drm_probe_is_cfg_gated_and_only_under_backend() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend_mod =
+        fs::read_to_string(manifest.join("src/backend/mod.rs")).expect("read src/backend/mod.rs");
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"drm-court\")]\npub mod drm_probe;"),
+        "drm_probe must be gated behind the drm-court feature"
+    );
+    assert!(
+        manifest.join("src/backend/drm_probe.rs").is_file(),
+        "DRM probe module must live under src/backend"
+    );
+    let cargo = fs::read_to_string(manifest.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo.contains("drm-court = [\"dep:libc\"]"),
+        "drm-court must be a non-default feature exposing only the optional libc dependency"
+    );
+
+    let mut all_sources = Vec::new();
+    collect_rust_files(&manifest.join("src"), &mut all_sources);
+    for file in all_sources {
+        let rel = file.strip_prefix(&manifest).unwrap_or(&file);
+        if rel == Path::new("src/backend/mod.rs")
+            || rel == Path::new("src/backend/drm_probe.rs")
+            || rel == Path::new("src/main.rs")
+        {
+            continue;
+        }
+        let source = fs::read_to_string(&file).expect("read source");
+        assert!(
+            !source.contains("drm_probe"),
+            "{} must not reference the DRM probe module",
+            rel.display()
+        );
+    }
+}
+
+#[test]
 fn egl_probe_is_cfg_gated_and_only_under_backend() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend_mod =
