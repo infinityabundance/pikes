@@ -862,3 +862,172 @@ integration or model is implemented.
   tradeoff. Keep the `WouldBlock`-is-not-a-failure distinction, bookkeeping
   only on actual send, FIFO ordering, epoch-boundary clearing and the unchanged
   stall deadline in any replacement.
+
+## D23 — Prune reaped reader epochs and pin queued arena references at enqueue
+
+- **Decision:** `src/session/mod.rs` bounds historical arena reader-epoch
+  metadata and closes a queued-message pinning gap without an IPC or protocol
+  change. `live_reader_epochs()` is the set of epochs that may still read an
+  arena slot: the current core epoch, every live entry in `worker.retired`, and
+  every epoch referenced by a queued outbound message. `prune_reader_epochs()`
+  `prune_reader_epochs()`
+  retains only those epochs in every snapshot's `sent_epochs` and every
+  `arena_retire` record's `reader_epochs`. The `reader_epochs_dirty` flag is set
+  on epoch/retired/queue changes and pruning runs on epoch failure,
+  retired-worker removal/`flush_arena_retire` and before applying a worker
+  state effect, making the steady-state path cheap (pruning is skipped while no
+  live-set member changed).
+  `WorkerStateEffect` is applied at enqueue/direct-send time via
+  `apply_worker_state_effect`/`complete_direct_send`: `PresentArena`,
+  `HelloArena` and arena `Remove` pin `sent_epochs` and push the shadow op
+  before socket transmission succeeds, including while the message sits in the
+  outbound queue. `note_worker_send` now only increments
+  `ipc_messages`/`ipc_fds_passed` on an actual socket send; draining a queued
+  message does not repeat ownership or shadow bookkeeping. Clearing the queue
+  marks reader-epoch metadata dirty, and the direct path still passes borrowed
+  fds with no extra dup/clone. Status adds `reader_epoch_entries` = total
+  `sent_epochs` entries across live snapshots plus `reader_epochs` entries in
+  `arena_retire`.
+- **Alternatives:** Never prune historical reader epochs (rejected: a persistent
+  snapshot accumulates one entry per recovery forever); prune only on worker
+  failure (rejected: misses retired-worker removal, queue clearing and reaping
+  paths); pin arena references only on actual socket send, as in D20/D22
+  (rejected: an unsent queued `PresentArena` could reference a slot that the
+  authority recycled because no epoch was recorded); apply the same
+  ownership/shadow bookkeeping at both enqueue and drain (rejected: duplicate
+  shadow ops and double-counted ownership); recompute/scan on every loop
+  iteration (rejected: steady-state cost; the dirty flag keeps pruning lazy).
+- **Risk:** The dirty flag must be set on every event that changes the live set
+  (epoch failure/change, retired removal, queue clear and queue-drain epoch
+  transition); a missed mark is conservative (stale metadata retained) rather
+  than an early recycle, but could reintroduce unbounded growth. A queued
+  message that is later discarded must not leave a phantom reader epoch or
+  shadow op: epoch failure/retirement clears both the outbound queue and the
+  shadow and marks metadata dirty, and `flush_arena_retire` frees only slots
+  whose reader epochs are all non-retired and unshadowed. Enqueue-time pinning
+  keeps an arena slot alive while its message is queued, which is the intended
+  safety property but increases quarantine duration under sustained
+  backpressure; queue capacity, FIFO order, descriptors and the unchanged stall
+  deadline are untouched. Copy remains the default transport; no GPU/DRM claim.
+- **Acceptance:** Unit tests
+  `reader_epoch_pruning_keeps_current_retired_and_queued_epochs` (current,
+  retired and queued epochs retained; reaped epochs removed) and
+  `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (queued arena
+  message pins its slot and shadow op until drained/acked or reaped, without
+  duplicating bookkeeping on drain); integration
+  `arena_persistent_snapshot_reader_epochs_stay_bounded_across_recoveries`
+  (24 recoveries, `reader_epoch_entries <= 2`, `snapshots=1`,
+  `arena_retiring_slots=0`, connection identity stable); `tests/faults.rs`
+  asserts bounded `reader_epoch_entries <= 2` on arena recoveries. Verification
+  at `de5b589`: fmt/fmt-fix/clippy PASS; `./lab/run test` PASS 73 tests (36 lib,
+  8 bench, 1 faults, 8 hostile, 20 integration); `./lab/run faults` PASS
+  101/101 on both transports (arena FD 12/12, RSS 5220→5220 KiB, retiring 0;
+  copy FD 12/12, RSS 5060→5064 KiB); `./lab/run bench` PASS 8/8 with arena
+  51.94 µs/frame (+17.5%) versus the prior run 50.13 µs (+16.0%) — ordinary
+  run-to-run variance, no material regression; the 5% split budget remains
+  **FAIL**.
+- **Reverse if:** Reader metadata is bounded by a different ownership/time
+  scheme, arena message handling stops referencing slots while queued, or
+  enqueue-time pinning produces incorrect failover or queue-clear behavior.
+  Keep the live-set definition and enqueue-time arena pinning invariant (or an
+  equivalent rule that a queued reference cannot outlive its recycling
+  decision) in any replacement.
+
+## D24 — Extended 100,000-recovery fault court with deterministic shards, duration cap and long-lived sessions
+
+- **Decision:** `tests/faults_extended.rs` adds an `#[ignore]`-by-default
+  extended court invoked only through `./lab/run faults-extended`; routine
+  `./lab/run test` skips it, keeping the normal suite fast. Seven courts sum to
+  100,000 recoveries: static snapshots (arena) 20,000; continuous single-client
+  updates (copy) 20,000; concurrent multi-client (copy) 20,000;
+  retired-worker resume/arena reuse 10,000; IPC backpressure/saturation (arena)
+  10,000; output-establishment failures (copy) 10,000; mixed adversarial
+  (copy+arena) 10,000. Courts use long-lived authority sessions (one per court
+  per shard; mixed uses two per shard, copy for even global indices and arena
+  for odd), 32 sessions total, rather than one session per recovery. Each court
+  defines a deterministic contiguous partition per shard:
+  `global in [total*shard/shards, total*(shard+1)/shards)` (u128 arithmetic),
+  and each recovery derives its seed from `BASE_SEED 0x50696b65735f6578`, a
+  court id and the global schedule index, so shards are idempotent, independently
+  runnable and their union is the full court. `./lab/run faults-extended`
+  accepts `--shard S --shards N --max-seconds SEC --timeout SEC --debug`
+  (release build by default; `lab/manifest.env` adds
+  `PIKES_EXTENDED_TIMEOUT=7200`). A nonzero `--max-seconds` stops cleanly after
+  the current recovery, writes an `INCOMPLETE` JSON receipt with
+  completed/remaining counts, and exits non-zero. Receipts are written to
+  `PIKES_ARTIFACT_DIR/faults-extended-shard-<S>-of-<N>.json`. Minimal
+  diagnostics added: `arena_reuses`,
+  `arena_quarantine_reclaims`, `arena_direct_reclaims`, `outbound_queued`,
+  `outbound_peak` (status), plus `launch_with_transport_and_worker_fault` in
+  `tests/common`. A genuine worker fault leak was fixed: one-shot completion
+  faults previously replayed their duplicate/stale completion injection on
+  every later frame because `triggered_name()` returned the armed name again;
+  `take_triggered_name()` consumes it once, with regression test
+  `integration::one_shot_completion_fault_does_not_repeat_on_later_frames`.
+  A test-only control hook `arm-output-fault STAGE[:COUNT|always]` arms one
+  deterministic output-rotation failure per recovery (`create`, `invalidate`
+  or `publish`); production rotation/backoff semantics and the real 25 ms
+  second-attempt backoff are unchanged (the existing `--fault-output-rotate`
+  CLI remains).
+- **Alternatives:** Run 100,000 recoveries in one non-sharded process/session
+  (rejected: long wall time, poor failure localization, no resumable receipt);
+  random or per-shard independent seeding (rejected: shards must cover the exact
+  deterministic schedule and be rerunnable); fold the extended target into
+  routine `./lab/run test` (rejected: 8m03.6s lab wall; keep it separately
+  invoked); add a production backoff knob for output faults (rejected:
+  deterministic failures are armed through a test-only control hook and
+  production timing stays untouched); leave the one-shot completion replay bug
+  as test-only behavior (rejected: it was a real worker fault-state leak, now
+  consumed once and regression-tested); add broad new production counters
+  (rejected: only minimal bounded diagnostics were added).
+- **Risk:** The court is ~8 minutes of bounded lab wall time and must stay
+  separately invoked; receipts are per shard, so a complete pass is the union of
+  four PASS receipts (and an INCOMPLETE receipt is intentionally non-zero).
+  Long-lived sessions mean failures may be correlated within a session; the
+  receipt records session counts and per-session status deltas. Per-recovery
+  seeds depend on the court totals/order; changing the schedule changes seeds.
+  The backpressure court observed `outbound_peak=0` because 64 tiny arena
+  messages fit the socket buffer, but assertions still enforce `<=64` and no
+  worker restart during saturation. The output court depends on the test-only
+  `arm-output-fault` hook; latency distributions and RSS trends are lab
+  measurements only. Still software SHM headless: no GPU/DRM/KMS, physical
+  presentation, seat/lock or accelerated-path claim.
+- **Acceptance:** Full run at `667438e` across shards 0–3 of 4 with
+  `--shards 4 --timeout 900` (artifacts `faults-extended-1798183895`,
+  `-1798184020`, `-1798184146`, `-1798184271`): each shard PASS 25,000/25,000,
+  total 100,000/100,000; test wall 483.6 s (8m03.6s), container wall 121–122
+  s/shard. Court totals: static 20,000 (4 sessions, spawns/restarts
+  20,000/20,000, 20,004 pixel checks); continuous 20,000 (4 sessions,
+  20,004 commits/callbacks/releases); multi-client 20,000 (4 sessions,
+  40,008 commits/callbacks/releases); retired/arena 10,000 (4 sessions,
+  spawns/restarts 20,000/20,000, stale 10,000/10,000, quarantine reclaims
+  50,000, arena reuses 49,988); backpressure 10,000 (4 sessions, 640,000
+  commits, 650,000 callbacks/releases, 10,000/10,000 rejects, spawns/restarts
+  10,000/10,000); output failures 10,000 (4 sessions, spawn_refusals
+  10,000/10,000, output_failures 10,000/10,000, restarts 20,000/20,000); mixed
+  10,000 (8 sessions, spawns/restarts 13,793/13,793, stale 734/734,
+  duplicates 1,602/1,602, accepted connections 1,552 = 8 primary + 1,544
+  intentional secondary). Invariants: zero unexpected reconnections;
+  callbacks/releases once and legal; stale/duplicate/rejected matched expected;
+  retired arena `arena_retiring_slots=2`, free `90,112 = 323,584 - 3*77,824`
+  while retired held slots then retiring 0 and free `245,760 = 323,584 -
+  77,824`, `reader_epoch_entries <= 4` pressure / `<= 2` after reap;
+  backpressure snapshots 64, reader epochs `<= 65`, one retiring slot,
+  `arena_bytes=67,108,864` (64 MiB), saturated occupied 65 slots = 5,058,560 B,
+  free_min `62,050,304 = 67,108,864 - 65*77,824`, after recovery free_max
+  `67,031,040 = 67,108,864 - 77,824`; FD constant 12 (15 multi); post-warmup
+  RSS max span/growth static 4/4, continuous 0/0, multi 0/0, retired 12/12,
+  backpressure 32/32, output 0/0, mixed 28/28 KiB; max snapshots static 1,
+  continuous 1, multi 2, retired 1, backpressure 64, output 1, mixed 1; max
+  outbound queue 0 observed. Duration cap verified at 1 s: `completed=638`,
+  `expected=1000`, `remaining=362`, exit 101 `INCOMPLETE` receipt. Suite:
+  `./lab/run test` PASS 74 passed + 1 ignored extended target; `./lab/run
+  faults` PASS 101/101 copy+arena; `./lab/run bench` PASS 8/8 with the existing
+  budget line still FAIL (arena +14.5%, copy +44.1%, mapped +77.4%). Latency
+  tables and artifact details are in `docs/evidence.md`.
+- **Reverse if:** The extended court becomes too slow or flaky for a practical
+  invocation, a hardware/DRM fault model needs a different harness, or the
+  routine suite budget changes enough to fold it in. Keep deterministic
+  contiguous sharding, independently runnable receipts, honest `INCOMPLETE`
+  exit semantics, long-lived-session accounting, test-only fault hooks and
+  one-shot fault consumption in any replacement.

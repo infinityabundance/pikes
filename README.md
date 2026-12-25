@@ -43,6 +43,10 @@ compositor yet.
   reconciled, and removal acknowledgements advance the presentation watermark;
   second clients keep progressing; 101 seeded recoveries run on **both copy and
   arena transports** in the fault court with constant FD count and bounded RSS.
+  The separately invoked extended court (`./lab/run faults-extended`) passes
+  **100,000/100,000** recoveries across seven courts and four deterministic
+  shards (32 long-lived sessions, 483.6 s total test wall; software headless
+  only).
 - Snapshot transport selection: `--snapshot-transport copy|mapped|arena`
   (default `copy`; worker `--arena-fd` for arena). The arena transport creates
   one authority memfd sized from the snapshot budget (capped at 64 MiB), maps
@@ -50,7 +54,10 @@ compositor yet.
   descriptors, and retires a published slot only after every reader epoch has
   acknowledged a superseding operation that no longer references it or its
   worker process has been reaped (authority worker-scene shadow + explicit
-  quarantine).
+  quarantine). Historical reader epochs are pruned to the current, live-retired
+  and queued epochs (`reader_epoch_entries` stays bounded), and queued arena
+  references pin their slot/shadow state at enqueue before socket transmission
+  (`de5b589`).
 - Hostile SHM inputs (oversized geometry, 64 MiB over-budget buffer without
   copying, truncated pool SIGBUS, malformed stride, unsupported format) are
   contained to the offending connection/commit; a good client continues.
@@ -76,8 +83,10 @@ compositor yet.
   queue fills at the lab's `net.unix.max_dgram_qlen=10` (~11th send).
 - Bounded Docker lab (`lab/`) with a pinned sparse Omarchy v4.6.3 fixture on a
   pinned Arch snapshot, no Python, network disabled for execution, cgroup v2
-  limits verified by `doctor`, plus a tiny-budget OOM classification court and
-  a split-vs-monolithic benchmark with a pipelined workload court.
+  limits verified by `doctor`, plus a tiny-budget OOM classification court, a
+  split-vs-monolithic benchmark with a pipelined workload court, and a
+  separately invoked extended recovery court with deterministic shards,
+  duration cap and JSON receipts.
 
 ## What is not implemented or proven
 
@@ -92,30 +101,36 @@ compositor yet.
   render, recover or shut down).
 - Against an **equivalent monolithic Wayland baseline** (real client + same
   authority/protocol/snapshot copy/composition/output, in-process presentation
-  with memory snapshots), the newest release run (software SHM headless only,
-  not GPU/DRM evidence) measured: direct 19.53 µs CPU/frame; monolithic
-  43.22 µs/frame (client 15.02 + server 28.19, p50 41.2); **split copy
-  61.92 µs/frame** (client 17.80 + authority+worker 44.12, p50 52.9,
-  **+43.3%**); **split mapped 76.81 µs/frame** (p50 70.1, **+77.7%**, negative
-  at this 76.8 KiB fixture); **split arena 50.13 µs/frame** (client 18.03 +
-  authority+worker 32.11, p50 44.1, **+16.0%**, `minflt=0`, `ipc_fds=0`,
-  `arena_allocations=5200`, `arena_retiring_slots=0`). Damage-based
-  composition cut absolute CPU on every path (direct 34.79→19.53; monolithic
-  57.18→43.22; copy 78.38→61.92; mapped 96.05→76.81; arena 65.31→50.13), but
-  relative split overhead rose for copy/mapped because fixed IPC/process cost
-  dominates once composition is cheaper; arena remains ~14–16%. Arena still
-  misses the 5% provisional budget and the -20% target; mapped remains
-  negative and copy stays the default. All paths still copy 76,800 snapshot
-  bytes per frame. The 5% budget is recorded as **FAIL**; accelerated-path
-  measurement is future work. See `docs/evidence.md` and
-  D12/D16/D17/D19/D20/D21/D22 in `docs/decisions.md`.
+  with memory snapshots), the latest release run (`bench-1798184401`, software
+  SHM headless only, not GPU/DRM evidence) measured: direct 19.80 µs CPU/frame;
+  monolithic 44.61 µs/frame (client 15.76 + server 28.85, p50 43.0); **split
+  copy 64.27 µs/frame** (client 17.96 + authority+worker 46.31, p50 55.1,
+  **+44.1%**); **split mapped 79.15 µs/frame** (p50 72.0, **+77.4%**, negative
+  at this 76.8 KiB fixture); **split arena 51.08 µs/frame** (client 18.04 +
+  authority+worker 33.04, p50 44.3, **+14.5%**, `minflt=0`, `ipc_fds=0`,
+  `arena_allocations=5200`, `arena_retiring_slots=0`). The preceding runs
+  measured arena 50.13 µs/frame (+16.0%, `bench-1798181558`) and 51.94
+  (+17.5%, `bench-1798182451`) — ordinary run-to-run variance, no material
+  regression. Damage-based composition cut absolute CPU on every path (direct
+  34.79→19.53; monolithic 57.18→43.22; copy 78.38→61.92; mapped 96.05→76.81;
+  arena 65.31→50.13 in the P6/P7 runs), but relative split overhead rose for
+  copy/mapped because fixed IPC/process cost dominates once composition is
+  cheaper; arena remains ~14–17%. Arena still misses the 5% provisional budget
+  and the -20% target; mapped remains negative and copy stays the default. All
+  paths still copy 76,800 snapshot bytes per frame. The 5% budget is recorded as
+  **FAIL**; accelerated-path measurement is future work. See `docs/evidence.md`
+  and D12/D16/D17/D19/D20/D21/D22/D23/D24 in `docs/decisions.md`.
 
 ## Performance and workloads
 
-Newest release run (`bench-1798181558`, bounded 2-CPU software SHM headless
-lab, 1×160×120 fixture over 320×240; **not GPU/DRM evidence**):
+P7 release run (`bench-1798181558`, bounded 2-CPU software SHM headless lab,
+1×160×120 fixture over 320×240; **not GPU/DRM evidence**). The newest five-path
+run (`bench-1798184401`) reported direct 19.80, monolithic 44.61, split copy
+64.27 (+44.1%), mapped 79.15 (+77.4%) and arena 51.08 (+14.5%) µs/frame; the
+workload rows below are from `bench-1798181558` and differ only by run-to-run
+variance:
 
-| Workload (newest release run) | Mode | Throughput | CPU µs/frame (client + server/authority+worker) | p50/p99 µs | Volume/nonvol ctx/frame |
+| Workload (P7 release run `bench-1798181558`) | Mode | Throughput | CPU µs/frame (client + server/authority+worker) | p50/p99 µs | Volume/nonvol ctx/frame |
 |---|---|---:|---|---:|---|
 | 2 clients ×4 buffers, 1000 frames/client, warm 8 | monolithic control | 42,121.5 fps | 33.60 (12.20 + 21.40) | 140.7/198.4 | 0.125/0.002 |
 | 2 clients ×4 buffers, 1000 frames/client, warm 8 | split arena | 67,270.0 fps (**1.60×**) | 37.20 (12.82 + 24.38) | 167.0/245.9 | 0.740/0.001 |
@@ -157,14 +172,18 @@ lab, 1×160×120 fixture over 320×240; **not GPU/DRM evidence**):
   `ipc_encode_message_into_present` 22.7, `ipc_decode_message_present` 29.6,
   `arena_slot_allocator_alloc` 36.5, `arena_slot_allocator_free` 37.7,
   `damage_rect_union_clip` 23.0.
-- **Suite status:** `./lab/run test` passes 70 tests (34 unit + 8 bench + 1
-  faults + 8 hostile + 19 integration); `./lab/run faults` passes 101/101
-  seeded recoveries on both copy and arena (constant FDs, bounded RSS);
-  `./lab/run bench` passes 8 bench tests; fmt/clippy pass. The split CPU
-  budget is still **FAIL** (arena +16.0%, copy +43.3%, mapped +77.7% vs
-  monolithic). The **100,000-recovery court is NOT RUN** and a **shared-memory
-  IPC ring is NOT INTRODUCED**; copy remains the default transport and no
-  GPU/DRM/accelerated-path evidence is claimed.
+- **Suite status:** `./lab/run test` passes 74 tests plus 1 ignored extended
+  target (36 unit + 8 bench + 1 faults + 8 hostile + 21 integration);
+  `./lab/run faults` passes 101/101 seeded recoveries on both copy and arena
+  (constant FDs, bounded RSS); `./lab/run faults-extended` shards 0–3 of 4 pass
+  **100,000/100,000** recoveries across seven courts (483.6 s total test wall,
+  121–122 s container wall per shard); `./lab/run bench` passes 8 bench tests;
+  fmt/clippy pass. The split CPU budget is still **FAIL** (arena +14.5%, copy
+  +44.1%, mapped +77.4% vs monolithic in the newest bench run; arena varied
+  14.5–17.5% across recent runs). A **shared-memory IPC ring is NOT
+  INTRODUCED**; copy remains the default transport and no
+  GPU/DRM/accelerated-path evidence is claimed. The extended court is
+  separately invoked and not part of routine `./lab/run test`.
 
 ## Lab usage
 
@@ -174,8 +193,10 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + integration + hostile + faults + bench tests (70)
+./lab/run test       # unit + integration + hostile + faults + bench tests (74; extended ignored)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
+./lab/run faults-extended [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
+                     # separately invoked 100,000-recovery court (release default; receipts)
 ./lab/run bench      # release benchmark + microbenchmarks + workload court (8 tests)
 ./lab/run oom-court  # disposable 64 MiB cgroup OOM classification court
 ./lab/run reserve-selftest  # budget/headroom formula with mocked small hosts
@@ -190,7 +211,13 @@ host. There is no Python anywhere.
 Session/worker options include `--snapshot-transport copy|mapped|arena`
 (default `copy`) and worker `--arena-fd`; `./lab/run bench` runs all five paths
 including `wayland_split_arena`, and `./lab/run faults` runs the seeded court on
-copy and arena. `./lab/run image` and `./lab/run fetch` are the explicit
+copy and arena. `./lab/run faults-extended` runs deterministic contiguous
+shards (`--shard S --shards N`) and writes
+`faults-extended-shard-<S>-of-<N>.json` receipts under the artifact directory;
+`--max-seconds` stops after the current recovery with an `INCOMPLETE` non-zero
+receipt, and `PIKES_EXTENDED_TIMEOUT=7200` bounds each shard (`--timeout`
+overrides; `--debug` selects the debug profile). `./lab/run image` and
+`./lab/run fetch` are the explicit
 limited-network phases;
 execution and tests run offline (`--network=none`) with 4 GiB RAM, zero swap,
 2 CPUs, 256 PIDs, 2 Cargo jobs and 2 test threads by default (lowered
@@ -217,6 +244,7 @@ tests/
   integration.rs         # recovery, boundary kills, stale/duplicate completions, occlusion
   hostile.rs             # malformed SHM, truncation, lifecycle during recovery
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
+  faults_extended.rs     # ignored 100,000-recovery court (shards, duration cap, receipts)
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
 lab/                     # bounded Docker launcher, pins, package manifest
 docs/

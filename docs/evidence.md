@@ -23,8 +23,12 @@ commands actually run and observed results. Statuses:
   worker reaping, authority-side worker scene shadow, adversarial reuse and
   cross-epoch retired-worker tests), `f31ec0c` (damage-based incremental
   composition with occlusion, XRGB row-copy fast path, full-frame oracle and
-  microbenchmarks), and `aa95d77` (pipelined multi-client workload court,
-  bounded outbound backpressure queue, saturation and primitive benchmarks).
+  microbenchmarks), `aa95d77` (pipelined multi-client workload court,
+  bounded outbound backpressure queue, saturation and primitive benchmarks),
+  `de5b589` (arena historical reader-epoch pruning and enqueue-time arena
+  pinning), and `667438e` (extended 100,000-recovery court with deterministic
+  shards, duration cap, long-lived sessions, one-shot completion-fault
+  consumption fix and test-only `arm-output-fault` hook).
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)` (Arch `rust 1:1.100.1-2`), clippy/rustfmt present,
   no Python, no Node.
@@ -47,6 +51,212 @@ commands actually run and observed results. Statuses:
   RAM, zero swap, 2 CPUs, 256 PIDs, user 1000:1000, no-new-privileges,
   seccomp 2, caps 0, `--network=none`, host display/session env unset,
   private `XDG_RUNTIME_DIR=/lab/run`.
+
+## Record: 667438e (extended 100,000-recovery court with deterministic shards, duration cap and long-lived sessions)
+
+- **Scope:** commit `667438e` adds `tests/faults_extended.rs` (an `#[ignore]`
+  test target invoked only by `./lab/run faults-extended`), the lab command and
+  `PIKES_EXTENDED_TIMEOUT=7200`, deterministic contiguous shard partitioning,
+  an INCOMPLETE duration-cap receipt contract, 32 long-lived sessions across
+  seven courts, minimal status counters (`arena_reuses`,
+  `arena_quarantine_reclaims`, `arena_direct_reclaims`, `outbound_queued`,
+  `outbound_peak`), `launch_with_transport_and_worker_fault`, a one-shot worker
+  fault consumption fix (`take_triggered_name`) with regression test
+  `integration::one_shot_completion_fault_does_not_repeat_on_later_frames`, and
+  the test-only control hook `arm-output-fault STAGE[:COUNT|always]`. No
+  production backoff/rotation semantics changed; the real 25 ms second-attempt
+  backoff was retained. No shared-memory IPC ring was introduced; `copy`
+  remains the default transport.
+- **Backend/scope:** bounded headless Docker lab, software SHM worker, one
+  fixed 320×240 headless output, 1×160×120 XRGB fixture, 76,800 snapshot bytes
+  per frame (77,824-byte page-rounded arena slot), 2 CPUs. These are **software
+  SHM headless numbers only — not GPU/DRM/KMS or physical-presentation
+  evidence**. Latency values are bounded-lab measurements; the extended court
+  is not part of routine `./lab/run test`.
+- **Artifact verification note (actual values, with task-guide mismatches):**
+  values below come from the four named receipts and companion artifacts.
+  Two task-guide figures were corrected against them: (1) the retired-worker
+  court totals are **20,000 spawns/restarts and 10,000 stale rejections**
+  (5,000/2,500 per shard; two spawns/restarts and one stale per recovery), not
+  40,000 and 20,000; (2) the backpressure arena is 64 MiB = **67,108,864 B**
+  (`arena_free_max` after recovery is 67,031,040 = 67,108,864 - 77,824), so
+  saturation occupies 65 slots = 64 live snapshots + 1 retiring slot =
+  5,058,560 B and `arena_free_min` is **62,050,304 = 67,108,864 - 65*77,824**
+  (not `67,031,040 - 77,824`). The task guide's other figures matched the
+  artifacts, including the component-wise worst latency percentiles, 32
+  long-lived sessions (1,544 mixed secondary connects = 1,552 accepted minus 8
+  primary sessions), 483.6 s total test wall and 121–122 s container wall per
+  shard.
+
+### Commands and results
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run fmt-fix` | **PASS** | Formatting applied in the bounded container, exit 0. | `lab/artifacts/fmt-fix-1798183818` |
+| `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798184413` |
+| `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798184413` |
+| `./lab/run test` | **PASS** | 74 tests passed, 1 ignored extended target: 36 lib unit, 8 `bench` (debug, 26.50 s), 1 `faults`, 8 `hostile`, 21 `integration`; `faults_extended` reported `ignored, invoke via ./lab/run faults-extended` (0 passed, 1 ignored). Total 34 s, memory peak 403,709,952 bytes, oom_kill=0. | `lab/artifacts/test-1798183826` |
+| `./lab/run faults` | **PASS** | 101 seeded recoveries on **both** transports. Copy: FD 12/12, RSS 5164→5164 KiB (0 delta; 58 samples). Arena: FD 12/12, RSS 5184→5188 KiB (+4 KiB; 58 samples), zero per-frame fds, `arena_retiring_slots=0`, `reader_epoch_entries <= 2`. 1.80 s. | `lab/artifacts/faults-1798183869` |
+| `./lab/run faults-extended` shards 0–3 of 4 (`--shards 4 --timeout 900`) | **PASS** | Each shard 25,000/25,000 recoveries, release profile, seed base `0x50696b65735f6578`; total 100,000/100,000; test wall 483.6 s (8m03.6s); container wall 121–122 s/shard. Full tables below. | `lab/artifacts/faults-extended-1798183895` (shard 0), `-1798184020` (shard 1), `-1798184146` (shard 2), `-1798184271` (shard 3) |
+| `./lab/run faults-extended --shards 100 --max-seconds 1` (1 s cap) | **PASS (behaviour); exit 101 INCOMPLETE** | Receipt `INCOMPLETE`, shards=100, shard=0, max_seconds=1, expected=1000, completed=638, remaining=362, wall_ms=1003; non-zero exit 101. Duration cap stops after the current recovery. | `lab/artifacts/faults-extended-1798183878` |
+| `./lab/run bench` | **PASS (8 bench tests); split CPU budget FAIL** | Release, 8 tests; direct 19.80 µs/frame, monolithic 44.61 (client 15.76 + server 28.85), split copy 64.27 (+44.1%), mapped 79.15 (+77.4%), arena 51.08 (+14.5%, p50 44.3 vs 43.0); budget line `split_cpu_budget_5pct=FAIL overhead_pct=14.5 (copy=44.1, mapped=77.4, arena=14.5)`. Arena `ipc_fds=0`, `arena_allocations=5200`, `arena_retiring_slots=0`. | `lab/artifacts/bench-1798184401` |
+
+### Extended court results (totals across shards 0–3 of 4)
+
+| Court (transport) | Recoveries | Sessions | Spawns / restarts | Commits | Callbacks / releases | Pixel checks | Special |
+|---|---:|---:|---|---:|---:|---:|---|
+| Static snapshots (arena) | 20,000 | 4 (1/shard) | 20,000 / 20,000 | 4 (1/shard) | 4 / 4 | 20,004 | 1 commit/shard, 1 overwrite/shard |
+| Continuous single-client updates (copy) | 20,000 | 4 (1/shard) | 20,000 / 20,000 | 20,004 | 20,004 / 20,004 | 40,004 | 20,000 overwrites |
+| Concurrent multi-client (copy) | 20,000 | 4 (1/shard) | 20,000 / 20,000 | 40,008 | 40,008 / 40,008 | 60,008 | 8 accepted primary connections |
+| Retired-worker resume / arena reuse (arena) | 10,000 | 4 (1/shard) | 20,000 / 20,000 | 50,004 | 50,004 / 50,004 | 80,004 | stale 10,000/10,000; quarantine reclaims 50,000; `arena_reuses` 49,988 |
+| Backpressure / saturation (arena) | 10,000 | 4 (1/shard) | 10,000 / 10,000 | 640,000 | 650,000 / 650,000 | 20,004 | rejected 10,000/10,000; 64 in-flight max; 1 retiring slot; no worker restart during saturation |
+| Output-establishment failures (copy) | 10,000 | 4 (1/shard) | 10,000 / 20,000 | 10,004 | 10,004 / 10,004 | 20,004 | `spawn_refusals` 10,000/10,000; `output_failures` 10,000/10,000 |
+| Mixed adversarial (copy even / arena odd) | 10,000 | 8 (2/shard, 1,250/session) | 13,793 / 13,793 | 10,004 | 10,004 / 10,004 | 23,863 | stale 734/734; duplicates 1,602/1,602; accepted 1,552 = 8 primary + 1,544 intentional secondary |
+| **Total** | **100,000** | **32** | — | — | — | — | 0 unexpected reconnections; callbacks/releases once and legal; stale/duplicate/rejected matched expected |
+
+### Invariants and resource trends (maxima across shards)
+
+| Court | FD min/max | Post-warmup RSS span/growth (KiB) | Max snapshots | Max `reader_epoch_entries` | Max retiring | Arena free min/max (B) | Arena reclaims (quarantine/direct) | Arena reuses / allocations | Max `outbound_peak` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Static | 12/12 | 4/4 | 1 | 1 | 0 | 67,031,040 / 67,031,040 | 0 / 0 | 0 / 4 | 0 |
+| Continuous | 12/12 | 0/0 | 1 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 |
+| Multi-client | 15/15 | 0/0 | 2 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 |
+| Retired/arena | 12/12 | 12/12 | 1 | 4 | 2 | 90,112 / 245,760 | 50,000 / 0 | 49,988 / 50,004 | 0 |
+| Backpressure | 12/12 | 32/32 | 64 | 65 | 1 | 62,050,304 / 67,031,040 | 19,996 / 630,000 | 649,736 / 650,000 | 0 |
+| Output failures | 12/12 | 0/0 | 1 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 |
+| Mixed | 12/12 | 28/28 | 1 | 1 | 0 | 67,031,040 / 67,031,040 | 4,650 / 384 | 5,026 / 5,038 | 0 |
+
+- **Retired arena invariants:** `arena_bytes=323,584`; while the retired worker
+  lives, `arena_retiring_slots=2`, `snapshots=1` and
+  `arena_free_bytes=90,112 = 323,584 - 3*77,824` with
+  `reader_epoch_entries <= 4`; after the stale completion is rejected and the
+  worker is reaped, `arena_retiring_slots=0`, `arena_free_bytes=245,760 =
+  323,584 - 77,824` and `reader_epoch_entries <= 2`. Stale expected/observed
+  10,000/10,000; `arena_quarantine_reclaims=50,000`; `arena_reuses=49,988`.
+- **Backpressure invariants:** `arena_bytes=67,108,864` (64 MiB). At
+  saturation `snapshots=64`, `in_flight=64`, `pending_callbacks=64`,
+  `arena_retiring_slots=1` (after the first iteration), `reader_epoch_entries
+  <= 65`, and occupied slots = 64 live + 1 retiring = 65 = 5,058,560 B;
+  `arena_free_min=62,050,304 = 67,108,864 - 65*77,824`; after recovery
+  `arena_free_max=67,031,040 = 67,108,864 - 77,824`. No worker restart occurred
+  during saturation (`workers_spawned`/`restarts` matched only the planted
+  kills); `outbound_peak` observed 0 because 64 tiny arena messages fit the
+  socket buffer, while assertions still enforce `<= 64` and worker stability.
+- **Output-establishment invariants:** 10,000 recoveries, 10,000
+  `spawn_refusals` and 10,000 `output_failures`, 20,000 restarts
+  (two attempts per recovery), 10,000 successful spawns; the refused epoch
+  never spawned a worker and the next epoch established a fresh output
+  generation after the retained 25 ms second-attempt backoff.
+- **Mixed invariants:** copy/arena sessions are long-lived (8 total);
+  13,793 spawns/restarts, 734 stale rejections, 1,602 duplicate completions,
+  1,544 intentional secondary connects all matched expectations exactly; no
+  unexpected reconnections.
+
+### Latencies (component-wise worst across shards; p50/p95/p99/max)
+
+| Court | `detect_us` | `recover_us` | `kill_to_verified_ms` |
+|---|---|---|---|
+| Static | 0/0/0/0 | 392/460/512/816 | 0/0/0/1 |
+| Continuous | 0/0/0/0 | 416/481/538/1191 | 0/0/0/1 |
+| Multi-client | 0/0/0/0 | 451/526/583/1879 | 0/0/0/2 |
+| Retired/arena | 12051/12054/12058/12170 | 435/516/596/1246 | 14/15/15/18 |
+| Backpressure | 1114/1403/1481/2714 | 435/513/570/995 | 0/0/0/1 |
+| Output failures | 0/0/0/0 | 25587/25762/25843/26264 | 25/26/26/27 |
+| Mixed | 0/1108/1122/1233 | 450/1536/1586/1830 | 1/2/2/4 |
+
+`detect_us` includes deliberate barrier holds for planted faults; output-court
+recover includes the real 25 ms second-attempt backoff; `kill_to_verified_ms`
+has 2 ms polling granularity. These are lab measurements only.
+
+### Wall time and receipts
+
+| Shard | Receipt | Test wall (s) | Container wall (s) | Recoveries |
+|---|---|---:|---:|---|
+| 0 of 4 | `faults-extended-1798183895/faults-extended-shard-0-of-4.json` | 121.048 | 121 | 25,000/25,000 |
+| 1 of 4 | `faults-extended-1798184020/faults-extended-shard-1-of-4.json` | 120.967 | 122 | 25,000/25,000 |
+| 2 of 4 | `faults-extended-1798184146/faults-extended-shard-2-of-4.json` | 120.851 | 121 | 25,000/25,000 |
+| 3 of 4 | `faults-extended-1798184271/faults-extended-shard-3-of-4.json` | 120.746 | 121 | 25,000/25,000 |
+| **Total** | — | **483.612 (8m03.6s)** | — | **100,000/100,000** |
+
+### What this record proves
+
+1. **Extended recovery court passes 100,000/100,000** across seven courts and
+   four deterministic shards with exact per-court counters/deltas (zero
+   unexpected reconnections, callbacks/releases once and legal, stale/duplicate/
+   rejected matched expected). This is a separately invoked release court; the
+   routine suite still runs 74 tests plus 1 ignored extended target.
+2. **Corner fixes are covered:** historical arena reader epochs stay bounded
+   (`reader_epoch_entries <= 4` pressure, `<= 2` after reap, `<= 65` under
+   64-snapshot saturation); queued arena references pin slots at enqueue; one
+   `before_completion_duplicate` fault no longer replays on later frames
+   (`integration::one_shot_completion_fault_does_not_repeat_on_later_frames`);
+   output-establishment failures refuse spawn until a fresh generation is
+   established; `arm-output-fault` is test-only and production backoff is
+   unchanged.
+3. **Honest interpretation and gaps:** the result is still **software SHM
+   headless only**; it uses 32 long-lived sessions rather than 100,000 fresh
+   clients and does not prove all interleavings, GPU/DRM/KMS, physical
+   presentation, seat/lock or accelerated-path behavior. The output court
+   relies on the test-only `arm-output-fault` hook; saturation observed
+   `outbound_peak=0` because 64 tiny arena messages fit the socket buffer
+   (bounds are still asserted). Latencies/RSS are lab measurements; the
+   extended court is not part of routine `./lab/run test`. Bench remains PASS
+   8/8 with the pre-existing split CPU budget **FAIL** (arena +14.5% here vs
+   +17.5% at `de5b589` and +16.0% at the prior P7 run — ordinary run-to-run
+   variance; no material regression).
+
+## Record: de5b589 (arena reader-epoch pruning and enqueue-time arena pinning)
+
+- **Scope:** commit `de5b589` follows D20/D22 with two arena ownership fixes:
+  (1) `live_reader_epochs()` (current core epoch + live `worker.retired` epochs
+  + epochs referenced by queued outbound messages) and lazy
+  `prune_reader_epochs()` remove conclusively reaped historical reader epochs
+  from snapshot `sent_epochs` and `arena_retire.reader_epochs`, gated by
+  `reader_epochs_dirty`; (2) `WorkerStateEffect` is applied at enqueue/direct
+  send via `apply_worker_state_effect`/`complete_direct_send`, so queued
+  `PresentArena`/`HelloArena`/arena `Remove` pin `sent_epochs` and shadow ops
+  before socket transmission succeeds; `note_worker_send` only counts
+  `ipc_messages`/`ipc_fds_passed` on actual send, draining does not repeat
+  bookkeeping, queue clearing marks metadata dirty, and the direct path keeps
+  borrowed fds. Status adds `reader_epoch_entries`. No IPC/protocol change and
+  no new dependency; `copy` remains the default transport.
+- **Backend/scope:** bounded headless Docker lab, software SHM worker, one
+  fixed 320×240 headless output, 1×160×120 XRGB fixture, 76,800 snapshot bytes
+  per frame (77,824-byte page-rounded arena slot). Software SHM headless only —
+  no GPU/DRM/KMS or physical-presentation evidence.
+
+### Commands and results
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run fmt-fix` | **PASS** | Formatting applied, exit 0. | `lab/artifacts/fmt-fix-1798182401` |
+| `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798182401` |
+| `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798182402` |
+| `./lab/run test` | **PASS** | 73 tests passed, 0 failed: 36 lib unit, 8 `bench` (debug, 26.65 s), 1 `faults`, 8 `hostile`, 20 `integration`; total 34 s, memory peak 518,565,888 bytes, oom_kill=0. Includes new unit/integration reader-epoch tests. | `lab/artifacts/test-1798182406` |
+| `./lab/run faults` | **PASS** | 101 seeded recoveries on both transports. Copy: FD 12/12, RSS 5060→5064 KiB (+4 KiB post-warmup, 58 samples). Arena: FD 12/12, RSS 5220→5220 KiB (0 delta), zero per-frame fds, `arena_retiring_slots=0`, `reader_epoch_entries <= 2`. 1.78 s. | `lab/artifacts/faults-1798182445` |
+| `./lab/run bench` | **PASS (8 tests); split CPU budget FAIL** | Release, 8 tests; direct 19.59 µs/frame, monolithic 44.19, split copy 63.87 (+44.5%), mapped 80.50 (+82.2%), arena 51.94 (+17.5%, p50 45.7 vs 42.6); budget line `FAIL overhead_pct=17.5`. Arena `arena_allocations=5200`, `arena_retiring_slots=0`, `ipc_fds=0`. Versus prior P7 run arena 50.13 µs (+16.0%): ordinary run-to-run variance, no material regression. | `lab/artifacts/bench-1798182451` (prior run `bench-1798181558`) |
+
+### What this record proves
+
+1. **Reader-epoch metadata is bounded across recoveries:**
+   `reader_epoch_entries` retains only current, live-retired and queued epochs;
+   unit tests `reader_epoch_pruning_keeps_current_retired_and_queued_epochs` and
+   `queued_arena_message_pins_slot_until_drained_acked_or_reaped`,
+   integration `arena_persistent_snapshot_reader_epochs_stay_bounded_across_recoveries`
+   (24 recoveries, `reader_epoch_entries <= 2`, `snapshots=1`, retiring 0), and
+   the `tests/faults.rs` invariant (`reader_epoch_entries <= 2` on arena
+   recovery) cover the path.
+2. **Queued arena references pin slots before transmission:** enqueue-time
+   effects keep a queued message's slot/shadow reference alive until drain/ack
+   or reaping; actual-send counters are not double-counted on drain; clearing
+   the queue marks metadata dirty; direct sends still use borrowed fds.
+3. **Honest interpretation and gaps:** still software SHM headless only; the
+   `./lab/run faults`/`test` artifacts above are from the pre-extended-court
+   checkpoint (the later `667438e` record supersedes the suite count). The
+   split CPU budget remains **FAIL** (arena +17.5% at this run, +16.0% prior);
+   the observed +1.81 µs absolute / +1.5 percentage-point swing is run-to-run
+   variance, not a code regression. No GPU/DRM, physical presentation,
+   lock/input or accelerated-path claim is made.
 
 ## Record: f31ec0c + aa95d77 (damage-based composition P6, pipelined workload court and outbound backpressure P7)
 
