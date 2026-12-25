@@ -52,6 +52,7 @@ pub enum JournalKind {
     InputInjection,
     InputRejected,
     SeatLifecycle,
+    WmSceneTransaction,
 }
 
 impl JournalKind {
@@ -86,6 +87,7 @@ impl JournalKind {
             Self::InputInjection => "input_injection",
             Self::InputRejected => "input_rejected",
             Self::SeatLifecycle => "seat_lifecycle",
+            Self::WmSceneTransaction => "wm_scene_transaction",
         }
     }
 
@@ -118,6 +120,7 @@ impl JournalKind {
         Self::InputInjection,
         Self::InputRejected,
         Self::SeatLifecycle,
+        Self::WmSceneTransaction,
     ];
 }
 
@@ -172,6 +175,15 @@ pub enum InputOutcome {
     Ignored = 5,
     Rejected = 6,
     Consumed = 7,
+}
+
+/// Closed WM scene transaction outcomes (counts/metadata only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WmSceneOutcome {
+    Accepted = 1,
+    Deferred = 2,
+    Coalesced = 3,
 }
 
 /// Closed seat lifecycle event codes with counts only.
@@ -372,6 +384,10 @@ pub enum JournalEvent {
         event: SeatEventKind,
         count: u32,
     },
+    WmSceneTransaction {
+        outcome: WmSceneOutcome,
+        generation: u64,
+    },
 }
 
 impl JournalEvent {
@@ -475,6 +491,13 @@ impl JournalEvent {
             Self::SeatLifecycle { event, count } => (
                 JournalKind::SeatLifecycle,
                 [event as u64, u64::from(count), 0, 0],
+            ),
+            Self::WmSceneTransaction {
+                outcome,
+                generation,
+            } => (
+                JournalKind::WmSceneTransaction,
+                [outcome as u64, generation, 0, 0],
             ),
         }
     }

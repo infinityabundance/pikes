@@ -1501,6 +1501,11 @@ impl GuestWorker {
                 Message::HelloArena { .. } | Message::PresentArena { .. } => {
                     return Err("arena transport is unsupported by the guest worker".to_string());
                 }
+                Message::Scene { .. } | Message::SceneArena { .. } => {
+                    return Err(
+                        "scene transactions are unsupported by the guest worker".to_string()
+                    );
+                }
                 Message::Remove {
                     epoch,
                     seq,

@@ -649,6 +649,9 @@ impl GlesWorker {
                         return Ok(());
                     }
                 }
+                Message::Scene { .. } | Message::SceneArena { .. } => {
+                    return Err("scene transactions are unsupported by the GL worker".to_string());
+                }
                 Message::Remove {
                     epoch,
                     seq,

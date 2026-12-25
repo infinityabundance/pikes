@@ -13,18 +13,20 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{
-    expected_empty_output, expected_output, fixture_pixels, wait_until, FixtureClient, SessionProc,
-    FIXTURE_HEIGHT, FIXTURE_STRIDE, FIXTURE_WIDTH,
+    expected_empty_output, expected_output, expected_solid_scene, fixture_pixels, solid_pixels,
+    wait_until, FixtureClient, SessionProc, SolidLayer, FIXTURE_HEIGHT, FIXTURE_STRIDE,
+    FIXTURE_WIDTH,
 };
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_source,
     wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 const T: Duration = Duration::from_secs(10);
@@ -348,5 +350,502 @@ fn non_toplevel_surface_commit_is_not_presented_as_scene_layer() {
     queue.roundtrip(&mut state).expect("final roundtrip");
     assert!(state.released >= 2);
     assert!(state.callbacks >= 2);
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// Raw xdg-shell configure/ack state-machine fixture (never auto-acks).
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RawXdgState {
+    configure_serials: Vec<u32>,
+    released: u32,
+    callbacks: u32,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for RawXdgState {
+    fn event(
+        _state: &mut Self,
+        _registry: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for RawXdgState {
+    fn event(
+        state: &mut Self,
+        _buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            state.released = state.released.saturating_add(1);
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for RawXdgState {
+    fn event(
+        state: &mut Self,
+        _callback: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.callbacks = state.callbacks.saturating_add(1);
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for RawXdgState {
+    fn event(
+        _state: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for RawXdgState {
+    fn event(
+        state: &mut Self,
+        _xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // Deliberately do not ack: tests drive ack_configure explicitly.
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.configure_serials.push(serial);
+        }
+    }
+}
+
+delegate_noop!(RawXdgState: ignore wl_compositor::WlCompositor);
+delegate_noop!(RawXdgState: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(RawXdgState: ignore wl_surface::WlSurface);
+delegate_noop!(RawXdgState: ignore wl_shm::WlShm);
+delegate_noop!(RawXdgState: ignore wl_shm_pool::WlShmPool);
+
+struct RawXdgClient {
+    conn: Connection,
+    queue: EventQueue<RawXdgState>,
+    state: RawXdgState,
+    qh: QueueHandle<RawXdgState>,
+    compositor: wl_compositor::WlCompositor,
+    wm_base: xdg_wm_base::XdgWmBase,
+    shm: wl_shm::WlShm,
+    buffers: Vec<(File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer)>,
+}
+
+impl RawXdgClient {
+    fn connect(socket_path: &std::path::Path) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, queue) =
+            registry_queue_init::<RawXdgState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 4..=4, ())
+            .map_err(|e| format!("bind compositor: {e:?}"))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind shm: {e:?}"))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind wm_base: {e:?}"))?;
+        Ok(Self {
+            conn,
+            queue,
+            state: RawXdgState::default(),
+            qh,
+            compositor,
+            wm_base,
+            shm,
+            buffers: Vec::new(),
+        })
+    }
+
+    fn pump_until<F: FnMut(&RawXdgState) -> bool>(
+        &mut self,
+        mut pred: F,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if pred(&self.state) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout waiting for {what}"));
+            }
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 5_000_000,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+
+    fn pump_for(&mut self, duration: Duration) {
+        let _ = self.pump_until(|_| false, duration, "pump");
+    }
+
+    fn create_toplevel(
+        &mut self,
+    ) -> Result<
+        (
+            wl_surface::WlSurface,
+            xdg_surface::XdgSurface,
+            xdg_toplevel::XdgToplevel,
+            u32,
+        ),
+        String,
+    > {
+        let before = self.state.configure_serials.len();
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg_surface = self.wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let toplevel = xdg_surface.get_toplevel(&self.qh, ());
+        toplevel.set_title("pikes-raw-xdg".to_string());
+        toplevel.set_app_id("pikes.raw.xdg".to_string());
+        surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        self.pump_until(
+            |s| s.configure_serials.len() > before,
+            Duration::from_secs(5),
+            "initial xdg configure",
+        )?;
+        let serial = *self
+            .state
+            .configure_serials
+            .last()
+            .expect("configure serial recorded");
+        Ok((surface, xdg_surface, toplevel, serial))
+    }
+
+    fn ack(&mut self, xdg_surface: &xdg_surface::XdgSurface, serial: u32) -> Result<(), String> {
+        xdg_surface.ack_configure(serial);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn commit_buffer(
+        &mut self,
+        surface: &wl_surface::WlSurface,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let pixels = solid_pixels(color, width, height);
+        let size = pixels.len();
+        let fd = rustix::fs::memfd_create(
+            "pikes-raw-xdg-shm",
+            rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|e| format!("memfd: {e}"))?;
+        rustix::fs::ftruncate(&fd, size as u64).map_err(|e| format!("ftruncate: {e}"))?;
+        let file = File::from(fd);
+        file.write_all_at(&pixels, 0)
+            .map_err(|e| format!("write pixels: {e}"))?;
+        let pool = self
+            .shm
+            .create_pool(file.as_fd(), size as i32, &self.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Xrgb8888,
+            &self.qh,
+            (),
+        );
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, width as i32, height as i32);
+        let _callback = surface.frame(&self.qh, ());
+        surface.commit();
+        self.buffers.push((file, pool, buffer));
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn wait_protocol_error(&mut self, timeout: Duration) -> Option<(u32, String)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(err) = self.conn.protocol_error() {
+                return Some((err.code, err.object_interface.clone()));
+            }
+            let _ = self.queue.dispatch_pending(&mut self.state);
+            if let Some(err) = self.conn.protocol_error() {
+                return Some((err.code, err.object_interface.clone()));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(
+                fd,
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 5_000_000,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
+    }
+}
+
+const COL_X: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+const COL_Y: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+
+fn solid_full_output(color: [u8; 4], src_w: u32, src_h: u32) -> Vec<u8> {
+    expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w,
+        src_h,
+        color,
+    }])
+}
+
+#[test]
+fn unacked_initial_buffer_commit_raises_unconfigured_buffer() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut raw = RawXdgClient::connect(&sess.socket_path).expect("raw connect");
+    let (surface, _xdg, _toplevel, _serial) = raw.create_toplevel().expect("toplevel");
+    // The initial configure was delivered but deliberately not acknowledged.
+    raw.commit_buffer(&surface, COL_X, 160, 120)
+        .expect("commit buffer request");
+    let error = raw
+        .wait_protocol_error(T)
+        .expect("server must reject unacked initial buffer commit");
+    assert_eq!(error.0, 3, "xdg_surface.unconfigured_buffer code");
+    assert_eq!(error.1, "xdg_surface");
+    let status = sess.status();
+    assert_eq!(status["commits"], "0");
+    assert_eq!(status["snapshots"], "0");
+    assert_eq!(status["rejected_commits"], "0");
+    // Authority stays healthy for other clients.
+    let mut good = FixtureClient::connect(&sess.socket_path).expect("good client");
+    good.begin_frame(2).expect("good frame");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixels == expected_output(2))
+        },
+        T,
+        "good client frame after rejected client",
+    )
+    .expect("good client presented");
+    sess.quit();
+}
+
+#[test]
+fn ack_then_commit_accepted_and_invalid_serial_acks_rejected() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut raw = RawXdgClient::connect(&sess.socket_path).expect("raw connect");
+    let (surface, xdg_surface, _toplevel, s1) = raw.create_toplevel().expect("toplevel");
+    raw.ack(&xdg_surface, s1).expect("ack initial");
+    raw.commit_buffer(&surface, COL_X, 160, 120)
+        .expect("commit after ack");
+    let expected_x = solid_full_output(COL_X, 160, 120);
+    sess.wait_output_raw(1, &expected_x, T, "ack-then-commit presented");
+    let status = sess.status();
+    assert_eq!(status["commits"], "1");
+    assert_eq!(status["snapshots"], "1");
+    assert_eq!(status["rejected_commits"], "0");
+
+    // Mapping/tiling sends a second configure (tile size/active). It is left
+    // unacked while another buffer commit is made: later configures do not
+    // invalidate an unrelated buffer commit from an already-configured surface.
+    raw.pump_until(
+        |s| s.configure_serials.len() >= 2,
+        T,
+        "tiled configure after map",
+    )
+    .expect("second configure");
+    let s2 = *raw.state.configure_serials.last().unwrap();
+    assert!(s2 > s1, "configure serials must increase: {s1} then {s2}");
+    raw.commit_buffer(&surface, COL_Y, 160, 120)
+        .expect("commit with pending configure");
+    let expected_y = solid_full_output(COL_Y, 160, 120);
+    sess.wait_output_raw(
+        1,
+        &expected_y,
+        T,
+        "unacked-second-configure commit presented",
+    );
+    raw.pump_for(Duration::from_millis(30));
+    assert!(
+        raw.conn.protocol_error().is_none(),
+        "valid commit raised error"
+    );
+    assert_eq!(raw.state.released, 2, "both client buffers released");
+    assert!(raw.state.callbacks >= 1, "frame callback delivered");
+    assert_eq!(sess.status()["rejected_commits"], "0");
+    // The pending configure can still be acknowledged after that commit.
+    raw.ack(&xdg_surface, s2).expect("ack second configure");
+    raw.pump_for(Duration::from_millis(30));
+    assert!(raw.conn.protocol_error().is_none());
+
+    // Duplicate ack of an already-consumed serial is invalid_serial (4).
+    raw.ack(&xdg_surface, s2).expect("duplicate ack request");
+    let error = raw
+        .wait_protocol_error(T)
+        .expect("duplicate ack must raise invalid_serial");
+    assert_eq!(error.0, 4, "xdg_surface.invalid_serial code");
+    assert_eq!(error.1, "xdg_surface");
+
+    // Never-sent serial on a fresh surface is invalid_serial.
+    let mut raw2 = RawXdgClient::connect(&sess.socket_path).expect("raw2 connect");
+    let (_s2, xdg2, _t2, s1b) = raw2.create_toplevel().expect("toplevel2");
+    raw2.ack(&xdg2, s1b + 1000).expect("never-sent ack");
+    let error = raw2
+        .wait_protocol_error(T)
+        .expect("never-sent ack must raise invalid_serial");
+    assert_eq!(error.0, 4);
+    assert_eq!(error.1, "xdg_surface");
+
+    // Acking serial 0 before any configure was sent is invalid_serial.
+    let mut raw3 = RawXdgClient::connect(&sess.socket_path).expect("raw3 connect");
+    let surface3 = raw3.compositor.create_surface(&raw3.qh, ());
+    let xdg3 = raw3.wm_base.get_xdg_surface(&surface3, &raw3.qh, ());
+    let _toplevel3 = xdg3.get_toplevel(&raw3.qh, ());
+    raw3.ack(&xdg3, 0).expect("ack zero request");
+    let error = raw3
+        .wait_protocol_error(T)
+        .expect("ack 0 must raise invalid_serial");
+    assert_eq!(error.0, 4);
+    assert_eq!(error.1, "xdg_surface");
+    sess.quit();
+}
+
+#[test]
+fn multiple_configures_allow_older_ack_and_consume_prior_serials() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut raw = RawXdgClient::connect(&sess.socket_path).expect("raw connect");
+    let (surface, xdg_surface, _toplevel, s1) = raw.create_toplevel().expect("toplevel");
+    raw.ack(&xdg_surface, s1).expect("ack s1");
+    raw.commit_buffer(&surface, COL_X, 160, 120)
+        .expect("commit map");
+    let expected_x = solid_full_output(COL_X, 160, 120);
+    sess.wait_output_raw(1, &expected_x, T, "mapped");
+    raw.pump_until(|s| s.configure_serials.len() >= 2, T, "tiled configure s2")
+        .expect("s2 delivered");
+    let s2 = *raw.state.configure_serials.last().unwrap();
+    // A second client mapping causes a re-tile configure on the first client.
+    let mut second = common::WmFixtureClient::connect(&sess.socket_path, false).expect("second");
+    second
+        .commit_solid(COL_Y, 160, 120, T)
+        .expect("second commit");
+    raw.pump_until(|s| s.configure_serials.len() >= 3, T, "tiled configure s3")
+        .expect("s3 delivered");
+    let s3 = *raw.state.configure_serials.last().unwrap();
+    assert!(s1 < s2 && s2 < s3, "serials must increase: {s1},{s2},{s3}");
+    // Acking an older pending configure (s2) is valid and leaves s3 pending;
+    // acking the latest s3 then consumes both.
+    raw.ack(&xdg_surface, s2).expect("ack older s2");
+    raw.pump_for(Duration::from_millis(30));
+    assert!(
+        raw.conn.protocol_error().is_none(),
+        "acking an older still-pending configure must be valid"
+    );
+    raw.ack(&xdg_surface, s3).expect("ack latest s3");
+    raw.pump_for(Duration::from_millis(30));
+    assert!(raw.conn.protocol_error().is_none());
+    // The consumed older serial can no longer be acked.
+    raw.ack(&xdg_surface, s2).expect("stale ack request");
+    let error = raw
+        .wait_protocol_error(T)
+        .expect("stale ack must raise invalid_serial");
+    assert_eq!(error.0, 4);
+    assert_eq!(error.1, "xdg_surface");
+    sess.quit();
+}
+
+#[test]
+fn surface_destroyed_before_ack_is_cleaned_without_error() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut raw = RawXdgClient::connect(&sess.socket_path).expect("raw connect");
+    let (surface, xdg_surface, toplevel, _serial) = raw.create_toplevel().expect("toplevel");
+    // Destroy the role object, then xdg_surface and wl_surface without ever
+    // acknowledging the delivered initial configure.
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    raw.conn.flush().expect("flush destroy");
+    raw.pump_for(Duration::from_millis(40));
+    assert!(
+        raw.conn.protocol_error().is_none(),
+        "destroy before ack must not raise a protocol error"
+    );
+    let status = sess.status();
+    assert_eq!(status["commits"], "0");
+    assert_eq!(status["snapshots"], "0");
+    // The same connection can create a fresh role surface and complete the
+    // configure/ack/commit sequence normally.
+    let (surface2, xdg2, _t2, s2) = raw.create_toplevel().expect("fresh toplevel");
+    raw.ack(&xdg2, s2).expect("ack fresh");
+    raw.commit_buffer(&surface2, COL_X, 160, 120)
+        .expect("commit fresh");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixels == solid_full_output(COL_X, 160, 120))
+        },
+        T,
+        "fresh surface presented",
+    )
+    .expect("fresh surface output");
+    assert!(raw.conn.protocol_error().is_none());
+    assert_eq!(sess.status()["rejected_commits"], "0");
     sess.quit();
 }

@@ -71,10 +71,14 @@ tiling, focus and workspace management** (`./lab/run wm-court`,
 deterministic gapless non-overlapping column tiling, authority-owned `Alt+h/l`
 focus, `Alt+Shift+h/l` swap, `Alt+1/2/3` workspace-switch and
 `Alt+Shift+1/2/3` move-to-workspace shortcuts consumed before client dispatch,
-xdg_toplevel tile-size/`activated` configures, destination tile clipping
-metadata (IPC v2), and hidden-workspace snapshot retention that survives idle
-and active presentation-worker kills with unmodified `foot` terminals plus
-deterministic SHM clients. This is **minimal keyboard tiling/focus/workspaces
+xdg_toplevel tile-size/`activated` configures with xdg-shell configure/ack
+enforcement, destination tile clipping metadata (IPC v3 with atomic
+`Scene`/`SceneArena` transactions), atomic all-or-nothing layout/visibility/
+commit transactions under in-flight backpressure (one coalesced bounded target),
+hidden-animation isolation (no worker repaint/IPC for hidden-only commits), and
+hidden-workspace snapshot retention that survives idle and active
+presentation-worker kills with unmodified `foot` terminals plus deterministic
+SHM clients. This is **minimal keyboard tiling/focus/workspaces
 only and opt-in**: no floating layout, gaps setting, user keybinding config,
 full WM config, layer-shell/panel, lock/seat/login, physical GPU/input,
 multi-output or broad WM/Hyprland/Quickshell compatibility. There is still no
@@ -136,12 +140,14 @@ G4 is open. This is not a daily-driver compositor yet.
   extend the epoch, restore **byte-exact** pre-kill terminal pixels from the
   authority snapshot, and keep the terminal PID/connection id/focus unchanged;
   `a b c Return` → proof `abc`, then `d e Backspace Return` → `d` and
+  `buffer`, `d e Backspace Return` → `d` and
   `Shift+a Return` → `A` over the same connection. Default `./lab/run test`
-  includes 3 focused `app_protocol` tests without foot (data-device manager
-  v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard), 112
-  passed + 3 ignored in total; `app-court-1798223855` 2/2, FD 12/12, RSS delta
-  ≤4 KiB. One terminal only — no broad app compatibility, no clipboard
-  transfer, no popups/subsurface composition/CSD, no GPU/seat/lock.
+  includes 7 focused `app_protocol` tests without foot (data-device manager
+  v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard, and raw
+  xdg-shell configure/ack state-machine tests), 134 passed + 5 ignored in
+  total; `app-court` 2/2, FD 12/12, RSS delta ≤4 KiB. One terminal only — no
+  broad app compatibility, no clipboard transfer, no popups/subsurface
+  composition/CSD, no GPU/seat/lock.
 - **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
   `tests/wm.rs`, `tests/wm_court.rs`, opt-in `--wm`, `docs/contracts.md` §21,
   D41): pure renderer-free `src/core/wm.rs` (`#![deny(unsafe_code)]`) owns
@@ -152,13 +158,23 @@ G4 is open. This is not a daily-driver compositor yet.
   The authority sends tile-size + `activated` xdg_toplevel configures on the
   existing serial/ack path, tags layers with destination tile metadata so the
   software/GL worker clips `min(source,tile)` without snapshot copies, and
-  keeps non-current workspaces' layers/snapshots retained in core while
+  excludes non-current workspaces' layers/snapshots retained in core while
   excluding them from the worker scene, `Hello` restoration and input
-  hit-testing (hidden commits complete callbacks immediately). Bound shortcuts
-  (`Alt+h/l`, `Alt+Shift+h/l`, `Alt+1/2/3`, `Alt+Shift+1/2/3`) are consumed on
-  the authority input path before client dispatch; unbound keys keep the M1
-  physical/focus-gated semantics. `./lab/run test` includes 3 focused `wm`
-  tests (123 passed + 5 ignored total); `./lab/run wm-court` passes 2/2 with
+  hit-testing (hidden commits complete callbacks immediately and never wake the
+  worker, present frames or bump the scene generation). Layout/visibility/
+  workspace/focus/commit/remove changes are one atomic core transaction, one
+  generation, one `Scene`/`SceneArena` message and one composed frame; admission
+  backpressure (`MAX_IN_FLIGHT=64`/`MAX_PENDING_CALLBACKS=128`) defers the whole
+  transaction into a single coalesced pending target and retries when budget
+  frees without advancing WM/input/configures partially. The xdg-shell subset
+  enforces initial configure ack before buffer commit (`unconfigured_buffer`),
+  monotonic serial ack consumption (`invalid_serial` for zero/never-sent/
+  duplicate/stale), multiple pending configures and destroy-before-ack cleanup.
+  Bound shortcuts (`Alt+h/l`, `Alt+Shift+h/l`, `Alt+1/2/3`,
+  `Alt+Shift+1/2/3`) are consumed on the authority input path before client
+  dispatch; unbound keys keep the M1 physical/focus-gated semantics.
+  `./lab/run test` includes 7 focused `wm` tests and 7 `app_protocol` tests
+  (134 passed + 5 ignored total); `./lab/run wm-court` passes 2/2 with
   two real unmodified `foot` terminals tiled `160×240` (foot rounds its source
   to its cell grid, observed `156×234`), PTY proofs `ab`/`cd`, exact solid
   workspace/hidden-retention oracles, pointer tile hit-testing,
@@ -610,7 +626,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm tests (123 passed + 5 ignored; foot app court, WM court and extended court ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm tests (134 passed + 5 ignored; foot app court, WM court and extended court ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)

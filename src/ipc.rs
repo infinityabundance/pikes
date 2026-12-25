@@ -22,7 +22,7 @@ use crate::core::{
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 2;
+pub const IPC_VERSION: u16 = 3;
 pub const IPC_HEADER_LEN: usize = 64;
 const LAYER_RECORD_LEN: usize = 56;
 const ARENA_LAYER_RECORD_LEN: usize = 72;
@@ -36,6 +36,8 @@ pub const KIND_REMOVE: u16 = 3;
 pub const KIND_SHUTDOWN: u16 = 4;
 pub const KIND_HELLO_ARENA: u16 = 5;
 pub const KIND_PRESENT_ARENA: u16 = 6;
+pub const KIND_SCENE: u16 = 7;
+pub const KIND_SCENE_ARENA: u16 = 8;
 pub const KIND_READY: u16 = 10;
 pub const KIND_PRESENTED: u16 = 11;
 pub const KIND_ERROR: u16 = 12;
@@ -99,6 +101,19 @@ pub enum Message {
         offset: u64,
         len: u64,
     },
+    /// Complete ordered visible scene applied atomically by the worker; one
+    /// snapshot descriptor per layer.
+    Scene {
+        epoch: u64,
+        seq: u64,
+        layers: Vec<LayerMeta>,
+    },
+    /// Arena-transport complete ordered visible scene (zero descriptors).
+    SceneArena {
+        epoch: u64,
+        seq: u64,
+        layers: Vec<ArenaLayer>,
+    },
     Remove {
         epoch: u64,
         seq: u64,
@@ -127,9 +142,11 @@ pub enum Message {
 impl Message {
     pub fn expected_fds(&self) -> usize {
         match self {
-            Message::Hello { layers, .. } => layers.len(),
+            Message::Hello { layers, .. } | Message::Scene { layers, .. } => layers.len(),
             Message::Present { .. } => 1,
-            Message::HelloArena { .. } | Message::PresentArena { .. } => 0,
+            Message::HelloArena { .. }
+            | Message::PresentArena { .. }
+            | Message::SceneArena { .. } => 0,
             Message::Remove { .. }
             | Message::Shutdown { .. }
             | Message::Ready { .. }
@@ -146,6 +163,8 @@ impl Message {
             Message::Shutdown { .. } => KIND_SHUTDOWN,
             Message::HelloArena { .. } => KIND_HELLO_ARENA,
             Message::PresentArena { .. } => KIND_PRESENT_ARENA,
+            Message::Scene { .. } => KIND_SCENE,
+            Message::SceneArena { .. } => KIND_SCENE_ARENA,
             Message::Ready { .. } => KIND_READY,
             Message::Presented { .. } => KIND_PRESENTED,
             Message::Error { .. } => KIND_ERROR,
@@ -158,6 +177,8 @@ impl Message {
             | Message::Present { epoch, .. }
             | Message::HelloArena { epoch, .. }
             | Message::PresentArena { epoch, .. }
+            | Message::Scene { epoch, .. }
+            | Message::SceneArena { epoch, .. }
             | Message::Remove { epoch, .. }
             | Message::Shutdown { epoch }
             | Message::Ready { epoch }
@@ -389,6 +410,28 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             }
             (KIND_HELLO_ARENA, *epoch, *seq, layers.len() as u64, 0, 0, 0)
         }
+        Message::Scene { epoch, seq, layers } => {
+            if layers.len() > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            for layer in layers {
+                validate_layer_meta(layer)?;
+                encode_layer_meta(out, layer);
+            }
+            (KIND_SCENE, *epoch, *seq, layers.len() as u64, 0, 0, 0)
+        }
+        Message::SceneArena { epoch, seq, layers } => {
+            if layers.len() > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            for layer in layers {
+                validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
+                encode_layer_meta(out, &layer.meta);
+                put_u64(out, layer.offset);
+                put_u64(out, layer.len);
+            }
+            (KIND_SCENE_ARENA, *epoch, *seq, layers.len() as u64, 0, 0, 0)
+        }
         Message::PresentArena {
             epoch,
             seq,
@@ -595,6 +638,50 @@ pub fn decode_message(
                 return Err(IpcError::Protocol("trailing hello arena bytes"));
             }
             Message::HelloArena { epoch, seq, layers }
+        }
+        KIND_SCENE => {
+            if arg1 != 0 || arg2 != 0 || arg3 != 0 {
+                return Err(IpcError::Protocol("nonzero scene fields"));
+            }
+            let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
+            if count > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            if payload_len != count * LAYER_RECORD_LEN {
+                return Err(IpcError::Protocol("scene payload length"));
+            }
+            let mut layers = Vec::with_capacity(count);
+            for _ in 0..count {
+                layers.push(decode_layer_meta(&mut payload)?);
+            }
+            if payload.remaining() != 0 {
+                return Err(IpcError::Protocol("trailing scene bytes"));
+            }
+            Message::Scene { epoch, seq, layers }
+        }
+        KIND_SCENE_ARENA => {
+            if arg1 != 0 || arg2 != 0 || arg3 != 0 {
+                return Err(IpcError::Protocol("nonzero scene arena fields"));
+            }
+            let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
+            if count > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            if payload_len != count * ARENA_LAYER_RECORD_LEN {
+                return Err(IpcError::Protocol("scene arena payload length"));
+            }
+            let mut layers = Vec::with_capacity(count);
+            for _ in 0..count {
+                let meta = decode_layer_meta(&mut payload)?;
+                let offset = payload.u64()?;
+                let len = payload.u64()?;
+                validate_arena_slice(&meta, offset, len)?;
+                layers.push(ArenaLayer { meta, offset, len });
+            }
+            if payload.remaining() != 0 {
+                return Err(IpcError::Protocol("trailing scene arena bytes"));
+            }
+            Message::SceneArena { epoch, seq, layers }
         }
         KIND_PRESENT_ARENA => {
             if arg3 != 0 {
@@ -847,6 +934,51 @@ mod tests {
         let _ = &mut fd;
         let (decoded, _fds) = decode_message(&bytes, vec![fd]).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn scene_messages_roundtrip_and_validate() {
+        let scene = Message::Scene {
+            epoch: 5,
+            seq: 6,
+            layers: vec![meta()],
+        };
+        let bytes = encode_message(&scene).unwrap();
+        let fd =
+            rustix::fs::memfd_create("scene-test-fd", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let (decoded, fds) = decode_message(&bytes, vec![fd]).unwrap();
+        assert_eq!(fds.len(), 1);
+        assert_eq!(decoded, scene);
+        // Empty scenes carry zero descriptors and remain valid.
+        let empty = Message::Scene {
+            epoch: 5,
+            seq: 7,
+            layers: Vec::new(),
+        };
+        let bytes = encode_message(&empty).unwrap();
+        let (decoded, fds) = decode_message(&bytes, vec![]).unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(decoded, empty);
+        // Descriptor count mismatch is rejected.
+        let bytes = encode_message(&scene).unwrap();
+        assert!(matches!(
+            decode_message(&bytes, vec![]),
+            Err(IpcError::Protocol("descriptor count mismatch"))
+        ));
+        let pixel_len = u64::from(meta().width * meta().height * 4);
+        let arena = Message::SceneArena {
+            epoch: 5,
+            seq: 8,
+            layers: vec![ArenaLayer {
+                meta: meta(),
+                offset: ARENA_PAGE as u64,
+                len: pixel_len,
+            }],
+        };
+        let bytes = encode_message(&arena).unwrap();
+        let (decoded, fds) = decode_message(&bytes, vec![]).unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(decoded, arena);
     }
 
     #[test]

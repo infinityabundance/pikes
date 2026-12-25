@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::{
-    expected_empty_output, expected_solid_scene, parse_wm_layout, SessionProc, SolidLayer,
-    WmFixtureClient, WmLayoutEntry,
+    expected_empty_output, expected_solid_scene, parse_wm_layout, wait_until, SessionProc,
+    SolidLayer, SolidPipelinedClient, WmFixtureClient, WmLayoutEntry,
 };
 use rustix::process::Signal;
 
@@ -1077,6 +1077,1090 @@ fn wm_worker_kill_preserves_tiled_workspace_state_and_order() {
             rss_max.saturating_sub(rss_baseline) <= 32 * 1024,
             "RSS growth bound ({transport}): baseline={rss_baseline} max={rss_max}"
         );
+        sess.quit();
+    }
+}
+
+fn u64_status(status: &BTreeMap<String, String>, key: &str) -> u64 {
+    status
+        .get(key)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("missing/non-numeric status {key}: {status:?}"))
+}
+
+fn solid_full(color: [u8; 4], src_w: u32, src_h: u32) -> Vec<u8> {
+    expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w,
+        src_h,
+        color,
+    }])
+}
+
+#[test]
+fn wm_workspace_switch_under_in_flight_saturation_is_atomic_and_converges() {
+    const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+    const COL_C: [u8; 4] = [0x70, 0x80, 0x90, 0xFF];
+    const COL_D: [u8; 4] = [0xA0, 0xB0, 0xC0, 0xFF];
+    const KEY_3: u32 = 4;
+
+    for transport in ["copy", "arena"] {
+        let mut sess = SessionProc::launch_wm_with_transport_and_timing(5000, 3000, transport);
+        sess.wait_epoch_running(1, T);
+
+        let mut a =
+            SolidPipelinedClient::connect(&sess.socket_path, 160, 120, 8).expect("connect a");
+        let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+        a.submit_solid(COL_A).expect("a initial submit");
+        wait_until(
+            || {
+                let _ = a.pump(Duration::from_millis(2));
+                a.processed_callbacks() >= 1
+            },
+            T,
+            "a initial callback",
+        )
+        .expect("a initial presented");
+        wait_layout(&sess, |l| l.len() == 1 && l[0].visible, "a mapped");
+        b.commit_solid(COL_B, 160, 240, T).expect("b initial");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| {
+                l.len() == 2
+                    && l.iter().all(|entry| entry.visible && entry.tile_w == 160)
+                    && l[1].focused
+            },
+            "ws1 two columns",
+        );
+        let b_key = layout[1].key();
+        let ws1_expected = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 160,
+                src_h: 120,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 160,
+                src_h: 240,
+                color: COL_B,
+            },
+        ]);
+        wait_output(&sess, &ws1_expected, "ws1 initial oracle");
+
+        shortcut(&sess, MOD_ALT, KEY_2);
+        wait_layout(
+            &sess,
+            |l| l.len() == 2 && l.iter().all(|entry| !entry.visible),
+            "ws2 empty",
+        );
+        wait_output(&sess, &expected_empty_output(), "ws2 empty oracle");
+        let mut c = WmFixtureClient::connect(&sess.socket_path, false).expect("connect c");
+        let mut d = WmFixtureClient::connect(&sess.socket_path, false).expect("connect d");
+        c.commit_solid(COL_C, 320, 240, T).expect("c initial");
+        d.commit_solid(COL_D, 320, 240, T).expect("d initial");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| {
+                l.len() == 4
+                    && l[2].workspace == 2
+                    && l[3].workspace == 2
+                    && l.iter().filter(|e| e.visible).count() == 2
+                    && l[3].focused
+            },
+            "ws2 two columns",
+        );
+        let d_key = layout[3].key();
+        let ws2_expected = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_C,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_D,
+            },
+        ]);
+        wait_output(&sess, &ws2_expected, "ws2 initial oracle");
+        shortcut(&sess, MOD_ALT, KEY_1);
+        wait_layout(
+            &sess,
+            |l| l.len() == 4 && l[0].visible && l[1].visible && !l[2].visible && !l[3].visible,
+            "back to ws1",
+        );
+        wait_output(&sess, &ws1_expected, "ws1 before stall");
+        wait_quiet(&sess, "before stall quiet");
+
+        // Replace the idle worker with one paused on its first received scene.
+        sess.arm_fault("recv_pause");
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(2, T);
+        sess.wait_output_raw(2, &ws1_expected, T, "restored ws1 before saturate");
+        let restored = wait_quiet(&sess, "restored before saturate");
+        assert_eq!(restored["epoch"], "2");
+        assert_eq!(restored["workspace"], "1");
+        let worker_pid_stalled = restored["worker_pid"].clone();
+        let gen_before_sat = u64_status(&restored, "scene_generation");
+        let acked_before_sat = u64_status(&restored, "scene_acked_generation");
+        assert_eq!(gen_before_sat, acked_before_sat);
+        let focus_before = restored["wm_focus"].clone();
+        let keyboard_before = restored["keyboard_focus"].clone();
+        assert_eq!(focus_before, b_key);
+        assert_eq!(keyboard_before, b_key);
+        let rejected_before = u64_status(&restored, "rejected_commits");
+        let accepted_before = u64_status(&restored, "wm_tx_accepted");
+        let deferred_before = u64_status(&restored, "wm_tx_deferred");
+        let coalesced_before = u64_status(&restored, "wm_tx_coalesced");
+        let (hdr_before, _) = sess.read_output().expect("pre-saturation output");
+        let fd_baseline = sess.fd_count();
+        let rss_baseline = sess.rss_kib();
+        let mut fd_max = fd_baseline;
+        let mut rss_max = rss_baseline;
+        b.pump(Duration::from_millis(20)).expect("b baseline pump");
+        c.pump(Duration::from_millis(20)).expect("c baseline pump");
+        d.pump(Duration::from_millis(20)).expect("d baseline pump");
+        let b_conf_before = b.configure_count();
+        let c_conf_before = c.configure_count();
+        let d_conf_before = d.configure_count();
+
+        // Fill the 64-entry in-flight budget with visible scene transactions
+        // while the worker is stalled; excess commits are rejected atomically.
+        let attempts = 80usize;
+        let a_submitted_before = a.submitted_frames();
+        let a_released_before = a.release_total();
+        let mut submitted = 0usize;
+        let deadline = std::time::Instant::now() + T;
+        let mut marker_seen = false;
+        while submitted < attempts {
+            a.dispatch_pending_and_absorb().expect("saturation absorb");
+            while a.has_free_buffer() && submitted < attempts {
+                a.submit_solid(COL_A).expect("saturation submit");
+                submitted += 1;
+                if submitted == 1 && !marker_seen {
+                    let marker = sess.wait_fault_marker(T);
+                    assert!(marker.exists(), "recv_pause marker missing");
+                    marker_seen = true;
+                }
+            }
+            if submitted < attempts {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timeout submitting saturation frames at {submitted}"
+                );
+                a.pump(Duration::from_millis(2)).expect("pump saturation");
+            }
+        }
+        let deadline = std::time::Instant::now() + T;
+        let saturated = loop {
+            a.dispatch_pending_and_absorb()
+                .expect("saturation absorb drain");
+            let st = sess.status();
+            let released = a.release_total().saturating_sub(a_released_before);
+            let rejected = u64_status(&st, "rejected_commits").saturating_sub(rejected_before);
+            if released == attempts as u64
+                && rejected == (attempts - 64) as u64
+                && st["in_flight"] == "64"
+                && st["pending_callbacks"] == "64"
+            {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout saturation state: st={st:?} released={released}"
+            );
+            a.pump(Duration::from_millis(5))
+                .expect("pump saturation drain");
+        };
+        assert_eq!(a.submitted_frames() - a_submitted_before, attempts as u64);
+        assert_eq!(saturated["workers_spawned"], "2");
+        assert_eq!(saturated["worker_pid"], worker_pid_stalled);
+        assert_eq!(saturated["epoch"], "2");
+        let gen_saturated = u64_status(&saturated, "scene_generation");
+        assert_eq!(gen_saturated, gen_before_sat + 64);
+        assert_eq!(
+            u64_status(&saturated, "scene_acked_generation"),
+            acked_before_sat
+        );
+        let accepted_saturated = u64_status(&saturated, "wm_tx_accepted");
+        assert_eq!(accepted_saturated, accepted_before + 64);
+        let (hdr_saturated, _) = sess.read_output().expect("saturated output");
+        assert_eq!(
+            hdr_saturated.seq, hdr_before.seq,
+            "stalled worker must not publish saturation frames"
+        );
+        assert_eq!(saturated["wm_focus"], focus_before);
+        assert_eq!(saturated["keyboard_focus"], keyboard_before);
+
+        // While saturated, a swap (geometry/order/focus/configure change) and
+        // two workspace switches are all rejected atomically and coalesced into
+        // one pending desired target. Accepted WM state, scene generation,
+        // input routing, configures and output stay untouched.
+        shortcut(&sess, MOD_ALT_SHIFT, KEY_H);
+        let st1 = sess.status();
+        assert_eq!(st1["wm_tx_pending"], "1");
+        assert_eq!(st1["workspace"], "1");
+        assert_eq!(st1["wm_focus"], focus_before);
+        assert_eq!(st1["keyboard_focus"], keyboard_before);
+        assert_eq!(u64_status(&st1, "scene_generation"), gen_saturated);
+        assert_eq!(u64_status(&st1, "wm_tx_deferred"), deferred_before + 1);
+        assert_eq!(u64_status(&st1, "wm_tx_coalesced"), coalesced_before);
+        assert_eq!(u64_status(&st1, "wm_tx_accepted"), accepted_saturated);
+
+        shortcut(&sess, MOD_ALT, KEY_3);
+        let st2 = sess.status();
+        assert_eq!(st2["wm_tx_pending"], "1");
+        assert_eq!(st2["workspace"], "1");
+        assert_eq!(st2["wm_focus"], focus_before);
+        assert_eq!(st2["keyboard_focus"], keyboard_before);
+        assert_eq!(u64_status(&st2, "scene_generation"), gen_saturated);
+        assert_eq!(u64_status(&st2, "wm_tx_deferred"), deferred_before + 2);
+        assert_eq!(u64_status(&st2, "wm_tx_coalesced"), coalesced_before + 1);
+
+        shortcut(&sess, MOD_ALT, KEY_2);
+        let st3 = sess.status();
+        assert_eq!(st3["wm_tx_pending"], "1");
+        assert_eq!(st3["workspace"], "1");
+        assert_eq!(st3["wm_focus"], focus_before);
+        assert_eq!(st3["keyboard_focus"], keyboard_before);
+        assert_eq!(u64_status(&st3, "scene_generation"), gen_saturated);
+        assert_eq!(u64_status(&st3, "wm_tx_deferred"), deferred_before + 3);
+        assert_eq!(u64_status(&st3, "wm_tx_coalesced"), coalesced_before + 2);
+        b.pump(Duration::from_millis(30)).expect("b pump pending");
+        c.pump(Duration::from_millis(30)).expect("c pump pending");
+        d.pump(Duration::from_millis(30)).expect("d pump pending");
+        assert_eq!(
+            b.configure_count(),
+            b_conf_before,
+            "b configure advanced while rejected"
+        );
+        assert_eq!(
+            c.configure_count(),
+            c_conf_before,
+            "c configure advanced while rejected"
+        );
+        assert_eq!(
+            d.configure_count(),
+            d_conf_before,
+            "d configure advanced while rejected"
+        );
+        let (hdr_pending, _) = sess.read_output().expect("pending output");
+        assert_eq!(hdr_pending.seq, hdr_before.seq);
+
+        // Resume the worker. All 64 queued scenes (ws1 only) drain, then the
+        // coalesced pending ws2 transaction is sent once and acknowledged.
+        sess.release_fault();
+        let mut last_seq = hdr_before.seq;
+        let mut observed_frames = 0u64;
+        let mut saw_ws2 = false;
+        let deadline = std::time::Instant::now() + T;
+        let final_status = loop {
+            let st = sess.status();
+            if let Some((hdr, pixels)) = sess.read_output() {
+                if hdr.epoch >= 2 && hdr.seq > last_seq {
+                    assert!(
+                        pixels == ws1_expected || pixels == ws2_expected,
+                        "mixed-workspace frame observed at seq {} ({transport})",
+                        hdr.seq
+                    );
+                    if pixels == ws2_expected {
+                        saw_ws2 = true;
+                    }
+                    observed_frames += 1;
+                    last_seq = hdr.seq;
+                }
+            }
+            let drained = st["phase"] == "running"
+                && st["restoring"] == "0"
+                && st["in_flight"] == "0"
+                && st["pending_callbacks"] == "0"
+                && st["wm_tx_pending"] == "0"
+                && st["scene_pending"] == "0"
+                && st["scene_generation"] == st["scene_acked_generation"]
+                && st["workspace"] == "2";
+            if drained && saw_ws2 {
+                if let Some((_, pixels)) = sess.read_output() {
+                    if pixels == ws2_expected {
+                        break st;
+                    }
+                }
+            }
+            fd_max = fd_max.max(sess.fd_count());
+            rss_max = rss_max.max(sess.rss_kib());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout convergence after saturation ({transport}): st={st:?} frames={observed_frames}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let (final_hdr, final_pixels) = sess.read_output().expect("final output");
+        assert_eq!(final_pixels, ws2_expected);
+        assert_eq!(
+            final_hdr.seq,
+            hdr_before.seq + 64 + 1,
+            "expected one atomic composed frame per accepted transaction ({transport})"
+        );
+        assert!(observed_frames >= 1);
+        assert_eq!(final_status["workspace"], "2");
+        assert_eq!(final_status["wm_focus"], d_key);
+        assert_eq!(final_status["keyboard_focus"], d_key);
+        assert_eq!(final_status["wm_visible"], "2");
+        assert_eq!(final_status["wm_tx_pending"], "0");
+        assert_eq!(final_status["scene_pending"], "0");
+        assert!(u64_status(&final_status, "wm_tx_deferred") >= deferred_before + 3);
+        assert!(u64_status(&final_status, "wm_tx_coalesced") >= coalesced_before + 2);
+        assert!(u64_status(&final_status, "wm_tx_accepted") > accepted_saturated);
+        assert_eq!(final_status["stale_rejected"], "0");
+        assert_eq!(final_status["duplicates_ignored"], "0");
+        assert_eq!(final_status["pending_removes"], "0");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| {
+                l.len() == 4
+                    && l.iter().filter(|e| e.visible).count() == 2
+                    && l[2].tile_w == 160
+                    && l[3].tile_w == 160
+                    && l[3].focused
+            },
+            "final ws2 layout",
+        );
+        assert!(layout[2].visible && layout[3].visible);
+        assert_eq!(layout[2].configured_w, 160);
+        assert_eq!(layout[3].configured_w, 160);
+        assert!(layout[3].configured_active);
+        // All accepted callbacks completed exactly once and every client buffer
+        // was released.
+        wait_until(
+            || {
+                let _ = a.pump(Duration::from_millis(2));
+                a.processed_callbacks() == a.submitted_frames() as usize
+                    && a.release_total() == a.submitted_frames()
+            },
+            T,
+            "saturation client callbacks and releases",
+        )
+        .expect("all saturation callbacks/releases complete");
+        assert_eq!(a.pending_callbacks(), 0);
+        b.pump(Duration::from_millis(20)).expect("b final pump");
+        c.pump(Duration::from_millis(20)).expect("c final pump");
+        d.pump(Duration::from_millis(20)).expect("d final pump");
+        wait_quiet(&sess, "final quiet");
+        fd_max = fd_max.max(sess.fd_count());
+        rss_max = rss_max.max(sess.rss_kib());
+        let fd_final = sess.fd_count();
+        assert!(
+            fd_final <= fd_baseline + 16,
+            "FD growth bound after convergence ({transport}): baseline={fd_baseline} final={fd_final}"
+        );
+        assert!(
+            fd_max <= fd_baseline + 128 + 16,
+            "peak FD bound under saturation ({transport}): baseline={fd_baseline} max={fd_max}"
+        );
+        assert!(
+            rss_max.saturating_sub(rss_baseline) <= 32 * 1024,
+            "RSS growth bound ({transport}): baseline={rss_baseline} max={rss_max}"
+        );
+        eprintln!(
+            "wm_saturation transport={transport} attempts={attempts} accepted_commits=64 rejected_commits={} deferred_delta={} coalesced_delta={} frames_observed={observed_frames} final_seq_delta={} fd_peak_delta={} fd_final_delta={} rss_peak_delta_kib={}",
+            u64_status(&final_status, "rejected_commits").saturating_sub(rejected_before),
+            u64_status(&final_status, "wm_tx_deferred").saturating_sub(deferred_before),
+            u64_status(&final_status, "wm_tx_coalesced").saturating_sub(coalesced_before),
+            final_hdr.seq.saturating_sub(hdr_before.seq),
+            fd_max.saturating_sub(fd_baseline),
+            fd_final.saturating_sub(fd_baseline),
+            rss_max.saturating_sub(rss_baseline),
+        );
+        sess.quit();
+    }
+}
+
+#[test]
+fn wm_repeated_switching_during_restoration_coalesces_to_one_atomic_frame() {
+    const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+    const COL_C: [u8; 4] = [0x70, 0x80, 0x90, 0xFF];
+    const COL_D: [u8; 4] = [0xA0, 0xB0, 0xC0, 0xFF];
+    const KEY_3: u32 = 4;
+
+    for transport in ["copy", "arena"] {
+        let mut sess = SessionProc::launch_wm_with_transport_and_timing(5000, 3000, transport);
+        sess.wait_epoch_running(1, T);
+        let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+        let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+        a.commit_solid(COL_A, 320, 240, T).expect("a initial");
+        b.commit_solid(COL_B, 320, 240, T).expect("b initial");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160) && l[1].focused,
+            "ws1 two columns",
+        );
+        let b_key = layout[1].key();
+        let ws1_expected = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_B,
+            },
+        ]);
+        wait_output(&sess, &ws1_expected, "ws1 initial oracle");
+
+        shortcut(&sess, MOD_ALT, KEY_2);
+        wait_layout(
+            &sess,
+            |l| l.len() == 2 && l.iter().all(|e| !e.visible),
+            "ws2 empty",
+        );
+        let mut c = WmFixtureClient::connect(&sess.socket_path, false).expect("connect c");
+        let mut d = WmFixtureClient::connect(&sess.socket_path, false).expect("connect d");
+        c.commit_solid(COL_C, 320, 240, T).expect("c initial");
+        d.commit_solid(COL_D, 320, 240, T).expect("d initial");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| l.len() == 4 && l.iter().filter(|e| e.visible).count() == 2 && l[3].focused,
+            "ws2 two columns",
+        );
+        let d_key = layout[3].key();
+        let ws2_expected = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_C,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_D,
+            },
+        ]);
+        wait_output(&sess, &ws2_expected, "ws2 initial oracle");
+        shortcut(&sess, MOD_ALT, KEY_1);
+        wait_layout(
+            &sess,
+            |l| l.iter().filter(|e| e.visible).count() == 2 && l[0].visible && l[1].visible,
+            "back to ws1",
+        );
+        wait_output(&sess, &ws1_expected, "ws1 before restore");
+        wait_quiet(&sess, "before restore quiet");
+        let accepted_before = u64_status(&sess.status(), "wm_tx_accepted");
+        let fd_baseline = sess.fd_count();
+        let rss_baseline = sess.rss_kib();
+        let mut fd_max = fd_baseline;
+        let mut rss_max = rss_baseline;
+
+        sess.arm_fault("restore_pause");
+        sess.kill_worker(Signal::KILL);
+        let marker = sess.wait_fault_marker(T);
+        assert!(marker.exists(), "restore_pause marker missing");
+        let paused = sess.wait_status(
+            |s| {
+                s.get("phase").is_some_and(|v| v == "recovering")
+                    && s.get("restoring").is_some_and(|v| v == "1")
+                    && s.get("epoch") == Some(&"2".to_string())
+            },
+            T,
+            "restore paused",
+        );
+        let (restored_hdr, restored_pixels) = sess.read_output().expect("paused restored output");
+        assert_eq!(restored_hdr.epoch, 2);
+        assert_eq!(restored_pixels, ws1_expected);
+        let gen_captured = u64_status(&paused, "scene_generation");
+
+        for key in [KEY_2, KEY_1, KEY_2, KEY_1, KEY_2, KEY_3, KEY_2] {
+            shortcut(&sess, MOD_ALT, key);
+        }
+        let pending = sess.status();
+        assert_eq!(pending["phase"], "recovering");
+        assert_eq!(pending["restoring"], "1");
+        assert_eq!(pending["workspace"], "2");
+        assert_eq!(pending["scene_pending"], "1");
+        assert_eq!(pending["wm_tx_pending"], "0");
+        assert_eq!(pending["wm_focus"], d_key);
+        assert_eq!(pending["keyboard_focus"], d_key);
+        assert_eq!(u64_status(&pending, "scene_generation"), gen_captured + 7);
+        assert!(u64_status(&pending, "scene_coalesced") >= 6);
+        assert!(u64_status(&pending, "pending_scene_callbacks") == 0);
+        assert_eq!(u64_status(&pending, "wm_tx_accepted"), accepted_before + 7);
+        let (still_restored_hdr, still_restored_pixels) =
+            sess.read_output().expect("still paused restored output");
+        assert_eq!(still_restored_hdr.seq, restored_hdr.seq);
+        assert_eq!(still_restored_pixels, ws1_expected);
+
+        sess.release_fault();
+        let final_status = wait_status_and_output(
+            &sess,
+            T,
+            &[ws1_expected.clone(), ws2_expected.clone()],
+            |st| {
+                st["phase"] == "running"
+                    && st["restoring"] == "0"
+                    && st["in_flight"] == "0"
+                    && st["pending_callbacks"] == "0"
+                    && st["scene_pending"] == "0"
+                    && st["wm_tx_pending"] == "0"
+                    && st["workspace"] == "2"
+                    && st["scene_generation"] == st["scene_acked_generation"]
+            },
+            &ws2_expected,
+            "restoration repeated switching convergence",
+        );
+        let (final_hdr, final_pixels) = sess.read_output().expect("final restored switch output");
+        assert_eq!(final_pixels, ws2_expected);
+        assert_eq!(
+            final_hdr.seq,
+            restored_hdr.seq + 1,
+            "repeated switches during restoration compose one final scene frame ({transport})"
+        );
+        assert_eq!(final_status["wm_focus"], d_key);
+        assert_eq!(final_status["keyboard_focus"], d_key);
+        assert_eq!(final_status["wm_visible"], "2");
+        assert_eq!(final_status["stale_rejected"], "0");
+        assert_eq!(final_status["duplicates_ignored"], "0");
+        assert_eq!(final_status["rejected_commits"], "0");
+        assert_eq!(final_status["pending_removes"], "0");
+        wait_layout(
+            &sess,
+            |l| {
+                l.len() == 4
+                    && l.iter().filter(|e| e.visible).count() == 2
+                    && l[2].configured_w == 160
+                    && l[3].configured_active
+            },
+            "final ws2 layout after restore switches",
+        );
+        fd_max = fd_max.max(sess.fd_count());
+        rss_max = rss_max.max(sess.rss_kib());
+
+        // Hidden ws1 retained contents restore exactly after recovery.
+        shortcut(&sess, MOD_ALT, KEY_1);
+        wait_layout(
+            &sess,
+            |l| l.iter().filter(|e| e.visible).count() == 2 && l[1].focused,
+            "ws1 restored after recovery",
+        );
+        wait_output(&sess, &ws1_expected, "ws1 retained after restore switches");
+        let st_back = wait_quiet(&sess, "ws1 quiet after restore switches");
+        assert_eq!(st_back["workspace"], "1");
+        assert_eq!(st_back["wm_focus"], b_key);
+        assert_eq!(st_back["keyboard_focus"], b_key);
+        assert_eq!(st_back["stale_rejected"], "0");
+        assert_eq!(st_back["duplicates_ignored"], "0");
+        fd_max = fd_max.max(sess.fd_count());
+        rss_max = rss_max.max(sess.rss_kib());
+        assert!(
+            fd_max <= fd_baseline + 16,
+            "FD growth bound ({transport}): baseline={fd_baseline} max={fd_max}"
+        );
+        assert!(
+            rss_max.saturating_sub(rss_baseline) <= 32 * 1024,
+            "RSS growth bound ({transport}): baseline={rss_baseline} max={rss_max}"
+        );
+        sess.quit();
+    }
+}
+
+fn wait_status_and_output<F: FnMut(&BTreeMap<String, String>) -> bool>(
+    sess: &SessionProc,
+    timeout: Duration,
+    allowed_frames: &[Vec<u8>],
+    mut pred: F,
+    final_expected: &[u8],
+    what: &str,
+) -> BTreeMap<String, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last_seq: Option<u64> = None;
+    loop {
+        let st = sess.status();
+        if let Some((hdr, pixels)) = sess.read_output() {
+            if last_seq != Some(hdr.seq) {
+                assert!(
+                    allowed_frames.iter().any(|frame| frame == &pixels),
+                    "unexpected mixed-workspace frame at seq {} during {what}",
+                    hdr.seq
+                );
+                last_seq = Some(hdr.seq);
+            }
+        }
+        if pred(&st) {
+            if let Some((_, pixels)) = sess.read_output() {
+                if pixels == final_expected {
+                    return st;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout waiting for {what}; last status: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn wm_disconnect_during_restoration_transition_retires_legally_and_converges() {
+    const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+    const COL_C: [u8; 4] = [0x70, 0x80, 0x90, 0xFF];
+    const COL_D: [u8; 4] = [0xA0, 0xB0, 0xC0, 0xFF];
+
+    for transport in ["copy", "arena"] {
+        let mut sess = SessionProc::launch_wm_with_transport_and_timing(5000, 3000, transport);
+        sess.wait_epoch_running(1, T);
+        let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+        let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+        a.commit_solid(COL_A, 320, 240, T).expect("a initial");
+        b.commit_solid(COL_B, 320, 240, T).expect("b initial");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| l.len() == 2 && l.iter().all(|e| e.visible) && l[1].focused,
+            "ws1 a+b",
+        );
+        let b_key = layout[1].key();
+        let ws1_expected = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_B,
+            },
+        ]);
+        wait_output(&sess, &ws1_expected, "ws1 initial oracle");
+
+        shortcut(&sess, MOD_ALT, KEY_2);
+        wait_layout(
+            &sess,
+            |l| l.len() == 2 && l.iter().all(|e| !e.visible),
+            "ws2 empty",
+        );
+        let mut c = WmFixtureClient::connect(&sess.socket_path, false).expect("connect c");
+        let mut d = WmFixtureClient::connect(&sess.socket_path, false).expect("connect d");
+        c.commit_solid(COL_C, 320, 240, T).expect("c initial");
+        d.commit_solid(COL_D, 320, 240, T).expect("d initial");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| l.len() == 4 && l.iter().filter(|e| e.visible).count() == 2 && l[3].focused,
+            "ws2 c+d",
+        );
+        let c_key = layout[2].key();
+        let d_key = layout[3].key();
+        shortcut(&sess, MOD_ALT, KEY_1);
+        wait_output(&sess, &ws1_expected, "ws1 before restore");
+        wait_quiet(&sess, "before restore quiet");
+        let fd_baseline = sess.fd_count();
+        let rss_baseline = sess.rss_kib();
+        let mut fd_max = fd_baseline;
+        let mut rss_max = rss_baseline;
+        let accepted_conns_before = u64_status(&sess.status(), "accepted_connections");
+
+        sess.arm_fault("restore_pause");
+        sess.kill_worker(Signal::KILL);
+        let marker = sess.wait_fault_marker(T);
+        assert!(marker.exists(), "restore_pause marker missing");
+        sess.wait_status(
+            |s| {
+                s.get("phase").is_some_and(|v| v == "recovering")
+                    && s.get("restoring").is_some_and(|v| v == "1")
+            },
+            T,
+            "restore paused",
+        );
+        let (restored_hdr, restored_pixels) = sess.read_output().expect("paused restored output");
+        assert_eq!(restored_pixels, ws1_expected);
+        let gen_before = u64_status(&sess.status(), "scene_generation");
+
+        // Switch to ws2 while the Hello restoration is in flight (accepted into
+        // the single coalesced pending scene), then disconnect the ws2 and ws1
+        // clients mid-transition.
+        shortcut(&sess, MOD_ALT, KEY_2);
+        let st_sw = sess.status();
+        assert_eq!(st_sw["workspace"], "2");
+        assert_eq!(st_sw["scene_pending"], "1");
+        assert_eq!(st_sw["wm_tx_pending"], "0");
+        assert_eq!(st_sw["keyboard_focus"], d_key);
+        assert_eq!(u64_status(&st_sw, "scene_generation"), gen_before + 1);
+        let coalesced_before = u64_status(&st_sw, "scene_coalesced");
+
+        drop(c);
+        let st_c = sess.wait_status(
+            |s| {
+                s.get("wm_windows") == Some(&"3".to_string())
+                    && s.get("wm_visible") == Some(&"1".to_string())
+                    && s.get("scene_pending") == Some(&"1".to_string())
+            },
+            T,
+            "ws2 c disconnect during restore",
+        );
+        let layout = parse_wm_layout(&st_c).expect("layout after c disconnect");
+        assert!(!layout.iter().any(|entry| entry.key() == c_key));
+        let gen_after_c = u64_status(&st_c, "scene_generation");
+        assert_eq!(gen_after_c, gen_before + 2);
+        assert!(u64_status(&st_c, "scene_coalesced") > coalesced_before);
+        // D is now the only ws2 window and receives the full-tile configure.
+        d.wait_toplevel_configure(320, 240, true, T)
+            .expect("d full-tile configure after c disconnect");
+
+        drop(a);
+        let st_a = sess.wait_status(
+            |s| {
+                s.get("wm_windows") == Some(&"2".to_string())
+                    && s.get("active_connections") == Some(&"2".to_string())
+                    && s.get("scene_pending") == Some(&"1".to_string())
+            },
+            T,
+            "ws1 hidden a disconnect during restore",
+        );
+        // Hidden removal changes retained state without a new scene generation
+        // or pending-scene replacement.
+        assert_eq!(u64_status(&st_a, "scene_generation"), gen_after_c);
+        // A hidden-workspace commit from B during the transition completes its
+        // callback/release with no scene generation change and no worker op.
+        b.commit_solid(COL_B, 320, 240, T)
+            .expect("hidden b commit during restore transition");
+        let st_after_b = sess.status();
+        assert_eq!(u64_status(&st_after_b, "scene_generation"), gen_after_c);
+        assert_eq!(st_after_b["scene_pending"], "1");
+        assert_eq!(st_after_b["restoring"], "1");
+        assert_eq!(st_after_b["workspace"], "2");
+        assert_eq!(st_after_b["keyboard_focus"], d_key);
+        assert_eq!(st_after_b["in_flight"], "0");
+        assert_eq!(st_after_b["pending_callbacks"], "0");
+        assert_eq!(
+            sess.read_output().expect("paused output").0.seq,
+            restored_hdr.seq
+        );
+
+        sess.release_fault();
+        let ws2_d = solid_full(COL_D, 320, 240);
+        let final_status = wait_status_and_output(
+            &sess,
+            T,
+            &[ws1_expected.clone(), ws2_d.clone()],
+            |st| {
+                st["phase"] == "running"
+                    && st["restoring"] == "0"
+                    && st["in_flight"] == "0"
+                    && st["pending_callbacks"] == "0"
+                    && st["scene_pending"] == "0"
+                    && st["wm_tx_pending"] == "0"
+                    && st["workspace"] == "2"
+                    && st["scene_generation"] == st["scene_acked_generation"]
+            },
+            &ws2_d,
+            "disconnect transition convergence",
+        );
+        let (final_hdr, final_pixels) = sess.read_output().expect("final disconnect transition");
+        assert_eq!(final_pixels, ws2_d);
+        assert_eq!(
+            final_hdr.seq,
+            restored_hdr.seq + 1,
+            "coalesced remove/switch transition composes one final frame ({transport})"
+        );
+        assert_eq!(final_status["wm_windows"], "2");
+        assert_eq!(final_status["wm_visible"], "1");
+        assert_eq!(final_status["wm_focus"], d_key);
+        assert_eq!(final_status["keyboard_focus"], d_key);
+        assert_eq!(
+            u64_status(&final_status, "accepted_connections"),
+            accepted_conns_before
+        );
+        assert_eq!(final_status["active_connections"], "2");
+        assert_eq!(final_status["stale_rejected"], "0");
+        assert_eq!(final_status["duplicates_ignored"], "0");
+        assert_eq!(final_status["rejected_commits"], "0");
+        assert_eq!(final_status["pending_removes"], "0");
+        wait_layout(
+            &sess,
+            |l| {
+                l.len() == 2
+                    && l.iter().filter(|e| e.visible).count() == 1
+                    && l.iter()
+                        .any(|e| e.key() == d_key && e.tile_w == 320 && e.focused)
+            },
+            "final layout after disconnects",
+        );
+        fd_max = fd_max.max(sess.fd_count());
+        rss_max = rss_max.max(sess.rss_kib());
+
+        // Hidden ws1 now contains only B; switching back restores it exactly.
+        shortcut(&sess, MOD_ALT, KEY_1);
+        wait_layout(
+            &sess,
+            |l| {
+                l.len() == 2
+                    && l.iter().filter(|e| e.visible).count() == 1
+                    && l[0].visible
+                    && l[0].focused
+            },
+            "ws1 b only",
+        );
+        wait_output(&sess, &solid_full(COL_B, 320, 240), "ws1 b retained");
+        let st_back = wait_quiet(&sess, "ws1 after disconnect transitions");
+        assert_eq!(st_back["workspace"], "1");
+        assert_eq!(st_back["wm_focus"], b_key);
+        assert_eq!(st_back["keyboard_focus"], b_key);
+        assert_eq!(st_back["stale_rejected"], "0");
+        assert_eq!(st_back["duplicates_ignored"], "0");
+        fd_max = fd_max.max(sess.fd_count());
+        rss_max = rss_max.max(sess.rss_kib());
+        assert!(
+            fd_max <= fd_baseline + 16,
+            "FD growth bound ({transport}): baseline={fd_baseline} max={fd_max}"
+        );
+        assert!(
+            rss_max.saturating_sub(rss_baseline) <= 32 * 1024,
+            "RSS growth bound ({transport}): baseline={rss_baseline} max={rss_max}"
+        );
+        sess.quit();
+    }
+}
+
+#[test]
+fn wm_hidden_sustained_animation_does_not_present_or_drive_worker() {
+    const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_H: [u8; 4] = [0x80, 0x40, 0x20, 0xFF];
+    const COL_JUNK: [u8; 4] = [0xEE, 0xDD, 0xCC, 0xFF];
+    const HIDDEN_FRAMES: usize = 120;
+    const VISIBLE_FRAMES: usize = 10;
+
+    for transport in ["copy", "arena"] {
+        let mut sess = SessionProc::launch_wm_with_transport(transport);
+        sess.wait_epoch_running(1, T);
+        let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+        a.commit_solid(COL_A, 320, 240, T).expect("a initial");
+        wait_layout(&sess, |l| l.len() == 1 && l[0].visible, "a mapped");
+        wait_output(&sess, &solid_full(COL_A, 320, 240), "a initial oracle");
+
+        shortcut(&sess, MOD_ALT, KEY_2);
+        wait_layout(&sess, |l| l.len() == 1 && !l[0].visible, "ws2 empty");
+        let mut h = WmFixtureClient::connect(&sess.socket_path, false).expect("connect h");
+        h.commit_solid(COL_H, 160, 120, T).expect("h initial");
+        wait_layout(&sess, |l| l.len() == 2 && l[1].visible, "h visible once");
+        shortcut(&sess, MOD_ALT, KEY_1);
+        wait_layout(
+            &sess,
+            |l| l.len() == 2 && l[0].visible && !l[1].visible,
+            "h hidden",
+        );
+        wait_output(
+            &sess,
+            &solid_full(COL_A, 320, 240),
+            "a visible before hidden animation",
+        );
+        let base_status = wait_quiet(&sess, "hidden animation baseline");
+        let gen_before = u64_status(&base_status, "scene_generation");
+        let acked_before = u64_status(&base_status, "scene_acked_generation");
+        let presented_before = u64_status(&base_status, "presented_seq");
+        let ipc_before = u64_status(&base_status, "ipc_messages");
+        let hidden_before = u64_status(&base_status, "hidden_commits");
+        let snapshots_before = u64_status(&base_status, "snapshots");
+        let live_bytes_before = u64_status(&base_status, "live_snapshot_bytes");
+        let worker_pid = base_status["worker_pid"].clone();
+        let (hdr_before, pixels_before) = sess.read_output().expect("baseline output");
+        assert_eq!(pixels_before, solid_full(COL_A, 320, 240));
+        let fd_baseline = sess.fd_count();
+        let rss_baseline = sess.rss_kib();
+        let cpu_before = sess.cpu_ticks();
+
+        let mut last_hidden = COL_H;
+        for i in 0..HIDDEN_FRAMES {
+            let v = (i as u8).wrapping_mul(3).wrapping_add(1);
+            last_hidden = [v, v.wrapping_add(17), v.wrapping_add(51), 0xFF];
+            h.commit_solid(last_hidden, 160, 120, T)
+                .expect("hidden animation commit completes callback and release");
+        }
+        // Overwrite the released client backing without committing; the
+        // authority's retained snapshot must still present the last hidden color.
+        h.overwrite_backing(COL_JUNK, 160, 120)
+            .expect("overwrite hidden released backing");
+        let after_hidden = wait_quiet(&sess, "after hidden animation");
+        let cpu_after = sess.cpu_ticks();
+        let (hdr_after, pixels_after) = sess.read_output().expect("after hidden animation output");
+        assert_eq!(
+            hdr_after.seq, hdr_before.seq,
+            "hidden animation must not publish frames ({transport})"
+        );
+        assert_eq!(pixels_after, pixels_before);
+        assert_eq!(u64_status(&after_hidden, "scene_generation"), gen_before);
+        assert_eq!(
+            u64_status(&after_hidden, "scene_acked_generation"),
+            acked_before
+        );
+        assert_eq!(u64_status(&after_hidden, "presented_seq"), presented_before);
+        assert_eq!(
+            u64_status(&after_hidden, "ipc_messages"),
+            ipc_before,
+            "hidden animation must not wake or message the worker ({transport})"
+        );
+        assert_eq!(
+            u64_status(&after_hidden, "hidden_commits") - hidden_before,
+            HIDDEN_FRAMES as u64
+        );
+        assert_eq!(after_hidden["worker_pid"], worker_pid);
+        assert_eq!(after_hidden["in_flight"], "0");
+        assert_eq!(after_hidden["pending_callbacks"], "0");
+        assert_eq!(after_hidden["rejected_commits"], "0");
+        assert_eq!(after_hidden["stale_rejected"], "0");
+        assert_eq!(after_hidden["duplicates_ignored"], "0");
+        let snapshots_after = u64_status(&after_hidden, "snapshots");
+        assert!(
+            snapshots_after <= snapshots_before,
+            "hidden animation retained extra snapshots ({transport}): before={snapshots_before} after={snapshots_after}"
+        );
+        assert!(
+            u64_status(&after_hidden, "live_snapshot_bytes") <= live_bytes_before,
+            "hidden animation grew retained snapshot bytes ({transport})"
+        );
+        let fd_after = sess.fd_count();
+        let rss_after = sess.rss_kib();
+        assert!(
+            fd_after <= fd_baseline + 4,
+            "FD growth during hidden animation ({transport}): baseline={fd_baseline} after={fd_after}"
+        );
+        assert!(
+            rss_after.saturating_sub(rss_baseline) <= 4 * 1024,
+            "RSS growth during hidden animation ({transport}): baseline={rss_baseline} after={rss_after}"
+        );
+        let cpu_delta = cpu_after.saturating_sub(cpu_before);
+        eprintln!(
+            "hidden_animation transport={transport} frames={HIDDEN_FRAMES} cpu_ticks={cpu_delta} presents=0 ipc_delta=0 fd={fd_baseline}->{fd_after} rss_kib={rss_baseline}->{rss_after}"
+        );
+        // Bounded authority CPU bookkeeping: generous debug-lab ceiling, not a
+        // performance claim (measured debug timing is reported above).
+        assert!(
+            cpu_delta <= 500,
+            "unbounded authority CPU during hidden animation ({transport}): {cpu_delta} ticks"
+        );
+
+        // Switching back presents the last retained hidden snapshot, not the
+        // overwritten released backing.
+        shortcut(&sess, MOD_ALT, KEY_2);
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| l.len() == 2 && l[1].visible && l[1].focused && l[1].tile_w == 320,
+            "hidden latest shown on switch",
+        );
+        assert_eq!(layout[1].tile_w, 320);
+        wait_output(
+            &sess,
+            &solid_full(last_hidden, 160, 120),
+            "hidden latest retained snapshot contents",
+        );
+        let st_show = wait_quiet(&sess, "hidden latest quiet");
+        assert_eq!(u64_status(&st_show, "scene_generation"), gen_before + 1);
+        assert_eq!(
+            u64_status(&st_show, "scene_acked_generation"),
+            gen_before + 1
+        );
+
+        // Visible animation still presents every frame; interleaved hidden
+        // commits neither publish frames nor bump the scene generation.
+        shortcut(&sess, MOD_ALT, KEY_1);
+        wait_layout(
+            &sess,
+            |l| l.len() == 2 && l[0].visible && !l[1].visible,
+            "a visible for animation",
+        );
+        wait_output(
+            &sess,
+            &solid_full(COL_A, 320, 240),
+            "a visible before animation",
+        );
+        let anim_base = wait_quiet(&sess, "visible animation baseline");
+        let mut gen = u64_status(&anim_base, "scene_generation");
+        let mut last_seq = sess.read_output().expect("anim baseline output").0.seq;
+        for j in 0..VISIBLE_FRAMES {
+            let v = (j as u8).wrapping_mul(11).wrapping_add(9);
+            let a_color = [v, v.wrapping_add(23), v.wrapping_add(77), 0xFF];
+            a.commit_solid(a_color, 320, 240, T)
+                .expect("visible animation commit presents");
+            let expected = solid_full(a_color, 320, 240);
+            let (hdr, pixels) = sess.wait_output_raw(1, &expected, T, "visible animation frame");
+            assert!(
+                hdr.seq > last_seq,
+                "visible animation did not publish a new frame"
+            );
+            assert_eq!(pixels, expected);
+            last_seq = hdr.seq;
+            gen += 1;
+            let st = wait_quiet(&sess, "visible animation quiet");
+            assert_eq!(u64_status(&st, "scene_generation"), gen);
+            let hidden_color = [v.wrapping_add(5), v.wrapping_add(61), v, 0xFF];
+            last_hidden = hidden_color;
+            h.commit_solid(hidden_color, 160, 120, T)
+                .expect("interleaved hidden commit");
+            let st_after = sess.status();
+            assert_eq!(u64_status(&st_after, "scene_generation"), gen);
+            let (hdr_hidden, pixels_hidden) = sess
+                .read_output()
+                .expect("output after interleaved hidden commit");
+            assert_eq!(hdr_hidden.seq, last_seq);
+            assert_eq!(pixels_hidden, expected);
+        }
+        // Last hidden content is still retained and presented on switch.
+        shortcut(&sess, MOD_ALT, KEY_2);
+        wait_layout(
+            &sess,
+            |l| l.len() == 2 && l[1].visible && l[1].tile_w == 320,
+            "hidden latest after interleave",
+        );
+        wait_output(
+            &sess,
+            &solid_full(last_hidden, 160, 120),
+            "hidden latest after interleave shown",
+        );
+        wait_quiet(&sess, "hidden animation final quiet");
         sess.quit();
     }
 }

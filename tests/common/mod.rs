@@ -297,6 +297,17 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
+    pub fn launch_wm_with_transport_and_timing(
+        stall_ms: u64,
+        retire_ms: u64,
+        transport: &str,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.snapshot_transport = Some(transport);
+        spec.wm = true;
+        Self::launch_internal(spec)
+    }
+
     pub fn launch_with_output_fault(stall_ms: u64, retire_ms: u64, output_fault: &str) -> Self {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
         spec.output_fault = Some(output_fault);
@@ -622,6 +633,24 @@ impl SessionProc {
             }
         }
         0
+    }
+
+    /// Total user+system CPU time of the authority process in clock ticks.
+    pub fn cpu_ticks(&self) -> u64 {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", self.pid)).unwrap_or_default();
+        let Some(end) = stat.rfind(')') else {
+            return 0;
+        };
+        let fields: Vec<&str> = stat[end + 1..].split_whitespace().collect();
+        let utime = fields
+            .get(11)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let stime = fields
+            .get(12)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        utime.saturating_add(stime)
     }
 
     pub fn quit(&mut self) {
@@ -2000,6 +2029,254 @@ impl WmFixtureClient {
         self._xdg_surface.destroy();
         self.surface.destroy();
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+}
+
+/// Multi-buffer solid-color real Wayland SHM client used by WM saturation and
+/// hidden-animation courts. Buffers are recycled only after `wl_buffer.release`;
+/// each commit requests one frame callback and the client never reconnects.
+pub struct SolidPipelinedClient {
+    conn: Connection,
+    event_queue: EventQueue<ClientState>,
+    state: ClientState,
+    qh: QueueHandle<ClientState>,
+    _compositor: wl_compositor::WlCompositor,
+    _shm: wl_shm::WlShm,
+    _wm_base: xdg_wm_base::XdgWmBase,
+    file: File,
+    surface: wl_surface::WlSurface,
+    _xdg_surface: xdg_surface::XdgSurface,
+    _toplevel: xdg_toplevel::XdgToplevel,
+    buffers: Vec<wl_buffer::WlBuffer>,
+    _pool: wl_shm_pool::WlShmPool,
+    width: u32,
+    height: u32,
+    frame_bytes: usize,
+    next_frame: u64,
+    in_use: Vec<Option<u64>>,
+    submitted_frames: u64,
+    processed_callbacks: usize,
+    processed_releases: usize,
+    release_total: u64,
+}
+
+impl SolidPipelinedClient {
+    pub fn connect(
+        socket_path: &Path,
+        width: u32,
+        height: u32,
+        buffers: usize,
+    ) -> Result<Self, String> {
+        if buffers == 0 || width == 0 || height == 0 {
+            return Err("invalid solid pipelined geometry/buffers".to_string());
+        }
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, mut event_queue) =
+            registry_queue_init::<ClientState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let mut state = ClientState::default();
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 4..=4, ())
+            .map_err(|e| format!("bind compositor: {e:?}"))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind shm: {e:?}"))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_title("pikes-solid-pipelined".to_string());
+        toplevel.set_app_id("pikes.solid.pipelined".to_string());
+        surface.commit();
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        pump_until(
+            &conn,
+            &mut event_queue,
+            &mut state,
+            |s| s.configure_count > 0,
+            Duration::from_secs(5),
+            "initial solid pipelined configure",
+        )?;
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "solid frame size overflow".to_string())?;
+        let size = frame_bytes
+            .checked_mul(buffers)
+            .ok_or_else(|| "solid pool size overflow".to_string())?;
+        let fd = rustix::fs::memfd_create(
+            "pikes-solid-pipelined-shm",
+            rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|e| format!("memfd: {e}"))?;
+        rustix::fs::ftruncate(&fd, size as u64).map_err(|e| format!("ftruncate: {e}"))?;
+        let file = File::from(fd);
+        let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
+        let mut wl_buffers = Vec::with_capacity(buffers);
+        for i in 0..buffers {
+            let buffer = pool.create_buffer(
+                (i * frame_bytes) as i32,
+                width as i32,
+                height as i32,
+                (width * 4) as i32,
+                wl_shm::Format::Xrgb8888,
+                &qh,
+                i,
+            );
+            wl_buffers.push(buffer);
+        }
+        Ok(Self {
+            conn,
+            event_queue,
+            state,
+            qh,
+            _compositor: compositor,
+            _shm: shm,
+            _wm_base: wm_base,
+            file,
+            surface,
+            _xdg_surface: xdg_surface,
+            _toplevel: toplevel,
+            buffers: wl_buffers,
+            _pool: pool,
+            width,
+            height,
+            frame_bytes,
+            next_frame: 0,
+            in_use: vec![None; buffers],
+            submitted_frames: 0,
+            processed_callbacks: 0,
+            processed_releases: 0,
+            release_total: 0,
+        })
+    }
+
+    pub fn submitted_frames(&self) -> u64 {
+        self.submitted_frames
+    }
+
+    pub fn processed_callbacks(&self) -> usize {
+        self.processed_callbacks
+    }
+
+    pub fn pending_callbacks(&self) -> usize {
+        (self.submitted_frames as usize).saturating_sub(self.processed_callbacks)
+    }
+
+    pub fn release_total(&self) -> u64 {
+        self.release_total
+    }
+
+    pub fn has_free_buffer(&self) -> bool {
+        self.in_use.iter().any(|slot| slot.is_none())
+    }
+
+    pub fn absorb_events(&mut self) -> Result<(), String> {
+        while self.processed_releases < self.state.released_buffers.len() {
+            let idx = self.state.released_buffers[self.processed_releases];
+            self.processed_releases += 1;
+            if idx >= self.in_use.len() {
+                return Err(format!("release for out-of-range buffer {idx}"));
+            }
+            if self.in_use[idx].is_none() {
+                return Err(format!("release for idle buffer {idx}"));
+            }
+            self.in_use[idx] = None;
+            self.release_total = self.release_total.saturating_add(1);
+        }
+        while self.processed_callbacks < self.state.callbacks_done.len() {
+            self.processed_callbacks += 1;
+        }
+        Ok(())
+    }
+
+    pub fn dispatch_pending_and_absorb(&mut self) -> Result<(), String> {
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        self.absorb_events()
+    }
+
+    pub fn read_now(&mut self) -> Result<(), String> {
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        if let Some(guard) = self.event_queue.prepare_read() {
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(format!("read: {e:?}")),
+            }
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        self.absorb_events()
+    }
+
+    pub fn pump(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            self.absorb_events()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let ms = remaining.as_millis().min(5) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms.max(1) * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn submit_solid(&mut self, color: [u8; 4]) -> Result<(u64, usize), String> {
+        self.absorb_events()?;
+        let idx = self
+            .in_use
+            .iter()
+            .position(|slot| slot.is_none())
+            .ok_or_else(|| "no released solid buffer available".to_string())?;
+        let pixels = solid_pixels(color, self.width, self.height);
+        self.file
+            .write_all_at(&pixels, (idx * self.frame_bytes) as u64)
+            .map_err(|e| format!("write solid slot: {e}"))?;
+        self.surface.attach(Some(&self.buffers[idx]), 0, 0);
+        self.surface
+            .damage(0, 0, self.width as i32, self.height as i32);
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        self.in_use[idx] = Some(seq);
+        self.submitted_frames = self.submitted_frames.saturating_add(1);
+        Ok((seq, idx))
     }
 }
 

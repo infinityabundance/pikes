@@ -1209,6 +1209,7 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                         initial_configure_sent: false,
                         serial: 0,
                         acked_serial: None,
+                        configured: false,
                         configured_size: None,
                         configured_active: false,
                     },
@@ -1222,12 +1223,45 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                     "popups unsupported in M0",
                 );
             }
-            xdg_surface::Request::SetWindowGeometry { .. } => {}
-            xdg_surface::Request::AckConfigure { serial } => {
-                if let Some(record) = state.xdg_records.get_mut(&data.wl_surface.id()) {
-                    if serial == record.serial {
-                        record.acked_serial = Some(serial);
+            xdg_surface::Request::SetWindowGeometry { width, height, .. } => {
+                if state.xdg_records.contains_key(&data.wl_surface.id()) {
+                    if width <= 0 || height <= 0 {
+                        xdg_surface.post_error(
+                            xdg_surface::Error::InvalidSize,
+                            "window geometry width/height must be positive",
+                        );
                     }
+                } else {
+                    xdg_surface.post_error(
+                        xdg_surface::Error::NotConstructed,
+                        "xdg_surface must have a role",
+                    );
+                }
+            }
+            xdg_surface::Request::AckConfigure { serial } => {
+                let Some(record) = state.xdg_records.get_mut(&data.wl_surface.id()) else {
+                    xdg_surface.post_error(
+                        xdg_surface::Error::NotConstructed,
+                        "xdg_surface must have a role",
+                    );
+                    return;
+                };
+                // Serial numbers are nonzero and strictly increasing per surface.
+                // A valid ack references a configure that was sent and has not
+                // been consumed by an earlier ack (an ack consumes the referenced
+                // serial and every earlier configure serial). Unknown, zero,
+                // duplicate or stale serials raise invalid_serial.
+                let valid = serial != 0
+                    && serial <= record.serial
+                    && record.acked_serial.is_none_or(|acked| serial > acked);
+                if valid {
+                    record.acked_serial = Some(serial);
+                    record.configured = true;
+                } else {
+                    xdg_surface.post_error(
+                        xdg_surface::Error::InvalidSerial,
+                        "invalid configure serial",
+                    );
                 }
             }
             _ => {}

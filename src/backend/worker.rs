@@ -597,6 +597,86 @@ impl Worker {
         )
     }
 
+    /// Replace the whole visible layer map atomically and compose/publish one
+    /// frame for the final scene. Any validation or import failure aborts the
+    /// epoch without publishing a partial or mixed scene.
+    fn handle_scene(
+        &mut self,
+        seq: u64,
+        metas: Vec<LayerMeta>,
+        fds: Vec<OwnedFd>,
+    ) -> WorkerResult<Option<String>> {
+        self.fault.hit(FaultPoint::Recv, self.epoch)?;
+        if fds.len() != metas.len() {
+            return Err("scene fd count mismatch".to_string());
+        }
+        if metas.len() > MAX_LAYERS {
+            return Err("scene layer limit exceeded".to_string());
+        }
+        let mut next = BTreeMap::new();
+        for (meta, fd) in metas.into_iter().zip(fds) {
+            if next.contains_key(&meta.surface) {
+                return Err("duplicate scene surface".to_string());
+            }
+            let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
+            next.insert(meta.surface, ImportedLayer { meta, pixels });
+        }
+        self.layers = next;
+        self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
+        self.composer.invalidate();
+        self.render_full()?;
+        self.report_presentation(seq)
+    }
+
+    fn handle_scene_arena(
+        &mut self,
+        seq: u64,
+        layers: Vec<ArenaLayer>,
+        fds: Vec<OwnedFd>,
+    ) -> WorkerResult<Option<String>> {
+        self.fault.hit(FaultPoint::Recv, self.epoch)?;
+        if !fds.is_empty() {
+            return Err("scene arena fd count mismatch".to_string());
+        }
+        if layers.len() > MAX_LAYERS {
+            return Err("scene layer limit exceeded".to_string());
+        }
+        let mut next = BTreeMap::new();
+        {
+            let Some(arena) = self.arena.as_ref() else {
+                return Err("arena message without arena mapping".to_string());
+            };
+            for layer in layers {
+                if next.contains_key(&layer.meta.surface) {
+                    return Err("duplicate scene surface".to_string());
+                }
+                let need = layer
+                    .meta
+                    .pixel_len()
+                    .ok_or_else(|| "invalid snapshot length".to_string())?;
+                let offset = usize::try_from(layer.offset)
+                    .map_err(|_| "arena offset out of range".to_string())?;
+                let len = usize::try_from(layer.len)
+                    .map_err(|_| "arena length out of range".to_string())?;
+                if len != need || arena.slice(offset, len).is_none() {
+                    return Err("arena slice out of bounds".to_string());
+                }
+                next.insert(
+                    layer.meta.surface,
+                    ImportedLayer {
+                        meta: layer.meta,
+                        pixels: ImportedPixels::Arena { offset, len },
+                    },
+                );
+            }
+        }
+        self.layers = next;
+        self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
+        self.composer.invalidate();
+        self.render_full()?;
+        self.report_presentation(seq)
+    }
+
     fn handle_present(
         &mut self,
         seq: u64,
@@ -775,6 +855,22 @@ impl Worker {
                         .handle_present_arena(seq, layer, offset, len, fds)?
                         .is_some()
                     {
+                        return Ok(());
+                    }
+                }
+                Message::Scene { epoch, seq, layers } => {
+                    if epoch != self.epoch {
+                        return Err("scene epoch mismatch".to_string());
+                    }
+                    if self.handle_scene(seq, layers, fds)?.is_some() {
+                        return Ok(());
+                    }
+                }
+                Message::SceneArena { epoch, seq, layers } => {
+                    if epoch != self.epoch {
+                        return Err("scene arena epoch mismatch".to_string());
+                    }
+                    if self.handle_scene_arena(seq, layers, fds)?.is_some() {
                         return Ok(());
                     }
                 }

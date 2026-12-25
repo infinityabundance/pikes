@@ -318,20 +318,31 @@ invariant is claimed yet).
   steady-state frames do not allocate a fresh 64 KiB receive buffer. Decode
   trusts only the declared, validated length within the 64 KiB cap; stale
   buffer contents are never interpreted, and buffers remain bounded.
-- Message kinds (M0):
+- Message kinds (M0; IPC version 3 adds atomic scene transactions):
   - authority → worker: `Hello { epoch, seq, layers }` (+ one sealed fd per
     layer), `Present { epoch, seq, layer }` (+ exactly one snapshot fd),
     `HelloArena { epoch, seq, layers }` (zero fds; each layer carries
     `(offset, len)`), `PresentArena { epoch, seq, layer, offset, len }` (zero
-    fds), `Remove { epoch, seq, surface, generation }`, `Shutdown { epoch }`.
+    fds), `Scene { epoch, seq, layers }` (+ one sealed fd per layer, ≤16),
+    `SceneArena { epoch, seq, layers }` (zero fds; arena slices),
+    `Remove { epoch, seq, surface, generation }`, `Shutdown { epoch }`.
   - worker → authority: `Ready { epoch }`, `Presented { epoch, seq, frame_seq,
     timestamp_ns }`, `Error { epoch, code, detail }`.
   - Geometry/dimension/format fields are validated against checked bounds on
     encode/decode; malformed fields are rejected before state use.
-- **Arena message bounds:** `HelloArena` carries at most `MAX_LAYERS = 16`
-  layers (M1.2 IPC version 2: 56-byte HELLO layer records and 72-byte arena
-  records; payload stays ≤ 64 KiB); `PresentArena` has a fixed 48-byte payload
-  (Present payload 32 bytes). Layer metadata carries source `width`/`height`
+- **Atomic scene messages and arena bounds:** `Scene`/`SceneArena` replace
+  the worker's complete visible layer map atomically (ordered final layers;
+  same 56-byte/72-byte layer records as `Hello`/`HelloArena`, at most
+  `MAX_LAYERS = 16` layers, payload ≤ 64 KiB; `Scene` carries exactly one
+  descriptor per layer, `SceneArena` zero). The worker validates/imports all
+  layers before replacing its map, composes exactly one full frame for the
+  final scene and acknowledges `seq`; a malformed/duplicate surface or import
+  failure fails the epoch without publishing a partial/mixed frame. IPC version
+  is 3 (the wire record lengths and `Present` fixed payloads are unchanged from
+  version 2; older version-2 frames are rejected by the version check).
+  `HelloArena` carries at most `MAX_LAYERS = 16` layers (56-byte layer records
+  and 72-byte arena records; payload stays ≤ 64 KiB); `PresentArena` has a
+  fixed 48-byte payload (Present payload 32 bytes). Layer metadata carries source `width`/`height`
   plus destination `tile_width`/`tile_height` (both >0 and ≤ 4096; unmanaged
   mode sets tile = source). For each arena slice, `len` must equal the layer's
   exact pixel length (`width*height*4`, ≤ 8 MiB), `offset` must be a multiple
@@ -379,8 +390,10 @@ invariant is claimed yet).
   unchanged; this avoids a second nonblocking receive that returned `EAGAIN`
   on every steady-state frame.
 - `ipc_messages`/`ipc_fds_passed` in status count authority→worker sends and
-  fds passed. One healthy frame with one layer transfers: `Present` (+1 fd)
-  and receives `Presented` (0 fds).
+  fds passed. One healthy unmanaged frame with one layer transfers: `Present`
+  (+1 fd) and receives `Presented` (0 fds). A WM visible commit or layout
+  transaction transfers one `Scene` (one fd per visible layer) or
+  `SceneArena` (zero fds) and one `Presented` acknowledgement.
 
 ## 6. Control socket contract (`src/ctl.rs`, `ctl.sock`)
 
@@ -1472,8 +1485,10 @@ advertised as a supported session or recovery mode.
     opaque connection id (0 none), pointer focused opaque connection id;
     `input_injection`: input command kind code, outcome code;
     `input_rejected`: input command kind code;
-    `seat_lifecycle`: seat event code, count. Keycodes, buttons, modifiers,
-    coordinates and keysyms are never recorded.
+    `seat_lifecycle`: seat event code, count;
+    `wm_scene_transaction`: outcome code (1 accepted, 2 deferred, 3 coalesced),
+    accepted scene generation. Keycodes, buttons, modifiers, coordinates and
+    keysyms are never recorded.
   - `kind` labels in the control response are static `&'static str` values from
     the closed enum, not stored data.
 - **Ring bounds and overflow:** the in-memory ring is a fixed preallocated
@@ -1972,36 +1987,91 @@ advertised as a supported session or recovery mode.
   Missing/unknown/out-of-range keys are ignored/rejected safely. Shortcuts work
   with no client focused and while a worker is stalled/killed because they are
   handled on the authority input path.
-- **Protocol geometry and configures:** the initial `xdg_toplevel.configure(0,
-  0, [])` / `xdg_surface.configure(serial)` path above is unchanged. In `--wm`
-  mode, after a window maps (first buffer commit) and whenever its tile size or
+- **Protocol geometry, configures and normative configure/ack state machine:**
+  the initial `xdg_toplevel.configure(0, 0, [])` /
+  `xdg_surface.configure(serial)` path above is unchanged. In `--wm` mode,
+  after a window maps (first buffer commit) and whenever its tile size or
   activation changes (map/destroy/re-tile/move/workspace switch/focus change),
   the authority sends, per visible window whose last configured state differs,
   `xdg_toplevel.configure(tile_w, tile_h, states)` with state wire value `4`
   (`activated`) for the focused window and `[]` otherwise, followed by
   `xdg_surface.configure(serial)` using a monotonically increasing nonzero
-  serial; existing ack matching is unchanged. Popups/subsurfaces remain
-  unsupported. Clients that commit a buffer of a different size are composited
-  deterministically at the tile origin clipped to `min(source, tile)` (source
-  larger than tile is top-left cropped; smaller leaves the rest of the tile
-  background/transparent per format), and output bounds clip as before.
-- **Scene/composer and IPC metadata:** every `Layer`/`LayerMeta` carries source
-  `width`/`height` (snapshot pixel dimensions) and destination
-  `tile_width`/`tile_height` at `(x,y)` (unmanaged mode sets tile=source).
-  IPC version is 2 (`LAYER_RECORD_LEN=56`, `ARENA_LAYER_RECORD_LEN=72`,
-  `PRESENT_PAYLOAD_LEN=32`, `PRESENT_ARENA_PAYLOAD_LEN=48`); tile dimensions are
-  validated nonzero and ≤4096 on encode/decode. `layer_rect` is the effective
-  drawn rect `(x,y,min(width,tile_width),min(height,tile_height))`; software
-  full/damage composition and the GL worker clip to it, preserving opaque XRGB
-  and ARGB semantics, damage unions and the full-frame oracle. The core tracks
-  `visible: BTreeSet<SurfaceKey>` plus retained hidden scene layers: `WmCommit`
-  atomically inserts one commit and applies the ordered visible layer set
-  (emitting synthetic geometry-only `Present`/`Remove` effects with no client
-  callback); `WmSync` applies layout/visibility changes; `Hello`/restoration
-  include only visible layers; layout presents deferred during restoration are
-  reconciled after restoration acknowledgement; `RemoveSurface`/hidden removal
-  retain hidden snapshots until explicit destroy and release reference-counted
-  snapshots under the existing sealed-fd/arena ownership rules.
+  serial. Configures and input routing advance only after the corresponding
+  scene transaction is accepted by the core; an admission-rejected transition
+  sends no configure and changes no focus. The minimal xdg-shell subset
+  implements the pinned wayland-protocols 0.32.8 normative configure/ack
+  rules: (1) the initial commit must attach no buffer; a buffer attached
+  before the initial configure or committed before its valid ack raises
+  `xdg_surface.unconfigured_buffer` (code 3, object `xdg_surface`); (2) an
+  `ack_configure(serial)` is valid iff `serial != 0`, `serial <= last_sent`
+  and strictly greater than the last acknowledged serial (serials are
+  per-surface nonzero increasing and an ack consumes the referenced serial and
+  all earlier configure serials); acking a never-sent, zero, duplicate or
+  stale/consumed serial raises `xdg_surface.invalid_serial` (code 4); (3) the
+  first valid ack marks the surface configured and is required before any
+  buffer commit maps it; multiple pending configures are allowed, acking an
+  older still-pending serial is valid and leaves newer ones pending, and acking
+  the latest consumes all prior; (4) a later configure pending unacknowledged
+  does not invalidate an unrelated buffer commit from an already-configured
+  surface (a real client may have an in-flight frame; the pending configure
+  state stays acknowledged-able and is applied/consumed on its ack), while
+  `xdg_surface`/`xdg_toplevel` destruction before ack cleans the record
+  without error or panic; (5) `ack_configure`/`set_window_geometry` without a
+  role raise `xdg_surface.not_constructed` (code 1), and non-positive
+  geometry raises `xdg_surface.invalid_size` (code 5). Popups/subsurfaces
+  remain unsupported. Clients that commit a buffer of a different size are
+  composited deterministically at the tile origin clipped to `min(source,
+  tile)` (source larger than tile is top-left cropped; smaller leaves the rest
+  of the tile background/transparent per format), and output bounds clip as
+  before.
+- **Scene/composer, atomic transactions, backpressure and IPC metadata:** every
+  `Layer`/`LayerMeta` carries source `width`/`height` (snapshot pixel
+  dimensions) and destination `tile_width`/`tile_height` at `(x,y)` (unmanaged
+  mode sets tile=source). IPC version is 3 (`LAYER_RECORD_LEN=56`,
+  `ARENA_LAYER_RECORD_LEN=72`, `PRESENT_PAYLOAD_LEN=32`,
+  `PRESENT_ARENA_PAYLOAD_LEN=48`; new atomic `Scene`/`SceneArena` messages in §5
+  reuse the same layer records); tile dimensions are validated nonzero and
+  ≤4096 on encode/decode. `layer_rect` is the effective drawn rect
+  `(x,y,min(width,tile_width),min(height,tile_height))`; software full/damage
+  composition and the GL worker clip to it, preserving opaque XRGB and ARGB
+  semantics, damage unions and the full-frame oracle. The core tracks a
+  `visible` set, accepted WM visible order, `scene_generation` and
+  `scene_acked_generation` plus retained hidden scene layers. Every WM
+  layout/visibility/workspace/focus/commit/remove change computes the complete
+  target change (`commit` optional, bounded `remove` set, ordered complete
+  `visible` layer set with geometry) and admits it as one
+  `Event::WmTransaction`: all validation and admission happen before any state
+  mutation; an accepted visible change advances `scene_generation` once and
+  emits exactly one `SendScene` (one `Scene`/`SceneArena` IPC message, one worker
+  composition/publish/frame, one `Presented` ack) or one coalesced deferred
+  scene while a restoration `Hello` is in flight. The worker applies the final
+  visible map atomically and composes once; no intermediate presented frame can
+  contain a mix of old/new workspaces or stale removal ordering. Admission and
+  bounded backpressure policy: in Running a required scene transaction needs
+  one in-flight slot (`in_flight` is the existing `MAX_IN_FLIGHT = 64` budget,
+  counting layer and scene uses) and, when a client frame callback is pending,
+  one pending-callback slot (`MAX_PENDING_CALLBACKS = 128`). If the reducer
+  rejects an admission (`InFlightFull` / `PendingCallbacksFull`), the session
+  does not mutate accepted WM state, input focus/pointer hit space, configures,
+  scene or worker obligations; it keeps exactly one bounded pending desired WM
+  target (`pending_wm`, at most one cloned bounded `Wm` state) plus a bounded
+  pending-removal set (at most `MAX_LAYERS` scene keys), coalescing newer
+  commands/removals over the superseded target (no queue), and retries the
+  whole transaction when the budget frees (worker sweep/ack, failure or Hello
+  completion). During an in-flight restoration `Hello` the core stores at most
+  one coalesced `PendingScene` (final layers + generation + callback seq list
+  bounded by `MAX_PENDING_CALLBACKS`) and sends it once after the restored
+  frame; a fresh `Hello` supersedes it and the restored frame covers its
+  callbacks by watermark. Client commits in WM mode that cannot be admitted are
+  rejected atomically (buffer released, callback completed, snapshot released; no
+  WM/input/configure partial advance) rather than queued. Hidden-only commits
+  or removals update retained scene state without a generation bump, worker
+  effect, IPC message, configure, input event or callback sequence; `Hello`/
+  restoration include only visible layers and release reference-counted
+  snapshots under the existing sealed-fd/arena ownership rules. Status records
+  transaction acceptance/deferral/coalescing and scene generation; journal
+  records `wm_scene_transaction` for accepted scene-generation changes and
+  deferred/coalesced outcomes.
 - **Recovery preservation:** layout, workspace membership, per-workspace and
   global focus, stable order, tile geometry and retained hidden contents are
   authority state. Worker kill/replacement (idle and active `restore_pause`
@@ -2012,7 +2082,10 @@ advertised as a supported session or recovery mode.
   shows exact retained contents. No reconnect or stale/duplicate completion is
   accepted.
 - **Status/control additions:** status exposes `wm_enabled`, `workspace`,
-  `workspace_count`, `wm_windows`, `wm_visible`, `wm_focus`, `wm_commands` and
+  `workspace_count`, `wm_windows`, `wm_visible`, `wm_focus`, `wm_commands`,
+  `wm_tx_accepted`, `wm_tx_deferred`, `wm_tx_coalesced`, `wm_tx_pending`,
+  `hidden_commits`, `scene_generation`, `scene_acked_generation`,
+  `scene_pending`, `scene_coalesced`, `pending_scene_callbacks` and
   `wm_layout` (one line of `;`-separated entries ordered by workspace then
   window order; each entry is
   `conn:surface:ws:x:y:tile_w:tile_h:src_w:src_h:cfg_w:cfg_h:cfg_active:focus:visible`,
@@ -2022,12 +2095,23 @@ advertised as a supported session or recovery mode.
   unit tests (`src/core/wm.rs` layout/remainder/focus/swap/workspace/move/
   bounds/keybindings; `src/core/input.rs` WM input sync; `src/core/mod.rs`
   hidden-retention/visible-only Hello; `src/backend/software.rs` tile clipping),
-  plus `tests/wm.rs` 3 real-Wayland-SHM integration tests (two-column and
-  three-column exact solid-scene oracles, configure sizes/active states, focus
-  shortcuts with leave/enter and non-leaking bound keys, workspace hide/show
-  with hidden commit + released-SHM overwrite retention, move/swap/destroy/
-  focus fallback, pointer tile hit-testing, idle + active recovery on copy and
-  arena transports with byte-exact restored pixels and FD/RSS bounds).
+  plus `tests/wm.rs` 7 real-Wayland-SHM integration tests (the original 3
+  tiling/swap/move/destroy/recovery tests plus: workspace switch/swap/repeated
+  switches under a saturated 64-entry in-flight budget on a `recv_pause`-stalled
+  worker with coalesced pending target, untouched accepted WM/input/configure
+  state, exact final output and observed pure-workspace frames; repeated
+  switching during `restore_pause` coalescing to one final scene frame; client
+  disconnects during restoration/transition with legal retirement and hidden
+  commit callback completion; sustained hidden animation measuring zero
+  presents/IPC/scene-generation changes and bounded CPU/FD/RSS plus retained
+  latest hidden snapshot and visible animation still presenting).
+  `tests/app_protocol.rs` adds raw non-auto-acking xdg-shell tests for
+  unconfigured buffer commit (`unconfigured_buffer`), ack-then-commit
+  acceptance, never-sent/zero/duplicate/stale ack serials (`invalid_serial`),
+  multiple-configures older/latest ack consumption, and destroy-before-ack
+  cleanup; `src/core/mod.rs` unit tests cover all-or-nothing transaction
+  admission/generation and restoration coalescing; `src/ipc.rs` covers
+  `Scene`/`SceneArena` round-trips.
   `./lab/run wm-court` runs `tests/wm_court.rs` (2 ignored tests, bounded
   `PIKES_WM_COURT_TIMEOUT=300`, artifacts under `lab/artifacts/wm-court-*`):
   two real unmodified `foot` terminals (`csd.preferred=none`, DejaVu Sans Mono

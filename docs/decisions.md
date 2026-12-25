@@ -2711,3 +2711,79 @@ integration or model is implemented.
   evidence/labels, and extend the pure reducer + real-app court with fresh
   artifacts before claiming broader compatibility. Keep layout/focus/state
   authority-owned and worker-independent.
+
+## D42 — Atomic WM scene transactions under backpressure, hidden-animation isolation and xdg-shell configure/ack enforcement
+
+- **Decision:** Replace per-layer WM `Present`/`Remove` effects with one
+  atomic core transaction (`Event::WmTransaction`) carrying an optional retained
+  commit, a bounded removal set, and the complete ordered final visible layer
+  set. Validation and admission happen before any mutation; an accepted visible
+  change advances `scene_generation` once and sends one atomic
+  `Scene`/`SceneArena` IPC message (IPC version 3; same layer record lengths) or
+  one coalesced deferred scene during restoration. The worker imports/validates
+  all layers, replaces its map, composes one full frame and acknowledges once.
+  Admission uses the existing `MAX_IN_FLIGHT = 64` and
+  `MAX_PENDING_CALLBACKS = 128` budgets: `InFlightFull`/`PendingCallbacksFull`
+  reject the whole transaction without mutating accepted WM state, input
+  routing, configures, scene or worker obligations. The session keeps one
+  bounded coalesced pending WM target plus at most `MAX_LAYERS` pending retained
+  removals (no queue), coalesces newer commands/removals over it, and retries
+  when budget frees (worker ack/failure/Hello completion). During a restoration
+  `Hello` the core keeps one coalesced `PendingScene` (bounded callbacks) sent
+  once after the restored frame; fresh `Hello` supersedes it by watermark.
+  WM client commits that cannot be admitted are rejected atomically (buffer and
+  snapshot released, callback completed, no WM/input/configure advance) rather
+  than queued. Hidden-only commits update retained contents and release prior
+  snapshots, complete their callback immediately, and never bump the scene
+  generation, send IPC, wake the worker, present a frame, or advance
+  input/configures. Status exposes accepted/deferred/coalesced/pending counters
+  and scene/acked generations; the journal adds closed
+  `wm_scene_transaction` records. The xdg-shell subset now enforces the pinned
+  protocol's configure/ack rules: initial bufferless commit + initial configure
+  ack required before any buffer commit (`unconfigured_buffer` code 3);
+  monotonic per-surface serials with ack consuming the referenced and all
+  earlier serials; never-sent/zero/duplicate/stale ack raises `invalid_serial`
+  (code 4); older still-pending ack valid, latest ack consumes all, and a
+  newer unacked configure does not invalidate an unrelated buffer commit from
+  an already-configured surface (a real client may have an in-flight frame);
+  destroy-before-ack cleans the record safely; role-less ack/geometry raises
+  `not_constructed` and non-positive geometry `invalid_size`.
+- **Alternatives:** keeping per-layer `Present`/`Remove` and ordering removes
+  first (rejected: still emits multiple intermediate frames and can show
+  partial/mixed workspace state); rejecting workspace switches permanently
+  under saturation (rejected: loses intended focus/workspace input and breaks
+  eventual convergence; a single coalesced pending target preserves it bounded);
+  queueing each rejected transaction (rejected: unbounded growth); deferring
+  client commits with retained snapshots (rejected for this increment: would
+  add per-commit pending snapshot/callback state to bound; atomic rejection is
+  already legal and bounded); handling hidden commits by presenting them to the
+  worker (rejected: invisible clients could drive repaint/CPU); requiring every
+  later configure ack before any buffer commit (rejected: would kill real
+  clients with in-flight frames and exceeds normative xdg-shell error
+  semantics); silently accepting wrong ack serials (rejected: hides client
+  state-machine bugs).
+- **Risk / honest limits:** `Scene` copy transport carries one fd per visible
+  layer (≤16, bounded by `MAX_LAYERS`/`MAX_FDS_PER_MESSAGE`), so transient
+  authority FDs under 64 in-flight scenes scale with visible layers (bounded,
+  released on convergence); arena transport remains zero-fd. Full visible-scene
+  replacement sends unchanged layers again for a commit (simple, bounded, no
+  partial ordering). Non-admission reducer errors are reported without
+  deferral; only admission saturation defers. Configure state application is
+  minimal (tile size/`activated` only; no popups/subsurfaces/resize/CSD);
+  ack semantics cover the single-toplevel subset and do not implement unmap
+  re-configure beyond the existing surface-removal behavior. Hidden
+  commit CPU is bounded bookkeeping (bounded by MAX_LAYERS) but still copies
+  the client's snapshot. Headless software only; foot remains the only
+  real app and timings are debug-lab observations, not performance claims.
+- **Acceptance:** pure core transaction/generation/coalescing unit tests;
+  `tests/wm.rs` saturation/stall/restoration/disconnect/hidden-animation
+  integration tests with exact solid oracles, zero mixed-workspace frames,
+  observed one-frame-per-transaction sequence math and bounded FD/RSS;
+  configure/ack raw xdg-shell tests in `tests/app_protocol.rs`; IPC round-trip
+  tests; `./lab/run test`, `faults` 101/101 copy+arena, `app-court` 2/2,
+  `wm-court` 2/2, `seam`/`gl-seam`, `fmt`, `clippy` and informational `bench`.
+- **Reverse if:** measured memory/FD or CPU overhead of full-scene replacement
+  on the split hot path becomes unacceptable (add a bounded delta scene op with
+  the same atomic worker apply/ack semantics), or the WM mode is promoted to a
+  real compositor needing richer configure/unmap state (extend the pure
+  configure state machine and real-app court with fresh evidence).

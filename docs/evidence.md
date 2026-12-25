@@ -3202,3 +3202,138 @@ storage are now implemented).
   (`drm-court`, `drm-smithay-seam`, `drm-session-court`, `drm-wb-crash`,
   `drm-image`) — feature-gated guest modules and pinned guest artifacts were
   unchanged and no guest/GPU/hardware run was performed.
+
+## M1.2 follow-up — atomic WM scene transactions under backpressure, hidden-animation isolation and xdg-shell configure/ack enforcement
+
+- **What changed:** `src/core/mod.rs` replaces per-layer WM effects with one
+  atomic `Event::WmTransaction` (optional retained commit, bounded removal set,
+  ordered complete final visible layer set), one `scene_generation` bump and one
+  `SendScene` effect (or one coalesced deferred scene during restoration).
+  `src/ipc.rs` bumps IPC to version 3 and adds `Scene`/`SceneArena` (same 56/72
+  byte layer records, ≤16 layers, one fd per layer for `Scene`, zero for
+  `SceneArena`); `src/backend/worker.rs` atomically validates/imports the final
+  map, composes one full frame and acks once; feature-gated GL/guest workers
+  explicitly reject scene transactions. `src/session/mod.rs` stages WM targets
+  in one bounded coalesced pending target plus ≤`MAX_LAYERS` pending removals,
+  defers only `InFlightFull`/`PendingCallbacksFull`, retries on freed budget,
+  and advances input focus/pointer/configures only after core acceptance;
+  hidden-only commits update retained scene/snapshot and complete callbacks
+  without worker IPC/frame/generation/config/input work. `src/core/journal.rs`
+  adds closed `wm_scene_transaction` records; status adds `wm_tx_*`,
+  `hidden_commits`, `scene_generation`, `scene_acked_generation`,
+  `scene_pending`, `scene_coalesced`, `pending_scene_callbacks`. `wayland.rs`/
+  `session/mod.rs` enforce the pinned xdg-shell 0.32.8 configure/ack rules:
+  initial bufferless commit + initial ack before buffer commit
+  (`xdg_surface.unconfigured_buffer` code 3), monotonic per-surface serials /
+  consumed ack serials (`xdg_surface.invalid_serial` code 4 for zero/never-sent/
+  duplicate/stale), multiple pending configures (older pending ack valid, latest
+  consumes all; later unacked configure does not invalidate an unrelated
+  already-configured buffer commit), destroy-before-ack cleanup, role-less
+  `not_constructed` and non-positive geometry `invalid_size`.
+- **Deterministic test matrices (all PASS, copy and arena unless noted):**
+  - *Unit/core/IPC:* all-or-nothing transaction validation/admission (scene,
+    visible order, generation, callback/in-flight unchanged on `InFlightFull`,
+    retry succeeds once freed), restoration coalescing (`PendingScene` replaced
+    across switches, one final `SendScene`, callbacks complete on scene ack),
+    one `SendScene` per accepted transaction, hidden commits no generation/no
+    effect, `Scene`/`SceneArena` round-trip/validation, seeded unmanaged reducer
+    invariants.
+  - *Saturation + stalled worker* (`wm_workspace_switch_under_in_flight_saturation_is_atomic_and_converges`):
+    80 pipelined visible commits with `recv_pause`-stalled worker -> 64 accepted
+    (`in_flight=64`, `pending_callbacks=64`), 16 atomically rejected; swap
+    (`Alt+Shift+h`), `Alt+3`, `Alt+2` all rejected/coalesced
+    (`deferred_delta=3`, `coalesced_delta=2`, `wm_tx_pending=1`) with accepted
+    WM state, input focus, pointer space, configure counts and output sequence
+    unchanged while stalled. After `release-fault`: exactly 65 new frames
+    (`final_seq_delta=65`: 64 queued ws1 scenes + one final ws2 scene), sampled
+    frames all pure ws1 or ws2 exact solid oracles (no mixed frame), final exact
+    ws2 oracle and layout/configures/focus, all callbacks/releases legal.
+    Receipts: copy `frames_observed=40 fd_peak_delta=63 fd_final_delta=0
+    rss_peak_delta_kib=524`; arena `frames_observed=17 fd_peak_delta=0
+    fd_final_delta=0 rss_peak_delta_kib=5532`.
+  - *Repeated switching during restoration*
+    (`wm_repeated_switching_during_restoration_coalesces_to_one_atomic_frame`):
+    `restore_pause` paused Hello; 7 switches (including empty ws3) coalesced
+    (`scene_pending=1`, `pending_wm=0`, `scene_coalesced≥6`, generation +7);
+    release produced one final scene frame (`final seq = restored_seq + 1`),
+    exact ws2 oracle, `scene_generation == scene_acked_generation`, focus D,
+    no mixed frames, no stale/duplicate/rejected commits, hidden ws1 restored
+    byte-exact afterward, FD/RSS bounds.
+  - *Disconnect during transition*
+    (`wm_disconnect_during_restoration_transition_retires_legally_and_converges`):
+    switch to ws2 accepted into pending scene during paused restoration; drop ws2
+    C -> pending coalesced, generation +2, D full-tile configure 320×240; drop
+    hidden ws1 A -> no generation change; hidden B commit during restore ->
+    callback/release completes with no generation change or frame; release
+    produced one final frame (`final seq = restored_seq + 1`) showing exact full
+    D, active connections 2/accepted unchanged, legal retirement, hidden ws1 B
+    restored afterward, FD/RSS bounds.
+  - *Hidden sustained animation*
+    (`wm_hidden_sustained_animation_does_not_present_or_drive_worker`): 120
+    hidden frames then overwrite released backing; zero output frames
+    (`presents=0`), zero IPC delta, `scene_generation`/`presented_seq`/worker PID
+    unchanged, `hidden_commits` +120, snapshot count/live bytes non-growing,
+    callbacks/releases legal; switch shows the last retained hidden snapshot
+    (not overwritten backing); 10 visible frames each published a new frame
+    (generation +1 per visible frame) with interleaved hidden commits causing no
+    frame/generation change. Measured debug-lab (receipt
+    `shell-1798237477`): copy `cpu_ticks=1 fd=15→15 rss=5356→5384 KiB`; arena
+    `cpu_ticks=1 fd=14→14 rss=5700→5800 KiB` (saturated test receipt
+    `shell-1798237488`).
+  - *Configure/ack (`tests/app_protocol.rs`, 4 new raw non-auto-acking tests):*
+    unconfigured initial buffer commit -> `xdg_surface` error 3 and authority
+    healthy for other clients; ack-then-commit accepted, later pending configure
+    commit accepted, duplicate ack -> error 4; never-sent and zero ack -> error 4;
+    three configures allow acking older pending s2 then latest s3 and stale s2 ->
+    error 4; destroy toplevel/xdg_surface/wl_surface before ack leaves no error
+    and a fresh role surface on the same connection completes normally. Existing
+    unmodified `foot` app-court/wm-court pass unchanged.
+- **Commands, fresh results and artifacts:**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | 4 GiB/0 swap/2 CPU/256 PID, image id matches lock, rustc 1.100.1, Omarchy lock, no Python, foot banner + DejaVu monospace, isolation PASS. | `doctor-1798237378` |
+| `./lab/run fmt-fix`, `./lab/run fmt` | **PASS** | Formatting applied/checked. | `fmt-fix-1798237486`, `fmt-1798237486` |
+| `./lab/run clippy` | **PASS** | `--all-targets -- -D warnings`. | `clippy-1798237487` |
+| `./lab/run test` | **PASS** | **134 passed + 5 ignored**: 63 lib, 7 `app_protocol`, 8 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 7 input, 21 integration, 4 journal, 7 `wm`; ignored 2 `app_terminal`, 1 `faults_extended`, 2 `wm_court`; 22 s, peak 60,006,400 B, `oom_kill=0`. | `test-1798237492` |
+| `./lab/run faults` | **PASS** | **101/101 copy** and **101/101 arena**; copy FD 12/12 RSS 4988→4988 KiB; arena FD 12/12 RSS 5084→5084 KiB; seed `0x50696b6573210001`. | `faults-1798237417` |
+| authority boundary (`cargo test --test authority_boundary`) | **PASS** | **8/8** (no renderer/DRM tokens in production authority/core). | `shell-1798237419` |
+| `./lab/run app-court` | **PASS** | M1.1 2/2 foot 1.29.0-2: proofs `abc`,`d`,`A`; idle recover 2403 µs, active detect/recover 4985/27301 µs; FD 12/12, RSS delta 0 KiB; clean teardown. | `app-court-1798237422` |
+| `./lab/run wm-court` | **PASS** | M1.2 2/2 real foot: tiling/configures/focus proofs `ab`/`cd`, exact oracles, idle/active recovery proofs `ef`/`g`, connection IDs `1,2,3`/PIDs/focus unchanged; idle recover 2398 µs, active detect/recover 4262/27232 µs; FD 15→18, RSS 5540→5868 KiB (+328); elapsed 316/222 ms. | `wm-court-1798237423` |
+| `./lab/run seam` | **PASS** | Accelerated-seam clippy, probe 1/1, authority boundary 8/8. | `seam-1798237426` |
+| `./lab/run gl-seam` | **PASS** | GL clippy, `gles_worker` 1/1, `egl_probe` 1/1, boundary 8/8, release `accelerated_gl` 5/5 (software llvmpipe, nested contract only). | `gl-seam-1798237432` |
+| `./lab/run bench` | **PASS** (informational) | Release 8/8; direct 16.46, monolithic 34.32, split copy 54.98, mapped 71.51, arena 42.67 µs/frame; arena ratio 1.24× / overhead 24.3% (budget check FAIL informational); no new performance claim. | `bench-1798237460` |
+| `./lab/run faults-extended --shard 0 --shards 100 --max-seconds 120 --debug` | **PASS** | Bounded shard smoke (not full 100k): **1000/1000** across all 7 courts (static 200, continuous 200, multi 200, retired 100, backpressure 100, output 100, mixed 100), wall 9758 ms, peak 30,199,808 B. | `faults-extended-1798237519` |
+| `./lab/run drm-session-court` | **PASS** | Guest synthetic VKMS/writeback-oracle session court 16 cycles, seed 20261225, scope `not-physical-GPU not-R2 not-R3`; guest wall 11 s. Run because shared authority/IPC/recovery code changed. | `drm-session-court-1798237543` |
+
+- **What this record proves:** within the headless software 320×240 lab, WM
+  layout/visibility/workspace/focus/commit/remove changes are admitted and
+  applied atomically as one scene generation/transaction/worker full-scene
+  composition; admission backpressure defers the whole target into one bounded
+  coalesced pending state and retries without partial WM/input/configure
+  advance; repeated switching during restoration and disconnects coalesce and
+  retire legally; no intermediate mixed-workspace frame is composed and exact
+  final/retained solid oracles match for copy and arena transports. Hidden-only
+  animation produces no frames, IPC, scene-generation or input/configure work
+  and bounded bookkeeping/snapshots. The xdg-shell subset rejects unconfigured
+  buffer commits and invalid/stale acks with normative codes while accepting
+  valid ack-then-commit, older-pending then latest ack sequences and
+  destroy-before-ack cleanup; real unmodified foot courts remain green.
+- **What this record does not prove / non-claims:** no production WM/Hyprland
+  emulation, no floating/gaps/configurable bindings/layer-shell/lock/seat/login,
+  no physical GPU/DRM/input, software headless only, foot only real app,
+  synthetic input only. Configure/ack covers the single-toplevel subset only
+  (no popups/subsurfaces/CSD/resize states; no full unmap/re-initial-configure
+  cycle beyond existing surface removal). WM client commits that cannot be
+  admitted are rejected atomically rather than deferred; `Scene` copy transport
+  transiently carries one fd per visible layer per in-flight scene (bounded,
+  released on convergence), arena stays zero-fd. Hidden commits still copy the
+  client snapshot into retained authority storage. Saturating fixed-backend
+  timings and CPU ticks are warm debug-lab observations, not performance claims.
+- **NOT RUN:** full `./lab/run faults-extended` 100,000-recovery campaign (a
+  bounded 1000/1000 shard smoke covers the changed authority recovery/scene
+  path; the full campaign is heavyweight and locally invoked); remaining guest
+  DRM courts (`drm-court`, `drm-smithay-seam`, `drm-wb-crash`, `drm-image`) —
+  guest DRM worker/writeback/Smithay modules were not otherwise changed and
+  `drm-session-court` covers the shared production authority/IPC guest path
+  (synthetic VKMS only; not physical GPU/R2/R3).
