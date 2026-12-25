@@ -8,9 +8,13 @@ the commands actually run and their observed results. Statuses:
 
 ## Record header
 
-- **Code state:** commit `aad3140` (launcher OOM court) with M0 implementation
-  commits up to `ed786bf`; the docs batch (`docs/`, `README.md`, `LICENSE`) was
-  added in the same working tree and committed immediately after this ledger.
+- **Code state:** M0 implementation through `460f824` plus the follow-up batch
+  that added the seeded pure-reducer property test, `lab/budget.awk` /
+  `lab/reserve_selftest.sh`, and the `reserve-selftest` command. The `faults`,
+  `bench` and `oom-court` rows were captured immediately before that batch
+  (same production code; the follow-up changed only the pure-core test file
+  and extracted the launcher budget formula). `fmt`/`clippy`/`test`/`doctor`/
+  `reserve-selftest` IDs are from the final working tree.
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)` (Arch `rust 1:1.100.1-2`), clippy/rustfmt present,
   no Python, no Node.
@@ -40,10 +44,11 @@ Run order: `fmt`, `clippy`, `test`, `faults`, `bench`, `oom-court`, `omarchy`
 
 | Command | Result | Evidence summary | Artifacts |
 |---|---|---|---|
-| `./lab/run doctor` | **PASS** | Host total 125.47 GiB, available 17.50 GiB, parent max/avail `-1`; usable 17.50 GiB, headroom 5.25 GiB, requested/ceiling 4.00 GiB, cpus 2, pids 256; state_free 8819 MiB, docker_root_free 24026 MiB. All 24 checks PASS: uid/gid 1000, memory.max=4294967296, swap=0, cpu.max=`200000 100000`, pids=256, noprivs=1, seccomp=2, caps 0, host Wayland/DISPLAY/DBus unset, no host paths in env, no network, state writable, image id matches lock, rustc 1.100.1, Omarchy v4.6.3 fixture + lock commit, no python package in image. | `lab/artifacts/doctor-1798174566` |
-| `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798174695` |
-| `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798174695` |
-| `./lab/run test` | **PASS** | 28 tests passed, 0 failed: 14 lib unit tests, 6 `integration`, 6 `hostile`, 1 `faults`, 1 `bench` (debug). Exit 0, peak RSS 233,279,488 bytes, oom_kill=0, 15 s. | `lab/artifacts/test-1798174695` |
+| `./lab/run doctor` | **PASS** | Host total 125.47 GiB, available 17.50 GiB, parent max/avail `-1`; usable 17.50 GiB, headroom 5.25 GiB, requested/ceiling 4.00 GiB, cpus 2, pids 256; state_free 8819 MiB, docker_root_free 24026 MiB. All 24 checks PASS: uid/gid 1000, memory.max=4294967296, swap=0, cpu.max=`200000 100000`, pids=256, noprivs=1, seccomp=2, caps 0, host Wayland/DISPLAY/DBus unset, no host paths in env, no network, state writable, image id matches lock, rustc 1.100.1, Omarchy v4.6.3 fixture + lock commit, no python package in image. (Re-run after `budget.awk` extraction: same PASS verdict.) | `lab/artifacts/doctor-1798174789` (earlier `doctor-1798174566`) |
+| `./lab/run reserve-selftest` | **PASS** | 22 mocked small-host assertions inside the bounded container: 8 GiB/6 GiB host → ceiling 2 GiB; ignored cgroup `max`; tiny 2 GiB/1 GiB host → ceiling 0 (launcher floor refuses); parent/child cgroup limits → ceiling 3 GiB; 5 GiB parent limit → exactly 1 GiB floor; `1536m` request honored below cap. Exit 0. | `lab/artifacts/reserve-selftest-1798174789` |
+| `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798174839` |
+| `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798174839` |
+| `./lab/run test` | **PASS** | 29 tests passed, 0 failed: 15 lib unit tests (including seeded pure-reducer property test: 32 seeds × 400 events with model-based in-flight/callback/snapshot-release invariants), 6 `integration`, 6 `hostile`, 1 `faults`, 1 `bench` (debug). Exit 0, peak RSS 368,152,576 bytes, oom_kill=0, 16 s. Note: `cargo test` runs the bench test in debug too (~12.6 s). | `lab/artifacts/test-1798174840` |
 | `./lab/run faults` | **PASS** | 101 seeded recoveries (seed `0x50696b6573210001`, 63 iterations) in 0.91 s. Kinds: `arm_replace` 38, `before_ready_pause` 14, `idle_kill` 11, `recv_pause` 11, `after_import_pause` 10, `after_completion_pause` 10, `before_completion_pause` 7. Every recovery: accepted_connections=1, active id unchanged, exact frame pixels + header epoch/PID, callback once, no stale/duplicate, in_flight/pending_callbacks=0, snapshots ≤ 1, retired_workers=0. Post-warmup (58 samples): authority FD min=max=12; VmRSS min=max=base=final=4704 KiB, delta 0. See below for timing split. | `lab/artifacts/faults-1798174710` |
 | `./lab/run bench` | **PASS (measurement executed); split CPU budget FAIL** | Release, 5000 frames after 200 warmup, 1×160×120 XRGB over 320×240 headless. Mono: latency p50/p95/p99 = 34.2/47.1/52.9 µs (max 85.9, mean 35.4); CPU 35.34 µs/frame. Split: latency p50/p95/p99 = 73.0/80.5/89.7 µs (max 120.6, mean 74.5); CPU 81.86 µs/frame (17.86 bench/client-side + 64.00 authority+worker; child 32 ticks at 10 ms resolution) → **2.32×, +131.7%** vs mono. Per frame: 1 authority→worker `Present` (+1 `Presented` reply by protocol), 1 fd passed, 1 snapshot created, 76,800 snapshot bytes copied, 307,248 output bytes written. Memory: idle authority 3260 KiB / worker 2864 KiB; end 3440 / 3252 KiB; end authority FDs 12, worker FDs 5, worker threads 1. Earlier 5000-frame run observed +145.3% (2.45×); provisional 5% split CPU target is **not met** on this SHM software path. | `lab/artifacts/bench-1798174711` (earlier `bench-1798174501`) |
 | `./lab/run oom-court` | **PASS** | Disposable container 64 MiB RAM, 64 MiB memory+swap, 1 CPU, 64 PIDs (below verified budget): probe `awk` allocation loop killed; console `oom-probe-start`, `oom-probe-exit=137`; `exit_status=137`, `timed_out=no`, `memory.peak=67108864`, `memory.events` `oom_kill=1`, `docker_oom_killed=true`, survived=0. Classified as OOM kill; no retry. | `lab/artifacts/oom-court-1798174712` |
@@ -150,8 +155,10 @@ policy, not detection delay. Recovery wall time for that class is 27 ms.
   includes barrier hold for planted faults. No randomized/interleaved multi-run
   campaign yet.
 - **Host-reserve policy:** `doctor` verifies the current host and refuses if
-  unverifiable; mocked small-host readings for the reserve formula were **NOT
-  TESTED** (hypothesis H5).
+  unverifiable; the budget formula is now exercised with mocked small-host
+  readings by `./lab/run reserve-selftest` inside the bounded container. This
+  covers the arithmetic/refusal logic, not Docker cgroup enforcement on an
+  untested host class (verify with `doctor` there).
 - **Miri:** **NOT RUN** (no Miri component in the pinned image; pure reducer is
   `deny(unsafe_code)` but Miri coverage of eligible pure code is not claimed).
 - **Fuzzing:** **NOT RUN** (no time-boxed fuzz target added yet; hostile and
@@ -176,6 +183,7 @@ suite & case IDs / PASS / FAIL / SKIP / NOT RUN
 raw artifact paths / first failure / known losses / unsupported behaviors
 ```
 
-Next smallest tasks: add mocked host-reserve checks and a seeded pure-reducer
-property test (plus a time-boxed fuzz target), then begin M1 (seats/input +
-larger xdg-shell semantics) only with matching executable courts.
+Next smallest tasks: add a time-boxed fuzz target for the pure reducer and IPC
+frame decoder (with RSS/time/corpus caps), deepen the Smithay DRM/exporter seam
+research, then begin M1 (seats/input + larger xdg-shell semantics) only with
+matching executable courts.

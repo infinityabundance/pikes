@@ -215,9 +215,11 @@ integration or model is implemented.
   heavy, unverifiable, and not required for the fixture).
 - **Risk:** The sparse fixture is not a full shell install and upstream tests
   use Python/Node, so `./lab/run omarchy` is SKIP and G4 remains open. The
-  Docker lab cannot validate physical KMS/page flips/hardware OOM.
-  `compute_budget` mocked small-host readings are not exhaustively tested yet
-  (hypothesis H5).
+  Docker lab cannot validate physical KMS/page flips/hardware OOM. The
+  budget/headroom formula (`lab/budget.awk`) is verified with mocked
+  small-host readings inside the bounded container by
+  `./lab/run reserve-selftest`; real cgroup enforcement is verified per host
+  by `./lab/run doctor`.
 - **Acceptance:** `./lab/run doctor` PASS on isolation, limits, pins and
   absence of Python; `./lab/run test/faults/bench/oom-court` execute offline
   (`--network=none`), and each run records peak memory and OOM deltas.

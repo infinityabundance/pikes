@@ -668,4 +668,253 @@ mod tests {
             .iter()
             .any(|e| matches!(e, Effect::ReleaseSnapshot(SnapshotId(10)))));
     }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn seeded_event_streams_preserve_reducer_invariants() {
+        for seed in 1u64..=32 {
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+            let mut core = SessionCore::new(WorkerEpoch(1));
+            let mut next_snapshot = 1u64;
+            let mut max_snapshot_ever = 0u64;
+            let mut committed_seqs: Vec<u64> = Vec::new();
+            let mut restore_seq: Option<u64> = None;
+            let mut model_in_flight: BTreeSet<u64> = BTreeSet::new();
+            let mut model_uncompleted: BTreeSet<u64> = BTreeSet::new();
+            let mut completed: BTreeSet<u64> = BTreeSet::new();
+            let mut released: BTreeSet<SnapshotId> = BTreeSet::new();
+
+            for step in 0..400u64 {
+                let epoch_before = core.epoch;
+                let phase_before = core.phase;
+                let stale_before = core.stale_rejected;
+                let kind = rng.below(10);
+                let event = match kind {
+                    0 | 1 => Event::AcceptConnection {
+                        connection: conn(rng.below(5) + 1),
+                    },
+                    2 => Event::DisconnectConnection {
+                        connection: conn(rng.below(5) + 1),
+                    },
+                    3..=5 => {
+                        let snapshot_id = next_snapshot;
+                        next_snapshot += 1;
+                        max_snapshot_ever = snapshot_id;
+                        let width = match rng.below(12) {
+                            0 => 0,
+                            1 => 5000,
+                            2 => 4096,
+                            _ => (rng.below(64) + 1) as u32,
+                        };
+                        let height = if width == 4096 {
+                            4096
+                        } else {
+                            (rng.below(64) + 1) as u32
+                        };
+                        Event::Commit {
+                            layer: Layer {
+                                surface: SurfaceKey {
+                                    connection: conn(rng.below(5) + 1),
+                                    surface: rng.below(4) + 1,
+                                },
+                                snapshot: SnapshotId(snapshot_id),
+                                generation: rng.below(5) + 1,
+                                width,
+                                height,
+                                x: (rng.below(21) as i32) - 10,
+                                y: (rng.below(21) as i32) - 10,
+                                format: if rng.below(2) == 0 {
+                                    PixelFormat::Xrgb8888
+                                } else {
+                                    PixelFormat::Argb8888
+                                },
+                            },
+                        }
+                    }
+                    6 => {
+                        let epoch = if rng.below(6) == 0 {
+                            WorkerEpoch(epoch_before.0.wrapping_add(rng.below(3) + 1))
+                        } else {
+                            epoch_before
+                        };
+                        Event::WorkerReady { epoch }
+                    }
+                    7 | 8 if core.phase != WorkerPhase::Degraded => {
+                        let stale = rng.below(7) == 0;
+                        let epoch = if stale {
+                            WorkerEpoch(epoch_before.0.wrapping_add(1))
+                        } else {
+                            epoch_before
+                        };
+                        let seq = if stale {
+                            if committed_seqs.is_empty() {
+                                1
+                            } else {
+                                committed_seqs[rng.below(committed_seqs.len() as u64) as usize]
+                            }
+                        } else if let Some(seq) = restore_seq.take() {
+                            seq
+                        } else if rng.below(3) == 0 || committed_seqs.is_empty() {
+                            rng.below(200) + 1
+                        } else {
+                            committed_seqs[rng.below(committed_seqs.len() as u64) as usize]
+                        };
+                        Event::WorkerPresented { epoch, seq }
+                    }
+                    _ => {
+                        if core.phase == WorkerPhase::Degraded {
+                            Event::AcceptConnection {
+                                connection: conn(rng.below(5) + 1),
+                            }
+                        } else {
+                            let epoch = if rng.below(8) == 0 {
+                                WorkerEpoch(epoch_before.0.wrapping_add(1))
+                            } else {
+                                epoch_before
+                            };
+                            let reason = match rng.below(5) {
+                                0 => FailureReason::Exit,
+                                1 => FailureReason::Stall,
+                                2 => FailureReason::Protocol,
+                                3 => FailureReason::SpawnFailed,
+                                _ => FailureReason::WorkerError,
+                            };
+                            Event::WorkerFailed { epoch, reason }
+                        }
+                    }
+                };
+
+                match core.reduce(event.clone()) {
+                    Ok(effects) => {
+                        if let Event::WorkerReady { epoch }
+                        | Event::WorkerPresented { epoch, .. }
+                        | Event::WorkerFailed { epoch, .. } = &event
+                        {
+                            if *epoch != epoch_before {
+                                assert!(
+                                    effects.is_empty(),
+                                    "stale event produced effects: seed={seed} step={step}"
+                                );
+                                assert_eq!(core.epoch, epoch_before);
+                                assert_eq!(core.phase, phase_before);
+                                assert_eq!(core.stale_rejected, stale_before + 1);
+                            }
+                        }
+                        for effect in &effects {
+                            match effect {
+                                Effect::Committed { seq } => {
+                                    committed_seqs.push(*seq);
+                                    assert!(
+                                        model_uncompleted.insert(*seq),
+                                        "duplicate commit seq {seq}"
+                                    );
+                                }
+                                Effect::SendPresent { seq, layer } => {
+                                    assert!(
+                                        model_in_flight.insert(*seq),
+                                        "SendPresent for already in-flight seq {seq}"
+                                    );
+                                    assert!(
+                                        core.snapshot_referenced(layer.snapshot),
+                                        "presented snapshot not referenced"
+                                    );
+                                }
+                                Effect::CompleteCallbacks { seq } => {
+                                    assert!(
+                                        model_uncompleted.remove(seq),
+                                        "callback completed for non-pending seq {seq}: seed={seed} step={step}"
+                                    );
+                                    assert!(
+                                        completed.insert(*seq),
+                                        "seq {seq} completed twice: seed={seed} step={step}"
+                                    );
+                                    model_in_flight.remove(seq);
+                                }
+                                Effect::ReleaseSnapshot(id) => {
+                                    assert!(released.insert(*id), "snapshot {id:?} released twice");
+                                    assert!(
+                                        !core.snapshot_referenced(*id),
+                                        "released referenced snapshot {id:?}: seed={seed} step={step}"
+                                    );
+                                }
+                                Effect::SendHello { seq, layers, .. } => {
+                                    restore_seq = Some(*seq);
+                                    for layer in layers {
+                                        assert!(core.snapshot_referenced(layer.snapshot));
+                                    }
+                                }
+                                Effect::SpawnWorker { .. }
+                                | Effect::InvalidateOutput { .. }
+                                | Effect::SendRemove { .. } => {}
+                            }
+                        }
+                        if let Event::WorkerFailed { epoch, .. } = &event {
+                            if *epoch == epoch_before {
+                                assert!(effects
+                                    .iter()
+                                    .any(|e| matches!(e, Effect::InvalidateOutput { .. })));
+                                model_in_flight.clear();
+                                restore_seq = None;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        assert!(
+                            matches!(event, Event::Commit { .. }),
+                            "unexpected reducer error for non-commit: seed={seed} step={step}"
+                        );
+                        assert_eq!(core.epoch, epoch_before);
+                        assert_eq!(core.phase, phase_before);
+                        assert_eq!(core.stale_rejected, stale_before);
+                        assert_eq!(core.in_flight_len(), model_in_flight.len());
+                        assert_eq!(core.pending_callbacks(), model_uncompleted.len());
+                    }
+                }
+
+                // restart_attempts is a lifetime counter; the crash-loop bound
+                // applies to consecutive failures.
+                assert!(core.consecutive_failures <= MAX_RESTART_ATTEMPTS + 1);
+                assert!(core.in_flight_len() <= MAX_IN_FLIGHT);
+                assert!(core.pending_callbacks() <= MAX_PENDING_CALLBACKS);
+                assert!(core.scene.len() <= MAX_LAYERS);
+                assert_eq!(
+                    core.in_flight_len(),
+                    model_in_flight.len(),
+                    "in-flight model mismatch: seed={seed} step={step}"
+                );
+                assert_eq!(
+                    core.pending_callbacks(),
+                    model_uncompleted.len(),
+                    "callback model mismatch: seed={seed} step={step}"
+                );
+                if core.phase == WorkerPhase::Running {
+                    assert!(core.restore_seq.is_none());
+                }
+                if core.phase == WorkerPhase::Degraded {
+                    assert_eq!(core.consecutive_failures, MAX_RESTART_ATTEMPTS + 1);
+                }
+                for layer in core.scene.values() {
+                    assert!(layer.snapshot.0 <= max_snapshot_ever);
+                }
+                for use_ in core.in_flight.values() {
+                    assert!(use_.snapshot.0 <= max_snapshot_ever);
+                }
+            }
+        }
+    }
 }

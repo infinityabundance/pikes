@@ -72,6 +72,7 @@ host. There is no Python anywhere.
 ./lab/run faults     # seeded 100+ recovery court (same as faults test target)
 ./lab/run bench      # release monolithic vs split-worker benchmark
 ./lab/run oom-court  # disposable 64 MiB cgroup OOM classification court
+./lab/run reserve-selftest  # budget/headroom formula with mocked small hosts
 ./lab/run fmt        # cargo fmt --check
 ./lab/run fmt-fix    # cargo fmt --all in the bounded container (repo writable)
 ./lab/run clippy     # cargo clippy --all-targets -- -D warnings

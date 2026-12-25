@@ -146,10 +146,13 @@ observed facts that constrain later gates:
 - **H4 (Omarchy adapter):** A small stable Pikes control API can satisfy the
   audited Quickshell/Hyprland integration points without impersonating
   unsupported Hyprland operations. Not designed or tested yet.
-- **H5 (host-reserve policy):** The launcher budget computation matches the
-  documented reserve rule for the current host; mocked small-host readings
-  have not been exercised beyond the observed `compute_budget` code path.
-  Verify before relying on it for CI or other hosts.
+- **H5 (host-reserve policy):** The budget arithmetic is extracted to
+  `lab/budget.awk` and exercised with mocked small-host readings by
+  `./lab/run reserve-selftest` (22 assertions covering headroom floor, parent
+  cgroup limits, ignored `max`, exact 1 GiB floor and explicit lower
+  request). This verifies the formula inside the bounded container; Docker's
+  actual cgroup enforcement is verified separately by `./lab/run doctor` on
+  each host. Behaviour on an untested host class remains unverified.
 
 ## 6. Source URLs
 
