@@ -116,15 +116,31 @@ claim is made.
 - A snapshot is referenced by at most the scene layer for its surface and/or
   an in-flight presentation use for the current epoch.
 - **Arena slot retirement and quarantine:** a published slot is immutable
-  until explicitly retired. Releasing an arena snapshot that was sent with
-  `(epoch, seq)` records `ArenaRetire { offset, alloc_len, epoch, seq }`; it is
-  reusable only when `epoch == current epoch && core.presented_seq >= seq`, or
-  when `epoch` is superseded and no quarantined retired worker of that epoch
-  remains (retired workers carry their epoch until reaped). Otherwise the slot
-  stays quarantined (`arena_retiring_slots`). Published-slot immutability is
-  therefore enforced by this ownership state machine rather than
-  `F_SEAL_WRITE`; a slot allocation failure follows the normal commit
-  rejection path.
+  until explicitly retired. Each `SnapshotEntry` records
+  `sent_epochs: BTreeSet<u64>` — every worker epoch to which a message
+  referencing the slot was successfully sent (not just the last publication).
+  Releasing a published arena snapshot records
+  `ArenaRetire { offset, alloc_len, reader_epochs }`. A slot is reusable only
+  when every reader epoch is either (a) the current epoch and the authority's
+  `WorkerSceneShadow` no longer references the slot's offset, or (b) a
+  superseded epoch with no live entry in `worker.retired` (its worker process
+  was reaped/killed). Never-sent snapshots (empty `sent_epochs`) free
+  immediately. Acknowledging the original publication alone is not
+  sufficient: the worker may still hold the slot in a composed layer map.
+  The shadow tracks the current epoch's applied worker layer map
+  (surface → offset) and pending sent layer-affecting ops (`Hello` full offset
+  map, `Present` surface → offset, arena `Remove`) with their `seq`. On a
+  valid `Presented { epoch, seq }` for the current epoch (verified by core
+  `awaits_completion`), pending ops with `op.seq <= seq` are applied in FIFO
+  order **before** core dispatch, so `ReleaseSnapshot` effects see the
+  updated worker state; stale, duplicate or unknown acknowledgements do not
+  touch the shadow. The shadow is cleared when the current worker ends; older
+  epochs remain conservatively quarantined through `worker.retired` until
+  reaped. Otherwise the slot stays quarantined (`arena_retiring_slots`, the
+  count of slots awaiting superseding acknowledgement or worker reap).
+  Published-slot immutability is therefore enforced by this ownership state
+  machine rather than `F_SEAL_WRITE`; a slot allocation failure follows the
+  normal commit rejection path. There is no IPC or protocol change.
 - Release rule: a snapshot is released (removed from the authority map and
   its fd dropped) only when no scene layer and no in-flight use references it.
   This includes replacement of a surface layer by a newer commit, surface
@@ -277,7 +293,9 @@ invariant is claimed yet).
   `output_epoch`, `output_failures`, `workers_spawned`, `spawn_refusals`,
   `restoring`, `restore_watermark`, `pending_restore_commits`, `pending_removes`,
   `arena_bytes`, `arena_free_bytes`, `arena_allocations`,
-  `arena_retiring_slots` (plus existing `output_path`, `ipc_messages`,
+  `arena_retiring_slots` (slots quarantined until every reader epoch
+  acknowledges a superseding operation or its worker is reaped; plus existing
+  `output_path`, `ipc_messages`,
   `ipc_fds_passed`, `presented_seq`, `duplicates_ignored`, `stale_rejected`,
   snapshot/supervision counters).
 - This socket is trusted-local harness control, not a public API and not a
@@ -348,7 +366,7 @@ invariant is claimed yet).
 | Reusable IPC buffers | one send + one receive buffer per process (plus one retired-drain receive buffer on the authority), each bounded ≤ 64 KiB | authority/worker IPC loops |
 | Snapshot arena capacity | page-rounded `snapshot_budget_bytes`, capped at `MAX_ARENA_BYTES = 64 MiB`; fixed, non-growing | `arena_capacity` / `AuthorityArena::create` |
 | Arena slot | page-rounded snapshot bytes (fixture 76,800 B → 77,824 B slot), page-aligned offset, within arena; allocation failure rejects commit | allocator + IPC `validate_arena_slice` |
-| Arena seals | `F_SEAL_SHRINK` + `F_SEAL_GROW` only; `F_SEAL_WRITE` intentionally omitted; published-slot immutability enforced by explicit retirement/quarantine | `src/arena.rs` + session retirement state |
+| Arena seals | `F_SEAL_SHRINK` + `F_SEAL_GROW` only; `F_SEAL_WRITE` intentionally omitted; published-slot immutability enforced by explicit retirement/shadow/quarantine | `src/arena.rs` + session retirement and shadow state |
 | Restart attempts | 4, then `Degraded` | core reducer |
 | Worker stall deadline | 500 ms default (`--worker-stall-ms`) | authority timers |
 | Retired stalled worker grace | 3000 ms default (`--worker-retire-grace-ms`) | authority timers |
@@ -360,7 +378,8 @@ at commit time, but there is still no IPC ring byte budget; synchronous SHM
 snapshot copying happens inside Wayland dispatch within the per-surface and
 aggregate budgets. The arena path removes per-frame memfd creation, sealing,
 fd transfer and remapping, but its published-slot immutability depends on the
-explicit retirement/quarantine state machine rather than `F_SEAL_WRITE`.
+explicit retirement/shadow/quarantine state machine rather than
+`F_SEAL_WRITE`.
 Stress measurements are still required before increasing protocol scope.
 
 ## 8.1 Benchmark-only in-process presenter (not a session mode)
@@ -415,9 +434,10 @@ advertised as a supported session or recovery mode.
      and ≤ `MAX_ARENA_BYTES`, maps it `PROT_READ`/`MAP_SHARED` once, and
      `slice(offset, len)` returns a bounds-checked borrow valid for the mapping
      lifetime; no concurrent write to a published slot can occur because the
-     authority reuses a slot only after the acknowledgement watermark or
-     retired-worker reaping contract above. An `mmap` error is rejected before
-     use.
+     authority reuses a slot only when every reader epoch has acknowledged a
+     superseding operation that no longer references it or that epoch's worker
+     process has been reaped (explicit shadow/quarantine contract above). An
+     `mmap` error is rejected before use.
   3. **Worker IPC/output/arena fd takeover** (`src/backend/worker.rs::run_worker`):
      descriptors are inherited from the authority at exec, are open, and
      ownership is transferred exactly once into `OwnedFd`/`File`. The
@@ -432,8 +452,8 @@ advertised as a supported session or recovery mode.
 
 | Suite | Proves | Does not prove |
 |---|---|---|
-| `src` unit tests (28) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose determinism/blend | Coverage-guided fuzzing, real protocol connections |
-| `tests/integration.rs` (15) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
+| `src` unit tests (29) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit test `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose determinism/blend | Coverage-guided fuzzing, real protocol connections |
+| `tests/integration.rs` (17) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap) | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds and `arena_retiring_slots=0` | All interleavings, physical presentation, GPU fences |
 | `tests/bench.rs` (1) | Five-path release benchmark: direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty |

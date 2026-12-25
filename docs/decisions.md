@@ -574,7 +574,8 @@ integration or model is implemented.
 - **Acceptance:** IPC unit tests (roundtrip, fd-count rejection, arena slice
   validation, bounded decoder fuzz) pass; the release benchmark reports
   `minflt=0` for the arena path and no per-frame 64 KiB receive allocation;
-  all 53 tests pass with reused buffers.
+  all tests pass with reused buffers (53 at that batch; 56 now with the D20
+  retirement tests).
 - **Reverse if:** Messages grow beyond 64 KiB or concurrent/pipelined sends
   require multiple in-flight buffers; then add a bounded pool or ring with an
   explicit byte budget (D13) rather than unbounded per-message allocation.
@@ -592,13 +593,29 @@ integration or model is implemented.
   copied once by the authority directly into a page-aligned slot from a
   deterministic first-fit coalescing free list; `HelloArena`/`PresentArena`
   IPC carry `(offset, len)` with zero descriptors. Published-slot immutability
-  is enforced by explicit slot retirement: releasing a published snapshot
-  pushes `ArenaRetire { offset, alloc_len, epoch, seq }`; the slot is reusable
-  only when `epoch == current epoch && core.presented_seq >= seq`, or when
-  `epoch` is superseded and no quarantined retired worker of that epoch
-  remains. Retired workers carry their epoch and remain quarantined until
-  reaped; `arena_retiring_slots` exposes the quarantine. Default transport
-  remains `copy`; arena is selectable for ablation/evaluation.
+  is enforced by explicit slot retirement. Each `SnapshotEntry` tracks
+  `sent_epochs: BTreeSet<u64>` — every worker epoch to which a message
+  referencing the slot was successfully sent — rather than a single last
+  `(epoch, seq)` publication. Releasing a published snapshot pushes
+  `ArenaRetire { offset, alloc_len, reader_epochs }`. A slot is reusable only
+  when every reader epoch is either (a) the current epoch and the authority's
+  `WorkerSceneShadow` no longer references the slot's offset, or (b) a
+  superseded epoch with no live entry in `worker.retired` (its worker process
+  was reaped/killed). Never-sent snapshots (empty `sent_epochs`) free
+  immediately. Acknowledging the original publication alone is not
+  sufficient: the worker may still retain the slot in a composed layer map.
+  The current epoch's shadow tracks the applied worker layer map
+  (surface → offset) plus pending sent worker operations (`Hello` full offset
+  map, `Present` surface → offset, arena `Remove`) with their `seq`. On a
+  valid `Presented { epoch, seq }` for the current epoch (verified via core
+  `awaits_completion`), pending ops with `op.seq <= seq` are applied in FIFO
+  order **before** core dispatch, so `ReleaseSnapshot` effects observe the
+  updated worker state; stale, duplicate or unknown acknowledgements do not
+  touch the shadow. The shadow is cleared when the current worker ends; older
+  epochs remain conservatively quarantined through `worker.retired` until
+  reaped. `arena_retiring_slots` exposes the quarantine. There is no IPC or
+  protocol change and no new dependency; `copy` remains the default transport
+  and arena is selectable for ablation/evaluation.
 - **Alternatives:** Per-frame sealed memfd copy/mapped transport (default
   `copy`; mapped measured negative at this frame size — see D12); arena with
   `F_SEAL_WRITE` plus per-frame remap (`F_SEAL_WRITE` forbids reuse; remapping
@@ -607,33 +624,55 @@ integration or model is implemented.
   growable arena (rejected: fixed capacity with explicit allocation failure
   keeps the budget honest and the mapping/lifetime simple); reference counting
   without acknowledgement/quarantine (rejected: a worker may still read a
-  published slot after a replacement retires the old epoch).
+  published slot after a replacement retires the old epoch); a single
+  last-publication `(epoch, seq)` retirement record (the previous rule;
+  rejected: it freed a slot when the original publication was acknowledged or
+  when a new epoch's `Hello` overwrote the record, even though a worker could
+  still read the old offset from its layer map, and it lost a still-alive
+  retired epoch's reader set across epochs).
 - **Risk:** Because `F_SEAL_WRITE` is absent, a buggy authority could overwrite
   a slot a live worker still reads; memory safety of `WorkerArenaMap::slice`
-  depends on the explicit retirement/quarantine contract. The worker already
-  maps read-only, but immutability is ownership-enforced rather than
-  kernel-enforced. Capacity is capped by the aggregate budget and allocation
-  failure follows the existing commit-rejection path; page rounding wastes
-  padding on small frames (77,824 B per 76,800 B fixture frame). Copy stays
-  default until larger-frame/accelerated evidence justifies another default.
+  depends on the explicit retirement/shadow/quarantine contract. The worker
+  already maps read-only, but immutability is ownership-enforced rather than
+  kernel-enforced. The shadow must stay in exact `seq` send order and must be
+  updated before core dispatch on valid acknowledgements; no-op on
+  stale/duplicate/unknown acks and clearing on current-worker loss are
+  required for correctness. Capacity is capped by the aggregate budget and
+  allocation failure follows the existing commit-rejection path; page
+  rounding wastes padding on small frames (77,824 B per 76,800 B fixture
+  frame). Copy stays default until larger-frame/accelerated evidence justifies
+  another default.
 - **Acceptance:** Arena unit tests (allocator, capacity, authority copy +
-  worker read-only slice, unsealed rejection); IPC
-  `arena_messages_roundtrip_and_validate_slices`; integration
-  `arena_snapshot_transport_recovers_and_reuses_slots` (200,000 B budget ->
-  200,704 B arena -> two 77,824 B slots, 60 frames prove reuse, exact
-  `arena_free_bytes`, `ipc_fds_passed=0`),
+  worker read-only slice, unsealed rejection); session unit test
+  `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (pending
+  `Hello`, superseding `Present`, replacement `Hello`, removal ack,
+  superseded-epoch reader pinning, never-sent immediate free, idempotent/low
+  acks, shadow clear); IPC `arena_messages_roundtrip_and_validate_slices`;
+  integration `arena_snapshot_transport_recovers_and_reuses_slots` (200,000 B
+  budget -> 200,704 B arena -> two 77,824 B slots, 60 frames prove reuse,
+  exact `arena_free_bytes`, `ipc_fds_passed=0`),
   `arena_transport_recovers_at_submission_boundaries`,
   `arena_commit_during_restore_retires_only_after_ack` (`arena_retiring_slots=1`
   until the restoration `Hello` is acknowledged; restored frame A remains
-  visible from the quarantined slot); `tests/faults.rs` runs the 101-recovery
-  seeded court on both copy and arena; `tests/bench.rs` adds the fifth path
-  `wayland_split_arena` asserting `arena_allocations = WARMUP+FRAMES = 5200`,
-  `ipc_fds=0` and `arena_retiring_slots=0`. Latest release run (software SHM
-  headless, 76.8 KiB frames): arena 65.81 µs/frame (+14.2% vs monolithic
-  57.61) vs copy 78.84 (+36.9%); p50 59.5 vs 55.7 µs. The split overhead is
-  reduced from ~35–37% to ~10–14% across two runs but still misses the 5%
-  budget and the -20% target; mapped remains slower (+64.6%).
+  visible from the quarantined slot),
+  `arena_adversarial_multi_client_slot_reuse_waits_for_superseding_ack`
+  (5-slot arena, two clients, worker paused before completion; replacement
+  top surface + lower commit; the old rule showed retiring=0/free=163840 and
+  corrupted output, while now `snapshots=3`, `retiring=2`, `free=8192`, output
+  stays frame 2 then frame 4, post-destroy frame 5, connection IDs unchanged),
+  and `arena_retired_worker_pins_slots_across_epochs_until_reaped` (stalled
+  restore worker retired alive; epoch 3 replaces S1; the slot stays
+  quarantined while the retired worker lives across pressure commits, its stale
+  completion is rejected, and the slot frees and free space recovers after
+  reap); `tests/faults.rs` runs the 101-recovery seeded court on both copy and
+  arena; `tests/bench.rs` adds the fifth path `wayland_split_arena` asserting
+  `arena_allocations = WARMUP+FRAMES = 5200`, `ipc_fds=0` and
+  `arena_retiring_slots=0`. Latest release run (8b1004c, software SHM
+  headless, 76.8 KiB frames): arena 65.31 µs/frame (+14.2% vs monolithic
+  57.18) vs copy 78.38 (+37.1%) and mapped 96.05 (+68.0%); p50 58.2 vs 54.7
+  µs. The split overhead remains ~14% on the arena path and still misses the
+  5% budget and the -20% target.
 - **Reverse if:** Larger-frame or accelerated-path measurements reverse the
   copy/arena tradeoff, a threat model requires kernel `F_SEAL_WRITE`
   protection, or dmabuf/lease ownership supersedes arena snapshots; keep the
-  explicit retirement/quarantine invariant in any replacement.
+  explicit retirement/shadow/quarantine invariant in any replacement.

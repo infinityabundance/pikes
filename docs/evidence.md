@@ -17,8 +17,11 @@ commands actually run and observed results. Statuses:
   with ablation (`copy` default, `mapped` negative result), retired-worker
   output regression, and research-note refinements; then `2d24531`
   (output-establishment epoch guard, restoration watermark/reconciliation,
-  removal acknowledgements) and `46077fd` (reusable IPC buffers, persistent
-  snapshot arena transport, five-path high-resolution benchmark).
+  removal acknowledgements), `46077fd` (reusable IPC buffers, persistent
+  snapshot arena transport, five-path high-resolution benchmark), and
+  `8b1004c` (arena slots retire only after a superseding acknowledgement or
+  worker reaping, authority-side worker scene shadow, adversarial reuse and
+  cross-epoch retired-worker tests).
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)` (Arch `rust 1:1.100.1-2`), clippy/rustfmt present,
   no Python, no Node.
@@ -41,6 +44,102 @@ commands actually run and observed results. Statuses:
   RAM, zero swap, 2 CPUs, 256 PIDs, user 1000:1000, no-new-privileges,
   seccomp 2, caps 0, `--network=none`, host display/session env unset,
   private `XDG_RUNTIME_DIR=/lab/run`.
+
+## Record: 8b1004c (arena superseding-ack/cross-epoch slot retirement, worker scene shadow, adversarial reuse tests)
+
+- **Scope:** commit `8b1004c` changes the arena ownership contract: snapshot
+  entries track `sent_epochs` (every worker epoch a slot was successfully
+  published to), a `WorkerSceneShadow` follows the current epoch's applied
+  worker layer map plus pending sent `Hello`/`Present`/`Remove` operations and
+  applies acknowledged ops in FIFO order before core dispatch on valid
+  `Presented { epoch, seq }`, and slot reuse now requires every reader epoch
+  to be either the current epoch with no shadow reference or a superseded
+  epoch with no live retired worker. There is no IPC/protocol change, no new
+  dependency, and `copy` remains the default transport.
+- **Backend/scope:** bounded headless Docker lab, software SHM worker, one
+  fixed 320×240 headless output, 1×160×120 XRGB fixture, 76,800 snapshot bytes
+  per frame (77,824-byte page-rounded arena slot). These are **software SHM
+  headless numbers only — not GPU/DRM/KMS or physical-presentation evidence**.
+
+### Commands and results
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run fmt-fix` | **PASS** | Formatting applied in the bounded container, exit 0. | `lab/artifacts/fmt-fix-1798180208` |
+| `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798180208` |
+| `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798180209` |
+| `./lab/run test` | **PASS** | 56 tests passed, 0 failed: 29 lib unit tests, 17 `integration`, 8 `hostile`, 1 `faults`, 1 `bench` (debug, bench 33.52 s; total 40 s, memory peak 341,667,840 bytes, oom_kill=0). Exit 0. | `lab/artifacts/test-1798180214` |
+| `./lab/run faults` | **PASS** | Seeded court (seed `0x50696b6573210001`, 63 iterations, 101 recoveries) passed on **both** transports. Copy: FD min=max=12, RSS 5136→5140 KiB (+4 KiB post-warmup over 58 samples); `detect_us` p50=0 p95=2195 p99=2211 max=2232; `recover_running_us` p50=1438 p95=26557 p99=26616 max=26709; `kill_to_verified_ms` p50=2 p95=27 p99=27 max=27. Arena: FD min=max=12, RSS 4808→4808 KiB (+0 KiB over 58 samples); `detect_us` p50=0 p95=2198 p99=2249 max=2260; `recover_running_us` p50=1342 p95=26385 p99=26498 max=26509; `kill_to_verified_ms` p50=2 p95=27 p99=27 max=27; zero per-frame fds and `arena_retiring_slots=0`. 2 s. | `lab/artifacts/faults-1798180187` |
+| `./lab/run bench` | **PASS (measurement executed); split CPU budget FAIL** | Release, 5000 frames after 200 warmup, five paths; high-resolution server CPU from `/proc/<pid>/task/*/schedstat` with 10 ms ticks cross-check, minor faults and context switches. Latest run: direct 34.79 µs CPU/frame (p50 34.7); monolithic 57.18 (client 15.29 + server 41.89), p50 54.7; split copy 78.38 (18.03 + 60.35), p50 69.3, **+37.1%** (1.37×); split mapped 96.05 (18.06 + 77.99), p50 88.3, **+68.0%** (1.68×); split arena 65.31 (18.35 + 46.96), p50 58.2, **+14.2%** (1.14×). `split_cpu_budget_5pct=FAIL overhead_pct=14.2`. All paths copy 76,800 snapshot bytes/frame; split authority sends 1 Present/frame (+ Presented reply); copy/mapped pass 1 fd/frame, arena 0. Arena `arena_free_bytes=67,031,040`, `arena_allocations=5200`, `arena_retiring_slots=0`. | `lab/artifacts/bench-1798180193` |
+
+### Latest bench detail (`bench-1798180193`, software SHM headless)
+
+- **Direct:** mean 34.79 µs CPU/frame, p50 34.7 µs.
+- **Monolithic Wayland:** mean 57.18 µs/frame (client 15.29 + server
+  41.89), p50 54.7; `server_ticks_10ms=20`, minflt=18, vol_ctx=5000,
+  nonvol_ctx=59; authority/server FDs 10; memory 3668→4040 KiB.
+- **Split copy:** mean 78.38 (client 18.03 + authority+worker 60.35), p50
+  69.3, **+37.1%** (1.37× vs monolithic); `server_ticks_10ms=30`, minflt=0,
+  vol_ctx=15000, nonvol_ctx=105; authority 12 FDs, worker 5 FDs / 1 thread.
+- **Split mapped:** mean 96.05 (18.06 + 77.99), p50 88.3, **+68.0%** (1.68×);
+  `server_ticks_10ms=38`, minflt=107,500, vol_ctx=15011, nonvol_ctx=144.
+  Negative result at 76.8 KiB; remains ablation only.
+- **Split arena:** mean 65.31 (18.35 + 46.96), p50 58.2, **+14.2%** (1.14×);
+  `server_ticks_10ms=22`, minflt=0, vol_ctx=15000, nonvol_ctx=34;
+  `arena_free_bytes=67,031,040`, `arena_allocations=5200
+  (= WARMUP+FRAMES)`, `arena_retiring_slots=0`, `ipc_fds=0/frame`;
+  authority 12 FDs, worker 5 FDs / 1 thread.
+- **Remaining performance gap:** arena still misses the provisional 5% split
+  CPU budget and the -20% target (+14.2% here; copy +37.1%, mapped +68.0%).
+  The residual is IPC round trip, worker process scheduling, composition and
+  output writes; all paths still copy 76,800 snapshot bytes per frame. Copy
+  remains the default transport; arena is selectable for ablation/evaluation.
+  No IPC/protocol change and no new dependency were added in this commit.
+
+### What this record proves
+
+1. **Slot retirement waits for superseding acknowledgement or reaping**, not
+   just acknowledgement of the original publication. `SnapshotEntry` tracks
+   `sent_epochs`; `ArenaRetire` carries `reader_epochs`; a released slot is
+   reusable only when every reader epoch is the current epoch with no
+   remaining reference in `WorkerSceneShadow` (applied worker layer map union
+   offsets referenced by pending `Hello`/`Present`/arena `Remove` ops) or a
+   superseded epoch with no live entry in `worker.retired`. Never-sent
+   snapshots free immediately. The shadow applies pending ops with
+   `op.seq <= ack` in FIFO order before core dispatch on a valid current-epoch
+   `Presented` (verified by core `awaits_completion`), ignores
+   stale/duplicate/unknown acks, and clears when the current worker ends.
+   Unit test `session::tests::arena_slot_retirement_requires_superseding_ack_or_reaped_worker`
+   covers pending `Hello`, superseding `Present`, replacement `Hello`, removal
+   ack, superseded-epoch pinning, never-sent immediate free, low/duplicate
+   acks and shadow clear.
+2. **Adversarial multi-client reuse**
+   (`integration::arena_adversarial_multi_client_slot_reuse_waits_for_superseding_ack`):
+   5-slot arena, two clients, replacement worker paused before completion, top
+   surface replacement plus lower commit. The old retirement rule yielded
+   `retiring=0`/`free=163840` and corrupted output; now `snapshots=3`,
+   `arena_retiring_slots=2`, `arena_free_bytes=8192`, output stays frame 2
+   then frame 4, post-destroy frame 5, and accepted/active connection IDs are
+   unchanged with `ipc_fds_passed=0`, `duplicates_ignored=0`, `stale_rejected=0`.
+3. **Cross-epoch retired worker pinning**
+   (`integration::arena_retired_worker_pins_slots_across_epochs_until_reaped`):
+   a stalled restore worker (epoch 2) is retired alive; epoch 3 restores and
+   later replaces S1. S1's slot stays quarantined (`arena_retiring_slots=1`)
+   across pressure commits while retired epoch 2 lives, the retired worker's
+   stale completion is rejected without changing current output/PID/epoch,
+   and the slot is freed (`arena_free_bytes` recovers by one slot) after the
+   retired worker is reaped. `arena_commit_during_restore_retires_only_after_ack`
+   still passes.
+4. **Fault court and overall suite:** unit 29, integration 17, hostile 8,
+   faults 1 (101 recoveries each on copy and arena), bench 1 = 56 tests.
+   Copy FD min=max=12, RSS +4 KiB; arena FD min=max=12, RSS +0 KiB;
+   `arena_retiring_slots=0` after recovery on the arena court.
+5. **Closes the review finding:** the superseding-acknowledgement/cross-epoch
+   slot-reuse defect (early recycling while a worker could still read a slot,
+   and loss of a still-live retired epoch's reader set across epochs) is now
+   covered by the shadow-based retirement rule and the two adversarial tests
+   above. Still **software SHM headless only**; no GPU/DRM/KMS, physical
+   presentation, or lock/input evidence is claimed.
 
 ## Record: 2d24531 + 46077fd (correctness batch, arena transport, high-resolution benchmark)
 

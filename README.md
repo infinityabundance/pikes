@@ -47,8 +47,10 @@ compositor yet.
   (default `copy`; worker `--arena-fd` for arena). The arena transport creates
   one authority memfd sized from the snapshot budget (capped at 64 MiB), maps
   it read-only once in the worker, passes `(offset, len)` with zero per-frame
-  descriptors, and retires published slots only after the acknowledgement
-  watermark or retired-worker reaping (explicit quarantine).
+  descriptors, and retires a published slot only after every reader epoch has
+  acknowledged a superseding operation that no longer references it or its
+  worker process has been reaped (authority worker-scene shadow + explicit
+  quarantine).
 - Hostile SHM inputs (oversized geometry, 64 MiB over-budget buffer without
   copying, truncated pool SIGBUS, malformed stride, unsupported format) are
   contained to the offending connection/commit; a good client continues.
@@ -71,22 +73,22 @@ compositor yet.
 - Against an **equivalent monolithic Wayland baseline** (real client + same
   authority/protocol/snapshot copy/composition/output, in-process presentation
   with memory snapshots), the latest release run (software SHM headless only,
-  not GPU/DRM evidence) measured: direct 34.10 µs CPU/frame; monolithic
-  57.61 µs/frame (client 15.46 + server 42.15, p50 55.7); **split copy
-  78.84 µs/frame** (client 18.12 + authority+worker 60.73, p50 68.8,
-  **+36.9%**); **split mapped 94.84 µs/frame** (p50 87.1, **+64.6%**, negative
-  at this 76.8 KiB fixture); **split arena 65.81 µs/frame** (client 18.13 +
-  authority+worker 47.68, p50 59.5, **+14.2%**, `minflt=0`,
-  `ipc_fds=0`, `arena_allocations=5200`, `arena_retiring_slots=0`). An earlier
-  run printed arena 64.66 (+9.8%) vs copy 78.96 (+34.1%) and mapped 93.20
-  (+58.3%). Arena therefore reduced split-only overhead from **~35–37% to
-  ~10–14%** on this workload, but it **still misses the 5% provisional budget
-  and the -20% target**; mapped remains negative and copy stays the default.
-  The remaining arena gap is IPC round trip, worker process scheduling,
-  composition and output writes; all paths still copy 76,800 snapshot bytes
-  per frame. The 5% budget is recorded as **FAIL**; accelerated-path
-  measurement is future work. See `docs/evidence.md` and D12/D16/D17/D19/D20 in
-  `docs/decisions.md`.
+  not GPU/DRM evidence) measured: direct 34.79 µs CPU/frame; monolithic
+  57.18 µs/frame (client 15.29 + server 41.89, p50 54.7); **split copy
+  78.38 µs/frame** (client 18.03 + authority+worker 60.35, p50 69.3,
+  **+37.1%**); **split mapped 96.05 µs/frame** (p50 88.3, **+68.0%**, negative
+  at this 76.8 KiB fixture); **split arena 65.31 µs/frame** (client 18.35 +
+  authority+worker 46.96, p50 58.2, **+14.2%**, `minflt=0`,
+  `ipc_fds=0`, `arena_allocations=5200`, `arena_retiring_slots=0`). Earlier
+  runs printed arena 64.66–65.81 (+9.8% to +14.2%) vs copy 78.84–78.96
+  (+34.1% to +36.9%) and mapped 93.20–94.84 (+58.3% to +64.6%). Arena
+  therefore reduced split-only overhead from **~35–37% to ~10–14%** on this
+  workload, but it **still misses the 5% provisional budget and the -20%
+  target**; mapped remains negative and copy stays the default. The remaining
+  arena gap is IPC round trip, worker process scheduling, composition and
+  output writes; all paths still copy 76,800 snapshot bytes per frame. The 5%
+  budget is recorded as **FAIL**; accelerated-path measurement is future work.
+  See `docs/evidence.md` and D12/D16/D17/D19/D20 in `docs/decisions.md`.
 
 ## Lab usage
 
