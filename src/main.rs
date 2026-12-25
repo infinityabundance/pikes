@@ -9,7 +9,7 @@ use pikes::session::{
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|fence|stale] (internal guest worker)\n  pikes drm-smithay-seam (requires the drm-smithay-seam feature; guest Smithay DRM seam probe)\n  pikes drm-smithay-seam-worker --sock-fd FD --epoch N --frame N (internal guest seam worker)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|guest] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|fence|stale] (internal guest worker)\n  pikes drm-smithay-seam (requires the drm-smithay-seam feature; guest Smithay DRM seam probe)\n  pikes drm-smithay-seam-worker --sock-fd FD --epoch N --frame N (internal guest seam worker)\n  pikes drm-session-court [--seed N --count N --max-seconds N] (requires the drm-session-court feature)\n  pikes drm-session-client --socket PATH (internal guest client fixture)\n  pikes drm-session-oracle --socket PATH --width W --height H (internal guest writeback oracle)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -74,6 +74,27 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("drm-smithay-seam-worker failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "drm-session-court" => match run_drm_session_court_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("drm-session-court failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "drm-session-client" => match run_drm_session_client_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("drm-session-client failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "drm-session-oracle" => match run_drm_session_oracle_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("drm-session-oracle failed: {e}");
                 ExitCode::from(1)
             }
         },
@@ -154,6 +175,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                 presenter_mode = match take_value(args, &mut i, "--presenter")?.as_str() {
                     "software" => PresenterMode::Software,
                     "accelerated" => PresenterMode::Accelerated,
+                    "guest" => PresenterMode::Guest,
                     other => return Err(format!("unknown --presenter: {other}")),
                 }
             }
@@ -185,6 +207,15 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
             "accelerated presenter requested but this binary was built without the accelerated-gl feature"
                 .to_string(),
         );
+    }
+    if presenter_mode == PresenterMode::Guest && !cfg!(feature = "drm-session-court") {
+        return Err(
+            "guest presenter requested but this binary was built without the drm-session-court feature"
+                .to_string(),
+        );
+    }
+    if presenter_mode == PresenterMode::Guest && snapshot_transport != SnapshotTransport::Copy {
+        return Err("guest presenter supports --snapshot-transport copy only".to_string());
     }
     config.in_process_presenter = in_process_presenter;
     config.worker_fault = worker_fault;
@@ -284,6 +315,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     match presenter.as_str() {
         "software" => run_worker(options),
         "accelerated" => run_accelerated_worker(options),
+        "guest" => run_guest_worker(options),
         other => Err(format!("unknown --presenter: {other}")),
     }
 }
@@ -297,6 +329,19 @@ fn run_accelerated_worker(options: WorkerOptions) -> Result<(), String> {
 fn run_accelerated_worker(_options: WorkerOptions) -> Result<(), String> {
     Err("accelerated presenter requested but this binary was built without the accelerated-gl feature"
         .to_string())
+}
+
+#[cfg(feature = "drm-session-court")]
+fn run_guest_worker(options: WorkerOptions) -> Result<(), String> {
+    pikes::backend::drm_session_worker::run_guest_worker(options)
+}
+
+#[cfg(not(feature = "drm-session-court"))]
+fn run_guest_worker(_options: WorkerOptions) -> Result<(), String> {
+    Err(
+        "guest presenter requested but this binary was built without the drm-session-court feature"
+            .to_string(),
+    )
 }
 
 fn run_egl_caps_command(args: &[String]) -> Result<(), String> {
@@ -323,6 +368,12 @@ fn run_drm_probe_command(args: &[String]) -> Result<(), String> {
         // `mode=smith-seam` selects the guest Smithay seam experiment.
         #[cfg(feature = "drm-smithay-seam")]
         if pikes::backend::drm_smithay_seam::run_staged_if_selected(std::path::Path::new(
+            "/mnt/runtime/court-config",
+        ))? {
+            return Ok(());
+        }
+        #[cfg(feature = "drm-session-court")]
+        if pikes::backend::drm_session_court::run_staged_if_selected(std::path::Path::new(
             "/mnt/runtime/court-config",
         ))? {
             return Ok(());
@@ -406,6 +457,42 @@ fn run_drm_smithay_seam_worker_command(args: &[String]) -> Result<(), String> {
     {
         let _ = args;
         Err("drm-smithay-seam-worker requires the drm-smithay-seam feature".to_string())
+    }
+}
+
+fn run_drm_session_court_command(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "drm-session-court")]
+    {
+        pikes::backend::drm_session_court::run_court_cli(args)
+    }
+    #[cfg(not(feature = "drm-session-court"))]
+    {
+        let _ = args;
+        Err("drm-session-court requires the drm-session-court feature".to_string())
+    }
+}
+
+fn run_drm_session_client_command(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "drm-session-court")]
+    {
+        pikes::backend::drm_session_client::run_client_cli(args)
+    }
+    #[cfg(not(feature = "drm-session-court"))]
+    {
+        let _ = args;
+        Err("drm-session-client requires the drm-session-court feature".to_string())
+    }
+}
+
+fn run_drm_session_oracle_command(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "drm-session-court")]
+    {
+        pikes::backend::drm_session_oracle::run_oracle_cli(args)
+    }
+    #[cfg(not(feature = "drm-session-court"))]
+    {
+        let _ = args;
+        Err("drm-session-oracle requires the drm-session-court feature".to_string())
     }
 }
 

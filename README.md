@@ -32,9 +32,16 @@ network-disabled guest to qualify VKMS/virtio-gpu DRM capabilities and run a
 drm-smithay-seam`, non-default feature `drm-smithay-seam`, D31): Smithay
 0.7.1 `DrmDevice`/`GbmDevice`/`EGLDisplay`/`GlesRenderer`/`DrmCompositor`
 instantiate and commit on virtio-gpu + VKMS with exact writeback verification
-and one worker kill/reacquire cycle. All guest results are **synthetic
-virtual-kernel evidence**, not physical GPU/R2/R3, and the production DRM
-worker is not promoted. There is still no hardware GPU/DRM/EGL presentation,
+and one worker kill/reacquire cycle. The working tree also adds the bounded
+**integrated guest session court** (`./lab/run drm-session-court`, non-default
+feature `drm-session-court`, D36): a real guest `wayland-client` → persistent
+production Pikes authority → authority-spawned replaceable guest DRM worker
+over the production worker IPC → VKMS atomic scanout + writeback with captured
+CRTC and writeback out-fences → separate independent writeback oracle, across
+idle/submit/after_flip/retiring/handoff kills and a second-client disconnect
+during paused recovery. All guest results are **synthetic virtual-kernel
+evidence**, not physical GPU/R2/R3, and the production DRM worker is not
+promoted. There is still no hardware GPU/DRM/EGL presentation,
 seat/input, session-lock, Xwayland, Omarchy shell integration or diagnostic/
 model process. The Omarchy integration matrix in `docs/compatibility.md` is
 almost entirely `NOT IMPLEMENTED`; gate G4 is open. This is not a daily-driver
@@ -201,6 +208,40 @@ compositor yet.
   23 s, peak 535,330,816 B, `oom_kill=0`). **Software llvmpipe only — no
   hardware acceleration, no scanout, not R2/R3**; ARGB blending is not
   byte-exact tested and GL composition is full-frame (occlusion skip only).
+- Integrated guest session court (working tree, **non-default feature
+  `drm-session-court`**, D36, `docs/contracts.md` §19): joins the existing
+  components inside the bounded QEMU TCG guest: a separate real
+  `wayland-client 0.31.14` process commits deterministic SHM frames to the
+  persistent production authority (`--presenter guest --snapshot-transport
+  copy`), which spawns replaceable guest DRM workers through its existing
+  worker supervision/IPC; the worker owns VKMS `card0`/master, composes
+  committed snapshots into a fresh dumb framebuffer (honest CPU copy), performs
+  a scanout atomic commit (the `submit` kill boundary, with CRTC out-fence)
+  followed by a scanout+writeback capture commit, and retires the previous
+  framebuffer only after `FLIP_COMPLETE`+`VBLANK`+CRTC out-fence+writeback
+  out-fence evidence (`RMFB`+`GETFB2 ENOENT`+`DESTROY_DUMB`; closes the D31
+  out-fence retirement gap in the direct guest path). A separate oracle process
+  owns its `dma_heap/system` mapping, clears it per worker handshake and
+  verifies exact 640×480 A/restored-A/B pixels itself (independence limitation
+  documented: worker holds a writable dma-buf fd for PRIME import). The
+  coordinator holds no DRM fd; it kills the real worker at seeded `idle`,
+  `submit`, `after_flip`, `retiring` and `handoff` boundaries plus a second
+  client disconnect during paused recovery, asserting unchanged connection
+  identity/accepted count, focus/seat and callbacks/releases, restored A exact
+  and distinct B exact, stale/duplicate counters, worker evidence ordering and
+  retirement gates, bounded journal, FD growth 0 and RSS growth ≤192 KiB.
+  Default `./lab/run drm-session-court` PASS (`drm-session-court-1798216851`:
+  16 recoveries, 39 verified frames, boundaries
+  `after_flip:3,handoff:3,idle:4,retiring:3,submit:3`, guest wall 13 s, serial
+  53,042 B); seeded `--seed 20261226` PASS
+  (`drm-session-court-1798216866`); four 256-cycle stress runs PASS
+  (`1798216274`,`1798216419`,`1798216559`,`1798216703`, 204 submit kills).
+  A synthetic VKMS kernel limitation was found (killing a client with a pending
+  writeback composer job can fault `vkms_composer_worker` and wedge writeback
+  out-fences) and mitigated by splitting scanout from writeback capture; the
+  worker keeps a bounded retry for transient cleanup races. **Guest-only,
+  synthetic virtual-kernel, not a production DRM backend, no seat/logind/VT/
+  lock, no physical scanout, not R2/R3; TCG timings are not native.**
 - QEMU TCG guest lab and synthetic DRM court (`c18a0aa`, `846f1fe`,
   **non-default feature `drm-court`**, behind `libc 0.2.192`):
   `./lab/run drm-image` is the explicit bounded network phase that caches pinned
@@ -328,11 +369,15 @@ compositor yet.
   `drm-smithay-seam` experiment (`DrmDevice`/`GbmDevice`/`EGLDisplay`/
   `GlesRenderer`/`DrmCompositor`, exact VKMS writeback, one kill/reacquire), but
   it still uses no `LibSeatSession`/logind seat, no VT pause/resume, no
-  production out-fence reporting (Smithay `DrmEvent` has none), no generic
-  foreign DMA-BUF `GlesRenderer` import, no protocol integration, no real
-  physical scanout, no production DRM worker and no Wayland client inside the
-  guest; VKMS/virtio-gpu results are synthetic/virtual-kernel only and never
-  satisfy the Hardware court or R2/R3.
+  production out-fence reporting (Smithay `DrmEvent` has none; the guest direct
+  worker closes the gap only for its raw-ioctl path), no generic foreign
+  DMA-BUF `GlesRenderer` import, no protocol integration, no real physical
+  scanout, and no production DRM worker. The integrated guest session court
+  does put a real Wayland client, the production authority and a replaceable
+  guest DRM worker together inside the guest, but with CPU dumb-buffer
+  composition and a synthetic VKMS kernel; VKMS/virtio-gpu results are
+  synthetic/virtual-kernel only and never satisfy the Hardware court or
+  R2/R3.
 - No hardware/nested accelerated DRM/GPU presentation (only the non-default
   software-GL experiment), DMA-BUF import/leases, fences, direct scanout,
   presentation-time, fractional scale or multi-output.
@@ -483,14 +528,17 @@ host. There is no Python anywhere.
 ./lab/run gl-seam    # feature-gated software-GL worker pixel/recovery/control court + egl_probe test (non-default accelerated-gl)
 ./lab/run egl-caps   # feature-gated read-only EGL/software capability probe (no devices, network none)
 ./lab/run drm-smithay-seam  # guest-only offline Smithay DRM stack seam experiment (feature drm-smithay-seam)
+./lab/run drm-session-court [--seed N] [--count N] [--max-seconds N]  # integrated guest session court (feature drm-session-court)
 ./lab/run omarchy    # SKIP: no pinned shell fixture court at M0
 ./lab/run shell -- sh -c '...'   # read-only command inside the bounded container
 ./lab/run clean [--image] [--target] [--cargo]
 ```
 
 Session/worker options include `--snapshot-transport copy|mapped|arena`
-(default `copy`), `--presenter software|accelerated` (default `software`; the
-latter requires the non-default `accelerated-gl` feature), `pikes egl-caps`
+(default `copy`), `--presenter software|accelerated|guest` (default `software`;
+`accelerated` requires the non-default `accelerated-gl` feature and `guest`
+the non-default `drm-session-court` feature with `--snapshot-transport copy`),
+`pikes egl-caps`
 (requires the same feature; read-only capability probe) and worker
 `--arena-fd`; `./lab/run drm-image` builds/caches pinned QEMU guest artifacts
 (explicit network phase) and `./lab/run drm-court` runs offline synthetic
@@ -498,7 +546,12 @@ VKMS/virtio-gpu qualification and the 9-item DRM court (`--probe`, `--court`,
 `--mode`, `--seed`, `--count`, `--max-seconds`); `./lab/run drm-smithay-seam`
 runs the bounded guest-only Smithay DRM stack seam experiment (synthetic
 virtual-kernel, `mode=smith-seam` selected via staged config; no immutable guest
-image/`guest.lock` change); `./lab/run bench` runs all five paths
+image/`guest.lock` change); `./lab/run drm-session-court` runs the integrated
+guest session court (synthetic virtual-kernel QEMU TCG: real Wayland client →
+persistent authority → replaceable guest DRM worker → VKMS → independent
+writeback oracle; defaults seed `20261225`, count `16`, max-seconds `180`, bounds
+`1..=256`/`1..=300`; immutable guest image/`guest.lock` unchanged);
+`./lab/run bench` runs all five paths
 including `wayland_split_arena`, and `./lab/run faults` runs the seeded court on
 copy and arena. `./lab/run faults-extended` runs deterministic contiguous
 shards (`--shard S --shards N`) and writes
@@ -528,6 +581,7 @@ src/
   backend/worker.rs      # replaceable worker, persistent composer, fault points
   backend/accelerated_probe.rs # M2 Step 0 compile-only seam probe (non-default feature)
   backend/gles_worker.rs # M2 step (a) software-GL worker (non-default accelerated-gl)
+  backend/drm_session_*.rs # integrated guest session court: coordinator/worker/oracle/real client (non-default drm-session-court)
   backend/egl_probe.rs   # read-only EGL/software capability probe (non-default accelerated-gl)
   backend/drm_probe.rs   # guest VKMS/virtio-gpu capability probe (non-default drm-court)
   backend/drm_court.rs   # guest DRM recovery court coordinator (non-default drm-court)

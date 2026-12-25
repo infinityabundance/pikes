@@ -27,3 +27,15 @@ pub mod drm_court_worker;
 // DrmCompositor on virtual guest drivers). Never linked into default builds.
 #[cfg(feature = "drm-smithay-seam")]
 pub mod drm_smithay_seam;
+
+// Guest-only integrated session court (real Wayland client -> persistent
+// authority -> replaceable guest presentation worker -> VKMS -> independent
+// writeback oracle). Never linked into default builds.
+#[cfg(feature = "drm-session-court")]
+pub mod drm_session_client;
+#[cfg(feature = "drm-session-court")]
+pub mod drm_session_court;
+#[cfg(feature = "drm-session-court")]
+pub mod drm_session_oracle;
+#[cfg(feature = "drm-session-court")]
+pub mod drm_session_worker;

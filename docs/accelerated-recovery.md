@@ -659,6 +659,24 @@ Pikes worker it is **unverified** because:
      owner/lessee death is unverified. [drm-uapi docs](https://docs.kernel.org/gpu/drm-uapi.html)
      (accessed 2026-12-25).
 
+**Update (working tree, D36, synthetic guest only):** the bounded QEMU TCG
+integrated session court (`./lab/run drm-session-court`) now exercises a
+real Wayland client → persistent production authority → replaceable guest DRM
+worker → VKMS → independent writeback oracle. In that synthetic environment a
+replacement worker **does** reacquire DRM master after the old worker's SIGKILL
+and restores the authority's committed scene A then B, and the direct-ioctl
+worker captures CRTC and writeback out-fence fds that Smithay 0.7.1 `DrmEvent`
+does not expose, gating framebuffer retirement on flip+vblank+both out-fences
+(closing the D31 gap only for the guest raw-ioctl path). Two caveats are
+recorded honestly: (a) DRM file cleanup (`fb`/connector removal) is deferred by
+the kernel and can race the replacement's commits, so the worker splits scanout
+(kill point) from writeback capture and keeps a bounded retry; and (b) killing
+a client with a pending VKMS writeback composer job can fault
+`vkms_composer_worker` and wedge writeback out-fences for that boot (kernel log
+captured in artifact `drm-session-court-1798215852`). These remain synthetic
+VKMS/kernel observations: no libseat/logind/VT, no physical master-close/blank
+behavior, no device loss and no R2/R3 are proven.
+
 **[Inference for lock/blanking]** logind's `LockSession` is a request signal and
 `LockedHint` is a hint set by the desktop, not proof that outputs stopped
 scanning unlocked content. [org.freedesktop.login1](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html)

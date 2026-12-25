@@ -14,6 +14,9 @@ rustix = { version = "1.0.7", features = ["fs", "mm", "net", "pipe", "process", 
 # Optional direct dependency for the feature-gated guest DRM ioctl probe.
 # Pinned to the version already present in Cargo.lock (no new crate fetch).
 libc = { version = "=0.2.192", optional = true }
+# Optional real Wayland client fixture dependency for the guest session court.
+# Same pinned version already present in Cargo.lock (dev-dependency).
+wayland-client = { version = "=0.31.14", optional = true }
 
 [features]
 default = []
@@ -38,6 +41,10 @@ drm-court = ["dep:libc"]
 # DrmCompositor on virtual guest drivers). Non-default and offline: reuses the
 # existing accelerated-seam Smithay features and drm-court guest helpers.
 drm-smithay-seam = ["accelerated-seam", "drm-court", "dep:libc"]
+# Guest-only integrated session court: real Wayland client -> persistent
+# authority -> replaceable guest presentation worker -> VKMS -> independent
+# writeback oracle. Non-default; never linked into production authority/worker.
+drm-session-court = ["drm-court", "dep:libc", "dep:wayland-client"]
 
 [dev-dependencies]
 wayland-client = "=0.31.14"

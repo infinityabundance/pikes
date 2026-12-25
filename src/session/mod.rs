@@ -139,6 +139,8 @@ pub enum SnapshotTransport {
 pub enum PresenterMode {
     Software,
     Accelerated,
+    /// Feature-gated guest presentation worker mode (synthetic court only).
+    Guest,
 }
 
 /// Deterministic output-establishment failure injection for tests.
@@ -1690,6 +1692,7 @@ impl SessionState {
             .arg(match self.config.presenter_mode {
                 PresenterMode::Software => "software",
                 PresenterMode::Accelerated => "accelerated",
+                PresenterMode::Guest => "guest",
             });
         if let Some(raw) = child_arena_raw {
             cmd.arg("--arena-fd").arg(raw.to_string());
@@ -2821,6 +2824,7 @@ impl SessionState {
             match self.config.presenter_mode {
                 PresenterMode::Software => "software",
                 PresenterMode::Accelerated => "accelerated",
+                PresenterMode::Guest => "guest",
             }
         ));
         out.push_str(&format!("epoch={}\n", self.core.epoch.0));

@@ -1136,6 +1136,105 @@ cmd_drm_smithay_seam() {
     return 1
 }
 
+cmd_drm_session_court() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    _seed="${PIKES_GUEST_SESSION_SEED:-${PIKES_GUEST_COURT_SEED:-20261225}}"
+    _count="${PIKES_GUEST_SESSION_COUNT:-16}"
+    _max_seconds="${PIKES_GUEST_SESSION_MAX_SECONDS:-180}"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --seed) [ $# -ge 2 ] || die "--seed requires a value"; _seed="$2"; shift 2 ;;
+            --count) [ $# -ge 2 ] || die "--count requires a value"; _count="$2"; shift 2 ;;
+            --max-seconds) [ $# -ge 2 ] || die "--max-seconds requires a value"; _max_seconds="$2"; shift 2 ;;
+            *) die "unknown drm-session-court option: $1" ;;
+        esac
+    done
+    for _v in "$_seed" "$_count" "$_max_seconds"; do
+        case "$_v" in ''|*[!0-9]*) die "drm-session-court numeric argument expected: $_v" ;; esac
+    done
+    require_image; compute_budget; refuse_budget; check_disk
+    _rc=0
+    verify_guest_artifacts || _rc=$?
+    case "$_rc" in
+        0) ;;
+        3) log "drm-session-court: SKIP: lab/guest.lock missing; run ./lab/run drm-image (explicit network phase)"; return 3 ;;
+        2) log "drm-session-court: SKIP: cached guest artifacts missing under $STATE/guest; run ./lab/run drm-image"; return 3 ;;
+        4) log "drm-session-court: FAIL: lab/guest.lock pins do not match manifest (snapshot=$PIKES_ARCH_SNAPSHOT); run ./lab/run drm-image --force"; return 1 ;;
+        1) log "drm-session-court: FAIL: cached guest artifact hash/config mismatch against lab/guest.lock; run ./lab/run drm-image --force"; return 1 ;;
+        *) log "drm-session-court: FAIL: guest artifact verification error rc=$_rc"; return 1 ;;
+    esac
+    _out="$(artifact_dir drm-session-court)"
+    _status=0
+    run_bounded "drm-session-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_DRM_COURT_TIMEOUT" "$_out" "drm" -- \
+        sh /pikes/lab/drm_session_court.sh --seed "$_seed" --count "$_count" --max-seconds "$_max_seconds" || _status=$?
+    _receipt="$_out/receipt.txt"
+    if [ -f "$_out/serial.log" ]; then
+        grep -a '^PIKES-DRM' "$_out/serial.log" 2>/dev/null | tr -d '\r' > "$_receipt" || true
+    elif [ -f "$_out/serial-receipt.txt" ]; then
+        cp "$_out/serial-receipt.txt" "$_receipt"
+    fi
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_out/metrics.txt" 2>/dev/null || true)"
+    _gm() { awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_out/guest-metrics.txt" 2>/dev/null || true; }
+    _sv() { grep -a "^PIKES-DRM-SESSION: $1=" "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed "s/^[^=]*=//" || true; }
+    _result="$(_sv result)"
+    _probe_exit="$(grep -a '^PIKES-DRM: probe_exit=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[^=]*=//' || true)"
+    _qemu_exit="$(_gm qemu_exit)"
+    _guest_wall="$(_gm guest_wall_s)"
+    _build_s="$(_gm build_s)"
+    _serial_bytes="$(_gm serial_bytes)"
+    _binary_sha="$(_gm binary_sha256)"
+    _verdict=""
+    _reason=""
+    if [ "$_status" = "124" ]; then
+        _verdict="FAIL"; _reason="guest timeout after ${PIKES_GUEST_TIMEOUT}s (QEMU killed by timeout)"
+    elif [ "$_timed" = "yes" ]; then
+        _verdict="FAIL"; _reason="container timed out after ${PIKES_DRM_COURT_TIMEOUT}s"
+    elif [ "$_status" = "2" ]; then
+        _verdict="FAIL"; _reason="harness error (build/staging/qemu launch); see console.log"
+    elif [ "$_status" != "0" ]; then
+        _verdict="FAIL"; _reason="container exit=$_status (qemu_exit=${_qemu_exit:-?})"
+    elif [ "$_probe_exit" != "0" ]; then
+        _verdict="FAIL"; _reason="guest binary exited ${_probe_exit:-missing} (session result=${_result:-missing})"
+    elif [ "$_result" = "PASS" ] || echo "$_result" | grep -q '^PASS '; then
+        _verdict="PASS"; _reason="session court result PASS (synthetic/virtual-kernel VKMS+virtio-gpu writeback oracle; not physical GPU/R2/R3)"
+    else
+        _verdict="FAIL"; _reason="session result=${_result:-missing}"
+    fi
+    if [ "$(_gm guest_oversize 2>/dev/null || true)" = "yes" ]; then
+        _verdict="FAIL"; _reason="serial log exceeded bound"
+    fi
+    {
+        printf 'verdict=%s\n' "$_verdict"
+        printf 'reason=%s\n' "$_reason"
+        printf 'session_result=%s\n' "${_result:-}"
+        printf 'container_exit=%s\n' "$_status"
+        printf 'qemu_exit=%s\n' "${_qemu_exit:-}"
+        printf 'probe_exit=%s\n' "${_probe_exit:-}"
+        printf 'guest_wall_s=%s\n' "${_guest_wall:-}"
+        printf 'build_s=%s\n' "${_build_s:-}"
+        printf 'serial_bytes=%s\n' "${_serial_bytes:-}"
+        printf 'binary_sha256=%s\n' "${_binary_sha:-}"
+        printf 'kernel_release=%s\n' "$(guest_lock_get kernel_release)"
+        printf 'kernel_image_sha256=%s\n' "$(guest_lock_get kernel_image_sha256)"
+        printf 'initramfs_sha256=%s\n' "$(guest_lock_get initramfs_sha256)"
+        printf 'kernel_config_sha256=%s\n' "$(guest_lock_get kernel_config_sha256)"
+        printf 'receipt=%s\n' "$_receipt"
+    } > "$_out/summary.txt"
+    log "drm-session-court: result=$_verdict ($_reason)"
+    log "drm-session-court: qemu_version=$(_gm qemu_version); guest_wall=${_guest_wall:-?}s build=${_build_s:-?}s qemu_exit=${_qemu_exit:-?} serial_bytes=${_serial_bytes:-?}"
+    log "drm-session-court: guest kernel=$(guest_lock_get kernel_release) config_sha256=$(guest_lock_get kernel_config_sha256) binary_sha256=${_binary_sha:-?}"
+    if [ -f "$_receipt" ]; then
+        log "drm-session-court: receipt lines ($(wc -l < "$_receipt")):"
+        grep -aE '^PIKES-DRM-SESSION: (court_start|client_ready|authority_spawn|oracle_started|cycle_recovery|cycle=|summary|timings_tcg|metrics|disconnect_|result|coordinator_drm_fds)' "$_receipt" | head -n 320 || true
+        grep -aE '^PIKES-DRM-SESSION(-WORKER|-ORACLE)?: .*(FAIL|ERROR)' "$_receipt" | head -n 80 || true
+    fi
+    log "drm-session-court: artifacts: $_out"
+    if [ "$_verdict" = "PASS" ]; then
+        return 0
+    fi
+    return 1
+}
+
 cmd_oom_court() {
     need_cmd docker
     require_image; compute_budget; refuse_budget; check_disk
@@ -1250,6 +1349,7 @@ case "$cmd" in
     drm-image) cmd_drm_image "$@" ;;
     drm-court) cmd_drm_court "$@" ;;
     drm-smithay-seam) cmd_drm_smithay_seam "$@" ;;
+    drm-session-court) cmd_drm_session_court "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
     clean)   cmd_clean "$@" ;;
     shell)   cmd_shell "$@" ;;
@@ -1280,6 +1380,10 @@ commands:
   drm-court [--probe|--court|--mode both|probe|court] [--seed N] [--count N] [--max-seconds N]
               offline bounded QEMU TCG guest DRM/VKMS qualification and recovery court
   drm-smithay-seam  offline bounded QEMU TCG guest Smithay DRM stack seam experiment
+  drm-session-court [--seed N] [--count N] [--max-seconds N]
+              offline bounded QEMU TCG guest integrated session court: real
+              Wayland client -> persistent authority -> replaceable DRM worker ->
+              VKMS -> independent writeback oracle
   omarchy     pinned Omarchy shell fixture court (unavailable at M0)
   shell -- .. run a command inside the bounded container (source read-only)
   clean [--image] [--target] [--cargo]   remove only pikes-lab resources

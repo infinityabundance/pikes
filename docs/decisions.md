@@ -2057,3 +2057,112 @@ integration or model is implemented.
   raise limits explicitly with new bounded-fairness tests and consider a
   separately authorized authenticated control channel rather than weakening
   the budget/deadline guarantees.
+
+## D36 — Integrated guest session court: real Wayland client → persistent authority → replaceable guest DRM worker → VKMS → independent writeback oracle
+
+- **Decision:** join the existing components in one bounded, feature-gated,
+  guest-only court instead of adding more isolated experiments. Add
+  `drm-session-court = ["drm-court", "dep:libc", "dep:wayland-client"]`
+  (no new crate; `Cargo.lock` unchanged; `wayland-client 0.31.14` already in the
+  lock as dev-dependency), four guest modules under `src/backend/`
+  (`drm_session_court.rs`, `drm_session_worker.rs`, `drm_session_oracle.rs`,
+  `drm_session_client.rs`), a neutral `PresenterMode::Guest` selector in the
+  production authority/worker spawn path, internal `pikes drm-session-*` modes,
+  `lab/drm_session_court.sh`, `./lab/run drm-session-court`, and an 8th
+  `tests/authority_boundary.rs` gating test. Production authority/core/ipc/
+  output/ctl remain free of DRM/EGL/GBM/seat tokens; the immutable guest
+  image and `lab/guest.lock` are unchanged.
+- **Joined architecture and IPC:** a separate real Wayland client
+  (`wayland-client`, xdg_toplevel, SHM memfd pool, frame callbacks/releases,
+  overwrite-after-release without commit) → the persistent production
+  authority serving a real guest Wayland socket (connections, protocol state,
+  scene/snapshots, focus/seat, epochs, restoration, journal) → the authority's
+  existing production worker supervision spawning `pikes worker --presenter
+  guest` over the production `SOCK_SEQPACKET` `Hello`/`Present`/`Remove`/
+  `Ready`/`Presented` IPC with the `copy` sealed-snapshot transport. The worker
+  owns VKMS `card0`/master, composes committed snapshots into a fresh dumb
+  source framebuffer (honest CPU copy), and performs real atomic KMS commits:
+  a scanout-only commit (where the `submit` kill boundary lands) then a
+  scanout+writeback capture commit, waiting `FLIP_COMPLETE`, `VBLANK`, CRTC
+  out-fence and writeback out-fence before retiring the previous framebuffer
+  (`RMFB` + `GETFB2` `ENOENT` + `DESTROY_DUMB`, gate evidence in worker lines).
+  A separate oracle process owns its `dma_heap/system` mapping, hands only a
+  duplicated dma-buf fd to the worker for PRIME import, clears it on every
+  worker handshake (freshness), and verifies exact 640×480 frames computed
+  independently for A, restored A and B.
+- **Fence-retirement gap closure (D31):** Smithay 0.7.1 `DrmEvent` exposes no
+  out-fence API; the direct guest worker captures `OUT_FENCE_PTR` and
+  `WRITEBACK_OUT_FENCE_PTR` descriptors itself and gates retirement/reporting
+  on both being signaled, plus flip/vblank evidence and `reused_pending=0`.
+  A failed attempt never releases a framebuffer; bounded retry (max 3, 50 ms,
+  `attempts` recorded, `present_attempts_gt1` summary) covers transient vblank/
+  fence validation races from dead-epoch kernel cleanup. This closes the gap
+  **only in the guest direct-ioctl path**; production Smithay DRM still needs an
+  out-fence API or equivalent wiring before promotion.
+- **Kernel finding and honest mitigation:** during diagnostic stress
+  (`drm-session-court-1798215128`, `-1798215852`) we observed that killing a
+  worker immediately after an atomic commit that carries the VKMS writeback
+  connector can leave a VKMS writeback composer job pending; the dead client's
+  deferred DRM file cleanup then races the composer and can fault
+  `vkms_composer_worker` (kernel oops in the ring log; CR2 etc.), after which
+  writeback out-fences never signal for that boot (repeated epochs fail with
+  `wb=false`). This is a synthetic VKMS/kernel limitation, not a production
+  backend behavior claim. Mitigation in the worker: split scanout (the
+  submit-kill point, no writeback job) from the later writeback capture commit,
+  so no epoch is killed with a pending writeback job; keep the bounded retry
+  for transient cleanup races. After the split, 4×256-cycle stress runs
+  (`1798216274`, `1798216419`, `1798216559`, `1798216703`; 51 submit kills each,
+  204 total) passed with `present_attempts_gt1=0`; the retry path is a bounded
+  safety net, not exercised in those runs.
+- **Oracle independence limitation (stated, not overclaimed):** the oracle
+  owns the writeback pages, clears them per epoch, computes expected pixels
+  independently and maps/reads the kernel-written pages itself; the worker
+  never supplies expected pixels or verification results. However, Linux
+  dma-buf offers no read-only fd variant, so the worker must hold a writable
+  dma-buf fd for PRIME import and a compromised worker could in principle write
+  those shared pages. The court proves the joined client→authority→worker→
+  KMS→writeback→oracle path and independent verification logic/ownership, not
+  an adversarial security isolation boundary.
+- **Why not promoted:** VKMS/virtio-gpu in QEMU TCG is a synthetic virtual
+  kernel; the worker is a raw ioctl guest fixture with CPU composition and a
+  persistent-oracle/buffer coupling, no `libseat`/logind/VT/lock/input-device
+  path, no protocol-level `linux-dmabuf`/`linux-drm-syncobj-v1`, no physical
+  scanout or device-loss behavior, and no production out-fence wiring for
+  Smithay. It is integration evidence for the authority/worker supervision and
+  recovery contract, not a production DRM backend and not R2/R3.
+- **Alternatives:** keep building isolated DRM fixtures (rejected: reviewer
+  asked to join the real authority/client path); drive the guest worker through
+  the court's own fixture socket (rejected: must use the production
+  authority↔worker IPC/supervision); make the oracle a thread inside the
+  coordinator/worker (rejected: separate process + independent pages); claim a
+  security boundary for the oracle (rejected: writable dma-buf fd; documented);
+  leave the submit-kill window with an in-flight writeback job and retry after
+  the VKMS composer fault (rejected: kernel state is permanently wedged in
+  observed runs); modify the immutable guest kernel/image (rejected: pins
+  unchanged; mitigation stays in worker userspace).
+- **Risk:** the two-phase commit adds a second atomic commit/vblank per frame
+  (≈0.1 ms of extra guest work) and a writeback job only for the capture
+  phase; guest timings are TCG-only. If VKMS cleanup still races a capture
+  commit, the bounded retry re-issues it; if a kernel-level writeback fault
+  happens despite this, the authority's existing crash-loop bound degrades the
+  session rather than corrupting state. The guest court is slow (≈13 s guest
+  wall for 16 cycles, ≈134 s for 256) and is locally invoked, not CI-heavy.
+- **Acceptance:** `./lab/run drm-session-court` PASS (`drm-session-court-
+  1798216851`: 16 recoveries, 39 verified frames, boundaries
+  `after_flip:3,handoff:3,idle:4,retiring:3,submit:3`, completion faults 3/3,
+  `stale=1 dup=2`, focus 1:1, accepted 2 (one intentional second client),
+  journal 75 lines, FD growth 0, RSS +176 KiB); seeded PASS
+  (`drm-session-court-1798216866`, seed 20261226, 38 verified frames); stress
+  PASS (`1798216274`, `1798216419`, `1798216559`, `1798216703`, 256 cycles each,
+  100% recoveries); `fmt`/`fmt-fix`/`clippy`/feature+combined clippy PASS;
+  `test` **103 passed + 1 ignored** (8 `authority_boundary`); `faults`
+  101/101 copy+arena; `seam`, `gl-seam`, `drm-court`, `drm-smithay-seam` PASS
+  (fresh artifacts in `docs/evidence.md`).
+- **Reverse if:** VKMS stops producing the composer fault under submit kills, in
+  which case the two-phase split may be collapsed back to a single
+  scanout+writeback commit (keeping the bounded retry and fence gating); or if
+  the court later gains a persistent surviving writeback framebuffer owner and
+  a non-VKMS kernel, at which point a single-commit path and a wider oracle
+  independence argument can be revisited. Do not promote to a production DRM
+  backend without physical/seat/lock/protocol evidence and a Smithay out-fence
+  path.

@@ -1460,3 +1460,181 @@ advertised as a supported session or recovery mode.
   physical presentation or recovery (verified pixel/epoch/PID oracles remain
   the evidence); it does not implement adaptive/model repair, persistence,
   disk logging, credential/clipboard handling or a diagnostic sandbox.
+
+## 19. Integrated guest session court contract (`drm-session-court`)
+
+- **Scope and non-claims:** a feature-gated, **guest-only** synthetic
+  integration court (`drm-session-court = ["drm-court", "dep:libc",
+  "dep:wayland-client"]`, no new crates, `Cargo.lock` unchanged) inside the
+  existing bounded QEMU TCG guest (VKMS `card0`, virtio-gpu `card1`/
+  `renderD128`, 512 MiB/2 vCPU, `-accel tcg`, no KVM, no host devices, no
+  network, read-only 9p staging, serial cap 4 MiB, guest timeout 300 s). The
+  joined path is: **real Wayland client process → persistent production Pikes
+  authority → authority-spawned replaceable guest DRM worker (production
+  worker IPC/supervision) → VKMS atomic KMS + writeback → independent writeback
+  oracle process**. All results are **synthetic virtual-kernel** evidence; no
+  physical GPU/R2/R3, no production DRM backend promotion, no seat/logind/VT/
+  lock integration, no protocol-level `linux-dmabuf`/`linux-drm-syncobj-v1`,
+  and no zero-copy claim. The worker composes committed snapshots by copying
+  them into a fresh VKMS dumb buffer (honest CPU compose; no client SHM or
+  dma-buf import on the scanout path).
+- **Processes and roles (all separate OS processes in the guest):**
+  - *Coordinator* (`pikes drm-session-court`, selected by staged
+    `mode=session-court`): holds **no DRM descriptor/master** (asserted before
+    the campaign), spawns the oracle, the production authority and the real
+    client, drives seeded cycles, verifies authority/oracle/evidence invariants,
+    and kills only the named worker epochs.
+  - *Persistent authority*: the unmodified production `pikes session` with
+    `--presenter guest --snapshot-transport copy --worker-stall-ms 30000
+    --worker-retire-grace-ms 3000`. It owns accepted client connections,
+    protocol objects, committed scene/snapshots, focus, epochs, recovery,
+    journal and the production worker spawn/supervision path. The only
+    production change is a neutral `PresenterMode::Guest` selector string
+    (`--presenter guest` in spawn and status); no DRM/EGL/GBM/seat token
+    enters production modules (`tests/authority_boundary.rs`).
+  - *Replaceable guest worker*: spawned by the authority's existing
+    `spawn_worker` as `pikes worker --ipc-fd .. --epoch .. --output-fd ..
+    --import-transport copy --presenter guest` with the `PIKES_DRM_SESSION_*
+    environment inherited from the authority. It uses the production
+    authority↔worker `SOCK_SEQPACKET` IPC (`Hello`/`Present`/`Remove` →
+    `Ready`/`Presented`, epoch/sequence validation, sealed snapshot memfds on
+    `copy`, bounded outbound queue, restoration watermark). It owns its DRM
+    fd, DRM master, framebuffers and VKMS commits; it does not touch authority
+    state or client sockets.
+  - *Real Wayland client* (`pikes drm-session-client --socket PATH`): uses
+    `wayland-client 0.31.14` (same pinned version as the dev-dependency) over
+    the guest Wayland socket; binds compositor/`xdg_wm_base`/`shm`/`seat`, creates
+    an `xdg_toplevel`, allocates a 160×120 XRGB8888 memfd pool, waits for
+    configure/keymap/keyboard capability, commits deterministic frames, waits
+    for frame callback and `wl_buffer.release`, records focus enter/leave and
+    key events, and **after release overwrites its SHM backing without
+    committing** to exercise the overwrite contract. It never reconnects; its
+    connection identity is verified through authority status/journal
+    (`accepted_connections`, `active_connection_ids`) plus its own PID/surface
+    stability, not by a client-side belief.
+  - *Independent oracle* (`pikes drm-session-oracle --socket PATH --width
+    640 --height 480`): separate process that allocates/maps its own
+    `dma_heap/system` buffer, computes expected pixels from the documented
+    client formula and production background constant, clears the buffer to
+    zero on every worker handshake (`worker_bind ... cleared=yes`, epoch
+    recorded), hands only a duplicated dma-buf fd to the worker over a private
+    `SOCK_SEQPACKET` endpoint for VKMS writeback output, and maps/reads the
+    kernel-written pages itself with `DMA_BUF_SYNC_READ` after verifying a
+    full 640×480 frame (`VERIFY_OK ... checked=307200`).
+- **Fixture formulas (shared contract, independently implemented):** client
+  pattern for frame `f` over its 160×120 surface at origin: `b = x + 7f`,
+  `g = y + 13f`, `r = 29f + 17`, `X = 0xff`; remaining output pixels are the
+  production background `[0x20, 0x18, 0x10, 0xff]`. Expected frames are
+  computed in the oracle, never read from the worker or authority.
+- **Worker DRM ownership, commit path and retirement evidence:** the worker
+  opens VKMS `card0`, calls `SET_MASTER`, enables atomic/universal-planes/
+  writeback client caps, resolves the modeset plan, requires `OUT_FENCE_PTR`
+  and `WRITEBACK_OUT_FENCE_PTR`, PRIME-imports the oracle's writeback dma-buf
+  into a persistent writeback framebuffer (`GETFB2` metadata checked), and
+  composes each committed scene into a fresh dumb source framebuffer followed
+  by `ADDFB`/`GETFB2` validation. Each frame uses **two real atomic commits**:
+  1. *scanout phase* — primary plane/CRTC/mode commit with `PAGE_FLIP_EVENT` +
+     `NONBLOCK` + `ALLOW_MODESET` and `OUT_FENCE_PTR` (no writeback connector);
+     waits `FLIP_COMPLETE`, `VBLANK` and signaled CRTC out-fence. The `submit`
+     kill boundary is placed immediately after this commit submission and
+     before completion.
+  2. *capture phase* — re-commits the same scanned-out framebuffer with the
+     writeback connector (`CRTC_ID`, `WRITEBACK_FB_ID`,
+     `WRITEBACK_OUT_FENCE_PTR`) and CRTC out-fence; waits `FLIP_COMPLETE`,
+     `VBLANK`, signaled CRTC out-fence and signaled writeback out-fence.
+  Only after both phases does the worker write `kind=prep` evidence
+  (`flip_event=FLIP_COMPLETE vblank=VBLANK out_fence=signaled
+  wb_fence=signaled gate=flip+vblank+out_fence attempts=1..=3`) and then retire
+  the previous source framebuffer (`RMFB`, verifies `GETFB2` → `ENOENT`, then
+  `DESTROY_DUMB`; `kind=retire ... retired_fb=.. getfb2_after_rmfb=ENOENT
+  gate=flip+vblank+out_fence gate_ok=yes live_fbs<=2 reused_pending=0`). No
+  framebuffer is released while a flip/out-fence may be pending; stale or
+  duplicate completion evidence never retires or reuses resources. On worker
+  kill the process owns its DRM fd; SIGKILL closes it and the kernel owns
+  dead-epoch cleanup; every replacement worker allocates fresh framebuffers
+  and never reuses previous-epoch storage. On a deadline the authority marks
+  the old epoch retired and a new epoch re-acquires master and restores the
+  authority's committed scene.
+- **Fence-retirement closure (D31 gap):** Smithay 0.7.1 `DrmEvent` exposes no
+  out-fence API (`docs/decisions.md` D31); the guest worker uses the direct
+  DRM ioctl path to capture atomic `OUT_FENCE_PTR` and
+  `WRITEBACK_OUT_FENCE_PTR` descriptors and gates retirement/reporting on both
+  fences being signaled. A bounded retry (max 3 attempts, 50 ms delay,
+  flip/vblank wait 2000 ms, fence wait 1200 ms, vblank `EINVAL` retry ≤500 ms)
+  re-issues the scanout+capture sequence after transient validation/fence
+  errors without releasing any framebuffer (`attempts` recorded in prep
+  evidence; `present_attempts_gt1` in the summary).
+- **Observed VKMS kernel limitation and mitigation:** killing a client while a
+  VKMS writeback composer job is still pending can trigger a kernel fault in
+  `vkms_composer_worker` and permanently wedge writeback out-fences for that
+  boot (observed in diagnostic artifact `drm-session-court-1798215852`; see
+  D36). Splitting the scanout commit (where `submit` kills land) from the
+  later capture commit means a killed epoch never has an in-flight writeback
+  job, while every displayed frame still carries real kernel writeback and
+  writeback out-fence evidence. This is a synthetic VKMS constraint, not a
+  production DRM behavior claim.
+- **Oracle independence boundary:** the oracle's verification logic and
+  expected pixels are independent of the worker/authority; it owns the writeback
+  buffer pages/mapping and clears them on every worker handshake, so restored
+  frame verification cannot pass on stale pixels and repeated verification
+  without a new write is rejected (`VERIFY_FAIL reason=duplicate_verify...`).
+  The worker supplies the writeback framebuffer target fd (PRIME import) and
+  commits; a malicious worker still holds a writable dma-buf fd (Linux dma-buf
+  has no read-only fd variant) and could in principle write the shared pages
+  itself. This court therefore proves the real client→authority→worker→VKMS→
+  writeback→oracle data path and the oracle's independent pixel computation/
+  page ownership, **not** an adversarial security boundary against a
+  compromised worker.
+- **Kill boundaries and fault schedule:** deterministic seeded cycle stage
+  rotation `idle`, `submit`, `after_flip`, `retiring`, `handoff`:
+  - `idle`: after verified frame A is observed in the oracle, kill the idle
+    worker.
+  - `submit`: arm boundary, client commits A, worker reaches the scanout-phase
+    commit submission, kill before flip/vblank/fence completion.
+  - `after_flip`: kill after flip+vblank+out-fence/writeback evidence and
+    `prep` evidence, before retirement.
+  - `retiring`: kill after previous framebuffer retirement and `retire`
+    evidence, before `Presented` acknowledgement.
+  - `handoff`: arm `before_ready_pause` on the replacement, kill the old idle
+    worker, then kill the paused replacement before it reports `Ready`; the
+    authority advances two epochs.
+  - One-shot completion faults `before_completion_duplicate`,
+    `before_completion_stale_epoch`, `before_completion_stale_seq` are injected
+    on the first cycles and released via ctl; expected counters are
+    `stale_rejected=1` and `duplicates_ignored=2` after the three faults.
+  - Extra phase: a second real client connects, commits C (focus moves to
+    `2:2`), then with a replacement paused at `before_ready_pause` it
+    disconnects; the authority must keep the first connection, remove the
+    second surface, restore focus to client 1 and restore client 1's committed
+    frame, after which client 1 commits D and receives input.
+- **Assertions recorded per recovery/cycle:** unchanged connection identity
+  and `accepted_connections` (no replacement connection for the main client),
+  active ids, surface identity, keyboard focus/seat state, keymap and
+  enter/leave observation; restored A verified exact by the oracle after the
+  replacement worker's buffer clear; distinct B verified exact over the
+  original connection; frame callbacks and buffer releases recorded only after
+  authority completion and distinct from presentation; stale/duplicate
+  counters exact; worker evidence ordering/gates/retirement chain
+  (`start`→`prep`→`retire`→`ack`, boundary stage/epoch/pid alignment,
+  `baseline_fbs<=8` (observed 0), `live_fbs<=2`, `reused_pending=0`,
+  `attempts` in `1..=3`); bounded journal shape (≤32 KiB response,
+  `worker_failed` + `restoration_completed` present); authority post-warmup
+  FD growth ≤48 and RSS growth ≤131072 KiB; worker/client/oracle peak FD and
+  RSS reported; serial ≤4 MiB; guest/container timeouts and teardown.
+- **Commands, flags, defaults and bounds:** `./lab/run drm-session-court
+  [--seed N] [--count N] [--max-seconds N]`; defaults from `lab/manifest.env`:
+  seed `20261225`, count `16`, max-seconds `180`; bounds count `1..=256`,
+  max-seconds `1..=300`; guest/timeout/container `300 s`/`360 s` (QEMU TCG
+  wrapper `PIKES_DRM_COURT_TIMEOUT`), image/pins unchanged. Internal guest
+  commands are `pikes drm-session-court`, `pikes drm-session-client --socket
+  PATH`, `pikes drm-session-oracle --socket PATH --width W --height H`; staged
+  `mode=session-court` selects the court via the immutable initramfs's
+  `pikes drm-probe` entry. Failure-only diagnostics dump bounded `ctl journal`
+  records, a per-worker buffered trace file, and the last 120 kernel-log lines
+  (32 KiB read) to the serial receipt.
+- **Boundedness/isolation:** reuse the existing §14 QEMU TCG guest lab
+  (Docker container 4 GiB/2 CPU/256 PIDs, unprivileged 1000:1000, no host
+  display/DRM/bus/home, no network, no `/dev/kvm`); no new persistent service,
+  no host touch; coordinator holds no DRM fd; oracle is a guest test process
+  only. Guest TCG timings are labelled `guest_qemu_tcg_not_native` and are not
+  native performance.

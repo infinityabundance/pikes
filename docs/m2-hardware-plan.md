@@ -29,7 +29,7 @@ Conventions:
   `drm-court-1798205229` (probe-only) and `drm-court-1798206652` (9-item court);
   never physical GPU, seat/logind or R3 evidence.
 
-**Execution update (2026-12-25, `c18a0aa`/`846f1fe`):** the bounded lab now
+**Execution update (2026-12-25, `c18a0aa`/`846f1fe` + working tree):** the bounded lab now
 builds and boots a pinned QEMU TCG guest without KVM, host devices or network
 (`./lab/run drm-image`, `./lab/run drm-court`; see `docs/contracts.md`
 §14–§15 and `docs/decisions.md` D28/D29). Executed **synthetic guest** evidence
@@ -37,17 +37,30 @@ builds and boots a pinned QEMU TCG guest without KVM, host devices or network
 virtio-gpu `card1`/`renderD128` (atomic, page-flip, vblank, sequence, in/out
 fence, writeback exact pixel on VKMS, PRIME udmabuf/dma_heap, binary/timeline
 syncobj on virtio-gpu; gaps: VKMS syncobj `EOPNOTSUPP`/no CRC, virtio-gpu
-udmabuf/dma_heap PRIME `ENODEV`/no writeback/no CRC, vgem absent); raw-ioctl
-atomic `TEST_ONLY`/commit and evidence-gated FB retirement; out-fence/in-fence
-ordering and syncobj semantics incl. cross-device out-fence→syncobj; kill/
-master-close classification and replacement worker re-presenting A then B over
-coordinator-owned fixtures with an exact writeback oracle; 32 seeded
-recoveries, quarantine cap 32, bounded FD/RSS. This does **not** use Smithay
-`DrmDevice`/`DrmCompositor`/`LibSeatSession`, a seat manager/logind, a Wayland
-client in the guest, or physical scanout. Stages below are updated with
-**[OBS-GUEST]** markers; M2(b)/C-work that requires EGL export, `linux-dmabuf`/
-`linux-drm-syncobj-v1` protocols, Smithay integration, seat/logind or physical
-hardware remains **BLOCKED**.
+`udmabuf/dma_heap` PRIME `ENODEV`/no writeback/no CRC, vgem absent); raw-ioctl
+atomic `TEST_ONLY`/commit and evidence-gated FB
+retirement; out-fence/in-fence ordering and syncobj semantics incl.
+cross-device out-fence→syncobj; kill/master-close classification and replacement
+worker re-presenting A then B over coordinator-owned fixtures with an exact
+writeback oracle; 32 seeded recoveries, quarantine cap 32, bounded FD/RSS; and
+the integrated guest session court (`drm-session-court`, D36): real guest
+Wayland client → persistent production Pikes authority → authority-spawned
+replaceable guest DRM worker over the production worker IPC (copy sealed
+snapshots) → VKMS atomic scanout + writeback capture with captured CRTC and
+writeback out-fences → independent writeback oracle, across idle/submit/
+after_flip/retiring/handoff kills and a second-client disconnect during paused
+recovery (16-cycle default/seeded runs plus 4×256-cycle stress, bounded
+journal/FD/RSS, fresh oracle A/restored-A/B). The guest worker is a raw DRM
+ioctl fixture with CPU composition into a dumb framebuffer; this does **not**
+use Smithay `DrmDevice`/`DrmCompositor`/`LibSeatSession`, a seat manager/logind,
+a production protocol client, or physical scanout. A synthetic VKMS limitation
+was found: killing a client with a pending VKMS writeback composer job can
+fault `vkms_composer_worker` and wedge writeback out-fences; the worker splits
+scanout (kill point) from writeback capture and keeps a bounded retry
+(`docs/decisions.md` D36). Stages below are updated with **[OBS-GUEST]**
+markers; M2(b)/C-work that requires EGL export, `linux-dmabuf`/
+`linux-drm-syncobj-v1` protocols, Smithay production integration, seat/logind,
+physical hardware, or production out-fence support remains **BLOCKED**.
 
 ## 1. Current capability facts (why M2(b)/(c) are blocked)
 
@@ -332,14 +345,28 @@ stack seam experiment (`drm-smithay-seam`): a guest-only `GuestSession`,
 `GlesRenderer` on virtio-gpu `card1`, `DrmCompositor` with a custom cross-driver
 `ExportFramebuffer<GbmBuffer>` (`PRIME_FD_TO_HANDLE` + `ADDFB2` onto VKMS), two
 atomic commits with exact 307,200-pixel VKMS writeback verification (A/B), and
-one worker SIGKILL + replacement DRM-master reacquire cycle. **These results are
-still synthetic virtual-kernel only**: there is no `LibSeatSession`/logind
-seat, VT switch, Wayland client or authority in the guest, no physical scanout,
-and no R2/R3. Remaining C1/C2/C3 blockers are the production seat path
+one worker SIGKILL + replacement DRM-master reacquire cycle. The working tree
+additionally joins the real system components in the guest
+(`drm-session-court`, D36): a real `wayland-client` process → persistent
+production authority → authority-spawned replaceable guest DRM worker over the
+production worker IPC → VKMS atomic scanout plus writeback capture (captured
+CRTC and writeback out-fences, evidence-gated FB retirement) → separate
+independent writeback oracle, with kill boundaries idle/submit/after_flip/
+retiring/handoff and a second client disconnect during paused recovery; default
+`drm-session-court-1798216851`, seeded `drm-session-court-1798216866`, and four
+256-cycle stress runs (`1798216274`/`1798216419`/`1798216559`/`1798216703`)
+passed with exact frames. **These results are still
+synthetic virtual-kernel only**: no `LibSeatSession`/logind seat, no VT switch,
+no physical scanout and no R2/R3; the guest worker is a raw-ioctl fixture with
+CPU dumb-buffer composition and a synthetic VKMS composer-fault limitation
+(mitigated by splitting scanout from writeback capture, D36). Remaining
+C1/C2/C3 blockers are the production seat path
 (`LibSeatSession`/logind with pause/activate and VT), a Smithay-independent
 out-fence capture/report/validation wiring (Smithay 0.7.1 `DrmEvent` returns no
-out-fence; the writeback out-fence is a raw oracle helper property;
-`linux-dmabuf`/`linux-drm-syncobj-v1` protocol integration), foreign/kernel
+out-fence; the guest direct worker captures CRTC/writeback out-fences itself,
+closing the retirement gap only in the synthetic raw-ioctl path; production
+wiring and `linux-dmabuf`/`linux-drm-syncobj-v1` protocol integration remain
+absent), foreign/kernel
 DMA-BUF import through `GlesRenderer` (guest fails `Failed to convert between
 dmabuf and EGLImage` for `dma_heap/system`), render-node GBM allocation
 (`EACCES` in guest), production exporter choice (custom cross-driver exporter is
@@ -553,19 +580,27 @@ worked around on the live session.
   qualification, the 9-item raw-ioctl recovery court (atomic TEST_ONLY/commit,
   evidence-gated retirement, page-flip/vblank/out-fence, master-close,
   replacement worker, 32 seeded recoveries; quarantine cap 32; FD/RSS bounds),
-  and the bounded Smithay DRM stack seam experiment (`drm-smithay-seam`, D31:
+  the bounded Smithay DRM stack seam experiment (`drm-smithay-seam`, D31:
   `DrmDeviceFd`/`DrmDevice`/`DrmSurface`/`GbmDevice`/`EGLDisplay`/`GlesRenderer`/
   `DrmCompositor` with custom cross-driver exporter, exact VKMS writeback
-  A/B frames, one worker SIGKILL + master reacquire) inside QEMU TCG. Still
-  absent: `LibSeatSession`/logind private seat manager and VT pause/resume,
-  production out-fence capture/report (Smithay `DrmEvent` has none),
+  A/B frames, one worker SIGKILL + master reacquire), and the integrated guest
+  session court (`drm-session-court`, D36: real Wayland client → persistent
+  authority → authority-spawned replaceable DRM worker over production worker
+  IPC → VKMS atomic scanout/writeback with captured CRTC+writeback out-fences
+  → independent oracle, kill boundaries idle/submit/after_flip/retiring/handoff
+  plus second-client disconnect, 16-cycle default/seeded and 4×256-cycle stress
+  runs, bounded journal/FD/RSS) inside QEMU TCG. Still absent:
+  `LibSeatSession`/logind private seat manager and VT pause/resume, production
+  out-fence capture/report (Smithay `DrmEvent` has none; guest raw ioctls only),
   foreign/kernel DMA-BUF import through `GlesRenderer`, real
   `linux-dmabuf`/`linux-drm-syncobj-v1` protocol integration, physical VT/device
-  behavior, and a production-compositor worker (the seam fixture is not
-  promoted). VKMS lacks syncobj and CRC; virtio-gpu cannot PRIME-import
-  udmabuf/dma_heap; render-node GBM allocation `EACCES`; vgem absent; future
-  timeline-point export `EINVAL`. Procedure to unblock: §7 authorization of a
-  disposable VKMS-enabled VM and a production path that uses Smithay/seat.
+  behavior, and a production-compositor worker (neither seam nor guest
+  session worker is promoted). VKMS lacks syncobj and CRC; virtio-gpu cannot
+  PRIME-import udmabuf/dma_heap; render-node GBM allocation `EACCES`; vgem
+  absent; future timeline-point export `EINVAL`; the synthetic VKMS composer
+  fault under a pending writeback job at client kill is documented and
+  mitigated only in the guest fixture. Procedure to unblock: §7 authorization
+  of a disposable VKMS-enabled VM and a production path that uses Smithay/seat.
 - **Hardware court status:** **BLOCKED / NOT RUN** — no authorized hardware
   environment, no physical output observation fixture, no approved reset/
   device-loss harness. Guest VKMS/virtio-gpu results never satisfy this court.
@@ -573,12 +608,12 @@ worked around on the live session.
   independent observation.
 - No production DRM worker, physical scanout, seat/logind, lock, hardware
   capability, R2 or R3 is claimed for any of the above. Executed in this batch:
-  the bounded guest-only Smithay DRM stack seam experiment
-  (`drm-smithay-seam`, D31), the read-only EGL capability probe
-  (`src/backend/egl_probe.rs`, `./lab/run egl-caps`, `pikes egl-caps`), the QEMU
-  TCG guest harness and VKMS/virtio-gpu qualification (`c18a0aa`), and the
-  9-item guest DRM court (`846f1fe`), all labelled synthetic/virtual-kernel, plus
-  documentation/evidence updates.
+  the integrated guest session court (`drm-session-court`, D36), the bounded
+  guest-only Smithay DRM stack seam experiment (`drm-smithay-seam`, D31), the
+  read-only EGL capability probe (`src/backend/egl_probe.rs`, `./lab/run
+  egl-caps`, `pikes egl-caps`), the QEMU TCG guest harness and VKMS/virtio-gpu
+  qualification (`c18a0aa`), and the 9-item guest DRM court (`846f1fe`), all
+  labelled synthetic/virtual-kernel, plus documentation/evidence updates.
 
 ## 10. Sources (accessed 2026-12-25)
 

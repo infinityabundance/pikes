@@ -102,6 +102,136 @@ commands actually run and observed results. Statuses:
   seccomp 2, caps 0, `--network=none`, host display/session env unset,
   private `XDG_RUNTIME_DIR=/lab/run`.
 
+## Record: working tree (integrated guest session court: real Wayland client → persistent authority → replaceable guest DRM worker → VKMS → independent writeback oracle, `drm-session-court`)
+
+- **Scope:** feature-gated guest integration experiment only. `Cargo.toml`
+  adds `wayland-client = { version = "=0.31.14", optional = true }` (same
+  pinned version already in `Cargo.lock` as dev-dependency; `Cargo.lock`
+  unchanged, no new crate) and
+  `drm-session-court = ["drm-court", "dep:libc", "dep:wayland-client"]`;
+  new `src/backend/drm_session_{court,worker,oracle,client}.rs` (all
+  `#[cfg(feature = "drm-session-court")]`); neutral `PresenterMode::Guest`
+  selector in `src/session/mod.rs`; guest-internal `pikes drm-session-*`
+  modes and staged `mode=session-court` dispatch in `src/main.rs`;
+  `lab/drm_session_court.sh`, `./lab/run drm-session-court`,
+  `lab/manifest.env` session defaults; `tests/authority_boundary.rs` gains an
+  8th gating test and excludes the four modules from the other reference loops.
+  Production authority/core/ipc/output/ctl remain free of DRM/EGL/GBM/seat
+  tokens; the immutable guest image and `lab/guest.lock` are unchanged.
+  **All evidence is synthetic virtual-kernel (VKMS card0 + virtio-gpu card1/
+  renderD128 in QEMU TCG); no physical GPU, real scanout, seat/logind/VT/lock,
+  production DRM backend promotion, protocol-level dmabuf/syncobj or R2/R3.**
+- **Joined path:** real separate `wayland-client` SHM process (160×120
+  xdg_toplevel, deterministic A/B patterns, frame callbacks/releases, SHM
+  overwrite after release without commit, never reconnects) → persistent
+  production `pikes session --presenter guest --snapshot-transport copy
+  --worker-stall-ms 30000 --worker-retire-grace-ms 3000` serving a real guest
+  Wayland socket → authority's existing `spawn_worker` spawning `pikes worker
+  --presenter guest` over the production `SOCK_SEQPACKET` IPC
+  (`Hello`/`Present`/`Remove`/`Ready`/`Presented`, sealed snapshot memfds) →
+  worker owning VKMS master/fd, composing snapshots into a fresh dumb
+  framebuffer (honest CPU compose; no zero-copy/EGL/client-dmabuf path), and
+  doing two real atomic commits per frame: scanout-only (`OUT_FENCE_PTR` +
+  `PAGE_FLIP_EVENT`, where the `submit` kill boundary lands), then
+  scanout+writeback capture (`WRITEBACK_FB_ID`, `WRITEBACK_OUT_FENCE_PTR`,
+  CRTC out-fence), gating retirement on `FLIP_COMPLETE` + `VBLANK` + both
+  out-fences signaled + `RMFB`/`GETFB2 ENOENT`/`DESTROY_DUMB` → independent
+  oracle process owning its `dma_heap/system` mapping, clearing it per worker
+  handshake, and verifying exact 640×480 pixels itself. Coordinator holds no
+  DRM fd/master (asserted).
+- **Fence-retirement closure and kernel finding:** direct ioctls capture CRTC
+  and writeback out-fence descriptors that Smithay 0.7.1 `DrmEvent` does not
+  expose (D31); no retirement/release while a flip/fence may be pending
+  (`reused_pending=0`, `gate_ok=yes`, `live_fbs<=2`, `GETFB2=ENOENT`).
+  Diagnostic stress found a synthetic VKMS kernel limitation: killing a worker
+  with a pending VKMS writeback composer job can fault
+  `vkms_composer_worker` (ring-log oops captured in artifact
+  `drm-session-court-1798215852`, trace artifacts `-1798215128`/`-1798215852`),
+  after which writeback out-fences never signal; the worker was changed to
+  split scanout (killed at `submit`, no writeback job) from capture and to
+  bound-retry transient vblank/fence races (max 3 attempts, 50 ms,
+  `attempts=` in prep evidence, `present_attempts_gt1` summary). After the
+  split, 4×256-cycle stress runs passed with zero retries observed.
+- **Oracle independence boundary (honest):** oracle owns expected-pixel logic,
+  buffer pages/mapping, per-epoch zeroing/freshness and duplicate-verify
+  rejection; worker supplies only the target dma-buf via PRIME import and
+  commit. Linux dma-buf has no read-only fd, so the worker holds a writable
+  dma-buf fd and a compromised worker could write shared pages itself: this
+  proves the joined path and independent verification/ownership, not an
+  adversarial security boundary.
+- **Artifacts and commands (fresh, final frozen tree; all guest timings TCG):**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run fmt-fix`, `fmt` | **PASS** | Formatting applied/checked. | `fmt-fix-1798216883`, `fmt-1798216883` |
+| `./lab/run clippy` | **PASS** | Default-feature `--all-targets -- -D warnings`. | `clippy-1798216884` |
+| `./lab/run shell -- sh -c 'cargo clippy --locked --offline --all-targets --features drm-session-court -- -D warnings'` | **PASS** | Feature clippy exit 0 (cached check). | `shell-1798216884` |
+| `./lab/run shell -- sh -c 'cargo clippy --locked --offline --all-targets --features drm-session-court,drm-smithay-seam,accelerated-gl -- -D warnings'` | **PASS** | Combined-feature clippy checked (2.38 s) and cached rerun exit 0. | `shell-1798216884`, `shell-1798217072` |
+| `./lab/run drm-session-court` | **PASS** | Default seed `20261225`, 16 recoveries, 39 verified frames (A observed 7, restored A 16, B 16), boundaries `[after_flip:3,handoff:3,idle:4,retiring:3,submit:3]`, handoff kills 3, completion faults 3/3, `stale_rejected=1 duplicates_ignored=2`, worker evidence starts 21/preps 49/retires 46/acks 43/boundaries 9, `baseline_fbs=0` everywhere, final snapshot 1, retired workers 0, focus `1:1`, `accepted_total=2` (one intentional second client), disconnect phase restored client 1 and focus, journal 75 lines with `worker_failed`/`restoration_completed`, FD growth 0 (warmup 12→12), RSS growth +176 KiB, `present_attempts_gt1=0`; guest wall 13 s, build 0 s, QEMU exit 0, serial 53,042 B. | `drm-session-court-1798216851` |
+| `./lab/run drm-session-court --seed 20261226 --count 16 --max-seconds 180` | **PASS** | Seeded rotation: 16 recoveries, 38 verified frames (A observed 6, restored A 16, B 16), boundaries `[after_flip:3,handoff:3,idle:3,retiring:3,submit:4]`, starts 21/preps 48/retires 45/acks 42/boundaries 10, same fault/counter/focus/journal invariants, FD growth 0, RSS +180 KiB; guest wall 12 s, serial 52,488 B. | `drm-session-court-1798216866` |
+| `./lab/run drm-session-court --seed 20261226 --count 256 --max-seconds 240` (×3) and `--seed 20261225 --count 256` | **PASS** | 256/256 recoveries each (51 `submit` kills per run, 204 across the four runs), 513 main-client commits each, exact oracle, `present_attempts_gt1=0`, FD growth 0, RSS growth +172..+192 KiB, guest wall 133–140 s, serial ~727 KB. | `drm-session-court-1798216274`, `-1798216419`, `-1798216559`, `-1798216703` |
+| `./lab/run test` | **PASS** | **103 passed + 1 ignored**: 46 lib, 8 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 7 input, 21 integration, 4 journal; ignored `faults_extended`; 35 s, peak 476,979,200 B, `oom_kill=0`. | `test-1798216889` |
+| `./lab/run faults` | **PASS** | 101/101 copy and 101/101 arena. | `faults-1798216930` |
+| `./lab/run shell -- sh -c 'cargo test --locked --offline --test authority_boundary'` | **PASS** | Authority-boundary **8/8** (new session-court gating test included). | `shell-1798216931` |
+| `./lab/run seam` | **PASS** | Feature seam clippy + probes, `authority_boundary` 8/8. | `seam-1798216934` |
+| `./lab/run gl-seam` | **PASS** | Software-GL court 5/5, 101 seeded recoveries, nested llvmpipe scope. | `gl-seam-1798216939` |
+| `./lab/run drm-court` | **PASS** | Unchanged guest probe+court (`mode=both`, 32 cycles), `PIKES-DRM-COURT: result=PASS`. | `drm-court-1798216967` |
+| `./lab/run drm-smithay-seam` | **PASS** | Unchanged seam fixture `ok=48 unsupported=2 failed=0`. | `drm-smithay-seam-1798216994` |
+
+- **TCG timing matrix (`label=guest_qemu_tcg_not_native`, NOT native performance):**
+  - default 16-cycle (`1798216851`, n=16): kill→restored-verified min/avg/max
+    170/199/258 ms; B commit→verified 94/106/114 ms; authority detect_us
+    0/45878/95653; recover_us 99892/119092/152400; cycle 420/508/624 ms.
+  - seeded 16-cycle (`1798216866`, n=16): 173/198/258 ms; 94/104/120 ms;
+    detect 0/47995/105970; recover 104739/118437/143788; cycle 388/496/614 ms.
+  - 256-cycle (`1798216274`, n=256): 167/199/266 ms; 93/105/116 ms; detect
+    0/48917/104046; recover 98048/118946/153988; cycle 385/501/626 ms; other
+    three 256 runs within 169–285 ms kill→restored and 383–666 ms cycle.
+  - Detection time (`last_detect_us`) is reported separately from time to
+    first verified restored frame in every cycle line; all are TCG-guest values.
+- **Invariants/trends:** across the default/seeded/256 runs the coordinator
+  observed accepted connection identity unchanged (`accepted_total=2` only
+  after the intentional second client; active ids `1` / `1,2` then `1`), focus
+  and seat state retained (`keyboard_focus=1:1` at cycle boundaries; second
+  client moved focus to `2:2` then back), callback/release events completed
+  only after authority completion (verified per cycle via client DONE
+  counters), stale/duplicate counters matched the scheduled one-shot faults,
+  worker evidence ordering/gates/fb-retirement chain held with `baseline_fbs=0`
+  and `live_fbs<=2`, quarantine/reuse remained `reused_pending=0`, authority
+  post-warmup FD growth was 0 and RSS growth 172–192 KiB (bounds 48 FDs /
+  131072 KiB), and all guest serial logs stayed under the 4 MiB cap. Every
+  recovery restored frame A exact at the oracle after the replacement worker's
+  handshake clear and then verified distinct frame B exact over the original
+  connection, including the handoff (paused replacement killed) and
+  second-client-disconnect-during-paused-recovery phases.
+- **What this record proves:** the existing production Pikes authority can own
+  a real Wayland client connection, scene/focus/epoch state and its existing
+  worker supervision/recovery path while a replaceable guest DRM worker
+  performs real VKMS atomic commits with captured CRTC + writeback out-fences
+  and an independent oracle process verifies the kernel-written writeback
+  pixels for pre-kill A, restored A (fresh after worker replacement) and new B
+  at idle/submit/after_flip/retiring/handoff kill boundaries, with bounded
+  worker evidence, journal, FD/RSS and duration; the direct worker path closes
+  the out-fence retirement gap locally on the synthetic guest. The VKMS
+  composer fault under a pending writeback job at kill time is documented with
+  its two-phase mitigation; bounded retry is implemented (`attempts` field,
+  `present_attempts_gt1`) though not triggered in the reported runs.
+- **What this record does not prove / non-claims:** it is **synthetic
+  virtual-kernel VKMS in QEMU TCG**, not physical GPU scanout, R2 or R3; it is
+  not a production DRM backend and does not integrate `libseat`/logind/VT/lock,
+  physical input devices, `linux-dmabuf`/`linux-drm-syncobj-v1` protocol
+  clients, EGL/GBM rendering, zero-copy client buffers or Smithay's
+  `DrmCompositor` (the worker is a raw-ioctl fixture with CPU composition into
+  a dumb framebuffer). The oracle is independent in logic and page ownership
+  but shares a writable dma-buf fd with the worker for PRIME import, so it is
+  not an adversarial security boundary. The VKMS kernel fault remains a guest
+  kernel limitation; production Smithay out-fence support is still absent.
+- **NOT RUN:** `faults-extended` (100k long court; no authority/worker recovery
+  state-machine change beyond the neutral guest presenter selector; the
+  256-cycle guest stress runs are the relevant bounded evidence), `bench` (no
+  performance claim; guest TCG timings recorded separately), `oom-court`,
+  `omarchy` (unavailable M0, unchanged).
+
 ## Record: working tree (bounded structured diagnostic journal)
 
 - **Scope:** adds the pure-core bounded redacted journal (`src/core/journal.rs`,

@@ -165,6 +165,10 @@ fn drm_probe_is_cfg_gated_and_only_under_backend() {
             || rel == Path::new("src/backend/drm_court.rs")
             || rel == Path::new("src/backend/drm_court_worker.rs")
             || rel == Path::new("src/backend/drm_smithay_seam.rs")
+            || rel == Path::new("src/backend/drm_session_court.rs")
+            || rel == Path::new("src/backend/drm_session_worker.rs")
+            || rel == Path::new("src/backend/drm_session_oracle.rs")
+            || rel == Path::new("src/backend/drm_session_client.rs")
             || rel == Path::new("src/main.rs")
         {
             continue;
@@ -208,6 +212,10 @@ fn drm_court_modules_are_cfg_gated_and_only_under_backend() {
             || rel == Path::new("src/backend/drm_court.rs")
             || rel == Path::new("src/backend/drm_court_worker.rs")
             || rel == Path::new("src/backend/drm_smithay_seam.rs")
+            || rel == Path::new("src/backend/drm_session_court.rs")
+            || rel == Path::new("src/backend/drm_session_worker.rs")
+            || rel == Path::new("src/backend/drm_session_oracle.rs")
+            || rel == Path::new("src/backend/drm_session_client.rs")
             || rel == Path::new("src/main.rs")
         {
             continue;
@@ -288,5 +296,61 @@ fn egl_probe_is_cfg_gated_and_only_under_backend() {
             "{} must not reference the EGL probe module",
             rel.display()
         );
+    }
+}
+
+#[test]
+fn drm_session_court_modules_are_cfg_gated_and_only_under_backend() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend_mod =
+        fs::read_to_string(manifest.join("src/backend/mod.rs")).expect("read src/backend/mod.rs");
+    for module in [
+        "drm_session_court",
+        "drm_session_worker",
+        "drm_session_oracle",
+        "drm_session_client",
+    ] {
+        assert!(
+            backend_mod.contains(&format!(
+                "#[cfg(feature = \"drm-session-court\")]\npub mod {module};"
+            )),
+            "{module} must be gated behind the drm-session-court feature"
+        );
+        assert!(
+            manifest.join(format!("src/backend/{module}.rs")).is_file(),
+            "{module} must live under src/backend"
+        );
+    }
+    let cargo = fs::read_to_string(manifest.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo.contains("drm-session-court = [\"drm-court\", \"dep:libc\", \"dep:wayland-client\"]"),
+        "drm-session-court must stay non-default and depend only on existing features/libc/wayland-client"
+    );
+    let mut all_sources = Vec::new();
+    collect_rust_files(&manifest.join("src"), &mut all_sources);
+    for file in all_sources {
+        let rel = file.strip_prefix(&manifest).unwrap_or(&file);
+        if rel == Path::new("src/backend/mod.rs")
+            || rel == Path::new("src/backend/drm_session_court.rs")
+            || rel == Path::new("src/backend/drm_session_worker.rs")
+            || rel == Path::new("src/backend/drm_session_oracle.rs")
+            || rel == Path::new("src/backend/drm_session_client.rs")
+            || rel == Path::new("src/main.rs")
+        {
+            continue;
+        }
+        let source = fs::read_to_string(&file).expect("read source");
+        for module in [
+            "drm_session_court",
+            "drm_session_worker",
+            "drm_session_oracle",
+            "drm_session_client",
+        ] {
+            assert!(
+                !source.contains(module),
+                "{} must not reference {module}",
+                rel.display()
+            );
+        }
     }
 }
