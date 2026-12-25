@@ -656,4 +656,150 @@ mod tests {
             IpcError::Protocol("descriptor count mismatch")
         ));
     }
+
+    #[test]
+    fn bounded_fuzz_decoder_never_panics_or_accepts_invalid_frames() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn byte(&mut self) -> u8 {
+                self.next() as u8
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() as usize) % n
+            }
+        }
+
+        // Seeds for a small deterministic corpus of structurally valid frames.
+        let corpus: Vec<Vec<u8>> = vec![
+            encode_message(&Message::Hello {
+                epoch: 1,
+                seq: 2,
+                layers: vec![],
+            })
+            .unwrap(),
+            encode_message(&Message::Hello {
+                epoch: 1,
+                seq: 2,
+                layers: vec![meta()],
+            })
+            .unwrap(),
+            encode_message(&Message::Present {
+                epoch: 1,
+                seq: 2,
+                layer: meta(),
+            })
+            .unwrap(),
+            encode_message(&Message::Remove {
+                epoch: 1,
+                seq: 2,
+                surface: meta().surface,
+                generation: 3,
+            })
+            .unwrap(),
+            encode_message(&Message::Shutdown { epoch: 1 }).unwrap(),
+            encode_message(&Message::Ready { epoch: 1 }).unwrap(),
+            encode_message(&Message::Presented {
+                epoch: 1,
+                seq: 2,
+                frame_seq: 3,
+                timestamp_ns: 4,
+            })
+            .unwrap(),
+            encode_message(&Message::Error {
+                epoch: 1,
+                code: 9,
+                message: "detail".to_string(),
+            })
+            .unwrap(),
+        ];
+
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(250);
+        let mut iterations = 0usize;
+        let mut accepted = 0usize;
+        while iterations < 20_000 && std::time::Instant::now() < deadline {
+            iterations += 1;
+            let mut buf: Vec<u8> = if rng.below(3) == 0 {
+                let len = rng.below(160);
+                (0..len).map(|_| rng.byte()).collect()
+            } else {
+                let mut b = corpus[rng.below(corpus.len())].clone();
+                match rng.below(5) {
+                    0 => {
+                        // Flip 1-4 random bytes.
+                        for _ in 0..=(rng.below(4)) {
+                            if b.is_empty() {
+                                break;
+                            }
+                            let i = rng.below(b.len());
+                            b[i] ^= rng.byte();
+                        }
+                    }
+                    1 => {
+                        // Truncate.
+                        let n = rng.below(b.len().max(1));
+                        b.truncate(n);
+                    }
+                    2 => {
+                        // Append garbage.
+                        for _ in 0..=(rng.below(32)) {
+                            b.push(rng.byte());
+                        }
+                    }
+                    3 => {
+                        // Corrupt header only, preserving magic/version.
+                        if b.len() >= IPC_HEADER_LEN {
+                            let i = 8 + rng.below(IPC_HEADER_LEN - 8);
+                            b[i] = rng.byte();
+                        }
+                    }
+                    _ => {
+                        // Force a plausible header magic/version on random data.
+                        b.clear();
+                        b.extend_from_slice(&IPC_MAGIC.to_le_bytes());
+                        b.extend_from_slice(&IPC_VERSION.to_le_bytes());
+                        let kind = (rng.below(14) as u16).to_le_bytes();
+                        b.extend_from_slice(&kind);
+                        for _ in 0..146 {
+                            b.push(rng.byte());
+                        }
+                    }
+                }
+                b
+            };
+            // Occasionally extend to a large-ish frame while staying bounded.
+            if rng.below(50) == 0 {
+                buf.resize(IPC_HEADER_LEN + 1024, 0);
+            }
+            match decode_message(&buf, vec![]) {
+                Ok((msg, fds)) => {
+                    accepted += 1;
+                    assert!(fds.is_empty());
+                    assert_eq!(msg.expected_fds(), 0);
+                    // Any accepted frame must re-encode and decode identically
+                    // (with its required descriptors supplied).
+                    let re = encode_message(&msg).expect("accepted frame must re-encode");
+                    if msg.expected_fds() == 0 {
+                        let (again, _) =
+                            decode_message(&re, vec![]).expect("re-encoded frame must decode");
+                        assert_eq!(again, msg);
+                    }
+                }
+                Err(IpcError::Protocol(_)) | Err(IpcError::Closed) => {}
+                Err(other) => panic!("unexpected decoder error: {other:?}"),
+            }
+        }
+        assert!(iterations > 0, "fuzz loop did not execute");
+        assert!(
+            accepted < iterations,
+            "decoder accepted every random mutation ({accepted}/{iterations})"
+        );
+    }
 }

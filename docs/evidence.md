@@ -48,7 +48,7 @@ Run order: `fmt`, `clippy`, `test`, `faults`, `bench`, `oom-court`, `omarchy`
 | `./lab/run reserve-selftest` | **PASS** | 22 mocked small-host assertions inside the bounded container: 8 GiB/6 GiB host → ceiling 2 GiB; ignored cgroup `max`; tiny 2 GiB/1 GiB host → ceiling 0 (launcher floor refuses); parent/child cgroup limits → ceiling 3 GiB; 5 GiB parent limit → exactly 1 GiB floor; `1536m` request honored below cap. Exit 0. | `lab/artifacts/reserve-selftest-1798174789` |
 | `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798174839` |
 | `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798174839` |
-| `./lab/run test` | **PASS** | 30 tests passed, 0 failed: 15 lib unit tests (including seeded pure-reducer property test: 32 seeds × 400 events with model-based in-flight/callback/snapshot-release invariants), 6 `integration`, 7 `hostile` (including xdg `defunct_role_object` early-destroy and explicit unsupported-popup rejection), 1 `faults`, 1 `bench` (debug). Exit 0, peak RSS 363,155,456 bytes, oom_kill=0, 16 s. Note: `cargo test` runs the bench test in debug too (~12.5 s). | `lab/artifacts/test-1798175405` |
+| `./lab/run test` | **PASS** | 31 tests passed, 0 failed: 16 lib unit tests (seeded pure-reducer property test: 32 seeds × 400 events; bounded deterministic IPC decoder fuzz ≤20,000 iterations/250 ms over mutated corpus + random bytes), 6 `integration`, 7 `hostile` (including xdg `defunct_role_object` early-destroy and explicit unsupported-popup rejection), 1 `faults`, 1 `bench` (debug). Exit 0, peak RSS 316,125,184 bytes, oom_kill=0, 16 s. Note: `cargo test` runs the bench test in debug too (~12.4 s). | `lab/artifacts/test-1798175457` |
 | `./lab/run faults` | **PASS** | 101 seeded recoveries (seed `0x50696b6573210001`, 63 iterations) in 0.91 s. Kinds: `arm_replace` 38, `before_ready_pause` 14, `idle_kill` 11, `recv_pause` 11, `after_import_pause` 10, `after_completion_pause` 10, `before_completion_pause` 7. Every recovery: accepted_connections=1, active id unchanged, exact frame pixels + header epoch/PID, callback once, no stale/duplicate, in_flight/pending_callbacks=0, snapshots ≤ 1, retired_workers=0. Post-warmup (58 samples): authority FD min=max=12; VmRSS min=max=base=final=4704 KiB, delta 0. See below for timing split. | `lab/artifacts/faults-1798174710` |
 | `./lab/run bench` | **PASS (measurement executed); split CPU budget FAIL** | Release, 5000 frames after 200 warmup, 1×160×120 XRGB over 320×240 headless. Mono: latency p50/p95/p99 = 34.2/47.1/52.9 µs (max 85.9, mean 35.4); CPU 35.34 µs/frame. Split: latency p50/p95/p99 = 73.0/80.5/89.7 µs (max 120.6, mean 74.5); CPU 81.86 µs/frame (17.86 bench/client-side + 64.00 authority+worker; child 32 ticks at 10 ms resolution) → **2.32×, +131.7%** vs mono. Per frame: 1 authority→worker `Present` (+1 `Presented` reply by protocol), 1 fd passed, 1 snapshot created, 76,800 snapshot bytes copied, 307,248 output bytes written. Memory: idle authority 3260 KiB / worker 2864 KiB; end 3440 / 3252 KiB; end authority FDs 12, worker FDs 5, worker threads 1. Earlier 5000-frame run observed +145.3% (2.45×); provisional 5% split CPU target is **not met** on this SHM software path. | `lab/artifacts/bench-1798174711` (earlier `bench-1798174501`) |
 | `./lab/run oom-court` | **PASS** | Disposable container 64 MiB RAM, 64 MiB memory+swap, 1 CPU, 64 PIDs (below verified budget): probe `awk` allocation loop killed; console `oom-probe-start`, `oom-probe-exit=137`; `exit_status=137`, `timed_out=no`, `memory.peak=67108864`, `memory.events` `oom_kill=1`, `docker_oom_killed=true`, survived=0. Classified as OOM kill; no retry. | `lab/artifacts/oom-court-1798174712` |
@@ -161,8 +161,11 @@ policy, not detection delay. Recovery wall time for that class is 27 ms.
   untested host class (verify with `doctor` there).
 - **Miri:** **NOT RUN** (no Miri component in the pinned image; pure reducer is
   `deny(unsafe_code)` but Miri coverage of eligible pure code is not claimed).
-- **Fuzzing:** **NOT RUN** (no time-boxed fuzz target added yet; hostile and
-  malformed IPC cases are deterministic tests only).
+- **Fuzzing:** a deterministic bounded decoder fuzz loop is part of the unit
+  tests (≤20,000 iterations / 250 ms, corpus mutations + random bytes, no
+  panics, accepted frames re-encode/decode identically). External
+  coverage-guided fuzzing (cargo-fuzz/libFuzzer, corpus artifacts, RSS/time
+  harness) is **NOT RUN** and remains future work.
 - **Physical/hardware court:** **NOT RUN / NOT IMPLEMENTED** (no DRM/seat/lock
   code; no VM/VKMS profile executed; no physical presentation or GPU reset
   evidence; no hardware acceptance).
@@ -190,7 +193,9 @@ suite & case IDs / PASS / FAIL / SKIP / NOT RUN
 raw artifact paths / first failure / known losses / unsupported behaviors
 ```
 
-Next smallest tasks: add a time-boxed fuzz target for the pure reducer and IPC
-frame decoder (with RSS/time/corpus caps), deepen the Smithay DRM/exporter seam
-research, then begin M1 (seats/input + larger xdg-shell semantics) only with
-matching executable courts.
+Done in the follow-up batches: mocked host-reserve selftest, seeded pure
+reducer property test, bounded IPC decoder fuzz, xdg protocol-error fix and
+Smithay DRM/exporter seam audit (`docs/smithay-seam.md`). Next smallest tasks:
+external coverage-guided fuzz harness with corpus artifacts and RSS caps,
+then M1 (seats/input + larger xdg-shell semantics) only with matching
+executable courts.
