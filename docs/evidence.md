@@ -1,4 +1,4 @@
-# Evidence ledger (M0)
+# Evidence ledger (M0 + post-review fixes)
 
 Machine-readable per-run artifacts are generated locally under
 `/mnt/1tb_kingston/pikes/lab/artifacts/<name>-<epoch>/` (`console.log`,
@@ -8,13 +8,11 @@ the commands actually run and their observed results. Statuses:
 
 ## Record header
 
-- **Code state:** M0 implementation through `460f824` plus the follow-up batch
-  that added the seeded pure-reducer property test, `lab/budget.awk` /
-  `lab/reserve_selftest.sh`, and the `reserve-selftest` command. The `faults`,
-  `bench` and `oom-court` rows were captured immediately before that batch
-  (same production code; the follow-up changed only the pure-core test file
-  and extracted the launcher budget formula). `fmt`/`clippy`/`test`/`doctor`/
-  `reserve-selftest` IDs are from the final working tree.
+- **Code state:** M0 through `460f824`; post-review batch adds: README banner
+  (`df008b9`), double-buffered checksummed headless output publication
+  (`368c3c4`), aggregate snapshot-memory budget (`10a146e`), and the
+  benchmark-only in-process presenter / equivalent monolithic Wayland
+  benchmark (in the final working tree represented below).
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)` (Arch `rust 1:1.100.1-2`), clippy/rustfmt present,
   no Python, no Node.
@@ -27,9 +25,10 @@ the commands actually run and their observed results. Statuses:
   `470ba00c2fc246eaa5903863d9a81c48225687e1` (sparse fixture at
   `/usr/share/omarchy`); Smithay `0.7.1`; wayland-server/client `0.31.14`;
   wayland-protocols `0.32.8`; wayland-backend `0.3.17`. See
-  `docs/upstreams.md`.
-- **Target/backend:** bounded headless lab container; software SHM worker,
-  file-backed 320×240 headless output. No GPU/DRM/VKMS/seat/lock.
+  `docs/upstreams.md` and `docs/smithay-seam.md`.
+- **Target/backend:** bounded headless lab container; software SHM worker or
+  benchmark-only in-process presenter; double-buffered file-backed 320×240
+  headless output. No GPU/DRM/VKMS/seat/lock.
 - **Environment topology:** Docker 29.1.5 on Linux with cgroup v2; effective
   container limits verified by `doctor` as 4 GiB RAM (`memory.max=4294967296`),
   zero swap (`memory.swap.max=0`), 2 CPUs (`cpu.max=200000 100000`), 256 PIDs,
@@ -39,163 +38,122 @@ the commands actually run and their observed results. Statuses:
 
 ## Commands and results (final batch)
 
-Run order: `fmt`, `clippy`, `test`, `faults`, `bench`, `oom-court`, `omarchy`
-(plus `doctor` immediately before the batch).
+Run order: `doctor`, `fmt`, `clippy`, `test`, `faults`, `bench`,
+`reserve-selftest`, `oom-court`, `omarchy`.
 
 | Command | Result | Evidence summary | Artifacts |
 |---|---|---|---|
-| `./lab/run doctor` | **PASS** | Host total 125.47 GiB, available 17.50 GiB, parent max/avail `-1`; usable 17.50 GiB, headroom 5.25 GiB, requested/ceiling 4.00 GiB, cpus 2, pids 256; state_free 8819 MiB, docker_root_free 24026 MiB. All 24 checks PASS: uid/gid 1000, memory.max=4294967296, swap=0, cpu.max=`200000 100000`, pids=256, noprivs=1, seccomp=2, caps 0, host Wayland/DISPLAY/DBus unset, no host paths in env, no network, state writable, image id matches lock, rustc 1.100.1, Omarchy v4.6.3 fixture + lock commit, no python package in image. (Re-run after `budget.awk` extraction: same PASS verdict.) | `lab/artifacts/doctor-1798174789` (earlier `doctor-1798174566`) |
-| `./lab/run reserve-selftest` | **PASS** | 22 mocked small-host assertions inside the bounded container: 8 GiB/6 GiB host → ceiling 2 GiB; ignored cgroup `max`; tiny 2 GiB/1 GiB host → ceiling 0 (launcher floor refuses); parent/child cgroup limits → ceiling 3 GiB; 5 GiB parent limit → exactly 1 GiB floor; `1536m` request honored below cap. Exit 0. | `lab/artifacts/reserve-selftest-1798174789` |
-| `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798174839` |
-| `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798174839` |
-| `./lab/run test` | **PASS** | 31 tests passed, 0 failed: 16 lib unit tests (seeded pure-reducer property test: 32 seeds × 400 events; bounded deterministic IPC decoder fuzz ≤20,000 iterations/250 ms over mutated corpus + random bytes), 6 `integration`, 7 `hostile` (including xdg `defunct_role_object` early-destroy and explicit unsupported-popup rejection), 1 `faults`, 1 `bench` (debug). Exit 0, peak RSS 316,125,184 bytes, oom_kill=0, 16 s. Note: `cargo test` runs the bench test in debug too (~12.4 s). | `lab/artifacts/test-1798175457` |
-| `./lab/run faults` | **PASS** | 101 seeded recoveries (seed `0x50696b6573210001`, 63 iterations) in 0.91 s. Kinds: `arm_replace` 38, `before_ready_pause` 14, `idle_kill` 11, `recv_pause` 11, `after_import_pause` 10, `after_completion_pause` 10, `before_completion_pause` 7. Every recovery: accepted_connections=1, active id unchanged, exact frame pixels + header epoch/PID, callback once, no stale/duplicate, in_flight/pending_callbacks=0, snapshots ≤ 1, retired_workers=0. Post-warmup (58 samples): authority FD min=max=12; VmRSS min=max=base=final=4704 KiB, delta 0. See below for timing split. | `lab/artifacts/faults-1798174710` |
-| `./lab/run bench` | **PASS (measurement executed); split CPU budget FAIL** | Release, 5000 frames after 200 warmup, 1×160×120 XRGB over 320×240 headless. Mono: latency p50/p95/p99 = 34.2/47.1/52.9 µs (max 85.9, mean 35.4); CPU 35.34 µs/frame. Split: latency p50/p95/p99 = 73.0/80.5/89.7 µs (max 120.6, mean 74.5); CPU 81.86 µs/frame (17.86 bench/client-side + 64.00 authority+worker; child 32 ticks at 10 ms resolution) → **2.32×, +131.7%** vs mono. Per frame: 1 authority→worker `Present` (+1 `Presented` reply by protocol), 1 fd passed, 1 snapshot created, 76,800 snapshot bytes copied, 307,248 output bytes written. Memory: idle authority 3260 KiB / worker 2864 KiB; end 3440 / 3252 KiB; end authority FDs 12, worker FDs 5, worker threads 1. Earlier 5000-frame run observed +145.3% (2.45×); provisional 5% split CPU target is **not met** on this SHM software path. | `lab/artifacts/bench-1798174711` (earlier `bench-1798174501`) |
-| `./lab/run oom-court` | **PASS** | Disposable container 64 MiB RAM, 64 MiB memory+swap, 1 CPU, 64 PIDs (below verified budget): probe `awk` allocation loop killed; console `oom-probe-start`, `oom-probe-exit=137`; `exit_status=137`, `timed_out=no`, `memory.peak=67108864`, `memory.events` `oom_kill=1`, `docker_oom_killed=true`, survived=0. Classified as OOM kill; no retry. | `lab/artifacts/oom-court-1798174712` |
-| `./lab/run omarchy` | **SKIP** (exit 3) | No pinned Omarchy shell fixture court at M0; sparse fixture lacks full shell/assets and upstream tests require Python/Node (not in image). Gate G4 remains open. | n/a |
+| `./lab/run doctor` | **PASS** | Host total 125.47 GiB, available 17.50 GiB, parent max/avail `-1`; usable 17.50 GiB, headroom 5.25 GiB, requested/ceiling 4.00 GiB, cpus 2, pids 256; state_free 8819 MiB, docker_root_free 24026 MiB. All 24 checks PASS (uid/gid 1000, memory.max=4294967296, swap=0, cpu.max=`200000 100000`, pids=256, noprivs=1, seccomp=2, caps 0, host Wayland/DISPLAY/DBus unset, no host paths in env, no network, state writable, image/Omarchy pins, rustc, no python package). | `lab/artifacts/doctor-1798176685` |
+| `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798176686` |
+| `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798176686` |
+| `./lab/run test` | **PASS** | 36 tests passed, 0 failed: 20 lib unit tests (incl. 5 output tests: deterministic write/read torn-frame regressions, checksum/slot/geometry rejection; seeded pure-reducer property test 32×400; bounded IPC decoder fuzz ≤20,000 iters/250 ms), 6 `integration`, 8 `hostile` (incl. aggregate snapshot budget admission), 1 `faults`, 1 `bench` in debug. Exit 0, peak RSS 150,233,088 bytes, oom_kill=0, 22 s (bench debug 20.3 s). | `lab/artifacts/test-1798176686` |
+| `./lab/run faults` | **PASS** | 101 seeded recoveries (seed `0x50696b6573210001`, 63 iterations) in 0.90 s. Kinds: `arm_replace` 38, `before_ready_pause` 14, `idle_kill` 11, `recv_pause` 11, `after_import_pause` 10, `after_completion_pause` 10, `before_completion_pause` 7. Every recovery: accepted_connections=1, active id unchanged, exact frame pixels + header epoch/PID, callback once, no stale/duplicate, in_flight/pending_callbacks=0, snapshots ≤ 1, retired_workers=0. Post-warmup (58 samples): authority FD min=max=12; VmRSS min=4684 max=4688 base=4684 final=4688 KiB (delta +4 KiB). Timings: ALL detect_us p50=0 p95=2180 p99=2219 max=2232; recover_running_us p50=997 p95=26093 p99=26140 max=26161; kill_to_verified_ms p50=2 p95=27 p99=27 max=27. Per class: `before_ready_pause` detect p50=2054 µs, recover_running p50=26075 µs (second-attempt backoff after two consecutive failures), kill_to_verified p50=27 ms; other classes kill_to_verified p50=2 ms. | `lab/artifacts/faults-1798176708` |
+| `./lab/run bench` | **PASS (measurement executed); split CPU budget FAIL vs equivalent Wayland monolithic baseline** | Release, 5000 frames after 200 warmup, 1×160×120 XRGB over 320×240 headless. **direct** (no Wayland/snapshot): latency p50/p95/p99 = 34.6/36.6/41.9 µs, CPU 35.01 µs/frame. **wayland_monolithic** (real client + same authority/protocol/snapshot/callback/composition/output, benchmark-only in-process presenter with memory snapshots, no worker/memfd/IPC): latency p50/p95/p99 = 61.3/66.0/77.1 µs; CPU 62.97 µs/frame (14.97 client + 48.00 server; 24 ticks @10 ms); 0 IPC/0 fds, 1 snapshot copy (76,800 B)/frame; RSS idle server 3208 KiB → end 3976 KiB; server FDs 10. **wayland_split** (real client + authority + worker, sealed memfd, fd pass, IPC): latency p50/p95/p99 = 76.9/85.7/107.1 µs; CPU 85.74 µs/frame (17.74 client + 68.00 authority+worker; 34 ticks); 1 authority `Present` + 1 `Presented` reply, 1 fd passed, 1 snapshot copy/frame; RSS idle authority 3260 / worker 3040 KiB → end 3496 / 3428 KiB; FDs authority 12 / worker 5, worker threads 1. **split vs equivalent Wayland monolithic: 1.36×, +36.2% CPU** (earlier run: 1.33×, +33.5%, 84.19 vs 63.09 µs). Provisional 5% split CPU target **not met** on this software SHM path. | `lab/artifacts/bench-1798176709` (earlier `bench-1798176660`) |
+| `./lab/run reserve-selftest` | **PASS** | 22 mocked small-host assertions inside the bounded container: 8 GiB/6 GiB host → ceiling 2 GiB; ignored cgroup `max`; tiny 2 GiB/1 GiB host → ceiling 0 (launcher floor refuses); parent/child cgroup limits → ceiling 3 GiB; 5 GiB parent limit → exactly 1 GiB floor; `1536m` request honored below cap. | `lab/artifacts/reserve-selftest-1798176711` |
+| `./lab/run oom-court` | **PASS** | Disposable container 64 MiB RAM / 64 MiB memory+swap / 1 CPU / 64 PIDs: probe killed; console `oom-probe-start`, `oom-probe-exit=137`; exit_status=137, timed_out=no, memory.peak=67108864, memory.events oom_kill=1, docker_oom_killed=true, survived=0. Classified OOM kill; no retry. | `lab/artifacts/oom-court-1798176711` |
+| `./lab/run omarchy` | **SKIP** (exit 3) | No pinned Omarchy shell fixture court; sparse fixture lacks full shell/assets and upstream tests require Python/Node. Gate G4 remains open. | n/a |
 
-Notes on the `lab: FAIL: container OOM-killed` line printed by the shared
-wait helper during `oom-court`: that line is the generic non-zero-exit
-diagnostic for the offending probe container (expected here); the court's own
-classification line is `oom-court: PASS`.
+The shared wait helper prints `lab: FAIL: container OOM-killed` for the
+non-zero probe container in `oom-court`; the court's classification line is
+`oom-court: PASS`.
 
-## Fault-court timing (latest run, seed `0x50696b6573210001`)
+## What the post-review fixes prove
 
-`detect_us` is the authority-reported delay from an outstanding submission/start
-to failure detection; for planted barriers it includes the deliberate hold
-before the test sends SIGKILL (about 2 ms), and for idle/after-completion kills
-there is no outstanding submission so it reports 0. `recover_running_us` is
-authority detection → phase `Running`. `kill_to_verified_ms` is outer wall time
-from SIGKILL to the verified restored output frame (2 ms polling granularity).
+1. **P0 headless publication race fixed** (`src/output.rs`): version 2 layout
+   is a 64-byte checksummed header plus two pixel slots. The writer writes the
+   inactive slot before publishing the header; readers validate checksum,
+   copy the referenced slot, re-read, and accept only identical valid headers.
+   Deterministic hook tests force (a) writer pause after pixel write before
+   header publish — reader still sees the whole previous frame; (b) writer
+   publish after reader copied the old slot — reader retries and returns the
+   new whole frame; (c) checksum corruption and out-of-range slot rejected;
+   (d) geometry/pixel-length/reserved `seq=0` writes rejected. Existing
+   integration/fault/hostile pixel oracles still pass on the new format.
+2. **P1 aggregate snapshot-memory budget** (`src/session/mod.rs`): default
+   64 MiB live snapshot budget (configurable `--snapshot-budget-bytes`,
+   reported in status). Checked **before** pixel copy/allocation:
+   `live_snapshot_bytes + new_snapshot_bytes <= budget` (conservative; no
+   credit for a snapshot the same commit may later release). Test
+   `aggregate_snapshot_budget_enforced_before_copy` (budget 160,000 B): first
+   two 76,800 B clients accepted (live 153,600), third rejected with
+   `snapshots_created`/`snapshot_bytes_copied` unchanged, previous output
+   preserved, connection kept; disconnect frees budget; replacement commit
+   accepted and old snapshot released (live back to 76,800).
+3. **P1 equivalent monolithic Wayland benchmark** (`tests/bench.rs`,
+   benchmark-only `--bench-in-process-presenter`): compares a real client +
+   same authority/protocol/snapshot/compose/output path with in-process
+   memory snapshots against the split authority+worker path. Split overhead
+   measured +33.5% to +36.2% CPU (see table), replacing the earlier mismatched
+   comparison (+131.7% to +145.3% vs a no-protocol direct loop). The
+   in-process mode is explicitly a benchmark control, not a supported
+   session/recovery path.
 
-| Kind | n | detect_us p50 | recover_running_us p50 | kill_to_verified_ms p50 / max |
-|---|---|---|---|---|
-| `idle_kill` | 11 | 0 | 1010 | 2 / 2 |
-| `arm_replace` | 38 | 0 | 1019 | 2 / 2 |
-| `recv_pause` | 11 | 111 | 970 | 2 / 2 |
-| `after_import_pause` | 10 | 110 | 969 | 2 / 3 |
-| `before_completion_pause` | 7 | 2196 | 1017 | 2 / 2 |
-| `after_completion_pause` | 10 | 0 | 1009 | 2 / 2 |
-| `before_ready_pause` | 14 | 2043 | 26109 | 27 / 27 |
-| **ALL** | **101** | **0** | **1022** | **2 / 27** |
+## Previously proven contracts retained (bounded lab only)
 
-`before_ready_pause` is two consecutive failures (old worker killed, then the
-paused replacement killed before `Ready`), so the replacement waits the
-second-attempt backoff (25 ms) — the ~26 ms `recover_running_us` is expected
-policy, not detection delay. Recovery wall time for that class is 27 ms.
-
-## What is proven (bounded to the tested contract)
-
-1. **Connection preservation + visual restoration (R1, SHM software, headless
-   only):** one persistent real Wayland client connection survives worker
-   SIGKILL at running/idle and at recv, after-import, before-completion,
-   after-completion and startup barriers. After buffer release and uncommitted
-   client overwrite, restored output shows the last committed frame from the
-   authority's sealed snapshot, with exact header epoch and current worker PID,
-   then a distinct new frame over the same connection. Accepted connection
-   count remains 1 and the active connection id is unchanged across 101
-   seeded recoveries.
-2. **Legal resource and completion lifecycle:** one callback per commit (not
-   duplicated by restore or duplicate completion); one release per commit;
-   stale-epoch and unknown-sequence completions rejected and never retire
-   current resources; superseded stalled worker's late completion rejected;
-   snapshots released only when unreferenced by scene and in-flight uses;
-   surface destroy during recovery retires the scene/snapshot and a new
-   surface works over the same connection; client commit while the worker is
-   unavailable is accepted into scene state and restored.
-3. **Bounded supervision:** committed crash loop stops after 4 restart
-   attempts / 5 consecutive failures in `Degraded` with `worker_pid=0` and no
-   further spawns; a slow/stalled worker is retired with bounded grace and
-   reaped; backoff is deterministic (`0,0,25,50,100,200 ms`).
-4. **Hostile-input containment:** oversized dimension, 64 MiB over-budget
-   buffer (rejected before copying; `snapshot_bytes_copied` and
-   `snapshots_created` unchanged), truncated SHM pool SIGBUS, bad stride and
-   unsupported SHM format are contained; a second client keeps its connection
-   id and continues committing/displaying.
-5. **Lab isolation and containment:** effective cgroup limits, no network,
-   no host display/session env, no Python, pinned image/Omarchy/Rust; a tiny
-   64 MiB container OOM kill is classified from cgroup + Docker evidence
-   without touching the host.
-6. **Baseline measurement:** split pipeline vs in-process same-backend control
-   with absolute latency/CPU, IPC/FD/snapshot copy counts, memory and FD
-   counts recorded (and the 5% CPU budget reported as FAIL for the SHM path).
+- R1 SHM software worker recovery on single headless output: one real client
+  connection survives worker SIGKILL at running/idle/startup/recv/after-import/
+  before-completion/after-completion boundaries; restored pixels come from
+  authority sealed snapshots after released/overwritten client buffers;
+  callbacks/releases legal; stale/duplicate completions rejected; new frames
+  continue over the same connection.
+- Hostile SHM inputs contained: oversized dimension, 64 MiB per-snapshot
+  over-budget buffer rejected without copy, truncated pool SIGBUS, malformed
+  stride, unsupported format, xdg role errors (`defunct_role_object` for early
+  destroy, explicit `invalid_surface_state` popup refusal); good client keeps
+  its connection id; commit while worker unavailable restored; surface destroy
+  during recovery retires snapshot and recreated surface works on same
+  connection.
+- Bounded supervision: crash loop stops after 4 restart attempts / 5
+  consecutive failures in `Degraded` with no further spawns; stale stalled
+  worker retired within grace and reaped; deterministic backoff.
+- Lab isolation: verified cgroup limits, no network/host display, no Python,
+  pinned image/Omarchy/toolchain; tiny 64 MiB OOM court classifies the kill
+  from cgroup + Docker evidence without touching the host; mocked reserve
+  policy selftest passes in-container.
 
 ## Known losses, gaps and unverified behavior
 
-- **Split overhead (FAIL vs provisional 5% CPU target):** +131.7% to +145.3%
-  CPU per frame on the SHM software path, dominated by the required per-frame
-  snapshot copy (76,800 bytes, volatile byte loop), memfd seal/import, fd
-  pass and IPC round trip; the split path also includes the real Wayland
-  client protocol/harness in the bench. No accelerated path exists yet to
-  demonstrate the no-extra-copy healthy-path invariant.
-- **Global memory budget:** per-snapshot cap (8 MiB) and per-counter limits
-  exist, but there is no single global snapshot-byte budget; SHM snapshot
-  copying is synchronous in Wayland dispatch. A burst within limits can still
-  stall protocol service; measure before expanding protocol scope.
-- **No IPC ring:** the 4 MiB / 256-message ring budget is not implemented as a
-  ring; queues are bounded by in-flight/callback counters and synchronous
-  per-event sends.
-- **Fault instrumentation:** fault points are compiled into the worker binary
-  and are inert unless armed via the private `ctl.sock`. The
-  `before_completion_stale_exit` integration test keeps a stalled old worker
-  alive until the retire grace to exercise stale completion rejection; the
-  output header epoch oracle prevents accepting its frame.
-- **Not implemented:** GPU/DRM/KMS/VKMS, DMA-BUF/fences/direct scanout,
-  presentation-time, fractional scale, multi-output/hotplug, seat/input,
-  popups/subsurfaces semantics, layer-shell, ext-session-lock, idle, portals,
-  capture, Xwayland, IME/accessibility, Quickshell/Hyprland integration,
-  diagnostic/model process.
-- **Sparse Omarchy fixture:** `/usr/share/omarchy` lacks root `AGENTS.md`,
-  install scripts, non-`colors.toml` themes, `bin/omasnap`; upstream tests use
-  Python/Node and were **NOT RUN** (`./lab/run omarchy` SKIP, G4 open).
-- **Measurement uncertainty:** bench is a single-headless-machine run per
-  invocation (two 5000-frame release runs reported as a range); worker/authority
-  CPU uses 10 ms `/proc` ticks over 5000 frames (32–33 ticks, ~±3%);
-  fault-court `kill_to_verified_ms` has 2 ms polling granularity; `detect_us`
-  includes barrier hold for planted faults. No randomized/interleaved multi-run
-  campaign yet.
-- **Host-reserve policy:** `doctor` verifies the current host and refuses if
-  unverifiable; the budget formula is now exercised with mocked small-host
-  readings by `./lab/run reserve-selftest` inside the bounded container. This
-  covers the arithmetic/refusal logic, not Docker cgroup enforcement on an
-  untested host class (verify with `doctor` there).
-- **Miri:** **NOT RUN** (no Miri component in the pinned image; pure reducer is
-  `deny(unsafe_code)` but Miri coverage of eligible pure code is not claimed).
-- **Fuzzing:** a deterministic bounded decoder fuzz loop is part of the unit
-  tests (≤20,000 iterations / 250 ms, corpus mutations + random bytes, no
-  panics, accepted frames re-encode/decode identically). External
-  coverage-guided fuzzing (cargo-fuzz/libFuzzer, corpus artifacts, RSS/time
-  harness) is **NOT RUN** and remains future work.
-- **Physical/hardware court:** **NOT RUN / NOT IMPLEMENTED** (no DRM/seat/lock
-  code; no VM/VKMS profile executed; no physical presentation or GPU reset
-  evidence; no hardware acceptance).
-- **Unsupported-global caveat:** `CompositorState::new` creates a
-  `wl_subcompositor` global; synchronized subsurface semantics are not tested
-  and are outside the M0 contract (recorded in `docs/contracts.md` §2).
+- **Split overhead (FAIL vs provisional 5% CPU target):** +33.5% to +36.2%
+  CPU per frame vs the equivalent monolithic Wayland baseline, from memfd
+  creation/write/seal, fd pass, worker process import/read and IPC round trip.
+  Both Wayland paths already include the required 76,800 B snapshot copy and
+  real client/protocol cost. No accelerated path exists yet to demonstrate the
+  no-extra-copy healthy-path invariant.
+- **No IPC ring byte budget:** queues are bounded by message/fd/in-flight/
+  callback counters and synchronous sends; the 4 MiB / 256-message ring is not
+  implemented. SHM snapshot copying is synchronous in Wayland dispatch.
+- **In-process presenter is benchmark-only:** no failure handling, no worker
+  epochs, no recovery; must not be advertised as a session mode. It exists to
+  isolate split overhead fairly.
+- **Fault instrumentation:** fault points are compiled into the worker binary,
+  inert unless armed via the private `ctl.sock`; stale-completion tests rely
+  on the retire grace and output epoch oracle.
+- **Not implemented:** GPU/DRM/KMS/VKMS, DMA-BUF import/leases/fences/direct
+  scanout, presentation-time, fractional scale, multi-output/hotplug,
+  seat/input, popups/subsurfaces semantics, layer-shell, ext-session-lock,
+  idle, portals, capture, Xwayland, IME/accessibility, Quickshell/Hyprland
+  integration, diagnostic/model process (`docs/smithay-seam.md` records the
+  public DRM/exporter/seat seam gaps and D15 the provisional plan).
+- **Sparse Omarchy fixture:** upstream tests use Python/Node and were NOT RUN;
+  `./lab/run omarchy` SKIP, G4 open.
+- **Measurement uncertainty:** bench is one headless-machine run per
+  invocation (two runs reported as a range); child/authority/worker CPU uses
+  10 ms `/proc` ticks over 5000 frames (24 monolithic, 33–34 split ticks,
+  ~±2–3% quantization); fault `kill_to_verified_ms` has 2 ms polling
+  granularity; `detect_us` includes barrier hold for planted faults.
+- **Miri:** NOT RUN (no Miri component in the pinned image). **External
+  coverage-guided fuzzing:** NOT RUN (bounded deterministic decoder fuzz is in
+  unit tests). **Hardware/VM/VKMS/DRM/lock/input/hardware courts:** NOT RUN /
+  NOT IMPLEMENTED.
 - **Passing 101 seeded recoveries is not proof of all interleavings.**
-- **Protocol-error correction:** an earlier direct xdg-shell stub posted
-  `xdg_wm_base.Role` for both early `xdg_surface` destruction and unsupported
-  popups. It now posts `xdg_surface.defunct_role_object` (on the xdg_surface)
-  for destroy-before-role and `xdg_wm_base.invalid_surface_state` for the
-  explicit M0 popup refusal; both are verified to disconnect only the
-  offending connection in `tests/hostile.rs`.
-- **Miri/fuzz:** still NOT RUN as noted above.
 
-## Record template for future runs
+## Next steps
 
-Future evidence rows should keep the compact record shape:
-
-```text
-commit / dirty state / toolchain / image digest / upstream refs
-target / backend / hardware+driver / enabled features / workload / seed
-effective limits / memory.peak / OOM counter delta / timings / exit status
-suite & case IDs / PASS / FAIL / SKIP / NOT RUN
-raw artifact paths / first failure / known losses / unsupported behaviors
-```
-
-Done in the follow-up batches: mocked host-reserve selftest, seeded pure
-reducer property test, bounded IPC decoder fuzz, xdg protocol-error fix and
-Smithay DRM/exporter seam audit (`docs/smithay-seam.md`). Next smallest tasks:
-external coverage-guided fuzz harness with corpus artifacts and RSS caps,
-then M1 (seats/input + larger xdg-shell semantics) only with matching
-executable courts.
+1. Research/design the accelerated recovery seam (DMA-BUF leases, explicit
+   sync/linux-drm-syncobj, page-flip/vblank completion evidence, direct
+   scanout seam gap, seat/DRM-master reacquisition) before any R2/R3 claim.
+2. Narrow the remaining split overhead (IPC/coalescing, header/memfd reuse,
+   measured against the equivalent monolithic baseline) without weakening the
+   snapshot/recovery contract.
+3. Start M1 seat/input + broader xdg-shell semantics with executable courts;
+   add the bounded structured fault journal and external fuzz harness.

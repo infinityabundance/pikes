@@ -119,7 +119,7 @@ pub struct SessionProc {
 
 impl SessionProc {
     pub fn launch(stall_ms: u64, retire_ms: u64, worker_fault: Option<&str>) -> Self {
-        Self::launch_with_snapshot_budget(stall_ms, retire_ms, worker_fault, None)
+        Self::launch_internal(stall_ms, retire_ms, worker_fault, None, false)
     }
 
     pub fn launch_with_snapshot_budget(
@@ -127,6 +127,28 @@ impl SessionProc {
         retire_ms: u64,
         worker_fault: Option<&str>,
         snapshot_budget_bytes: Option<u64>,
+    ) -> Self {
+        Self::launch_internal(
+            stall_ms,
+            retire_ms,
+            worker_fault,
+            snapshot_budget_bytes,
+            false,
+        )
+    }
+
+    /// Benchmark-only monolith: same authority/protocol/snapshot/compose path
+    /// with presentation in-process (no worker process, memfd or IPC).
+    pub fn launch_bench_in_process() -> Self {
+        Self::launch_internal(1000, 3000, None, None, true)
+    }
+
+    fn launch_internal(
+        stall_ms: u64,
+        retire_ms: u64,
+        worker_fault: Option<&str>,
+        snapshot_budget_bytes: Option<u64>,
+        in_process_presenter: bool,
     ) -> Self {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -155,6 +177,9 @@ impl SessionProc {
         }
         if let Some(fault) = worker_fault {
             cmd.arg("--worker-fault").arg(fault);
+        }
+        if in_process_presenter {
+            cmd.arg("--bench-in-process-presenter");
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())

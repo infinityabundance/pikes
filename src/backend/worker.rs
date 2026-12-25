@@ -10,7 +10,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::backend::software::{compose, LayerPixels};
+use crate::backend::software::{compose_views, LayerPixels, LayerView};
 use crate::core::{SurfaceKey, MAX_LAYERS};
 use crate::ipc::{recv_message, send_message, IpcError, LayerMeta, Message};
 use crate::output::{write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
@@ -195,11 +195,18 @@ impl Worker {
     }
 
     fn render(&mut self) -> WorkerResult<()> {
-        let layers: Vec<LayerPixels> = self.layers.values().cloned().collect();
-        let pixels = compose(
+        let views: Vec<LayerView<'_>> = self
+            .layers
+            .values()
+            .map(|layer| LayerView {
+                meta: layer.meta,
+                pixels: &layer.pixels,
+            })
+            .collect();
+        let pixels = compose_views(
             crate::core::OUTPUT_WIDTH,
             crate::core::OUTPUT_HEIGHT,
-            &layers,
+            &views,
         );
         let next = self
             .frame_seq

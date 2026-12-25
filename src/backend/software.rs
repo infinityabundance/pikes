@@ -13,9 +13,28 @@ pub struct LayerPixels {
     pub pixels: Vec<u8>,
 }
 
+/// Borrowed layer view for composition without cloning pixel storage.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerView<'a> {
+    pub meta: LayerMeta,
+    pub pixels: &'a [u8],
+}
+
+/// Compose owned layers (test/bench convenience wrapper).
+pub fn compose(width: u32, height: u32, layers: &[LayerPixels]) -> Vec<u8> {
+    let views: Vec<LayerView<'_>> = layers
+        .iter()
+        .map(|layer| LayerView {
+            meta: layer.meta,
+            pixels: &layer.pixels,
+        })
+        .collect();
+    compose_views(width, height, &views)
+}
+
 /// Compose layers in the given order (bottom to top) into an XRGB8888 frame.
 /// Layers are clipped to the output; malformed layer buffers are ignored.
-pub fn compose(width: u32, height: u32, layers: &[LayerPixels]) -> Vec<u8> {
+pub fn compose_views(width: u32, height: u32, layers: &[LayerView<'_>]) -> Vec<u8> {
     let out_len = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);

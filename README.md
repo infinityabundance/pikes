@@ -54,13 +54,16 @@ compositor yet.
   the fixture is sparse and upstream tests rely on Python/Node).
 - No diagnostic/model process (architecture invariant: none is required to
   render, recover or shut down).
-- The split SHM pipeline currently costs **+132% to +145% CPU per frame**
-  across two release runs versus the in-process same-backend control
-  (5000 frames, 1×160×120 over 320×240 headless) due to the required snapshot
-  copy, memfd seal/import, fd pass and IPC round trip. The provisional 5%
-  split CPU budget is recorded as **FAIL** for this software path;
-  accelerated-path measurement is future work. See `docs/evidence.md` and D12
-  in `docs/decisions.md`.
+- Against an **equivalent monolithic Wayland baseline** (real client + same
+  authority/protocol/snapshot copy/composition/output, in-process presentation
+  with memory snapshots), the split authority+worker pipeline measured
+  **+33.5% to +36.2% CPU per frame** across two release runs (84.2–85.7 vs
+  63.0–63.1 µs; client CPU 17.7–18.2 vs 15.0 µs included on both sides) and
+  p50 latency 74.1–76.9 vs 61.3–61.7 µs. The remaining gap is the memfd
+  seal/write/import, descriptor pass, worker process and IPC round trip. The
+  provisional 5% split CPU budget is recorded as **FAIL** for this software
+  SHM path; accelerated-path measurement is future work. See `docs/evidence.md`
+  and D12 in `docs/decisions.md`.
 
 ## Lab usage
 

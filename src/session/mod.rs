@@ -35,6 +35,7 @@ use wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 
+use crate::backend::software::{compose_views, LayerView};
 use crate::backend::worker::FAULT_NAMES;
 use crate::core::{
     ConnectionId, Effect, Event, FailureReason, Layer, PixelFormat, SessionCore, SnapshotId,
@@ -42,7 +43,10 @@ use crate::core::{
     OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
 use crate::ipc::{recv_message, send_message, IpcError, LayerMeta, Message};
-use crate::output::{create_output_file, invalidate_output};
+use crate::output::{
+    create_output_file, invalidate_output, write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888,
+    OUTPUT_VERSION,
+};
 
 const DEFAULT_WORKER_STALL_MS: u64 = 500;
 const DEFAULT_RETIRE_GRACE_MS: u64 = 3000;
@@ -56,6 +60,10 @@ pub struct SessionConfig {
     /// Aggregate live snapshot memory budget in bytes, enforced before a
     /// commit copies or allocates snapshot storage.
     pub snapshot_budget_bytes: u64,
+    /// Benchmark-only in-process presentation path (same protocol/snapshot
+    /// code, composition in the authority, no worker process/IPC/memfd). Not a
+    /// supported recovery/session mode; used only for the lab baseline.
+    pub in_process_presenter: bool,
     /// Persistent fault injected into every spawned worker (crash-loop tests).
     pub worker_fault: Option<String>,
 }
@@ -68,13 +76,21 @@ impl SessionConfig {
             worker_stall_ms: DEFAULT_WORKER_STALL_MS,
             worker_retire_grace_ms: DEFAULT_RETIRE_GRACE_MS,
             snapshot_budget_bytes: MAX_AGGREGATE_SNAPSHOT_BYTES,
+            in_process_presenter: false,
             worker_fault: None,
         }
     }
 }
 
+pub enum SnapshotStorage {
+    Sealed(File),
+    /// Benchmark-only in-process presenter storage; same authority-owned copy
+    /// without memfd sealing or descriptor transfer.
+    Memory(Vec<u8>),
+}
+
 pub struct SnapshotEntry {
-    pub file: File,
+    pub storage: SnapshotStorage,
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
@@ -85,6 +101,20 @@ impl SnapshotEntry {
         u64::from(self.width)
             .saturating_mul(u64::from(self.height))
             .saturating_mul(4)
+    }
+
+    pub fn file(&self) -> Option<&File> {
+        match &self.storage {
+            SnapshotStorage::Sealed(file) => Some(file),
+            SnapshotStorage::Memory(_) => None,
+        }
+    }
+
+    pub fn memory(&self) -> Option<&[u8]> {
+        match &self.storage {
+            SnapshotStorage::Memory(pixels) => Some(pixels.as_slice()),
+            SnapshotStorage::Sealed(_) => None,
+        }
     }
 }
 
@@ -208,6 +238,7 @@ pub struct SessionState {
     config: SessionConfig,
     snapshots: BTreeMap<SnapshotId, SnapshotEntry>,
     next_snapshot_id: u64,
+    in_process_frame_seq: u64,
     pub(crate) surfaces: BTreeMap<SurfaceKey, wl_surface::WlSurface>,
     pub(crate) surface_keys: std::collections::HashMap<ObjectId, SurfaceKey>,
     pub(crate) generations: BTreeMap<SurfaceKey, u64>,
@@ -276,13 +307,23 @@ impl SessionState {
                 Effect::Committed { .. } => {}
                 Effect::SendPresent { seq, layer } => {
                     let epoch = self.core.epoch;
-                    if !self.send_present(seq, layer) {
+                    if self.config.in_process_presenter {
+                        if self.render_scene_in_process(epoch) {
+                            self.dispatch_event(Event::WorkerPresented { epoch, seq }, depth + 1);
+                        } else {
+                            deferred.push((epoch, FailureReason::Protocol));
+                        }
+                    } else if !self.send_present(seq, layer) {
                         deferred.push((epoch, FailureReason::Protocol));
                     }
                 }
                 Effect::SendRemove { seq, surface } => {
                     let epoch = self.core.epoch;
-                    if !self.send_remove(seq, surface) {
+                    if self.config.in_process_presenter {
+                        if !self.render_scene_in_process(epoch) {
+                            deferred.push((epoch, FailureReason::Protocol));
+                        }
+                    } else if !self.send_remove(seq, surface) {
                         deferred.push((epoch, FailureReason::Protocol));
                     }
                 }
@@ -291,7 +332,18 @@ impl SessionState {
                     self.snapshots.remove(&id);
                 }
                 Effect::SendHello { epoch, seq, layers } => {
-                    if !self.send_hello(epoch, seq, layers) {
+                    if self.config.in_process_presenter {
+                        if epoch == self.core.epoch {
+                            if self.render_scene_in_process(epoch) {
+                                self.dispatch_event(
+                                    Event::WorkerPresented { epoch, seq },
+                                    depth + 1,
+                                );
+                            } else {
+                                deferred.push((epoch, FailureReason::Protocol));
+                            }
+                        }
+                    } else if !self.send_hello(epoch, seq, layers) {
                         deferred.push((epoch, FailureReason::Protocol));
                     }
                 }
@@ -352,7 +404,11 @@ impl SessionState {
             y: layer.y,
             format: layer.format,
         };
-        let fd = entry.file.as_fd();
+        let Some(file) = entry.file() else {
+            self.set_last_error("present references non-file snapshot");
+            return false;
+        };
+        let fd = file.as_fd();
         match send_message(
             ipc.as_fd(),
             &Message::Present {
@@ -427,7 +483,12 @@ impl SessionState {
         };
         let fds: Vec<BorrowedFd<'_>> = layers
             .iter()
-            .filter_map(|l| self.snapshots.get(&l.snapshot).map(|e| e.file.as_fd()))
+            .filter_map(|l| {
+                self.snapshots
+                    .get(&l.snapshot)
+                    .and_then(|e| e.file())
+                    .map(|f| f.as_fd())
+            })
             .collect();
         if fds.len() != metas.len() {
             self.set_last_error("hello snapshot resolution mismatch");
@@ -960,6 +1021,18 @@ impl SessionState {
             Ok(Err(reason)) => return Err(reason.to_string()),
             Err(e) => return Err(format!("shm access: {e}")),
         };
+        self.snapshot_bytes_copied = self
+            .snapshot_bytes_copied
+            .saturating_add(pixels.len() as u64);
+        self.snapshots_created = self.snapshots_created.saturating_add(1);
+        if self.config.in_process_presenter {
+            return Ok(SnapshotEntry {
+                storage: SnapshotStorage::Memory(pixels),
+                width,
+                height,
+                format,
+            });
+        }
         let fd = memfd_create(
             "pikes-snapshot",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -974,16 +1047,79 @@ impl SessionState {
             SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
         )
         .map_err(|e| format!("snapshot seal: {e}"))?;
-        self.snapshot_bytes_copied = self
-            .snapshot_bytes_copied
-            .saturating_add(pixels.len() as u64);
-        self.snapshots_created = self.snapshots_created.saturating_add(1);
         Ok(SnapshotEntry {
-            file,
+            storage: SnapshotStorage::Sealed(file),
             width,
             height,
             format,
         })
+    }
+
+    fn start_in_process_presenter(&mut self) {
+        let epoch = self.core.epoch;
+        self.dispatch_event(Event::WorkerReady { epoch }, 0);
+    }
+
+    /// Benchmark-only in-process composition from authority memory snapshots.
+    /// Uses the same scene, snapshot, callback and output code as the worker
+    /// path, without memfd creation, descriptor transfer or worker IPC.
+    fn render_scene_in_process(&mut self, epoch: WorkerEpoch) -> bool {
+        let mut missing: Option<SnapshotId> = None;
+        let pixels = {
+            let mut views: Vec<LayerView<'_>> = Vec::with_capacity(self.core.scene.len());
+            for layer in self.core.scene.values() {
+                let Some(entry) = self.snapshots.get(&layer.snapshot) else {
+                    missing = Some(layer.snapshot);
+                    break;
+                };
+                let Some(px) = entry.memory() else {
+                    missing = Some(layer.snapshot);
+                    break;
+                };
+                views.push(LayerView {
+                    meta: LayerMeta {
+                        surface: layer.surface,
+                        generation: layer.generation,
+                        width: layer.width,
+                        height: layer.height,
+                        x: layer.x,
+                        y: layer.y,
+                        format: layer.format,
+                    },
+                    pixels: px,
+                });
+            }
+            if missing.is_some() {
+                None
+            } else {
+                Some(compose_views(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views))
+            }
+        };
+        let Some(pixels) = pixels else {
+            self.set_last_error(format!(
+                "in-process snapshot missing or not memory-backed: {missing:?}"
+            ));
+            return false;
+        };
+        let Some(frame_seq) = self.in_process_frame_seq.checked_add(1) else {
+            self.set_last_error("in-process frame sequence exhausted");
+            return false;
+        };
+        let header = OutputHeader {
+            version: OUTPUT_VERSION,
+            format: OUTPUT_FORMAT_XRGB8888,
+            width: OUTPUT_WIDTH,
+            height: OUTPUT_HEIGHT,
+            epoch: epoch.0,
+            seq: frame_seq,
+            pid: std::process::id(),
+        };
+        if let Err(e) = write_frame(&self.output_file, &header, &pixels) {
+            self.set_last_error(format!("in-process write_frame: {e}"));
+            return false;
+        }
+        self.in_process_frame_seq = frame_seq;
+        true
     }
 
     fn worker_busy(&self) -> bool {
@@ -1123,6 +1259,14 @@ impl SessionState {
             WorkerPhase::Degraded => "degraded",
         };
         out.push_str(&format!("phase={phase}\n"));
+        out.push_str(&format!(
+            "presenter={}\n",
+            if self.config.in_process_presenter {
+                "in-process"
+            } else {
+                "worker"
+            }
+        ));
         out.push_str(&format!("epoch={}\n", self.core.epoch.0));
         out.push_str(&format!(
             "worker_pid={}\n",
@@ -1332,6 +1476,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         config: config.clone(),
         snapshots: BTreeMap::new(),
         next_snapshot_id: 1,
+        in_process_frame_seq: 0,
         surfaces: BTreeMap::new(),
         surface_keys: std::collections::HashMap::new(),
         generations: BTreeMap::new(),
@@ -1355,9 +1500,11 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         snapshots_created: 0,
     };
 
-    // Initial worker attempt.
+    // Initial worker attempt or benchmark-only in-process presenter.
     let initial_epoch = state.core.epoch;
-    if let Err(msg) = state.spawn_worker(initial_epoch) {
+    if state.config.in_process_presenter {
+        state.start_in_process_presenter();
+    } else if let Err(msg) = state.spawn_worker(initial_epoch) {
         state.set_last_error(msg);
         state.handle_worker_failure(initial_epoch, FailureReason::SpawnFailed, 0);
     }

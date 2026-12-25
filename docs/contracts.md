@@ -256,6 +256,19 @@ snapshot copying happens inside Wayland dispatch within the per-surface and
 aggregate budgets. Stress measurements are still required before increasing
 protocol scope.
 
+## 8.1 Benchmark-only in-process presenter (not a session mode)
+
+`session --bench-in-process-presenter` (equivalently
+`SessionConfig.in_process_presenter`) is a lab-benchmark control used only by
+`tests/bench.rs` to provide an equivalent monolithic Wayland baseline. It
+keeps the same authority protocol handlers, snapshot validation/copy,
+aggregate budget, scene/reducer, callbacks and output writer, but stores
+snapshots in memory (`SnapshotStorage::Memory`), composes from them directly
+(`compose_views`) and never spawns a worker, creates memfds or passes fds.
+Status reports `presenter=in-process` (normal sessions report
+`presenter=worker`). It performs no recovery and must not be described or
+advertised as a supported session or recovery mode.
+
 ## 9. Safety / FFI / unsafe contract
 
 - `src/core/mod.rs` and `src/backend/software.rs` deny unsafe.
@@ -281,6 +294,6 @@ protocol scope.
 | `tests/integration.rs` (6) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (7) | Oversized dims & 64 MiB over-budget buffer rejected without copy; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings | All interleavings, physical presentation, GPU fences |
-| `tests/bench.rs` (1) | Same-backend release benchmark + accounting assertions (1 snapshot copy/fd per frame, oracle) | Production SLO, GPU path, multi-run uncertainty |
+| `tests/bench.rs` (1) | Three-path release benchmark: direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), and split authority+worker pipeline; pixel oracle + accounting assertions (monolithic 0 IPC/fds, split 1 Present/1 fd per frame; both 1 snapshot copy/frame) | Production SLO, GPU path, multi-run uncertainty |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |

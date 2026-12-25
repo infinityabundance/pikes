@@ -302,28 +302,37 @@ integration or model is implemented.
 
 ## D12 — Measure the split; report the SHM-path overhead as a known loss
 
-- **Decision:** Keep the authority/worker split and measure it against a
-  same-backend in-process control (`tests/bench.rs`, release, 5000 frames
-  after 200 warmup, 1×160×120 XRGB over 320×240 headless). Report absolute
-  latency/CPU, per-frame IPC/FD/snapshot copy, and memory. Two recorded runs
-  observed: split pipeline p50 latency 73.0–73.6 µs vs 33.8–34.2 µs mono;
-  CPU per frame 81.9–84.1 µs split (17.9–18.1 client-side + 64.0–66.0
-  authority+worker) vs 34.3–35.3 µs mono (+131.7% to +145.3%, ratio
-  2.32–2.45×); one 76,800-byte snapshot copy and one fd pass per frame;
-  authority/worker idle RSS 3.2–3.3 / 2.8–2.9 MiB, end 3.4–3.5 / 3.3 MiB;
-  authority 12 FDs, worker 5 FDs, 1 worker thread. The provisional 5% split
-  CPU budget is recorded as **FAIL** for this software SHM path.
-- **Alternatives:** Hide the copy in the baseline (rejected: dishonest); copy
-  the frame in the healthy GPU path (rejected by architecture: pass
-  descriptors/metadata only); drop recovery (rejected: the differentiator).
-- **Risk:** The in-process control has no client protocol or recovery
-  contract, so the ratio is not an apples-to-apples GPU comparison; the child
-  CPU metric uses `/proc/<pid>/stat` ticks at 10 ms resolution
-  (32–33 ticks over 5000 frames, about ±2–3% of the child CPU figure).
-  Running counters include the test harness's Wayland client and polling.
-- **Acceptance:** `./lab/run bench` executes with pixel oracle and IPC/snapshot
-  accounting assertions; raw metrics in the run's artifact directory and
-  `docs/evidence.md`.
+- **Decision:** Keep the authority/worker split and measure it against both a
+  direct in-process loop and an **equivalent monolithic Wayland baseline**
+  (`tests/bench.rs`, release, 5000 frames after 200 warmup, 1×160×120 XRGB
+  over 320×240 headless). The monolithic Wayland baseline runs the real
+  client + the same session authority/protocol/snapshot/callback/composition/
+  output code with the benchmark-only in-process presenter
+  (`--bench-in-process-presenter`, memory snapshots, no worker process/memfd/
+  IPC). Two recorded runs observed: direct 34.9–35.0 µs CPU/frame; equivalent
+  monolithic Wayland 63.0–63.1 µs/frame (15.0 client + 48.0 server); split
+  Wayland 84.2–85.7 µs/frame (17.7–18.2 client + 66.0–68.0 authority+worker)
+  → **1.33–1.36×, +33.5% to +36.2%** vs the equivalent Wayland monolithic
+  baseline; p50 latency 74.1–76.9 vs 61.3–61.7 µs. Both Wayland paths copy
+  76,800 snapshot bytes per frame; only the split path passes 1 fd and sends
+  Present/Presented per frame.
+- **Alternatives:** Hide the copy in the baseline (rejected: dishonest; both
+  Wayland paths copy); compare only against a loop with no client protocol
+  (rejected after review: it confounded protocol/snapshot cost with process
+  separation); copy the frame in the healthy GPU path (rejected by
+  architecture: pass descriptors/metadata only); drop recovery (rejected: the
+  differentiator).
+- **Risk:** The monolithic baseline deliberately skips the recovery contract
+  (no sealed memfd, no worker, no failure/epoch handling), so this measures
+  the price of the recovery-capable split, not a GPU comparison; child CPU
+  uses `/proc/<pid>/stat` ticks at 10 ms resolution (24 ticks monolithic, 33–34
+  ticks split over 5000 frames, about ±2–3% of the child CPU figure);
+  client-side CPU includes the harness's Wayland polling. The in-process
+  presenter is a benchmark-only mode, not a supported session/recovery path.
+- **Acceptance:** `./lab/run bench` executes with pixel oracle and
+  IPC/snapshot accounting assertions (monolithic: 0 IPC/fds, 1 snapshot copy
+  per frame; split: 1 Present/1 fd/1 snapshot per frame); raw metrics in the
+  run's artifact directory and `docs/evidence.md`.
 - **Reverse if:** For accelerated/nested presentation, compare descriptor
   passing and import counts against the monolithic control and require no
   extra full-frame pixel copies; if framing/CPU overhead still misses the

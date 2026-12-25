@@ -7,7 +7,7 @@ use pikes::session::{run_session, SessionConfig};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--worker-fault NAME]\n  pikes worker --ipc-fd FD --epoch N --output PATH [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--worker-fault NAME] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output PATH [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -69,6 +69,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut retire_ms = 3000u64;
     let mut worker_fault: Option<String> = None;
     let mut snapshot_budget_bytes: Option<u64> = None;
+    let mut in_process_presenter = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -94,6 +95,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                 )
             }
             "--worker-fault" => worker_fault = Some(take_value(args, &mut i, "--worker-fault")?),
+            "--bench-in-process-presenter" => in_process_presenter = true,
             other => return Err(format!("unknown session argument: {other}")),
         }
         i += 1;
@@ -106,6 +108,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     if let Some(budget) = snapshot_budget_bytes {
         config.snapshot_budget_bytes = budget;
     }
+    config.in_process_presenter = in_process_presenter;
     config.worker_fault = worker_fault;
     run_session(config)
 }
