@@ -9,25 +9,32 @@ and worker epochs) while a separately killable **presentation worker** composes
 and presents frames. Clients keep their Wayland connection and do not
 reconnect when the worker fails and is replaced.
 
-**Current milestone: M0 vertical slice plus M2 Steps 0 and (a), and M2 pre-work.**
+**Current milestone: M0 vertical slice plus M2 Steps 0/(a), a bounded M2(c)
+guest seam experiment, and M2 pre-work.**
 M2 Step 0 added the pinned accelerated lab image and a non-default,
 compile-only Smithay seam probe (`c8b68d2`). M2 step (a) (`333e6d4`) adds a
 non-default, feature-gated **software-GL worker contract experiment**
 (`accelerated-gl`, Mesa surfaceless llvmpipe) that imports sealed-SHM
 snapshots, composes and reads back through `GlesRenderer`, and passes a
 101-recovery court — it is **not hardware acceleration**, has no DRM/KMS
-scanout and is not R2/R3. The current working tree adds a read-only
-feature-gated EGL/software capability probe (`./lab/run egl-caps`, observed
-facts in `docs/evidence.md`/D27), re-verifies the 100,000-recovery extended
-court on `d56f290` (100,000/100,000, counts identical to `667438e`), and
-records **M2(b) DMA-BUF/explicit-sync, M2(c) atomic DRM/KMS/VKMS and Hardware
-court as BLOCKED** with a bounded plan and authorization procedure in
-`docs/m2-hardware-plan.md`. The current committed tree adds a **QEMU TCG guest
-lab** (`c18a0aa`/`846f1fe`): `./lab/run drm-image` builds pinned immutable guest
-artifacts and `./lab/run drm-court` boots a bounded, network-disabled guest to
-qualify VKMS/virtio-gpu DRM capabilities and run a 9-item synthetic DRM
-recovery court; all guest results are **synthetic virtual-kernel evidence**,
-not physical GPU/R2/R3. There is still no hardware GPU/DRM/EGL presentation,
+scanout and is not R2/R3. The working tree adds a read-only feature-gated
+EGL/software capability probe (`./lab/run egl-caps`, observed facts in
+`docs/evidence.md`/D27), re-verifies the 100,000-recovery extended court on
+`d56f290` (100,000/100,000, counts identical to `667438e`), and records
+**M2(b) DMA-BUF/explicit-sync, M2(c) atomic DRM/KMS/VKMS and Hardware court as
+BLOCKED for production/physical** with a bounded plan and authorization
+procedure in `docs/m2-hardware-plan.md`. The committed tree adds a **QEMU TCG
+guest lab** (`c18a0aa`/`846f1fe`): `./lab/run drm-image` builds pinned
+immutable guest artifacts and `./lab/run drm-court` boots a bounded,
+network-disabled guest to qualify VKMS/virtio-gpu DRM capabilities and run a
+9-item synthetic DRM recovery court. The working tree adds the bounded
+**guest-only Smithay DRM stack seam experiment** (`./lab/run
+drm-smithay-seam`, non-default feature `drm-smithay-seam`, D31): Smithay
+0.7.1 `DrmDevice`/`GbmDevice`/`EGLDisplay`/`GlesRenderer`/`DrmCompositor`
+instantiate and commit on virtio-gpu + VKMS with exact writeback verification
+and one worker kill/reacquire cycle. All guest results are **synthetic
+virtual-kernel evidence**, not physical GPU/R2/R3, and the production DRM
+worker is not promoted. There is still no hardware GPU/DRM/EGL presentation,
 seat/input, session-lock, Xwayland, Omarchy shell integration or diagnostic/
 model process. The Omarchy integration matrix in `docs/compatibility.md` is
 almost entirely `NOT IMPLEMENTED`; gate G4 is open. This is not a daily-driver
@@ -133,8 +140,9 @@ compositor yet.
   `copy_framebuffer` (rows top-to-bottom, output alpha forced `0xFF`) and
   writes the existing output file. The authority stays neutral
   (`--presenter software|accelerated`, `worker_presenter=` in status, clear
-  error without the feature, 4 authority-boundary tests) and shares the
-  software worker's fault helpers/one-shot duplicate/stale semantics. Feature
+  error without the feature, authority-boundary tests; now 7 total) and
+  shares the software worker's fault helpers/one-shot duplicate/stale
+  semantics. Feature
   `tests/accelerated_gl.rs` proves a real-client pixel oracle and two-process
   ownership (output PID == worker PID != authority PID), 101 seeded recoveries
   with unchanged connection/callbacks, zero stale/duplicate effects and no new
@@ -194,12 +202,44 @@ compositor yet.
   fence evidence, deferred 0, `release_stale=0`, `reused_quarantined=0`, FD
   growth 0, RSS growth 188 KiB, court wall 194,356 ms (guest 197 s, container
   198 s, serial 442,131 B, `oom_kill=0`). Feature-gated `drm-court` modules
-  stay under `src/backend/`; `tests/authority_boundary.rs` (6 tests) excludes
-  DRM/EGL/GBM/renderer tokens from production core; default tests pass 80 + 1
-  ignored (feature lib tests 39), boundary 6/6, faults 101/101, seam/gl-seam
+  stay under `src/backend/`; `tests/authority_boundary.rs` (7 tests) excludes
+  DRM/EGL/GBM/renderer tokens from production core; default tests pass 81 + 1
+  ignored (feature lib tests 39), boundary 7/7, faults 101/101, seam/gl-seam
   PASS. **All guest results are SYNTHETIC VIRTUAL-KERNEL evidence; TCG timings
   are not native performance; no physical GPU, real scanout, seat/logind/lock,
   production DRM worker, Wayland client in the guest, or R2/R3.**
+- M2(c) guest Smithay DRM stack seam experiment (working tree, **non-default
+  feature `drm-smithay-seam`**, D31): `src/backend/drm_smithay_seam.rs` implements
+  a guest coordinator (no DRM fds/master) plus replaceable workers owning DRM
+  master, `GbmDevice`/`EGLDisplay`/`GlesRenderer` and `DrmCompositor`. A
+  guest-only `GuestSession` opens DRM directly and acquires master via Smithay
+  `acquire_master_lock` (no libseat/logind/VT; production `LibSeatSession` is a
+  distinct, unverified path). Candidate order `renderD128 → card1 → card0`:
+  `renderD128` constructs GBM/EGL but GBM buffer allocation fails `EACCES`
+  (`errno=13`, recorded `UNSUPPORTED`); `card1` (virtio-gpu primary) succeeds
+  with GBM `SCANOUT|RENDERING` allocation OK. `DrmCompositor` uses
+  `GbmAllocator<DrmDeviceFd>`, `cursor_gbm=None`, `[Xrgb8888]`,
+  `renderer_formats=80`, and a custom `SeamExporter`
+  (`ExportFramebuffer<GbmBuffer>`: `PRIME_FD_TO_HANDLE` + `ADDFB2` on VKMS;
+  stock `GbmFramebufferExporter` is same-node only). Two atomic commits
+  (`render_frame`/`queue_frame`/`frame_submitted`) with vblank via
+  `DrmDeviceNotifier` are captured by the VKMS writeback connector (fb read via
+  `GETCRTC` only as oracle helper) into a coordinator-owned `dma_heap/system`
+  target: full-frame XRGB8888 exact 307,200 pixels for A `0x51a7` and B
+  `0x51a8`. One kill/reacquire cycle: epoch-1 pid 100 `SIGKILL` (detect ~25 ms),
+  epoch-2 pid 111 reacquires master and verifies B exact; coordinator survives
+  with no DRM fd/master. Same-device GBM dma-buf import works and coordinator
+  dma-buf survives worker death, but foreign `dma_heap/system` import through
+  `GlesRenderer` fails (`Failed to convert between dmabuf and EGLImage`).
+  Smithay 0.7.1 `DrmEvent` exposes vblank only (no out-fence API; VKMS
+  `syncobj_cap=0`); compile assertions `GlesRenderer !Send/!Sync`,
+  `DrmDeviceFd`/`DrmDevice Send+Sync`, `LibSeatSession !Send`. Latest
+  `./lab/run drm-smithay-seam` PASS (`drm-smithay-seam-1798209206`, synthetic,
+  `ok=48 unsupported=2 failed=0`, court wall 5,581 ms, guest 9 s, container
+  12 s, serial 11,596 B, peak 1,063,137,280 B, `oom_kill=0`); immutable guest
+  image/`lab/guest.lock` unchanged (Mesa runtime staged via 9p + disposable
+  guest symlinks). **Guest-only experiment, not a production backend, not
+  promoted; no physical GPU/R2/R3.**
 - M2 pre-work EGL/software capability probe (working tree, **non-default
   feature `accelerated-gl`**): `src/backend/egl_probe.rs` + `pikes egl-caps` +
   `./lab/run egl-caps` (read-only, network none) initialize the existing
@@ -237,10 +277,15 @@ compositor yet.
   nodes in the host lab; no DRM master/seat, private logind/libseat manager or
   privileged VKMS module loading; no authorized render-node/physical-hardware
   environment. The QEMU TCG guest lab executes synthetic VKMS/virtio-gpu
-  qualification and the 9-item raw-ioctl recovery court, but it uses no
-  Smithay `DrmCompositor`/seat, no real physical scanout, no production DRM
-  worker and no wayland client inside the guest; VKMS/virtio-gpu results are
-  synthetic/virtual-kernel only and never satisfy the Hardware court or R2/R3.
+  qualification, the 9-item raw-ioctl recovery court and the bounded Smithay
+  `drm-smithay-seam` experiment (`DrmDevice`/`GbmDevice`/`EGLDisplay`/
+  `GlesRenderer`/`DrmCompositor`, exact VKMS writeback, one kill/reacquire), but
+  it still uses no `LibSeatSession`/logind seat, no VT pause/resume, no
+  production out-fence reporting (Smithay `DrmEvent` has none), no generic
+  foreign DMA-BUF `GlesRenderer` import, no protocol integration, no real
+  physical scanout, no production DRM worker and no Wayland client inside the
+  guest; VKMS/virtio-gpu results are synthetic/virtual-kernel only and never
+  satisfy the Hardware court or R2/R3.
 - No hardware/nested accelerated DRM/GPU presentation (only the non-default
   software-GL experiment), DMA-BUF import/leases, fences, direct scanout,
   presentation-time, fractional scale or multi-output.
@@ -329,30 +374,36 @@ CPU 0):
   `ipc_encode_message_into_present` 22.3, `ipc_decode_message_present` 29.1,
   `arena_slot_allocator_alloc` 38.6, `arena_slot_allocator_free` 42.1,
   `damage_rect_union_clip` 23.1.
-- **Suite status:** `./lab/run test` passes **78 tests plus 1 ignored** extended
-  target (36 unit + 4 `authority_boundary` + 8 bench + 1 faults + 8 hostile +
-  21 integration; 32 s, peak 399,130,624 B, artifact `test-1798202094`); the
-  `d56f290` court re-run before the probe passed 77 + 1 ignored
-  (`test-1798201251`). `./lab/run seam` passes feature clippy + 1 probe test +
-  4 boundary tests (`seam-1798202070`); `./lab/run gl-seam` passes feature
-  clippy + 1 GL lib oracle + 1 `egl_probe` lib test + 4 boundary tests + 5
-  release `accelerated_gl` tests (23 s, peak 535,330,816 B, `oom_kill=0`,
-  `gl-seam-1798202070`); `./lab/run egl-caps` passes the read-only capability
-  probe (1 s, peak 276,406,272 B, `egl-caps-1798202052`); default
-  fmt/clippy/build pass. `./lab/run faults` passes 101/101 seeded recoveries on
-  both copy and arena (copy FD 12→12/RSS +4 KiB; arena FD 12→12/RSS +4 KiB,
-  `faults-1798202127`; `d56f290` re-run `faults-1798201282`);
-  `./lab/run faults-extended` shards 0–3 of 4 re-ran on `d56f290` and pass
-  **100,000/100,000** recoveries across seven courts (482,826 ms test wall;
-  artifacts `faults-extended-1798201286/1411/1533/1655`; counts identical to
-  `667438e`, lower baseline RSS); `./lab/run bench` passes 8 bench tests
-  (newest `bench-1798192223`: direct 19.66, monolithic 44.00, copy 64.35
+- **Suite status (fresh verification for the seam increment):**
+  `./lab/run test` passes **81 tests plus 1 ignored** extended target (36 unit +
+  7 `authority_boundary` + 8 bench + 1 faults + 8 hostile + 21 integration;
+  31 s, peak 48,345,088 B, `oom_kill=0`, artifact `test-1798209227`).
+  `./lab/run seam` passes 1 probe + 7 boundary (`seam-1798209258`);
+  `./lab/run gl-seam` passes 1 GL lib oracle + 1 `egl_probe` lib test + 7
+  boundary + 5 release `accelerated_gl` tests (10 s, peak 127,610,880 B,
+  `oom_kill=0`, pids peak 17, `gl-seam-1798209258`); `./lab/run egl-caps`
+  passes the read-only capability probe (`egl-caps-1798202052`); default
+  fmt/clippy/build pass (`fmt-1798209222`, `clippy-1798209222`); feature
+  `drm-smithay-seam` clippy passes (`shell-1798209225`).
+  `./lab/run faults` passes 101/101 seeded recoveries on both copy and arena
+  (`faults-1798208224`); `./lab/run faults-extended` shards 0–3 of 4 re-ran on
+  `d56f290` and pass **100,000/100,000** recoveries across seven courts
+  (482,826 ms test wall; artifacts
+  `faults-extended-1798201286/1411/1533/1655`); `./lab/run bench` passes 8 bench
+  tests (newest `bench-1798192223`: direct 19.66, monolithic 44.00, copy 64.35
   +46.2%, mapped 76.88 +74.7%, arena 49.98 +13.6% p50 43.8 vs 42.9;
-  behaviorally unchanged, budget still **FAIL**). A **shared-memory IPC ring is
-  NOT INTRODUCED**; copy remains the default transport and no hardware
-  acceleration/GPU/DRM/scanout evidence is claimed (M2 Step 0 is compile-only;
-  M2 step (a) is a nested software-GL llvmpipe contract experiment, not R2/R3;
-  M2(b)/(c)/Hardware court are BLOCKED, not implemented). The extended court is
+  behaviorally unchanged, budget still **FAIL**); `./lab/run drm-court` passes
+  default both (`drm-court-1798209268`: probe ok=96/unsupported=9/failed=0,
+  court ok=105/unsupported=4/failed=0, 32/32 recoveries, 96 verified frames,
+  court wall 16,467 ms, 38/38 quarantined reclaimed by fence evidence, deferred
+  0); `./lab/run drm-smithay-seam` passes (`drm-smithay-seam-1798209206`,
+  synthetic guest-only): `ok=48 unsupported=2 failed=0`, court wall 5,581 ms,
+  guest 9 s, container 12 s, peak 1,063,137,280 B, `oom_kill=0`, pids peak 29.
+  A **shared-memory IPC ring is NOT INTRODUCED**; copy remains the default
+  transport and no hardware acceleration/GPU/DRM/scanout evidence is claimed
+  (M2 Step 0 is compile-only; M2 step (a) is a nested software-GL llvmpipe
+  contract experiment; M2(c) seam is a guest-only synthetic experiment; no
+  physical GPU/seat/production DRM worker/R2/R3). The extended court is
   separately invoked and not part of routine `./lab/run test`.
 
 ## Lab usage
@@ -363,7 +414,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench tests (78 + 1 ignored; extended ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench tests (81 + 1 ignored; extended ignored)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery court (release default; receipts)
@@ -376,6 +427,7 @@ host. There is no Python anywhere.
 ./lab/run seam       # offline feature-gated accelerated-seam clippy + probe/boundary tests
 ./lab/run gl-seam    # feature-gated software-GL worker pixel/recovery/control court + egl_probe test (non-default accelerated-gl)
 ./lab/run egl-caps   # feature-gated read-only EGL/software capability probe (no devices, network none)
+./lab/run drm-smithay-seam  # guest-only offline Smithay DRM stack seam experiment (feature drm-smithay-seam)
 ./lab/run omarchy    # SKIP: no pinned shell fixture court at M0
 ./lab/run shell -- sh -c '...'   # read-only command inside the bounded container
 ./lab/run clean [--image] [--target] [--cargo]
@@ -388,7 +440,10 @@ latter requires the non-default `accelerated-gl` feature), `pikes egl-caps`
 `--arena-fd`; `./lab/run drm-image` builds/caches pinned QEMU guest artifacts
 (explicit network phase) and `./lab/run drm-court` runs offline synthetic
 VKMS/virtio-gpu qualification and the 9-item DRM court (`--probe`, `--court`,
-`--mode`, `--seed`, `--count`, `--max-seconds`); `./lab/run bench` runs all five paths
+`--mode`, `--seed`, `--count`, `--max-seconds`); `./lab/run drm-smithay-seam`
+runs the bounded guest-only Smithay DRM stack seam experiment (synthetic
+virtual-kernel, `mode=smith-seam` selected via staged config; no immutable guest
+image/`guest.lock` change); `./lab/run bench` runs all five paths
 including `wayland_split_arena`, and `./lab/run faults` runs the seeded court on
 copy and arena. `./lab/run faults-extended` runs deterministic contiguous
 shards (`--shard S --shards N`) and writes
@@ -421,6 +476,7 @@ src/
   backend/drm_probe.rs   # guest VKMS/virtio-gpu capability probe (non-default drm-court)
   backend/drm_court.rs   # guest DRM recovery court coordinator (non-default drm-court)
   backend/drm_court_worker.rs # replaceable guest DRM worker fixture (non-default drm-court)
+  backend/drm_smithay_seam.rs # guest Smithay DRM stack seam experiment (non-default drm-smithay-seam)
   session/mod.rs         # authority event loop, supervision, snapshots, outbound queue
   session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 subset
   ctl.rs                 # private control socket client

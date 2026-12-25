@@ -22,3 +22,8 @@ pub mod drm_probe;
 pub mod drm_court;
 #[cfg(feature = "drm-court")]
 pub mod drm_court_worker;
+
+// Guest-only M2(c) Smithay DRM stack seam probe (DrmDevice/Gbm/EGL/
+// DrmCompositor on virtual guest drivers). Never linked into default builds.
+#[cfg(feature = "drm-smithay-seam")]
+pub mod drm_smithay_seam;

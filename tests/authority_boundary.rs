@@ -164,6 +164,7 @@ fn drm_probe_is_cfg_gated_and_only_under_backend() {
             || rel == Path::new("src/backend/drm_probe.rs")
             || rel == Path::new("src/backend/drm_court.rs")
             || rel == Path::new("src/backend/drm_court_worker.rs")
+            || rel == Path::new("src/backend/drm_smithay_seam.rs")
             || rel == Path::new("src/main.rs")
         {
             continue;
@@ -206,6 +207,7 @@ fn drm_court_modules_are_cfg_gated_and_only_under_backend() {
         if rel == Path::new("src/backend/mod.rs")
             || rel == Path::new("src/backend/drm_court.rs")
             || rel == Path::new("src/backend/drm_court_worker.rs")
+            || rel == Path::new("src/backend/drm_smithay_seam.rs")
             || rel == Path::new("src/main.rs")
         {
             continue;
@@ -214,6 +216,43 @@ fn drm_court_modules_are_cfg_gated_and_only_under_backend() {
         assert!(
             !source.contains("drm_court"),
             "{} must not reference the DRM court modules",
+            rel.display()
+        );
+    }
+}
+
+#[test]
+fn drm_smithay_seam_is_cfg_gated_and_only_under_backend() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend_mod =
+        fs::read_to_string(manifest.join("src/backend/mod.rs")).expect("read src/backend/mod.rs");
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"drm-smithay-seam\")]\npub mod drm_smithay_seam;"),
+        "drm_smithay_seam must be gated behind the drm-smithay-seam feature"
+    );
+    assert!(
+        manifest.join("src/backend/drm_smithay_seam.rs").is_file(),
+        "Smithay seam module must live under src/backend"
+    );
+    let cargo = fs::read_to_string(manifest.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo.contains("drm-smithay-seam = [\"accelerated-seam\", \"drm-court\", \"dep:libc\"]"),
+        "drm-smithay-seam must stay non-default and depend only on existing features/libc"
+    );
+    let mut all_sources = Vec::new();
+    collect_rust_files(&manifest.join("src"), &mut all_sources);
+    for file in all_sources {
+        let rel = file.strip_prefix(&manifest).unwrap_or(&file);
+        if rel == Path::new("src/backend/mod.rs")
+            || rel == Path::new("src/backend/drm_smithay_seam.rs")
+            || rel == Path::new("src/main.rs")
+        {
+            continue;
+        }
+        let source = fs::read_to_string(&file).expect("read source");
+        assert!(
+            !source.contains("drm_smithay_seam"),
+            "{} must not reference the Smithay seam module",
             rel.display()
         );
     }

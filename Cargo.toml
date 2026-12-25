@@ -34,6 +34,10 @@ accelerated-gl = ["accelerated-seam"]
 # Guest-local DRM/VKMS capability probe and fixture for the synthetic QEMU TCG
 # court. Non-default: never linked into the production authority or worker.
 drm-court = ["dep:libc"]
+# Guest-only M2(c) Smithay DRM stack seam experiment (DrmDevice/Gbm/EGL/
+# DrmCompositor on virtual guest drivers). Non-default and offline: reuses the
+# existing accelerated-seam Smithay features and drm-court guest helpers.
+drm-smithay-seam = ["accelerated-seam", "drm-court", "dep:libc"]
 
 [dev-dependencies]
 wayland-client = "=0.31.14"

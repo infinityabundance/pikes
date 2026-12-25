@@ -567,13 +567,13 @@ advertised as a supported session or recovery mode.
 | Suite | Proves | Does not prove |
 |---|---|---|
 | `src` unit tests (36) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect` | Coverage-guided fuzzing, real protocol connections |
-| `tests/authority_boundary.rs` (2, always-on) | `authority_modules_reference_no_renderer_or_drm_types` scans `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs` and `src/ctl.rs` for forbidden renderer/DRM/EGL/GBM/seat tokens; `accelerated_probe_is_cfg_gated_and_only_under_backend` verifies the exact `#[cfg(feature = "accelerated-seam")]`/`pub mod accelerated_probe;` gate in `src/backend/mod.rs`, the probe file location, and that no other `src` file references `accelerated_probe` | Full type-system isolation (token scan is a heuristic; the non-default feature gate is the compile boundary) |
+| `tests/authority_boundary.rs` (7, always-on) | `authority_modules_reference_no_renderer_or_drm_types` scans `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs` and `src/ctl.rs` for forbidden renderer/DRM/EGL/GBM/seat tokens; gating tests verify the exact non-default cfg gate and `src/backend` location for `accelerated_probe`, `accelerated_gl`, `drm_probe`, `drm_court`/`drm_court_worker`, `drm_smithay_seam` and `egl_probe`, plus that no other `src` file references the gated module (the seam module is excluded from the `drm_probe`/`drm_court` reference loops because it imports their guest helpers) | Full type-system isolation (token scan is a heuristic; the non-default feature gate is the compile boundary) |
 | `tests/integration.rs` (21) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap); occluded update preserves output and completion then removal reveals (copy and arena); worker recovery full-recomposes occluded scene then incremental damage (copy and arena); persistent arena snapshot reader epochs stay bounded across 24 recoveries (`reader_epoch_entries <= 2`); one-shot completion fault (`before_completion_duplicate`) does not repeat on later frames | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds, `arena_retiring_slots=0`, and bounded `reader_epoch_entries <= 2` after verified recovery | All interleavings, physical presentation, GPU fences |
 | `tests/faults_extended.rs` (1 ignored extended target; 100,000 recoveries across 7 courts when invoked via `./lab/run faults-extended`) | Deterministic contiguous shard partition, long-lived sessions, seven courts (static/continuous/multi/retired-arena/backpressure/output/mixed) with exact per-court expected counters and deltas; verified pixels/PID/epoch, callbacks/releases once and legal, bounded FD/RSS, arena slot/reader-epoch invariants, bounded outbound queue and worker stability, output-establishment refusals and retries, duration-cap INCOMPLETE receipt/non-zero exit; full run at `667438e` PASS 100,000/100,000 across shards 0–3 of 4 | All interleavings, GPU/DRM/accelerated path, physical presentation, production-SLO latency |
 | `tests/bench.rs` (8) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty, end-to-end latency from isolated primitives |
-| **Total `./lab/run test`** | **76 tests** = 36 unit + 2 authority_boundary + 8 bench + 1 faults + 8 hostile + 21 integration; plus 1 ignored extended target (`faults_extended`) skipped by the routine suite. With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). | — |
+| **Total `./lab/run test`** | **81 tests** = 36 unit + 7 authority_boundary + 8 bench + 1 faults + 8 hostile + 21 integration; plus 1 ignored extended target (`faults_extended`) skipped by the routine suite. With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
 
@@ -1106,3 +1106,111 @@ advertised as a supported session or recovery mode.
   per-cycle receipt volume. TCG timings are not native performance. The guest
   lab exists only to qualify kernel-facing DRM semantics inside the bounded
   Docker lab and never touches the host.
+
+## 16. M2(c) guest Smithay DRM stack seam contract (`drm-smithay-seam`)
+
+- **Feature boundary:** `Cargo.toml` adds non-default
+  `drm-smithay-seam = ["accelerated-seam", "drm-court", "dep:libc"]`; no new
+  crates are fetched and `Cargo.lock` is unchanged. `src/backend/mod.rs` gates
+  `drm_smithay_seam` behind `#[cfg(feature = "drm-smithay-seam")] pub mod
+  drm_smithay_seam;`; `default = []` and the production authority/worker build
+  remain free of renderer/DRM/EGL/GBM/seat code. `tests/authority_boundary.rs`
+  adds `drm_smithay_seam_is_cfg_gated_and_only_under_backend` (now **7**
+  boundary tests) checking the feature string, file location, exact cfg gate,
+  and that no other `src` file references the module; the new module is excluded
+  from the `drm_probe`/`drm_court` reference loops because it imports their
+  guest helpers. The seam module is **guest-only experimental code**, never
+  linked into the default build or promoted to a production backend.
+- **Commands and wiring:** `pikes drm-smithay-seam` runs the coordinator and
+  rejects positional arguments; `pikes drm-smithay-seam-worker --sock-fd FD
+  --epoch N --frame N` is the guest-internal replaceable worker (missing/unknown
+  arguments rejected). Because the immutable guest initramfs always invokes
+  `pikes drm-probe`, the staged `/mnt/runtime/court-config` with
+  `mode=smith-seam` selects the seam coordinator; absent that mode the existing
+  `drm-court` probe/court behavior is unchanged. `./lab/run
+  drm-smithay-seam` (no flags; unknown flags fail) is a separate bounded offline
+  entry point reusing the `drm-court` guest pins/boot/timeout/receipt patterns.
+  It builds `--locked --offline --features drm-smithay-seam --bin pikes`, stages
+  the binary + its `ldd` closure and Mesa runtime roots (`libEGL.so.1`,
+  `libEGL_mesa.so.0`, `gbm/dri_gbm.so`, `dri/libdril_dri.so`, glvnd
+  `50_mesa.json`, driver symlinks) read-only on the 9p share, writes
+  `mode=smith-seam`, boots the same pinned QEMU TCG guest and extracts
+  `PIKES-DRM*` receipts. The immutable guest image and `lab/guest.lock` are
+  **unchanged**; guest-ramfs symlinks `/usr/lib/dri`, `/usr/lib/gbm`,
+  `/usr/share/glvnd/egl_vendor.d`, `/etc/glvnd/egl_vendor.d` are created inside
+  the disposable guest VM. Verdict is `PASS` only for `seam_result=PASS` (or
+  explicit `NEGATIVE` with `probe_exit=0`), requiring container/QEMU/probe exit
+  0 and a non-oversize serial log; timeout, harness failure, nonzero exit,
+  oversize serial or missing/other result is `FAIL`.
+- **Bounds:** QEMU `-accel tcg`, `-m 512M`, `-smp 2`, `-net none`, no KVM, no
+  host devices/privileged container; guest timeout 300 s and container timeout
+  360 s (`PIKES_GUEST_TIMEOUT`/`PIKES_DRM_COURT_TIMEOUT`); serial cap 4 MiB;
+  bounded `SOCK_SEQPACKET` messages (`MSG_MAX=4096` bytes, at most 8 fds) and
+  bounded waits (60 s message, 5 s vblank/fence). The fixture is bounded to
+  **two simple commits (frames A `0x51a7` and B `0x51a8`, 640×480 XRGB8888) and
+  one worker kill/reacquire cycle**; it is not a general compositor or a
+  sustained campaign.
+- **Coordinator/worker ownership and guest-only session:** the coordinator holds
+  **no DRM file descriptors or master** (asserted
+  `coordinator_drm_fds=OK none`). It owns the independent writeback oracle
+  target and a foreign dma-buf fixture (both `dma_heap/system`) and passes them
+  to each worker via `SCM_RIGHTS`; it survives worker epochs and verifies pixels.
+  Each replaceable worker process owns the DRM fd/master, `GbmDevice`,
+  `EGLDisplay`/`GlesRenderer` and `DrmCompositor`. `GuestSession` implements
+  Smithay's `Session` for the disposable uid-0 guest by opening the DRM node
+  directly, reporting active, and returning unsupported for `change_vt`; DRM
+  master is still acquired via Smithay's `Device::acquire_master_lock` ioctl.
+  This is deliberately **not** the production seat path: `LibSeatSession` (or
+  logind) would grant device open + master through seatd/logind, deliver
+  `PauseSession`/`ActivateSession` events for VT switches and device reset, and
+  manage session activation. That path, VT switching, lock/input and a real
+  session bus are not present or verified here. Compile assertions record
+  `GlesRenderer: !Send + !Sync`, `DrmDeviceFd: Send + Sync`, `DrmDevice:
+  Send + Sync` (empirical for pinned 0.7.1) and existing `LibSeatSession: !Send`,
+  so renderer construction/use stays inside the worker process.
+- **Seam behavior and oracle:** workers open VKMS `card0`, construct
+  `DrmDeviceFd`/`DrmDevice` (`atomic=true`, connector 53, crtc 45, 640×480) and
+  build the renderer over candidate nodes in order `renderD128 → card1 → card0`.
+  On `renderD128` GBM/EGL constructs but GBM buffer allocation fails `EACCES`
+  (`errno=13`) and is recorded as `UNSUPPORTED`; `card1` (virtio-gpu primary)
+  succeeds. `DrmCompositor` uses `GbmAllocator<DrmDeviceFd>`, `cursor_gbm=None`,
+  color formats `[Xrgb8888]`, `renderer_formats` from
+  `Bind<Dmabuf>::supported_formats`, and a custom `SeamExporter`
+  (`ExportFramebuffer<GbmBuffer>`) that imports each exported GBM dma-buf into
+  the VKMS `DrmDeviceFd` via `PRIME_FD_TO_HANDLE` + `ADDFB2` (stock
+  `GbmFramebufferExporter` assumes same-node GBM/KMS; the cross-driver
+  virtio-gpu→VKMS PRIME path is what the guest supports). Smithay's
+  `render_frame`/`queue_frame`/`frame_submitted` perform the presentation commit;
+  vblank comes from `DrmDeviceNotifier` (`DrmEvent::VBlank`). The VKMS writeback
+  connector (47) captures the CRTC framebuffer that Smithay committed (read via
+  `GETCRTC` only as an oracle helper) into the coordinator's dma-buf; the
+  coordinator requires a full-frame exact XRGB8888 match (307,200 pixels). Raw
+  ioctls are used only for the oracle/verification helper and PRIME import of
+  the writeback target, never to bypass Smithay's presentation path.
+- **Observed seam facts (latest `drm-smithay-seam-1798209206`, synthetic):**
+  `ok=48 unsupported=2 failed=0`, court wall 5,581 ms; guest 9 s, container
+  12 s, serial 11,596 B, container peak 1,063,137,280 B, `oom_kill=0`, pids
+  peak 29. Steps (a) DRM device/master, (b) renderer on `card1` (with
+  `renderD128` allocation `EACCES` recorded), (c) atomic `DrmCompositor` commit
+  + exact writeback oracle for A/B, and (d) kill/reacquire + DMA-BUF/process
+  probes pass. Explicit gaps: Smithay 0.7.1 `DrmEvent` exposes vblank/error only
+  and has no out-fence reporting API (VKMS `syncobj_cap=0`, `needs_sync=true`;
+  the writeback out-fence is a raw oracle-helper property); foreign
+  `dma_heap/system` dma-buf import through `GlesRenderer` fails (`Failed to
+  convert between dmabuf and EGLImage`); same-device GBM dma-buf import works;
+  coordinator dma-buf storage survives worker death; no production seat/logind,
+  no protocol integration, no physical scanout.
+- **Validation and honest limits:** latest lab verification: default
+  `./lab/run test` PASS **81 passed + 1 ignored** (`test-1798209227`); focused
+  `authority_boundary` PASS **7/7** (`shell-1798209258`); feature
+  `drm-smithay-seam` clippy PASS (`shell-1798209225`) and combined
+  `drm-court accelerated-seam` clippy PASS (`shell-1798209226`); `seam` PASS 1
+  probe + 7 boundary (`seam-1798209258`); `gl-seam` PASS 5/5 + lib/boundary
+  (`gl-seam-1798209258`); default `drm-court` PASS both
+  (`drm-court-1798209268`); `drm-smithay-seam` PASS
+  (`drm-smithay-seam-1798209206`). All guest evidence is **SYNTHETIC
+  VIRTUAL-KERNEL** (VKMS + virtio-gpu in QEMU TCG) and **guest-only**; TCG
+  timings are not native performance. It does **not** prove physical GPU/scanout,
+  R2/R3, `LibSeatSession`/logind/seatd/VT/lock/input, Smithay out-fence capture,
+  `linux-dmabuf`/`linux-drm-syncobj-v1` protocol integration, or a production DRM
+  worker; no such claim is made and the production path remains distinct.

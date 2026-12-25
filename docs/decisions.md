@@ -1668,5 +1668,126 @@ integration or model is implemented.
   block promotion); a physical GPU/DRM/seat environment is authorized (new
   decision; execute `docs/m2-hardware-plan.md`; keep VKMS/virtio-gpu
   synthetic); a pinned kernel/QEMU 11.1.4/guest update changes observed
-  behavior; or real production DRM worker/seat/lock work begins (cannot reuse
+  regression; or real production DRM worker/seat/lock work begins (cannot reuse
   this synthetic court as R2/R3).
+
+## D31 — M2(c) guest Smithay DRM stack seam experiment (guest-only, synthetic)
+
+- **Decision (bounded experiment, not a production backend):** add a
+  non-default, guest-only feature `drm-smithay-seam = ["accelerated-seam",
+  "drm-court", "dep:libc"]` (no new crates; `Cargo.lock` unchanged), a new
+  `src/backend/drm_smithay_seam.rs` gated behind it, guest-internal
+  `pikes drm-smithay-seam[-worker]` commands, and a separate bounded offline
+  entry point `./lab/run drm-smithay-seam` reusing the `drm-court` QEMU TCG
+  guest pins/boot/receipts. The immutable guest image and `lab/guest.lock` are
+  unchanged; Mesa/GBM/EGL runtime is staged read-only on the 9p share and
+  symlinked inside the disposable guest. `tests/authority_boundary.rs` gains a
+  7th gating test; production authority/worker/core remains free of
+  renderer/DRM/EGL/GBM/seat tokens. This experiment asks whether Smithay 0.7.1's
+  public DRM stack (`DrmDeviceFd`/`DrmDevice`, `DrmSurface`, `GbmDevice`,
+  `EGLDisplay`/`GlesRenderer`, `DrmCompositor`, `ExportFramebuffer<GbmBuffer>`,
+  `Session`) can be instantiated and driven from a replaceable guest-side
+  presentation worker on the guest's virtual drivers, and delivers executable
+  evidence either way.
+- **Observed result (latest `drm-smithay-seam-1798209206`, synthetic
+  virtual-kernel VKMS + virtio-gpu, QEMU TCG, `ok=48 unsupported=2 failed=0`):**
+  1. **DRM device/master — PASS (guest-only session).** Direct guest
+     `SET_MASTER` without libseat/logind; `DrmDevice::new` atomic connector 53,
+     crtc 45, mode 640×480; VKMS writeback connector 47 (`prop_fence=true`,
+     formats `AR24,XR24,AB24,XR48,AR48,RG16`). `GuestSession` opens the node
+     directly, reports active, and makes `change_vt` unsupported; DRM master is
+     acquired via Smithay's `acquire_master_lock` ioctl. Production
+     `LibSeatSession`/logind remains distinct: it grants device open + master via
+     seatd/logind and delivers `PauseSession`/`ActivateSession` for VT
+     switches; none of that seat/VT path is verified here.
+  2. **GBM/EGL renderer — PASS with explicit driver gaps.** Candidate order
+     `renderD128 → card1 → card0`: on `renderD128` GBM/EGL constructs (EGL 1.5,
+     35 extensions, dma import/export advertised) but GBM buffer allocation
+     fails `errno=13 (EACCES)` for both `SCANOUT|RENDERING` and `RENDERING` only
+     (recorded `UNSUPPORTED`, not hidden); on `card1` (virtio-gpu primary) the
+     full `GbmDevice + EGLDisplay + EGLContext + GlesRenderer` path succeeds
+     with GBM `SCANOUT|RENDERING` allocation OK.
+  3. **Composition/atomic commit/oracle — PASS.** `DrmSurface` atomic;
+     `DrmCompositor::new` with `GbmAllocator<DrmDeviceFd>`, `cursor_gbm=None`,
+     color formats `[Xrgb8888]`, `renderer_formats=80` from
+     `Bind<Dmabuf>::supported_formats`, and a custom `SeamExporter`
+     (`ExportFramebuffer<GbmBuffer>`) doing `PRIME_FD_TO_HANDLE` + `ADDFB2` on
+     the VKMS `DrmDeviceFd` because stock `GbmFramebufferExporter` assumes
+     same-node GBM/KMS while the guest path is cross-driver virtio-gpu GBM →
+     VKMS. `render_frame` + `queue_frame` + `frame_submitted` OK; vblank via
+     `DrmDeviceNotifier` (`DrmEvent::VBlank`, A seq 108 / B seq 120). VKMS
+     writeback captures the CRTC fb Smithay committed (writeback `FLIP_COMPLETE`
+     seq 109/121, writeback fence signaled) into the coordinator-owned
+     `dma_heap/system` target; full-frame XRGB8888 readback is exact for 307,200
+     pixels on A `0x51a7` and B `0x51a8`. Raw ioctls are only the
+     oracle/verification helper, not a bypass of Smithay presentation.
+  4. **Seam properties — PASS with gaps.** (i) Killing epoch-1 worker pid 100
+     (`SIGKILL`, detect 25,063,411 ns) after commit+oracle and starting epoch-2
+     pid 111 reacquires DRM master, reconstructs the renderer in the worker
+     process and presents/verifies frame B exact; coordinator pid 99 holds no
+     DRM fds/master and survives; old worker reaped. (ii) Out-fence: Smithay
+     0.7.1 `DrmEvent` exposes vblank/error only (no out-fence fd/API); VKMS
+     `syncobj_cap=0`, `DrmCompositor` `needs_sync=true`; the signaled writeback
+     out-fence is a raw oracle-helper property. Production C2 must capture and
+     report the CRTC out-fence separately. (iii) DMA-BUF lifetime/import:
+     same-device GBM dma-buf → `ImportDma::import_dmabuf` OK; coordinator-owned
+     `dma_heap/system` dma-buf survives worker kill and verifies exact in epoch 2
+     (`coordinator_owned_dma_buf_survived_worker_kill=yes exact=yes`); raw PRIME
+     import into VKMS works for the writeback target; importing a foreign
+     coordinator `dma_heap/system` dma-buf through the Smithay renderer is
+     `UNSUPPORTED` (`Failed to convert between dmabuf and EGLImage`). (iv)
+     Process/thread constraints: renderer constructed in worker; compile
+     assertions `GlesRenderer: !Send + !Sync`, `DrmDeviceFd: Send + Sync`,
+     `DrmDevice: Send + Sync` (empirical for pinned 0.7.1), existing
+     `LibSeatSession: !Send`.
+  5. **Overall:** the seam is **feasible on the guest synthetic path** — the
+     Smithay DRM stack instantiates and drives atomic composition from a
+     replaceable worker with exact writeback verification and master
+     reacquisition. It is **not** a production backend and is **not promoted**:
+     no physical GPU/scanout, no R2/R3, no production DRM worker, no
+     `LibSeatSession`/logind/VT/lock/input, no Smithay out-fence API, no generic
+     foreign DMA-BUF `GlesRenderer` import, no `linux-dmabuf`/
+     `linux-drm-syncobj-v1` protocol integration. All guest evidence is
+     synthetic virtual-kernel and TCG timings are not native performance.
+- **Alternatives:** declare Smithay DRM impossible without running it
+  (rejected: guest feasibility was empirically testable); claim R2/R3 or a
+  production worker from synthetic VKMS evidence (rejected: synthetic labels,
+  guest-only, no physical/seat/protocol path); use stock
+  `GbmFramebufferExporter` (rejected: same-node assumption fails the
+  cross-driver virtio-gpu→VKMS guest path; custom PRIME exporter is the minimal
+  honest difference); use a GBM cursor on the render node (rejected: guest
+  allocation `EACCES`; `cursor_gbm=None` on `card1` works); modify the immutable
+  guest image/`guest.lock` for Mesa runtime (rejected: read-only 9p staging +
+  disposable guest ramfs symlinks suffice and preserve pins); add a new crate or
+  unverified Smithay feature (rejected: offline resolve from the pinned cache
+  was required and existing features suffice); implement `LibSeatSession`
+  inside the guest (rejected: no seat manager/VT in the disposable guest and
+  out of scope for a seam experiment; documented as distinct production path);
+  run a sustained campaign or multi-format compositor (rejected: bounded two
+  commits + one kill/reacquire cycle is enough to establish the seam).
+- **Risk:** the render-node GBM allocation `EACCES` is guest/environment
+  specific; the custom cross-driver exporter and raw oracle helper share the
+  VKMS fd and must be re-audited if promoted; Smithay's lack of an out-fence API
+  and the foreign-heap EGL import failure are real blockers for C2/linux-dmabuf;
+  `GuestSession` does not model VT switches or seat pause/resume; TCG timings are
+  jittery and not performance; only two frames and one kill cycle were
+  exercised; feature-gated guest-only code.
+- **Acceptance (all inside the bounded lab; synthetic guest evidence):**
+  `./lab/run drm-smithay-seam` PASS (`drm-smithay-seam-1798209206`);
+  `fmt-fix`/`fmt` PASS (`fmt-fix-1798209222`, `fmt-1798209222`); default `clippy`
+  PASS (`clippy-1798209222`); feature `drm-smithay-seam` clippy PASS
+  (`shell-1798209225`); combined `drm-court accelerated-seam` clippy PASS
+  (`shell-1798209226`); default `test` PASS **81 passed + 1 ignored**
+  (`test-1798209227`); focused `authority_boundary` PASS **7/7**
+  (`shell-1798209258`); `seam` PASS 1 probe + 7 boundary (`seam-1798209258`);
+  `gl-seam` PASS 5/5 + lib/boundary (`gl-seam-1798209258`); default
+  `drm-court` PASS both (`drm-court-1798209268`). `bench`, `faults`,
+  `faults-extended`, `oom-court` and `omarchy` were `NOT RUN` in this batch.
+- **Reverse if:** a physical GPU/seat environment is authorized (new decision;
+  execute `docs/m2-hardware-plan.md` §7; guest evidence never satisfies the
+  Hardware court or R2/R3); a pinned Smithay 0.7.1/guest kernel/QEMU update
+  changes the DRM/EGL/GBM behavior; production DRM worker/seat work begins
+  (must add out-fence capture/report, foreign DMA-BUF import/protocol handling
+  and a real `LibSeatSession`/logind path separately); or render-node allocation
+  or foreign-heap import succeeds under a different permission/device setup
+  (re-record the seam facts).
