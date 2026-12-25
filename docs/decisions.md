@@ -1,0 +1,349 @@
+# Pikes decisions (M0)
+
+Short, numbered decisions. Each has alternatives, risk, the test that accepts
+it, and the condition to reverse it. Keep this current rather than adding a
+design novel.
+
+## Scope of the current slice
+
+Only the M0 vertical slice is implemented: one Cargo package, a pure session
+core, a bounded authority/worker IPC contract, a persistent Wayland/SHM
+session authority on a single fixed headless output, a replaceable software
+presentation worker, and the bounded Docker lab with real protocol-client
+fault and hostile-input tests. No GPU, DRM, seat/input, lock, Xwayland, shell
+integration or model is implemented.
+
+## D1 — One package, one binary, internal process modes
+
+- **Decision:** A single `pikes` package (`src/lib.rs`) and one executable with
+  `session`, `worker` and `ctl` modes. No workspace.
+- **Alternatives:** Multiple crates per process (rejected for now: no proven
+  dependency or release boundary); multiple binaries (rejected: one build
+  target is simpler in the bounded lab).
+- **Risk:** Module boundaries can erode; the pure core must stay isolated by
+  discipline and `#![deny(unsafe_code)]`, not by crate boundaries.
+- **Acceptance:** `./lab/run build`, `./lab/run test`, `./lab/run clippy`,
+  `./lab/run fmt` all pass with `Cargo.lock` committed.
+- **Reverse if:** A dependency or independent release requirement demonstrably
+  needs a separate crate (for example to prove the pure core cannot reach
+  protocol/FD types).
+
+## D2 — Smithay protocol primitives + minimal direct xdg-shell v1 subset
+
+- **Decision:** Depend on `smithay 0.7.1` with `default-features = false` and
+  only `wayland_frontend` for `wl_compositor`/`wl_surface`, `wl_shm`,
+  `wl_output`. Implement a minimal `xdg_wm_base` v1 / `xdg_surface` /
+  `xdg_toplevel` handler directly with `wayland-protocols` because Smithay's
+  `XdgShellState` requires a full `SeatHandler` (`docs/upstreams.md` §2).
+- **Alternatives:** Pull in Smithay's XDG shell plus a stub seat just to
+  satisfy bounds (rejected: promising input state we do not implement);
+  implement all core protocol by hand (rejected: unnecessary risk).
+- **Risk:** Our subset does not advertise features it cannot honor (no
+  popups, no resize configure, no states); clients needing more will see
+  incomplete behavior. XDG global version is 1, not Smithay's latest. A
+  protocol error on `GetPopup` correctly terminates only that client.
+- **Acceptance:** `tests/integration.rs` and `tests/hostile.rs` drive real
+  `wayland-client` SHM clients through configure/ack, commit, callback,
+  release, disconnect and surface destroy/recreate. Popups are explicitly
+  rejected (not silently accepted).
+- **Reverse if:** Seat/input arrival makes Smithay's XDG shell integration
+  usable, or the audited Omarchy shell needs xdg-shell behavior this subset
+  cannot express safely.
+
+## D3 — Persistent authority owns connections; replaceable worker over bounded IPC
+
+- **Decision:** The session authority process owns the Wayland display,
+  accepted connections, protocol objects, committed scene state, callbacks and
+  worker epochs. A separate worker process composes/presents over a
+  `SOCK_SEQPACKET` socketpair with length-bounded messages and `SCM_RIGHTS`
+  descriptor transfer (`src/ipc.rs`). Worker death is detected by socket
+  closure/poll and watchdog; the authority continues serving other clients.
+- **Alternatives:** In-process compositor with a thread or library restart
+  (rejected: a render crash could kill the session authority); socket-proxy or
+  raw-message replay to a second full compositor (rejected: duplicates the
+  object graph and breaks object identity); client reconnect/handover à la
+  `wl-restart` (rejected for M0: clients would have to support reconnect and
+  live connections are not preserved).
+- **Risk:** The process boundary adds latency/CPU and a new IPC attack surface;
+  the protocol/serial/ownership mapping must stay single-writer.
+- **Acceptance:** `tests/integration.rs` (worker killed at running, recv,
+  after-import, before-completion, after-completion, startup; stale/duplicate
+  rejections; second client progress; disconnect during recovery; crash-loop
+  degrade) and 101 seeded recoveries in `tests/faults.rs`.
+- **Reverse if:** The recovery contract cannot be met at acceptable cost even
+  after narrowing IPC deltas (see D12), or a proven in-process isolation
+  mechanism provides stronger fault containment with the same guarantees.
+
+## D4 — Authority-owned sealed snapshot at commit; immediate client buffer release
+
+- **Decision:** At `wl_surface.commit` with a new SHM buffer, the authority
+  validates format/dimensions/stride/offset/pool bounds and copies the
+  committed pixels (volatile reads, bounded by `MAX_SNAPSHOT_BYTES`) into a
+  sealed memfd (`F_SEAL_SHRINK|GROW|WRITE|SEAL`). It then releases the client
+  buffer immediately and composes from the authority snapshot. Only the
+  snapshot is retained for restoration.
+- **Alternatives:** Retain the client's SHM buffer/mapping without copying
+  (rejected: a client may legitimately overwrite or destroy it after release,
+  so it is not a committed image); copy at release time or on worker failure
+  (rejected: contents may already be overwritten); keep uncompressed pixels in
+  process memory (rejected: fd transfer to another process and file-backed
+  sealing are needed, and snapshot lifetime is easier to audit as a resource).
+- **Risk:** An extra full-frame copy per committed SHM frame on the software
+  path, counted in `snapshot_bytes_copied` and measured in `tests/bench.rs`
+  (+145% CPU vs the in-process control for this small headless workload). The
+  snapshot budget (8 MiB per snapshot) is checked before allocation; the
+  overall number of live snapshots is one per scene surface plus in-flight
+  references in M0.
+- **Acceptance:** `tests/integration.rs` (frame A observed, buffer released,
+  client overwrites backing memory without commit, worker killed, restored
+  frame is still A, then frame B over the same connection),
+  `tests/hostile.rs` (oversized and over-budget buffers rejected without
+  copying; truncated pool faults are handled; commit while worker unavailable
+  is restored), `tests/faults.rs` (per-recovery pixel oracle and header
+  epoch/PID), `tests/faults.rs` post-warmup RSS/FD bounds.
+- **Reverse if:** Accelerated leases replace SHM snapshots for that path, or a
+  proven copy-on-write/userspace mapping scheme preserves committed bytes with
+  lower overhead and the same lifetime guarantees. The software copy path is
+  not a universal GPU recovery design.
+
+## D5 — Pure deterministic core with a single writer
+
+- **Decision:** `src/core/mod.rs` (`#![deny(unsafe_code)]`) holds the pure
+  session state and reducer. It contains no protocol handles, renderer
+  handles, clocks, FDs or unsafe code. Generational/stable identifiers
+  (`ConnectionId`, `SurfaceKey`, `SnapshotId`, `WorkerEpoch`) are used across
+  boundaries. The authority is the single writer; effect execution and
+  completion are separate events.
+- **Alternatives:** Mutate Smithay state directly from policy (rejected:
+  couples protocol internals to recovery decisions); a generic event-sourcing
+  framework or ECS (rejected: unnecessary complexity).
+- **Risk:** The core could drift from the authority's shadow maps
+  (`snapshots`, `callbacks`, protocol objects); the interface is currently
+  small enough to audit, but state duplication must not grow silently.
+- **Acceptance:** Unit tests for the reducer (commit/present/callback,
+  snapshot lifetime across failure and new commit, stale epoch rejection,
+  crash-loop degrade); integration tests confirm the authority executes the
+  core's effects with real protocol objects.
+- **Reverse if:** A transition needs hardware evidence the pure core cannot
+  model without an injected event/clock; add a narrow effect rather than
+  importing I/O.
+
+## D6 — Supervision, stall and restart policy
+
+- **Decision:** Worker failure increments `consecutive_failures` and a new
+  epoch; replacement spawns with deterministic backoff (`0, 0, 25, 50, 100,
+  200 ms` up to attempts). `MAX_RESTART_ATTEMPTS = 4`; on the fifth
+  consecutive failure the core enters `Degraded` and stops spawning. A
+  running worker with an outstanding submission/startup/restore is considered
+  stalled after `worker_stall_ms` (default 500 ms; tests use 1000–2000 ms);
+  a stalled process is retired for a bounded grace period
+  (`worker_retire_grace_ms`, default 3000 ms) so stale completions can be
+  drained and rejected, then killed and reaped. A successful restore resets
+  `consecutive_failures`.
+- **Alternatives:** Immediate infinite respawn (rejected: unbounded crash
+  loop); fixed long sleep before replacement (rejected: slows recovery and
+  still does not bound attempts); keeping an armed worker's socket forever
+  (rejected: fd/process leak).
+- **Risk:** Poll-based detection has latency and the stall deadline could
+  falsely fire on an extremely slow host; the lab is bounded and tests use
+  explicit margins. The authority does not claim to preserve input or lock
+  state in M0 because neither exists yet. `last_detect_us` for planted
+  barriers includes the deliberate wait before SIGKILL (documented in
+  `tests/faults.rs`).
+- **Acceptance:** `tests/faults.rs` (101 recoveries, seeded; recovery wall
+  time p50 2 ms / p99 27 ms from SIGKILL to verified output frame; FD min=max
+  12, RSS constant 4652–4704 KiB in the recorded runs);
+  `tests/integration.rs::repeated_worker_crashes_degrade_and_stop_spawning`
+  (restarts=4, consecutive_failures=5, phase=degraded, pid=0, no further
+  spawns); stale superseded completion test with the planted stall barrier.
+- **Reverse if:** Measured scheduling or backoff causes false stalls on
+  accepted hardware/lab profiles, or bounded restart policy conflicts with an
+  implemented watchdog/health contract. Reevaluate numbers with evidence.
+
+## D7 — Headless output is a file protocol with torn-frame detection
+
+- **Decision:** The worker is the single writer of `<runtime>/headless-0.frame`:
+  48-byte header (`PIKO`, version, format, size, epoch, seq, writer pid)
+  followed by XRGB8888 pixels. `write_frame` writes pixels first then the
+  header; `read_frame` re-reads headers and retries if the header changed.
+  `invalidate_output` writes `seq=0` for a new epoch on failure.
+- **Alternatives:** A pipe or Unix socket for frames (rejected: independent
+  test oracle and crash evidence are easier with a file; a socket would add
+  another blocking path); trusting callback logs (rejected: callbacks do not
+  prove output).
+- **Risk:** File writes are not a GPU/presentation measure; durability
+  assumptions are limited to one writer in a private 0700 runtime directory.
+  A frame file is not a security boundary.
+- **Acceptance:** `tests/integration.rs`, `tests/faults.rs` and
+  `tests/hostile.rs` compare the actual output pixels and header
+  epoch/pid/seq against independent predictions; the oracle rejects stale
+  epochs and mismatched PIDs.
+- **Reverse if:** A real presentation backend (nested/DRM) supersedes the
+  software output oracle; keep this format only as a lab evidence artifact.
+
+## D8 — Do not implement GPU/DRM/input/lock/Xwayland/shell at M0
+
+- **Decision:** The M0 slice advertises only what is tested: core SHM
+  protocol, minimal xdg toplevel subset, one fixed headless output, and SHM
+  worker recovery. `ext-session-lock`, seats/input, DMA-BUF, DRM/KMS,
+  fractional scale, presentation-time, Xwayland, portals, shell integration and
+  any model/diagnostic process are **NOT IMPLEMENTED**.
+- **Alternatives:** Build broad protocol stubs or silent success replies
+  (rejected: fabricated capabilities defeat compatibility evidence); adapt a
+  demo compositor wholesale (rejected: unowned complexity).
+- **Risk:** Omarchy cannot use Pikes as a session at M0; the compatibility
+  matrix is almost entirely `NOT IMPLEMENTED`. This is intentional and
+  labelled.
+- **Acceptance:** `docs/compatibility.md` matrix; `./lab/run omarchy` returns
+  SKIP (exit 3) and is not counted as success; no unsupported global/protocol
+  is advertised.
+- **Reverse if:** Each gate is entered only with its matching executable
+  court (lock/capture first; DRM/VKMS in an approved VM/test host).
+
+## D9 — Bounded Docker lab with a sparse pinned Omarchy fixture; no Python
+
+- **Decision:** All build/test/bench/fault execution goes through
+  `./lab/run` in unprivileged, network-disabled Docker containers with
+  cgroup v2 limits (4 GiB RAM, 0 swap, 2 CPUs, 256 PIDs, 2 Cargo jobs, 2 test
+  threads by default), private runtime/home dirs, `--cap-drop=ALL`,
+  `no-new-privileges`, no host display/session env. The image is a pinned Arch
+  base snapshot plus a sparse pinned Omarchy v4.6.3 checkout under
+  `/usr/share/omarchy`; it contains no Python interpreter or Node.
+- **Alternatives:** Use an official Omarchy image (none exists; Hub 404, GHCR
+  private, headless-image issue open as observed in `lab/manifest.env`); use
+  the host session (forbidden); install a full Omarchy desktop (rejected:
+  heavy, unverifiable, and not required for the fixture).
+- **Risk:** The sparse fixture is not a full shell install and upstream tests
+  use Python/Node, so `./lab/run omarchy` is SKIP and G4 remains open. The
+  Docker lab cannot validate physical KMS/page flips/hardware OOM.
+  `compute_budget` mocked small-host readings are not exhaustively tested yet
+  (hypothesis H5).
+- **Acceptance:** `./lab/run doctor` PASS on isolation, limits, pins and
+  absence of Python; `./lab/run test/faults/bench/oom-court` execute offline
+  (`--network=none`), and each run records peak memory and OOM deltas.
+- **Reverse if:** Upstream publishes a supported pinned image that satisfies
+  the same isolation rules, or the fixture is replaced by an approved full
+  pinned Omarchy shell checkout for the integration gate.
+
+## D10 — Reject hostile commits without harming the authority or other clients
+
+- **Decision:** Protocol-level malformed SHM requests (invalid stride/offset,
+  unsupported format) are rejected by Smithay's `wl_shm` validation with a
+  protocol error that affects only the offending connection. Commits that pass
+  `wl_shm` but violate Pikes bounds (dimension > 4096, snapshot > 8 MiB,
+  layer > 16, in-flight > 64, pending callbacks > 128) are rejected in the
+  authority: no snapshot is retained, callbacks complete immediately, the
+  client buffer is released, `rejected_commits` increments, and the client
+  connection stays alive. SHM reads use Smithay's SIGBUS-guarded pool access
+  and checked arithmetic; a truncated pool maps to a rejection/error, not an
+  authority crash.
+- **Alternatives:** Kill any client that misbehaves (rejected: drops
+  recoverable sessions); allocate first and check later (rejected: resource
+  exhaustion); silently accept and render partial data (rejected: violates
+  protocol/visual correctness).
+- **Risk:** Limits are initial hypotheses (see D13) and could reject valid
+  large clients; errors are currently recorded only as a last error string and
+  counters, not a structured incident ring.
+- **Acceptance:** `tests/hostile.rs` (oversized dimension, 64 MiB
+  over-budget buffer without copying, truncated pool SIGBUS, malformed stride,
+  unsupported format; good client connection preserved in every case) and
+  `src/ipc.rs` unit tests (bad magic/version/length/fd count/trailing bytes).
+- **Reverse if:** Real supported clients need specific formats or larger
+  bounds; raise with measurements and keep the budget arithmetic checked.
+
+## D11 — Lab fault injection is explicit, bounded and authority-controlled
+
+- **Decision:** The worker binary accepts a `--fault NAME --fault-marker PATH`
+  list of deterministic boundaries (startup before Ready, before recv, after
+  import, before/after completion, duplicate/stale completions). The
+  authority only arms one fault at a time via its private `ctl.sock`
+  (`arm-fault`), applied to the next spawned worker only; markers are files in
+  the private runtime directory and the worker waits for `<marker>.release`.
+  Malformed or stale completions are rejected by epoch/sequence checks.
+- **Alternatives:** Test-only builds or a dynamic injection framework
+  (deferred; a single binary keeps lab builds simple); sleeps to hit timing
+  windows (rejected: flaky; barriers are used instead).
+- **Risk:** Fault code is present in the worker binary; it is inert unless
+  explicitly armed and the control socket is private to the runtime dir
+  (`0700`). The `before_completion_stale_exit` case deliberately keeps a
+  stalled old worker alive until the retire grace and relies on the output
+  invalidation/header epoch oracle to reject its frame — documented as a
+  lab-only stale-completion exercise.
+- **Acceptance:** `tests/faults.rs` and `tests/integration.rs` barriers +
+  markers; `tests/integration.rs::duplicate_and_stale_completions_are_rejected`
+  asserts `duplicates_ignored`/`stale_rejected` counters and single callbacks.
+- **Reverse if:** Structured incident/health instrumentation replaces the
+  marker mechanism, or the control socket gains broader privileges (must be
+  redesigned with peer verification).
+
+## D12 — Measure the split; report the SHM-path overhead as a known loss
+
+- **Decision:** Keep the authority/worker split and measure it against a
+  same-backend in-process control (`tests/bench.rs`, release, 5000 frames
+  after 200 warmup, 1×160×120 XRGB over 320×240 headless). Report absolute
+  latency/CPU, per-frame IPC/FD/snapshot copy, and memory. Two recorded runs
+  observed: split pipeline p50 latency 73.0–73.6 µs vs 33.8–34.2 µs mono;
+  CPU per frame 81.9–84.1 µs split (17.9–18.1 client-side + 64.0–66.0
+  authority+worker) vs 34.3–35.3 µs mono (+131.7% to +145.3%, ratio
+  2.32–2.45×); one 76,800-byte snapshot copy and one fd pass per frame;
+  authority/worker idle RSS 3.2–3.3 / 2.8–2.9 MiB, end 3.4–3.5 / 3.3 MiB;
+  authority 12 FDs, worker 5 FDs, 1 worker thread. The provisional 5% split
+  CPU budget is recorded as **FAIL** for this software SHM path.
+- **Alternatives:** Hide the copy in the baseline (rejected: dishonest); copy
+  the frame in the healthy GPU path (rejected by architecture: pass
+  descriptors/metadata only); drop recovery (rejected: the differentiator).
+- **Risk:** The in-process control has no client protocol or recovery
+  contract, so the ratio is not an apples-to-apples GPU comparison; the child
+  CPU metric uses `/proc/<pid>/stat` ticks at 10 ms resolution
+  (32–33 ticks over 5000 frames, about ±2–3% of the child CPU figure).
+  Running counters include the test harness's Wayland client and polling.
+- **Acceptance:** `./lab/run bench` executes with pixel oracle and IPC/snapshot
+  accounting assertions; raw metrics in the run's artifact directory and
+  `docs/evidence.md`.
+- **Reverse if:** For accelerated/nested presentation, compare descriptor
+  passing and import counts against the monolithic control and require no
+  extra full-frame pixel copies; if framing/CPU overhead still misses the
+  budget, narrow IPC deltas (coalesce legal updates, avoid per-frame metadata
+  serialization) or revisit the ownership boundary. Do not lower the reported
+  measurement.
+
+## D13 — Initial hard bounds are configurable-in-code hypotheses
+
+- **Decision:** Current constants (`src/core/mod.rs`): `MAX_LAYERS=16`,
+  `MAX_SURFACE_DIM=4096`, `MAX_SNAPSHOT_BYTES=8 MiB`,
+  `MAX_MESSAGE_BYTES=64 KiB`, `MAX_IN_FLIGHT=64`, `MAX_PENDING_CALLBACKS=128`,
+  `MAX_FDS_PER_MESSAGE=17`, output fixed 320×240, restart cap 4. IPC ring
+  budget (4 MiB / 256 in-flight messages) is **not yet implemented as a ring**;
+  current queues are bounded by the in-flight and callback counters and the
+  worker IPC is send/recv synchronous per event in the authority loop.
+- **Alternatives:** Unbounded queues (rejected); a generic IPC serialization
+  framework (rejected: overkill); reusing Smithay/calloop queues without
+  explicit bounds (rejected for M0 auditability).
+- **Risk:** 64 in-flight commits of 8 MiB snapshots worst-case scene memory is
+  bounded per-layer but not yet a single global snapshot-bytes budget across
+  many clients; the authority performs SHM snapshots synchronously inside
+  Wayland dispatch and could stall on a very large/malicious burst within
+  those bounds. This must be measured/limited as the surface area grows.
+- **Acceptance:** Unit/integration tests cover rejection at each bound
+  (layer/in-flight/callback limits via reducer, message/fd bounds via IPC
+  tests, dimension/snapshot bounds via hostile tests).
+- **Reverse if:** Stress measurements show head-of-line blocking or memory
+  ceilings need a global budget, asynchronous snapshotting, or coalescing;
+  raise/change with numbers and tests.
+
+## D14 — No model or diagnostic process at M0
+
+- **Decision:** The system runs, renders, recovers and shuts down with no
+  model, network or diagnostic process. The next step after deterministic
+  recovery is a deterministic action registry and optional external proposal
+  path, only after the M0/M1 deterministic gates.
+- **Alternatives:** Add a fake model process now (deferred; no deterministic
+  action registry to validate against yet); call a local inference endpoint
+  (rejected at M0: unbounded scope and no compatibility baseline).
+- **Risk:** The adaptive differentiator is not yet demonstrated; this is
+  explicitly future work (M3/G5).
+- **Acceptance:** Current tests run with no model/network installed
+  (`--network=none`); no agent dependencies in `Cargo.toml`.
+- **Reverse if:** M3 begins with a strictly typed proposal schema, closed
+  action enum, authority-side deterministic validation/rollback, and held-out
+  fault evaluation.

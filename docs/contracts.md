@@ -1,0 +1,256 @@
+# Pikes contracts (M0, executed subset only)
+
+These are the contracts the current checkout implements and tests. Anything
+not listed here is `NOT IMPLEMENTED` (see `docs/compatibility.md`). Statuses
+refer to the bounded Docker lab only; no hardware/GPU, lock, input or shell
+claim is made.
+
+## 1. Process and ownership model
+
+| Process | Owns | Does not own |
+|---|---|---|
+| Session authority (`pikes session`) | Wayland display + listener, accepted connections and protocol objects, xdg configure serials and acks, committed scene metadata, sealed snapshot resources, outstanding presentation uses, frame callback objects, worker epochs/supervision, headless output invalidation, private `ctl.sock` | Pixel composition, output frame writes |
+| Presentation worker (`pikes worker`) | Imported snapshot descriptors (read-only after import), composition, the single-writer headless output file, completion reports for its epoch | Client connections, protocol objects, resource release decisions, epochs |
+| Test/client process | Its own Wayland connection, SHM pool/buffers, callbacks, connection lifetime | Session state |
+
+- The authority is the single writer of session state. The core reducer
+  (`src/core/mod.rs`) is pure: no I/O, no protocol handles, no unsafe, no
+  clocks; checked arithmetic and explicit limits.
+- The worker is replaceable. A replacement gets a new monotonic `WorkerEpoch`
+  and never inherits the previous worker's socket or completion authority.
+- The client is never asked to reconnect or replay messages. Its accepted
+  connection and protocol object graph persist across worker replacement.
+
+## 2. Wayland surface/buffer contract
+
+- Global `wl_compositor` v5 (from `CompositorState::new`), `wl_shm` with only
+  the mandatory `ARGB8888`/`XRGB8888` formats advertised, `wl_output`
+  `HEADLESS-1` at 320×240 scale 1, and `xdg_wm_base` version 1.
+- `wl_compositor`/`wl_shm`/`wl_output` semantics come from Smithay; see
+  `docs/upstreams.md` for the inspected commit/buffer/SIGBUS paths.
+- **Minimal xdg-shell v1 toplevel subset:**
+  - On the first `wl_surface.commit` for an xdg toplevel, the authority sends
+    `xdg_toplevel.configure(0, 0, [])` and `xdg_surface.configure(serial)`
+    with a monotonically increasing nonzero serial.
+  - `xdg_surface.ack_configure(serial)` is accepted; only a matching current
+    serial is recorded as acked. The authority does not change behavior on
+    missing/mismatched acks in M0.
+  - `xdg_surface.get_popup` is rejected with `xdg_wm_base` error `Role`
+    ("popups unsupported in M0"). No popup success is ever reported.
+  - `xdg_toplevel` title/app_id/move/resize/state requests are accepted and
+    ignored; destruction removes the role record. Surface destruction removes
+    the scene layer and retires its snapshot once unreferenced.
+- **Commit path:** at `CompositorHandler::commit`, the authority takes the
+  committed buffer assignment and frame callbacks from the surface's current
+  state:
+  - A new SHM buffer is validated (`ARGB8888`/`XRGB8888`, positive
+    dimensions, each ≤ 4096, `row = width*4` checked, stride ≥ row, offset and
+    stride*height checked and inside the mapped pool, snapshot ≤ 8 MiB) and
+    copied into authority-owned sealed memfd storage. **All checks occur before
+    pixel copying or snapshot allocation.**
+  - The client `wl_buffer` is released once the committed contents have been
+    copied, regardless of whether the commit was accepted or rejected. A
+    release only tells the client it may reuse/overwrite memory; it does not
+    make that memory a durable image.
+  - An empty commit (no new buffer) completes callbacks; `BufferAssignment::Removed`
+    removes the surface layer/scene entry and completes callbacks. Surface
+    destruction and client disconnect also remove the scene entry, retire the
+    snapshot when unreferenced, and complete pending callbacks per §4.
+  - A rejected buffer/commit completes its callbacks immediately, releases the
+    buffer, increments `rejected_commits`, leaves the previous scene intact,
+    and keeps the connection alive.
+- **Frame callbacks:** one `wl_callback` is completed at most once.
+  - A normal commit's callbacks complete only when the authority receives a
+    worker completion matching `(current epoch, commit seq)` — i.e., after the
+    worker reports presentation/completion for that scene update. A callback
+    is a pacing permission, not physical scanout proof.
+  - During recovery, commits accepted while the phase is not `Running` are
+    recorded in the scene and their callbacks complete after the replacement
+    worker confirms restoration (`WorkerPresented` for the restore sequence).
+  - On worker failure, in-flight callbacks remain pending until restoration;
+    upon `WorkerPresented` for the restore sequence all uncompleted callbacks
+    are completed once. Duplicate or unknown completion sequences are ignored
+    (counter `duplicates_ignored`), stale-epoch completions are rejected
+    (`stale_rejected`) and never retire current resources.
+- **No advertised unsupported features:** no `wl_seat`, no popups, no
+  subsurfaces (beyond Smithay's `wl_subcompositor` global existing; synchronized
+  subsurface semantics are not implemented/tested), no damage semantics beyond
+  consuming the attribute, no presentation-time, no session-lock, no DMA-BUF.
+  The `wl_subcompositor` global currently comes from `CompositorState::new`;
+  clients using it are outside the tested contract.
+
+## 3. Snapshot resource lifetime
+
+- A snapshot (`SnapshotEntry`) is a sealed memfd containing tightly packed
+  pixels (`width*height*4` bytes, row=width*4). It has identity `SnapshotId`.
+- A snapshot is referenced by at most the scene layer for its surface and/or
+  an in-flight presentation use for the current epoch.
+- Release rule: a snapshot is released (removed from the authority map and
+  its fd dropped) only when no scene layer and no in-flight use references it.
+  This includes replacement of a surface layer by a newer commit, surface
+  removal, disconnect, rejected commits (never inserted), and retirement of
+  an in-flight use after worker failure/restoration. The worker therefore
+  never receives a descriptor for storage the authority is about to release,
+  and the authority never reads client storage to reconstruct old state.
+- On worker failure, the scene's snapshots are retained for restoration;
+  in-flight-only snapshots are released if unreferenced. A replacement worker
+  receives a `Hello` containing metadata for the current scene and one fd per
+  snapshot (descriptor transferred once per restore, not once per draw).
+- Size/accounting counters exposed in status: `snapshots` (live count),
+  `snapshot_bytes_copied`, `snapshots_created`. Per-commit copy is
+  `width*height*4` bytes; a fixture frame is 76,800 bytes.
+
+## 4. Recovery state machine and evidence
+
+Phases (single authoritative field in the core): `Starting`, `Running`,
+`Recovering`, `Degraded`. Lock state does not exist at M0 (so no lock
+invariant is claimed yet).
+
+- **Failure detection:** worker socket `POLLHUP/ERR`/EOF while running or
+  outstanding; process exit observed by the authority's event loop/child wait
+  paths; or stall timeout while the worker is busy (starting, restoring or
+  with outstanding submissions) after `worker_stall_ms` without progress.
+  Detection produces `WorkerFailed { epoch, reason }`; stale epochs are
+  rejected without effects.
+- **On failure of the current epoch:**
+  1. `restore_seq` is cleared; in-flight uses are dropped; unreferenced
+     snapshots are released; output is invalidated for the next epoch (writes
+     an invalid header with `seq=0`).
+  2. `epoch` increments; failure counters/backoff update; a spawn is scheduled
+     or the phase becomes `Degraded` after `MAX_RESTART_ATTEMPTS = 4`
+     (5 consecutive failures).
+  3. A stalled still-alive worker is moved to a bounded `retired` list with
+     its socket readable for up to `worker_retire_grace_ms`; completions on a
+     retired socket are drained and validated (stale epoch/seq rejected), and
+     they never execute effects. It is killed and reaped at the deadline or
+     after it exits and its socket closes. Fatal/exited workers are killed and
+     reaped immediately; their sockets are dropped.
+- **Replacement:** the authority spawns exactly one worker per epoch with a
+  fresh `SEQPACKET` socketpair and inherited child fd (CLOEXEC cleared only
+  for that spawn). A worker sends `Ready { epoch }`; the authority replies
+  `Hello { epoch, seq, layers }` with one sealed fd per scene layer; the
+  worker imports each snapshot (validating length), composes, writes the output
+  frame for the new epoch, and sends `Presented { epoch, seq }` for the
+  restore sequence. The core moves to `Running` only on that restore
+  completion; callbacks pending from before/during recovery complete then.
+- **Recovery completion evidence:** tests require a *verified output frame*:
+  exact expected pixels, output header `epoch >= new epoch`, `pid == current
+  worker pid`, exact header epoch equality at the restore point, plus the
+  client's original connection id unchanged and accepted count = 1. A live
+  PID or a completion log is not accepted as evidence.
+- **Bounded restart policy:** `restart_attempts` stops at 4; `phase=degraded`,
+  `worker_pid=0`; the authority keeps existing connections/state and does not
+  spawn further workers. Degraded commits update scene state without
+  presentation and complete callbacks immediately (no phantom frames).
+- **No lock/input claims:** there is no input routing, focus, seat, grab or
+  lock state at M0; none can be leaked or preserved. These remain mandatory
+  before any production/login claim.
+
+## 5. Authority ↔ worker IPC contract (`src/ipc.rs`)
+
+- Transport: `SOCK_SEQPACKET` Unix socketpair, one per worker epoch.
+- Framing: 64-byte little-endian header + bounded payload ≤ 64 KiB; max 17
+  descriptors per message. Fields include magic, version, kind, payload
+  length, epoch, seq, and typed fields. Decoding rejects bad magic/version,
+  declared lengths over the cap, mismatched payload lengths, reserved/nonzero
+  fields, and any fd count that does not exactly match the message kind's
+  expected count. Unknown message kinds are rejected. Unexpected fds are
+  closed with the received fd vector; all received descriptors are `OwnedFd`.
+- Message kinds (M0):
+  - authority → worker: `Hello { epoch, seq, layers }` (+ one sealed fd per
+    layer), `Present { epoch, seq, layer }` (+ exactly one snapshot fd),
+    `Remove { epoch, seq, surface, generation }`, `Shutdown { epoch }`.
+  - worker → authority: `Ready { epoch }`, `Presented { epoch, seq, frame_seq,
+    timestamp_ns }`, `Error { epoch, code, detail }`.
+  - Geometry/dimension/format fields are validated against checked bounds on
+    encode/decode; malformed fields are rejected before state use.
+- The authority sends `Present`/`Remove`/`Hello` with bounded sequence
+  numbers; worker send/receive loops have a 2-second deadline on would-block
+  send/receive stalls and exit with an error (which triggers worker failure
+  handling), so a wedged worker cannot indefinitely backpressure the
+  authority's input/control/Wayland paths. A worker that violates the IPC
+  contract is treated as a failed worker for its epoch; descriptors are closed
+  with the socket.
+- `ipc_messages`/`ipc_fds_passed` in status count authority→worker sends and
+  fds passed. One healthy frame with one layer transfers: `Present` (+1 fd)
+  and receives `Presented` (0 fds).
+
+## 6. Control socket contract (`src/ctl.rs`, `ctl.sock`)
+
+- Private `ctl.sock` inside the private 0700 runtime directory.
+- Line commands: `status`, `arm-fault NAME|none`, `release-fault`, `quit`.
+  Responses are `ok...` or `err ...`. `status` is `ok\nkey=value...end\n`.
+- `arm-fault` accepts only the compiled fault-name list; it applies to the
+  next spawned worker and is consumed on spawn. Unknown names are rejected.
+- This socket is trusted-local harness control, not a public API and not a
+  sandbox boundary against same-UID processes in the same runtime dir; it
+  does not accept shell/Lua or arbitrary commands.
+
+## 7. Headless output contract (`src/output.rs`)
+
+- Path: `<private runtime dir>/headless-0.frame`, 0600.
+- 48-byte header: magic `PIKO`, version 1, format 1 (XRGB8888), width/height,
+  epoch, seq, writer pid; then `width*height*4` pixel bytes (B,G,R,X order;
+  X forced opaque on output).
+- Authoritative write order: pixels first, header last (`pwrite`). Reader
+  reads header, pixels, header again and accepts only when both header reads
+  match; invalid/short/mismatched/oversized frames are rejected. `seq=0`
+  means no valid frame for the epoch. The worker is the only writer; the
+  authority only invalidates to `seq=0` for a new epoch.
+- Composition (software worker, `src/backend/software.rs`): fill background
+  `[0x20,0x18,0x10,0xFF]`; draw scene layers in `SurfaceKey` order (connection,
+  then surface), clipping to output; XRGB copies RGB and sets alpha 255; ARGB
+  with alpha 0 skips, alpha 255 copies, otherwise premultiplied blend
+  `src + dst*(255-a)/255` rounded with `+127`. Malformed layer buffers
+  (wrong length/zero dims) are ignored.
+
+## 8. Memory/resource bounds (current actual limits)
+
+| Bound | Value | Enforcement point |
+|---|---|---|
+| Output | 320×240 fixed | core constants |
+| Surface dimension | ≤ 4096 per axis | snapshot validation + `Layer::validate` |
+| Snapshot bytes | ≤ 8 MiB (checked before allocation/copy) | snapshot validation |
+| Layers (scene surfaces) | ≤ 16 | core reduce |
+| In-flight commits (Running) | ≤ 64 | core reduce; rejection allowed under backpressure |
+| Pending callbacks | ≤ 128 | core reduce |
+| IPC payload | ≤ 64 KiB; ≤ 17 fds; header 64 bytes | ipc encode/decode |
+| Restart attempts | 4, then `Degraded` | core reducer |
+| Worker stall deadline | 500 ms default (`--worker-stall-ms`) | authority timers |
+| Retired stalled worker grace | 3000 ms default (`--worker-retire-grace-ms`) | authority timers |
+| Worker send/recv would-block deadline | 2 s | worker IPC helpers |
+| Worker queue/ring 4 MiB / 256 msgs | **NOT IMPLEMENTED as a ring**; bounded indirectly by above counters and synchronous per-message sends | — |
+
+Known gap: bounded queues are per-counter, not a single global byte budget
+over live snapshots; a synchronous SHM snapshot copy happens inside Wayland
+dispatch within the per-surface size cap. This is called out in D13 and must
+be revisited with stress measurements before increasing protocol scope.
+
+## 9. Safety / FFI / unsafe contract
+
+- `src/core/mod.rs` and `src/backend/software.rs` deny unsafe.
+- The only production `unsafe` blocks in M0:
+  1. **SHM snapshot copy** (`src/session/mod.rs::create_snapshot`): pointer and
+     length come from Smithay's `with_buffer_contents` closure contract and
+     are valid only inside the closure; bounds are checked first; reads are
+     byte-wise `read_volatile` from client-shared memory into a private `Vec`;
+     no slice/reference into client memory is created; no pointer is stored.
+  2. **Worker IPC fd takeover** (`src/backend/worker.rs::run_worker` /
+     `inherited_fd_from_raw`): the descriptor is inherited from the authority
+     at exec, is open, and ownership is transferred exactly once into an
+     `OwnedFd`. The authority clears CLOEXEC on only the child end for that
+     spawn and drops its copy immediately.
+- Descriptors are `OwnedFd`/closed at drop; path/runtime directories are 0700
+  and files 0600. No manual unsafe is used for speculative performance.
+
+## 10. Reproducible test contracts (what each suite proves)
+
+| Suite | Proves | Does not prove |
+|---|---|---|
+| `src` unit tests (14) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; IPC framing/fd-count rejection; output torn-frame roundtrip; software compose determinism/blend | Real protocol connections |
+| `tests/integration.rs` (6) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
+| `tests/hostile.rs` (6) | Oversized dims & 64 MiB over-budget buffer rejected without copy; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
+| `tests/faults.rs` (1, 101 seeded recoveries) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings | All interleavings, physical presentation, GPU fences |
+| `tests/bench.rs` (1) | Same-backend release benchmark + accounting assertions (1 snapshot copy/fd per frame, oracle) | Production SLO, GPU path, multi-run uncertainty |
+| `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
+| `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
