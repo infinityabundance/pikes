@@ -21,7 +21,10 @@ commands actually run and observed results. Statuses:
   snapshot arena transport, five-path high-resolution benchmark), and
   `8b1004c` (arena slots retire only after a superseding acknowledgement or
   worker reaping, authority-side worker scene shadow, adversarial reuse and
-  cross-epoch retired-worker tests).
+  cross-epoch retired-worker tests), `f31ec0c` (damage-based incremental
+  composition with occlusion, XRGB row-copy fast path, full-frame oracle and
+  microbenchmarks), and `aa95d77` (pipelined multi-client workload court,
+  bounded outbound backpressure queue, saturation and primitive benchmarks).
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)` (Arch `rust 1:1.100.1-2`), clippy/rustfmt present,
   no Python, no Node.
@@ -44,6 +47,201 @@ commands actually run and observed results. Statuses:
   RAM, zero swap, 2 CPUs, 256 PIDs, user 1000:1000, no-new-privileges,
   seccomp 2, caps 0, `--network=none`, host display/session env unset,
   private `XDG_RUNTIME_DIR=/lab/run`.
+
+## Record: f31ec0c + aa95d77 (damage-based composition P6, pipelined workload court and outbound backpressure P7)
+
+- **Scope:** `f31ec0c` adds damage-based incremental composition with
+  occlusion and an XRGB row-copy fast path on a persistent `FrameComposer`;
+  the unchanged full-frame `compose_views_into`/`compose_views` path remains
+  the independent pixel oracle. The worker uses damage `union(old rect, new
+  rect)` clipped for `Present`/`PresentArena`, skips compose and output write
+  when damage is empty or fully covered by a higher valid opaque Xrgb8888
+  layer while still updating layer state and acknowledging completion,
+  damage-composes/removes or skips removal when occluded and always completes,
+  and invalidates history + full-recomposes (including empty background) on
+  `Hello`/`HelloArena`. The monolithic in-process control matches these rules
+  and also skips output publication and frame-sequence increment for fully
+  occluded updates (fixed in `aa95d77`); the direct control renders a full
+  first frame then per-frame damage and asserts oracle equality. `aa95d77`
+  adds `PipelinedClient` (real non-reconnecting multi-buffer SHM client with
+  per-buffer release tracking), the workload court (pipelined multi-client,
+  high-frequency animation, occluded hidden updates, static idle, concurrent
+  recovery, saturation/backpressure, isolated nanosecond primitives), and a
+  bounded FIFO authority→worker outbound queue (`MAX_OUTBOUND_WORKER_MESSAGES =
+  256`, owned descriptors, bookkeeping only on actual send, drained in the
+  loop and on `POLLOUT`, cleared on epoch failure/retire/cleanup) so
+  `WouldBlock` backpressure no longer kills/restarts the epoch.
+- **Backend/scope:** bounded headless Docker lab, software SHM worker, one
+  fixed 320×240 headless output, 1×160×120 XRGB fixture, 76,800 snapshot bytes
+  per frame (77,824-byte page-rounded arena slot), 2 CPUs. These are **software
+  SHM headless numbers only — not GPU/DRM/KMS or physical-presentation
+  evidence**. `copy` remains the default transport; split benchmark workloads
+  use arena for ablation. No shared-memory IPC ring was introduced.
+- **Artifact verification note:** the newest artifacts are
+  `test-1798181526`, `bench-1798181558` and `faults-1798181556`; values below
+  come from them. The task guide's workload/saturation/primitives values match
+  the immediately preceding re-run `bench-1798181494` (same HEAD), and its P6
+  before/after + micro numbers match the P6 run `bench-1798180761`; the
+  differences from the newest run are ordinary run-to-run variance (for
+  example workload2 split 66,890.8 vs 67,270.0 fps; workload6
+  detect/recover/kill→verified 308/546 µs/0.7 ms vs 0/523 µs/0.6 ms; arena
+  saturation RSS 8,920 vs 8,956 KiB and drain 1.7 vs 1.8 ms). No code changed
+  between those bench runs.
+
+### Commands and results
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run fmt-fix` | **PASS** | Formatting applied in the bounded container, exit 0. | `lab/artifacts/fmt-fix-1798181516` |
+| `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798181516` |
+| `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798181516` |
+| `./lab/run test` | **PASS** | 70 tests passed, 0 failed: 34 lib unit tests, 8 `bench` (debug, 25.87 s), 1 `faults`, 8 `hostile`, 19 `integration`; total 30 s, memory peak 75,165,696 bytes, oom_kill=0. Includes 5 new software unit tests and 2 new integration tests (both transports). | `lab/artifacts/test-1798181526` |
+| `./lab/run faults` | **PASS** | Seeded court (seed `0x50696b6573210001`, 63 iterations, 101 recoveries) passed on **both** transports. Copy: FD min=max=12, RSS 5052→5056 KiB (+4 KiB post-warmup over 58 samples); `detect_us` p50=0 p95=2201 p99=2265 max=2272; `recover_running_us` p50=1403 p95=26471 p99=26495 max=26514; `kill_to_verified_ms` p50=2 p95=27 p99=27 max=27. Arena: FD min=max=12, RSS 5164→5164 KiB (+0 KiB); `detect_us` p50=0 p95=2197 p99=2234 max=2239; `recover_running_us` p50=1342 p95=26411 p99=26476 max=26497; `kill_to_verified_ms` p50=2 p95=27 p99=27 max=27; zero per-frame fds, `arena_retiring_slots=0`. 2 s. | `lab/artifacts/faults-1798181556` |
+| `./lab/run bench` | **PASS (8 bench tests); split CPU budget FAIL** | Release, 8 tests: five-path monolithic/split benchmark (5000 frames after 200 warmup), microbenchmarks (20,000 ops), and workloads 2–8 (pipelined, animation, occluded hidden, idle, concurrent recovery, saturation copy+arena, isolated primitives). Latest run detailed below. `split_cpu_budget_5pct=FAIL overhead_pct=16.0 (copy=43.3, mapped=77.7, arena=16.0)`. | `lab/artifacts/bench-1798181558` |
+| 100,000-recovery extended court | **NOT RUN** | Still the 101-seeded-recovery court (copy and arena) only. | — |
+| Shared-memory IPC ring | **NOT INTRODUCED** | Authority→worker backpressure is a bounded 256-message owned-descriptor FIFO; no shared-memory ring. | — |
+
+### P6 composition microbenchmarks and before/after (`f31ec0c`)
+
+Microbenchmarks (release, 20,000 ops, process CPU time per op; P6 run
+`bench-1798180761` / newest `bench-1798181558`):
+
+| Micro op | P6 run (µs/op) | Newest run (µs/op) | ns/op (newest) |
+|---|---:|---:|---:|
+| `full_compose` | 19.58 | 19.80 | 19,802 |
+| `damage_compose` | 5.94 | 5.66 | 5,662 |
+| `write_frame` | 5.56 | 5.66 | 5,664 |
+| `damage_plus_write` | 11.63 | 11.90 | 11,903 |
+
+Damage composition is ~70–71% cheaper than full composition (still short of the
+`-80%` research target); output publication is a separate ~5.6–5.7 µs per
+visible frame. Debug runs use fewer iterations (500).
+
+Five-path release benchmark (µs CPU/frame; overhead vs equivalent monolithic
+Wayland baseline):
+
+| Path | Before (`8b1004c`, `bench-1798180193`) | P6 (`f31ec0c`, `bench-1798180761`) | Newest (`aa95d77`, `bench-1798181558`) |
+|---|---:|---:|---:|
+| Direct | 34.79 | 19.55 | 19.53 (p50 19.4) |
+| Monolithic Wayland | 57.18 | 44.50 | 43.22 (p50 41.2; 2.21× direct) |
+| Split copy | 78.38 (+37.1%) | 63.60 (+42.9%) | 61.92 (+43.3%, 1.43×; p50 52.9; client 17.80 + authority+worker 44.12) |
+| Split mapped | 96.05 (+68.0%) | 80.37 (+80.6%) | 76.81 (+77.7%, 1.78×; p50 70.1; client 17.83 + authority+worker 58.98) |
+| Split arena | 65.31 (+14.2%) | 50.72 (+14.0%) | 50.13 (+16.0%, 1.16×; p50 44.1; client 18.03 + authority+worker 32.11) |
+
+Absolute CPU fell across all paths after P6. Relative copy/mapped overhead rose
+because fixed IPC/process costs dominate once composition is cheaper; arena
+relative overhead stayed roughly flat. All paths still copy 76,800 snapshot
+bytes/frame; newest run `arena_free_bytes=67,031,040`, `arena_allocations=5200`,
+`arena_retiring_slots=0`, `ipc_fds=0`/frame for arena vs 1/frame for
+copy/mapped; split arena minflt=0, copy minflt=1, mapped minflt=105,000. The
+split CPU budget (5% provisional, -20% target) remains **FAIL**.
+
+### P7 workload court (`aa95d77`, newest `bench-1798181558`, release)
+
+| Workload | Mode | Frames / wall | Throughput | CPU µs/frame (client + server/authority+worker) | p50/p99 µs | vol/nonvol ctx/frame | End RSS KiB (authority+worker) | FDs (authority+worker) |
+|---|---|---|---:|---|---:|---|---|---|
+| workload2 multi-client pipelined (2 clients ×4 buffers, 1000 frames/client, warm 8) | monolithic_control | 2000 / 47.5 ms | 42,121.5 fps | 33.60 (12.20 + 21.40) | 140.7/198.4 | 0.125/0.002 | 4,648 | 12 |
+| workload2 multi-client pipelined | split_arena | 2000 / 29.7 ms | 67,270.0 fps (**1.60×**) | 37.20 (12.82 + 24.38) | 167.0/245.9 | 0.740/0.001 | 5,028 + 4,200 | 14 + 5 |
+| workload3 high-frequency animation (1 client ×4 buffers, 2000 frames, warm 8) | monolithic_control | 2000 / 59.9 ms | 33,362.5 fps | 38.34 (12.31 + 26.03) | 93.0/130.1 | 0.250/0.002 | 4,264 | 10 |
+| workload3 high-frequency animation | split_arena | 2000 / 32.0 ms | 62,505.4 fps (**1.87×**) | 41.76 (13.13 + 28.63) | 100.4/343.9 | 0.575/0.003 | 5,324 + 4,880 | 12 + 5 |
+| workload4 occluded hidden bottom (2 clients: bottom 4 / top 1 buffers, 1500 hidden frames, static opaque top, warm 4) | monolithic_control | 1500 / 21.9 ms | 68,492.4 fps | 25.30 (12.98 + 12.33) | 37.8/54.2 | 0.361/0.001 | 4,204 | 12 |
+| workload4 occluded hidden bottom | split_arena | 1500 / 23.8 ms | 63,025.7 fps (**0.92×**) | 28.26 (13.23 + 15.03) | 79.7/115.0 | 1.239/0.003 | 4,492 + 3,720 | 14 + 5 |
+| workload5 static desktop idle (400 ms) | monolithic_control | 0 | — | server/worker CPU 0 ns = 0.0 µs/s | — | 0/0 | 3,620 | 8 |
+| workload5 static desktop idle | split_arena | 0 | — | server/worker CPU 0 ns = 0.0 µs/s | — | 0/0 | 3,536 + 3,276 | 10 + 5 |
+
+- **Workload4 semantics:** both modes verify the output header `seq` and pixels
+  are unchanged for hidden updates, client callbacks and buffer releases occur
+  exactly once, accepted connection IDs are preserved, and
+  `arena_retiring_slots=0`. (Full-output oracle is enforced in the
+  corresponding integration tests and in the monolithic/direct controls.)
+- **Workload6 concurrent recovery and rendering (split arena only):**
+  clients=2, buffers=4, frames_before=20, frames_after=20, warm=4; pre
+  56,540.3 fps (0.4 ms), post 33,807.5 fps (0.6 ms); epoch 1→2, workers_spawned
+  1→2; authority detect 0 µs, detect→running 523 µs, kill→verified output
+  0.6 ms; final pixels match oracle, accepted_connections=2 (IDs 1,2),
+  stale/duplicate/rejected 0, `arena_retiring_slots=0`. Monolithic control
+  reports `recovery=N/A reason=in_process_presenter_has_no_recoverable_worker`.
+- **Absolute CPU/tail tradeoff:** pipelined throughput advantage is 1.60–1.87×
+  on the 2-CPU lab, while split total CPU/frame is 8.9–11.7% higher
+  (workload2 33.60→37.20, workload3 38.34→41.76, workload4 25.30→28.26) and
+  tail latency is higher; the occluded hidden workload shows no split
+  throughput advantage (0.92×); idle CPU is zero on both paths. The monolithic
+  control has no recovery. Still software SHM headless only; default transport
+  remains `copy`; no GPU/DRM.
+
+### Saturation and backpressure (`workload7`, newest `bench-1798181558`)
+
+`attempts=80`, `MAX_IN_FLIGHT=64` (`accepted 64`, `rejected 16`, max
+in-flight observed 64), `recv_pause`, `stall_ms=5000`, `retire_ms=3000`,
+4 buffers, final output verified:
+
+| Transport | workers_spawned | worker_restarted | Authority FDs (base/peak/end) | Worker FDs (base/peak/end) | Authority RSS KiB (base/peak/end) | Drain after resume | Arena free (end) |
+|---|---:|---:|---|---|---|---:|---:|
+| copy | 2→2 | 0 | 12/75/12 | 5/6/5 | 3,696/3,984/3,984 | 2.0 ms | 0 |
+| arena | 2→2 | 0 | 12/12/12 | 5/5/5 | 3,688/8,920/8,920 | 1.7 ms | 67,031,040 |
+
+Without the outbound queue this scenario restarted the worker
+(`WouldBlock` was treated as a protocol failure); with the queue the epoch
+stayed intact and the bound held. `net.unix.max_dgram_qlen=10` in the lab
+means the paused worker's receive queue fills around the 11th authority send.
+
+### Isolated primitive timings (`workload8`, release, 100,000 iterations)
+
+Isolated in-process primitives only — **not** end-to-end frame latency. Values
+are mean/p50/p99 ns:
+
+| Primitive | mean | p50 | p99 |
+|---|---:|---:|---:|
+| `session_core_commit_running` | 58.3 | 60 | 71 |
+| `session_core_worker_presented_running` | 47.9 | 50 | 61 |
+| `ipc_encode_message_into_present` | 22.7 | 20 | 40 |
+| `ipc_decode_message_present` | 29.6 | 30 | 31 |
+| `arena_slot_allocator_alloc` | 36.5 | 40 | 41 |
+| `arena_slot_allocator_free` | 37.7 | 40 | 50 |
+| `damage_rect_union_clip` | 23.0 | 20 | 31 |
+
+### What this record proves
+
+1. **Damage composition matches the full-frame oracle and stays conservative.**
+   Five software unit tests cover Rect helpers, occlusion qualification (only
+   valid non-empty opaque XRGB covering the clipped damage; ARGB/malformed
+   never opaque), incremental-vs-full parity across moves/resizes/negative and
+   out-of-bounds layers/malformed layers, XRGB row-copy alpha forcing, and
+   removal clearing only the damage rect. Two integration tests run on both
+   copy and arena: `occluded_update_preserves_output_and_completion_then_removal_reveals`
+   and `worker_recovery_full_recomposes_occluded_scene_then_incremental_damage`.
+   `Hello`/`HelloArena` invalidate history and force full recomposition
+   including empty background; direct and monolithic controls verify the same
+   semantics (monolithic skips output publication/frame-seq increment for fully
+   occluded updates, matching the worker).
+2. **Hidden updates complete without phantom output.** A fully occluded update
+   updates layer state, completes the client callback and releases its buffer
+   exactly once, preserves connection IDs and leaves the output header `seq`
+   and pixels unchanged; removal always completes and reveals only when
+   visible.
+3. **Outbound backpressure is bounded and does not kill the epoch.** The FIFO
+   queue caps at 256 messages with owned descriptors, applies bookkeeping only
+   on actual socket send, drains in the loop and on `POLLOUT`, clears on epoch
+   failure/retire/cleanup, and keeps the stall deadline unchanged. Saturation
+   copy+arena passes at 64 in-flight with no worker restart, bounded FDs/RSS and
+   short drain; the previous behavior restarted the worker.
+4. **Pipelined workloads show a real throughput advantage from parallelism,**
+   1.60–1.87× on 2 CPUs, with higher total CPU/frame (8.9–11.7%) and tail
+   latency; occluded hidden updates have no split advantage (0.92×); static
+   idle is zero CPU on both; concurrent recovery restores and continues
+   rendering with epoch 1→2 and verified output. Monolithic is an in-process
+   control with no recovery and is not a session mode.
+5. **Measurement has limits and open targets.** Damage composition is ~70–71%
+   cheaper vs the `-80%` target; metadata primitives are 22–60 ns isolated; the
+   split CPU budget is still **FAIL** (arena +16.0%, copy +43.3%, mapped
+   +77.7%; split CPU remains higher than monolithic); the **100,000-recovery
+   court is still NOT RUN** (101 seeds × copy/arena only) and a **shared-memory
+   IPC ring is NOT INTRODUCED**. All evidence is bounded software SHM headless;
+   no GPU/DRM/KMS/VKMS, physical presentation, lock/input or Omarchy-shell
+   claim.
+6. **Suite totals:** 70 tests = 34 unit + 8 bench + 1 faults + 8 hostile + 19
+   integration; fault court PASS 101/101 copy and 101/101 arena; bench PASS 8
+   tests; fmt/clippy PASS.
 
 ## Record: 8b1004c (arena superseding-ack/cross-epoch slot retirement, worker scene shadow, adversarial reuse tests)
 
@@ -345,23 +543,36 @@ storage are now implemented).
 
 ## Known losses, gaps and unverified behavior
 
-- **Performance targets not met:** split copy transport is still **+34.8% to
-  +40.4% CPU/frame** vs the equivalent monolithic Wayland baseline (79.7–80.2
-  vs 57.0–59.1 µs); the review's 20% advantage target requires eliminating
-  35+ µs/frame from the current split path and is not close. The remaining gap
-  is memfd create/ftruncate/write/seal, descriptor transfer, worker process
-  import read/reuse and IPC round trip. Mapped transport is slower at 76.8 KiB.
-- **Not yet implemented from the latest performance direction:** multi-client
-  pipelined benchmark; asynchronous authority/worker scheduling; damage-based
-  composition; persistent IPC buffers/ring; retained snapshot buffer pools or
-  generation reuse without per-frame memfd create/mmap; 100,000-recovery
-  extended court; deliberate resumed retired workers at every ownership
-  transition (one retired-worker resume case is covered).
-- **No IPC ring byte budget:** messages bounded by 64 KiB/fd/in-flight/callback
-  counters and synchronous sends; SHM snapshot copy is synchronous in Wayland
-  dispatch.
-- **In-process presenter is benchmark-only:** no recovery; exists only to
-  isolate split overhead fairly.
+- **Performance targets not met:** the newest release run measures split copy
+  **+43.3%** CPU/frame (61.92 vs monolithic 43.22 µs), split mapped **+77.7%**
+  (76.81) and split arena **+16.0%** (50.13); all still miss the provisional 5%
+  split CPU budget and the `-20%` target. Damage composition is ~70–71% cheaper
+  than full composition (latest 19.80→5.66 µs; P6 19.58→5.94) but still misses
+  the `-80%` research target, and output publication adds a separate ~5.6–5.7
+  µs for visible frames. Pipelined workloads show a 1.60–1.87× throughput
+  advantage on the 2-CPU lab from client/authority/worker parallelism, while
+  total split CPU/frame remains 8.9–11.7% higher and tail latency is higher;
+  occluded hidden updates show no split advantage (0.92×). The residual is IPC
+  round trip, worker process scheduling, composition and output writes; all
+  paths still copy 76,800 snapshot bytes per frame.
+- **Not yet implemented from the latest performance direction:** shared-memory
+  IPC ring (explicitly **NOT INTRODUCED**); 100,000-recovery extended court
+  (**NOT RUN**, still 101 seeds × copy/arena); asynchronous/multi-worker
+  scheduling beyond the current two-process 2-CPU work; deliberate resumed
+  retired workers at every ownership transition (one retired-worker resume case
+  is covered); GPU/accelerated damage composition. Done in these commits:
+  multi-client pipelined workload court, damage-based composition with
+  occlusion/row-copy and oracle, persistent frame composer, bounded outbound
+  backpressure queue, isolated primitive timings.
+- **No IPC ring byte budget:** authority→worker backpressure is a bounded
+  256-message FIFO holding owned descriptors until send or epoch cleanup;
+  there is still no shared-memory IPC ring or ring byte budget. Messages remain
+  bounded by 64 KiB/fd/in-flight/callback counters and the unchanged stall
+  deadline; SHM snapshot copy is synchronous in Wayland dispatch.
+- **In-process presenter is benchmark-only:** it mirrors the worker's damage,
+  occlusion and full-recomposition rules and skips output publication for
+  fully occluded updates, but has no recovery; it exists only to isolate split
+  overhead fairly and must not be advertised as a session/recovery mode.
 - **Not implemented:** GPU/DRM/KMS/VKMS, DMA-BUF import/leases/fences/direct
   scanout, presentation-time, fractional scale, multi-output/hotplug,
   seat/input, popups/subsurfaces semantics, layer-shell, session-lock, idle,
@@ -369,24 +580,30 @@ storage are now implemented).
   model process.
 - **Sparse Omarchy fixture:** upstream tests use Python/Node and were NOT RUN;
   `./lab/run omarchy` SKIP, G4 open.
-- **Measurement uncertainty:** single-headless-machine runs per invocation
-  (three runs reported as ranges); child/server CPU uses 10 ms `/proc` ticks
-  over 5000 frames (21 monolithic, 31–42 split ticks, ~±2–3% quantization);
+- **Measurement uncertainty:** single-headless-machine runs per invocation;
+  release runs vary modestly between re-runs of the same HEAD (for example
+  workload2 split 66,890.8 vs 67,270.0 fps, P6 arena 50.72 vs 50.13 µs, arena
+  saturation RSS 8,920 vs 8,956 KiB); child/server CPU now uses high-resolution
+  `/proc/<pid>/task/*/schedstat` with 10 ms tick cross-check over 5000 frames;
   fault `kill_to_verified_ms` has 2 ms polling granularity; `detect_us`
-  includes barrier hold for planted faults.
+  includes barrier hold for planted faults. Isolated primitive timings
+  (`workload8`) are not end-to-end latencies.
 - **Miri:** NOT RUN (no Miri in pinned image). **External coverage-guided
   fuzzing:** NOT RUN (bounded deterministic decoder fuzz in unit tests).
   **Hardware/VM/VKMS/DRM/lock/input courts:** NOT RUN / NOT IMPLEMENTED.
+  **100,000-recovery court:** NOT RUN (101-seeded court only).
+  **Shared-memory IPC ring:** NOT INTRODUCED.
 - **Passing 101 seeded recoveries is not proof of all interleavings.**
 
 ## Next steps
 
-1. Build the multi-client, asynchronous/pipelined performance court (with
-   same-optimization monolithic control) and damage-based composition; target
-   closing the remaining memfd/IPC gap honestly.
-2. Extend fault court toward 100,000 seeded recoveries and add deliberate
-   retired-worker resume at every ownership transition, IPC backpressure and
-   concurrent recovery load within bounded runtime.
+1. Reduce the remaining split CPU/frame (IPC round trip, worker scheduling,
+   output write) and re-measure on larger frames and the accelerated path;
+   only introduce a shared-memory IPC ring if measurements justify it. Keep
+   the monolithic control and oracle parity checks in any change.
+2. Extend the fault court toward 100,000 seeded recoveries and add deliberate
+   retired-worker resume at every ownership transition; broaden
+   backpressure/concurrent recovery stress within bounded runtime.
 3. Execute M2 Step 0 from `docs/accelerated-recovery.md` (pinned accelerated
    image + compile-only seam probe, then feature-gated nested/software-GL
    worker) before any R2/R3 claim.

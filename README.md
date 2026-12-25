@@ -54,10 +54,30 @@ compositor yet.
 - Hostile SHM inputs (oversized geometry, 64 MiB over-budget buffer without
   copying, truncated pool SIGBUS, malformed stride, unsupported format) are
   contained to the offending connection/commit; a good client continues.
+- Damage-based incremental composition (`src/backend/software.rs`,
+  `src/backend/worker.rs`): persistent `FrameComposer` with the unchanged
+  full-frame `compose_views_into`/`compose_views` path as an independent pixel
+  oracle; `Present`/`PresentArena` damage is the clipped union of the old and
+  new layer rects; empty damage or damage fully covered by a higher valid opaque
+  Xrgb8888 layer skips composition and output write while still updating layer
+  state and acknowledging completion (callbacks/releases occur once; output
+  header `seq`/pixels stay unchanged); `Remove` completes and reveals only when
+  visible; `Hello`/`HelloArena` recovery forces full recomposition including
+  empty background. XRGB row-copy forces output alpha `0xFF`; ARGB and
+  malformed layers are never assumed opaque. Monolithic and direct benchmark
+  controls use the same damage/occlusion semantics and assert oracle parity.
+- Bounded outbound backpressure (`src/session/mod.rs`): a nonblocking
+  authority→worker send that returns `WouldBlock` queues the message with owned
+  descriptors in a FIFO capped at `MAX_OUTBOUND_WORKER_MESSAGES = 256` instead
+  of failing the epoch. Bookkeeping (`sent_epochs`, worker shadow, IPC counters)
+  applies only on actual socket send; the queue drains each loop and via
+  `POLLOUT`, clears on epoch failure/retire/cleanup, and leaves the stall
+  deadline unchanged. This fixes epoch restarts when a paused worker's receive
+  queue fills at the lab's `net.unix.max_dgram_qlen=10` (~11th send).
 - Bounded Docker lab (`lab/`) with a pinned sparse Omarchy v4.6.3 fixture on a
   pinned Arch snapshot, no Python, network disabled for execution, cgroup v2
   limits verified by `doctor`, plus a tiny-budget OOM classification court and
-  a split-vs-monolithic benchmark.
+  a split-vs-monolithic benchmark with a pipelined workload court.
 
 ## What is not implemented or proven
 
@@ -72,23 +92,79 @@ compositor yet.
   render, recover or shut down).
 - Against an **equivalent monolithic Wayland baseline** (real client + same
   authority/protocol/snapshot copy/composition/output, in-process presentation
-  with memory snapshots), the latest release run (software SHM headless only,
-  not GPU/DRM evidence) measured: direct 34.79 µs CPU/frame; monolithic
-  57.18 µs/frame (client 15.29 + server 41.89, p50 54.7); **split copy
-  78.38 µs/frame** (client 18.03 + authority+worker 60.35, p50 69.3,
-  **+37.1%**); **split mapped 96.05 µs/frame** (p50 88.3, **+68.0%**, negative
-  at this 76.8 KiB fixture); **split arena 65.31 µs/frame** (client 18.35 +
-  authority+worker 46.96, p50 58.2, **+14.2%**, `minflt=0`,
-  `ipc_fds=0`, `arena_allocations=5200`, `arena_retiring_slots=0`). Earlier
-  runs printed arena 64.66–65.81 (+9.8% to +14.2%) vs copy 78.84–78.96
-  (+34.1% to +36.9%) and mapped 93.20–94.84 (+58.3% to +64.6%). Arena
-  therefore reduced split-only overhead from **~35–37% to ~10–14%** on this
-  workload, but it **still misses the 5% provisional budget and the -20%
-  target**; mapped remains negative and copy stays the default. The remaining
-  arena gap is IPC round trip, worker process scheduling, composition and
-  output writes; all paths still copy 76,800 snapshot bytes per frame. The 5%
-  budget is recorded as **FAIL**; accelerated-path measurement is future work.
-  See `docs/evidence.md` and D12/D16/D17/D19/D20 in `docs/decisions.md`.
+  with memory snapshots), the newest release run (software SHM headless only,
+  not GPU/DRM evidence) measured: direct 19.53 µs CPU/frame; monolithic
+  43.22 µs/frame (client 15.02 + server 28.19, p50 41.2); **split copy
+  61.92 µs/frame** (client 17.80 + authority+worker 44.12, p50 52.9,
+  **+43.3%**); **split mapped 76.81 µs/frame** (p50 70.1, **+77.7%**, negative
+  at this 76.8 KiB fixture); **split arena 50.13 µs/frame** (client 18.03 +
+  authority+worker 32.11, p50 44.1, **+16.0%**, `minflt=0`, `ipc_fds=0`,
+  `arena_allocations=5200`, `arena_retiring_slots=0`). Damage-based
+  composition cut absolute CPU on every path (direct 34.79→19.53; monolithic
+  57.18→43.22; copy 78.38→61.92; mapped 96.05→76.81; arena 65.31→50.13), but
+  relative split overhead rose for copy/mapped because fixed IPC/process cost
+  dominates once composition is cheaper; arena remains ~14–16%. Arena still
+  misses the 5% provisional budget and the -20% target; mapped remains
+  negative and copy stays the default. All paths still copy 76,800 snapshot
+  bytes per frame. The 5% budget is recorded as **FAIL**; accelerated-path
+  measurement is future work. See `docs/evidence.md` and
+  D12/D16/D17/D19/D20/D21/D22 in `docs/decisions.md`.
+
+## Performance and workloads
+
+Newest release run (`bench-1798181558`, bounded 2-CPU software SHM headless
+lab, 1×160×120 fixture over 320×240; **not GPU/DRM evidence**):
+
+| Workload (newest release run) | Mode | Throughput | CPU µs/frame (client + server/authority+worker) | p50/p99 µs | Volume/nonvol ctx/frame |
+|---|---|---:|---|---:|---|
+| 2 clients ×4 buffers, 1000 frames/client, warm 8 | monolithic control | 42,121.5 fps | 33.60 (12.20 + 21.40) | 140.7/198.4 | 0.125/0.002 |
+| 2 clients ×4 buffers, 1000 frames/client, warm 8 | split arena | 67,270.0 fps (**1.60×**) | 37.20 (12.82 + 24.38) | 167.0/245.9 | 0.740/0.001 |
+| 1 client ×4 buffers, 2000 frames, warm 8 | monolithic control | 33,362.5 fps | 38.34 (12.31 + 26.03) | 93.0/130.1 | 0.250/0.002 |
+| 1 client ×4 buffers, 2000 frames, warm 8 | split arena | 62,505.4 fps (**1.87×**) | 41.76 (13.13 + 28.63) | 100.4/343.9 | 0.575/0.003 |
+| Occluded hidden bottom, 2 clients, 1500 frames, static opaque top | monolithic control | 68,492.4 fps | 25.30 (12.98 + 12.33) | 37.8/54.2 | 0.361/0.001 |
+| Occluded hidden bottom, 2 clients, 1500 frames, static opaque top | split arena | 63,025.7 fps (**0.92×**) | 28.26 (13.23 + 15.03) | 79.7/115.0 | 1.239/0.003 |
+| Static desktop idle, 400 ms | both | — | server/worker CPU 0 ns (0.0 µs/s) | — | 0/0 |
+
+- **Workload interpretation:** pipelined workloads show a 1.60–1.87×
+  throughput advantage from client/authority/worker parallelism on the 2-CPU
+  lab, with total split CPU/frame 8.9–11.7% higher and higher tail latency;
+  occluded hidden updates show no split throughput advantage (0.92×) and still
+  preserve output header `seq`/pixels with callbacks/releases exactly once,
+  connection IDs preserved and `arena_retiring_slots=0`; idle CPU is zero on
+  both paths; monolithic has no recovery. Concurrent recovery (split arena
+  only; monolithic `recovery=N/A`) ran 2 clients ×4 buffers with pre/post
+  56,540.3 / 33,807.5 fps, epoch 1→2, workers_spawned 1→2, detect→running
+  523 µs, kill→verified output 0.6 ms, accepted connections 2 (IDs 1,2),
+  stale/duplicates 0, retiring slots 0, final pixels oracle-verified.
+- **Composition microbenchmarks:** release, 20,000 ops: full compose 19.80
+  µs/op vs damage compose 5.66 (~71% cheaper, still short of the -80% research
+  target), write_frame 5.66, damage_plus_write 11.90 (P6 run: 19.58 / 5.94 /
+  5.56 / 11.63). Output publication is separately ~5.7 µs per visible frame.
+- **Backpressure:** saturation test (copy and arena), 80 attempts with
+  `MAX_IN_FLIGHT=64`, paused worker (`recv_pause`, stall 5 s, retire grace 3 s):
+  accepted 64, rejected 16, max in-flight 64, `workers_spawned` 2→2 with no
+  worker restart; copy FDs 12→75 peak→12 (worker 5→6→5), authority RSS
+  3,696→3,984 KiB, drain 2.0 ms; arena FDs 12/12/12 and 5/5/5, RSS
+  3,688→8,920 KiB, drain 1.7 ms, `arena_free_bytes=67,031,040`. Without the
+  outbound queue this scenario restarted the worker; the queue kept the epoch
+  intact. Lab finding: `net.unix.max_dgram_qlen=10` fills the receive queue
+  around the 11th authority send. Queue is FIFO ≤256 messages with owned
+  descriptors, bookkeeping only on actual send, drained each loop and via
+  `POLLOUT`, cleared on epoch failure/retire/cleanup; stall deadline unchanged.
+- **Isolated primitives:** release, 100,000 iterations (mean ns/op; not
+  end-to-end frame latency): `session_core_commit_running` 58.3,
+  `session_core_worker_presented_running` 47.9,
+  `ipc_encode_message_into_present` 22.7, `ipc_decode_message_present` 29.6,
+  `arena_slot_allocator_alloc` 36.5, `arena_slot_allocator_free` 37.7,
+  `damage_rect_union_clip` 23.0.
+- **Suite status:** `./lab/run test` passes 70 tests (34 unit + 8 bench + 1
+  faults + 8 hostile + 19 integration); `./lab/run faults` passes 101/101
+  seeded recoveries on both copy and arena (constant FDs, bounded RSS);
+  `./lab/run bench` passes 8 bench tests; fmt/clippy pass. The split CPU
+  budget is still **FAIL** (arena +16.0%, copy +43.3%, mapped +77.7% vs
+  monolithic). The **100,000-recovery court is NOT RUN** and a **shared-memory
+  IPC ring is NOT INTRODUCED**; copy remains the default transport and no
+  GPU/DRM/accelerated-path evidence is claimed.
 
 ## Lab usage
 
@@ -98,9 +174,9 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + integration + hostile + faults tests
+./lab/run test       # unit + integration + hostile + faults + bench tests (70)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
-./lab/run bench      # release five-path benchmark (incl. split arena)
+./lab/run bench      # release benchmark + microbenchmarks + workload court (8 tests)
 ./lab/run oom-court  # disposable 64 MiB cgroup OOM classification court
 ./lab/run reserve-selftest  # budget/headroom formula with mocked small hosts
 ./lab/run fmt        # cargo fmt --check
@@ -131,17 +207,17 @@ src/
   arena.rs               # authority-owned persistent snapshot arena
   ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing (reused buffers)
   output.rs              # headless frame file with torn-frame detection
-  backend/software.rs    # deterministic software composition
-  backend/worker.rs      # replaceable worker + controlled lab fault points
-  session/mod.rs         # authority event loop, supervision, snapshots
+  backend/software.rs    # software composition, damage/occlusion, full-frame oracle
+  backend/worker.rs      # replaceable worker, persistent composer, fault points
+  session/mod.rs         # authority event loop, supervision, snapshots, outbound queue
   session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 subset
   ctl.rs                 # private control socket client
 tests/
-  common/mod.rs          # real wayland-client fixture + session helpers
-  integration.rs         # recovery, boundary kills, stale/duplicate completions
+  common/mod.rs          # real wayland-client fixtures (incl. pipelined multi-buffer) + session helpers
+  integration.rs         # recovery, boundary kills, stale/duplicate completions, occlusion
   hostile.rs             # malformed SHM, truncation, lifecycle during recovery
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
-  bench.rs               # monolithic vs split benchmark
+  bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
 lab/                     # bounded Docker launcher, pins, package manifest
 docs/
   upstreams.md           # pinned sources, observed facts vs hypotheses

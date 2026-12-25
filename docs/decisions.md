@@ -676,3 +676,189 @@ integration or model is implemented.
   copy/arena tradeoff, a threat model requires kernel `F_SEAL_WRITE`
   protection, or dmabuf/lease ownership supersedes arena snapshots; keep the
   explicit retirement/shadow/quarantine invariant in any replacement.
+
+## D21 — Damage-based incremental composition with full-frame oracle, occlusion and row-copy fast path
+
+- **Decision:** `src/backend/software.rs` adds half-open `i64` `Rect` helpers
+  (`from_xywh` with saturating extent, `union`, `intersect`, `contains`,
+  `clip_to`, empty normalization), `layer_rect`, `opaque_layer_rect`,
+  `covered_by_opaque_layer`, and a persistent `FrameComposer { buffer,
+  initialized }`. `full()` delegates to the unchanged full-frame oracle
+  `compose_views_into`/`compose_views`; `damage()` falls back to `full()` when
+  history is invalidated, otherwise clears the background only inside the
+  clipped damage rect and recomposites all layers clipped to that rect. The
+  XRGB compositor path uses a row-copy fast path and forces the output alpha
+  byte to `0xFF`; ARGB blending is unchanged. Occlusion is a conservative
+  sufficient test: only a higher valid `Xrgb8888` layer with exact
+  `pixel_len()` pixels and a non-empty rect that fully contains the clipped
+  damage may cover it; ARGB and malformed layers are never assumed opaque.
+  `src/backend/worker.rs` keeps a persistent composer: `Present`/`PresentArena`
+  damage is `union(old layer rect, new layer rect)` clipped to the output; if
+  damage is empty or fully covered by a higher opaque layer, composition and
+  output write are skipped while layer state is still updated and completion
+  is still acknowledged. `Remove` damage-composes the old rect (or skips when
+  occluded) and always completes. `Hello`/`HelloArena` invalidate composition
+  history and force full recomposition, including an empty background. The
+  in-process monolithic control uses the same composer/damage/occlusion rules
+  and (as fixed in `aa95d77`) also skips output publication and frame-sequence
+  increment for fully occluded updates; the direct benchmark control renders
+  a full first frame then per-frame damage and verifies the final buffer equals
+  the full oracle. Output publication for every visible update remains
+  full-frame; there is no partial output write, no protocol change and no new
+  dependency. `copy` remains the default transport.
+- **Alternatives:** Recompute the whole output on every commit (rejected: full
+  composition is ~19.6–19.8 µs vs ~5.7–5.9 µs for damage on the 160×120 lab
+  fixture); per-surface retained layer buffers or tile lists (deferred: a
+  single damage rect covers the current scene model with less ownership
+  complexity; revisit when multi-surface composition dominates); trusting
+  pixel format/alpha metadata for occlusion (rejected: only the conservative
+  valid-opaque-XRGB rule is safe); a separate incremental compositor without a
+  full-frame reference (rejected: retain the independent full-frame oracle and
+  prove byte-identical frames across moves/resizes/removals/malformed layers);
+  skipping only the output write while still compositing occluded updates
+  (rejected: occluded updates need neither composition nor publication); GPU
+  or scanout damage tracking (future accelerated-worker work, not M0).
+- **Risk:** Composition history must be invalidated at every boundary where
+  the buffer no longer matches the scene: first frame, fresh worker
+  `Hello`/`HelloArena` on recovery, and any failed/invalidated composition
+  (`damage()` then falls back to `full()`). Damage must cover both the old and
+  new layer rectangles; an incorrect occlusion rule could skip a visible
+  update. The rule is therefore sufficient-only (exact pixel length, non-empty
+  opaque XRGB rect containing the clipped damage; ARGB never opaque). The XRGB
+  row-copy path must force alpha `0xFF` so incremental output stays
+  byte-identical to the oracle. Hidden/occluded updates still mutate layer
+  state and complete client callbacks/releases, but deliberately leave the
+  output header `seq` and pixels unchanged; readers cannot observe a new frame
+  for a hidden update. Recovery must not inherit old-worker history. Damage
+  composition is ~70–71% cheaper than full composition in the lab, still short
+  of the `-80%` research target; output publication (`write_frame`) costs a
+  separate ~5.6–5.7 µs per visible frame. Split CPU overhead still exceeds the
+  monolithic baseline (D12/D20/D22), and this is still software SHM headless
+  evidence only.
+- **Acceptance:** Five software unit tests: `rect_helpers_cover_union_intersect_clip_contains_empty`,
+  `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`,
+  `incremental_damage_matches_full_oracle_across_scene_sequence` (moves,
+  resizes, negative and out-of-bounds layers, malformed layers),
+  `xrgb_row_copy_forces_output_alpha_ff`, and
+  `removal_clears_background_only_inside_damage_rect`. Two integration tests
+  run on both `copy` and `arena`:
+  `occluded_update_preserves_output_and_completion_then_removal_reveals` and
+  `worker_recovery_full_recomposes_occluded_scene_then_incremental_damage`.
+  The monolithic and direct benchmark controls assert oracle parity; workload4
+  verifies hidden updates preserve the output header `seq`/pixels while
+  callbacks and releases occur exactly once, connection IDs are preserved and
+  `arena_retiring_slots=0`. Microbenchmarks (release, 20,000 ops; newest run
+  `bench-1798181558`): full_compose 19.80 µs, damage_compose 5.66 µs,
+  write_frame 5.66 µs, damage_plus_write 11.90 µs (P6 run `bench-1798180761`:
+  19.58 / 5.94 / 5.56 / 11.63 µs). Damage composition is ~70–71% cheaper than
+  full, **not** the `-80%` research target; output publication is separately
+  ~5.7 µs. The P6 release benchmark improved absolute CPU on every path (direct
+  34.79→19.55 µs in the P6 run; newest run 19.53; arena 65.31→50.72 P6,
+  50.13 newest) while relative split overhead rose for copy/mapped because
+  fixed IPC/process cost dominates once composition is cheaper (D22).
+- **Reverse if:** Per-tile/per-surface retained composition or an accelerated
+  GPU path gives a materially larger win while preserving oracle parity; the
+  occlusion rule ever skips a visible pixel; multi-output/scanout or partial
+  output publication changes the publication contract; or the worker moves to
+  GPU damage tracking. Keep a full-frame oracle and the conservative occlusion
+  rule in any replacement.
+
+## D22 — Pipelined workload court and bounded outbound backpressure queue
+
+- **Decision:** `tests/common/mod.rs` adds `PipelinedClient`, a real
+  non-reconnecting Wayland SHM client with `N` buffers over one memfd/pool,
+  per-buffer release tracking, per-buffer release dispatch, commit→callback
+  latency measurement, and writes only into released buffers; `SessionProc`
+  gains `launch_with_transport_timing`. `src/session/mod.rs` adds a bounded
+  FIFO authority→worker outbound queue (`worker_outbound: VecDeque<QueuedSend>`,
+  `MAX_OUTBOUND_WORKER_MESSAGES = 256`) for nonblocking `SOCK_SEQPACKET`
+  backpressure. The lab sysctl `net.unix.max_dgram_qlen=10` means a paused
+  worker's receive queue fills around the 11th authority send; previously
+  `WouldBlock` was treated as `FailureReason::Protocol`, killing/restarting
+  the epoch. Now `WouldBlock` leaves the message (and owned descriptors) at
+  the queue front and is never a worker failure; real send errors still fail
+  the epoch. Bookkeeping (`sent_epochs`, `worker.shadow` ops, IPC counters) is
+  applied only when the socket send actually succeeds (`note_worker_send`),
+  never while queued. The normal immediate path still sends borrowed fds
+  (no extra dup/clone per frame); a queued copy/mapped `Present`/`Hello`
+  clones descriptors to owned fds only when backpressure requires it. The
+  queue drains at the top and bottom of the authority loop and requests
+  `POLLOUT` whenever non-empty; it is cleared on epoch retirement/failure and
+  cleanup; capacity exhaustion records an error and rejects rather than
+  growing without bound. The worker stall/progress deadline is unchanged
+  (`worker_stall_ms` default 500 ms; worker send/recv would-block deadline 2 s).
+  `tests/bench.rs` adds the release workload court:
+  `workload2_multi_client_pipelined`, `workload3_high_frequency_animation`,
+  `workload4_occluded_hidden_updates`, `workload5_static_desktop_idle`,
+  `workload6_concurrent_recovery_and_rendering`,
+  `saturation_backpressure_bounds_and_worker_stability` (workload7), and
+  `workload8_nanosecond_primitives`; the existing serial
+  `monolithic_vs_split_worker_same_backend` test is kept. No shared-memory IPC
+  ring was introduced. The split throughput advantage measured here comes from
+  parallelism (client and authority/worker on the 2-CPU lab), not from a
+  shared-memory ring; split total CPU/frame is still higher than monolithic.
+- **Alternatives:** Treat nonblocking `WouldBlock` as a protocol failure (the
+  previous behavior; rejected: a legitimate stalled worker under receive-queue
+  backpressure restarted its epoch and lost work); block the authority on send
+  (rejected: stalls Wayland input, control and dispatch paths); unbounded
+  outbound queue/ring (rejected: unbounded memory/descriptor growth; bounded
+  256 messages fit the reachable obligations of `MAX_IN_FLIGHT=64` and
+  `MAX_LAYERS=16`); drop/coalesce queued protocol operations (rejected: loses
+  ordering and callback/completion obligations); shared-memory IPC ring
+  (deferred / **NOT INTRODUCED**: no evidence yet that it beats the current
+  IPC path, and the workload court attributes the split advantage to
+  parallelism); serial single-client benchmark only (rejected: misses
+  pipelining, occluded updates, static idle and concurrent recovery).
+- **Risk:** Queued messages own descriptors, so snapshot fds stay alive until
+  the message is actually sent or the epoch ends; every failure/retire/cleanup
+  path must clear the queue to avoid fd/RSS leaks. Bookkeeping must run only
+  on actual send, otherwise `sent_epochs`/shadow state could permit arena slot
+  retirement while a message is still unsent, and IPC counters would
+  over-count. FIFO ordering must preserve `Hello`/`Present`/`Remove` order,
+  and queue capacity exhaustion is currently an error/rejection rather than a
+  wait; the cap must remain above reachable per-epoch obligations. The lab
+  `max_dgram_qlen=10` is environment-specific but the queue handles both
+  small-queue and larger-queue hosts; a permanently paused worker still hits
+  the unchanged stall deadline. The workload advantage is measured on a
+  2-CPU bounded software lab only: split total CPU/frame is ~8.9–11.7% higher
+  (newest run; prior run ~8.0–9.2%), tail latency and RSS/fds are higher,
+  occluded-hidden throughput shows no split advantage (0.92× newest; 0.97×
+  prior), idle CPU is zero on both paths, and the monolithic control has no
+  recovery. No GPU/DRM/KMS or physical-presentation claim is made.
+- **Acceptance:** `saturation_backpressure_bounds_and_worker_stability` runs
+  copy and arena with 80 attempts (`> MAX_IN_FLIGHT=64`), `recv_pause`,
+  `stall_ms=5000`, `retire_ms=3000`, 4 buffers: accepted 64, rejected 16,
+  max in-flight observed 64, `workers_spawned` 2→2 (`worker_restarted=0`),
+  copy authority FDs 12→75 peak→12 and worker 5→6→5, authority RSS
+  3,696→3,984→3,984 KiB, drain 2.0 ms; arena FDs 12/12/12 and 5/5/5, RSS
+  3,688→8,920→8,920 KiB, drain 1.7 ms, `arena_free_bytes=67,031,040`; final
+  output verified. Without the queue this scenario restarted the worker; with
+  the queue the epoch stayed intact. Workload2/3 (pipelined): split arena
+  throughput 1.60× / 1.87× monolithic with total CPU/frame 37.20 vs 33.60 µs
+  and 41.76 vs 38.34 µs (newest release run); workload4 (occluded hidden):
+  0.92× throughput, hidden output unchanged, callbacks/releases exactly once,
+  IDs preserved, `arena_retiring_slots=0`; workload5 (400 ms static idle):
+  server/worker CPU 0 ns and 0 context switches on both paths; workload6
+  (concurrent recovery, split arena only): pre/post 56,540.3 / 33,807.5 fps,
+  epoch 1→2, `workers_spawned` 1→2, detect→running 523 µs, kill→verified
+  output 0.6 ms, accepted connections 2 with IDs 1,2, stale/duplicates 0;
+  workload8 (release, 100,000 isolated iterations, mean/p50/p99 ns):
+  session_core_commit_running 58.3/60/71,
+  session_core_worker_presented_running 47.9/50/61,
+  ipc_encode_message_into_present 22.7/20/40,
+  ipc_decode_message_present 29.6/30/31, arena_slot_allocator_alloc
+  36.5/40/41, arena_slot_allocator_free 37.7/40/50,
+  damage_rect_union_clip 23.0/20/31. These are isolated metadata/allocator
+  primitives, not end-to-end frame latency. `./lab/run test` passes 70 tests
+  (34 unit + 8 bench + 1 faults + 8 hostile + 19 integration); `faults` passes
+  101/101 on copy and arena; `bench` passes 8 tests. The research targets
+  remain open: damage composition ~70% cheaper vs `-80%`; metadata primitives
+  22–60 ns; **100,000-recovery court still NOT RUN**; shared-memory ring
+  **NOT INTRODUCED**; split CPU still higher than monolithic.
+- **Reverse if:** The outbound queue or its owned descriptors become a
+  memory/fd or latency problem under more clients, outputs or multi-worker
+  scheduling; a shared-memory IPC ring/byte budget becomes justified by
+  measurements; or real/accelerated hardware reverses the split CPU/throughput
+  tradeoff. Keep the `WouldBlock`-is-not-a-failure distinction, bookkeeping
+  only on actual send, FIFO ordering, epoch-boundary clearing and the unchanged
+  stall deadline in any replacement.

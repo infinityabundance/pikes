@@ -9,8 +9,8 @@ claim is made.
 
 | Process | Owns | Does not own |
 |---|---|---|
-| Session authority (`pikes session`) | Wayland display + listener, accepted connections and protocol objects, xdg configure serials and acks, committed scene metadata, snapshot resources (sealed memfds and/or slots in the persistent snapshot arena), outstanding presentation uses, frame callback objects, worker epochs/supervision, per-epoch output establishment and published-generation symlink (`headless-0.frame` → current epoch file), reusable send/recv IPC buffers, private `ctl.sock` | Pixel composition, worker output writes (each worker writes only its inherited per-epoch fd) |
-| Presentation worker (`pikes worker`) | Imported snapshot descriptors (sealed read-only; mapped or read into reusable buffer) or a read-only mapping of the authority arena (mapped once), composition into a reusable frame buffer, writes only its authority-created epoch output descriptor, completion reports for its epoch, reusable send/recv IPC buffers | Client connections, protocol objects, resource release decisions, epochs, output publication |
+| Session authority (`pikes session`) | Wayland display + listener, accepted connections and protocol objects, xdg configure serials and acks, committed scene metadata, snapshot resources (sealed memfds and/or slots in the persistent snapshot arena), outstanding presentation uses, frame callback objects, worker epochs/supervision, per-epoch output establishment and published-generation symlink (`headless-0.frame` → current epoch file), reusable send/recv IPC buffers, bounded outbound worker queue with owned descriptors, private `ctl.sock` | Pixel composition, worker output writes (each worker writes only its inherited per-epoch fd) |
+| Presentation worker (`pikes worker`) | Imported snapshot descriptors (sealed read-only; mapped or read into reusable buffer) or a read-only mapping of the authority arena (mapped once), composition into a persistent reusable frame buffer with incremental damage/occlusion and full-frame oracle fallback, writes only its authority-created epoch output descriptor for visible updates, completion reports for its epoch, reusable send/recv IPC buffers | Client connections, protocol objects, resource release decisions, epochs, output publication |
 | Test/client process | Its own Wayland connection, SHM pool/buffers, callbacks, connection lifetime | Session state |
 
 - The authority is the single writer of session state. The core reducer
@@ -118,7 +118,9 @@ claim is made.
 - **Arena slot retirement and quarantine:** a published slot is immutable
   until explicitly retired. Each `SnapshotEntry` records
   `sent_epochs: BTreeSet<u64>` — every worker epoch to which a message
-  referencing the slot was successfully sent (not just the last publication).
+  referencing the slot was actually sent on the socket (not just the last
+  publication; messages still queued for backpressure do not record an epoch
+  until the send succeeds).
   Releasing a published arena snapshot records
   `ArenaRetire { offset, alloc_len, reader_epochs }`. A slot is reusable only
   when every reader epoch is either (a) the current epoch and the authority's
@@ -145,9 +147,13 @@ claim is made.
   its fd dropped) only when no scene layer and no in-flight use references it.
   This includes replacement of a surface layer by a newer commit, surface
   removal, disconnect, rejected commits (never inserted), and retirement of
-  an in-flight use after worker failure/restoration. The worker therefore
-  never receives a descriptor for storage the authority is about to release,
-  and the authority never reads client storage to reconstruct old state.
+  an in-flight use after worker failure/restoration. A descriptor queued for
+  backpressure (owned by the bounded outbound queue) remains owned until the
+  message is actually sent or the queue is cleared at epoch end; queued
+  messages do not advance `sent_epochs` or arena retirement state. The worker
+  therefore never receives a descriptor for storage the authority is about to
+  release, and the authority never reads client storage to reconstruct old
+  state.
 - On worker failure, the scene's snapshots are retained for restoration;
   in-flight-only snapshots are released if unreferenced. A replacement worker
   receives a `Hello` containing metadata for the current scene and one fd per
@@ -213,12 +219,15 @@ invariant is claimed yet).
   `Hello { epoch, seq, layers }` with one sealed fd per scene layer (or
   `HelloArena { epoch, seq, layers }` with `(offset, len)` per layer and zero
   fds); the worker imports each snapshot or borrows the arena slice (validating
-  length/bounds), composes, writes the output frame for the new epoch, and
-  sends `Presented { epoch, seq }` for the restore sequence. The core records
-  `Restoration { seq, watermark }`; the core moves to `Running` only on that
-  restore completion, completing callbacks only up to the watermark and
-  presenting/reconciling intervening commits and removals afterwards (§2). The
-  `restore_pause` worker fault pauses deterministically at restore completion.
+  length/bounds), **invalidates composition history and performs a full
+  recomposition (including an empty background)**, writes the output frame for
+  the new epoch, and sends `Presented { epoch, seq }` for the restore
+  sequence. Incremental damage/occlusion applies only after this full
+  restoration frame. The core records `Restoration { seq, watermark }`; the
+  core moves to `Running` only on that restore completion, completing
+  callbacks only up to the watermark and presenting/reconciling intervening
+  commits and removals afterwards (§2, §7). The `restore_pause` worker fault
+  pauses deterministically at restore completion.
 - **Recovery completion evidence:** tests require a *verified output frame*:
   exact expected pixels, output header `epoch >= new epoch`, `pid == current
   worker pid`, exact header epoch equality at the restore point, plus the
@@ -270,13 +279,34 @@ invariant is claimed yet).
   of `ARENA_PAGE = 4096`, `offset + len` must not overflow and must be ≤
   `MAX_ARENA_BYTES` (64 MiB). Arena messages must carry exactly zero
   descriptors; any passed descriptor is rejected and closed.
+- **Bounded outbound queue and backpressure (new in `aa95d77`):**
+  authority→worker sends are nonblocking. On `WouldBlock` the message and its
+  owned descriptors are appended to a FIFO bounded by
+  `MAX_OUTBOUND_WORKER_MESSAGES = 256`; `WouldBlock` is backpressure, never a
+  protocol failure, and does not restart the epoch. Bookkeeping (`sent_epochs`,
+  `worker.shadow` ops, `ipc_messages`/`ipc_fds_passed`) is applied only when
+  the socket send actually succeeds. The normal immediate path still uses
+  borrowed fds with no extra dup/clone per frame; only a queued copy/mapped
+  `Present`/`Hello` clones descriptors to owned fds. The authority drains the
+  queue at the top and bottom of its event loop and polls `POLLOUT` whenever
+  the queue is non-empty; the queue is cleared on epoch retirement/failure and
+  cleanup; capacity exhaustion records an error and rejects rather than
+  growing without bound. Real send errors (other than `WouldBlock`) still fail
+  the epoch as protocol failures. The worker stall/progress deadline is
+  unchanged (`worker_stall_ms` default 500 ms), and the worker send/recv
+  would-block deadline remains 2 s. The lab sysctl
+  `net.unix.max_dgram_qlen=10` fills a paused worker's receive queue around
+  the 11th authority send; the queue keeps the epoch alive until the worker
+  resumes or the stall deadline fires.
 - The authority sends `Present`/`Remove`/`Hello` with bounded sequence
   numbers; worker send/receive loops have a 2-second deadline on would-block
   send/receive stalls and exit with an error (which triggers worker failure
-  handling), so a wedged worker cannot indefinitely backpressure the
-  authority's input/control/Wayland paths. A worker that violates the IPC
-  contract is treated as a failed worker for its epoch; descriptors are closed
-  with the socket.
+  handling). A permanently paused worker is bounded by the authority's
+  unchanged stall/progress deadline, so a wedged worker cannot indefinitely
+  backpressure the authority's input/control/Wayland paths. A worker that
+  violates the IPC contract is treated as a failed worker for its epoch;
+  descriptors are closed with the socket (or with the cleared outbound queue
+  at epoch end).
 - `ipc_messages`/`ipc_fds_passed` in status count authority→worker sends and
   fds passed. One healthy frame with one layer transfers: `Present` (+1 fd)
   and receives `Presented` (0 fds).
@@ -349,7 +379,39 @@ invariant is claimed yet).
   then surface), clipping to output; XRGB copies RGB and sets alpha 255; ARGB
   with alpha 0 skips, alpha 255 copies, otherwise premultiplied blend
   `src + dst*(255-a)/255` rounded with `+127`. Malformed layer buffers
-  (wrong length/zero dims) are ignored.
+  (wrong length/zero dims) are ignored. The worker and benchmark-only
+  in-process control keep a persistent `FrameComposer` buffer. The full-frame
+  path (`full()`) delegates to the unchanged oracle
+  `compose_views_into`/`compose_views`. The incremental path (`damage()`)
+  clips the damage rect to the output, clears background only inside that
+  rect, then composites all layers clipped to the rect; opaque XRGB rows use a
+  row-copy fast path that forces the output alpha byte to `0xFF`. Damage is the
+  union of the old and new layer rectangles clipped to the output on
+  `Present`/`PresentArena`, and the old rectangle on `Remove`.
+- **Damage, occlusion and output publication semantics:** an update with empty
+  damage, or whose clipped damage is fully covered by a higher valid opaque
+  `Xrgb8888` layer (exact pixel length, non-empty rect containing the damaged
+  rect; ARGB and malformed layers are never assumed opaque), skips composition
+  **and** output write. It still updates the worker's layer map and still
+  sends `Presented` completion, and the authority still completes the client's
+  callback and releases the buffer normally (callbacks/releases occur exactly
+  once; connection IDs and layer state are preserved). The published output
+  header `seq` and pixels remain unchanged for a fully occluded update, so
+  readers continue to observe the previous frame; there is no phantom frame.
+  `Remove` always sends completion, and only writes when the removal rect is
+  visible. Output publication remains full-frame for every visible update; no
+  partial output publication exists.
+- **Full recomposition boundaries:** the first frame, `Hello`, `HelloArena`
+  (new worker/epoch recovery), and any uninitialized or invalidated composer
+  force a full recomposition including the empty background; `damage()` also
+  falls back to `full()` when history is invalidated. Incremental composition
+  applies only after a valid full frame in the same worker epoch.
+- **Monolithic/direct parity:** the benchmark-only monolithic control uses the
+  same `FrameComposer`, damage union/clipping and occlusion rule, and skips
+  output publication and frame-sequence increment for fully occluded updates
+  (fixed in `aa95d77` to match the worker). The direct benchmark control
+  renders a full first frame then per-frame damage and asserts the final
+  incremental buffer equals the full-frame oracle.
 
 ## 8. Memory/resource bounds (current actual limits)
 
@@ -364,6 +426,8 @@ invariant is claimed yet).
 | Pending callbacks | ≤ 128 | core reduce |
 | IPC payload | ≤ 64 KiB; ≤ 17 fds; header 64 bytes | ipc encode/decode |
 | Reusable IPC buffers | one send + one receive buffer per process (plus one retired-drain receive buffer on the authority), each bounded ≤ 64 KiB | authority/worker IPC loops |
+| Authority outbound worker queue | FIFO, ≤ `MAX_OUTBOUND_WORKER_MESSAGES = 256` messages, owned descriptors held until sent or epoch cleanup; capacity exhaustion rejects with an error; never treated as backpressure failure | session `enqueue_worker_message` / `drain_worker_outbound` |
+| Persistent composition buffer | one 320×240×4 = 307,200 B frame buffer per worker (and per in-process benchmark control) | `FrameComposer` |
 | Snapshot arena capacity | page-rounded `snapshot_budget_bytes`, capped at `MAX_ARENA_BYTES = 64 MiB`; fixed, non-growing | `arena_capacity` / `AuthorityArena::create` |
 | Arena slot | page-rounded snapshot bytes (fixture 76,800 B → 77,824 B slot), page-aligned offset, within arena; allocation failure rejects commit | allocator + IPC `validate_arena_slice` |
 | Arena seals | `F_SEAL_SHRINK` + `F_SEAL_GROW` only; `F_SEAL_WRITE` intentionally omitted; published-slot immutability enforced by explicit retirement/shadow/quarantine | `src/arena.rs` + session retirement and shadow state |
@@ -371,15 +435,17 @@ invariant is claimed yet).
 | Worker stall deadline | 500 ms default (`--worker-stall-ms`) | authority timers |
 | Retired stalled worker grace | 3000 ms default (`--worker-retire-grace-ms`) | authority timers |
 | Worker send/recv would-block deadline | 2 s | worker IPC helpers |
-| Worker queue/ring 4 MiB / 256 msgs | **NOT IMPLEMENTED as a ring**; bounded indirectly by above counters and synchronous per-message sends | — |
+| Worker queue/ring 4 MiB / 256 msgs | **NOT IMPLEMENTED as a shared-memory ring**; authority→worker backpressure is now a bounded 256-message owned-descriptor FIFO, while worker receive/SHM copy stays bounded indirectly by the counters above and the unchanged stall deadline | — |
 
 Remaining gap: the aggregate snapshot byte budget is enforced conservatively
-at commit time, but there is still no IPC ring byte budget; synchronous SHM
-snapshot copying happens inside Wayland dispatch within the per-surface and
-aggregate budgets. The arena path removes per-frame memfd creation, sealing,
-fd transfer and remapping, but its published-slot immutability depends on the
-explicit retirement/shadow/quarantine state machine rather than
-`F_SEAL_WRITE`.
+at commit time, and there is still no shared-memory IPC ring or IPC ring byte
+budget. The authority→worker outbound FIFO (256 messages, owned descriptors)
+bounds backpressure without blocking input or failing the epoch, but it does
+not replace a ring. Synchronous SHM snapshot copying happens inside Wayland
+dispatch within the per-surface and aggregate budgets. The arena path removes
+per-frame memfd creation, sealing, fd transfer and remapping, but its
+published-slot immutability depends on the explicit
+retirement/shadow/quarantine state machine rather than `F_SEAL_WRITE`.
 Stress measurements are still required before increasing protocol scope.
 
 ## 8.1 Benchmark-only in-process presenter (not a session mode)
@@ -390,17 +456,20 @@ Stress measurements are still required before increasing protocol scope.
 keeps the same authority protocol handlers, snapshot validation/copy,
 aggregate budget, scene/reducer, callbacks and output writer, but stores
 snapshots in memory (`SnapshotStorage::Memory`), composes from them directly
-into a reusable frame buffer (`compose_views_into`) and never spawns a worker,
-creates memfds or passes fds. The benchmark exercises five release paths:
-direct loop, equivalent monolithic Wayland baseline, split `copy`, split
-`mapped` (ablation), and split `arena`. Transports are selectable with
-`--snapshot-transport copy|mapped|arena` (worker `--import-transport` and
-`--arena-fd`): `copy` (default; copy rows to a Vec, write the memfd, worker
-reads into a reusable Vec), `mapped` (direct mapped memfd copy plus read-only
-worker mappings), and `arena` (persistent authority arena, one copy into a
-page-aligned slot, worker mapped once, `(offset, len)` slices, zero per-frame
-memfd/mapping/fd). Mapped is measured slower at the 76.8 KiB fixture; copy
-remains the default. Benchmark assertions require arena
+into a persistent `FrameComposer` buffer with the same damage/occlusion rules
+as the worker (including skipping output publication and frame-sequence
+increment for fully occluded updates, matching `aa95d77`), and never spawns a
+worker, creates memfds or passes fds. The benchmark exercises five release
+paths: direct loop, equivalent monolithic Wayland baseline, split `copy`,
+split `mapped` (ablation), and split `arena`; the direct control uses a full
+first frame then per-frame damage and asserts oracle equality. Transports are
+selectable with `--snapshot-transport copy|mapped|arena` (worker
+`--import-transport` and `--arena-fd`): `copy` (default; copy rows to a Vec,
+write the memfd, worker reads into a reusable Vec), `mapped` (direct mapped
+memfd copy plus read-only worker mappings), and `arena` (persistent authority
+arena, one copy into a page-aligned slot, worker mapped once, `(offset, len)`
+slices, zero per-frame memfd/mapping/fd). Mapped is measured slower at the
+76.8 KiB fixture; copy remains the default. Benchmark assertions require arena
 `arena_allocations = WARMUP+FRAMES = 5200`, `ipc_fds=0` and
 `arena_retiring_slots=0`.
 Status reports `presenter=in-process` (normal sessions report
@@ -452,10 +521,11 @@ advertised as a supported session or recovery mode.
 
 | Suite | Proves | Does not prove |
 |---|---|---|
-| `src` unit tests (29) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit test `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose determinism/blend | Coverage-guided fuzzing, real protocol connections |
-| `tests/integration.rs` (17) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap) | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
+| `src` unit tests (34) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit test `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect` | Coverage-guided fuzzing, real protocol connections |
+| `tests/integration.rs` (19) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap); occluded update preserves output and completion then removal reveals (copy and arena); worker recovery full-recomposes occluded scene then incremental damage (copy and arena) | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds and `arena_retiring_slots=0` | All interleavings, physical presentation, GPU fences |
-| `tests/bench.rs` (1) | Five-path release benchmark: direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty |
+| `tests/bench.rs` (8) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty, end-to-end latency from isolated primitives |
+| **Total `./lab/run test`** | **70 tests** = 34 unit + 8 bench + 1 faults + 8 hostile + 19 integration | — |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
