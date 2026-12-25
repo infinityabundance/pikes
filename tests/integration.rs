@@ -3,7 +3,7 @@ mod common;
 use std::fs;
 use std::time::Duration;
 
-use common::{FixtureClient, SessionProc};
+use common::{expected_output, FixtureClient, SessionProc};
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
@@ -313,5 +313,74 @@ fn repeated_worker_crashes_degrade_and_stop_spawning() {
     assert_eq!(status2["phase"], "degraded");
     assert_eq!(status2["restarts"], restarts);
     assert_eq!(status2["worker_pid"], "0");
+    sess.quit();
+}
+
+/// A stalled worker is retired alive while its replacement starts. When the
+/// retired worker resumes it must only write its own epoch generation; the
+/// authority-published headless output must remain the replacement's frame.
+#[test]
+fn retired_worker_cannot_corrupt_published_output() {
+    let mut sess = SessionProc::launch(150, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+
+    let epoch0 = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output(epoch0 + 1, 1, T);
+
+    let seq_b = client.begin_frame(2).expect("begin frame 2");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists());
+
+    // The authority's progress deadline retires the paused worker alive and
+    // starts the replacement, which publishes a new epoch generation.
+    sess.wait_epoch_running(epoch0 + 2, T);
+    sess.wait_output(epoch0 + 2, 2, T);
+    let replacement_pid = sess.worker_pid();
+    assert!(replacement_pid > 0);
+    let stale_before = sess.val_u64("stale_rejected");
+
+    // Let the retired old worker finish its work: it imports, renders and
+    // writes frame 2 for the old epoch, then reports a stale completion.
+    release_from_marker(&marker);
+    sess.wait_status(
+        |s| s["stale_rejected"].parse::<u64>().unwrap_or(0) > stale_before,
+        T,
+        "stale completion from retired worker rejected",
+    );
+
+    // The published output must stay on the replacement generation.
+    let expected = expected_output(2);
+    for _ in 0..200 {
+        let (hdr, pixels) = sess.read_output().expect("published output readable");
+        assert!(
+            hdr.epoch >= epoch0 + 2,
+            "retired worker wrote published output: {hdr:?}"
+        );
+        assert_eq!(hdr.pid, replacement_pid);
+        assert_eq!(pixels, expected);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    client
+        .wait_callback(seq_b, T)
+        .expect("callback for frame 2 after restore");
+    assert_eq!(client.callback_count(seq_b), 1);
+    client.wait_released(seq_b + 1, T).expect("frame 2 release");
+
+    client
+        .commit_frame(3, T)
+        .expect("frame 3 after stale resume");
+    sess.wait_output(epoch0 + 2, 3, T);
+    let st = sess.status();
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connections"], "1");
+    assert_eq!(st["output_epoch"], (epoch0 + 2).to_string());
+    assert!(st["stale_rejected"].parse::<u64>().unwrap() >= 1);
     sess.quit();
 }

@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -234,6 +234,8 @@ pub struct SessionState {
     pub display_handle: DisplayHandle,
     runtime_dir: PathBuf,
     output_path: PathBuf,
+    epoch_output_path: PathBuf,
+    output_epoch: u64,
     output_file: File,
     config: SessionConfig,
     snapshots: BTreeMap<SnapshotId, SnapshotEntry>,
@@ -363,7 +365,11 @@ impl SessionState {
                     }
                 }
                 Effect::InvalidateOutput { epoch } => {
-                    if let Err(e) =
+                    if self.output_epoch != epoch.0 {
+                        if let Err(e) = self.rotate_epoch_output(epoch.0) {
+                            self.set_last_error(format!("output rotate: {e}"));
+                        }
+                    } else if let Err(e) =
                         invalidate_output(&self.output_file, epoch.0, OUTPUT_WIDTH, OUTPUT_HEIGHT)
                     {
                         self.set_last_error(format!("output invalidate: {e}"));
@@ -515,6 +521,22 @@ impl SessionState {
         }
     }
 
+    fn rotate_epoch_output(&mut self, epoch: u64) -> Result<(), String> {
+        let new_path = epoch_output_path(&self.runtime_dir, epoch);
+        let file = create_output_file(&new_path, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+            .map_err(|e| format!("create epoch output: {e}"))?;
+        invalidate_output(&file, epoch, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+            .map_err(|e| format!("invalidate epoch output: {e}"))?;
+        publish_output_symlink(&self.runtime_dir, &self.output_path, &new_path, epoch)?;
+        let old_path = std::mem::replace(&mut self.epoch_output_path, new_path);
+        self.output_file = file;
+        self.output_epoch = epoch;
+        if old_path != self.epoch_output_path {
+            let _ = fs::remove_file(&old_path);
+        }
+        Ok(())
+    }
+
     fn spawn_worker(&mut self, epoch: WorkerEpoch) -> Result<(), String> {
         if epoch != self.core.epoch {
             return Ok(());
@@ -532,6 +554,16 @@ impl SessionState {
         .map_err(|e| format!("socketpair: {e}"))?;
         fcntl_setfd(&child_fd, FdFlags::empty()).map_err(|e| format!("clearing cloexec: {e}"))?;
         let child_raw = child_fd.as_raw_fd();
+        // Each worker epoch receives its own authority-created output file
+        // descriptor. The authority owns publication (the headless-0.frame
+        // symlink); a retired worker can only write its own generation file.
+        let child_output = self
+            .output_file
+            .try_clone()
+            .map_err(|e| format!("clone epoch output fd: {e}"))?;
+        fcntl_setfd(&child_output, FdFlags::empty())
+            .map_err(|e| format!("clearing epoch output cloexec: {e}"))?;
+        let child_output_raw = child_output.as_raw_fd();
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
 
         let fault = self
@@ -553,8 +585,8 @@ impl SessionState {
             .arg(child_raw.to_string())
             .arg("--epoch")
             .arg(epoch.0.to_string())
-            .arg("--output")
-            .arg(&self.output_path);
+            .arg("--output-fd")
+            .arg(child_output_raw.to_string());
         if let Some(name) = &fault {
             cmd.arg("--fault").arg(name);
             if let Some(marker) = &marker {
@@ -566,8 +598,9 @@ impl SessionState {
             .stderr(Stdio::inherit());
 
         let child = cmd.spawn().map_err(|e| format!("spawn worker: {e}"))?;
-        // Parent's copy of the child end is no longer needed.
+        // Parent's copies of the inherited child descriptors are no longer needed.
         drop(child_fd);
+        drop(child_output);
         self.worker.worker_pid = Some(child.id());
         self.worker.child = Some(child);
         self.worker.ipc = Some(parent_fd);
@@ -1307,6 +1340,7 @@ impl SessionState {
             self.live_snapshot_bytes()
         ));
         out.push_str(&format!("output_path={}\n", self.output_path.display()));
+        out.push_str(&format!("output_epoch={}\n", self.output_epoch));
         out.push_str(&format!(
             "fault_armed={}\n",
             self.worker.pending_fault.as_deref().unwrap_or("-")
@@ -1395,6 +1429,30 @@ impl SessionState {
     }
 }
 
+fn epoch_output_path(runtime_dir: &Path, epoch: u64) -> PathBuf {
+    runtime_dir.join(format!("headless-0.epoch-{epoch}.frame"))
+}
+
+/// Atomically make `link_path` point at the current epoch's output file.
+fn publish_output_symlink(
+    runtime_dir: &Path,
+    link_path: &Path,
+    target: &Path,
+    epoch: u64,
+) -> Result<(), String> {
+    let Some(name) = target.file_name() else {
+        return Err("epoch output path has no file name".to_string());
+    };
+    let tmp = runtime_dir.join(format!(".headless-link-{}-{}", epoch, std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(name, &tmp).map_err(|e| format!("output symlink: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, link_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("publish output link: {e}"));
+    }
+    Ok(())
+}
+
 fn kill_and_reap(mut worker: RetiredWorker) {
     if let Some(mut child) = worker.child.take() {
         let _ = child.kill();
@@ -1418,8 +1476,23 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         .map_err(|e| format!("chmod runtime dir: {e}"))?;
 
     let output_path = config.runtime_dir.join("headless-0.frame");
-    let output_file = create_output_file(&output_path, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    let initial_output_epoch = 1u64;
+    let epoch_path = epoch_output_path(&config.runtime_dir, initial_output_epoch);
+    let output_file = create_output_file(&epoch_path, OUTPUT_WIDTH, OUTPUT_HEIGHT)
         .map_err(|e| format!("create output: {e}"))?;
+    invalidate_output(
+        &output_file,
+        initial_output_epoch,
+        OUTPUT_WIDTH,
+        OUTPUT_HEIGHT,
+    )
+    .map_err(|e| format!("initialize output epoch: {e}"))?;
+    publish_output_symlink(
+        &config.runtime_dir,
+        &output_path,
+        &epoch_path,
+        initial_output_epoch,
+    )?;
 
     let wayland_path = config.runtime_dir.join(&config.socket_name);
     let _ = fs::remove_file(&wayland_path);
@@ -1472,6 +1545,8 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         display_handle: dh,
         runtime_dir: config.runtime_dir.clone(),
         output_path: output_path.clone(),
+        epoch_output_path: epoch_path,
+        output_epoch: initial_output_epoch,
         output_file,
         config: config.clone(),
         snapshots: BTreeMap::new(),

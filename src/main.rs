@@ -7,7 +7,7 @@ use pikes::session::{run_session, SessionConfig};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--worker-fault NAME] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output PATH [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--worker-fault NAME] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -116,7 +116,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
 fn run_worker_command(args: &[String]) -> Result<(), String> {
     let mut ipc_fd: Option<i32> = None;
     let mut epoch: Option<u64> = None;
-    let mut output: Option<PathBuf> = None;
+    let mut output_fd: Option<i32> = None;
     let mut fault: Option<String> = None;
     let mut fault_marker: Option<PathBuf> = None;
     let mut i = 0;
@@ -136,7 +136,13 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --epoch".to_string())?,
                 )
             }
-            "--output" => output = Some(PathBuf::from(take_value(args, &mut i, "--output")?)),
+            "--output-fd" => {
+                output_fd = Some(
+                    take_value(args, &mut i, "--output-fd")?
+                        .parse()
+                        .map_err(|_| "invalid --output-fd".to_string())?,
+                )
+            }
             "--fault" => fault = Some(take_value(args, &mut i, "--fault")?),
             "--fault-marker" => {
                 fault_marker = Some(PathBuf::from(take_value(args, &mut i, "--fault-marker")?))
@@ -148,7 +154,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     let options = WorkerOptions {
         ipc_fd: ipc_fd.ok_or_else(|| "--ipc-fd required".to_string())?,
         epoch: epoch.ok_or_else(|| "--epoch required".to_string())?,
-        output_path: output.ok_or_else(|| "--output required".to_string())?,
+        output_fd: output_fd.ok_or_else(|| "--output-fd required".to_string())?,
         fault,
         fault_marker,
     };

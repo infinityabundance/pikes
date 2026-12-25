@@ -43,7 +43,8 @@ pub const FAULT_NAMES: &[&str] = &[
 pub struct WorkerOptions {
     pub ipc_fd: RawFd,
     pub epoch: u64,
-    pub output_path: PathBuf,
+    /// Authority-created, epoch-specific output file descriptor (inherited).
+    pub output_fd: RawFd,
     pub fault: Option<String>,
     pub fault_marker: Option<PathBuf>,
 }
@@ -392,14 +393,10 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
         // Crash-loop fixture: exit before becoming ready.
         return Ok(());
     }
-    // SAFETY: `ipc_fd` is a valid, open socketpair descriptor inherited from
-    // the authority process; ownership is transferred to this process once.
+    // SAFETY: both descriptors are open, inherited from the authority for
+    // this epoch and this process only; ownership is transferred here once.
     let ipc = unsafe { OwnedFd::from_raw_fd(opts.ipc_fd) };
-    let output = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&opts.output_path)
-        .map_err(|e| format!("open output: {e}"))?;
+    let output = File::from(unsafe { OwnedFd::from_raw_fd(opts.output_fd) });
     let mut worker = Worker {
         epoch: opts.epoch,
         ipc,
