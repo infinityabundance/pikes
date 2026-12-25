@@ -17,22 +17,25 @@ lab's pinned Cargo cache (`lab/.state/cargo/registry/src/...`).
 |---|---|---|
 | Base image | `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334` | `lab/manifest.env`, `lab/image.lock` |
 | Arch package snapshot | `2026/12/20` | `lab/image.lock` |
-| Lab image (current, M2 Step 0; unchanged for step (a)) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2`, id `sha256:20019923c17bb29e4c5e81312464ab11b9bdaff4c3659698e9ff1cff205dddf6` | `lab/image.lock`; `./lab/run doctor` PASS; supersedes the historical `pikes-lab-omarchy:4.6.3-arch2026-12-20` (`sha256:4326102d33bd93cff3452c8692d4c0e15bc91d7b9e279d308b6406fe220fbf9f`) |
-| Package manifest (current, M2 Step 0) | 190 packages, sha256 `a1b3ff37cfae18c812b1fea39a90e7a6562a476a8e293d1f2cfa46a635b959de`; **no python**, no `llvm-lit` | `lab/image-packages.lock`; the historical 168-package manifest sha256 `7bd97da8792c34ad666a76e0097cbcc2e89fdf8a5d33a9efe6e94d2f12f68c4c` is superseded |
+| Lab image (current, M2-drm guest lab) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-drm`, id `sha256:2091d47ba2ff8a729145baad422e417593a34fa7729381a7ebf5710f883d6441` | `lab/image.lock`; `./lab/run doctor` PASS; supersedes the historical M2 Step 0 `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2` (`sha256:20019923c17bb29e4c5e81312464ab11b9bdaff4c3659698e9ff1cff205dddf6`) and `pikes-lab-omarchy:4.6.3-arch2026-12-20` (`sha256:4326102d33bd93cff3452c8692d4c0e15bc91d7b9e279d308b6406fe220fbf9f`) |
+| Package manifest (current, M2-drm) | 223 packages, sha256 `b56d0248c590beffeab73aa1f5ea4b40143e46d5c7c17b1fc4ff1fc85d16d38c`; **no python**, no `llvm-lit`; adds QEMU `11.1.4-1` | `lab/image-packages.lock`; the historical M2 Step 0 190-package manifest sha256 `a1b3ff37cfae18c812b1fea39a90e7a6562a476a8e293d1f2cfa46a635b959de` and 168-package manifest sha256 `7bd97da8792c34ad666a76e0097cbcc2e89fdf8a5d33a9efe6e94d2f12f68c4c` are superseded |
 | Rust toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Arch `rust 1:1.100.1-2`; `cargo-clippy` and `rustfmt` present; **no python**, no node | `./lab/run doctor` PASS |
 | Omarchy source | tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1`, `https://github.com/omacom/omarchy.git` | `lab/omarchy.lock`, `lab/manifest.env`, `./lab/run doctor` PASS |
 | Omarchy fixture root | `/usr/share/omarchy`, sparse checkout of `/bin/ /default/ /config/ /shell/ /test/ /docs/ /agents/ /migrations/ /manual/ /themes/*/colors.toml` | `lab/manifest.env`; **not** a full shell install (see `docs/compatibility.md`) |
-| Key image packages | `wayland 1.26.0-1`, `wayland-protocols 1.50-1`, `libxkbcommon 1.13.3-1`, `gcc 16.2.1+r23+gd564253eb6c8-1`, `glibc 2.44+r95+ga19add984c22-1`, `gawk 5.4.2-1`, `bash 5.3.20-1`; M2 additions `mesa 1:26.3.2-1`, `libdrm 2.4.134-1`, `seatd 0.9.3-1`, `systemd-libs 262.2-1`, `libglvnd 1.7.1-1`, `libinput 1.33.1-1` | `lab/image-packages.lock` |
+| Key image packages | `wayland 1.26.0-1`, `wayland-protocols 1.50-1`, `libxkbcommon 1.13.3-1`, `gcc 16.2.1+r23+gd564253eb6c8-1`, `glibc 2.44+r95+ga19add984c22-1`, `gawk 5.4.2-1`, `bash 5.3.20-1`; M2 additions `mesa 1:26.3.2-1`, `libdrm 2.4.134-1`, `seatd 0.9.3-1`, `systemd-libs 262.2-1`, `libglvnd 1.7.1-1`, `libinput 1.33.1-1`; M2-drm additions `qemu-system-x86 11.1.4-1`, `qemu-img 11.1.4-1`, `qemu-hw-display-virtio-gpu 11.1.4-1`, `qemu-hw-display-virtio-gpu-pci 11.1.4-1`, `cpio 2.15-3` | `lab/image-packages.lock` |
 | Docker | `Docker version 29.1.5, build 0e6fee6`; host cgroup v2 controllers `cpuset cpu io memory hugetlb pids rdma misc dmem` | `./lab/run doctor` |
 
 **Superseded/historical image record:** the earlier `pikes-lab-omarchy:4.6.3-arch2026-12-20`
 image (id `sha256:4326102d33bd93cff3452c8692d4c0e15bc91d7b9e279d308b6406fe220fbf9f`,
 168 packages, manifest sha256
 `7bd97da8792c34ad666a76e0097cbcc2e89fdf8a5d33a9efe6e94d2f12f68c4c`) is
-superseded by the `-m2` image below and is retained only as history for
-records through `667438e` and for the source-only audit in
-`docs/smithay-seam.md`. It lacked Mesa/GBM, libdrm, libseat, libudev and
-libinput development/runtime packages.
+historical and retained only as history for records through `667438e` and for
+the source-only audit in `docs/smithay-seam.md`; it lacked Mesa/GBM, libdrm,
+libseat, libudev and libinput. The M2 Step 0 image
+`pikes-lab-omarchy:4.6.3-arch2026-12-20-m2` (id `sha256:20019923…`, 190
+packages) is also historical (records `c8b68d2` through `d56f290`/`333e6d4`,
+QEMU absent); the current `-m2-drm` image adds the QEMU guest toolchain listed
+below.
 
 ### M2 Step 0 accelerated inputs and seam probe (`c8b68d2`)
 
@@ -183,6 +186,62 @@ libinput development/runtime packages.
   acceleration, DRM/KMS scanout, device-loss/fence evidence, seat/input or
   R2/R3 claim. See `docs/contracts.md` §13 and `docs/evidence.md`.
 
+### M2-drm guest lab and VKMS/virtio-gpu qualification (`c18a0aa`, `846f1fe`)
+
+- **Image pin:** `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-drm`, id
+  `sha256:2091d47ba2ff8a729145baad422e417593a34fa7729381a7ebf5710f883d6441`,
+  base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  Arch snapshot `2026/12/20`, Rust `1.100.1`, Omarchy `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`, 223 packages, `packages_sha256
+  b56d0248c590beffeab73aa1f5ea4b40143e46d5c7c17b1fc4ff1fc85d16d38c`
+  (`image-1798204237`). `PIKES_PACKAGES` appends `qemu-system-x86 qemu-img
+  qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci cpio`; observed
+  `qemu-system-x86_64 --version` and `qemu-img --version` banner `11.1.4`
+  (package `11.1.4-1`). `doctor` requires the QEMU binaries and `cpio` and
+  asserts `/dev/kvm=absent` in the bounded container.
+- **Guest artifacts and pins (`lab/guest.lock`, `guest_format=1`):** built by
+  `./lab/run drm-image` from pinned Arch snapshot packages `linux
+  7.3.9.arch1-1` (`kernel_release=7.3.9-arch1-1`) and static `busybox
+  1.36.1-4`; cached under `lab/.state/guest/`:
+
+| Artifact | Value / pin |
+|---|---|
+| `vmlinuz` | `kernel_image_sha256 39a4c5b07638dd350a45afdf6745d7fda740d0f9b5ef0e264f116152de82698c` |
+| `initramfs.cpio.zst` | `initramfs_sha256 db854a56ee1906fcfdc804b460f8d4c3de6b247dc0300d12f94b16c0b44d209c`, 1,061,725 B, deterministic newc+zstd |
+| `kernel-config.txt` | `kernel_config_sha256 7d891bc5b91b213759354f3feaec39d3c0229a730eca6d64f8ece1d448a45d25`; `CONFIG_DRM_VKMS=m`, `CONFIG_DRM_VIRTIO_GPU=m`, `CONFIG_UDMABUF=y`, `CONFIG_DMABUF_HEAPS(_SYSTEM)=y`, `CONFIG_NET_9P(_VIRTIO)=m` |
+| `packages.txt` | `packages_sha256 e4ed04728b3fea0869d2c8b3bfc28147d928ff4f29118d4e89e5f7ef453d4816` |
+| `builder_script_sha256` | `d164a6005c644e6cc30e1ac5c0410e6c9d0aba9063cc6b7327b7b029196a3433` |
+| `guest_modules` | 9 `.ko`: `vkms`, `virtio_dma_buf`, `virtio-gpu`, `netfs`, `9pnet`, `9p`, `9pnet_virtio`, `ttm`, `drm_ttm_helper` |
+
+  `./lab/run drm-court` re-verifies authoring pins/hashes and config symbols,
+  stages the current `--features drm-court` binary + `ldd` closure (`libc`,
+  `libgcc_s`, `ld-linux`) on a read-only 9p share, and boots QEMU TCG
+  (`-accel tcg`, `-smp 2 -m 512M`, `-device virtio-gpu-pci,xres=320,yres=240`,
+  `-net none`, `/dev/kvm` absent from container). Guest devices observed:
+  `/dev/dri/card0` (vkms), `/dev/dri/card1` + `/dev/dri/renderD128`
+  (virtio_gpu), `/dev/udmabuf`, `/dev/dma_heap/system`.
+- **Observed capability matrix (`drm-court-1798205229`, probe-only, synthetic
+  virtual-kernel, guest 4 s, serial 12,599 B, `ok=96 unsupported=9 failed=0`):**
+
+| Capability | VKMS `card0` | virtio-gpu `card1`/`renderD128` |
+|---|---|---|
+| Driver / master | `vkms` primary, master=yes, `WRITEBACK-1` + `VIRTUAL-1` | `virtio_gpu` primary + render node, master=yes on card1 |
+| Atomic / planes | universal planes + atomic; `TEST_ONLY` invalid→EINVAL, valid→commit; plane 35 formats `AR24,AB24,BA24,RA24,XR24,XB24,RG24,BG24` (IN_FORMATS 33/1) | atomic; plane 35 only `XR24`; no `addfb2_modifiers` |
+| Page-flip / vblank / sequence | atomic + legacy `FLIP_COMPLETE`, vblank, `CRTC_GET_SEQUENCE`, `OUT_FENCE_PTR`, `IN_FENCE_FD` | atomic + legacy `FLIP_COMPLETE`, vblank, `CRTC_GET_SEQUENCE`, `OUT_FENCE_PTR`, `IN_FENCE_FD` |
+| Writeback / CRC | writeback connector present, exact pixel match (`AR24,XR24,AB24,XR48,AR48,RG16`); **no `CRC_SOURCE`** | no writeback connector (`UNSUPPORTED`); **no `CRC_SOURCE`** |
+| Syncobj | binary/timeline advertised=0, create **`EOPNOTSUPP`** | binary + timeline supported (`syncobj=1 syncobj_timeline=1`; create/signal/query/wait/export/import; imports DRM out-fence) |
+| PRIME / dma-buf | imports/exports udmabuf and `dma_heap/system`; imports virtio-gpu export; dma-buf sync_file export/import OK | exports/imports virtio-gpu; **PRIME import of udmabuf and `dma_heap/system` `ENODEV`**; render-node `UNIX_MASTER`/atomic caps `EACCES` |
+| Cross-driver | `vkms→virtio_gpu` `ENODEV` | `virtio_gpu→vkms` OK |
+
+  Additional gaps observed: vgem module absent (`module_absent_not_loaded`);
+  `dma_heap` only `system`; future timeline-point
+  `SYNCOBJ_HANDLE_TO_FD` returns `EINVAL` (alternative pending VKMS out-fence as
+  `IN_FENCE` verified in the court); cross-device `vkms out-fence → virtio_gpu
+  syncobj` import OK; VKMS writeback `target_pixel_bgr` matched source. These
+  are pinned virtual-driver observations, not universal statements about
+  hardware drivers. Court details are in `docs/evidence.md` and
+  `docs/contracts.md` §14–§15; all evidence is synthetic, not physical GPU/R3.
+
 ### Cargo dependencies (all locked in `Cargo.lock`)
 
 | Crate | Version | Checksum (sha256 prefix) | Notes |
@@ -198,6 +257,7 @@ libinput development/runtime packages.
 | `memmap2` | 0.9.12 | `6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157` | used by Smithay SHM pool |
 | `tracing` | 0.1.45 | `9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77` | compiled as a Smithay dependency; Pikes does not yet emit structured tracing events |
 | `xkbcommon` | 0.8.0 | `8d66ca9352cbd4eecbbc40871d8a11b4ac8107cfc528a6e14d7c19c69d0e1ac9` | compiled as a Smithay dependency; no input/seat code exists yet |
+| `libc` | 0.2.192 | `8cccbe505377` | already in `Cargo.lock`; optional non-default `drm-court = ["dep:libc"]` (no new crate fetch); direct DRM ioctl/syscall FFI in the feature-gated guest probe/court only |
 
 Protocol XML revisions vendored in `wayland-protocols-0.32.8/protocols/`
 (read from the pinned crate source):

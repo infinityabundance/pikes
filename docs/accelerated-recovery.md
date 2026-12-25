@@ -1109,6 +1109,46 @@ and GL composition is full-frame (occlusion skip only). See
   `GlesRenderer !Send`; `DrmDevice` send-ness unproven; VKMS capabilities;
   no approved hardware environment; no live DRM-master handoff; seat manager
   permissions/private bus in VM; kernel behavior on master close unknown.
+- **Execution note (2026-12-25, `c18a0aa`/`846f1fe`, synthetic guest only):**
+  `./lab/run drm-image` builds pinned guest artifacts (linux `7.3.9-arch1-1`,
+  busybox `1.36.1-4`), and `./lab/run drm-court` boots a QEMU TCG guest
+  (`-accel tcg`, no `/dev/kvm`, no host devices, no network, 512 MiB/2 vCPU)
+  to qualify VKMS `card0` and virtio-gpu `card1`/`renderD128`. Observed
+  (`drm-court-1798205229`, probe-only): VKMS supports atomic `TEST_ONLY`/
+  commit, atomic+legacy page-flip, vblank, sequence, `OUT_FENCE_PTR`,
+  `IN_FENCE_FD`, writeback with exact pixel, and PRIME import/export of
+  udmabuf/`dma_heap/system`; gaps are syncobj `EOPNOTSUPP` and no CRC.
+  virtio-gpu supports atomic, page-flip, vblank, out/in fence, binary+timeline
+  syncobj (incl. importing a DRM out-fence); gaps are PRIME import of
+  udmabuf/`dma_heap` `ENODEV`, no writeback, no CRC. Cross-driver
+  `virtio_gpu→vkms` PRIME OK, `vkms→virtio_gpu` `ENODEV`; vgem absent; future
+  timeline-point export `EINVAL` (alternative pending out-fence as `IN_FENCE`
+  verified). The 9-item court (`drm-court-1798206652`, seed `20261225`,
+  count 32) passes synthetic raw-DRM fixtures: VKMS atomic conn53/crtc45/
+  plane35 at 640×480; FB retirement only after flip+vblank+out-fence (pending
+  `RMFB` allowed, retired reuse `EINVAL`, 2 live FBs); out-fence signaled,
+  second nonblock commit `EBUSY`, stale token rejected, master-close pending
+  flip closed in 32 ms (19–35 ms across dev receipts), reopen OK; coordinator
+  holds no DRM fds, 33 spawns/32 replacements, 8 live-old-worker handoffs
+  reaped; udmabuf+dma_heap via `SCM_RIGHTS` → PRIME VKMS FB → scanout with
+  exact full-frame writeback oracle, 32 reimports, overwrite-after-proven-
+  release exact, quarantine never reused; syncobj waits/signals/transfer,
+  out-fence→syncobj, `IN_FENCE` acquire-before-sample against an unsignaled
+  pending VKMS out-fence (`pre_signal_flip_event=none`, fence signaled after
+  acquire); stale/oversized/extra-fd/duplicate/malformed rejects with
+  `release_by_evidence=96 release_stale=0 reused_quarantined=0`; 32 recoveries
+  / 96 verified frames across idle/submit/after_flip/retiring/handoff,
+  restored A exact + flip/vblank/sequence/out-fence then B exact; wall
+  13,914 ms court / 18 s guest, quarantine cap 32 buffers (39,321,600 B, 3
+  kill-during-B boundaries deferred), pools 16, coordinator post-warmup FD
+  growth 30 (bound 48) and RSS growth 92 KiB (bound 128 MiB). **Non-claims:**
+  this is SYNTHETIC VIRTUAL-KERNEL evidence with coordinator-owned synthetic
+  fixtures and a writeback oracle (`guest_synthetic_fixture_not_authority`),
+  not a Wayland client or authority; it does not use Smithay
+  `DrmCompositor`/`LibSeatSession`/logind or a seat, has no physical GPU,
+  physical scanout, lock or production DRM worker, is not R2/R3, and TCG
+  timings are not native performance. H-C1's Smithay/seat split and H-C3's
+  authority-owned evidence wiring remain unexecuted.
 
 ### (d) Worker kill/reacquire experiments
 

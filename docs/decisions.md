@@ -1343,3 +1343,221 @@ integration or model is implemented.
   isolation/authorization policy changes. Keep the feature gate, read-only
   probe, accepted empty-capability result and explicit non-claims in any
   replacement.
+
+## D28 — QEMU TCG guest lab: pinned immutable guest artifacts, bounded offline execution and VKMS/DRM capability qualification (`c18a0aa`)
+
+- **Decision (builds on D9/D25/D27):**
+  1. **Two-phase guest lab inside the bounded Docker lab.** `./lab/run
+     drm-image` is the explicit bounded network phase: a root builder container
+     downloads pinned Arch snapshot (`2026/12/20`) packages (`linux
+     7.3.9.arch1-1`, static `busybox 1.36.1-4`) and builds an immutable cache
+     under `lab/.state/guest` (`vmlinuz`, deterministic newc+zstd
+     `initramfs.cpio.zst` with busybox init and the decompressed minimal module
+     closure, `kernel-config.txt`, `packages.txt`, `guest-meta.txt`) and writes
+     pins to `lab/guest.lock` (`guest_format=1`). Cached artifacts are
+     re-verified against the lock; `--force` rebuilds. `./lab/run drm-court` is
+     offline (`--network=none`, repo and guest artifacts read-only), builds the
+     current `--features drm-court` binary offline from the locked cache, stages
+     the binary and its `ldd` closure on a read-only 9p share with a
+     `court-config` (mode/seed/count/max_seconds), boots QEMU, collects serial
+     receipts and tears down. Missing pins/artifacts `SKIP` with the
+     `drm-image` instruction; hash/pin mismatch `FAIL`.
+  2. **Isolation and bounds.** No `/dev/kvm` (doctor asserts absent), no
+     privileged container, no host device passthrough, no host GPU or kernel
+     modules, no host display/session bus. QEMU runs `-accel tcg -machine pc
+     -cpu qemu64 -smp 2 -m 512M -nodefaults -no-user-config -display none
+     -monitor none -serial file:... -no-reboot -kernel ... -initrd ... -device
+     virtio-gpu-pci,xres=320,yres=240 -virtfs local,...,readonly=on -net none`.
+     The execution container keeps 4 GiB/2 CPUs/256 PIDs, `--cap-drop=ALL`,
+     `no-new-privileges`, user 1000:1000. Guest: 512 MiB RAM, 2 vCPU, networking
+     disabled; guest timeout 120 s, container timeout 300 s, serial cap 4 MiB
+     (`guest_oversize` fails), QEMU killed by `timeout` and the receipt printed.
+     All timings are **TCG guest/container wall times**, never native
+     performance.
+  3. **Image.** `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-drm`, id
+     `sha256:2091d47ba2ff8a729145baad422e417593a34fa7729381a7ebf5710f883d6441`,
+     base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+     Arch snapshot `2026/12/20`, Rust `1.100.1`, Omarchy `v4.6.3` commit
+     `470ba00c2fc246eaa5903863d9a81c48225687e1`; `PIKES_PACKAGES` adds
+     `qemu-system-x86 qemu-img qemu-hw-display-virtio-gpu
+     qemu-hw-display-virtio-gpu-pci cpio` (QEMU/qemu-img `11.1.4-1`, banner
+     `11.1.4`) to the earlier M2 packages; 223 packages, `packages_sha256
+     b56d0248c590beffeab73aa1f5ea4b40143e46d5c7c17b1fc4ff1fc85d16d38c`. The
+     previous `-m2` image (`sha256:20019923...`) is historical.
+  4. **Guest pins and module closure (`lab/guest.lock`).** Kernel `linux
+     7.3.9.arch1-1` (`7.3.9-arch1-1`), busybox `1.36.1-4`;
+     `kernel_image_sha256 39a4c5b0...2698c`, `initramfs_sha256 db854a56...209c`
+     (1,061,725 B), `kernel_config_sha256 7d891bc5...5d25`, `packages_sha256
+     e4ed0472...4816`, `builder_script_sha256 d164a600...3433`; 9 modules
+     (`vkms`, `virtio_dma_buf`, `virtio-gpu`, `netfs`, `9pnet`, `9p`,
+     `9pnet_virtio`, `ttm`, `drm_ttm_helper`). Required config symbols
+     (`CONFIG_DRM_VKMS=m`, `CONFIG_UDMABUF=y`, `CONFIG_DMABUF_HEAPS=y`,
+     `CONFIG_NET_9P_VIRTIO=m`, etc.) are verified at build and by the launcher.
+  5. **Feature boundary.** `Cargo.toml` adds non-default `drm-court =
+     ["dep:libc"]` pinned to the already-locked `libc 0.2.192` (no new crate
+     fetch); `src/backend/drm_probe.rs` is gated by the feature in
+     `src/backend/mod.rs`; `pikes drm-probe` reads the staged config. Authority
+     boundary tests gain `drm_probe_is_cfg_gated_and_only_under_backend` (5
+     boundary tests); no DRM/EGL/GBM/renderer token enters authority/core/worker.
+  6. **Capability qualification (`drm-court-1798205229`, probe-only, synthetic
+     virtual-kernel, guest 4 s, serial 12,599 B, `ok=96 unsupported=9
+     failed=0`).** VKMS `card0` (`vkms`, master; connectors `WRITEBACK-1`,
+     `VIRTUAL-1`): dumb + ADDFB2 + GETFB2 + RMFB, atomic `TEST_ONLY` (invalid →
+     EINVAL; valid → commit), atomic and legacy page-flip `FLIP_COMPLETE`,
+     vblank, `CRTC_GET_SEQUENCE`, `OUT_FENCE_PTR`, `IN_FENCE_FD`, writeback
+     connector with exact pixel match (`AR24,XR24,AB24,XR48,AR48,RG16`), PRIME
+     import/export of udmabuf and `dma_heap/system`; gaps `syncobj=0`
+     (`EOPNOTSUPP`) and no `CRC_SOURCE`. virtio-gpu `card1`/`renderD128`:
+     atomic, page-flip, vblank, out-fence/in-fence, binary + timeline syncobj
+     (create/signal/query/wait/export/import incl. importing a DRM out-fence);
+     gaps: PRIME import of udmabuf/`dma_heap` `ENODEV`, no writeback, no CRC, no
+     `addfb2_modifiers`. Cross-driver `virtio_gpu->vkms` PRIME OK,
+     `vkms->virtio_gpu` `ENODEV`; only `dma_heap/system`; vgem absent;
+     udmabuf/dma_heap sync/export/import sync_file OK. Details in
+     `docs/evidence.md` and `docs/upstreams.md`.
+- **Alternatives:** enable KVM or run a privileged container (unavailable/
+  forbidden; doctor requires `/dev/kvm` absent); load `vkms` on the host or use
+  the live desktop session (forbidden); use host kernel modules or an unpinned
+  distro kernel (non-reproducible DRM semantics); download packages during
+  `drm-court` (mixes network with test execution); use Python/QEMU test tooling
+  (no Python, native Rust only); hand-mock DRM ioctls instead of executing the
+  kernel (would not qualify real kernel-facing semantics); label VKMS/
+  virtio-gpu evidence as hardware/R2/R3 (rejected).
+- **Risk:** VKMS/virtio-gpu are synthetic virtual drivers (fake/hrtimer vblank,
+  no modifiers, no physical scanout); the capability gaps (`EOPNOTSUPP`/
+  `ENODEV`) are properties of this pinned pair, not universal; TCG timings and
+  boot variance are not representative performance; the guest runs uid 0 in a
+  disposable VM but with no network/devices/host mounts; kernel DRM UAPI
+  behavior is pinned to `7.3.9-arch1-1`; the serial cap/timeout can truncate or
+  kill; the builder's `--network=host` is confined to `drm-image` and must stay
+  separate from execution.
+- **Acceptance:** `./lab/run drm-image` PASS (`drm-image-1798205202`, built and
+  verified; `lab/guest.lock` written); `./lab/run drm-court` PASS
+  (`drm-court-1798205229`, probe `PASS`, guest 4 s, container 5 s, peak
+  341,291,008 B, `oom_kill=0`, `pids.peak=9`); `doctor-1798205192` PASS (QEMU
+  11.1.4, `/dev/kvm=absent`); `fmt`/`clippy` PASS (`fmt-1798205121`,
+  `clippy-1798205121`); `test-1798204967` PASS **79 passed + 1 ignored** (36 lib, 5 boundary, 8
+  bench, 1 faults, 8 hostile, 21 integration); `faults-1798205015` PASS
+  101/101; `bench-1798205030` PASS 8/8; `seam-1798205054` PASS 1 probe + 5
+  boundary; `gl-seam-1798205066` PASS 5/5 (24 s, peak 514,588,672 B,
+  `oom_kill=0`). Final combined verification after `846f1fe`: see D29.
+- **Reverse if:** an owner-authorized physical GPU/DRM environment or disposable
+  VM with a real driver is granted (execute `docs/m2-hardware-plan.md` with a
+  new decision; guest VKMS/virtio-gpu evidence stays synthetic and never
+  satisfies the Hardware court); a pinned kernel/guest package or hash changes
+  (rebuild with `drm-image --force` and re-audit); a QEMU/TCG isolation or
+  reproducibility finding appears; or lab headroom/isolation rules change. Keep
+  the two-phase network split, immutable pins, synthetic label and host-
+  isolation rules in any replacement.
+
+## D29 — Guest VKMS/virtio-gpu DRM recovery court: 9 items, ownership, evidence-gated retirement, quarantine and explicit sync (`846f1fe`)
+
+- **Decision (builds on D28):**
+  1. **Nine-item court in the guest harness.** Add `src/backend/drm_court.rs` +
+     `src/backend/drm_court_worker.rs` (both `drm-court` feature gated under
+     `src/backend/`), `pikes drm-court-run` / `pikes drm-court-worker`, and
+     `./lab/run drm-court` flags `--probe|--court|--mode both|probe|court`,
+     `--seed N`, `--count N`, `--max-seconds N` (defaults seed `20261225`,
+     count `32`, max-seconds `60`; manifest `PIKES_GUEST_COURT_*`; count
+     `1..=256`, max_seconds `1..=300`). `lab/drm_court.sh` stages
+     `court-config` on the read-only 9p share; `pikes drm-probe` reads it and
+     runs probe and/or court; guest metrics record mode/seed/count/max_seconds;
+     summary verdict checks the required probe/court result. Default authority/
+     worker builds are unchanged; `authority_boundary` gains
+     `drm_court_modules_are_cfg_gated_and_only_under_backend` (6 boundary tests).
+  2. **Process and ownership model.** The coordinator holds **no DRM fd/master**
+     (`coordinator_drm_fds=OK none`); DRM fd/master lifetime is owned by
+     replaceable worker child processes (`present`, `atomic`, `syncobj`,
+     `stale`). Transport is bounded `SOCK_SEQPACKET` + `SCM_RIGHTS`
+     (`MSG_MAX=4096` bytes, `MAX_FDS=8` per message; empty/oversized/newline/
+     fd-overflow rejected). Coordinator-owned DMA-BUF fixtures (`udmabuf` and
+     `dma_heap/system`) cross to the worker via `SCM_RIGHTS`; worker-held fds
+     close on kill while the coordinator dma-buf survives.
+  3. **Evidence-gated frame retirement and quarantine.** A worker framebuffer is
+     retired only after flip event + vblank + out-fence evidence; `RMFB` while a
+     commit is pending is allowed but retired-FB reuse is rejected (`MODE_ATOMIC
+     flags=0x500 EINVAL`, `GETFB2` ENOENT); the coordinator ledger releases
+     uses only on evidence (`release_by_evidence=96`, `release_stale=0`).
+     In-flight uses at a kill boundary are quarantined into a bounded 32-buffer
+     cap (39,321,600 B at 640×480 XRGB8888), never reused
+     (`reused_quarantined=0`), and dropped only at teardown (`active_reuse=zero`).
+     When the cap would be exceeded (kill-during-B), the boundary is
+     **deferred** (`deferred_quarantine_boundaries=3`), not forced.
+  4. **Validation.** Stale epochs (9 rejected), duplicate completions (32
+     rejected), an oversized message (4096 B bound), an unexpected descriptor
+     (rejected and closed; coordinator fd count unchanged 11→11) and malformed/
+     old-worker stale completions (1 malformed, 8 old-worker stale) are ignored
+     without changing ledger/resource state.
+  5. **Explicit sync and capability split (`drm-court-1798206652`).**
+     virtio-gpu (`card1`/`renderD128`): binary + timeline syncobj (unsignaled
+     wait blocked 20 ms; timeline signal 5 then 2 → query 5; transfer 5→9 →
+     query 9; cross-thread wait blocked 127 ms; out-fence → syncobj;
+     cross-device `vkms out-fence → virtio_gpu syncobj` OK); VKMS `IN_FENCE`
+     acquire-before-sample with an unsignaled pending VKMS out-fence
+     (`in_fence_unsignaled_at_submit=true`, `pre_signal_flip_event=none`, fence
+     signals after acquire; wait 0 ms in `drm-court-1798206652`, 14 ms in
+     `drm-court-1798206453`/`6467`; post-signal `FLIP_COMPLETE`). Gaps kept
+     explicit: VKMS syncobj `EOPNOTSUPP`; future timeline-point
+     `SYNCOBJ_HANDLE_TO_FD` `EINVAL` (alternative pending out-fence as
+     `IN_FENCE` verified); vgem module absent; virtio-gpu PRIME-import of
+     udmabuf/dma_heap `ENODEV`; no CRC.
+  6. **Recovery and stress result (`drm-court-1798206652`, seed `20261225`,
+     count `32`, max-seconds `60`, guest 18 s, serial 43,839 B, QEMU exit 0,
+     container 18 s, peak 393,777,152 B, `oom_kill=0`, `pids.peak=9`).** 32
+     recoveries / 96 verified frames; boundaries idle=8, submit=6,
+     after_flip=5, retiring=5, handoff=8; restored A exact (flip/vblank/
+     sequence/out-fence + writeback fence) then B exact, oracle
+     `exact_RGB_XRGB8888`; 33 worker spawns / 32 replacements; 8
+     live-old-worker handoffs reaped; 16-buffer pools each (dmabuf/fb/syncobj)
+     saturated/reclaimed; coordinator fd start 4/warmup 10/end 40/max 42,
+     post-warmup growth **30** (bound 48); coordinator RSS start 2,504/warmup
+     3,948/end 4,040 KiB, post-warmup growth **92 KiB** (bound 131,072 KiB);
+     worker fd max 8, RSS max 2,992 KiB; court wall 13,914 ms; detection avg
+     18.55 ms; restored A min 109.5/avg 164.5/max 226.5 ms; B avg 238.6 ms.
+     Artifacts: court `drm-court-1798206652` (probe `ok=96 unsupported=9
+     failed=0`; court `ok=94 unsupported=4 failed=0`), probe-only
+     `drm-court-1798205229` (4 s, 12,599 B serial), 5-boundary court
+     `drm-court-1798206467` (8 s, 12,380 B serial).
+  7. **Honest limits.** All results are **SYNTHETIC VIRTUAL-KERNEL** evidence
+     (VKMS + virtio-gpu inside QEMU TCG). The recovery cycle uses
+     coordinator-owned synthetic fixtures and a writeback pixel oracle
+     (`separate_metrics=guest_synthetic_fixture_not_authority`), not a Wayland
+     client connection and not the authority; no physical GPU, physical scanout,
+     seat/logind/libseat, lock, production DRM worker, R2 or R3 is claimed or
+     promoted. TCG timings are kept separate from native performance.
+- **Alternatives:** promote the guest court worker into a production DRM worker
+  (rejected: no physical GPU/seat/lock/handoff and would pull DRM into the
+  default build); use vgem for syncobj (module absent from the pinned guest
+  closure/kernel); weaken quarantine on cap pressure or reuse buffers
+  (rejected: safety over liveness; defer kill-during-B); mock DRM/syncobj in
+  userspace (rejected: would not qualify kernel semantics); run a real Wayland
+  client inside the guest (deferred; the fixture is coordinator-driven); treat
+  guest VKMS/virtio-gpu as R3/hardware or seat evidence (rejected).
+- **Risk:** virtual-driver behavior (VKMS fake vblank, no syncobj/CRC;
+  virtio-gpu no udmabuf/dma_heap PRIME import) can differ from physical drivers;
+  deferred boundaries at the quarantine cap are a bounded liveness tradeoff
+  under stress; TCG timing jitter; fd/RSS growth bounds are derived from the
+  quarantine cap (`cap+16` fds, 128 MiB RSS); coordinator/worker fixtures are
+  synthetic and not an authority/client; the guest runs uid 0 in a disposable
+  VM with no network/host devices.
+- **Acceptance (final combined verification for `c18a0aa`/`846f1fe`, all inside
+  the bounded lab):** `./lab/run drm-court` PASS (`drm-court-1798206652`);
+  `doctor-1798206643` PASS; `fmt-fix`/`fmt` PASS (`fmt-fix-1798206641`,
+  `fmt-1798206641`); default `clippy` PASS (`clippy-1798206641`) and
+  `--features drm-court` clippy PASS (`shell-1798206642`; also
+  `shell-1798206502`/`6543`); default test suite PASS **80 passed + 1 ignored**
+  (`test-1798206558`: 36 lib, 6 boundary, 8 bench, 1 faults, 8 hostile, 21
+  integration; ignored `faults_extended` separately invoked); `faults` PASS
+  101/101 copy+arena (`faults-1798206590`); `bench` PASS 8/8
+  (`bench-1798206594`); `seam` PASS 1 probe + 6 boundary (`seam-1798206606`);
+  `gl-seam` PASS 5/5, 23 s, peak 500,142,080 B, `oom_kill=0`
+  (`gl-seam-1798206613`); boundary focused re-run 6/6 (`shell-1798206682`).
+  The 100k extended court was not re-run for these commits (`NOT RUN` in this
+  batch; prior re-run `d56f290` unchanged).
+- **Reverse if:** a physical GPU/DRM/seat environment is authorized (new
+  decision; execute `docs/m2-hardware-plan.md`; keep VKMS/virtio-gpu as
+  synthetic); a court invariant fails or a bound is breached (keep a minimal
+  reproducer, block any promotion); a pinned kernel/QEMU 11.1.4/guest update
+  changes the observed behaviors; or real production DRM worker/seat/lock work
+  begins (requires separate ownership/handoff evidence and cannot reuse this
+  synthetic court as R2/R3).
