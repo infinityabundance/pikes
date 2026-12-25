@@ -263,6 +263,8 @@ _wait_finish() {
     if [ -r "$_W_OUT/container-metrics.txt" ]; then
         grep -E '^(memory\.|cpu\.|pids\.)' "$_W_OUT/container-metrics.txt" >> "$_metrics" 2>/dev/null || true
     fi
+    # Capture Docker's own OOM classification before the container is removed.
+    printf 'docker_oom_killed=%s\n' "$(docker inspect --format '{{.State.OOMKilled}}' "$_W_CID" 2>/dev/null || echo unknown)" >> "$_metrics"
     docker rm -f "$_W_CID" >/dev/null 2>&1 || true
 
     _ev="$(grep '^memory.events=' "$_metrics" 2>/dev/null | tail -n1 | sed 's/^memory.events=//' || true)"
@@ -656,6 +658,59 @@ cmd_clippy() {
         cargo clippy --locked --offline -j "$PIKES_CARGO_JOBS" --all-targets -- -D warnings
 }
 
+cmd_oom_court() {
+    need_cmd docker
+    require_image; compute_budget; refuse_budget; check_disk
+    _out="$(artifact_dir oom-court)"
+    mkdir -p "$_out" "$RUNS/oom-court"
+    _cname="pikes-lab-$(date +%s)-$$-oom-court"
+    _W_CNAME="$_cname"; _W_NAME="oom-court"; _W_IMAGE="$PIKES_IMAGE_TAG"
+    _W_OUT="$_out"; _W_TIMEOUT=30; _W_STARTED=$(date +%s)
+    _W_DIR="$RUNS/oom-court"
+    # Deliberately tiny disposable limits (well under the verified budget) so
+    # the kernel cgroup OOM path is exercised without touching the host.
+    _oom_mem=$((64 * 1024 * 1024))
+    _awk='BEGIN { for (i = 0; i < 4096; i++) { a[i] = sprintf("%1048576s", "x") } print "oom-probe-survived" }'
+    if ! _W_CID="$(docker run -d --name "$_cname" --label "$LABEL" \
+        --init --memory=64m --memory-swap=64m --cpus=1 --pids-limit=64 \
+        --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --network=none --user 1000:1000 \
+        --ulimit nofile=256:256 --ulimit core=0:0 \
+        --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m \
+        --tmpfs /dev/shm:rw,nosuid,nodev,size=16m \
+        -v "$_out:/lab/out:rw" -v "$LAB/exec.sh:/lab/exec.sh:ro" \
+        "$PIKES_IMAGE_TAG" sh /lab/exec.sh sh -c 'echo oom-probe-start; awk "$1"; st=$?; echo "oom-probe-exit=$st"; exit "$st"' pikes-oom "$_awk" 2>&1)"; then
+        log "oom-court: failed to start container: $_W_CID"
+        docker rm -f "$_cname" >/dev/null 2>&1 || true
+        return 125
+    fi
+    _W_CID="$(printf '%s' "$_W_CID" | tail -n1)"
+    # Record the actual tiny limits in metrics rather than the session budget.
+    _s_mem="$BUDGET_MEM_BYTES"; _s_cpu="$BUDGET_CPUS"; _s_pids="$BUDGET_PIDS"
+    BUDGET_MEM_BYTES="$_oom_mem"; BUDGET_CPUS=1; BUDGET_PIDS=64
+    _wait_finish
+    BUDGET_MEM_BYTES="$_s_mem"; BUDGET_CPUS="$_s_cpu"; BUDGET_PIDS="$_s_pids"
+    _m="$_out/metrics.txt"
+    _exit="$(awk -F= '$1 == "exit_status" { print $2; exit }' "$_m" 2>/dev/null || true)"
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_m" 2>/dev/null || true)"
+    _peak="$(awk -F= '$1 == "memory.peak" { print $2; exit }' "$_m" 2>/dev/null || true)"
+    _oom="$(grep '^memory.events=' "$_m" 2>/dev/null | tail -n1 | awk '{ for (i = 1; i <= NF; i++) if ($i == "oom_kill") print $(i+1) }' || true)"
+    _dk="$(awk -F= '$1 == "docker_oom_killed" { print $2; exit }' "$_m" 2>/dev/null || true)"
+    _survived="$(grep -c 'oom-probe-survived' "$_out/console.log" 2>/dev/null || true)"
+    log "oom-court: limits=64MiB/64MiB cpus=1 pids=64 exit=${_exit:-?} timed_out=${_timed:-?} peak=${_peak:-?} oom_kill=${_oom:-?} docker_oom_killed=${_dk:-?} survived=${_survived:-0}"
+    if [ "${_timed:-}" = "yes" ]; then
+        log "oom-court: FAIL: probe timed out (not classified as OOM)"
+        return 1
+    fi
+    if [ "${_oom:-0}" -ge 1 ] 2>/dev/null && [ "${_exit:-}" = "137" ] && [ "${_survived:-0}" = "0" ]; then
+        log "oom-court: PASS: kernel cgroup OOM kill observed (exit=137, memory.events oom_kill=${_oom}, docker_oom_killed=${_dk:-?}); failure classified, no retry"
+        log "oom-court: scope: allocation-rejection (snapshot budget) and worker crash-loop bounds are covered by ./lab/run test (tests/hostile.rs, tests/integration.rs); no diagnostic agent exists at M0"
+        return 0
+    fi
+    log "oom-court: FAIL: probe was not classified as an OOM kill (exit=${_exit:-?} oom_kill=${_oom:-?} docker_oom_killed=${_dk:-?} survived=${_survived:-0})"
+    return 1
+}
+
 cmd_omarchy() {
     log "SKIP: ./lab/run omarchy is not available at M0 (no pinned Omarchy shell fixture yet)."
     log "A fixture stub is not evidence of shell integration. Gate G4 remains open."
@@ -697,6 +752,7 @@ case "$cmd" in
     build)   cmd_build "$@" ;;
     test)    cmd_test "$@" ;;
     faults)  cmd_faults "$@" ;;
+    oom-court) cmd_oom_court "$@" ;;
     bench)   cmd_bench "$@" ;;
     fmt)     cmd_fmt "$@" ;;
     fmt-fix) cmd_fmt_fix "$@" ;;
@@ -715,6 +771,7 @@ commands:
   build       cargo build --locked --offline inside the bounded container
   test        cargo test --locked --offline inside the bounded container
   faults      run the fault-injection court inside the bounded container
+  oom-court   run a disposable tiny-budget cgroup OOM classification court
   bench       run the same-backend benchmark suite inside the bounded container
   fmt         cargo fmt --check inside the bounded container
   fmt-fix     cargo fmt --all inside the bounded container (repo writable)
