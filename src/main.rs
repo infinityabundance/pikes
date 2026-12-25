@@ -1,0 +1,161 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use pikes::backend::worker::{run_worker, WorkerOptions};
+use pikes::ctl;
+use pikes::session::{run_session, SessionConfig};
+
+fn usage() -> ! {
+    eprintln!(
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--worker-fault NAME]\n  pikes worker --ipc-fd FD --epoch N --output PATH [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
+    );
+    std::process::exit(2);
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let Some(command) = args.next() else {
+        usage();
+    };
+    let rest: Vec<String> = args.collect();
+    match command.as_str() {
+        "session" => match run_session_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("session failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "worker" => match run_worker_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("worker failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "ctl" => match run_ctl_command(&rest) {
+            Ok(response) => {
+                print!("{response}");
+                if response.starts_with("ok") {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("ctl failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "-h" | "--help" | "help" => {
+            eprintln!("pikes M0 development slice");
+            usage();
+        }
+        _ => usage(),
+    }
+}
+
+fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn run_session_command(args: &[String]) -> Result<(), String> {
+    let mut runtime_dir: Option<PathBuf> = None;
+    let mut socket_name = "wayland-0".to_string();
+    let mut stall_ms = 500u64;
+    let mut retire_ms = 3000u64;
+    let mut worker_fault: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--runtime-dir" => {
+                runtime_dir = Some(PathBuf::from(take_value(args, &mut i, "--runtime-dir")?))
+            }
+            "--socket" => socket_name = take_value(args, &mut i, "--socket")?,
+            "--worker-stall-ms" => {
+                stall_ms = take_value(args, &mut i, "--worker-stall-ms")?
+                    .parse()
+                    .map_err(|_| "invalid --worker-stall-ms".to_string())?
+            }
+            "--worker-retire-grace-ms" => {
+                retire_ms = take_value(args, &mut i, "--worker-retire-grace-ms")?
+                    .parse()
+                    .map_err(|_| "invalid --worker-retire-grace-ms".to_string())?
+            }
+            "--worker-fault" => worker_fault = Some(take_value(args, &mut i, "--worker-fault")?),
+            other => return Err(format!("unknown session argument: {other}")),
+        }
+        i += 1;
+    }
+    let runtime_dir = runtime_dir.ok_or_else(|| "--runtime-dir required".to_string())?;
+    let mut config = SessionConfig::new(runtime_dir);
+    config.socket_name = socket_name;
+    config.worker_stall_ms = stall_ms;
+    config.worker_retire_grace_ms = retire_ms;
+    config.worker_fault = worker_fault;
+    run_session(config)
+}
+
+fn run_worker_command(args: &[String]) -> Result<(), String> {
+    let mut ipc_fd: Option<i32> = None;
+    let mut epoch: Option<u64> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut fault: Option<String> = None;
+    let mut fault_marker: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ipc-fd" => {
+                ipc_fd = Some(
+                    take_value(args, &mut i, "--ipc-fd")?
+                        .parse()
+                        .map_err(|_| "invalid --ipc-fd".to_string())?,
+                )
+            }
+            "--epoch" => {
+                epoch = Some(
+                    take_value(args, &mut i, "--epoch")?
+                        .parse()
+                        .map_err(|_| "invalid --epoch".to_string())?,
+                )
+            }
+            "--output" => output = Some(PathBuf::from(take_value(args, &mut i, "--output")?)),
+            "--fault" => fault = Some(take_value(args, &mut i, "--fault")?),
+            "--fault-marker" => {
+                fault_marker = Some(PathBuf::from(take_value(args, &mut i, "--fault-marker")?))
+            }
+            other => return Err(format!("unknown worker argument: {other}")),
+        }
+        i += 1;
+    }
+    let options = WorkerOptions {
+        ipc_fd: ipc_fd.ok_or_else(|| "--ipc-fd required".to_string())?,
+        epoch: epoch.ok_or_else(|| "--epoch required".to_string())?,
+        output_path: output.ok_or_else(|| "--output required".to_string())?,
+        fault,
+        fault_marker,
+    };
+    run_worker(options)
+}
+
+fn run_ctl_command(args: &[String]) -> Result<String, String> {
+    let mut runtime_dir: Option<PathBuf> = None;
+    let mut command_parts = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--runtime-dir" {
+            runtime_dir = Some(PathBuf::from(take_value(args, &mut i, "--runtime-dir")?));
+        } else {
+            command_parts.push(args[i].clone());
+        }
+        i += 1;
+    }
+    let runtime_dir = runtime_dir.ok_or_else(|| "--runtime-dir required".to_string())?;
+    if command_parts.is_empty() {
+        return Err("ctl command required".to_string());
+    }
+    ctl::ctl_request(&runtime_dir, &command_parts.join(" ")).map_err(|e| e.to_string())
+}

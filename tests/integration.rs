@@ -1,0 +1,316 @@
+mod common;
+
+use std::fs;
+use std::time::Duration;
+
+use common::{FixtureClient, SessionProc};
+use rustix::process::Signal;
+
+const T: Duration = Duration::from_secs(10);
+
+fn release_from_marker(marker: &std::path::Path) {
+    let mut s = marker.as_os_str().to_os_string();
+    s.push(".release");
+    fs::write(std::path::PathBuf::from(s), b"go\n").expect("write release");
+}
+
+#[test]
+fn real_connection_survives_worker_kill_and_restores_frame() {
+    let mut sess = SessionProc::launch(1000, 2000, None);
+    sess.wait_epoch_running(1, T);
+    let initial = sess.read_output().expect("initial output frame");
+    assert_eq!(initial.0.epoch, 1);
+    assert!(initial.0.seq >= 1);
+
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("commit frame A");
+    let (hdr_a, _) = sess.wait_output(1, 1, T);
+    assert_eq!(hdr_a.epoch, 1);
+
+    let status = sess.status();
+    assert_eq!(status["accepted_connections"], "1");
+    assert_eq!(status["active_connections"], "1");
+    let connection_ids = status["active_connection_ids"].clone();
+
+    // Buffer has been released; client overwrites its backing memory without
+    // committing. The authority must still restore frame A.
+    client
+        .overwrite_backing_without_commit(99)
+        .expect("overwrite released buffer");
+
+    let worker_pid_before = sess.worker_pid();
+    assert!(worker_pid_before > 0);
+    sess.kill_worker(Signal::KILL);
+
+    let status_after = sess.wait_epoch_running(2, T);
+    assert_eq!(status_after["accepted_connections"], "1");
+    assert_eq!(status_after["active_connection_ids"], connection_ids);
+    // Restored scene shows A, not the uncommitted overwrite.
+    let (hdr_a2, _) = sess.wait_output(2, 1, T);
+    assert!(hdr_a2.epoch >= 2);
+    assert_eq!(hdr_a2.pid as u32, sess.worker_pid());
+    assert_ne!(sess.worker_pid(), worker_pid_before);
+
+    // Distinct frame B over the original connection.
+    session_commit_and_verify(&mut sess, &mut client, 2);
+    let status_final = sess.status();
+    assert_eq!(status_final["accepted_connections"], "1");
+    assert_eq!(status_final["active_connections"], "1");
+    assert_eq!(status_final["active_connection_ids"], connection_ids);
+    assert_eq!(status_final["stale_rejected"], "0");
+    assert_eq!(status_final["duplicates_ignored"], "0");
+    assert!(status_final["snapshots"].parse::<u64>().unwrap() <= 2);
+    sess.quit();
+}
+
+fn session_commit_and_verify(sess: &SessionProc, client: &mut FixtureClient, frame: u32) {
+    let epoch = sess.epoch();
+    client
+        .commit_frame(frame, T)
+        .unwrap_or_else(|e| panic!("commit frame {frame}: {e}"));
+    sess.wait_output(epoch, frame, T);
+}
+
+#[test]
+fn kill_at_each_submission_and_retirement_boundary() {
+    for point in [
+        "recv_pause",
+        "after_import_pause",
+        "before_completion_pause",
+        "after_completion_pause",
+    ] {
+        let mut sess = SessionProc::launch(1500, 2000, None);
+        sess.wait_epoch_running(1, T);
+        let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+        client.commit_frame(1, T).expect("commit frame A");
+        sess.wait_output(1, 1, T);
+
+        let epoch0 = sess.epoch();
+        // Arm the next worker with the fault, then replace the idle worker.
+        sess.arm_fault(point);
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(epoch0 + 1, T);
+        sess.wait_output(epoch0 + 1, 1, T);
+
+        // Commit frame B; the armed worker pauses at the chosen boundary.
+        let seq_b = client.begin_frame(2).expect("begin frame B");
+        let marker = sess.wait_fault_marker(T);
+        assert!(marker.exists(), "marker missing for {point}");
+
+        // Kill the worker exactly at the boundary.
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(epoch0 + 2, T);
+        // Authority committed B before submission; restored scene must be B.
+        sess.wait_output(epoch0 + 2, 2, T);
+        client.wait_callback(seq_b, T).expect("callback B");
+        assert_eq!(client.callback_count(seq_b), 1, "callback count for B");
+        client.wait_released(seq_b + 1, T).expect("release B");
+
+        // Continue over the same connection with frame C.
+        session_commit_and_verify(&mut sess, &mut client, 3);
+        let status = sess.status();
+        assert_eq!(status["accepted_connections"], "1", "point {point}");
+        assert_eq!(status["active_connections"], "1", "point {point}");
+        assert_eq!(status["stale_rejected"], "0", "point {point}");
+        assert_eq!(status["duplicates_ignored"], "0", "point {point}");
+        sess.quit();
+    }
+}
+
+#[test]
+fn second_client_makes_progress_while_first_is_stalled() {
+    let mut sess = SessionProc::launch(2000, 2000, None);
+    sess.wait_epoch_running(1, T);
+    let mut c1 = FixtureClient::connect(&sess.socket_path).expect("client 1");
+    let mut c2 = FixtureClient::connect(&sess.socket_path).expect("client 2");
+    c1.commit_frame(1, T).expect("c1 frame 1");
+    sess.wait_output(1, 1, T);
+    // Client 2 is composited above client 1 and covers the same fixture area.
+    c2.commit_frame(2, T).expect("c2 frame 2");
+    sess.wait_output(1, 2, T);
+
+    let epoch0 = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output(epoch0 + 1, 2, T);
+
+    let commits_before = sess.val_u64("commits");
+    let seq1 = c1.begin_frame(3).expect("c1 begin 3");
+    let _marker = sess.wait_fault_marker(T);
+    // The authority must keep accepting protocol work while the worker holds
+    // the first submission.
+    let seq2 = c2.begin_frame(4).expect("c2 begin 4");
+    sess.wait_status(
+        |s| s["commits"].parse::<u64>().unwrap_or(0) >= commits_before + 2,
+        T,
+        "both commits accepted while worker stalled",
+    );
+    assert!(seq2 > seq1);
+
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 2, T);
+    // Latest committed scene: client 2's frame 4 on top.
+    sess.wait_output(epoch0 + 2, 4, T);
+    c1.wait_callback(seq1, T).expect("c1 callback 3");
+    c2.wait_callback(seq2, T).expect("c2 callback 4");
+    assert_eq!(c1.callback_count(seq1), 1);
+    assert_eq!(c2.callback_count(seq2), 1);
+    let status = sess.status();
+    assert_eq!(status["accepted_connections"], "2");
+    assert_eq!(status["active_connections"], "2");
+    sess.quit();
+}
+
+#[test]
+fn client_disconnect_during_recovery_keeps_second_client() {
+    let mut sess = SessionProc::launch(2000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut c1 = FixtureClient::connect(&sess.socket_path).expect("client 1");
+    let mut c2 = FixtureClient::connect(&sess.socket_path).expect("client 2");
+    c1.commit_frame(1, T).expect("c1 frame 1");
+    sess.wait_output(1, 1, T);
+    c2.commit_frame(5, T).expect("c2 frame 5");
+    sess.wait_output(1, 5, T);
+
+    let epoch0 = sess.epoch();
+    sess.arm_fault("before_ready_pause");
+    sess.kill_worker(Signal::KILL);
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists());
+    // Authority is waiting for the replacement worker's Ready event.
+    sess.wait_status(
+        |s| {
+            s.get("phase").map(|p| p == "recovering").unwrap_or(false)
+                && s.get("epoch")
+                    .and_then(|e| e.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    >= epoch0 + 1
+        },
+        T,
+        "recovering with paused worker",
+    );
+    // Disconnect client 1 during recovery.
+    drop(c1);
+    sess.wait_status(
+        |s| s.get("active_connections") == Some(&"1".to_string()),
+        T,
+        "client 1 disconnect noticed",
+    );
+    // Unpause the worker; it must restore only client 2's frame.
+    release_from_marker(&marker);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output(epoch0 + 1, 5, T);
+
+    c2.commit_frame(6, T).expect("c2 frame 6");
+    sess.wait_output(epoch0 + 1, 6, T);
+    let status = sess.status();
+    assert_eq!(status["accepted_connections"], "2");
+    assert_eq!(status["active_connections"], "1");
+    assert_eq!(status["snapshots"], "1");
+    sess.quit();
+}
+
+#[test]
+fn duplicate_and_stale_completions_are_rejected() {
+    let mut sess = SessionProc::launch(150, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client");
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+
+    // 1. Duplicate completion from the current worker.
+    let e0 = sess.epoch();
+    sess.arm_fault("before_completion_duplicate");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(e0 + 1, T);
+    let seq2 = client.begin_frame(2).expect("begin 2");
+    let marker = sess.wait_fault_marker(T);
+    release_from_marker(&marker);
+    client.wait_callback(seq2, T).expect("callback 2");
+    client.pump(Duration::from_millis(50)).expect("pump");
+    sess.wait_output(e0 + 1, 2, T);
+    let st = sess.status();
+    assert!(
+        st["duplicates_ignored"].parse::<u64>().unwrap() >= 1,
+        "duplicate completion not observed: {st:?}"
+    );
+    assert_eq!(client.callback_count(seq2), 1);
+
+    // 2. Wrong-epoch completion from a live worker.
+    let e1 = sess.epoch();
+    sess.arm_fault("before_completion_stale_epoch");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(e1 + 1, T);
+    let seq3 = client.begin_frame(3).expect("begin 3");
+    let marker = sess.wait_fault_marker(T);
+    release_from_marker(&marker);
+    client.wait_callback(seq3, T).expect("callback 3");
+    sess.wait_output(e1 + 1, 3, T);
+    let st = sess.status();
+    assert!(
+        st["stale_rejected"].parse::<u64>().unwrap() >= 1,
+        "stale epoch not observed: {st:?}"
+    );
+    assert_eq!(client.callback_count(seq3), 1);
+
+    // 3. Unknown sequence for the current epoch.
+    let e2 = sess.epoch();
+    sess.arm_fault("before_completion_stale_seq");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(e2 + 1, T);
+    let seq4 = client.begin_frame(4).expect("begin 4");
+    let marker = sess.wait_fault_marker(T);
+    release_from_marker(&marker);
+    client.wait_callback(seq4, T).expect("callback 4");
+    sess.wait_output(e2 + 1, 4, T);
+    assert_eq!(client.callback_count(seq4), 1);
+
+    // 4. Old worker reporting completion after the authority replaced it.
+    let e3 = sess.epoch();
+    sess.arm_fault("before_completion_stale_exit");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(e3 + 1, T);
+    let seq5 = client.begin_frame(5).expect("begin 5");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists());
+    // Do not release yet: the worker is stalled with an outstanding frame.
+    // The authority's progress deadline must replace it.
+    sess.wait_epoch_running(e3 + 2, T);
+    sess.wait_output(e3 + 2, 5, T);
+    client
+        .wait_callback(seq5, T)
+        .expect("callback 5 after restore");
+    let stale_before = sess.val_u64("stale_rejected");
+    // Now let the superseded worker emit its old-epoch completion and exit.
+    release_from_marker(&marker);
+    sess.wait_status(
+        |s| s["stale_rejected"].parse::<u64>().unwrap_or(0) > stale_before,
+        T,
+        "stale completion from superseded worker rejected",
+    );
+    client.pump(Duration::from_millis(50)).expect("pump");
+    assert_eq!(client.callback_count(seq5), 1);
+    sess.wait_output(e3 + 2, 5, T);
+    sess.quit();
+}
+
+#[test]
+fn repeated_worker_crashes_degrade_and_stop_spawning() {
+    let mut sess = SessionProc::launch(500, 1000, Some("exit_start"));
+    let status = sess.wait_status(
+        |s| s.get("phase").map(|p| p == "degraded").unwrap_or(false),
+        T,
+        "degraded after capped restarts",
+    );
+    assert_eq!(status["restarts"], "4");
+    assert_eq!(status["consecutive_failures"], "5");
+    assert_eq!(status["worker_pid"], "0");
+    let restarts = status["restarts"].clone();
+    std::thread::sleep(Duration::from_millis(200));
+    let status2 = sess.status();
+    assert_eq!(status2["phase"], "degraded");
+    assert_eq!(status2["restarts"], restarts);
+    assert_eq!(status2["worker_pid"], "0");
+    sess.quit();
+}

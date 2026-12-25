@@ -1,0 +1,1430 @@
+//! Session authority: owns Wayland connections, protocol state, committed
+//! scene snapshots, worker epochs and recovery. Never renders frames.
+
+mod wayland;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
+use rustix::io::{fcntl_setfd, FdFlags};
+use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
+use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::reexports::wayland_server::backend::{
+    ClientData, ClientId, DisconnectReason, ObjectId,
+};
+use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_callback, wl_shm, wl_surface};
+use smithay::reexports::wayland_server::{Display, DisplayHandle, ListeningSocket, Resource};
+use smithay::utils::Transform;
+use smithay::wayland::compositor::{
+    with_states, BufferAssignment, CompositorClientState, CompositorState, SurfaceAttributes,
+};
+use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::shm::{with_buffer_contents, ShmState};
+use wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface;
+use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
+use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
+
+use crate::backend::worker::FAULT_NAMES;
+use crate::core::{
+    ConnectionId, Effect, Event, FailureReason, Layer, PixelFormat, SessionCore, SnapshotId,
+    SurfaceKey, WorkerEpoch, WorkerPhase, MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
+};
+use crate::ipc::{recv_message, send_message, IpcError, LayerMeta, Message};
+use crate::output::{create_output_file, invalidate_output};
+
+const DEFAULT_WORKER_STALL_MS: u64 = 500;
+const DEFAULT_RETIRE_GRACE_MS: u64 = 3000;
+
+#[derive(Clone, Debug)]
+pub struct SessionConfig {
+    pub runtime_dir: PathBuf,
+    pub socket_name: String,
+    pub worker_stall_ms: u64,
+    pub worker_retire_grace_ms: u64,
+    /// Persistent fault injected into every spawned worker (crash-loop tests).
+    pub worker_fault: Option<String>,
+}
+
+impl SessionConfig {
+    pub fn new(runtime_dir: PathBuf) -> Self {
+        Self {
+            runtime_dir,
+            socket_name: "wayland-0".to_string(),
+            worker_stall_ms: DEFAULT_WORKER_STALL_MS,
+            worker_retire_grace_ms: DEFAULT_RETIRE_GRACE_MS,
+            worker_fault: None,
+        }
+    }
+}
+
+pub struct SnapshotEntry {
+    pub file: File,
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+}
+
+pub(crate) struct XdgSurfaceRecord {
+    pub xdg_surface: XdgSurface,
+    pub toplevel: XdgToplevel,
+    pub initial_configure_sent: bool,
+    pub serial: u32,
+    pub acked_serial: Option<u32>,
+}
+
+pub struct PikesClientData {
+    pub connection: ConnectionId,
+    pub compositor_state: CompositorClientState,
+    pub registry: Arc<ClientRegistry>,
+}
+
+impl fmt::Debug for PikesClientData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PikesClientData(conn={})", self.connection.0)
+    }
+}
+
+impl ClientData for PikesClientData {
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+        self.registry.disconnect(self.connection);
+    }
+
+    fn debug(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+#[derive(Default)]
+pub struct ClientRegistry {
+    inner: Mutex<RegistryInner>,
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    next_connection: u64,
+    pending_disconnect: Vec<ConnectionId>,
+    disconnected_total: u64,
+}
+
+impl ClientRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self) -> ConnectionId {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.next_connection = inner.next_connection.saturating_add(1);
+        ConnectionId(inner.next_connection)
+    }
+
+    fn disconnect(&self, connection: ConnectionId) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.disconnected_total = inner.disconnected_total.saturating_add(1);
+        if inner.pending_disconnect.len() < 1024 {
+            inner.pending_disconnect.push(connection);
+        }
+    }
+
+    fn drain_disconnects(&self) -> Vec<ConnectionId> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut inner.pending_disconnect)
+    }
+}
+
+struct RetiredWorker {
+    ipc: Option<OwnedFd>,
+    child: Option<Child>,
+    deadline: Instant,
+}
+
+struct WorkerRuntime {
+    child: Option<Child>,
+    ipc: Option<OwnedFd>,
+    worker_pid: Option<u32>,
+    started_at: Option<Instant>,
+    pending_spawn: Option<(u64, Instant)>,
+    retired: Vec<RetiredWorker>,
+    pending_fault: Option<String>,
+    current_fault_marker: Option<PathBuf>,
+    fault_counter: u64,
+    outstanding_since: Option<Instant>,
+    last_progress: Instant,
+}
+
+impl WorkerRuntime {
+    fn new(now: Instant) -> Self {
+        Self {
+            child: None,
+            ipc: None,
+            worker_pid: None,
+            started_at: None,
+            pending_spawn: None,
+            retired: Vec::new(),
+            pending_fault: None,
+            current_fault_marker: None,
+            fault_counter: 0,
+            outstanding_since: None,
+            last_progress: now,
+        }
+    }
+}
+
+pub struct SessionState {
+    pub core: SessionCore,
+    pub compositor_state: CompositorState,
+    pub shm_state: ShmState,
+    #[allow(dead_code)]
+    pub output_manager_state: OutputManagerState,
+    #[allow(dead_code)]
+    output: Output,
+    pub display_handle: DisplayHandle,
+    runtime_dir: PathBuf,
+    output_path: PathBuf,
+    output_file: File,
+    config: SessionConfig,
+    snapshots: BTreeMap<SnapshotId, SnapshotEntry>,
+    next_snapshot_id: u64,
+    pub(crate) surfaces: BTreeMap<SurfaceKey, wl_surface::WlSurface>,
+    pub(crate) surface_keys: std::collections::HashMap<ObjectId, SurfaceKey>,
+    pub(crate) generations: BTreeMap<SurfaceKey, u64>,
+    pub(crate) xdg_records: std::collections::HashMap<ObjectId, XdgSurfaceRecord>,
+    callbacks: BTreeMap<u64, (ConnectionId, Vec<wl_callback::WlCallback>)>,
+    pub(crate) clients: Arc<ClientRegistry>,
+    next_surface_id: u64,
+    started: Instant,
+    worker: WorkerRuntime,
+    ctl_listener: UnixListener,
+    quitting: bool,
+    rejected_commits: u64,
+    last_worker_error: String,
+    last_detect_us: u64,
+    last_recover_us: u64,
+    detect_at: Option<Instant>,
+    recovering_from_failure: bool,
+    ipc_messages: u64,
+    ipc_fds_passed: u64,
+    snapshot_bytes_copied: u64,
+    snapshots_created: u64,
+}
+
+impl SessionState {
+    fn now_ms(&self) -> u32 {
+        (self.started.elapsed().as_millis() & 0xFFFF_FFFF) as u32
+    }
+
+    fn set_last_error(&mut self, msg: impl Into<String>) {
+        self.last_worker_error = msg.into();
+    }
+
+    fn dispatch_event(&mut self, event: Event, depth: u32) {
+        if depth > 12 {
+            self.set_last_error("event recursion bound reached");
+            return;
+        }
+        let old_phase = self.core.phase;
+        let effects = match self.core.reduce(event) {
+            Ok(effects) => effects,
+            Err(err) => {
+                self.set_last_error(format!("state transition rejected: {err:?}"));
+                return;
+            }
+        };
+        let now = Instant::now();
+        if old_phase != WorkerPhase::Running && self.core.phase == WorkerPhase::Running {
+            if self.recovering_from_failure {
+                self.last_recover_us = self
+                    .detect_at
+                    .map(|d| now.saturating_duration_since(d).as_micros() as u64)
+                    .unwrap_or(0);
+            }
+            self.recovering_from_failure = false;
+            self.detect_at = None;
+            self.worker.outstanding_since = None;
+            self.worker.last_progress = now;
+        }
+        self.apply_effects(effects, depth);
+    }
+
+    fn apply_effects(&mut self, effects: Vec<Effect>, depth: u32) {
+        let mut deferred: Vec<(WorkerEpoch, FailureReason)> = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Committed { .. } => {}
+                Effect::SendPresent { seq, layer } => {
+                    let epoch = self.core.epoch;
+                    if !self.send_present(seq, layer) {
+                        deferred.push((epoch, FailureReason::Protocol));
+                    }
+                }
+                Effect::SendRemove { seq, surface } => {
+                    let epoch = self.core.epoch;
+                    if !self.send_remove(seq, surface) {
+                        deferred.push((epoch, FailureReason::Protocol));
+                    }
+                }
+                Effect::CompleteCallbacks { seq } => self.complete_callbacks(seq),
+                Effect::ReleaseSnapshot(id) => {
+                    self.snapshots.remove(&id);
+                }
+                Effect::SendHello { epoch, seq, layers } => {
+                    if !self.send_hello(epoch, seq, layers) {
+                        deferred.push((epoch, FailureReason::Protocol));
+                    }
+                }
+                Effect::SpawnWorker {
+                    epoch,
+                    attempt: _,
+                    backoff_ms,
+                } => {
+                    if backoff_ms == 0 {
+                        if let Err(msg) = self.spawn_worker(epoch) {
+                            self.set_last_error(msg);
+                            deferred.push((epoch, FailureReason::SpawnFailed));
+                        }
+                    } else {
+                        let deadline = Instant::now() + Duration::from_millis(backoff_ms);
+                        self.worker.pending_spawn = Some((epoch.0, deadline));
+                    }
+                }
+                Effect::InvalidateOutput { epoch } => {
+                    if let Err(e) =
+                        invalidate_output(&self.output_file, epoch.0, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                    {
+                        self.set_last_error(format!("output invalidate: {e}"));
+                    }
+                }
+            }
+        }
+        for (epoch, reason) in deferred {
+            self.handle_worker_failure(epoch, reason, depth + 1);
+        }
+    }
+
+    fn complete_callbacks(&mut self, seq: u64) {
+        if let Some((_connection, callbacks)) = self.callbacks.remove(&seq) {
+            let now = self.now_ms();
+            for callback in callbacks {
+                let _ = callback.done(now);
+            }
+        }
+    }
+
+    fn send_present(&mut self, seq: u64, layer: Layer) -> bool {
+        let epoch = self.core.epoch.0;
+        let Some(entry) = self.snapshots.get(&layer.snapshot) else {
+            self.set_last_error("present references missing snapshot");
+            return false;
+        };
+        let Some(ipc) = self.worker.ipc.as_ref() else {
+            self.set_last_error("present without worker ipc");
+            return false;
+        };
+        let meta = LayerMeta {
+            surface: layer.surface,
+            generation: layer.generation,
+            width: layer.width,
+            height: layer.height,
+            x: layer.x,
+            y: layer.y,
+            format: layer.format,
+        };
+        let fd = entry.file.as_fd();
+        match send_message(
+            ipc.as_fd(),
+            &Message::Present {
+                epoch,
+                seq,
+                layer: meta,
+            },
+            &[fd],
+        ) {
+            Ok(()) => {
+                self.ipc_messages = self.ipc_messages.saturating_add(1);
+                self.ipc_fds_passed = self.ipc_fds_passed.saturating_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_last_error(format!("send present: {e}"));
+                false
+            }
+        }
+    }
+
+    fn send_remove(&mut self, seq: u64, surface: SurfaceKey) -> bool {
+        let epoch = self.core.epoch.0;
+        let Some(ipc) = self.worker.ipc.as_ref() else {
+            self.set_last_error("remove without worker ipc");
+            return false;
+        };
+        match send_message(
+            ipc.as_fd(),
+            &Message::Remove {
+                epoch,
+                seq,
+                surface,
+                generation: 0,
+            },
+            &[],
+        ) {
+            Ok(()) => {
+                self.ipc_messages = self.ipc_messages.saturating_add(1);
+                true
+            }
+            Err(e) => {
+                self.set_last_error(format!("send remove: {e}"));
+                false
+            }
+        }
+    }
+
+    fn send_hello(&mut self, epoch: WorkerEpoch, seq: u64, layers: Vec<Layer>) -> bool {
+        if epoch != self.core.epoch {
+            return true;
+        }
+        let mut metas = Vec::with_capacity(layers.len());
+        for layer in &layers {
+            if !self.snapshots.contains_key(&layer.snapshot) {
+                self.set_last_error("hello references missing snapshot");
+                return false;
+            }
+            metas.push(LayerMeta {
+                surface: layer.surface,
+                generation: layer.generation,
+                width: layer.width,
+                height: layer.height,
+                x: layer.x,
+                y: layer.y,
+                format: layer.format,
+            });
+        }
+        let Some(ipc) = self.worker.ipc.as_ref() else {
+            self.set_last_error("hello without worker ipc");
+            return false;
+        };
+        let fds: Vec<BorrowedFd<'_>> = layers
+            .iter()
+            .filter_map(|l| self.snapshots.get(&l.snapshot).map(|e| e.file.as_fd()))
+            .collect();
+        if fds.len() != metas.len() {
+            self.set_last_error("hello snapshot resolution mismatch");
+            return false;
+        }
+        match send_message(
+            ipc.as_fd(),
+            &Message::Hello {
+                epoch: epoch.0,
+                seq,
+                layers: metas,
+            },
+            &fds,
+        ) {
+            Ok(()) => {
+                self.ipc_messages = self.ipc_messages.saturating_add(1);
+                self.ipc_fds_passed = self.ipc_fds_passed.saturating_add(fds.len() as u64);
+                true
+            }
+            Err(e) => {
+                self.set_last_error(format!("send hello: {e}"));
+                false
+            }
+        }
+    }
+
+    fn spawn_worker(&mut self, epoch: WorkerEpoch) -> Result<(), String> {
+        if epoch != self.core.epoch {
+            return Ok(());
+        }
+        if self.worker.ipc.is_some() || self.worker.child.is_some() {
+            self.set_last_error("refusing to spawn while a worker is attached");
+            return Err("worker already attached".to_string());
+        }
+        let (parent_fd, child_fd) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(|e| format!("socketpair: {e}"))?;
+        fcntl_setfd(&child_fd, FdFlags::empty()).map_err(|e| format!("clearing cloexec: {e}"))?;
+        let child_raw = child_fd.as_raw_fd();
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+
+        let fault = self
+            .worker
+            .pending_fault
+            .take()
+            .or_else(|| self.config.worker_fault.clone());
+        self.worker.fault_counter = self.worker.fault_counter.saturating_add(1);
+        let marker = fault.as_ref().map(|_| {
+            self.runtime_dir.join(format!(
+                "fault-{}-{}.marker",
+                epoch.0, self.worker.fault_counter
+            ))
+        });
+
+        let mut cmd = Command::new(exe);
+        cmd.arg("worker")
+            .arg("--ipc-fd")
+            .arg(child_raw.to_string())
+            .arg("--epoch")
+            .arg(epoch.0.to_string())
+            .arg("--output")
+            .arg(&self.output_path);
+        if let Some(name) = &fault {
+            cmd.arg("--fault").arg(name);
+            if let Some(marker) = &marker {
+                cmd.arg("--fault-marker").arg(marker);
+            }
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+
+        let child = cmd.spawn().map_err(|e| format!("spawn worker: {e}"))?;
+        // Parent's copy of the child end is no longer needed.
+        drop(child_fd);
+        self.worker.worker_pid = Some(child.id());
+        self.worker.child = Some(child);
+        self.worker.ipc = Some(parent_fd);
+        self.worker.started_at = Some(Instant::now());
+        self.worker.current_fault_marker = marker;
+        let now = Instant::now();
+        self.worker.outstanding_since = None;
+        self.worker.last_progress = now;
+        Ok(())
+    }
+
+    fn retire_or_kill_current(&mut self, reason: FailureReason) {
+        let now = Instant::now();
+        self.worker.worker_pid = None;
+        self.worker.started_at = None;
+        self.worker.current_fault_marker = None;
+        match (self.worker.child.take(), self.worker.ipc.take()) {
+            (Some(mut child), Some(ipc)) => {
+                let alive = matches!(child.try_wait(), Ok(None));
+                if reason == FailureReason::Stall && alive {
+                    while let Some(old) = self.worker.retired.pop() {
+                        kill_and_reap(old);
+                    }
+                    let deadline = now + Duration::from_millis(self.config.worker_retire_grace_ms);
+                    self.worker.retired.push(RetiredWorker {
+                        ipc: Some(ipc),
+                        child: Some(child),
+                        deadline,
+                    });
+                } else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(ipc);
+                }
+            }
+            (Some(mut child), None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            (None, Some(ipc)) => drop(ipc),
+            (None, None) => {}
+        }
+    }
+
+    fn handle_worker_failure(&mut self, epoch: WorkerEpoch, reason: FailureReason, depth: u32) {
+        if epoch != self.core.epoch {
+            return;
+        }
+        let now = Instant::now();
+        let base = self.worker.outstanding_since.unwrap_or(now);
+        self.last_detect_us = now.saturating_duration_since(base).as_micros() as u64;
+        self.detect_at = Some(now);
+        self.recovering_from_failure = true;
+        self.worker.pending_spawn = None;
+        self.retire_or_kill_current(reason);
+        self.dispatch_event(Event::WorkerFailed { epoch, reason }, depth);
+    }
+
+    fn handle_current_message(&mut self, msg: Message, fds: Vec<OwnedFd>) -> bool {
+        let epoch = self.core.epoch;
+        let now = Instant::now();
+        match msg {
+            Message::Ready { epoch: e } => {
+                if e == epoch.0 {
+                    self.worker.last_progress = now;
+                }
+                self.dispatch_event(
+                    Event::WorkerReady {
+                        epoch: WorkerEpoch(e),
+                    },
+                    0,
+                );
+                true
+            }
+            Message::Presented {
+                epoch: e,
+                seq,
+                frame_seq: _,
+                timestamp_ns: _,
+            } => {
+                if e == epoch.0 {
+                    self.worker.last_progress = now;
+                }
+                self.dispatch_event(
+                    Event::WorkerPresented {
+                        epoch: WorkerEpoch(e),
+                        seq,
+                    },
+                    0,
+                );
+                true
+            }
+            Message::Error {
+                epoch: e,
+                code,
+                message,
+            } => {
+                self.set_last_error(format!("worker error {code}: {message}"));
+                if e == epoch.0 {
+                    self.handle_worker_failure(WorkerEpoch(e), FailureReason::WorkerError, 0);
+                }
+                true
+            }
+            _ => {
+                drop(fds);
+                self.set_last_error("worker sent authority-only message");
+                self.handle_worker_failure(epoch, FailureReason::Protocol, 0);
+                true
+            }
+        }
+    }
+
+    /// Drain messages from the current worker socket. Returns true if the
+    /// socket reached EOF or a protocol error (worker failure already handled).
+    fn drain_current_worker(&mut self) {
+        loop {
+            let Some(ipc) = self.worker.ipc.as_ref() else {
+                return;
+            };
+            match recv_message(ipc.as_fd(), true) {
+                Ok(Some((msg, fds))) => {
+                    self.handle_current_message(msg, fds);
+                }
+                Ok(None) => return,
+                Err(IpcError::Closed) => {
+                    self.handle_worker_failure(self.core.epoch, FailureReason::Exit, 0);
+                    return;
+                }
+                Err(IpcError::Protocol(reason)) => {
+                    self.set_last_error(format!("worker ipc protocol: {reason}"));
+                    self.handle_worker_failure(self.core.epoch, FailureReason::Protocol, 0);
+                    return;
+                }
+                Err(e) => {
+                    self.set_last_error(format!("worker ipc: {e}"));
+                    self.handle_worker_failure(self.core.epoch, FailureReason::Exit, 0);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn drain_retired(&mut self, index: usize) {
+        if index >= self.worker.retired.len() {
+            return;
+        }
+        let mut entry = self.worker.retired.remove(index);
+        let mut keep = true;
+        if let Some(ipc) = entry.ipc.as_ref() {
+            loop {
+                match recv_message(ipc.as_fd(), true) {
+                    Ok(Some((msg, _fds))) => {
+                        if let Message::Presented { epoch, seq, .. } = msg {
+                            // Old epochs are rejected by the core with no
+                            // effects; this exercises stale-completion safety.
+                            let _ = self
+                                .core
+                                .reduce(Event::WorkerPresented {
+                                    epoch: WorkerEpoch(epoch),
+                                    seq,
+                                })
+                                .map(|effects| {
+                                    // Any effect from a retired socket would be
+                                    // a bug; never execute it.
+                                    debug_assert!(effects.is_empty());
+                                });
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(IpcError::Closed) => {
+                        entry.ipc = None;
+                        break;
+                    }
+                    Err(_) => {
+                        entry.ipc = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(child) = entry.child.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                entry.child = None;
+            }
+        }
+        if entry.ipc.is_none() && entry.child.is_none() {
+            keep = false;
+        }
+        if keep && Instant::now() >= entry.deadline {
+            kill_and_reap_entry(&mut entry);
+            keep = false;
+        }
+        if keep {
+            self.worker.retired.push(entry);
+        }
+    }
+
+    fn accepted_connection(&mut self, listener: &ListeningSocket, display: &mut Display<Self>) {
+        loop {
+            match listener.accept() {
+                Ok(Some(stream)) => {
+                    if let Err(e) = stream.set_nonblocking(true) {
+                        self.set_last_error(format!("set client nonblocking: {e}"));
+                        continue;
+                    }
+                    let connection = self.clients.register();
+                    let data = Arc::new(PikesClientData {
+                        connection,
+                        compositor_state: CompositorClientState::default(),
+                        registry: self.clients.clone(),
+                    });
+                    match display.handle().insert_client(stream, data) {
+                        Ok(_client) => {
+                            self.dispatch_event(Event::AcceptConnection { connection }, 0);
+                        }
+                        Err(e) => {
+                            self.set_last_error(format!("insert client: {e}"));
+                            self.clients.disconnect(connection);
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    self.set_last_error(format!("accept: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn drain_disconnects(&mut self) {
+        for connection in self.clients.drain_disconnects() {
+            self.dispatch_event(Event::DisconnectConnection { connection }, 0);
+            let keys: Vec<SurfaceKey> = self
+                .surfaces
+                .keys()
+                .filter(|k| k.connection == connection)
+                .copied()
+                .collect();
+            for key in keys {
+                self.remove_surface_key(key);
+            }
+            self.callbacks.retain(|_, (conn, _)| *conn != connection);
+        }
+    }
+
+    pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
+        if let Some(surface) = self.surfaces.remove(&key) {
+            let id = surface.id();
+            self.surface_keys.remove(&id);
+            self.xdg_records.remove(&id);
+        }
+        self.generations.remove(&key);
+        self.dispatch_event(Event::RemoveSurface { surface: key }, 0);
+    }
+
+    fn ensure_initial_configure(&mut self, surface: &wl_surface::WlSurface) {
+        let Some(record) = self.xdg_records.get_mut(&surface.id()) else {
+            return;
+        };
+        if record.initial_configure_sent {
+            return;
+        }
+        // Initial configure with unconstrained size (0x0) and no states.
+        record.toplevel.configure(0, 0, Vec::new());
+        record.serial = record.serial.wrapping_add(1);
+        if record.serial == 0 {
+            record.serial = 1;
+        }
+        record.xdg_surface.configure(record.serial);
+        record.initial_configure_sent = true;
+    }
+
+    pub(crate) fn on_commit(&mut self, surface: &wl_surface::WlSurface) {
+        self.ensure_initial_configure(surface);
+        let Some(key) = self.surface_keys.get(&surface.id()).copied() else {
+            return;
+        };
+        let (buffer, callbacks) = with_states(surface, |states| {
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            let current = attrs.current();
+            let buffer = current.buffer.take();
+            let callbacks = std::mem::take(&mut current.frame_callbacks);
+            let _ = std::mem::take(&mut current.damage);
+            (buffer, callbacks)
+        });
+        let connection = key.connection;
+        let Some(assignment) = buffer else {
+            self.complete_callbacks_now(callbacks);
+            return;
+        };
+        match assignment {
+            BufferAssignment::Removed => {
+                self.complete_callbacks_now(callbacks);
+                self.remove_surface_key(key);
+            }
+            BufferAssignment::NewBuffer(buffer) => {
+                let snapshot_result = self.create_snapshot(&buffer);
+                // Authority owns an immutable copy now; client buffer is free.
+                buffer.release();
+                match snapshot_result {
+                    Ok(entry) => {
+                        let snapshot_id = SnapshotId(self.next_snapshot_id);
+                        self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
+                        let generation = self
+                            .generations
+                            .entry(key)
+                            .and_modify(|g| *g = g.saturating_add(1))
+                            .or_insert(1);
+                        let generation = *generation;
+                        let layer = Layer {
+                            surface: key,
+                            snapshot: snapshot_id,
+                            generation,
+                            width: entry.width,
+                            height: entry.height,
+                            x: 0,
+                            y: 0,
+                            format: entry.format,
+                        };
+                        self.snapshots.insert(snapshot_id, entry);
+                        let effects_result = self.core.reduce(Event::Commit { layer });
+                        match effects_result {
+                            Ok(effects) => {
+                                let has_committed = effects
+                                    .iter()
+                                    .any(|e| matches!(e, Effect::Committed { .. }));
+                                if has_committed {
+                                    if callbacks.is_empty() {
+                                        // no callbacks to track
+                                    } else {
+                                        if let Some(seq) = effects.iter().find_map(|e| match e {
+                                            Effect::Committed { seq } => Some(*seq),
+                                            _ => None,
+                                        }) {
+                                            self.callbacks.insert(seq, (connection, callbacks));
+                                        }
+                                    }
+                                } else {
+                                    self.complete_callbacks_now(callbacks);
+                                }
+                                self.apply_effects(effects, 0);
+                                // The snapshot might never have been referenced
+                                // if the commit was accepted but not presented
+                                // (for example in Degraded state); it is still
+                                // held by the scene in that case.
+                            }
+                            Err(err) => {
+                                self.rejected_commits = self.rejected_commits.saturating_add(1);
+                                self.set_last_error(format!("commit rejected: {err:?}"));
+                                self.complete_callbacks_now(callbacks);
+                                self.snapshots.remove(&snapshot_id);
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        self.rejected_commits = self.rejected_commits.saturating_add(1);
+                        self.set_last_error(format!("snapshot rejected: {reason}"));
+                        self.complete_callbacks_now(callbacks);
+                    }
+                }
+            }
+        }
+    }
+
+    fn complete_callbacks_now(&mut self, callbacks: Vec<wl_callback::WlCallback>) {
+        if callbacks.is_empty() {
+            return;
+        }
+        let now = self.now_ms();
+        for callback in callbacks {
+            let _ = callback.done(now);
+        }
+    }
+
+    fn create_snapshot(&mut self, buffer: &wl_buffer::WlBuffer) -> Result<SnapshotEntry, String> {
+        let copied = with_buffer_contents(
+            buffer,
+            |ptr, len, data| -> Result<(Vec<u8>, u32, u32, PixelFormat), &'static str> {
+                let format = match data.format {
+                    wl_shm::Format::Argb8888 => PixelFormat::Argb8888,
+                    wl_shm::Format::Xrgb8888 => PixelFormat::Xrgb8888,
+                    _ => return Err("unsupported format"),
+                };
+                if data.width <= 0 || data.height <= 0 {
+                    return Err("nonpositive dimension");
+                }
+                let width = data.width as u32;
+                let height = data.height as u32;
+                if width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+                    return Err("dimension over limit");
+                }
+                let row = width.checked_mul(4).ok_or("row overflow")?;
+                let stride = u32::try_from(data.stride).map_err(|_| "negative stride")?;
+                if stride < row {
+                    return Err("stride smaller than row");
+                }
+                let offset = usize::try_from(data.offset).map_err(|_| "negative offset")?;
+                let total = (stride as usize)
+                    .checked_mul(height as usize)
+                    .ok_or("size overflow")?;
+                let end = offset.checked_add(total).ok_or("offset overflow")?;
+                if end > len {
+                    return Err("buffer exceeds pool");
+                }
+                let snap_len = (row as usize)
+                    .checked_mul(height as usize)
+                    .ok_or("snapshot overflow")?;
+                if snap_len > crate::core::MAX_SNAPSHOT_BYTES {
+                    return Err("snapshot over limit");
+                }
+                let mut snap = vec![0u8; snap_len];
+                // SAFETY: `ptr` is valid for `len` bytes for the duration of this
+                // closure (Smithay contract). Bounds were checked above. The client
+                // may mutate shared memory concurrently, so we perform volatile
+                // reads and never create references or slices into client memory.
+                unsafe {
+                    let src = ptr.add(offset);
+                    for y in 0..height as usize {
+                        let srow = src.add(y * stride as usize);
+                        let drow = y * row as usize;
+                        for x in 0..row as usize {
+                            snap[drow + x] = srow.add(x).read_volatile();
+                        }
+                    }
+                }
+                Ok((snap, width, height, format))
+            },
+        );
+        let (pixels, width, height, format) = match copied {
+            Ok(Ok(v)) => v,
+            Ok(Err(reason)) => return Err(reason.to_string()),
+            Err(e) => return Err(format!("shm access: {e}")),
+        };
+        let fd = memfd_create(
+            "pikes-snapshot",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|e| format!("memfd: {e}"))?;
+        ftruncate(&fd, pixels.len() as u64).map_err(|e| format!("ftruncate: {e}"))?;
+        let file = File::from(fd);
+        file.write_all_at(&pixels, 0)
+            .map_err(|e| format!("snapshot write: {e}"))?;
+        fcntl_add_seals(
+            &file,
+            SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+        )
+        .map_err(|e| format!("snapshot seal: {e}"))?;
+        self.snapshot_bytes_copied = self
+            .snapshot_bytes_copied
+            .saturating_add(pixels.len() as u64);
+        self.snapshots_created = self.snapshots_created.saturating_add(1);
+        Ok(SnapshotEntry {
+            file,
+            width,
+            height,
+            format,
+        })
+    }
+
+    fn worker_busy(&self) -> bool {
+        match self.core.phase {
+            WorkerPhase::Starting => self.worker.child.is_some(),
+            WorkerPhase::Recovering => {
+                if self.worker.pending_spawn.is_some() {
+                    false
+                } else if self.core.restore_in_progress() {
+                    true
+                } else {
+                    self.worker.child.is_some()
+                }
+            }
+            WorkerPhase::Running => self.core.in_flight_len() > 0,
+            WorkerPhase::Degraded => false,
+        }
+    }
+
+    fn update_outstanding(&mut self, now: Instant) {
+        if self.worker_busy() {
+            if self.worker.outstanding_since.is_none() {
+                self.worker.outstanding_since = Some(now);
+                self.worker.last_progress = now;
+            }
+        } else {
+            self.worker.outstanding_since = None;
+        }
+    }
+
+    fn next_timeout(&mut self, now: Instant) -> Option<Duration> {
+        let mut best: Option<Instant> = None;
+        let mut consider = |deadline: Instant| {
+            best = Some(match best {
+                Some(b) => b.min(deadline),
+                None => deadline,
+            });
+        };
+        if let Some((_epoch, deadline)) = self.worker.pending_spawn {
+            consider(deadline);
+        }
+        if self.worker.outstanding_since.is_some() {
+            let deadline =
+                self.worker.last_progress + Duration::from_millis(self.config.worker_stall_ms);
+            consider(deadline);
+        }
+        for retired in &self.worker.retired {
+            consider(retired.deadline);
+        }
+        best.map(|b| b.saturating_duration_since(now))
+    }
+
+    fn process_timers(&mut self, now: Instant) {
+        if let Some((epoch, deadline)) = self.worker.pending_spawn {
+            if now >= deadline {
+                self.worker.pending_spawn = None;
+                if self.core.epoch.0 == epoch && self.core.phase == WorkerPhase::Recovering {
+                    let epoch = WorkerEpoch(epoch);
+                    if let Err(msg) = self.spawn_worker(epoch) {
+                        self.set_last_error(msg);
+                        self.handle_worker_failure(epoch, FailureReason::SpawnFailed, 0);
+                    }
+                }
+            }
+        }
+        if self.worker.outstanding_since.is_some() {
+            let deadline =
+                self.worker.last_progress + Duration::from_millis(self.config.worker_stall_ms);
+            if now >= deadline {
+                self.handle_worker_failure(self.core.epoch, FailureReason::Stall, 0);
+            }
+        }
+        let mut kill_indices = Vec::new();
+        for (i, retired) in self.worker.retired.iter_mut().enumerate() {
+            let mut done = false;
+            if let Some(child) = retired.child.as_mut() {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    retired.child = None;
+                }
+            }
+            if retired.ipc.is_none() && retired.child.is_none() {
+                done = true;
+            }
+            if now >= retired.deadline {
+                kill_and_reap_entry(retired);
+                done = true;
+            }
+            if done {
+                kill_indices.push(i);
+            }
+        }
+        for i in kill_indices.into_iter().rev() {
+            self.worker.retired.remove(i);
+        }
+    }
+
+    fn handle_control(&mut self) {
+        loop {
+            match self.ctl_listener.accept() {
+                Ok((mut stream, _addr)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 512];
+                    let mut used = 0usize;
+                    loop {
+                        match stream.read(&mut buf[used..]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                used += n;
+                                if buf[..used].contains(&b'\n') || used == buf.len() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let command = String::from_utf8_lossy(&buf[..used]);
+                    let response = self.execute_control(command.trim());
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    self.set_last_error(format!("ctl accept: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn status_text(&self) -> String {
+        let mut out = String::new();
+        let phase = match self.core.phase {
+            WorkerPhase::Starting => "starting",
+            WorkerPhase::Running => "running",
+            WorkerPhase::Recovering => "recovering",
+            WorkerPhase::Degraded => "degraded",
+        };
+        out.push_str(&format!("phase={phase}\n"));
+        out.push_str(&format!("epoch={}\n", self.core.epoch.0));
+        out.push_str(&format!(
+            "worker_pid={}\n",
+            self.worker.worker_pid.unwrap_or(0)
+        ));
+        out.push_str(&format!("restarts={}\n", self.core.restart_attempts));
+        out.push_str(&format!(
+            "consecutive_failures={}\n",
+            self.core.consecutive_failures
+        ));
+        out.push_str(&format!(
+            "accepted_connections={}\n",
+            self.core.accepted_total
+        ));
+        out.push_str(&format!("active_connections={}\n", self.core.active.len()));
+        let ids: Vec<String> = self.core.active.iter().map(|c| c.0.to_string()).collect();
+        out.push_str(&format!("active_connection_ids={}\n", ids.join(",")));
+        out.push_str(&format!("commits={}\n", self.core.commits));
+        out.push_str(&format!("rejected_commits={}\n", self.rejected_commits));
+        out.push_str(&format!("presented_seq={}\n", self.core.presented_seq));
+        out.push_str(&format!("stale_rejected={}\n", self.core.stale_rejected));
+        out.push_str(&format!(
+            "duplicates_ignored={}\n",
+            self.core.duplicates_ignored
+        ));
+        out.push_str(&format!("in_flight={}\n", self.core.in_flight_len()));
+        out.push_str(&format!(
+            "pending_callbacks={}\n",
+            self.core.pending_callbacks()
+        ));
+        out.push_str(&format!("snapshots={}\n", self.snapshots.len()));
+        out.push_str(&format!("output_path={}\n", self.output_path.display()));
+        out.push_str(&format!(
+            "fault_armed={}\n",
+            self.worker.pending_fault.as_deref().unwrap_or("-")
+        ));
+        out.push_str(&format!(
+            "fault_marker={}\n",
+            self.worker
+                .current_fault_marker
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        out.push_str(&format!("last_detect_us={}\n", self.last_detect_us));
+        out.push_str(&format!("last_recover_us={}\n", self.last_recover_us));
+        out.push_str(&format!(
+            "last_worker_error={}\n",
+            if self.last_worker_error.is_empty() {
+                "-"
+            } else {
+                self.last_worker_error.as_str()
+            }
+        ));
+        out.push_str(&format!("retired_workers={}\n", self.worker.retired.len()));
+        out.push_str(&format!("ipc_messages={}\n", self.ipc_messages));
+        out.push_str(&format!("ipc_fds_passed={}\n", self.ipc_fds_passed));
+        out.push_str(&format!(
+            "snapshot_bytes_copied={}\n",
+            self.snapshot_bytes_copied
+        ));
+        out.push_str(&format!("snapshots_created={}\n", self.snapshots_created));
+        out
+    }
+
+    fn execute_control(&mut self, command: &str) -> String {
+        let mut parts = command.split_whitespace();
+        match parts.next() {
+            Some("status") => format!("ok\n{}end\n", self.status_text()),
+            Some("arm-fault") => {
+                let name = parts.next().unwrap_or("");
+                if name.is_empty() || name == "none" {
+                    self.worker.pending_fault = None;
+                    return "ok cleared\n".to_string();
+                }
+                if !FAULT_NAMES.contains(&name) {
+                    return "err unknown fault\n".to_string();
+                }
+                self.worker.pending_fault = Some(name.to_string());
+                format!("ok armed {name}\n")
+            }
+            Some("release-fault") => match &self.worker.current_fault_marker {
+                Some(marker) => {
+                    let mut release = marker.as_os_str().to_os_string();
+                    release.push(".release");
+                    match fs::write(PathBuf::from(release), b"go\n") {
+                        Ok(()) => "ok released\n".to_string(),
+                        Err(e) => format!("err {e}\n"),
+                    }
+                }
+                None => "err no fault marker\n".to_string(),
+            },
+            Some("quit") => {
+                self.quitting = true;
+                "ok bye\n".to_string()
+            }
+            _ => "err unknown command\n".to_string(),
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(mut child) = self.worker.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.worker.ipc = None;
+        while let Some(entry) = self.worker.retired.pop() {
+            kill_and_reap(entry);
+        }
+        let _ = fs::remove_file(self.runtime_dir.join("ready"));
+        let _ = fs::remove_file(self.runtime_dir.join("ctl.sock"));
+        let _ = fs::remove_file(self.runtime_dir.join(&self.config.socket_name));
+        let _ = fs::remove_file(
+            self.runtime_dir
+                .join(format!("{}.lock", self.config.socket_name)),
+        );
+        let _ = self.display_handle.flush_clients();
+    }
+}
+
+fn kill_and_reap(mut worker: RetiredWorker) {
+    if let Some(mut child) = worker.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    drop(worker.ipc.take());
+}
+
+fn kill_and_reap_entry(worker: &mut RetiredWorker) {
+    if let Some(mut child) = worker.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    drop(worker.ipc.take());
+}
+
+/// Run the session authority event loop until `quit` or a fatal setup error.
+pub fn run_session(config: SessionConfig) -> Result<(), String> {
+    fs::create_dir_all(&config.runtime_dir).map_err(|e| format!("create runtime dir: {e}"))?;
+    fs::set_permissions(&config.runtime_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod runtime dir: {e}"))?;
+
+    let output_path = config.runtime_dir.join("headless-0.frame");
+    let output_file = create_output_file(&output_path, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        .map_err(|e| format!("create output: {e}"))?;
+
+    let wayland_path = config.runtime_dir.join(&config.socket_name);
+    let _ = fs::remove_file(&wayland_path);
+    let listener = ListeningSocket::bind_absolute(wayland_path)
+        .map_err(|e| format!("bind wayland socket: {e}"))?;
+
+    let ctl_path = config.runtime_dir.join("ctl.sock");
+    let _ = fs::remove_file(&ctl_path);
+    let ctl_listener = UnixListener::bind(&ctl_path).map_err(|e| format!("bind ctl: {e}"))?;
+    ctl_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("ctl nonblocking: {e}"))?;
+
+    let mut display = Display::<SessionState>::new().map_err(|e| format!("display: {e}"))?;
+    let dh = display.handle();
+    let compositor_state = CompositorState::new::<SessionState>(&dh);
+    let shm_state = ShmState::new::<SessionState>(&dh, []);
+    let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(1, ());
+    let output_manager_state = OutputManagerState::new();
+
+    let output = Output::new(
+        "HEADLESS-1".to_string(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Pikes".to_string(),
+            model: "Software Headless".to_string(),
+        },
+    );
+    let _ = output.create_global::<SessionState>(&dh);
+    let mode = OutputMode {
+        size: (OUTPUT_WIDTH as i32, OUTPUT_HEIGHT as i32).into(),
+        refresh: 60_000,
+    };
+    output.change_current_state(
+        Some(mode),
+        Some(Transform::Normal),
+        Some(Scale::Integer(1)),
+        Some((0, 0).into()),
+    );
+    output.set_preferred(mode);
+
+    let now = Instant::now();
+    let mut state = SessionState {
+        core: SessionCore::new(WorkerEpoch(1)),
+        compositor_state,
+        shm_state,
+        output_manager_state,
+        output,
+        display_handle: dh,
+        runtime_dir: config.runtime_dir.clone(),
+        output_path: output_path.clone(),
+        output_file,
+        config: config.clone(),
+        snapshots: BTreeMap::new(),
+        next_snapshot_id: 1,
+        surfaces: BTreeMap::new(),
+        surface_keys: std::collections::HashMap::new(),
+        generations: BTreeMap::new(),
+        xdg_records: std::collections::HashMap::new(),
+        callbacks: BTreeMap::new(),
+        clients: Arc::new(ClientRegistry::new()),
+        next_surface_id: 1,
+        started: now,
+        worker: WorkerRuntime::new(now),
+        ctl_listener,
+        quitting: false,
+        rejected_commits: 0,
+        last_worker_error: String::new(),
+        last_detect_us: 0,
+        last_recover_us: 0,
+        detect_at: None,
+        recovering_from_failure: false,
+        ipc_messages: 0,
+        ipc_fds_passed: 0,
+        snapshot_bytes_copied: 0,
+        snapshots_created: 0,
+    };
+
+    // Initial worker attempt.
+    let initial_epoch = state.core.epoch;
+    if let Err(msg) = state.spawn_worker(initial_epoch) {
+        state.set_last_error(msg);
+        state.handle_worker_failure(initial_epoch, FailureReason::SpawnFailed, 0);
+    }
+
+    fs::write(
+        config.runtime_dir.join("ready"),
+        format!("pid={}\n", std::process::id()),
+    )
+    .map_err(|e| format!("write ready marker: {e}"))?;
+
+    let loop_result: Result<(), String> = (|| {
+        while !state.quitting {
+            let now = Instant::now();
+            state.process_timers(now);
+            state.update_outstanding(Instant::now());
+
+            let timeout = state.next_timeout(Instant::now());
+            let timeout_ts = timeout.and_then(|d| Timespec::try_from(d).ok());
+
+            let (targets, revents) = {
+                let mut targets = Vec::new();
+                let mut pfds: Vec<PollFd<'_>> = Vec::new();
+                pfds.push(PollFd::new(&display, PollFlags::IN));
+                targets.push(PollTarget::Display);
+                pfds.push(PollFd::new(&listener, PollFlags::IN));
+                targets.push(PollTarget::WaylandAccept);
+                pfds.push(PollFd::new(&state.ctl_listener, PollFlags::IN));
+                targets.push(PollTarget::Control);
+                if let Some(ipc) = state.worker.ipc.as_ref() {
+                    pfds.push(PollFd::new(ipc, PollFlags::IN));
+                    targets.push(PollTarget::WorkerIpc);
+                }
+                for (i, retired) in state.worker.retired.iter().enumerate() {
+                    if let Some(ipc) = retired.ipc.as_ref() {
+                        pfds.push(PollFd::new(ipc, PollFlags::IN));
+                        targets.push(PollTarget::Retired(i));
+                    }
+                }
+                match poll(&mut pfds, timeout_ts.as_ref()) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(e) => return Err(format!("poll: {e}")),
+                }
+                let revents: Vec<PollFlags> = pfds.iter().map(|p| p.revents()).collect();
+                (targets, revents)
+            };
+
+            let mut retired_index: Option<usize> = None;
+            for (target, revents) in targets.into_iter().zip(revents.into_iter()) {
+                if !revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                    continue;
+                }
+                match target {
+                    PollTarget::Display => match display.dispatch_clients(&mut state) {
+                        Ok(_) => {}
+                        Err(e) => state.set_last_error(format!("dispatch: {e}")),
+                    },
+                    PollTarget::WaylandAccept => {
+                        state.accepted_connection(&listener, &mut display);
+                    }
+                    PollTarget::Control => {
+                        state.handle_control();
+                    }
+                    PollTarget::WorkerIpc => {
+                        state.drain_current_worker();
+                    }
+                    PollTarget::Retired(i) => {
+                        if retired_index.is_none() {
+                            retired_index = Some(i);
+                        }
+                    }
+                }
+            }
+            if let Some(i) = retired_index {
+                state.drain_retired(i);
+            }
+            state.drain_disconnects();
+            if let Err(e) = display.flush_clients() {
+                state.set_last_error(format!("flush: {e}"));
+            }
+        }
+        Ok(())
+    })();
+
+    state.cleanup();
+    loop_result
+}
+
+enum PollTarget {
+    Display,
+    WaylandAccept,
+    Control,
+    WorkerIpc,
+    Retired(usize),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_registry_allocates_and_tracks_disconnect() {
+        let reg = ClientRegistry::new();
+        let a = reg.register();
+        let b = reg.register();
+        assert_ne!(a, b);
+        reg.disconnect(a);
+        assert_eq!(reg.drain_disconnects(), vec![a]);
+    }
+}

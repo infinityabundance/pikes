@@ -1,0 +1,671 @@
+//! Pure session state and deterministic transitions.
+//!
+//! This module contains no protocol objects, file descriptors, renderer
+//! handles, clocks or unsafe code. Every transition from a validated event
+//! produces a bounded set of effects; the session authority executes them.
+#![deny(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Fixed headless lab output geometry.
+pub const OUTPUT_WIDTH: u32 = 320;
+pub const OUTPUT_HEIGHT: u32 = 240;
+
+/// Hard limits. All arithmetic touching client input is checked against these.
+pub const MAX_LAYERS: usize = 16;
+pub const MAX_SURFACE_DIM: u32 = 4096;
+pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+pub const MAX_IN_FLIGHT: usize = 64;
+pub const MAX_PENDING_CALLBACKS: usize = 128;
+pub const MAX_FDS_PER_MESSAGE: usize = 17;
+
+/// Number of replacement worker attempts allowed after the initial worker
+/// fails before the authority enters `Degraded`.
+pub const MAX_RESTART_ATTEMPTS: u32 = 4;
+
+/// Session epoch identifying one presentation worker generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkerEpoch(pub u64);
+
+/// Per-connection identity assigned by the authority at accept time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectionId(pub u64);
+
+/// Stable identity of a committed surface: owning connection plus a
+/// monotonically increasing per-session surface number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SurfaceKey {
+    pub connection: ConnectionId,
+    pub surface: u64,
+}
+
+/// Authority-owned snapshot resource identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SnapshotId(pub u64);
+
+/// Pixel layouts accepted in the M0 software path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Argb8888,
+    Xrgb8888,
+}
+
+impl PixelFormat {
+    pub fn from_wl(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Argb8888),
+            1 => Some(Self::Xrgb8888),
+            _ => None,
+        }
+    }
+
+    pub fn to_wl(self) -> u32 {
+        match self {
+            Self::Argb8888 => 0,
+            Self::Xrgb8888 => 1,
+        }
+    }
+
+    pub fn bytes_per_pixel(self) -> u32 {
+        4
+    }
+}
+
+/// One composited layer described entirely by metadata and resource ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layer {
+    pub surface: SurfaceKey,
+    pub snapshot: SnapshotId,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub format: PixelFormat,
+}
+
+impl Layer {
+    pub fn validate(&self) -> Result<(), StateError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(StateError::InvalidGeometry);
+        }
+        if self.width > MAX_SURFACE_DIM || self.height > MAX_SURFACE_DIM {
+            return Err(StateError::InvalidGeometry);
+        }
+        let bytes = (self.width as u64)
+            .checked_mul(self.height as u64)
+            .and_then(|p| p.checked_mul(self.format.bytes_per_pixel() as u64))
+            .ok_or(StateError::InvalidGeometry)?;
+        if bytes > MAX_SNAPSHOT_BYTES as u64 {
+            return Err(StateError::InvalidGeometry);
+        }
+        Ok(())
+    }
+}
+
+/// Explicit lifecycle of the replaceable presentation worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerPhase {
+    Starting,
+    Running,
+    Recovering,
+    Degraded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureReason {
+    Exit,
+    Stall,
+    Protocol,
+    SpawnFailed,
+    WorkerError,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateError {
+    LayerLimit,
+    InFlightFull,
+    PendingCallbacksFull,
+    InvalidGeometry,
+    SequenceExhausted,
+    EpochExhausted,
+}
+
+/// Validated inputs to the deterministic reducer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    AcceptConnection {
+        connection: ConnectionId,
+    },
+    DisconnectConnection {
+        connection: ConnectionId,
+    },
+    Commit {
+        layer: Layer,
+    },
+    RemoveSurface {
+        surface: SurfaceKey,
+    },
+    WorkerReady {
+        epoch: WorkerEpoch,
+    },
+    WorkerPresented {
+        epoch: WorkerEpoch,
+        seq: u64,
+    },
+    WorkerFailed {
+        epoch: WorkerEpoch,
+        reason: FailureReason,
+    },
+}
+
+/// Effects the authority must execute. Effects never carry pixel payloads or
+/// protocol handles; the authority resolves snapshot ids and callback objects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Committed {
+        seq: u64,
+    },
+    SendPresent {
+        seq: u64,
+        layer: Layer,
+    },
+    SendRemove {
+        seq: u64,
+        surface: SurfaceKey,
+    },
+    CompleteCallbacks {
+        seq: u64,
+    },
+    ReleaseSnapshot(SnapshotId),
+    SendHello {
+        epoch: WorkerEpoch,
+        seq: u64,
+        layers: Vec<Layer>,
+    },
+    SpawnWorker {
+        epoch: WorkerEpoch,
+        attempt: u32,
+        backoff_ms: u64,
+    },
+    InvalidateOutput {
+        epoch: WorkerEpoch,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InFlight {
+    pub snapshot: SnapshotId,
+    pub surface: SurfaceKey,
+    pub generation: u64,
+}
+
+/// Deterministic, single-writer session core.
+#[derive(Debug)]
+pub struct SessionCore {
+    pub epoch: WorkerEpoch,
+    pub phase: WorkerPhase,
+    pub scene: BTreeMap<SurfaceKey, Layer>,
+    in_flight: BTreeMap<u64, InFlight>,
+    uncompleted: BTreeSet<u64>,
+    restore_seq: Option<u64>,
+    next_seq: u64,
+    pub accepted_total: u64,
+    pub active: BTreeSet<ConnectionId>,
+    pub commits: u64,
+    pub presented_seq: u64,
+    pub stale_rejected: u64,
+    pub duplicates_ignored: u64,
+    pub restart_attempts: u32,
+    pub consecutive_failures: u32,
+    pub last_failure: Option<FailureReason>,
+}
+
+impl SessionCore {
+    pub fn new(initial_epoch: WorkerEpoch) -> Self {
+        Self {
+            epoch: initial_epoch,
+            phase: WorkerPhase::Starting,
+            scene: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            uncompleted: BTreeSet::new(),
+            restore_seq: None,
+            next_seq: 1,
+            accepted_total: 0,
+            active: BTreeSet::new(),
+            commits: 0,
+            presented_seq: 0,
+            stale_rejected: 0,
+            duplicates_ignored: 0,
+            restart_attempts: 0,
+            consecutive_failures: 0,
+            last_failure: None,
+        }
+    }
+
+    fn alloc_seq(&mut self) -> Result<u64, StateError> {
+        let seq = self.next_seq;
+        self.next_seq = seq.checked_add(1).ok_or(StateError::SequenceExhausted)?;
+        Ok(seq)
+    }
+
+    pub fn in_flight_len(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn pending_callbacks(&self) -> usize {
+        self.uncompleted.len()
+    }
+
+    pub fn restore_in_progress(&self) -> bool {
+        self.restore_seq.is_some()
+    }
+
+    /// Snapshots still referenced by the scene or by an in-flight use.
+    pub fn live_snapshots(&self) -> BTreeSet<SnapshotId> {
+        let mut live: BTreeSet<SnapshotId> = self.scene.values().map(|l| l.snapshot).collect();
+        live.extend(self.in_flight.values().map(|u| u.snapshot));
+        live
+    }
+
+    fn snapshot_referenced(&self, snapshot: SnapshotId) -> bool {
+        self.scene.values().any(|l| l.snapshot == snapshot)
+            || self.in_flight.values().any(|u| u.snapshot == snapshot)
+    }
+
+    /// Deterministic, bounded backoff for replacement workers.
+    pub fn backoff_ms(attempt: u32) -> u64 {
+        match attempt {
+            0 | 1 => 0,
+            2 => 25,
+            3 => 50,
+            4 => 100,
+            _ => 200,
+        }
+    }
+
+    pub fn reduce(&mut self, event: Event) -> Result<Vec<Effect>, StateError> {
+        let mut effects = Vec::new();
+        match event {
+            Event::AcceptConnection { connection } => {
+                self.accepted_total = self
+                    .accepted_total
+                    .checked_add(1)
+                    .ok_or(StateError::SequenceExhausted)?;
+                self.active.insert(connection);
+            }
+            Event::DisconnectConnection { connection } => {
+                self.active.remove(&connection);
+            }
+            Event::Commit { layer } => {
+                layer.validate()?;
+                if !self.scene.contains_key(&layer.surface) && self.scene.len() >= MAX_LAYERS {
+                    return Err(StateError::LayerLimit);
+                }
+                if self.phase == WorkerPhase::Running && self.in_flight.len() >= MAX_IN_FLIGHT {
+                    return Err(StateError::InFlightFull);
+                }
+                if self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
+                    return Err(StateError::PendingCallbacksFull);
+                }
+                let seq = self.alloc_seq()?;
+                let old = self.scene.insert(layer.surface, layer);
+                self.commits += 1;
+                self.uncompleted.insert(seq);
+                effects.push(Effect::Committed { seq });
+                if self.phase == WorkerPhase::Running {
+                    self.in_flight.insert(
+                        seq,
+                        InFlight {
+                            snapshot: layer.snapshot,
+                            surface: layer.surface,
+                            generation: layer.generation,
+                        },
+                    );
+                    effects.push(Effect::SendPresent { seq, layer });
+                }
+                if let Some(old) = old {
+                    if old.snapshot != layer.snapshot && !self.snapshot_referenced(old.snapshot) {
+                        effects.push(Effect::ReleaseSnapshot(old.snapshot));
+                    }
+                }
+            }
+            Event::RemoveSurface { surface } => {
+                if let Some(old) = self.scene.remove(&surface) {
+                    let seq = if self.phase == WorkerPhase::Running {
+                        let seq = self.alloc_seq()?;
+                        effects.push(Effect::SendRemove { seq, surface });
+                        seq
+                    } else {
+                        0
+                    };
+                    let _ = seq;
+                    if !self.snapshot_referenced(old.snapshot) {
+                        effects.push(Effect::ReleaseSnapshot(old.snapshot));
+                    }
+                }
+            }
+            Event::WorkerReady { epoch } => {
+                if epoch != self.epoch {
+                    self.stale_rejected += 1;
+                    return Ok(effects);
+                }
+                if matches!(self.phase, WorkerPhase::Starting | WorkerPhase::Recovering) {
+                    let seq = self.alloc_seq()?;
+                    self.restore_seq = Some(seq);
+                    self.phase = WorkerPhase::Recovering;
+                    effects.push(Effect::SendHello {
+                        epoch,
+                        seq,
+                        layers: self.scene.values().copied().collect(),
+                    });
+                }
+            }
+            Event::WorkerPresented { epoch, seq } => {
+                if epoch != self.epoch {
+                    self.stale_rejected += 1;
+                    return Ok(effects);
+                }
+                if self.restore_seq == Some(seq) && self.phase == WorkerPhase::Recovering {
+                    self.restore_seq = None;
+                    self.phase = WorkerPhase::Running;
+                    self.consecutive_failures = 0;
+                    self.presented_seq = seq;
+                    let pending: Vec<u64> = self.uncompleted.iter().copied().collect();
+                    self.uncompleted.clear();
+                    for pending_seq in pending {
+                        effects.push(Effect::CompleteCallbacks { seq: pending_seq });
+                    }
+                } else if let Some(use_) = self.in_flight.remove(&seq) {
+                    self.uncompleted.remove(&seq);
+                    self.presented_seq = seq;
+                    effects.push(Effect::CompleteCallbacks { seq });
+                    if !self.snapshot_referenced(use_.snapshot) {
+                        effects.push(Effect::ReleaseSnapshot(use_.snapshot));
+                    }
+                } else {
+                    // Duplicate, unknown or out-of-order completion: idempotent.
+                    self.duplicates_ignored += 1;
+                }
+            }
+            Event::WorkerFailed { epoch, reason } => {
+                if epoch != self.epoch {
+                    self.stale_rejected += 1;
+                    return Ok(effects);
+                }
+                self.last_failure = Some(reason);
+                self.restore_seq = None;
+                let old_in_flight: Vec<InFlight> = self.in_flight.values().copied().collect();
+                self.in_flight.clear();
+                // Scene snapshots stay alive for restoration; retired uses are
+                // released once nothing else references them.
+                let mut releasable = BTreeSet::new();
+                for use_ in old_in_flight {
+                    if !self.snapshot_referenced(use_.snapshot) {
+                        releasable.insert(use_.snapshot);
+                    }
+                }
+                let new_epoch = match self.epoch.0.checked_add(1) {
+                    Some(next) => WorkerEpoch(next),
+                    None => {
+                        self.phase = WorkerPhase::Degraded;
+                        effects.push(Effect::InvalidateOutput { epoch: self.epoch });
+                        return Ok(effects);
+                    }
+                };
+                self.epoch = new_epoch;
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                effects.push(Effect::InvalidateOutput { epoch: new_epoch });
+                if self.consecutive_failures > MAX_RESTART_ATTEMPTS {
+                    self.phase = WorkerPhase::Degraded;
+                } else {
+                    self.phase = WorkerPhase::Recovering;
+                    self.restart_attempts = self.restart_attempts.saturating_add(1);
+                    effects.push(Effect::SpawnWorker {
+                        epoch: new_epoch,
+                        attempt: self.consecutive_failures,
+                        backoff_ms: Self::backoff_ms(self.consecutive_failures),
+                    });
+                }
+                for snapshot in releasable {
+                    effects.push(Effect::ReleaseSnapshot(snapshot));
+                }
+            }
+        }
+        Ok(effects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(id: u64) -> ConnectionId {
+        ConnectionId(id)
+    }
+
+    fn layer(surface: u64, snapshot: u64, generation: u64) -> Layer {
+        Layer {
+            surface: SurfaceKey {
+                connection: conn(1),
+                surface,
+            },
+            snapshot: SnapshotId(snapshot),
+            generation,
+            width: 16,
+            height: 16,
+            x: 0,
+            y: 0,
+            format: PixelFormat::Xrgb8888,
+        }
+    }
+
+    fn ready_and_restore(core: &mut SessionCore) -> Vec<Effect> {
+        let epoch = core.epoch;
+        let mut effects = core.reduce(Event::WorkerReady { epoch }).unwrap();
+        let seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendHello { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("hello");
+        effects.extend(core.reduce(Event::WorkerPresented { epoch, seq }).unwrap());
+        effects
+    }
+
+    #[test]
+    fn commit_presents_and_completes_once() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        ready_and_restore(&mut core);
+        assert_eq!(core.phase, WorkerPhase::Running);
+
+        let effects = core
+            .reduce(Event::Commit {
+                layer: layer(1, 10, 1),
+            })
+            .unwrap();
+        let seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Committed { seq } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        assert!(effects.contains(&Effect::SendPresent {
+            seq,
+            layer: layer(1, 10, 1)
+        }));
+
+        let effects = core
+            .reduce(Event::WorkerPresented {
+                epoch: WorkerEpoch(1),
+                seq,
+            })
+            .unwrap();
+        assert_eq!(effects, vec![Effect::CompleteCallbacks { seq }]);
+        // Duplicate completion is ignored.
+        let effects = core
+            .reduce(Event::WorkerPresented {
+                epoch: WorkerEpoch(1),
+                seq,
+            })
+            .unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(core.duplicates_ignored, 1);
+    }
+
+    #[test]
+    fn snapshot_survives_worker_failure_and_new_commit_releases_it() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        ready_and_restore(&mut core);
+        core.reduce(Event::Commit {
+            layer: layer(1, 10, 1),
+        })
+        .unwrap();
+        // Worker dies while idle: scene snapshot 10 must be released by nobody.
+        let effects = core
+            .reduce(Event::WorkerFailed {
+                epoch: WorkerEpoch(1),
+                reason: FailureReason::Exit,
+            })
+            .unwrap();
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReleaseSnapshot(SnapshotId(10)))));
+        assert_eq!(core.epoch, WorkerEpoch(2));
+        let effects = ready_and_restore(&mut core);
+        let hello_layers = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendHello { layers, .. } => Some(layers.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hello_layers, vec![layer(1, 10, 1)]);
+
+        // New commit replaces layer; snapshot 10 has no remaining scene or
+        // in-flight reference after the failed epoch's uses were discarded, so
+        // the new commit releases it while snapshot 11 becomes current.
+        let effects = core
+            .reduce(Event::Commit {
+                layer: layer(1, 11, 2),
+            })
+            .unwrap();
+        let seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Committed { seq } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        assert!(effects.contains(&Effect::ReleaseSnapshot(SnapshotId(10))));
+        let effects = core
+            .reduce(Event::WorkerPresented {
+                epoch: WorkerEpoch(2),
+                seq,
+            })
+            .unwrap();
+        assert!(effects.contains(&Effect::CompleteCallbacks { seq }));
+        assert!(!effects.contains(&Effect::ReleaseSnapshot(SnapshotId(11))));
+    }
+
+    #[test]
+    fn stale_epoch_completion_is_rejected_without_effects() {
+        let mut core = SessionCore::new(WorkerEpoch(2));
+        ready_and_restore(&mut core);
+        let effects = core
+            .reduce(Event::WorkerPresented {
+                epoch: WorkerEpoch(1),
+                seq: 1,
+            })
+            .unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(core.stale_rejected, 1);
+    }
+
+    #[test]
+    fn callbacks_deferred_across_failure_complete_after_restore() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        ready_and_restore(&mut core);
+        let effects = core
+            .reduce(Event::Commit {
+                layer: layer(1, 10, 1),
+            })
+            .unwrap();
+        let seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Committed { seq } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        let effects = core
+            .reduce(Event::WorkerFailed {
+                epoch: WorkerEpoch(1),
+                reason: FailureReason::Exit,
+            })
+            .unwrap();
+        assert!(effects.contains(&Effect::SpawnWorker {
+            epoch: WorkerEpoch(2),
+            attempt: 1,
+            backoff_ms: 0
+        }));
+        let effects = ready_and_restore(&mut core);
+        assert!(effects.contains(&Effect::CompleteCallbacks { seq }));
+        assert_eq!(core.phase, WorkerPhase::Running);
+    }
+
+    #[test]
+    fn crash_loop_caps_restarts_and_degrades() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        let mut restarts = 0;
+        for _ in 0..10 {
+            let epoch = core.epoch;
+            let effects = core
+                .reduce(Event::WorkerFailed {
+                    epoch,
+                    reason: FailureReason::SpawnFailed,
+                })
+                .unwrap();
+            if effects
+                .iter()
+                .any(|e| matches!(e, Effect::SpawnWorker { .. }))
+            {
+                restarts += 1;
+            }
+            if core.phase == WorkerPhase::Degraded {
+                break;
+            }
+        }
+        assert_eq!(core.phase, WorkerPhase::Degraded);
+        assert_eq!(restarts, MAX_RESTART_ATTEMPTS);
+        assert_eq!(core.consecutive_failures, MAX_RESTART_ATTEMPTS + 1);
+    }
+
+    #[test]
+    fn remove_surface_releases_its_snapshot_when_unused() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        ready_and_restore(&mut core);
+        core.reduce(Event::Commit {
+            layer: layer(1, 10, 1),
+        })
+        .unwrap();
+        let effects = core
+            .reduce(Event::RemoveSurface {
+                surface: SurfaceKey {
+                    connection: conn(1),
+                    surface: 1,
+                },
+            })
+            .unwrap();
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::SendRemove { .. })));
+        // Snapshot is still referenced by the in-flight present.
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReleaseSnapshot(SnapshotId(10)))));
+    }
+}

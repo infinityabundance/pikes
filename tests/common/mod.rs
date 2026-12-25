@@ -1,0 +1,666 @@
+//! Shared test harness: bounded session launcher, control client and a real
+//! Wayland SHM client fixture with a deterministic changing frame pattern.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder, File};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{DirBuilderExt, FileExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use pikes::ctl;
+use pikes::output::{read_frame, OutputHeader};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::process::{kill_process, Pid, Signal};
+
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+pub const FIXTURE_WIDTH: u32 = 160;
+pub const FIXTURE_HEIGHT: u32 = 120;
+pub const FIXTURE_STRIDE: u32 = FIXTURE_WIDTH * 4;
+
+/// Deterministic, unique, frame-dependent pattern in XRGB8888 byte order.
+pub fn fixture_pixels(frame: u32, width: u32, height: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let b = x.wrapping_add(frame.wrapping_mul(7)) as u8;
+            let g = y.wrapping_add(frame.wrapping_mul(13)) as u8;
+            let r = frame.wrapping_mul(29).wrapping_add(17) as u8;
+            v.extend_from_slice(&[b, g, r, 0xFF]);
+        }
+    }
+    v
+}
+
+/// Independent prediction of the headless output for one committed fixture frame.
+pub fn expected_output(frame: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize];
+    for chunk in out.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&pikes::backend::software::BACKGROUND);
+    }
+    let src = fixture_pixels(frame, FIXTURE_WIDTH, FIXTURE_HEIGHT);
+    for y in 0..FIXTURE_HEIGHT {
+        for x in 0..FIXTURE_WIDTH {
+            let si = ((y * FIXTURE_WIDTH + x) * 4) as usize;
+            let di = ((y * OUTPUT_WIDTH + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+pub fn wait_until<F: FnMut() -> bool>(
+    mut f: F,
+    timeout: Duration,
+    what: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if f() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timeout waiting for {what}"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+
+pub struct SessionProc {
+    pub runtime_dir: PathBuf,
+    pub socket_path: PathBuf,
+    pub output_path: PathBuf,
+    child: Child,
+    pub pid: u32,
+}
+
+impl SessionProc {
+    pub fn launch(stall_ms: u64, retire_ms: u64, worker_fault: Option<&str>) -> Self {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let name = format!(
+            "pikes-test-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        );
+        let runtime_dir = base.join(name);
+        let _ = fs::remove_dir_all(&runtime_dir);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&runtime_dir)
+            .expect("create test runtime dir");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes"));
+        cmd.arg("session")
+            .arg("--runtime-dir")
+            .arg(&runtime_dir)
+            .arg("--worker-stall-ms")
+            .arg(stall_ms.to_string())
+            .arg("--worker-retire-grace-ms")
+            .arg(retire_ms.to_string());
+        if let Some(fault) = worker_fault {
+            cmd.arg("--worker-fault").arg(fault);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        let child = cmd.spawn().expect("spawn pikes session");
+        let pid = child.id();
+        let socket_path = runtime_dir.join("wayland-0");
+        let output_path = runtime_dir.join("headless-0.frame");
+        let ready = runtime_dir.join("ready");
+        wait_until(
+            || ready.exists(),
+            Duration::from_secs(10),
+            "session ready marker",
+        )
+        .expect("session did not become ready");
+        Self {
+            runtime_dir,
+            socket_path,
+            output_path,
+            child,
+            pid,
+        }
+    }
+
+    pub fn status(&self) -> BTreeMap<String, String> {
+        ctl::status(&self.runtime_dir).expect("ctl status")
+    }
+
+    pub fn ctl(&self, command: &str) -> String {
+        ctl::ctl_request(&self.runtime_dir, command).expect("ctl request")
+    }
+
+    pub fn arm_fault(&self, name: &str) {
+        let r = self.ctl(&format!("arm-fault {name}"));
+        assert!(r.starts_with("ok"), "arm-fault failed: {r}");
+    }
+
+    pub fn release_fault(&self) {
+        let r = self.ctl("release-fault");
+        assert!(r.starts_with("ok"), "release-fault failed: {r}");
+    }
+
+    pub fn worker_pid(&self) -> u32 {
+        self.status()
+            .get("worker_pid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.status()
+            .get("epoch")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn phase(&self) -> String {
+        self.status()
+            .get("phase")
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    pub fn val_u64(&self, key: &str) -> u64 {
+        self.status()
+            .get(key)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn wait_status<F: FnMut(&BTreeMap<String, String>) -> bool>(
+        &self,
+        mut pred: F,
+        timeout: Duration,
+        what: &str,
+    ) -> BTreeMap<String, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.status();
+            if pred(&status) {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timeout waiting for {what}; last status: phase={:?} epoch={:?} restarts={:?} last_error={:?}",
+                    status.get("phase"),
+                    status.get("epoch"),
+                    status.get("restarts"),
+                    status.get("last_worker_error")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub fn wait_running(&self, timeout: Duration) -> BTreeMap<String, String> {
+        self.wait_status(
+            |s| s.get("phase").map(|p| p == "running").unwrap_or(false),
+            timeout,
+            "worker running",
+        )
+    }
+
+    pub fn wait_epoch_running(
+        &self,
+        min_epoch: u64,
+        timeout: Duration,
+    ) -> BTreeMap<String, String> {
+        self.wait_status(
+            |s| {
+                s.get("phase").map(|p| p == "running").unwrap_or(false)
+                    && s.get("epoch")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        >= min_epoch
+            },
+            timeout,
+            &format!("epoch >= {min_epoch} running"),
+        )
+    }
+
+    pub fn wait_fault_marker(&self, timeout: Duration) -> PathBuf {
+        let mut found: Option<PathBuf> = None;
+        self.wait_status(
+            |s| {
+                if let Some(marker) = s.get("fault_marker") {
+                    if marker != "-" {
+                        let path = PathBuf::from(marker);
+                        if path.exists() {
+                            found = Some(path);
+                            return true;
+                        }
+                    }
+                }
+                false
+            },
+            timeout,
+            "fault marker file",
+        );
+        found.expect("marker path")
+    }
+
+    pub fn read_output(&self) -> Option<(OutputHeader, Vec<u8>)> {
+        let file = File::open(&self.output_path).ok()?;
+        read_frame(&file, (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize)
+            .ok()
+            .flatten()
+    }
+
+    pub fn wait_output(
+        &self,
+        min_epoch: u64,
+        expected_frame: u32,
+        timeout: Duration,
+    ) -> (OutputHeader, Vec<u8>) {
+        let expected = expected_output(expected_frame);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some((header, pixels)) = self.read_output() {
+                if header.epoch >= min_epoch && header.seq > 0 && pixels == expected {
+                    return (header, pixels);
+                }
+            }
+            if Instant::now() >= deadline {
+                let got = self.read_output().map(|(h, _)| h);
+                panic!(
+                    "timeout waiting for output frame {expected_frame} epoch>={min_epoch}; got header {:?}",
+                    got
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub fn kill_worker(&self, signal: Signal) {
+        let pid = self.worker_pid();
+        assert!(pid > 0, "no current worker pid to signal");
+        let pid = Pid::from_raw(pid as i32).expect("valid pid");
+        kill_process(pid, signal).expect("kill worker");
+    }
+
+    pub fn fd_count(&self) -> usize {
+        fs::read_dir(format!("/proc/{}/fd", self.pid))
+            .map(|rd| rd.count())
+            .unwrap_or(0)
+    }
+
+    pub fn rss_kib(&self) -> u64 {
+        let status = fs::read_to_string(format!("/proc/{}/status", self.pid)).unwrap_or_default();
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    pub fn quit(&mut self) {
+        let _ = ctl::ctl_request(&self.runtime_dir, "quit");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl Drop for SessionProc {
+    fn drop(&mut self) {
+        let _ = ctl::ctl_request(&self.runtime_dir, "quit");
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Ok(None) | Err(_) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break;
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.runtime_dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real Wayland client fixture (never reconnects; holds one Connection).
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ClientState {
+    configured: bool,
+    released: u64,
+    callbacks_done: Vec<u64>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            state.released += 1;
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, u64> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        data: &u64,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let _ = event;
+        state.callbacks_done.push(*data);
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            state.configured = true;
+        }
+    }
+}
+
+delegate_noop!(ClientState: ignore wl_compositor::WlCompositor);
+delegate_noop!(ClientState: ignore wl_surface::WlSurface);
+delegate_noop!(ClientState: ignore wl_shm::WlShm);
+delegate_noop!(ClientState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(ClientState: ignore xdg_toplevel::XdgToplevel);
+
+pub struct FixtureClient {
+    conn: Connection,
+    event_queue: EventQueue<ClientState>,
+    state: ClientState,
+    qh: QueueHandle<ClientState>,
+    file: File,
+    surface: wl_surface::WlSurface,
+    _xdg_surface: xdg_surface::XdgSurface,
+    _toplevel: xdg_toplevel::XdgToplevel,
+    buffer: wl_buffer::WlBuffer,
+    _pool: wl_shm_pool::WlShmPool,
+    next_frame: u64,
+}
+
+impl FixtureClient {
+    pub fn connect(socket_path: &Path) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, mut event_queue) =
+            registry_queue_init::<ClientState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let mut state = ClientState::default();
+
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind compositor: {e:?}"))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind shm: {e:?}"))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_title("pikes-fixture".to_string());
+        toplevel.set_app_id("pikes.fixture".to_string());
+        surface.commit();
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+
+        pump_until(
+            &conn,
+            &mut event_queue,
+            &mut state,
+            |s| s.configured,
+            Duration::from_secs(5),
+            "initial xdg configure",
+        )?;
+
+        let fd = rustix::fs::memfd_create(
+            "pikes-client-shm",
+            rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|e| format!("memfd: {e}"))?;
+        let size = FIXTURE_STRIDE * FIXTURE_HEIGHT;
+        rustix::fs::ftruncate(&fd, size as u64).map_err(|e| format!("ftruncate: {e}"))?;
+        let file = File::from(fd);
+        let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            FIXTURE_WIDTH as i32,
+            FIXTURE_HEIGHT as i32,
+            FIXTURE_STRIDE as i32,
+            wl_shm::Format::Xrgb8888,
+            &qh,
+            (),
+        );
+
+        Ok(Self {
+            conn,
+            event_queue,
+            state,
+            qh,
+            file,
+            surface,
+            _xdg_surface: xdg_surface,
+            _toplevel: toplevel,
+            buffer,
+            _pool: pool,
+            next_frame: 0,
+        })
+    }
+
+    fn write_pattern(&self, frame: u32) -> Result<(), String> {
+        let pixels = fixture_pixels(frame, FIXTURE_WIDTH, FIXTURE_HEIGHT);
+        self.file
+            .write_all_at(&pixels, 0)
+            .map_err(|e| format!("write frame: {e}"))
+    }
+
+    /// Overwrite client backing memory without committing (the buffer must
+    /// already have been released).
+    pub fn overwrite_backing_without_commit(&self, junk_frame: u32) -> Result<(), String> {
+        self.write_pattern(junk_frame)
+    }
+
+    pub fn begin_frame(&mut self, frame: u32) -> Result<u64, String> {
+        self.write_pattern(frame)?;
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface
+            .damage(0, 0, FIXTURE_WIDTH as i32, FIXTURE_HEIGHT as i32);
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(seq)
+    }
+
+    pub fn wait_callback(&mut self, seq: u64, timeout: Duration) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.callbacks_done.contains(&seq),
+            timeout,
+            &format!("frame callback {seq}"),
+        )
+    }
+
+    pub fn wait_released(&mut self, count: u64, timeout: Duration) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.released >= count,
+            timeout,
+            &format!("buffer release count {count}"),
+        )
+    }
+
+    pub fn commit_frame(&mut self, frame: u32, timeout: Duration) -> Result<(), String> {
+        let seq = self.begin_frame(frame)?;
+        self.wait_callback(seq, timeout)?;
+        // Authority releases the client buffer as soon as it snapshots it.
+        self.wait_released(seq + 1, timeout)?;
+        Ok(())
+    }
+
+    pub fn callback_count(&self, seq: u64) -> usize {
+        self.state
+            .callbacks_done
+            .iter()
+            .filter(|&&s| s == seq)
+            .count()
+    }
+
+    pub fn released_count(&self) -> u64 {
+        self.state.released
+    }
+
+    pub fn pump(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let ms = remaining.as_millis().min(10) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let fd = self.conn.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let _ = poll(&mut pfds, Some(&ts));
+        }
+        Ok(())
+    }
+}
+
+fn pump_until<F: FnMut(&ClientState) -> bool>(
+    conn: &Connection,
+    event_queue: &mut EventQueue<ClientState>,
+    state: &mut ClientState,
+    mut pred: F,
+    timeout: Duration,
+    what: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        event_queue
+            .dispatch_pending(state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        if pred(state) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timeout waiting for {what}; configured={} released={} callbacks={:?}",
+                state.configured, state.released, state.callbacks_done
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ms = remaining.as_millis().min(10) as i64;
+        let ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: ms.max(1) * 1_000_000,
+        };
+        let fd = conn.connection_fd();
+        let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+        let _ = poll(&mut pfds, Some(&ts));
+    }
+}
+
+/// Kill the worker at its currently armed fault point and wait for the marker.
+pub fn wait_kill_worker_at_fault(session: &SessionProc, timeout: Duration) -> PathBuf {
+    let marker = session.wait_fault_marker(timeout);
+    session.kill_worker(Signal::KILL);
+    marker
+}
+
+pub fn signal_exists(session: &SessionProc) -> bool {
+    session.worker_pid() > 0
+}

@@ -1,0 +1,23 @@
+[package]
+name = "pikes"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pikes: recoverable, adaptive display system for Omarchy Quattro (M0 development slice)"
+publish = false
+
+[dependencies]
+smithay = { version = "=0.7.1", default-features = false, features = ["wayland_frontend"] }
+wayland-server = "=0.31.14"
+wayland-protocols = { version = "=0.32.8", features = ["server", "client"] }
+rustix = { version = "1.0.7", features = ["fs", "mm", "net", "pipe", "process", "event", "time", "system"] }
+
+[dev-dependencies]
+wayland-client = "=0.31.14"
+
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.release]
+debug = 1

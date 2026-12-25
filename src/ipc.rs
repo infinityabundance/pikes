@@ -1,0 +1,659 @@
+//! Bounded local IPC between the session authority and presentation workers.
+//!
+//! Transport: `SOCK_SEQPACKET` Unix socketpair with `SCM_RIGHTS` descriptor
+//! passing. Messages have a fixed 64-byte little-endian header and a bounded
+//! payload (total <= 64 KiB). Descriptor counts are validated per message kind;
+//! unexpected descriptors are closed, malformed messages are rejected.
+
+use std::fmt;
+use std::io::IoSlice;
+use std::mem::MaybeUninit;
+use std::os::fd::{BorrowedFd, OwnedFd};
+
+use rustix::io::Errno;
+use rustix::net::{
+    recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+    SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
+};
+
+use crate::core::{
+    PixelFormat, SurfaceKey, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES, MAX_SURFACE_DIM,
+};
+
+pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
+pub const IPC_VERSION: u16 = 1;
+pub const IPC_HEADER_LEN: usize = 64;
+const LAYER_RECORD_LEN: usize = 48;
+const PRESENT_PAYLOAD_LEN: usize = 24;
+const MAX_ERROR_TEXT: usize = 512;
+
+pub const KIND_HELLO: u16 = 1;
+pub const KIND_PRESENT: u16 = 2;
+pub const KIND_REMOVE: u16 = 3;
+pub const KIND_SHUTDOWN: u16 = 4;
+pub const KIND_READY: u16 = 10;
+pub const KIND_PRESENTED: u16 = 11;
+pub const KIND_ERROR: u16 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerMeta {
+    pub surface: SurfaceKey,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub format: PixelFormat,
+}
+
+impl LayerMeta {
+    pub fn pixel_len(&self) -> Option<usize> {
+        let bytes = (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(self.format.bytes_per_pixel() as usize)?;
+        if bytes > crate::core::MAX_SNAPSHOT_BYTES {
+            None
+        } else {
+            Some(bytes)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    Hello {
+        epoch: u64,
+        seq: u64,
+        layers: Vec<LayerMeta>,
+    },
+    Present {
+        epoch: u64,
+        seq: u64,
+        layer: LayerMeta,
+    },
+    Remove {
+        epoch: u64,
+        seq: u64,
+        surface: SurfaceKey,
+        generation: u64,
+    },
+    Shutdown {
+        epoch: u64,
+    },
+    Ready {
+        epoch: u64,
+    },
+    Presented {
+        epoch: u64,
+        seq: u64,
+        frame_seq: u64,
+        timestamp_ns: u64,
+    },
+    Error {
+        epoch: u64,
+        code: u32,
+        message: String,
+    },
+}
+
+impl Message {
+    pub fn expected_fds(&self) -> usize {
+        match self {
+            Message::Hello { layers, .. } => layers.len(),
+            Message::Present { .. } => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn kind(&self) -> u16 {
+        match self {
+            Message::Hello { .. } => KIND_HELLO,
+            Message::Present { .. } => KIND_PRESENT,
+            Message::Remove { .. } => KIND_REMOVE,
+            Message::Shutdown { .. } => KIND_SHUTDOWN,
+            Message::Ready { .. } => KIND_READY,
+            Message::Presented { .. } => KIND_PRESENTED,
+            Message::Error { .. } => KIND_ERROR,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        match self {
+            Message::Hello { epoch, .. }
+            | Message::Present { epoch, .. }
+            | Message::Remove { epoch, .. }
+            | Message::Shutdown { epoch }
+            | Message::Ready { epoch }
+            | Message::Presented { epoch, .. }
+            | Message::Error { epoch, .. } => *epoch,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum IpcError {
+    Closed,
+    WouldBlock,
+    Io(Errno),
+    Protocol(&'static str),
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IpcError::Closed => write!(f, "peer closed"),
+            IpcError::WouldBlock => write!(f, "would block"),
+            IpcError::Io(e) => write!(f, "io: {e}"),
+            IpcError::Protocol(reason) => write!(f, "protocol: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for IpcError {}
+
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], IpcError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(IpcError::Protocol("cursor overflow"))?;
+        if end > self.bytes.len() {
+            return Err(IpcError::Protocol("short payload"));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+    fn u16(&mut self) -> Result<u16, IpcError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Result<u32, IpcError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn i32(&mut self) -> Result<i32, IpcError> {
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64, IpcError> {
+        let b = self.take(8)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(b);
+        Ok(u64::from_le_bytes(a))
+    }
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+}
+
+fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
+    if meta.width == 0 || meta.height == 0 {
+        return Err(IpcError::Protocol("zero surface dimension"));
+    }
+    if meta.width > MAX_SURFACE_DIM || meta.height > MAX_SURFACE_DIM {
+        return Err(IpcError::Protocol("surface dimension over limit"));
+    }
+    if meta.pixel_len().is_none() {
+        return Err(IpcError::Protocol("snapshot over limit"));
+    }
+    Ok(())
+}
+
+fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
+    put_u64(out, meta.surface.connection.0);
+    put_u64(out, meta.surface.surface);
+    put_u64(out, meta.generation);
+    put_u32(out, meta.width);
+    put_u32(out, meta.height);
+    put_i32(out, meta.x);
+    put_i32(out, meta.y);
+    put_u32(out, meta.format.to_wl());
+    put_u32(out, 0);
+}
+
+fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
+    let connection = cur.u64()?;
+    let surface = cur.u64()?;
+    let generation = cur.u64()?;
+    let width = cur.u32()?;
+    let height = cur.u32()?;
+    let x = cur.i32()?;
+    let y = cur.i32()?;
+    let format_raw = cur.u32()?;
+    let reserved = cur.u32()?;
+    if reserved != 0 {
+        return Err(IpcError::Protocol("nonzero reserved field"));
+    }
+    let format =
+        PixelFormat::from_wl(format_raw).ok_or(IpcError::Protocol("unsupported pixel format"))?;
+    let meta = LayerMeta {
+        surface: SurfaceKey {
+            connection: crate::core::ConnectionId(connection),
+            surface,
+        },
+        generation,
+        width,
+        height,
+        x,
+        y,
+        format,
+    };
+    validate_layer_meta(&meta)?;
+    Ok(meta)
+}
+
+pub fn encode_message(msg: &Message) -> Result<Vec<u8>, IpcError> {
+    let mut payload = Vec::new();
+    let (kind, epoch, seq, arg0, arg1, arg2, arg3) = match msg {
+        Message::Hello { epoch, seq, layers } => {
+            if layers.len() > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            for layer in layers {
+                validate_layer_meta(layer)?;
+                encode_layer_meta(&mut payload, layer);
+            }
+            (KIND_HELLO, *epoch, *seq, layers.len() as u64, 0, 0, 0)
+        }
+        Message::Present { epoch, seq, layer } => {
+            validate_layer_meta(layer)?;
+            put_u32(&mut payload, layer.width);
+            put_u32(&mut payload, layer.height);
+            put_i32(&mut payload, layer.x);
+            put_i32(&mut payload, layer.y);
+            put_u32(&mut payload, layer.format.to_wl());
+            put_u32(&mut payload, 0);
+            (
+                KIND_PRESENT,
+                *epoch,
+                *seq,
+                layer.surface.connection.0,
+                layer.surface.surface,
+                layer.generation,
+                0,
+            )
+        }
+        Message::Remove {
+            epoch,
+            seq,
+            surface,
+            generation,
+        } => (
+            KIND_REMOVE,
+            *epoch,
+            *seq,
+            surface.connection.0,
+            surface.surface,
+            *generation,
+            0,
+        ),
+        Message::Shutdown { epoch } => (KIND_SHUTDOWN, *epoch, 0, 0, 0, 0, 0),
+        Message::Ready { epoch } => (KIND_READY, *epoch, 0, 0, 0, 0, 0),
+        Message::Presented {
+            epoch,
+            seq,
+            frame_seq,
+            timestamp_ns,
+        } => (
+            KIND_PRESENTED,
+            *epoch,
+            *seq,
+            *frame_seq,
+            *timestamp_ns,
+            0,
+            0,
+        ),
+        Message::Error {
+            epoch,
+            code,
+            message,
+        } => {
+            if message.len() > MAX_ERROR_TEXT {
+                return Err(IpcError::Protocol("error text too long"));
+            }
+            payload.extend_from_slice(message.as_bytes());
+            (KIND_ERROR, *epoch, 0, *code as u64, 0, 0, 0)
+        }
+    };
+    if payload.len() > MAX_MESSAGE_BYTES - IPC_HEADER_LEN {
+        return Err(IpcError::Protocol("payload over limit"));
+    }
+    let mut out = Vec::with_capacity(IPC_HEADER_LEN + payload.len());
+    put_u32(&mut out, IPC_MAGIC);
+    put_u16(&mut out, IPC_VERSION);
+    put_u16(&mut out, kind);
+    put_u64(&mut out, epoch);
+    put_u64(&mut out, seq);
+    put_u64(&mut out, arg0);
+    put_u64(&mut out, arg1);
+    put_u64(&mut out, arg2);
+    put_u64(&mut out, arg3);
+    put_u32(&mut out, payload.len() as u32);
+    put_u32(&mut out, msg.expected_fds() as u32);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+pub fn decode_message(
+    bytes: &[u8],
+    fds: Vec<OwnedFd>,
+) -> Result<(Message, Vec<OwnedFd>), IpcError> {
+    // `fds` is dropped on every error path, closing any unexpected descriptors.
+    if bytes.len() < IPC_HEADER_LEN {
+        return Err(IpcError::Protocol("short header"));
+    }
+    let mut cur = Cursor::new(bytes);
+    let magic = cur.u32()?;
+    if magic != IPC_MAGIC {
+        return Err(IpcError::Protocol("bad magic"));
+    }
+    let version = cur.u16()?;
+    if version != IPC_VERSION {
+        return Err(IpcError::Protocol("bad version"));
+    }
+    let kind = cur.u16()?;
+    let epoch = cur.u64()?;
+    let seq = cur.u64()?;
+    let arg0 = cur.u64()?;
+    let arg1 = cur.u64()?;
+    let arg2 = cur.u64()?;
+    let arg3 = cur.u64()?;
+    let payload_len = cur.u32()? as usize;
+    let fd_count = cur.u32()? as usize;
+    if bytes.len() != IPC_HEADER_LEN + payload_len {
+        return Err(IpcError::Protocol("length mismatch"));
+    }
+    if fd_count > MAX_FDS_PER_MESSAGE {
+        return Err(IpcError::Protocol("fd count over limit"));
+    }
+    let mut payload = Cursor::new(&bytes[IPC_HEADER_LEN..]);
+
+    let msg = match kind {
+        KIND_HELLO => {
+            if arg1 != 0 || arg2 != 0 || arg3 != 0 {
+                return Err(IpcError::Protocol("nonzero hello fields"));
+            }
+            let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
+            if count > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            if payload_len != count * LAYER_RECORD_LEN {
+                return Err(IpcError::Protocol("hello payload length"));
+            }
+            let mut layers = Vec::with_capacity(count);
+            for _ in 0..count {
+                layers.push(decode_layer_meta(&mut payload)?);
+            }
+            if payload.remaining() != 0 {
+                return Err(IpcError::Protocol("trailing hello bytes"));
+            }
+            Message::Hello { epoch, seq, layers }
+        }
+        KIND_PRESENT => {
+            if arg3 != 0 {
+                return Err(IpcError::Protocol("nonzero present field"));
+            }
+            if payload_len != PRESENT_PAYLOAD_LEN {
+                return Err(IpcError::Protocol("present payload length"));
+            }
+            let width = payload.u32()?;
+            let height = payload.u32()?;
+            let x = payload.i32()?;
+            let y = payload.i32()?;
+            let format_raw = payload.u32()?;
+            let reserved = payload.u32()?;
+            if reserved != 0 {
+                return Err(IpcError::Protocol("nonzero present reserved"));
+            }
+            let format = PixelFormat::from_wl(format_raw)
+                .ok_or(IpcError::Protocol("unsupported pixel format"))?;
+            let layer = LayerMeta {
+                surface: SurfaceKey {
+                    connection: crate::core::ConnectionId(arg0),
+                    surface: arg1,
+                },
+                generation: arg2,
+                width,
+                height,
+                x,
+                y,
+                format,
+            };
+            validate_layer_meta(&layer)?;
+            Message::Present { epoch, seq, layer }
+        }
+        KIND_REMOVE => {
+            if payload_len != 0 || arg3 != 0 {
+                return Err(IpcError::Protocol("remove trailing data"));
+            }
+            Message::Remove {
+                epoch,
+                seq,
+                surface: SurfaceKey {
+                    connection: crate::core::ConnectionId(arg0),
+                    surface: arg1,
+                },
+                generation: arg2,
+            }
+        }
+        KIND_SHUTDOWN => {
+            if seq != 0 || arg0 != 0 || arg1 != 0 || arg2 != 0 || arg3 != 0 || payload_len != 0 {
+                return Err(IpcError::Protocol("shutdown trailing data"));
+            }
+            Message::Shutdown { epoch }
+        }
+        KIND_READY => {
+            if seq != 0 || arg0 != 0 || arg1 != 0 || arg2 != 0 || arg3 != 0 || payload_len != 0 {
+                return Err(IpcError::Protocol("ready trailing data"));
+            }
+            Message::Ready { epoch }
+        }
+        KIND_PRESENTED => {
+            if arg2 != 0 || arg3 != 0 || payload_len != 0 {
+                return Err(IpcError::Protocol("presented trailing data"));
+            }
+            Message::Presented {
+                epoch,
+                seq,
+                frame_seq: arg0,
+                timestamp_ns: arg1,
+            }
+        }
+        KIND_ERROR => {
+            if seq != 0 || arg1 != 0 || arg2 != 0 || arg3 != 0 {
+                return Err(IpcError::Protocol("error trailing fields"));
+            }
+            if payload_len > MAX_ERROR_TEXT {
+                return Err(IpcError::Protocol("error text too long"));
+            }
+            let text = std::str::from_utf8(&bytes[IPC_HEADER_LEN..])
+                .map_err(|_| IpcError::Protocol("error text not utf8"))?;
+            Message::Error {
+                epoch,
+                code: arg0 as u32,
+                message: text.to_owned(),
+            }
+        }
+        _ => return Err(IpcError::Protocol("unknown message kind")),
+    };
+
+    if fds.len() != msg.expected_fds() {
+        return Err(IpcError::Protocol("descriptor count mismatch"));
+    }
+    Ok((msg, fds))
+}
+
+pub fn send_message(
+    socket: BorrowedFd<'_>,
+    msg: &Message,
+    fds: &[BorrowedFd<'_>],
+) -> Result<(), IpcError> {
+    if fds.len() != msg.expected_fds() {
+        return Err(IpcError::Protocol("descriptor count mismatch on send"));
+    }
+    let bytes = encode_message(msg)?;
+    let mut cmsg_space =
+        [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_MESSAGE))];
+    let mut ctrl = SendAncillaryBuffer::new(&mut cmsg_space);
+    if !fds.is_empty() && !ctrl.push(SendAncillaryMessage::ScmRights(fds)) {
+        return Err(IpcError::Protocol("ancillary buffer full"));
+    }
+    let iov = [IoSlice::new(&bytes)];
+    loop {
+        match sendmsg(
+            socket,
+            &iov,
+            &mut ctrl,
+            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+        ) {
+            Ok(n) if n == bytes.len() => return Ok(()),
+            Ok(_) => return Err(IpcError::Protocol("short send")),
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) => return Err(IpcError::WouldBlock),
+            Err(e) => return Err(IpcError::Io(e)),
+        }
+    }
+}
+
+pub fn recv_message(
+    socket: BorrowedFd<'_>,
+    nonblocking: bool,
+) -> Result<Option<(Message, Vec<OwnedFd>)>, IpcError> {
+    let mut buf = vec![0u8; MAX_MESSAGE_BYTES];
+    let mut cmsg_space =
+        [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_MESSAGE))];
+    let mut ctrl = RecvAncillaryBuffer::new(&mut cmsg_space);
+    let mut flags = RecvFlags::TRUNC | RecvFlags::CMSG_CLOEXEC;
+    if nonblocking {
+        flags |= RecvFlags::DONTWAIT;
+    }
+    let result = loop {
+        let mut iov = [std::io::IoSliceMut::new(&mut buf)];
+        match recvmsg(socket, &mut iov, &mut ctrl, flags) {
+            Ok(r) => break r,
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) if nonblocking => return Ok(None),
+            Err(Errno::AGAIN) => continue,
+            Err(e) => return Err(IpcError::Io(e)),
+        }
+    };
+    // Drain descriptors; dropping this vector closes them on any error path.
+    let mut fds: Vec<OwnedFd> = Vec::new();
+    let mut bad_ancillary = false;
+    for ancillary in ctrl.drain() {
+        match ancillary {
+            RecvAncillaryMessage::ScmRights(iter) => {
+                for fd in iter {
+                    if fds.len() >= MAX_FDS_PER_MESSAGE {
+                        bad_ancillary = true;
+                    }
+                    fds.push(fd);
+                }
+            }
+            _ => bad_ancillary = true,
+        }
+    }
+    if result.bytes == 0 {
+        return Err(IpcError::Closed);
+    }
+    if result.flags.contains(ReturnFlags::CTRUNC) || bad_ancillary {
+        return Err(IpcError::Protocol("ancillary data truncated or unexpected"));
+    }
+    if result.bytes > buf.len() || result.flags.contains(ReturnFlags::TRUNC) {
+        return Err(IpcError::Protocol("message truncated"));
+    }
+    buf.truncate(result.bytes);
+    decode_message(&buf, fds).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta() -> LayerMeta {
+        LayerMeta {
+            surface: SurfaceKey {
+                connection: crate::core::ConnectionId(1),
+                surface: 2,
+            },
+            generation: 3,
+            width: 16,
+            height: 8,
+            x: 4,
+            y: -2,
+            format: PixelFormat::Xrgb8888,
+        }
+    }
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let msg = Message::Present {
+            epoch: 7,
+            seq: 9,
+            layer: meta(),
+        };
+        let bytes = encode_message(&msg).unwrap();
+        assert_eq!(
+            decode_message(&bytes, vec![]).unwrap_err().to_string(),
+            "protocol: descriptor count mismatch"
+        );
+        let mut fd = rustix::fs::memfd_create("test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let _ = &mut fd;
+        let (decoded, _fds) = decode_message(&bytes, vec![fd]).unwrap();
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn rejects_bad_magic_and_trailing_bytes() {
+        let msg = Message::Ready { epoch: 1 };
+        let mut bytes = encode_message(&msg).unwrap();
+        bytes[0] ^= 0xff;
+        assert!(matches!(
+            decode_message(&bytes, vec![]),
+            Err(IpcError::Protocol("bad magic"))
+        ));
+        let mut bytes = encode_message(&msg).unwrap();
+        bytes.push(0);
+        assert!(matches!(
+            decode_message(&bytes, vec![]),
+            Err(IpcError::Protocol("length mismatch"))
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_fd_count() {
+        let msg = Message::Hello {
+            epoch: 1,
+            seq: 1,
+            layers: vec![meta()],
+        };
+        let bytes = encode_message(&msg).unwrap();
+        let err = decode_message(&bytes, vec![]).unwrap_err();
+        assert!(matches!(
+            err,
+            IpcError::Protocol("descriptor count mismatch")
+        ));
+    }
+}
