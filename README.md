@@ -1,3 +1,5 @@
+![Pikes](docs/pikes.png)
+
 # Pikes
 
 Pikes is an independent, recoverable native-Rust display system for Omarchy
