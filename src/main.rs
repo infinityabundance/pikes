@@ -9,7 +9,7 @@ use pikes::session::{
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated] [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -32,6 +32,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("worker failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "egl-caps" => match run_egl_caps_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("egl-caps failed: {e}");
                 ExitCode::from(1)
             }
         },
@@ -255,6 +262,20 @@ fn run_accelerated_worker(options: WorkerOptions) -> Result<(), String> {
 fn run_accelerated_worker(_options: WorkerOptions) -> Result<(), String> {
     Err("accelerated presenter requested but this binary was built without the accelerated-gl feature"
         .to_string())
+}
+
+fn run_egl_caps_command(args: &[String]) -> Result<(), String> {
+    if let Some(extra) = args.first() {
+        return Err(format!("unknown egl-caps argument: {extra}"));
+    }
+    #[cfg(feature = "accelerated-gl")]
+    {
+        pikes::backend::egl_probe::run_egl_caps_probe()
+    }
+    #[cfg(not(feature = "accelerated-gl"))]
+    {
+        Err("egl-caps requires the accelerated-gl feature".to_string())
+    }
 }
 
 fn run_ctl_command(args: &[String]) -> Result<String, String> {

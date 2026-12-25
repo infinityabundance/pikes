@@ -1243,3 +1243,103 @@ integration or model is implemented.
   default build. Keep `accelerated-gl` non-default, cfg gating, the boundary
   test and software/GL fault parity in any replacement, and do not infer
   hardware acceleration, scanout or R2/R3 recovery from this experiment.
+
+## D27 — M2 pre-work: read-only EGL capability probe, `d56f290` extended-court re-run, and BLOCKED hardware/VM plan
+
+- **Decision (builds on D15/D25/D26; code in the working tree, docs in this
+  commit):**
+  1. **EGL/software capability probe:** add `src/backend/egl_probe.rs` gated
+     behind the existing non-default `accelerated-gl` feature (no new
+     dependency, `Cargo.toml`/`Cargo.lock` unchanged), `pikes egl-caps`,
+     `./lab/run egl-caps` (read-only repo container, network none, bounded
+     memory/CPU/PID/timeout) and a 4th `authority_boundary` cfg/isolation test.
+     The probe initializes the existing Smithay surfaceless EGL/GlesRenderer
+     path and reports environment, EGL client/display vendor/version/APIs/
+     extensions, presence of `EGL_MESA_platform_surfaceless`,
+     `EGL_EXT_image_dma_buf_import(_modifiers)`,
+     `EGL_MESA_image_dma_buf_export`, `EGL_ANDROID_native_fence_sync`,
+     `EGL_KHR_fence_sync`, DMA-BUF format/modifier tables, GLES
+     renderer/version/llvmpipe and extensions, `EGLDevice` enumeration, `/dev`
+     node presence, DRM/syncobj node scan, and open/GBM attempts. It is
+     read-only and makes **no** protocol or runtime change.
+  2. **Observed capability result (`egl-caps-1798202052`):** Mesa surfaceless
+     EGL 1.5 / llvmpipe (`OpenGL ES 3.2 Mesa 26.3.2-arch1.1`) advertises
+     DMA-BUF **import** extensions (114 texture/80 render formats; ARGB8888/
+     XRGB8888 Linear present) and `EGL_KHR_fence_sync` (create ok,
+     `native=no`), but **`EGL_MESA_image_dma_buf_export` is absent**, so no
+     real DMA-BUF export is attempted; `EGL_ANDROID_native_fence_sync` is
+     absent; `EGLDevice` has only `0:software=true` with no
+     `EGL_EXT_device_drm`; `/dev/dri`, `/dev/udmabuf`, `/dev/dma_heap` are
+     absent; DRM/syncobj nodes none; `/dev/dri/renderD128` and `/dev/dri/card0`
+     open fail ENOENT; GBM creation was not attempted because open failed.
+     `/sys/class/drm` lists host `card1`/`renderD128` (read-only sysfs only).
+     **Exact fact:** llvmpipe surfaceless EGL cannot export a real dma-buf fd
+     in the default lab; no bounded real dma-buf test path is feasible.
+  3. **`d56f290` extended 100k re-run:** re-ran doctor/fmt/clippy/test/faults
+     and the four deterministic extended shards on HEAD `d56f290` after the
+     M2 Step 0 / M2(a) GL-worker refactors. All commands exit 0; 100,000/
+     100,000 recoveries across seven courts/32 sessions; test wall 482,826 ms;
+     container durations 123/121/121/121 s; 0 timeouts/OOM; expected==observed
+     invariants (spawns 113,793; restarts 123,793; spawn refusals 10,000;
+     output failures 10,000; rejected 10,000; stale 10,734; duplicates 1,602;
+     accepted connections 1,580; pixel checks 263,891; commits 770,028;
+     callbacks/releases 780,028 each per receipt sum; overwrites 89,251; max
+     FD 15; max RSS 8,208 KiB; max RSS growth 32 KiB; reader_epoch_max 65;
+     snapshots_max 64; outbound_peak_max 0; arena_retiring_max 2/1). Counts
+     are identical to `667438e`; baseline RSS is lower. The task-guide
+     `callbacks 770,028` was superseded by the receipt sum 780,028
+     (backpressure observes 162,500 callbacks/releases per shard vs 160,000
+     observed commits); recorded accurately in `docs/evidence.md`.
+  4. **M2(b)/(c)/Hardware court status = BLOCKED:** no M2(b) DMA-BUF/explicit
+     sync path, no M2(c) DRM/KMS path and no Hardware court path is
+     implemented or claimed. Exact blockers: `EGL_MESA_image_dma_buf_export`
+     absent on llvmpipe; no `/dev/dri`, `/dev/udmabuf`, `/dev/dma_heap`,
+     syncobj/native-fence path; no DRM master/seat or privileged VKMS loading
+     (kernel config shows `CONFIG_DRM_VKMS=m` on the host but module loading/
+     host changes are forbidden and VKMS needs a disposable VM); Smithay 0.7.1
+     `UnderlyingStorage`/`ExportBuffer`/out-fence/seat-handoff gaps remain; no
+     authorized hardware environment or physical output oracle. The concrete
+     bounded stages, acceptance matrix, non-claims and manual authorization
+     profile are in `docs/m2-hardware-plan.md`; VKMS is synthetic/contract-only
+     and never satisfies the Hardware court.
+- **Alternatives:** Make `accelerated-gl` default or put the probe in the
+  default build (rejected: violates the D25/D26 authority boundary and pulls
+  EGL/FFI into default builds); attempt a DMA-BUF export by guessing/emulating
+  an fd or treating the import extension as export capability (rejected: would
+  fabricate capability evidence); add udmabuf/dma-heap or render-node mounts
+  to the default lab (rejected: violates bounded-lab isolation; needs explicit
+  authorization of a single node/VM); load `vkms` on the host or run the
+  DRM/VKMS court in the live desktop session (forbidden: host kernel/module/
+  live-session rules); implement M2(b)/(c) code without an authorized
+  environment (rejected: cannot execute acceptance evidence and would obscure
+  BLOCKED status); rewrite the `667438e`/`333e6d4` records (rejected: records
+  are append-only; only a verification note was added).
+- **Risk:** Probe output is pinned to Mesa `1:26.3.2-1`/Smithay 0.7.1 and the
+  bounded image; absence of an exporter extension is a property of this
+  driver/environment, not a universal statement about hardware. The plan doc
+  could be mistaken for implementation, so every section is labelled PLAN/
+  BLOCKED with explicit non-claims. Any future execution must follow the
+  single-node disposable-VM authorization profile (no full `/dev/dri`, input,
+  system bus, home or Docker socket; unprivileged; network none; no host
+  display fallback) and must not let VKMS synthetic results advertise R3.
+- **Acceptance:** `./lab/run doctor` PASS (`doctor-1798202012`);
+  `./lab/run egl-caps` PASS (`egl-caps-1798202052`); `./lab/run fmt-fix`, `fmt`,
+  `clippy` PASS (`fmt-fix-1798202069`, `fmt-1798202069`, `clippy-1798202069`);
+  `./lab/run seam` PASS (probe 1/1, boundary 4/4, `seam-1798202070`);
+  `./lab/run gl-seam` PASS (lib oracle 1/1, egl probe lib test 1/1, boundary
+  4/4, release `accelerated_gl` 5/5, 23 s, peak 535,330,816 B, `oom_kill=0`,
+  `gl-seam-1798202070`); `./lab/run test` PASS 78 passed + 1 ignored
+  (`test-1798202094`); `./lab/run faults` PASS 101/101 copy+arena
+  (`faults-1798202127`). The `d56f290` re-run artifacts are `doctor-1798201246`,
+  `fmt-1798201248`, `clippy-1798201249`, `test-1798201251` (77 passed + 1
+  ignored), `faults-1798201282`, and `faults-extended-1798201286/1411/1533/
+  1655`. Details in `docs/evidence.md` and `docs/m2-hardware-plan.md`.
+- **Reverse if:** An owner-authorized environment supplies a real render node
+  with `EGL_MESA_image_dma_buf_export` and syncobj/timeline support, or a
+  disposable VKMS-enabled VM/authorized hardware court becomes available
+  (execute stages B0/C0/H0 in `docs/m2-hardware-plan.md` with a new decision
+  record and new evidence; do not rewrite this record); a pinned Mesa/Smithay/
+  image update changes the observed extensions or device nodes; or the lab
+  isolation/authorization policy changes. Keep the feature gate, read-only
+  probe, accepted empty-capability result and explicit non-claims in any
+  replacement.

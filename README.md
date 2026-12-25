@@ -9,18 +9,24 @@ and worker epochs) while a separately killable **presentation worker** composes
 and presents frames. Clients keep their Wayland connection and do not
 reconnect when the worker fails and is replaced.
 
-**Current milestone: M0 vertical slice plus M2 Steps 0 and (a).** M2 Step 0
-added the pinned accelerated lab image and a non-default, compile-only Smithay
-seam probe (`c8b68d2`). M2 step (a) (`333e6d4`) adds a non-default,
-feature-gated **software-GL worker contract experiment** (`accelerated-gl`,
-Mesa surfaceless llvmpipe) that imports sealed-SHM snapshots, composes and
-reads back through `GlesRenderer`, and passes a 101-recovery court — it is
-**not hardware acceleration**, has no DRM/KMS scanout and is not R2/R3. There
-is still no hardware GPU/DRM/EGL presentation, seat/input, session-lock,
-Xwayland, Omarchy shell integration or diagnostic/model process. The Omarchy
-integration matrix in `docs/compatibility.md` is almost entirely
-`NOT IMPLEMENTED`; gate G4 is open. This is not a daily-driver compositor
-yet.
+**Current milestone: M0 vertical slice plus M2 Steps 0 and (a), and M2 pre-work.**
+M2 Step 0 added the pinned accelerated lab image and a non-default,
+compile-only Smithay seam probe (`c8b68d2`). M2 step (a) (`333e6d4`) adds a
+non-default, feature-gated **software-GL worker contract experiment**
+(`accelerated-gl`, Mesa surfaceless llvmpipe) that imports sealed-SHM
+snapshots, composes and reads back through `GlesRenderer`, and passes a
+101-recovery court — it is **not hardware acceleration**, has no DRM/KMS
+scanout and is not R2/R3. The current working tree adds a read-only
+feature-gated EGL/software capability probe (`./lab/run egl-caps`, observed
+facts in `docs/evidence.md`/D27), re-verifies the 100,000-recovery extended
+court on `d56f290` (100,000/100,000, counts identical to `667438e`), and
+records **M2(b) DMA-BUF/explicit-sync, M2(c) atomic DRM/KMS/VKMS and Hardware
+court as BLOCKED** with a bounded plan and authorization procedure in
+`docs/m2-hardware-plan.md`. There is still no hardware GPU/DRM/EGL
+presentation, seat/input, session-lock, Xwayland, Omarchy shell integration or
+diagnostic/model process. The Omarchy integration matrix in
+`docs/compatibility.md` is almost entirely `NOT IMPLEMENTED`; gate G4 is open.
+This is not a daily-driver compositor yet.
 
 ## What works now (executed in the bounded Docker lab)
 
@@ -52,7 +58,8 @@ yet.
   arena transports** in the fault court with constant FD count and bounded RSS.
   The separately invoked extended court (`./lab/run faults-extended`) passes
   **100,000/100,000** recoveries across seven courts and four deterministic
-  shards (32 long-lived sessions, 483.6 s total test wall; software headless
+  shards (32 long-lived sessions, 482.83 s total test wall on the `d56f290`
+  re-run, counts identical to `667438e`, lower baseline RSS; software headless
   only).
 - Snapshot transport selection: `--snapshot-transport copy|mapped|arena`
   (default `copy`; worker `--arena-fd` for arena). The arena transport creates
@@ -121,7 +128,7 @@ yet.
   `copy_framebuffer` (rows top-to-bottom, output alpha forced `0xFF`) and
   writes the existing output file. The authority stays neutral
   (`--presenter software|accelerated`, `worker_presenter=` in status, clear
-  error without the feature, 3 authority-boundary tests) and shares the
+  error without the feature, 4 authority-boundary tests) and shares the
   software worker's fault helpers/one-shot duplicate/stale semantics. Feature
   `tests/accelerated_gl.rs` proves a real-client pixel oracle and two-process
   ownership (output PID == worker PID != authority PID), 101 seeded recoveries
@@ -129,10 +136,27 @@ yet.
   authority full-frame copy (76,800 B/frame snapshot), restore-during-commit,
   second-client progress plus disconnect, and monolithic-vs-split GL timing
   (split slower: 303.34 vs 263.79 µs/frame, p50 190.56 vs 146.16 µs).
-  `./lab/run gl-seam` runs feature clippy + GL lib oracle + boundary + release
-  `accelerated_gl` (5 tests, 37 s, peak 1,398,407,168 B). **Software llvmpipe
-  only — no hardware acceleration, no scanout, not R2/R3**; ARGB blending is
-  not byte-exact tested and GL composition is full-frame (occlusion skip only).
+  `./lab/run gl-seam` runs feature clippy + GL lib oracle + `egl_probe` lib
+  test + boundary + release `accelerated_gl` (5 tests; newest `gl-seam-1798202070`:
+  23 s, peak 535,330,816 B, `oom_kill=0`). **Software llvmpipe only — no
+  hardware acceleration, no scanout, not R2/R3**; ARGB blending is not
+  byte-exact tested and GL composition is full-frame (occlusion skip only).
+- M2 pre-work EGL/software capability probe (working tree, **non-default
+  feature `accelerated-gl`**): `src/backend/egl_probe.rs` + `pikes egl-caps` +
+  `./lab/run egl-caps` (read-only, network none) initialize the existing
+  surfaceless EGL/GlesRenderer path and report capabilities/device nodes. In
+  the default no-device lab (`egl-caps-1798202052`): EGL 1.5 Mesa/llvmpipe
+  (`OpenGL ES 3.2 Mesa 26.3.2-arch1.1`); DMA-BUF **import** extensions and
+  formats advertised (114 texture/80 render; ARGB8888/XRGB8888 Linear present);
+  `EGL_KHR_fence_sync` present (create ok, `native=no`);
+  **`EGL_MESA_image_dma_buf_export` and `EGL_ANDROID_native_fence_sync`
+  absent**, so DMA-BUF export is not attempted; only one `0:software=true`
+  EGLDevice without `EGL_EXT_device_drm`; `/dev/dri`, `/dev/udmabuf`,
+  `/dev/dma_heap` absent, no DRM/syncobj nodes; render/card open fails ENOENT
+  and GBM device creation was not attempted. **Exact fact:** llvmpipe
+  surfaceless EGL cannot export a real dma-buf fd in the default lab. Probe
+  only — no DMA-BUF/explicit-sync protocol and no hardware claim;
+  `docs/m2-hardware-plan.md` lists the BLOCKED stages and authorization needed.
 
 ## What is not implemented or proven
 
@@ -145,7 +169,15 @@ yet.
   and split software-GL is slower (303.34 vs 263.79 µs/frame) and higher
   latency (p50 190.56 vs 146.16 µs) than its monolithic control. Feature test
   binaries link only `libc`/`libgcc_s`/`ld-linux` (EGL is `dlopen`ed at runtime
-  by Smithay).
+  by Smithay). The working-tree EGL probe is read-only capability reporting,
+  not an accelerated backend.
+- **M2(b) DMA-BUF/explicit sync, M2(c) atomic DRM/KMS/VKMS and Hardware court
+  are BLOCKED and NOT IMPLEMENTED** (see `docs/m2-hardware-plan.md`): no
+  `EGL_MESA_image_dma_buf_export` on llvmpipe; no `/dev/dri`, `/dev/udmabuf`,
+  `/dev/dma_heap` or syncobj/native-fence device nodes; no DRM master/seat or
+  privileged VKMS module loading (VKMS requires a disposable VM); no
+  authorized render-node/VM/hardware environment. VKMS results, when later
+  produced, are synthetic/contract-only and never satisfy the Hardware court.
 - No hardware/nested accelerated DRM/GPU presentation (only the non-default
   software-GL experiment), DMA-BUF import/leases, fences, direct scanout,
   presentation-time, fractional scale or multi-output.
@@ -177,8 +209,8 @@ yet.
   stays the default. All paths still copy 76,800 snapshot bytes per frame. The
   5% budget is recorded as **FAIL**. The separate software-GL experiment is
   also slower split than monolithic (303.34 vs 263.79 µs/frame) and makes no
-  acceleration claim. See `docs/evidence.md` and
-  D12/D16/D17/D19/D20/D21/D22/D23/D24/D25/D26 in `docs/decisions.md`.
+  acceleration claim. See `docs/evidence.md`, `docs/m2-hardware-plan.md` and
+  D12/D16/D17/D19/D20/D21/D22/D23/D24/D25/D26/D27 in `docs/decisions.md`.
 
 ## Performance and workloads
 
@@ -234,25 +266,31 @@ CPU 0):
   `ipc_encode_message_into_present` 22.3, `ipc_decode_message_present` 29.1,
   `arena_slot_allocator_alloc` 38.6, `arena_slot_allocator_free` 42.1,
   `damage_rect_union_clip` 23.1.
-- **Suite status:** `./lab/run test` passes **77 tests plus 1 ignored** extended
-  target (36 unit + 3 `authority_boundary` + 8 bench + 1 faults + 8 hostile +
-  21 integration; 33 s, peak 398,479,360 B, artifact `test-1798192184`);
-  `./lab/run seam` passes feature clippy + 1 probe test + 3 boundary tests
-  (`seam-1798192143`); `./lab/run gl-seam` passes feature clippy + 1 GL lib
-  oracle + 3 boundary tests + 5 release `accelerated_gl` tests (37 s, peak
-  1,398,407,168 B, `oom_kill=0`, artifact `gl-seam-1798192145`); default
+- **Suite status:** `./lab/run test` passes **78 tests plus 1 ignored** extended
+  target (36 unit + 4 `authority_boundary` + 8 bench + 1 faults + 8 hostile +
+  21 integration; 32 s, peak 399,130,624 B, artifact `test-1798202094`); the
+  `d56f290` court re-run before the probe passed 77 + 1 ignored
+  (`test-1798201251`). `./lab/run seam` passes feature clippy + 1 probe test +
+  4 boundary tests (`seam-1798202070`); `./lab/run gl-seam` passes feature
+  clippy + 1 GL lib oracle + 1 `egl_probe` lib test + 4 boundary tests + 5
+  release `accelerated_gl` tests (23 s, peak 535,330,816 B, `oom_kill=0`,
+  `gl-seam-1798202070`); `./lab/run egl-caps` passes the read-only capability
+  probe (1 s, peak 276,406,272 B, `egl-caps-1798202052`); default
   fmt/clippy/build pass. `./lab/run faults` passes 101/101 seeded recoveries on
   both copy and arena (copy FD 12→12/RSS +4 KiB; arena FD 12→12/RSS +4 KiB,
-  `faults-1798192219`); `./lab/run faults-extended` shards 0–3 of 4 pass
-  **100,000/100,000** recoveries across seven courts (483.6 s total test wall);
-  `./lab/run bench` passes 8 bench tests (newest `bench-1798192223`: direct
-  19.66, monolithic 44.00, copy 64.35 +46.2%, mapped 76.88 +74.7%, arena 49.98
-  +13.6% p50 43.8 vs 42.9; behaviorally unchanged, budget still **FAIL**). A
-  **shared-memory IPC ring is NOT INTRODUCED**; copy remains the default
-  transport and no hardware acceleration/GPU/DRM/scanout evidence is claimed
-  (M2 Step 0 is compile-only; M2 step (a) is a nested software-GL llvmpipe
-  contract experiment, not R2/R3). The extended court is separately invoked
-  and not part of routine `./lab/run test`.
+  `faults-1798202127`; `d56f290` re-run `faults-1798201282`);
+  `./lab/run faults-extended` shards 0–3 of 4 re-ran on `d56f290` and pass
+  **100,000/100,000** recoveries across seven courts (482,826 ms test wall;
+  artifacts `faults-extended-1798201286/1411/1533/1655`; counts identical to
+  `667438e`, lower baseline RSS); `./lab/run bench` passes 8 bench tests
+  (newest `bench-1798192223`: direct 19.66, monolithic 44.00, copy 64.35
+  +46.2%, mapped 76.88 +74.7%, arena 49.98 +13.6% p50 43.8 vs 42.9;
+  behaviorally unchanged, budget still **FAIL**). A **shared-memory IPC ring is
+  NOT INTRODUCED**; copy remains the default transport and no hardware
+  acceleration/GPU/DRM/scanout evidence is claimed (M2 Step 0 is compile-only;
+  M2 step (a) is a nested software-GL llvmpipe contract experiment, not R2/R3;
+  M2(b)/(c)/Hardware court are BLOCKED, not implemented). The extended court is
+  separately invoked and not part of routine `./lab/run test`.
 
 ## Lab usage
 
@@ -262,7 +300,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench tests (77 + 1 ignored; extended ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench tests (78 + 1 ignored; extended ignored)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery court (release default; receipts)
@@ -273,7 +311,8 @@ host. There is no Python anywhere.
 ./lab/run fmt-fix    # cargo fmt --all in the bounded container (repo writable)
 ./lab/run clippy     # cargo clippy --all-targets -- -D warnings
 ./lab/run seam       # offline feature-gated accelerated-seam clippy + probe/boundary tests
-./lab/run gl-seam    # feature-gated software-GL worker pixel/recovery/control court (non-default accelerated-gl)
+./lab/run gl-seam    # feature-gated software-GL worker pixel/recovery/control court + egl_probe test (non-default accelerated-gl)
+./lab/run egl-caps   # feature-gated read-only EGL/software capability probe (no devices, network none)
 ./lab/run omarchy    # SKIP: no pinned shell fixture court at M0
 ./lab/run shell -- sh -c '...'   # read-only command inside the bounded container
 ./lab/run clean [--image] [--target] [--cargo]
@@ -281,7 +320,8 @@ host. There is no Python anywhere.
 
 Session/worker options include `--snapshot-transport copy|mapped|arena`
 (default `copy`), `--presenter software|accelerated` (default `software`; the
-latter requires the non-default `accelerated-gl` feature) and worker
+latter requires the non-default `accelerated-gl` feature), `pikes egl-caps`
+(requires the same feature; read-only capability probe) and worker
 `--arena-fd`; `./lab/run bench` runs all five paths
 including `wayland_split_arena`, and `./lab/run faults` runs the seeded court on
 copy and arena. `./lab/run faults-extended` runs deterministic contiguous
@@ -311,6 +351,7 @@ src/
   backend/worker.rs      # replaceable worker, persistent composer, fault points
   backend/accelerated_probe.rs # M2 Step 0 compile-only seam probe (non-default feature)
   backend/gles_worker.rs # M2 step (a) software-GL worker (non-default accelerated-gl)
+  backend/egl_probe.rs   # read-only EGL/software capability probe (non-default accelerated-gl)
   session/mod.rs         # authority event loop, supervision, snapshots, outbound queue
   session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 subset
   ctl.rs                 # private control socket client
@@ -332,6 +373,7 @@ docs/
   compatibility.md       # audited Omarchy v4.6.3 integration matrix
   smithay-seam.md        # source audit: DRM/exporter/seat seam for accelerated worker
   accelerated-recovery.md # cited research: DMA-BUF/sync/DRM/seat/GPU-reset recovery seam
+  m2-hardware-plan.md    # BLOCKED bounded M2(b)/(c)/Hardware court stages, evidence matrix, authorization
 ```
 
 ## License

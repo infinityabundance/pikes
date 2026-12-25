@@ -706,8 +706,17 @@ cmd_gl_seam() {
         sh -c 'set -e
             cargo clippy --locked --offline -j "$CARGO_BUILD_JOBS" --all-targets --features accelerated-gl -- -D warnings
             cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-gl --lib gles_worker::tests -- --test-threads="$RUST_TEST_THREADS" --nocapture
+            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-gl --lib egl_probe::tests -- --test-threads="$RUST_TEST_THREADS" --nocapture
             cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-gl --test authority_boundary -- --test-threads="$RUST_TEST_THREADS"
             cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --release --features accelerated-gl --test accelerated_gl -- --test-threads=1 --nocapture'
+}
+
+cmd_egl_caps() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir egl-caps)"
+    run_bounded "egl-caps" "$PIKES_IMAGE_TAG" "1000:1000" "none" 600 "$_out" "ro" -- \
+        cargo run --quiet --locked --offline -j "$PIKES_CARGO_JOBS" --features accelerated-gl -- egl-caps
 }
 
 cmd_oom_court() {
@@ -820,6 +829,7 @@ case "$cmd" in
     clippy)  cmd_clippy "$@" ;;
     seam)    cmd_seam "$@" ;;
     gl-seam) cmd_gl_seam "$@" ;;
+    egl-caps) cmd_egl_caps "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
     clean)   cmd_clean "$@" ;;
     shell)   cmd_shell "$@" ;;
@@ -845,6 +855,7 @@ commands:
   clippy      cargo clippy -D warnings inside the bounded container
   seam        offline feature-gated accelerated-seam clippy + compile probe tests
   gl-seam     feature-gated software-GL worker pixel/recovery/control court
+  egl-caps    feature-gated EGL/software-GL capability probe (read-only, no devices)
   omarchy     pinned Omarchy shell fixture court (unavailable at M0)
   shell -- .. run a command inside the bounded container (source read-only)
   clean [--image] [--target] [--cargo]   remove only pikes-lab resources

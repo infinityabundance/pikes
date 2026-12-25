@@ -136,3 +136,36 @@ fn accelerated_gl_worker_is_cfg_gated_and_only_under_backend() {
         );
     }
 }
+
+#[test]
+fn egl_probe_is_cfg_gated_and_only_under_backend() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend_mod =
+        fs::read_to_string(manifest.join("src/backend/mod.rs")).expect("read src/backend/mod.rs");
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"accelerated-gl\")]\npub mod egl_probe;"),
+        "egl_probe must be gated behind the accelerated-gl feature"
+    );
+    assert!(
+        manifest.join("src/backend/egl_probe.rs").is_file(),
+        "EGL probe module must live under src/backend"
+    );
+
+    let mut all_sources = Vec::new();
+    collect_rust_files(&manifest.join("src"), &mut all_sources);
+    for file in all_sources {
+        let rel = file.strip_prefix(&manifest).unwrap_or(&file);
+        if rel == Path::new("src/backend/mod.rs")
+            || rel == Path::new("src/backend/egl_probe.rs")
+            || rel == Path::new("src/main.rs")
+        {
+            continue;
+        }
+        let source = fs::read_to_string(&file).expect("read source");
+        assert!(
+            !source.contains("egl_probe"),
+            "{} must not reference the EGL probe module",
+            rel.display()
+        );
+    }
+}

@@ -32,10 +32,15 @@ commands actually run and observed results. Statuses:
   (M2 Step 0: pinned accelerated lab image adding Mesa/GBM, libdrm,
   seatd/libseat, libglvnd, systemd-libs/libudev and libinput, plus a
   non-default compile-only Smithay seam probe and authority-boundary test),
-  and `333e6d4` (M2 step (a): non-default `accelerated-gl` software-GL worker
+  `333e6d4` (M2 step (a): non-default `accelerated-gl` software-GL worker
   import/compose/readback experiment, neutral presenter mode, shared fault
   semantics and 101-recovery court; still no hardware acceleration/scanout or
-  R2/R3 claim).
+  R2/R3 claim), `d56f290` (docs: extended 100,000-recovery court re-run on the
+  GL-refactored tree; counts identical to `667438e`, lower baseline RSS), and
+  the uncommitted working tree adding the read-only feature-gated EGL/
+  software capability probe (`src/backend/egl_probe.rs`, `pikes egl-caps`,
+  `./lab/run egl-caps`, 4th authority-boundary test); still no M2(b)/(c) or
+  hardware path.
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)` (Arch `rust 1:1.100.1-2`), clippy/rustfmt present,
   no Python, no Node.
@@ -62,12 +67,155 @@ commands actually run and observed results. Statuses:
   published symlink and epoch-establishment guard. M2 Step 0 added a
   compile-only seam probe behind the non-default `accelerated-seam` feature;
   M2 step (a) adds a non-default `accelerated-gl` nested software-GL worker
-  (Mesa surfaceless llvmpipe, no hardware acceleration). There is still no
-  hardware GPU/DRM/KMS/VKMS/seat/lock path.
+  (Mesa surfaceless llvmpipe, no hardware acceleration); the working tree adds
+  a read-only `accelerated-gl` EGL/software capability probe
+  (`./lab/run egl-caps`). There is still no hardware GPU/DRM/KMS/VKMS/seat/lock
+  path; M2(b)/(c) and the Hardware court remain BLOCKED (see
+  `docs/m2-hardware-plan.md`).
 - **Environment topology:** Docker 29.1.5, cgroup v2; `doctor` verifies 4 GiB
   RAM, zero swap, 2 CPUs, 256 PIDs, user 1000:1000, no-new-privileges,
   seccomp 2, caps 0, `--network=none`, host display/session env unset,
   private `XDG_RUNTIME_DIR=/lab/run`.
+
+## Record: working tree (M2 pre-work: read-only EGL/software capability probe)
+
+- **Scope (uncommitted at time of writing, commit pending):** adds the
+  feature-gated `src/backend/egl_probe.rs` (compiled only with non-default
+  `accelerated-gl`, gated in `src/backend/mod.rs`; no new dependency,
+  `Cargo.toml`/`Cargo.lock` unchanged), `pikes egl-caps`
+  (`src/main.rs`), `./lab/run egl-caps` (read-only repo container, network
+  none, request 4 GiB/2 CPU/256 PID, timeout 600 s) and a 4th
+  `authority_boundary` test (`egl_probe_is_cfg_gated_and_only_under_backend`).
+  The probe uses documented Smithay 0.7.1 EGL/GlesRenderer APIs plus
+  `smithay::backend::egl::ffi::egl` extension queries; it uses `unsafe` only
+  for documented EGL FFI calls with `SAFETY` comments. **Capability probe only
+  — no M2(b) DMA-BUF/explicit-sync protocol, no hardware/DRM path.**
+- **Observed findings (artifact `egl-caps-1798202052`, exit 0, 1 s, peak
+  276,406,272 B, `oom_kill=0`, `pids.peak=28`):**
+  - EGL client `1.5 libglvnd`; display vendor `Mesa Project`, EGL `1.5`,
+    client APIs `OpenGL OpenGL_ES`; environment
+    `EGL_PLATFORM=surfaceless`, `LIBGL_ALWAYS_SOFTWARE=1`,
+    `GALLIUM_DRIVER=llvmpipe`, `LP_NUM_THREADS=2`,
+    `MESA_SHADER_CACHE_DISABLE=true`.
+  - Extensions: `EGL_MESA_platform_surfaceless` (client=yes, not a display
+    extension), `EGL_EXT_image_dma_buf_import` (display=yes),
+    `EGL_EXT_image_dma_buf_import_modifiers` (display=yes),
+    `EGL_KHR_image_base`/`EGL_KHR_gl_texture_2D_image` (display=yes),
+    `EGL_KHR_fence_sync` (display=yes; sync object creation `ok`, `native=no`);
+    **absent:** `EGL_MESA_image_dma_buf_export` and
+    `EGL_ANDROID_native_fence_sync` (client and display), so native fence fd
+    export is unavailable and DMA-BUF export is not attempted (missing
+    prerequisite `EGL_MESA_image_dma_buf_export`).
+  - DMA-BUF format tables: 114 texture formats / 80 render formats;
+    `ARGB8888/Linear` and `XRGB8888/Linear` present.
+  - GLES vendor `Mesa`, renderer `llvmpipe (LLVM 23.1.5, 256 bits)`
+    (`is_llvmpipe=yes`), version `OpenGL ES 3.2 Mesa 26.3.2-arch1.1`, GLSL ES
+    `3.20`; `GL_OES_EGL_image`, `GL_OES_EGL_sync`,
+    `GL_EXT_memory_object`/`GL_EXT_memory_object_fd` present.
+  - EGL devices: one device `0:software=true`; no `EGL_EXT_device_drm`; render
+    node property query fails.
+  - Device nodes: `/dev/dri` absent, `/dev/udmabuf` absent, `/dev/dma_heap`
+    absent; `dev_drm_related_nodes=none`, `dev_syncobj_nodes=none`;
+    `/sys/class/drm` lists `card1`, connectors and `renderD128` (read-only
+    sysfs visibility only); opening `/dev/dri/renderD128` and `/dev/dri/card0`
+    fails `ENOENT`; `GbmDevice::new` not attempted because open failed.
+  - **Exact blocker fact:** in the default container, llvmpipe surfaceless EGL
+    cannot export a real dma-buf fd (no `EGL_MESA_image_dma_buf_export`); there
+    is no exporter/import device node to test a real dma-buf. No bounded real
+    dma-buf test path is feasible in the default lab; see
+    `docs/m2-hardware-plan.md` §1/§7 for the authorization needed.
+- **Commands and validation (in the bounded lab):**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | 4 GiB/zero swap/2 CPU/256 PID, isolation and pins verified. | `doctor-1798202012` |
+| `./lab/run egl-caps` | **PASS** | Read-only probe; exit 0, 1 s, peak 276,406,272 B, `oom_kill=0`; findings above. | `egl-caps-1798202052` |
+| `./lab/run fmt-fix`, `fmt`, `clippy` | **PASS** | Formatting applied/checked; default-feature clippy `--all-targets -- -D warnings` exit 0. | `fmt-fix-1798202069`, `fmt-1798202069`, `clippy-1798202069` |
+| `./lab/run seam` | **PASS** | Feature clippy; probe 1/1; `authority_boundary` 4/4. | `seam-1798202070` |
+| `./lab/run gl-seam` | **PASS** | Feature clippy; GL lib oracle 1/1; `egl_probe` lib test 1/1; boundary 4/4; release `accelerated_gl` 5/5; 23 s, peak 535,330,816 B, `oom_kill=0`. | `gl-seam-1798202070` |
+| `./lab/run test` | **PASS** | **78 passed + 1 ignored**: 36 lib, 4 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 21 integration; 32 s, peak 399,130,624 B, `oom_kill=0`, `pids.peak=52`. | `test-1798202094` |
+| `./lab/run faults` | **PASS** | 101/101 copy+arena; copy FD 12→12 / RSS 4,384→4,388 KiB (+4); arena FD 12→12 / RSS 4,404→4,408 KiB (+4). | `faults-1798202127` |
+
+### What this record proves
+
+- The pinned lab image supports surfaceless software EGL (Mesa llvmpipe) and
+  advertises DMA-BUF **import** extensions/formats, while exposing no DMA-BUF
+  **export** extension and no DRM/udmabuf/dma-heap/syncobj device nodes.
+- Feature gating, `authority_boundary` isolation and default/feature builds
+  still pass; the probe is read-only and network-disabled.
+
+### What this record does not prove
+
+- No real DMA-BUF export/import, explicit sync, modifier negotiation, DRM/KMS,
+  GBM allocation, seat or hardware acceleration behavior; no M2(b)/(c) or
+  harness recovery claim. M2(b)/(c)/Hardware court are **BLOCKED** (see
+  `docs/m2-hardware-plan.md` and D27).
+
+## Record: d56f290 (extended 100,000-recovery court re-run after GL worker refactors)
+
+- **Scope:** re-ran the full bounded lab court on current HEAD `d56f290`
+  (which only records the M2(a) `333e6d4` experiment) to verify that the
+  `c8b68d2`/`333e6d4` GL-worker and image refactors did not change the
+  software/SHM extended-court behavior. No code changes were made for this
+  re-run; the values were cross-checked against the artifacts and the
+  `667438e` baseline record (not rewritten).
+- **Commands and results (all exit 0, `timed_out=no`, no OOM):**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | Bounded lab and isolation verified. | `doctor-1798201246` |
+| `./lab/run fmt`, `clippy` | **PASS** | `./lab/run fmt` exit 0 (`fmt-1798201248`); `./lab/run clippy` exit 0, 1 s (`clippy-1798201249`). | `fmt-1798201248`, `clippy-1798201249` |
+| `./lab/run test` | **PASS** | **77 passed + 1 ignored**: 36 lib, 3 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 21 integration (the 4th boundary test was added later in the working-tree probe record). 30 s, peak 117,948,416 B, `pids.peak=13`. | `test-1798201251` |
+| `./lab/run faults` | **PASS** | 101/101 seeded recoveries copy+arena; 2 s, peak 23,920,640 B, `pids.peak=8`. | `faults-1798201282` |
+| `./lab/run faults-extended` shard 0/4 | **PASS** | 25,000/25,000; 123 s; peak 315,936,768 B (315.9 MB); `pids.peak=28`; `oom_kill=0`, `docker_oom_killed=false`. | `faults-extended-1798201286` |
+| `./lab/run faults-extended` shard 1/4 | **PASS** | 25,000/25,000; 121 s; peak 55,017,472 B (55.0 MB); `pids.peak=9`; `oom_kill=0`. | `faults-extended-1798201411` |
+| `./lab/run faults-extended` shard 2/4 | **PASS** | 25,000/25,000; 121 s; peak 55,218,176 B (55.2 MB); `pids.peak=9`; `oom_kill=0`. | `faults-extended-1798201533` |
+| `./lab/run faults-extended` shard 3/4 | **PASS** | 25,000/25,000; 121 s; peak 55,562,240 B (55.6 MB); `pids.peak=9`; `oom_kill=0`. | `faults-extended-1798201655` |
+
+- **Extended court totals:** **100,000/100,000** recoveries; per-court static
+  snapshots 20,000, continuous updates 20,000, concurrent multi-client 20,000,
+  retired/resume-arena-reuse 10,000, IPC backpressure saturation 10,000,
+  output-establishment failures 10,000, mixed adversarial 10,000; 32 sessions;
+  test wall **482,826 ms** (~482.83 s) = shard walls 120,653 + 120,705 + 120,707
+  + 120,761 ms; container durations 123/121/121/121 s; 0 timeouts/OOM.
+- **Invariants expected == observed (receipt sums across all four shards):**
+  `workers_spawned` 113,793; `restarts` 123,793; `spawn_refusals` 10,000;
+  `output_failures` 10,000; `rejected_commits` 10,000; `stale_rejected`
+  10,734; `duplicates_ignored` 1,602; `accepted_connections` 1,580;
+  `pixel_checks` 263,891; `commits_observed` 770,028; `callbacks` 780,028;
+  `releases` 780,028; `buffer_overwrites` 89,251. Max FD 15; max RSS
+  8,208 KiB; max RSS growth/span 32 KiB (mixed adversarial), others 0–28 KiB;
+  `reader_epoch_max` 65 (backpressure; 4 retired, 1 mixed/static);
+  `snapshots_max` 64; `outbound_peak_max` 0; `arena_retiring_max` 2/1.
+- **Artifact verification note:** all counts were re-summed from the four
+  `faults-extended-shard-*-of-4.json` receipts and match the run summary except
+  `callbacks`: the receipts sum to **780,028** (equal to `releases`), not
+  770,028 (`commits_observed` 770,028 differs because the backpressure court
+  observes 162,500 callbacks/releases against 160,000 observed commits per
+  shard). Container metrics also match (e.g. shard peaks 315,936,768 /
+  55,017,472 / 55,218,176 / 55,562,240 B; `docker_oom_killed=false`).
+- **Deltas vs `667438e` (baseline record kept unchanged):** all invariant
+  counts are identical to `667438e`; baseline RSS is lower (~2.9–3.0 MiB vs
+  ~3.7–3.8 MiB; observed post-warmup non-backpressure `rss_min_kib`
+  2,796–2,952 and `rss_max_kib` up to 3,196; backpressure max 8,208 vs 9,036
+  KiB); latency distributions have the same shape (worst-of-shards tables are
+  in the artifacts). No behavior regression observed in the software/SHM
+  extended court; **no hardware/DRM/X-R2/R3 claim**.
+
+### What this record proves
+
+- On HEAD `d56f290` (after M2 Step 0 and M2(a) GL-worker refactors), the
+  bounded lab's 100,000-recovery extended court still passes 100/100%, all
+  expected==observed invariants hold, FD/RSS/quarantine bounds remain flat, and
+  container peak memory/OOM counters show no stress failure. Counts are
+  identical to `667438e`.
+
+### What this record does not prove
+
+- It is software SHM headless evidence only; no hardware acceleration,
+  DMA-BUF, explicit sync, DRM/KMS/VKMS scanout, seat/master reacquisition,
+  device-loss or R2/R3 recovery. The extended court is separately invoked and
+  not part of routine `./lab/run test`.
 
 ## Record: 333e6d4 (M2 step (a): feature-gated software-GL worker import/compose/readback and seeded recovery experiment)
 

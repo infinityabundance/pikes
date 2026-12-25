@@ -7,4 +7,6 @@ pub mod worker;
 pub mod accelerated_probe;
 
 #[cfg(feature = "accelerated-gl")]
+pub mod egl_probe;
+#[cfg(feature = "accelerated-gl")]
 pub mod gles_worker;
