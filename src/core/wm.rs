@@ -477,6 +477,16 @@ impl Wm {
         self.consumed_keys.remove(&keycode)
     }
 
+    /// Copy the live transient consumed-key set from `other`.
+    ///
+    /// Layout/workspace/focus state may be transacted through a coalesced
+    /// candidate cloned earlier, but bound-shortcut key tracking is live input
+    /// state: accepting a stale snapshot must not drop a currently held key's
+    /// release tracking or resurrect already released keys.
+    pub fn copy_consumed_from(&mut self, other: &Wm) {
+        self.consumed_keys = other.consumed_keys.clone();
+    }
+
     pub fn consumed_keys(&self) -> &BTreeSet<u32> {
         &self.consumed_keys
     }
@@ -767,5 +777,26 @@ mod tests {
             let _ = wm.consume_key(1000 + k);
         }
         assert!(wm.consumed_keys().len() <= MAX_KEYS_DOWN);
+    }
+
+    #[test]
+    fn coalesced_candidate_inherits_live_consumed_keys() {
+        let mut live = Wm::new();
+        live.map_window(key(1), 320, 240);
+        live.map_window(key(2), 320, 240);
+        // A candidate snapshot carries the key that was held when it was made.
+        assert!(live.consume_key(KEY_H));
+        let mut candidate = live.clone();
+        assert!(candidate.apply_command(WmCommand::SwapPrev));
+        // That key is released; a different bound key is now held.
+        assert!(live.release_consumed(KEY_H));
+        assert!(live.consume_key(KEY_L));
+        // Accepting the stale layout candidate must preserve live input state.
+        candidate.copy_consumed_from(&live);
+        live = candidate;
+        assert!(live.consumed_keys().contains(&KEY_L));
+        assert!(!live.consumed_keys().contains(&KEY_H));
+        assert!(live.release_consumed(KEY_L));
+        assert!(live.consumed_keys().is_empty());
     }
 }

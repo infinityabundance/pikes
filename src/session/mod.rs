@@ -814,7 +814,12 @@ impl SessionState {
     /// admission rejection the candidate is retained as the single bounded
     /// coalesced pending target; accepted WM state, input routing and configures
     /// are untouched until a later retry succeeds.
-    fn wm_try_apply(&mut self, candidate: Wm, superseded_pending: bool) -> Result<(), StateError> {
+    fn wm_try_apply(
+        &mut self,
+        mut candidate: Wm,
+        superseded_pending: bool,
+    ) -> Result<(), StateError> {
+        candidate.copy_consumed_from(&self.wm);
         let visible = self.wm_visible_layers_for(&candidate, None);
         let removals: Vec<SurfaceKey> = self.pending_wm_removals.iter().copied().collect();
         let before_generation = self.core.scene_generation;
@@ -961,6 +966,7 @@ impl SessionState {
         }
         let had_pending = self.pending_wm.is_some();
         let mut candidate = self.pending_wm.clone().unwrap_or_else(|| self.wm.clone());
+        candidate.copy_consumed_from(&self.wm);
         candidate.remove_window(key);
         let visible = self.wm_visible_layers_for(&candidate, None);
         let mut removals: Vec<SurfaceKey> = self.pending_wm_removals.iter().copied().collect();

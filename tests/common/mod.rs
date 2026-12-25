@@ -308,6 +308,14 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
+    pub fn launch_wm_arena_with_budget(stall_ms: u64, retire_ms: u64, budget: u64) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.snapshot_budget_bytes = Some(budget);
+        spec.snapshot_transport = Some("arena");
+        spec.wm = true;
+        Self::launch_internal(spec)
+    }
+
     pub fn launch_with_output_fault(stall_ms: u64, retire_ms: u64, output_fault: &str) -> Self {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
         spec.output_fault = Some(output_fault);
@@ -1759,6 +1767,22 @@ impl WmFixtureClient {
         self.state.configure_count
     }
 
+    pub fn released_count(&self) -> u64 {
+        self.state.released
+    }
+
+    pub fn callback_count(&self, seq: u64) -> usize {
+        self.state
+            .callbacks_done
+            .iter()
+            .filter(|s| **s == seq)
+            .count()
+    }
+
+    pub fn key_count(&self) -> usize {
+        self.state.key_events.len()
+    }
+
     pub fn keyboard_enters(&self) -> &[KeyboardEnterRecord] {
         &self.state.keyboard_enters
     }
@@ -1885,13 +1909,15 @@ impl WmFixtureClient {
         self.write_solid(color, width, height)
     }
 
-    pub fn commit_solid(
+    /// Commit a solid frame without waiting for its callback/release.
+    /// Returns `(seq, released_before)` so callers can wait for the release or
+    /// callback separately (used by the retired-worker WM court).
+    pub fn begin_solid(
         &mut self,
         color: [u8; 4],
         width: u32,
         height: u32,
-        timeout: Duration,
-    ) -> Result<u64, String> {
+    ) -> Result<(u64, u64), String> {
         self.write_solid(color, width, height)?;
         let buffer = self.pool.create_buffer(
             0,
@@ -1911,9 +1937,50 @@ impl WmFixtureClient {
         let _callback = self.surface.frame(&self.qh, seq);
         self.surface.commit();
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok((seq, released_before))
+    }
+
+    pub fn commit_solid(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let (seq, released_before) = self.begin_solid(color, width, height)?;
         self.wait_callback(seq, timeout)?;
         self.wait_released(released_before + 1, timeout)?;
         Ok(seq)
+    }
+
+    /// Nonblocking dispatch of already-queued events (no blocking wait).
+    pub fn drain_now(&mut self) -> Result<(), String> {
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        if let Some(guard) = self.event_queue.prepare_read() {
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        Ok(())
     }
 
     pub fn wait_callback(&mut self, seq: u64, timeout: Duration) -> Result<(), String> {
@@ -2173,6 +2240,10 @@ impl SolidPipelinedClient {
 
     pub fn has_free_buffer(&self) -> bool {
         self.in_use.iter().any(|slot| slot.is_none())
+    }
+
+    pub fn has_in_use_buffers(&self) -> bool {
+        self.in_use.iter().any(|slot| slot.is_some())
     }
 
     pub fn absorb_events(&mut self) -> Result<(), String> {

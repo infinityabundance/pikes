@@ -2164,3 +2164,149 @@ fn wm_hidden_sustained_animation_does_not_present_or_drive_worker() {
         sess.quit();
     }
 }
+
+#[test]
+fn wm_pending_transaction_acceptance_preserves_live_consumed_shortcut_releases() {
+    const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+
+    let mut sess = SessionProc::launch_wm_with_transport_and_timing(5000, 3000, "arena");
+    sess.wait_epoch_running(1, T);
+    let mut a = SolidPipelinedClient::connect(&sess.socket_path, 160, 120, 8).expect("connect a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    a.submit_solid(COL_A).expect("a initial submit");
+    wait_until(
+        || {
+            let _ = a.pump(Duration::from_millis(2));
+            a.processed_callbacks() >= 1
+        },
+        T,
+        "a initial callback",
+    )
+    .expect("a initial presented");
+    wait_layout(&sess, |l| l.len() == 1 && l[0].visible, "a mapped");
+    b.commit_solid(COL_B, 160, 120, T).expect("b initial");
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160) && l[1].focused,
+        "ws1 two columns",
+    );
+    wait_quiet(&sess, "pre saturation quiet");
+
+    // Replace the idle worker with one paused on its first received scene.
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(2, T);
+    let restored = wait_quiet(&sess, "restored before saturation");
+    assert_eq!(restored["epoch"], "2");
+
+    let attempts = 66usize;
+    let submitted_before = a.submitted_frames();
+    let released_before = a.release_total();
+    let mut submitted = 0usize;
+    let deadline = std::time::Instant::now() + T;
+    let mut marker_seen = false;
+    while submitted < attempts {
+        a.dispatch_pending_and_absorb().expect("saturation absorb");
+        while a.has_free_buffer() && submitted < attempts {
+            a.submit_solid(COL_A).expect("saturation submit");
+            submitted += 1;
+            if !marker_seen {
+                let marker = sess.wait_fault_marker(T);
+                assert!(marker.exists(), "recv_pause marker missing");
+                marker_seen = true;
+            }
+        }
+        if submitted < attempts {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout submitting saturation frames at {submitted}"
+            );
+            a.pump(Duration::from_millis(2)).expect("pump saturation");
+        }
+    }
+    let deadline = std::time::Instant::now() + T;
+    let saturated = loop {
+        a.dispatch_pending_and_absorb()
+            .expect("saturation absorb drain");
+        let st = sess.status();
+        let released = a.release_total().saturating_sub(released_before);
+        let rejected = u64_status(&st, "rejected_commits");
+        if released == attempts as u64
+            && rejected == (attempts - 64) as u64
+            && st["in_flight"] == "64"
+            && st["pending_callbacks"] == "64"
+        {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout saturation state: st={st:?} released={released}"
+        );
+        a.pump(Duration::from_millis(2))
+            .expect("pump saturation drain");
+    };
+    assert_eq!(a.submitted_frames() - submitted_before, attempts as u64);
+    assert_eq!(saturated["wm_tx_deferred"], "0");
+    let gen_before = u64_status(&saturated, "scene_generation");
+
+    // First swap is deferred into one pending candidate that carries the
+    // consumed shortcut key from the press.
+    synth_modifiers(&sess, MOD_ALT_SHIFT);
+    let press_h = ctl_ok(&sess, &format!("synthetic-key {KEY_H} pressed"));
+    assert!(press_h.contains("consumed"), "press H: {press_h}");
+    let rel_h = ctl_ok(&sess, &format!("synthetic-key {KEY_H} released"));
+    assert!(rel_h.contains("consumed"), "release H: {rel_h}");
+    synth_modifiers(&sess, 0);
+    let st1 = sess.status();
+    assert_eq!(st1["wm_tx_pending"], "1");
+    assert_eq!(st1["wm_tx_deferred"], "1");
+    assert_eq!(st1["wm_tx_coalesced"], "0");
+
+    // The second swap toggles the pending candidate back to the accepted
+    // visible order, so it is admitted immediately with no visible change.
+    // The newly held key L must still be tracked for its release (a stale
+    // pending candidate must not overwrite live consumed-key state).
+    synth_modifiers(&sess, MOD_ALT_SHIFT);
+    let press_l = ctl_ok(&sess, &format!("synthetic-key {KEY_L} pressed"));
+    assert!(press_l.contains("consumed"), "press L: {press_l}");
+    let rel_l = ctl_ok(&sess, &format!("synthetic-key {KEY_L} released"));
+    assert!(rel_l.contains("consumed"), "release L leaked: {rel_l}");
+    synth_modifiers(&sess, 0);
+    b.pump(Duration::from_millis(20)).expect("b pump");
+    assert!(
+        b.key_events().is_empty(),
+        "bound shortcut leaked to client: {:?}",
+        b.key_events()
+    );
+    let st2 = sess.status();
+    assert_eq!(st2["wm_tx_pending"], "0");
+    assert_eq!(u64_status(&st2, "scene_generation"), gen_before);
+    assert_eq!(st2["wm_tx_deferred"], "1");
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l.iter().filter(|e| e.focused).count() == 1 && l[1].focused,
+        "layout stable after net no-op pending acceptance",
+    );
+
+    // Recover the stalled worker; accepted callbacks/releases complete once.
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(3, T);
+    wait_until(
+        || {
+            let _ = a.pump(Duration::from_millis(2));
+            a.processed_callbacks() == a.submitted_frames() as usize
+                && a.release_total() == a.submitted_frames()
+        },
+        T,
+        "saturation callbacks and releases after recovery",
+    )
+    .expect("callbacks/releases complete");
+    let quiet = wait_quiet(&sess, "post regression quiet");
+    assert_eq!(quiet["stale_rejected"], "0");
+    assert_eq!(quiet["duplicates_ignored"], "0");
+    // Bound shortcuts still consume press and release after pending acceptance.
+    shortcut(&sess, MOD_ALT, KEY_H);
+    wait_quiet(&sess, "post regression shortcut quiet");
+    sess.quit();
+}

@@ -723,9 +723,13 @@ cmd_faults_extended() {
     _shards="${PIKES_COURT_SHARDS:-1}"
     _max_seconds="${PIKES_COURT_MAX_SECONDS:-0}"
     _timeout="${PIKES_EXTENDED_TIMEOUT:-7200}"
+    _suite="${PIKES_COURT_SUITE:-headless}"
     _profile="release"
     while [ $# -gt 0 ]; do
         case "$1" in
+            --suite)
+                [ $# -ge 2 ] || die "--suite requires a value"
+                _suite="$2"; shift 2 ;;
             --shard)
                 [ $# -ge 2 ] || die "--shard requires a value"
                 _shard="$2"; shift 2 ;;
@@ -745,19 +749,20 @@ cmd_faults_extended() {
     for _v in "$_shard" "$_shards" "$_max_seconds" "$_timeout"; do
         case "$_v" in ''|*[!0-9]*) die "faults-extended numeric argument expected: $_v" ;; esac
     done
+    case "$_suite" in headless|wm|all) ;; *) die "--suite must be headless|wm|all: $_suite" ;; esac
     [ "$_shards" -ge 1 ] || die "--shards must be >= 1"
     [ "$_shard" -lt "$_shards" ] || die "--shard must be in [0, --shards)"
     _out="$(artifact_dir faults-extended)"
-    log "faults-extended: shard=$_shard/$_shards max_seconds=$_max_seconds profile=$_profile timeout=${_timeout}s"
+    log "faults-extended: suite=$_suite shard=$_shard/$_shards max_seconds=$_max_seconds profile=$_profile timeout=${_timeout}s"
     if [ "$_profile" = "release" ]; then
         run_bounded "faults-extended-s${_shard}of${_shards}" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "ro" -- \
-            env PIKES_COURT_SHARD="$_shard" PIKES_COURT_SHARDS="$_shards" \
+            env PIKES_COURT_SUITE="$_suite" PIKES_COURT_SHARD="$_shard" PIKES_COURT_SHARDS="$_shards" \
                 PIKES_COURT_MAX_SECONDS="$_max_seconds" \
                 cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --release --test faults_extended -- \
                 --ignored --test-threads=1 --nocapture
     else
         run_bounded "faults-extended-s${_shard}of${_shards}" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "ro" -- \
-            env PIKES_COURT_SHARD="$_shard" PIKES_COURT_SHARDS="$_shards" \
+            env PIKES_COURT_SUITE="$_suite" PIKES_COURT_SHARD="$_shard" PIKES_COURT_SHARDS="$_shards" \
                 PIKES_COURT_MAX_SECONDS="$_max_seconds" \
                 cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test faults_extended -- \
                 --ignored --test-threads=1 --nocapture
@@ -1548,9 +1553,10 @@ commands:
   wm-court    run the M1.2 real unmodified terminal (foot) minimal WM court:
               tiling, focus shortcuts, workspaces, pointer, destroy/re-tile and
               worker-kill preservation inside the bounded container
-  faults-extended [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
+  faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
               run a deterministic resumable shard of the 100,000-recovery court
-              (release build by default; receipts under lab/artifacts)
+              (headless default; wm = 100,000 recoveries on M1.2/D42 WM paths;
+              release build by default; receipts under lab/artifacts)
   oom-court   run a disposable tiny-budget cgroup OOM classification court
   reserve-selftest  test the budget/headroom formula with mocked small hosts
   bench       run the same-backend benchmark suite inside the bounded container

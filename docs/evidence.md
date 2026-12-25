@@ -3465,3 +3465,146 @@ storage are now implemented).
   invocation of two lab runs raced the shared `/lab/run/runtime` staging and
   produced one discarded `missing_binary` harness failure; every artifact
   quoted above is from a serialized run.
+
+## Record: working tree after `77c2b05` (D44: 100,000-recovery extended court on WM-enabled transactional paths)
+
+- **Scope:** extended `tests/faults_extended.rs` with a second independent
+  **100,000-recovery WM-enabled suite** (`--suite wm` / `PIKES_COURT_SUITE=wm`)
+  alongside the unchanged headless default (`--suite headless`, legacy receipt
+  name) and `--suite all`; updated `lab/run faults-extended`,
+  `lab/manifest.env` and docs. Seven WM courts parallel the headless
+  distribution: `wm_static_tiled` 20,000 (arena, two tiled windows, persistent
+  alive replacement), `wm_continuous_switch` 20,000 (copy, continuous visible
+  updates + workspace switch during `restore_pause` coalesced to one pending
+  scene), `wm_multi_tiled` 20,000 (copy, four clients/two workspaces, visible
+  updates, focus/swap, hidden-workspace commits), `wm_retired_arena_hidden`
+  10,000 (arena 6×77,824 B, retired-worker stale-exit resume/quarantine/reuse +
+  hidden retained snapshot shown on switch-back after overwritten released
+  backing), `wm_transaction_backpressure` 10,000 (arena, 66 pipelined visible
+  commits over 64 in-flight/64 pending-callback budget with atomic rejections,
+  coalesced pending swap/switch/focus, kill with pending windows, convergence),
+  `wm_output_fault_switch` 10,000 (copy, workspace transaction + output
+  create/invalidate/publish refusal/retry), and `wm_mixed_adversarial` 10,000
+  (copy/arena sessions, nine seeded scenarios covering hidden animation,
+  switches during restore, repeated restoring switches, focus/swap kill,
+  visible third-window destroy/disconnect during restore, raw
+  `unconfigured_buffer`/`invalid_serial` configure/ack cases, and kill during
+  restoration pending scene). Every recovery checks exact solid tiled scene
+  oracle, intended==presented layout/focus/keyboard-focus/configures/input
+  routing, no mixed/unexpected presented `(epoch, seq)` frame, legal once
+  callbacks/releases, no baseline connection loss, bounded arena/snapshots/
+  reader epochs/FD/RSS and stale/duplicate counters.
+- **Production bug found and fixed:** the campaign exposed that the coalesced
+  `pending_wm` candidate carried stale transient `consumed_keys`: accepting it
+  (including a net-no-op target under saturation) could drop a held shortcut's
+  consumed release and resurrect released keys, leaking a release to the
+  focused client. Added `Wm::copy_consumed_from` and call it from live accepted
+  state before candidate apply/accept in `wm_try_apply`/`wm_drop_window`;
+  regressions are the pure `core::wm` unit test and
+  `tests/wm.rs::wm_pending_transaction_acceptance_preserves_live_consumed_shortcut_releases`.
+  No recovery/transaction/hidden/configure/ownership invariant was weakened.
+- **Commands and results (all bounded lab, release unless noted, serialized):**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | 4 GiB/0 swap/2 CPU/256 PID, isolation/pins/rustc/Omarchy PASS. | `doctor-1798239540` |
+| `./lab/run fmt` / `fmt-fix`, `clippy` | **PASS** | Formatting check/fix and `--all-targets -D warnings` exit 0. | `fmt-1798240017`, `clippy-1798240017` |
+| `./lab/run test` | **PASS** | **136 passed + 5 ignored**: 64 lib, 7 app_protocol, 8 authority_boundary, 8 bench, 1 faults, 8 hostile, 7 input, 21 integration, 4 journal, 8 wm; ignored 2 app_terminal, 1 faults_extended, 2 wm_court; 26 s, peak 563,204,096 B, `oom_kill=0`. | `test-1798240021` |
+| `./lab/run faults` | **PASS** | **101/101 copy** and **101/101 arena**; copy FD 12/12 RSS 5752→5756 KiB (+4), arena FD 12/12 RSS 5924→5924 KiB; seed `0x50696b6573210001`. | `faults-1798240051` |
+| `./lab/run wm-court` | **PASS** | 2/2 real-foot M1.2 courts: tiling/focus/workspaces/pointer + worker-kill state preservation, proofs `ab`/`cd`, `ef`/`g`, FD 15→18, RSS 6072→6400 KiB. | `wm-court-1798240052` |
+| `./lab/run app-court` | **PASS** | 2/2 M1.1 real-foot courts (idle/active kill-before-restore-ack), terminal/connection/focus/pixels preserved. | `app-court-1798240740` |
+| `./lab/run seam` | **PASS** | feature clippy, accelerated probe 1/1, authority boundary 8/8. | `seam-1798240741` |
+| `./lab/run gl-seam` | **PASS** | feature clippy, GL/EGL lib tests, boundary 8/8, release `accelerated_gl` 5/5 incl. 101-recovery GL court (llvmpipe, no hardware). | `gl-seam-1798240750` |
+| `./lab/run faults-extended --shard 0 --shards 100 --max-seconds 180 --timeout 360 --debug` | **PASS** | Headless compatibility smoke: **1000/1000** across 7 courts (static 200, continuous 200, multi 200, retired 100, backpressure 100, output 100, mixed 100), wall 9460 ms, peak 30,380,032 B; legacy receipt name. | `faults-extended-1798240727` |
+| `./lab/run faults-extended --suite wm --shard 0 --shards 4 --timeout 2400` | **PASS** | 25,000/25,000; test wall 156,165 ms; container 166 s; peak 331,780,096 B (includes release compile), pids.peak=32, `oom_kill=0`, `timed_out=no`. | `faults-extended-1798240057` |
+| `./lab/run faults-extended --suite wm --shard 1 --shards 4 --timeout 2400` | **PASS** | 25,000/25,000; test wall 156,706 ms; container 157 s; peak 83,902,464 B, pids.peak=9, `oom_kill=0`. | `faults-extended-1798240230` |
+| `./lab/run faults-extended --suite wm --shard 2 --shards 4 --timeout 2400` | **PASS** | 25,000/25,000; test wall 156,566 ms; container 156 s; peak 84,656,128 B, pids.peak=9, `oom_kill=0`. | `faults-extended-1798240390` |
+| `./lab/run faults-extended --suite wm --shard 3 --shards 4 --timeout 2400` | **PASS** | 25,000/25,000; test wall 156,556 ms; container 157 s; peak 84,553,728 B, pids.peak=9, `oom_kill=0`. | `faults-extended-1798240549` |
+
+- **WM campaign totals:** **100,000/100,000** recoveries, **32 sessions**
+  (4 each for six courts + 8 for mixed), test wall **625,993 ms**
+  (10m26.0s) = 156,165 + 156,706 + 156,566 + 156,556 ms; container walls
+  166/157/156/157 s; 0 timeouts/OOM; receipts
+  `faults-extended-wm-shard-0-of-4.json` … `-3-of-4.json`. All expected ==
+  observed status deltas matched across all courts: `workers_spawned` **121,106**,
+  `restarts` **131,106**, `spawn_refusals` **10,000**, `output_failures`
+  **10,000**, `rejected_commits` **20,000** (2 per backpressure iteration),
+  `stale_rejected` **10,000**, `duplicates_ignored` **0**, `accepted_connections`
+  **4,525** (baseline + temp/raw test clients; no unexpected reconnection),
+  `commits` **755,699**, `callbacks`/`releases` **775,699**, `pixel_checks`
+  **285,681**, `buffer_overwrites` **115,695**.
+
+| WM court | Recoveries | Sessions | Wall (ms) | Commits | Hidden commits | WM tx accepted / deferred / coalesced (observed) | Key WM hit counters |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `wm_static_tiled` (arena) | 20,000 | 4 | 13,160 | 8 | 0 | 8 / 0 / 0 | configure 40,016; layout 20,004; frame checks 20,004; FD 14/14; RSS span 4 KiB |
+| `wm_continuous_switch` (copy) | 20,000 | 4 | 41,216 | 20,008 | 0 | 40,016 / 0 / 0 | switches 20,000; configure 20,004; frames 60,004; FD 15/15; RSS span 784 KiB |
+| `wm_multi_tiled` (copy) | 20,000 | 4 | 23,898 | 40,016 | 20,000 | 60,024 / 0 / 0 | focus 10,023; swap 9,977; hidden isolated 20,000; configure 60,062; frames 49,981; FD 21/21; RSS span 1,732 KiB |
+| `wm_retired_arena_hidden` (arena 6-slot) | 10,000 | 4 | 150,472 | 40,008 | 20,000 | 60,016 / 0 / 0 | switches 20,008; hidden isolated 20,000; stale 10,000; quarantine/direct reclaims 20,000/20,000; reuses 39,988; retiring max 2; frames 60,004; FD 14/14 |
+| `wm_transaction_backpressure` (arena) | 10,000 | 4 | 90,114 | 640,016 | 0 | 660,024 / 30,000 / 20,000 | pending-window kills 10,000; focus 10,000; swap 10,000; rejected 20,000; reuses 659,740; frames 30,004; FD 18/18; RSS span 32 KiB |
+| `wm_output_fault_switch` (copy) | 10,000 | 4 | 262,572 | 10,008 | 0 | 20,016 / 0 / 0 | switches 10,008; refusals 10,000; output failures 10,000; restarts 20,000; configure 10,004; frames 30,004; FD 15/15 |
+| `wm_mixed_adversarial` (copy/arena) | 10,000 | 8 | 44,548 | 5,635 | 2,204 | 26,828 / 0 / 0 (+coalesced scenes 4,480) | switches 13,354; focus 1,134; swap 1,134; pending kills 1,106; hidden isolated 2,204; configure 27,960; invalid configure/ack 2,164; frames 25,680; reuses 2,754; FD 16–18; RSS span 104 KiB |
+| **Total** | **100,000** | **32** | **625,980** | **755,699** | **42,204** | **866,932 / 30,000 / 20,000** | 83,386 switches; 21,157 focus; 21,111 swap; 11,106 pending kills; 42,204 hidden/isolated; 218,058 configure checks; 2,164 invalid configure/ack; 275,681 frame checks; 4,480 coalesced scenes |
+
+- **Invariants and resource trends (maxima across shards):** all baseline
+  connection IDs unchanged; zero unexpected reconnections; callbacks/releases
+  exactly once and legal; stale/duplicate/rejected counts matched expectations
+  exactly; zero mixed-workspace/unexpected presented frames (every observed
+  new `(epoch, seq)` checked against the intended solid scene); hidden-only
+  commits never bumped generation, sent IPC, presented/woke the worker or
+  advanced configures; deferred transactions stayed one bounded coalesced
+  target and converged. FD maxima per court 14/15/18/21 (4-client multi),
+  constant per court across shards; max authority RSS 10,928 KiB
+  (backpressure), max post-warmup span/growth 1,732 KiB (multi; headless bound
+  8,192/4,096 KiB), 0 OOM/OOM-kill; `snapshots_max` 2 static/cont/retired/
+  output, 4 multi/backpressure, 3 mixed; `reader_epoch_entries` bounded (max 4
+  retired, 2 backpressure, 3 mixed); `outbound_peak_max` 0; `arena_retiring_max`
+  2 (retired court; 1 at backpressure saturation).
+- **Latencies (component-wise worst across shards; µs detect/recover, ms kill→verified):**
+
+| Court | detect p50 / p99 / max | recover p50 / p99 / max | kill→verified p50 / p99 / max |
+|---|---:|---:|---:|
+| Static tiled | 0 / 0 / 0 | 406–410 / 536 / 857 | 0 / 0 / 1 |
+| Continuous switch | 0 / 0 / 0 | 1,524–1,525 / 1,668 / 2,610 | 1 / 1 / 2 |
+| Multi tiled | 0 / 0 / 0 | 459–462 / 573 / 1,207 | 0 / 0 / 1 |
+| Retired arena hidden | 12,051 / 12,061 / 12,157 | 452–458 / 614 / 881 | 14 / 15 / 15 |
+| Transaction backpressure | 6,222 / 6,804 / 7,363 | 483–491 / 623 / 1,097 | 0 / 1 / 1 |
+| Output fault switch | 0 / 0 / 0 | 25,552–25,571 / 25,817 / 26,063 | 25 / 26 / 26 |
+| Mixed adversarial | 0 / 886 / 1,071 | 1,508–1,516 / 25,756 / 25,942 | 1 / 27 / 27 |
+
+  Timings are warm release-lab observations, not performance SLOs. The output
+  court includes the existing 25 ms second-attempt output backoff; retired and
+  mixed include the 12 ms/restore-pause stall windows.
+- **Comparison with prior headless 100k records (`667438e`/`d56f290`/`cfac67b`):**
+  prior headless totals: 113,793 spawns, 123,793 restarts, 10,000 refusals,
+  10,000 output failures, 10,000 rejected, 10,734 stale, 1,602 duplicates,
+  1,580 accepted connections, 263,891 pixel checks, 770,028 commits observed,
+  780,028 callbacks/releases, 89,251 overwrites, FD max 15, RSS max 8,208 KiB,
+  max span 32 KiB, reader epochs 65, snapshots 64; WM suite: 121,106 spawns,
+  131,106 restarts, same refusals/output failures, 20,000 rejected (2/iter
+  backpressure), 10,000 stale (retired only), 0 duplicates (WM mixed injects no
+  duplicate completion), 4,525 accepted connections (temp/raw clients), 285,681
+  pixel checks, 755,699 commits, 775,699 callbacks/releases, 115,695 overwrites,
+  FD max 21, RSS max 10,928 KiB, span 1,732 KiB, reader max 4, snapshots 4.
+  Differences follow directly from the WM court structures; all invariants
+  expected==observed matched.
+- **What this record proves:** on the current tree, the complete bounded
+  100,000-recovery extended court passes on the WM-enabled transactional paths
+  across all seven WM courts and four deterministic shards: atomic tiled scene
+  transactions, workspace/focus/swap/input/configures consistency, hidden
+  commit isolation and retained snapshots, retired-worker arena quarantine/
+  reuse, admission saturation with bounded coalesced deferral and convergence,
+  worker failure/output refusal recovery, raw configure/ack invalid cases, and
+  bounded FD/RSS. The consumed-key pending-candidate bug found by the campaign
+  is fixed at root cause with a minimal regression. Existing headless courts,
+  default suite, faults, WM real-foot court, app court and seam/gl-seam remain
+  green.
+- **What this record does not prove / non-claims:** headless software-worker
+  SHM/arena only; no GPU/DRM/EGL/accelerated path, physical presentation/
+  scanout, seat/logind/login/lock, physical input, multi-output/hotplug,
+  popups/subsurfaces/CSD, broad app compatibility, or broad Hyprland/Quickshell
+  compatibility. The 100k WM suite uses deterministic solid SHM clients (not
+  foot); exact pixels are solid-scene oracles, and raw configure/ack cases
+  cover the single-toplevel subset. `--suite all` (200k) is wired but **NOT
+  RUN** as a campaign; guest DRM courts (`drm-court`, `drm-smithay-seam`,
+  `drm-session-court`, `drm-wb-crash`, `drm-image`) were **NOT RUN** in this
+  batch (feature-gated/guest artifacts untouched); no performance claim is made.

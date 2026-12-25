@@ -685,17 +685,21 @@ advertised as a supported session or recovery mode.
 | `tests/integration.rs` (21) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap); occluded update preserves output and completion then removal reveals (copy and arena); worker recovery full-recomposes occluded scene then incremental damage (copy and arena); persistent arena snapshot reader epochs stay bounded across 24 recoveries (`reader_epoch_entries <= 2`); one-shot completion fault (`before_completion_duplicate`) does not repeat on later frames | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds, `arena_retiring_slots=0`, and bounded `reader_epoch_entries <= 2` after verified recovery | All interleavings, physical presentation, GPU fences |
-| `tests/faults_extended.rs` (1 ignored extended target; 100,000 recoveries across 7 courts when invoked via `./lab/run faults-extended`) | Deterministic contiguous shard partition, long-lived sessions, seven courts (static/continuous/multi/retired-arena/backpressure/output/mixed) with exact per-court expected counters and deltas; verified pixels/PID/epoch, callbacks/releases once and legal, bounded FD/RSS, arena slot/reader-epoch invariants, bounded outbound queue and worker stability, output-establishment refusals and retries, duration-cap INCOMPLETE receipt/non-zero exit; full run at `667438e` PASS 100,000/100,000 across shards 0–3 of 4 | All interleavings, GPU/DRM/accelerated path, physical presentation, production-SLO latency |
+| `tests/faults_extended.rs` (1 ignored extended target; **two separate 100,000-recovery suites**: headless default and WM-enabled `--suite wm`) | Deterministic contiguous shard partition, long-lived sessions. Headless suite: seven courts (static/continuous/multi/retired-arena/backpressure/output/mixed) as before (`667438e`, `d56f290`, `cfac67b`). WM suite: seven M1.2/D42 courts (`wm_static_tiled` 20k, `wm_continuous_switch` 20k, `wm_multi_tiled` 20k, `wm_retired_arena_hidden` 10k, `wm_transaction_backpressure` 10k, `wm_output_fault_switch` 10k, `wm_mixed_adversarial` 10k) with exact solid tiled-scene oracles, intended==presented==input-routing/layout/configures, hidden-commit isolation, atomic coalesced pending transactions, retired-worker quarantine/reuse, output-fault refusal/retry, configure/ack invalid cases, stale/duplicate rejection and FD/RSS bounds; WM coverage counters in receipt/print. Full WM run PASS 100,000/100,000 across shards 0–3 of 4 (D44) | All interleavings, GPU/DRM/accelerated path, physical presentation, production-SLO latency, broad app compatibility |
 | `tests/bench.rs` (8) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty, end-to-end latency from isolated primitives |
-| **Total `./lab/run test`** | **98 tests** = 45 unit + 7 authority_boundary + 8 bench + 1 faults + 8 hostile + 4 input + 21 integration + 4 journal; plus 1 ignored extended target (`faults_extended`) skipped by the routine suite. With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
+| **Total `./lab/run test`** | **136 tests** = 64 unit + 7 `app_protocol` + 8 authority_boundary + 8 bench + 1 faults + 8 hostile + 7 input + 21 integration + 4 journal + 8 wm; ignored: 2 `app_terminal`, 1 `faults_extended`, 2 `wm_court` (5 ignored total; foot courts and extended court are invoked separately). With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
 
 ## 11. Extended fault court lab contract (`./lab/run faults-extended`)
 
-- Entry point: `./lab/run faults-extended [--shard S] [--shards N]
-  [--max-seconds SEC] [--timeout SEC] [--debug]`. Release build is the default;
-  `--debug` selects the debug profile; `--timeout` bounds the container
+- Entry point: `./lab/run faults-extended [--suite headless|wm|all]
+  [--shard S] [--shards N] [--max-seconds SEC] [--timeout SEC] [--debug]`.
+  `--suite` defaults to `headless` (legacy compatibility) or
+  `PIKES_COURT_SUITE` (default `headless` in `lab/manifest.env`); `wm` selects
+  the 100,000-recovery WM-enabled suite and `all` runs both 100,000-recovery
+  suites for the same shard partition (200,000 expected). Release build is the
+  default; `--debug` selects the debug profile; `--timeout` bounds the container
   invocation (default `PIKES_EXTENDED_TIMEOUT=7200` from `lab/manifest.env`).
   The target test is `#[ignore]` so `./lab/run test` reports it as ignored and
   does not run it.
@@ -710,23 +714,87 @@ advertised as a supported session or recovery mode.
   before each recovery; the shard stops after the current recovery, writes a
   JSON receipt with `status: "INCOMPLETE"` and completed/remaining counts, and
   exits non-zero. Receipts live at
-  `PIKES_ARTIFACT_DIR/faults-extended-shard-<S>-of-<N>.json` and include
+  `PIKES_ARTIFACT_DIR/faults-extended-shard-<S>-of-<N>.json` (headless legacy
+  name), `faults-extended-wm-shard-<S>-of-<N>.json` (`wm`) or
+  `faults-extended-all-shard-<S>-of-<N>.json` (`all`) and include `suite`,
   profile, seed base, shard/shards, max_seconds, wall_ms, per-court status,
   counts/observed deltas, latency percentiles (p50/p95/p99/max), FD/RSS trend
   maxima, snapshots/reader-epoch/outbound/arena-retiring/arena-free/arena
-  reuse/reclaim counters, and session counts.
+  reuse/reclaim counters, WM coverage/observed counters, and session counts.
 - Sessions and hooks: each court uses one long-lived authority session per
   shard (mixed uses two per shard: copy for even global indices, arena for
   odd); sessions are counted in the receipt. The output court arms deterministic
   rotation failures through the test-only `arm-output-fault STAGE` control
   command; production rotation/backoff is unchanged. The worker one-shot fault
   name is consumed once.
-- Verified execution at `667438e`: shards 0–3 of 4 with `--shards 4 --timeout
-  900` each PASS 25,000/25,000 (total 100,000/100,000; test wall 483.6 s /
-  8m03.6s; container wall 121–122 s/shard; artifacts
+- Verified execution (headless) at `667438e`: shards 0–3 of 4 with
+  `--shards 4 --timeout 900` each PASS 25,000/25,000 (total 100,000/100,000;
+  test wall 483.6 s / 8m03.6s; container wall 121–122 s/shard; artifacts
   `faults-extended-1798183895`, `-1798184020`, `-1798184146`, `-1798184271`).
   A 1 s cap run produced `INCOMPLETE` with completed=638 expected=1000
-  remaining=362 and exit 101.
+  remaining=362 and exit 101. The default headless bounded smoke remains
+  compatible (`--shard 0 --shards 100 --debug`: 1000/1000, artifact
+  `faults-extended-1798240727`) and the headless full records remain
+  `667438e`/`d56f290`/`cfac67b`.
+- **WM-enabled suite contract (`--suite wm`, D44):** same deterministic
+  `SplitMix64` seed scheme (court ids 11–17), long-lived `--wm` sessions,
+  exact solid-color `expected_solid_scene` oracles and per-recovery count as
+  the headless suite. Seven courts:
+  1. `wm_static_tiled` (20,000, arena): two tiled windows, exact tiled scene,
+     idle worker replacement, unchanged layout/focus/configures/input/
+     generation, overwritten released backing, persistent arena snapshots.
+  2. `wm_continuous_switch` (20,000, copy): continuous visible solid updates,
+     `restore_pause` restoration with one workspace switch accepted into the
+     single coalesced pending scene, final one-frame switch (`seq+1`),
+     generation accounting, input routing.
+  3. `wm_multi_tiled` (20,000, copy): four clients on two workspaces, visible
+     updates, hidden C/D commits (no generation/IPC/present/output change),
+     seeded focus/swap shortcuts, exact tiled oracle, layout/configures/
+     keyboard-focus and input-routing assertions across recovery.
+  4. `wm_retired_arena_hidden` (10,000, arena budget 6×77,824 B): hidden C
+     snapshot retention through `before_completion_stale_exit` retire/resume,
+     quarantined reader slots, pressure commits/reuse, stale completion
+     rejection, hidden retained snapshot shown on workspace switch-back after
+     overwritten released backing, exact arena free/slot bounds.
+  5. `wm_transaction_backpressure` (10,000, arena): `recv_pause` stalled
+     worker filled to 64 in-flight/pending callbacks with 66 pipelined visible
+     commits (2 atomically rejected per iteration), 2 swaps/workspace switch/
+     focus coalesced into one pending WM target (`deferred+3`, `coalesced+2`),
+     no accepted-state/configure/generation change while rejected, then kill
+     during pending windows (`pending_window_kills`) and convergence to the
+     intended workspace with 65 accepted transactions, 66 callbacks/releases
+     once, and exact final/second workspace scene.
+  6. `wm_output_fault_switch` (10,000, copy): workspace switch WM transaction
+     then deterministic create/invalidate/publish output-fault refusal/retry,
+     unchanged WM layout/focus/scene generation during refusal, exact restored
+     scene and post-recovery update over the same connection.
+  7. `wm_mixed_adversarial` (10,000, copy even/arena odd): nine seeded
+     scenarios — hidden animation + idle kill + switch-back; single switch
+     during paused restore; five repeated switches during restore coalescing
+     to one frame (`scene_coalesced+4`); live focus+swap+idle kill; visible
+     third-window destroy during restore (coalesced removal/re-tile); visible
+     third-window disconnect during restore; raw xdg-shell invalid
+     `unconfigured_buffer` (code 3); raw invalid `invalid_serial`
+     zero/never-sent/duplicate (code 4); kill during restore while a pending
+     switch scene exists. Each scenario performs one counted recovery plus
+     configuration/extension checks.
+  Per-recovery assertions include `intended==presented==input-routing` layout,
+  focus/keyboard focus, visible configure size/activation and configure/ack
+  counters, no mixed/unexpected presented frame (every new `(epoch, seq)`
+  checked against the exact workspace oracle), no lost/replaced baseline
+  client connections, legal callbacks/releases, no premature snapshot/arena
+  reuse, stale/duplicate counters, hidden-commit isolation, bounded FD/RSS and
+  clean teardown. Receipts add `wm` counters (`workspace_switches`,
+  `focus_commands`, `swap_commands`, `pending_window_kills`, `hidden_commits`,
+  `hidden_isolated_checks`, `configure_cases`, `configure_invalid_cases`,
+  `mixed_frame_checks`, `layout_checks`, observed `wm_tx_*`/hidden/commands/
+  `scene_coalesced`).
+- Verified WM execution (release, current tree after `77c2b05`, D44): shards
+  0–3 of 4 `--suite wm --shards 4 --timeout 2400` each PASS 25,000/25,000
+  (total 100,000/100,000; 32 sessions; test wall 625,993 ms / 10m26.0s;
+  container wall 166/157/156/157 s; artifacts `faults-extended-1798240057`,
+  `-1798240230`, `-1798240390`, `-1798240549`; memory peak ≤ 84.7 MB after the
+  compile shard, `oom_kill=0`, `timed_out=no`).
 
 ## 12. M2 Step 0 accelerated-seam compile-probe contract (`c8b68d2`)
 
@@ -2105,7 +2173,7 @@ advertised as a supported session or recovery mode.
   unit tests (`src/core/wm.rs` layout/remainder/focus/swap/workspace/move/
   bounds/keybindings; `src/core/input.rs` WM input sync; `src/core/mod.rs`
   hidden-retention/visible-only Hello; `src/backend/software.rs` tile clipping),
-  plus `tests/wm.rs` 7 real-Wayland-SHM integration tests (the original 3
+  plus `tests/wm.rs` 8 real-Wayland-SHM integration tests (the original 3
   tiling/swap/move/destroy/recovery tests plus: workspace switch/swap/repeated
   switches under a saturated 64-entry in-flight budget on a `recv_pause`-stalled
   worker with coalesced pending target, untouched accepted WM/input/configure
@@ -2114,7 +2182,10 @@ advertised as a supported session or recovery mode.
   disconnects during restoration/transition with legal retirement and hidden
   commit callback completion; sustained hidden animation measuring zero
   presents/IPC/scene-generation changes and bounded CPU/FD/RSS plus retained
-  latest hidden snapshot and visible animation still presenting).
+  latest hidden snapshot and visible animation still presenting; and the D44
+  regression asserting a coalesced pending candidate preserves live consumed
+  shortcut-key releases with no client key leak after a net-no-op pending
+  acceptance under saturation).
   `tests/app_protocol.rs` adds raw non-auto-acking xdg-shell tests for
   unconfigured buffer commit (`unconfigured_buffer`), ack-then-commit
   acceptance, never-sent/zero/duplicate/stale ack serials (`invalid_serial`),

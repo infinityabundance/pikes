@@ -155,7 +155,7 @@ G4 is open. This is not a daily-driver compositor yet.
   `Shift+a Return` → `A` over the same connection. Default `./lab/run test`
   includes 7 focused `app_protocol` tests without foot (data-device manager
   v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard, and raw
-  xdg-shell configure/ack state-machine tests), 134 passed + 5 ignored in
+  xdg-shell configure/ack state-machine tests), 136 passed + 5 ignored in
   total; `app-court` 2/2, FD 12/12, RSS delta ≤4 KiB. One terminal only — no
   broad app compatibility, no clipboard transfer, no popups/subsurface
   composition/CSD, no GPU/seat/lock.
@@ -184,8 +184,13 @@ G4 is open. This is not a daily-driver compositor yet.
   Bound shortcuts (`Alt+h/l`, `Alt+Shift+h/l`, `Alt+1/2/3`,
   `Alt+Shift+1/2/3`) are consumed on the authority input path before client
   dispatch; unbound keys keep the M1 physical/focus-gated semantics.
-  `./lab/run test` includes 7 focused `wm` tests and 7 `app_protocol` tests
-  (134 passed + 5 ignored total); `./lab/run wm-court` passes 2/2 with
+  `./lab/run test` includes 8 focused `wm` tests (including the D44
+  consumed-key pending-candidate regression) and 7 `app_protocol` tests
+  (136 passed + 5 ignored total); the extended court's new 100,000-recovery
+  WM suite (`./lab/run faults-extended --suite wm`, D44) passes
+  100,000/100,000 across seven WM courts/four shards (32 sessions, 625.99 s
+  test wall, 0 failed invariants; `docs/evidence.md`). `./lab/run wm-court`
+  passes 2/2 with
   two real unmodified `foot` terminals tiled `160×240` (foot rounds its source
   to its cell grid, observed `156×234`), PTY proofs `ab`/`cd`, exact solid
   workspace/hidden-retention oracles, pointer tile hit-testing,
@@ -228,11 +233,15 @@ G4 is open. This is not a daily-driver compositor yet.
   reconciled, and removal acknowledgements advance the presentation watermark;
   second clients keep progressing; 101 seeded recoveries run on **both copy and
   arena transports** in the fault court with constant FD count and bounded RSS.
-  The separately invoked extended court (`./lab/run faults-extended`) passes
-  **100,000/100,000** recoveries across seven courts and four deterministic
-  shards (32 long-lived sessions, 486.42 s total test wall on the `cfac67b`
-  re-run, counts identical to `667438e`/`d56f290`, flat FD/RSS span with a
-  higher ~3.7–4.2 MiB baseline; software headless only).
+  The separately invoked extended court has two independent 100,000-recovery
+  suites: the legacy headless default passes **100,000/100,000** across seven
+  courts and four deterministic shards (32 long-lived sessions, superseded
+  headless records `667438e`/`d56f290`/`cfac67b`), and the new
+  **WM-enabled suite** (`./lab/run faults-extended --suite wm`, D44) passes
+  **100,000/100,000** across seven WM courts/four shards (32 sessions,
+  625.99 s test wall, 0 failed invariants, 2,164 invalid configure/ack cases,
+  42,204 hidden commits/checks, 83,386 workspace switches, 11,106
+  pending-window kills; software headless only).
 - Snapshot transport selection: `--snapshot-transport copy|mapped|arena`
   (default `copy`; worker `--arena-fd` for arena). The arena transport creates
   one authority memfd sized from the snapshot budget (capped at 64 MiB), maps
@@ -653,12 +662,12 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm tests (134 passed + 5 ignored; foot app court, WM court and extended court ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm tests (136 passed + 5 ignored; foot app court, WM court and extended court ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
-./lab/run faults-extended [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
-                     # separately invoked 100,000-recovery court (release default; receipts)
+./lab/run faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
+                     # separately invoked 100,000-recovery headless (default) or WM-enabled suite (release; receipts)
 ./lab/run bench      # release benchmark + microbenchmarks + workload court (8 tests)
 ./lab/run oom-court  # disposable 64 MiB cgroup OOM classification court
 ./lab/run reserve-selftest  # budget/headroom formula with mocked small hosts
@@ -712,11 +721,15 @@ re-tiling and idle+active worker-kill layout/workspace/focus preservation;
 artifacts under `lab/artifacts/wm-court-*`, timeout
 `PIKES_WM_COURT_TIMEOUT=300`), and
 `./lab/run faults` runs the seeded court on copy and arena. `./lab/run faults-extended` runs deterministic contiguous
-shards (`--shard S --shards N`) and writes
-`faults-extended-shard-<S>-of-<N>.json` receipts under the artifact directory;
-`--max-seconds` stops after the current recovery with an `INCOMPLETE` non-zero
-receipt, and `PIKES_EXTENDED_TIMEOUT=7200` bounds each shard (`--timeout`
-overrides; `--debug` selects the debug profile). `./lab/run image` and
+shards (`--shard S --shards N`) for `--suite headless` (default; 100,000
+headless recoveries) or `--suite wm` (100,000 WM-enabled recoveries across the
+seven M1.2/D42 courts) or `--suite all` (both, 200,000) and writes
+`faults-extended-shard-<S>-of-<N>.json` / `faults-extended-wm-shard-...json` /
+`faults-extended-all-shard-...json` receipts with per-court counters and WM
+coverage counters under the artifact directory; `--max-seconds` stops after the
+current recovery with an `INCOMPLETE` non-zero receipt, and
+`PIKES_EXTENDED_TIMEOUT=7200` bounds each shard (`--timeout` overrides;
+`--debug` selects the debug profile). `./lab/run image` and
 `./lab/run fetch` are the explicit
 limited-network phases;
 execution and tests run offline (`--network=none`) with 4 GiB RAM, zero swap,
@@ -761,7 +774,7 @@ tests/
   wm.rs                  # M1.2 minimal WM tiling/focus/workspace/configures/recovery integration tests
   wm_court.rs            # ignored M1.2 real-foot WM + worker-kill recovery court (run via ./lab/run wm-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
-  faults_extended.rs     # ignored 100,000-recovery court (shards, duration cap, receipts)
+  faults_extended.rs     # ignored 100,000-recovery headless + WM-enabled suites (suites, shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock

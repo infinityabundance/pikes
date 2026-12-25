@@ -1,7 +1,16 @@
-//! Extended recovery court (100,000 recoveries across seven courts).
+//! Extended recovery court (two independent 100,000-recovery suites).
 //!
 //! Invoked only through `./lab/run faults-extended ...`; the test is `#[ignore]`
 //! so the routine `./lab/run test` suite stays fast.
+//!
+//! Suites (`PIKES_COURT_SUITE` / `--suite`):
+//! - `headless` (default, compatibility): the original unmanaged seven courts
+//!   (100,000 recoveries) over copy/arena headless SHM transport.
+//! - `wm`: seven WM-enabled adversarial courts (100,000 recoveries) exercising
+//!   the M1.2/D42 tiled scene, workspace/focus/swap, hidden retention, retired
+//!   arena reuse, atomic transaction saturation/backpressure, output
+//!   establishment failures and mixed transitions on real Wayland clients.
+//! - `all`: run both suites for the same shard partition (200,000 recoveries).
 //!
 //! Shard/resume semantics:
 //! - `PIKES_COURT_SHARD` (0-based, default 0) and `PIKES_COURT_SHARDS`
@@ -17,29 +26,41 @@
 //!   The shard stops cleanly after the current recovery, writes an INCOMPLETE
 //!   receipt with completed/remaining counts and exits non-zero.
 //! - A JSON receipt is written to `$PIKES_ARTIFACT_DIR` (or the current
-//!   directory) as `faults-extended-shard-<S>-of-<N>.json`.
+//!   directory) as `faults-extended-shard-<S>-of-<N>.json` (headless, legacy
+//!   name), `faults-extended-wm-shard-<S>-of-<N>.json` or
+//!   `faults-extended-all-shard-<S>-of-<N>.json`.
 //!
 //! All statuses are honest: PASS means the full requested shard count completed
-//! with every invariant checked. This is a headless software-worker SHM/arena
-//! court, not GPU, DRM or physical-presentation evidence.
+//! with every invariant checked. Both suites are headless software-worker
+//! SHM/arena courts (the WM suite uses the opt-in `--wm` authority mode); they
+//! are not GPU, DRM or physical-presentation evidence.
 
 mod common;
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::ops::Range;
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{
-    expected_empty_output, fixture_pixels, FixtureClient, PipelinedClient, SessionProc,
-    FIXTURE_HEIGHT, FIXTURE_STRIDE, FIXTURE_WIDTH,
+    expected_empty_output, expected_solid_scene, fixture_pixels, parse_wm_layout, solid_pixels,
+    FixtureClient, PipelinedClient, SessionProc, SolidLayer, SolidPipelinedClient, WmFixtureClient,
+    WmLayoutEntry, FIXTURE_HEIGHT, FIXTURE_STRIDE, FIXTURE_WIDTH,
 };
 use pikes::core::OUTPUT_WIDTH;
 use pikes::output::OutputHeader;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::process::{kill_process, Pid, Signal};
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 const T: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_micros(200);
@@ -110,6 +131,99 @@ impl Court {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Suite {
+    Headless,
+    Wm,
+    All,
+}
+
+impl Suite {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "headless" => Suite::Headless,
+            "wm" => Suite::Wm,
+            "all" => Suite::All,
+            other => panic!("PIKES_COURT_SUITE must be headless|wm|all, got {other:?}"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Suite::Headless => "headless",
+            Suite::Wm => "wm",
+            Suite::All => "all",
+        }
+    }
+
+    fn runs_headless(self) -> bool {
+        matches!(self, Suite::Headless | Suite::All)
+    }
+
+    fn runs_wm(self) -> bool {
+        matches!(self, Suite::Wm | Suite::All)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WmCourt {
+    StaticTiled,
+    ContinuousSwitch,
+    MultiTiled,
+    RetiredArenaHidden,
+    TransactionBackpressure,
+    OutputFaultSwitch,
+    MixedAdversarial,
+}
+
+impl WmCourt {
+    const ALL: [WmCourt; 7] = [
+        WmCourt::StaticTiled,
+        WmCourt::ContinuousSwitch,
+        WmCourt::MultiTiled,
+        WmCourt::RetiredArenaHidden,
+        WmCourt::TransactionBackpressure,
+        WmCourt::OutputFaultSwitch,
+        WmCourt::MixedAdversarial,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            WmCourt::StaticTiled => "wm_static_tiled",
+            WmCourt::ContinuousSwitch => "wm_continuous_switch",
+            WmCourt::MultiTiled => "wm_multi_tiled",
+            WmCourt::RetiredArenaHidden => "wm_retired_arena_hidden",
+            WmCourt::TransactionBackpressure => "wm_transaction_backpressure",
+            WmCourt::OutputFaultSwitch => "wm_output_fault_switch",
+            WmCourt::MixedAdversarial => "wm_mixed_adversarial",
+        }
+    }
+
+    fn total(self) -> u64 {
+        match self {
+            WmCourt::StaticTiled => 20_000,
+            WmCourt::ContinuousSwitch => 20_000,
+            WmCourt::MultiTiled => 20_000,
+            WmCourt::RetiredArenaHidden => 10_000,
+            WmCourt::TransactionBackpressure => 10_000,
+            WmCourt::OutputFaultSwitch => 10_000,
+            WmCourt::MixedAdversarial => 10_000,
+        }
+    }
+
+    fn id(self) -> u64 {
+        match self {
+            WmCourt::StaticTiled => 11,
+            WmCourt::ContinuousSwitch => 12,
+            WmCourt::MultiTiled => 13,
+            WmCourt::RetiredArenaHidden => 14,
+            WmCourt::TransactionBackpressure => 15,
+            WmCourt::OutputFaultSwitch => 16,
+            WmCourt::MixedAdversarial => 17,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SplitMix64(u64);
 
@@ -129,17 +243,25 @@ fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn seed_for(court: Court, global_index: u64) -> u64 {
+fn seed_for_id(court_id: u64, global_index: u64) -> u64 {
     mix64(
         BASE_SEED
-            ^ court
-                .id()
+            ^ court_id
                 .wrapping_mul(0xD1B5_4A32_D192_ED03)
                 .wrapping_add(global_index.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     )
 }
 
+fn seed_for(court: Court, global_index: u64) -> u64 {
+    seed_for_id(court.id(), global_index)
+}
+
+fn seed_for_wm(court: WmCourt, global_index: u64) -> u64 {
+    seed_for_id(court.id(), global_index)
+}
+
 struct ShardConfig {
+    suite: Suite,
     shard: u64,
     shards: u64,
     max_seconds: u64,
@@ -157,10 +279,14 @@ impl ShardConfig {
             "PIKES_COURT_SHARD ({shard}) must be < PIKES_COURT_SHARDS ({shards})"
         );
         let max_seconds = env_u64("PIKES_COURT_MAX_SECONDS", 0);
+        let suite = Suite::parse(
+            &std::env::var("PIKES_COURT_SUITE").unwrap_or_else(|_| "headless".to_string()),
+        );
         let receipt_dir = std::env::var_os("PIKES_ARTIFACT_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         Self {
+            suite,
             shard,
             shards,
             max_seconds,
@@ -227,6 +353,8 @@ struct Counts {
     stale: u64,
     dups: u64,
     accepted_connections: u64,
+    hidden_commits: u64,
+    wm_commands: u64,
 }
 
 impl Counts {
@@ -244,6 +372,8 @@ impl Counts {
         self.stale += other.stale;
         self.dups += other.dups;
         self.accepted_connections += other.accepted_connections;
+        self.hidden_commits += other.hidden_commits;
+        self.wm_commands += other.wm_commands;
     }
 }
 
@@ -258,6 +388,8 @@ struct Observed {
     stale: u64,
     dups: u64,
     accepted_connections: u64,
+    hidden_commits: u64,
+    wm_commands: u64,
 }
 
 impl Observed {
@@ -271,6 +403,49 @@ impl Observed {
         self.stale += other.stale;
         self.dups += other.dups;
         self.accepted_connections += other.accepted_connections;
+        self.hidden_commits += other.hidden_commits;
+        self.wm_commands += other.wm_commands;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct WmCounts {
+    workspace_switches: u64,
+    focus_commands: u64,
+    swap_commands: u64,
+    pending_window_kills: u64,
+    hidden_commits: u64,
+    hidden_isolated_checks: u64,
+    configure_cases: u64,
+    configure_invalid_cases: u64,
+    mixed_frame_checks: u64,
+    layout_checks: u64,
+    tx_accepted_observed: u64,
+    tx_deferred_observed: u64,
+    tx_coalesced_observed: u64,
+    hidden_commits_observed: u64,
+    wm_commands_observed: u64,
+    coalesced_scene_observed: u64,
+}
+
+impl WmCounts {
+    fn merge(&mut self, other: &WmCounts) {
+        self.workspace_switches += other.workspace_switches;
+        self.focus_commands += other.focus_commands;
+        self.swap_commands += other.swap_commands;
+        self.pending_window_kills += other.pending_window_kills;
+        self.hidden_commits += other.hidden_commits;
+        self.hidden_isolated_checks += other.hidden_isolated_checks;
+        self.configure_cases += other.configure_cases;
+        self.configure_invalid_cases += other.configure_invalid_cases;
+        self.mixed_frame_checks += other.mixed_frame_checks;
+        self.layout_checks += other.layout_checks;
+        self.tx_accepted_observed += other.tx_accepted_observed;
+        self.tx_deferred_observed += other.tx_deferred_observed;
+        self.tx_coalesced_observed += other.tx_coalesced_observed;
+        self.hidden_commits_observed += other.hidden_commits_observed;
+        self.wm_commands_observed += other.wm_commands_observed;
+        self.coalesced_scene_observed += other.coalesced_scene_observed;
     }
 }
 
@@ -444,13 +619,22 @@ struct CourtStats {
     arena_direct_reclaims: u64,
     arena_reuses: u64,
     arena_allocations: u64,
+    wm: WmCounts,
     wall_ms: u128,
 }
 
 impl CourtStats {
     fn new(court: Court, expected: u64) -> Self {
+        Self::new_named(court.name(), expected)
+    }
+
+    fn new_wm(court: WmCourt, expected: u64) -> Self {
+        Self::new_named(court.name(), expected)
+    }
+
+    fn new_named(name: &'static str, expected: u64) -> Self {
         Self {
-            name: court.name(),
+            name,
             expected,
             completed: 0,
             sessions: 0,
@@ -469,6 +653,7 @@ impl CourtStats {
             arena_direct_reclaims: 0,
             arena_reuses: 0,
             arena_allocations: 0,
+            wm: WmCounts::default(),
             wall_ms: 0,
         }
     }
@@ -506,6 +691,7 @@ impl CourtStats {
         observed: Observed,
         trend: TrendSummary,
         arena_deltas: &ArenaDeltas,
+        wm_session: &WmCounts,
     ) {
         self.sessions += 1;
         self.counts.merge(&counts);
@@ -515,6 +701,7 @@ impl CourtStats {
         self.arena_direct_reclaims += arena_deltas.direct_reclaims;
         self.arena_reuses += arena_deltas.reuses;
         self.arena_allocations += arena_deltas.allocations;
+        self.wm.merge(wm_session);
     }
 }
 
@@ -904,6 +1091,8 @@ fn observed_delta(before: &BTreeMap<String, String>, after: &BTreeMap<String, St
         stale: delta(before, after, "stale_rejected"),
         dups: delta(before, after, "duplicates_ignored"),
         accepted_connections: delta(before, after, "accepted_connections"),
+        hidden_commits: delta(before, after, "hidden_commits"),
+        wm_commands: delta(before, after, "wm_commands"),
     }
 }
 
@@ -926,6 +1115,8 @@ fn assert_observed_matches(obs: &Observed, counts: &Counts, what: &str) {
             counts.accepted_connections,
             obs.accepted_connections,
         ),
+        ("hidden_commits", counts.hidden_commits, obs.hidden_commits),
+        ("wm_commands", counts.wm_commands, obs.wm_commands),
     ];
     for (key, expected, observed) in checks {
         assert_eq!(
@@ -952,7 +1143,16 @@ fn finish_session(
         reuses: delta(baseline, final_status, "arena_reuses"),
         allocations: delta(baseline, final_status, "arena_allocations"),
     };
-    court.merge_session(counts, obs, summary, &arena_deltas);
+    let wm_session = WmCounts {
+        tx_accepted_observed: delta(baseline, final_status, "wm_tx_accepted"),
+        tx_deferred_observed: delta(baseline, final_status, "wm_tx_deferred"),
+        tx_coalesced_observed: delta(baseline, final_status, "wm_tx_coalesced"),
+        hidden_commits_observed: delta(baseline, final_status, "hidden_commits"),
+        wm_commands_observed: delta(baseline, final_status, "wm_commands"),
+        coalesced_scene_observed: delta(baseline, final_status, "scene_coalesced"),
+        ..WmCounts::default()
+    };
+    court.merge_session(counts, obs, summary, &arena_deltas, &wm_session);
 }
 
 // ---------------------------------------------------------------------------
@@ -2197,6 +2397,17 @@ fn wait_callback_once(client: &mut FixtureClient, seq: u64, what: &str) {
     );
 }
 
+fn wm_wait_callback_once(client: &mut WmFixtureClient, seq: u64, what: &str) {
+    client
+        .wait_callback(seq, T)
+        .unwrap_or_else(|e| panic!("{what}: callback seq {seq}: {e}"));
+    assert_eq!(
+        client.callback_count(seq),
+        1,
+        "{what}: callback count for seq {seq}"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_mixed_iteration(
     court: &mut CourtStats,
@@ -2962,6 +3173,3669 @@ fn run_mixed_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtStat
 }
 
 // ---------------------------------------------------------------------------
+// WM-enabled extended suite (100,000 recoveries on the M1.2/D42 paths).
+// ---------------------------------------------------------------------------
+
+const WM_W: u32 = FIXTURE_WIDTH;
+const WM_H: u32 = FIXTURE_HEIGHT;
+const WM_KEY_1: u32 = 2;
+const WM_KEY_2: u32 = 3;
+const WM_KEY_3: u32 = 4;
+const WM_KEY_X: u32 = 45;
+const WM_KEY_H: u32 = 35;
+const WM_KEY_L: u32 = 38;
+const WM_MOD_ALT: u32 = 8;
+const WM_MOD_ALT_SHIFT: u32 = 9;
+const WM_BACKGROUND: [u8; 4] = [0x20, 0x18, 0x10, 0xFF];
+const WM_RETIRED_ARENA_BYTES: u64 = 6 * ARENA_SLOT_BYTES;
+const WM_BACKPRESSURE_ATTEMPTS: usize = 66; // > MAX_IN_FLIGHT (64)
+
+fn wm_fresh_color(mut color: [u8; 4], previous: Option<[u8; 4]>) -> [u8; 4] {
+    color[3] = 0xFF;
+    while Some(color) == previous || color == WM_BACKGROUND {
+        color[0] = color[0].wrapping_add(0x35);
+        color[1] ^= 0x29;
+        color[2] = color[2].wrapping_add(0x47);
+    }
+    color
+}
+
+fn wm_seeded_color(seed: u64, previous: Option<[u8; 4]>) -> [u8; 4] {
+    let v = mix64(seed);
+    wm_fresh_color(
+        [
+            (v & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            ((v >> 16) & 0xFF) as u8,
+            0xFF,
+        ],
+        previous,
+    )
+}
+
+fn wm_junk_color(color: [u8; 4]) -> [u8; 4] {
+    wm_fresh_color(
+        [color[0] ^ 0xAA, color[1] ^ 0x55, color[2] ^ 0x33, 0xFF],
+        Some(color),
+    )
+}
+
+fn wm_tile(n: usize, index: usize) -> (i32, u32, u32) {
+    assert!(n > 0 && index < n);
+    let w = OUTPUT_WIDTH as i32;
+    if n == 1 {
+        return (0, OUTPUT_WIDTH, 240);
+    }
+    let base = w / n as i32;
+    let width = if index + 1 == n {
+        (w - base * (n as i32 - 1)) as u32
+    } else {
+        base as u32
+    };
+    (base * index as i32, width, 240)
+}
+
+#[derive(Clone)]
+struct WmTestModel {
+    current: usize,
+    order: [Vec<usize>; 2],
+    focus: [Option<usize>; 2],
+    colors: Vec<[u8; 4]>,
+    keys: Vec<String>,
+}
+
+impl WmTestModel {
+    fn new(colors: Vec<[u8; 4]>) -> Self {
+        let n = colors.len();
+        Self {
+            current: 0,
+            order: [Vec::new(), Vec::new()],
+            focus: [None, None],
+            colors,
+            keys: vec![String::new(); n],
+        }
+    }
+
+    fn window_count(&self) -> usize {
+        self.order[0].len() + self.order[1].len()
+    }
+
+    fn map(&mut self, id: usize) {
+        let ws = self.current;
+        assert!(!self.order[ws].contains(&id));
+        self.order[ws].push(id);
+        self.focus[ws] = Some(id);
+        self.keys[id].clear();
+    }
+
+    fn remove(&mut self, id: usize) -> bool {
+        for ws in 0..2 {
+            let Some(index) = self.order[ws].iter().position(|w| *w == id) else {
+                continue;
+            };
+            self.order[ws].remove(index);
+            if self.focus[ws] == Some(id) {
+                self.focus[ws] = if self.order[ws].is_empty() {
+                    None
+                } else {
+                    Some(self.order[ws][index.min(self.order[ws].len() - 1)])
+                };
+            } else if self.focus[ws].is_some_and(|f| !self.order[ws].contains(&f)) {
+                self.focus[ws] = self.order[ws].last().copied();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn switch(&mut self, ws: usize) {
+        assert!(ws < 2);
+        if ws == self.current {
+            return;
+        }
+        self.current = ws;
+        if self.focus[ws].is_none_or(|f| !self.order[ws].contains(&f)) {
+            self.focus[ws] = self.order[ws].last().copied();
+        }
+    }
+
+    fn focus_step(&mut self, previous: bool) {
+        let ws = self.current;
+        let n = self.order[ws].len();
+        if n == 0 {
+            return;
+        }
+        let index = self.focus[ws]
+            .and_then(|f| self.order[ws].iter().position(|w| *w == f))
+            .unwrap_or(if previous { n - 1 } else { 0 });
+        let next = if previous {
+            (index + n - 1) % n
+        } else {
+            (index + 1) % n
+        };
+        self.focus[ws] = Some(self.order[ws][next]);
+    }
+
+    fn swap_step(&mut self, previous: bool) {
+        let ws = self.current;
+        let n = self.order[ws].len();
+        if n < 2 {
+            return;
+        }
+        let focused = self.focus[ws].expect("swap requires focused window");
+        let index = self.order[ws].iter().position(|w| *w == focused).unwrap();
+        let neighbor = if previous {
+            (index + n - 1) % n
+        } else {
+            (index + 1) % n
+        };
+        self.order[ws].swap(index, neighbor);
+        self.focus[ws] = Some(focused);
+    }
+
+    fn expected_ws(&self, ws: usize) -> Vec<u8> {
+        let n = self.order[ws].len();
+        let mut layers = Vec::with_capacity(n);
+        for (index, id) in self.order[ws].iter().enumerate() {
+            let (x, tile_w, tile_h) = wm_tile(n, index);
+            layers.push(SolidLayer {
+                x,
+                y: 0,
+                tile_w,
+                tile_h,
+                src_w: WM_W,
+                src_h: WM_H,
+                color: self.colors[*id],
+            });
+        }
+        expected_solid_scene(&layers)
+    }
+
+    fn expected(&self) -> Vec<u8> {
+        self.expected_ws(self.current)
+    }
+
+    fn focused_key(&self) -> String {
+        self.focus[self.current]
+            .map(|id| self.keys[id].clone())
+            .unwrap_or_else(|| "-".to_string())
+    }
+}
+
+fn wm_capture_keys(model: &mut WmTestModel, status: &BTreeMap<String, String>) {
+    let layout = parse_wm_layout(status).expect("parse wm_layout for key capture");
+    let mut index = 0usize;
+    for ws in 0..2 {
+        for id in &model.order[ws] {
+            let entry = layout
+                .get(index)
+                .unwrap_or_else(|| panic!("layout missing window {id}: {layout:?}"));
+            model.keys[*id] = entry.key();
+            index += 1;
+        }
+    }
+    assert_eq!(index, layout.len(), "unexpected extra layout entries");
+}
+
+fn wm_layout_error(model: &WmTestModel, st: &BTreeMap<String, String>) -> Option<String> {
+    if field(st, "wm_enabled") != "1" || field(st, "workspace_count") != "3" {
+        return Some(format!("wm_enabled/workspace_count unexpected: {st:?}"));
+    }
+    let Ok(layout) = parse_wm_layout(st) else {
+        return Some("wm_layout parse error".to_string());
+    };
+    if layout.len() != model.window_count() {
+        return Some(format!(
+            "layout len {} != model {}",
+            layout.len(),
+            model.window_count()
+        ));
+    }
+    if field_u64(st, "wm_windows") != model.window_count() as u64 {
+        return Some(format!("wm_windows {} != model", field(st, "wm_windows")));
+    }
+    let visible_count = model.order[model.current].len();
+    if field_u64(st, "wm_visible") != visible_count as u64 {
+        return Some(format!(
+            "wm_visible {} != {visible_count}",
+            field(st, "wm_visible")
+        ));
+    }
+    if field_u64(st, "workspace") != (model.current + 1) as u64 {
+        return Some(format!(
+            "workspace {} != {}",
+            field(st, "workspace"),
+            model.current + 1
+        ));
+    }
+    let focus_key = model.focused_key();
+    if !focus_key.is_empty() {
+        if field(st, "wm_focus") != focus_key {
+            return Some(format!("wm_focus {} != {focus_key}", field(st, "wm_focus")));
+        }
+        let expected_keyboard = if visible_count == 0 { "-" } else { &focus_key };
+        if field(st, "keyboard_focus") != expected_keyboard {
+            return Some(format!(
+                "keyboard_focus {} != {expected_keyboard}",
+                field(st, "keyboard_focus")
+            ));
+        }
+    } else if model.focus[model.current].is_none()
+        && (field(st, "wm_focus") != "-" || field(st, "keyboard_focus") != "-")
+    {
+        return Some(format!(
+            "empty workspace focus expected '-' got wm_focus={} keyboard_focus={}",
+            field(st, "wm_focus"),
+            field(st, "keyboard_focus")
+        ));
+    }
+    let mut index = 0usize;
+    for ws in 0..2 {
+        let n = model.order[ws].len();
+        for (pos, id) in model.order[ws].iter().enumerate() {
+            let entry: &WmLayoutEntry = &layout[index];
+            index += 1;
+            let (x, tile_w, tile_h) = wm_tile(n, pos);
+            let focused = model.focus[ws] == Some(*id);
+            let visible = ws == model.current;
+            let expected = format!(
+                "ws={} x={x} tile={tile_w}x{tile_h} src={WM_W}x{WM_H} focused={focused} visible={visible}",
+                ws + 1
+            );
+            let got = format!(
+                "ws={} x={} tile={}x{} src={}x{} focused={} visible={} key={}",
+                entry.workspace,
+                entry.x,
+                entry.tile_w,
+                entry.tile_h,
+                entry.src_w,
+                entry.src_h,
+                entry.focused,
+                entry.visible,
+                entry.key()
+            );
+            if entry.workspace != ws + 1
+                || entry.x != x
+                || entry.y != 0
+                || entry.tile_w != tile_w
+                || entry.tile_h != tile_h
+                || entry.src_w != WM_W
+                || entry.src_h != WM_H
+                || entry.focused != focused
+                || entry.visible != visible
+            {
+                return Some(format!(
+                    "layout entry {index} expected [{expected}] got [{got}]"
+                ));
+            }
+            if !model.keys[*id].is_empty() && entry.key() != model.keys[*id] {
+                return Some(format!(
+                    "layout key {} != model {}",
+                    entry.key(),
+                    model.keys[*id]
+                ));
+            }
+            if visible
+                && (entry.configured_w != tile_w
+                    || entry.configured_h != tile_h
+                    || entry.configured_active != focused)
+            {
+                return Some(format!(
+                    "visible configure expected {tile_w}x{tile_h} active={focused} got {}x{} active={} (layer {id})",
+                    entry.configured_w, entry.configured_h, entry.configured_active
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn wait_wm_layout(sess: &SessionProc, model: &WmTestModel, what: &str) -> BTreeMap<String, String> {
+    let deadline = Instant::now() + T;
+    loop {
+        let st = sess.status();
+        if let Some(err) = wm_layout_error(model, &st) {
+            if Instant::now() >= deadline {
+                panic!("timeout waiting for WM layout {what}: {err}; status={st:?}");
+            }
+            std::thread::sleep(POLL);
+        } else {
+            return st;
+        }
+    }
+}
+
+fn assert_wm_layout(model: &WmTestModel, st: &BTreeMap<String, String>, what: &str) {
+    if let Some(err) = wm_layout_error(model, st) {
+        panic!("{what}: WM layout invariant failed: {err}; status={st:?}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_wm_quiet(
+    model: &WmTestModel,
+    st: &BTreeMap<String, String>,
+    counts: &Counts,
+    active: u64,
+    conn_ids: &str,
+    snapshots: u64,
+    wm: &mut WmCounts,
+    what: &str,
+) {
+    assert_stable_fields(st, counts, active, conn_ids, snapshots, what);
+    assert_eq!(field(st, "phase"), "running", "{what}: phase");
+    assert_eq!(field(st, "restoring"), "0", "{what}: restoring");
+    assert_eq!(field(st, "wm_enabled"), "1", "{what}: wm_enabled");
+    assert_eq!(field(st, "workspace_count"), "3", "{what}: workspace_count");
+    assert_eq!(field(st, "wm_tx_pending"), "0", "{what}: wm_tx_pending");
+    assert_eq!(field(st, "scene_pending"), "0", "{what}: scene_pending");
+    assert_eq!(
+        field(st, "pending_scene_callbacks"),
+        "0",
+        "{what}: pending_scene_callbacks"
+    );
+    assert_eq!(
+        field(st, "scene_generation"),
+        field(st, "scene_acked_generation"),
+        "{what}: scene generation not acknowledged"
+    );
+    assert_wm_layout(model, st, what);
+    wm.layout_checks += 1;
+    wm.configure_cases += model.order[model.current].len() as u64;
+}
+
+fn wait_wm_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
+    fast_wait_status(sess, what, T, |s| {
+        field(s, "phase") == "running"
+            && field(s, "restoring") == "0"
+            && field(s, "in_flight") == "0"
+            && field(s, "pending_callbacks") == "0"
+            && field(s, "pending_removes") == "0"
+            && field(s, "wm_tx_pending") == "0"
+            && field(s, "scene_pending") == "0"
+            && field(s, "pending_scene_callbacks") == "0"
+            && field(s, "scene_generation") == field(s, "scene_acked_generation")
+            && field(s, "retired_workers") == "0"
+    })
+}
+
+fn wm_synth_modifiers(sess: &SessionProc, depressed: u32) {
+    let response = sess.ctl(&format!("synthetic-modifiers {depressed} 0 0 0"));
+    assert!(
+        response.starts_with("ok"),
+        "synthetic-modifiers {depressed} failed: {response}"
+    );
+}
+
+fn wm_shortcut(sess: &SessionProc, depressed: u32, keycode: u32, counts: &mut Counts) {
+    wm_synth_modifiers(sess, depressed);
+    let press = sess.ctl(&format!("synthetic-key {keycode} pressed"));
+    assert!(
+        press.starts_with("ok") && press.contains("consumed"),
+        "bound key {keycode} press not consumed: {press}"
+    );
+    let release = sess.ctl(&format!("synthetic-key {keycode} released"));
+    if !(release.starts_with("ok") && release.contains("consumed")) {
+        let st = sess.status();
+        panic!(
+            "bound key {keycode} release not consumed: press={press} release={release} pending={} deferred={} coalesced={} accepted={} epoch={} phase={} inflight={} pending_cb={} committed={}",
+            field(&st, "wm_tx_pending"),
+            field(&st, "wm_tx_deferred"),
+            field(&st, "wm_tx_coalesced"),
+            field(&st, "wm_tx_accepted"),
+            field(&st, "epoch"),
+            field(&st, "phase"),
+            field(&st, "in_flight"),
+            field(&st, "pending_callbacks"),
+            field(&st, "commits"),
+        );
+    }
+    wm_synth_modifiers(sess, 0);
+    counts.wm_commands += 1;
+}
+
+fn wm_switch_workspace(sess: &SessionProc, ws: usize, counts: &mut Counts) {
+    let key = match ws {
+        0 => WM_KEY_1,
+        1 => WM_KEY_2,
+        2 => WM_KEY_3,
+        _ => panic!("unsupported workspace {ws}"),
+    };
+    wm_shortcut(sess, WM_MOD_ALT, key, counts);
+}
+
+fn wm_focus(sess: &SessionProc, next: bool, counts: &mut Counts) {
+    wm_shortcut(
+        sess,
+        WM_MOD_ALT,
+        if next { WM_KEY_L } else { WM_KEY_H },
+        counts,
+    );
+}
+
+fn wm_swap(sess: &SessionProc, next: bool, counts: &mut Counts) {
+    wm_shortcut(
+        sess,
+        WM_MOD_ALT_SHIFT,
+        if next { WM_KEY_L } else { WM_KEY_H },
+        counts,
+    );
+}
+
+#[derive(Clone, Copy, Default)]
+struct WmOutputPos {
+    epoch: u64,
+    seq: u64,
+}
+
+/// Verify the output equals `expected`, flagging any newly published frame
+/// that differs (a mixed or partial workspace frame) immediately. Worker
+/// frame sequences restart per epoch, so identity is `(epoch, seq)`.
+fn wm_verify_output(
+    sess: &SessionProc,
+    expect_epoch: Option<u64>,
+    expected: &[u8],
+    pos: &mut WmOutputPos,
+    counts: &mut Counts,
+    wm: &mut WmCounts,
+    what: &str,
+) -> OutputHeader {
+    let deadline = Instant::now() + T;
+    loop {
+        if let Some((header, pixels)) = sess.read_output() {
+            let epoch_ok = expect_epoch.is_none_or(|epoch| header.epoch == epoch);
+            if epoch_ok && (header.epoch != pos.epoch || header.seq > pos.seq) {
+                wm.mixed_frame_checks += 1;
+                assert!(
+                    pixels == expected,
+                    "{what}: unexpected/mixed frame at seq {} epoch {} (len {})",
+                    header.seq,
+                    header.epoch,
+                    pixels.len()
+                );
+                *pos = WmOutputPos {
+                    epoch: header.epoch,
+                    seq: header.seq,
+                };
+                if header.seq > 0 {
+                    counts.pixel_checks += 1;
+                    return header;
+                }
+            }
+            if epoch_ok
+                && header.epoch == pos.epoch
+                && header.seq == pos.seq
+                && header.seq > 0
+                && pixels == expected
+            {
+                counts.pixel_checks += 1;
+                return header;
+            }
+        }
+        if Instant::now() >= deadline {
+            let got = sess.read_output().map(|(h, _)| h);
+            panic!(
+                "timeout waiting for WM output {what}: expected epoch={expect_epoch:?} pos=({},{}) got={got:?}",
+                pos.epoch, pos.seq
+            );
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn wm_visible_commit(
+    _sess: &SessionProc,
+    client: &mut WmFixtureClient,
+    color: [u8; 4],
+    counts: &mut Counts,
+    what: &str,
+) -> u64 {
+    let before_release = client.released_count();
+    let seq = client
+        .commit_solid(color, WM_W, WM_H, T)
+        .unwrap_or_else(|e| panic!("{what}: commit_solid failed: {e}"));
+    assert_eq!(
+        client.callback_count(seq),
+        1,
+        "{what}: callback count for seq {seq}"
+    );
+    assert_eq!(
+        client.released_count(),
+        before_release + 1,
+        "{what}: release count after seq {seq}"
+    );
+    counts.commits += 1;
+    counts.callbacks += 1;
+    counts.releases += 1;
+    seq
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wm_hidden_commit(
+    sess: &SessionProc,
+    client: &mut WmFixtureClient,
+    model: &mut WmTestModel,
+    id: usize,
+    color: [u8; 4],
+    pos: WmOutputPos,
+    counts: &mut Counts,
+    wm: &mut WmCounts,
+    quiet: bool,
+    what: &str,
+) {
+    assert!(
+        !model.order[model.current].contains(&id),
+        "{what}: hidden commit target window {id} is visible"
+    );
+    let before = if quiet {
+        wait_wm_quiet(sess, &format!("{what} pre-hidden"))
+    } else {
+        sess.status()
+    };
+    let before_header = sess.read_output().expect("{what}: output").0;
+    assert_eq!(before_header.seq, pos.seq, "{what}: baseline output seq");
+    assert_eq!(
+        before_header.epoch, pos.epoch,
+        "{what}: baseline output epoch"
+    );
+    wm_visible_commit(sess, client, color, counts, what);
+    client
+        .overwrite_backing(wm_junk_color(color), WM_W, WM_H)
+        .unwrap_or_else(|e| panic!("{what}: overwrite hidden backing: {e}"));
+    counts.overwrites += 1;
+    let after = if quiet {
+        wait_wm_quiet(sess, &format!("{what} post-hidden"))
+    } else {
+        sess.status()
+    };
+    assert_wm_layout(model, &after, what);
+    assert_eq!(
+        field_u64(&after, "hidden_commits"),
+        field_u64(&before, "hidden_commits") + 1,
+        "{what}: hidden_commits delta"
+    );
+    assert_eq!(
+        field(&after, "scene_generation"),
+        field(&before, "scene_generation"),
+        "{what}: hidden commit changed scene_generation"
+    );
+    assert_eq!(
+        field(&after, "presented_seq"),
+        field(&before, "presented_seq"),
+        "{what}: hidden commit presented a frame"
+    );
+    assert_eq!(
+        field(&after, "ipc_messages"),
+        field(&before, "ipc_messages"),
+        "{what}: hidden commit sent worker IPC"
+    );
+    assert_eq!(
+        field(&after, "worker_pid"),
+        field(&before, "worker_pid"),
+        "{what}: hidden commit changed worker"
+    );
+    assert_eq!(
+        field(&after, "workspace"),
+        field(&before, "workspace"),
+        "{what}: hidden commit changed workspace"
+    );
+    assert_eq!(
+        field(&after, "wm_focus"),
+        field(&before, "wm_focus"),
+        "{what}: hidden commit changed focus"
+    );
+    assert_eq!(
+        state_field(&after, "wm_layout"),
+        state_field(&before, "wm_layout"),
+        "{what}: hidden commit changed layout"
+    );
+    let out = sess.read_output().expect("{what}: post-hidden output");
+    assert_eq!(
+        out.0.seq, pos.seq,
+        "{what}: hidden commit published output frame"
+    );
+    assert_eq!(
+        out.0.epoch, pos.epoch,
+        "{what}: hidden commit changed output epoch"
+    );
+    model.colors[id] = color;
+    counts.hidden_commits += 1;
+    wm.hidden_commits += 1;
+    wm.hidden_isolated_checks += 1;
+}
+
+// ---------------------------------------------------------------------------
+// WM Court 3: multi-client tiled updates with focus cycling, swaps and
+// hidden-workspace commits.
+// ---------------------------------------------------------------------------
+
+fn run_wm_multi_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch_wm_with_transport_and_timing(1000, 3000, "copy");
+    wait_running_epoch(&sess, 1, "wm multi initial running");
+    let baseline = sess.status();
+    let mut counts = Counts::default();
+    let mut wm = WmCounts::default();
+    let mut pos = WmOutputPos::default();
+    let colors = vec![
+        wm_fresh_color([0x10, 0x20, 0x30, 0xFF], None),
+        wm_fresh_color([0x40, 0x50, 0x60, 0xFF], None),
+        wm_fresh_color([0x70, 0x80, 0x90, 0xFF], None),
+        wm_fresh_color([0xA0, 0xB0, 0xC0, 0xFF], None),
+    ];
+    let mut model = WmTestModel::new(colors);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("wm multi a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("wm multi b");
+    let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("wm multi c");
+    let mut d = WmFixtureClient::connect(&sess.socket_path, true).expect("wm multi d");
+    counts.accepted_connections += 4;
+    model.map(0);
+    wm_visible_commit(
+        &sess,
+        &mut a,
+        model.colors[0],
+        &mut counts,
+        "wm multi a map",
+    );
+    model.map(1);
+    wm_visible_commit(
+        &sess,
+        &mut b,
+        model.colors[1],
+        &mut counts,
+        "wm multi b map",
+    );
+    let st = wait_wm_layout(&sess, &model, "wm multi ws1 layout");
+    wm_capture_keys(&mut model, &st);
+    a.wait_toplevel_configure(160, 240, false, T)
+        .expect("wm multi a tiled configure");
+    b.wait_toplevel_configure(160, 240, true, T)
+        .expect("wm multi b tiled configure");
+    wm.configure_cases += 2;
+    wm_switch_workspace(&sess, 1, &mut counts);
+    model.switch(1);
+    wm.workspace_switches += 1;
+    let _ = wait_wm_layout(&sess, &model, "wm multi ws2 empty");
+    model.map(2);
+    wm_visible_commit(
+        &sess,
+        &mut c,
+        model.colors[2],
+        &mut counts,
+        "wm multi c map",
+    );
+    model.map(3);
+    wm_visible_commit(
+        &sess,
+        &mut d,
+        model.colors[3],
+        &mut counts,
+        "wm multi d map",
+    );
+    let st = wait_wm_layout(&sess, &model, "wm multi ws2 layout");
+    wm_capture_keys(&mut model, &st);
+    wm_switch_workspace(&sess, 0, &mut counts);
+    model.switch(0);
+    wm.workspace_switches += 1;
+    let _ = wait_wm_layout(&sess, &model, "wm multi back ws1");
+    let expected_initial = model.expected();
+    let initial = wm_verify_output(
+        &sess,
+        Some(1),
+        &expected_initial,
+        &mut pos,
+        &mut counts,
+        &mut wm,
+        "wm multi initial output",
+    );
+    let quiet = wait_wm_quiet(&sess, "wm multi initial quiet");
+    let conn_ids = field(&quiet, "active_connection_ids").to_string();
+    assert_eq!(initial.epoch, 1);
+    assert_wm_quiet(
+        &model,
+        &quiet,
+        &counts,
+        4,
+        &conn_ids,
+        4,
+        &mut wm,
+        "wm multi initial",
+    );
+    for (client, id) in [(&a, 0usize), (&b, 1), (&c, 2), (&d, 3)] {
+        client
+            .overwrite_backing(wm_junk_color(model.colors[id]), WM_W, WM_H)
+            .expect("wm multi initial overwrite");
+    }
+    counts.overwrites += 4;
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_wm(WmCourt::MultiTiled, global_index));
+        let pre = wait_wm_quiet(&sess, "wm multi pre");
+        let gen0 = field_u64(&pre, "scene_generation");
+        // Visible client update.
+        let visible_id = model.focus[0].expect("wm multi visible focus");
+        let new_color = wm_seeded_color(rng.next(), Some(model.colors[visible_id]));
+        match visible_id {
+            0 => wm_visible_commit(&sess, &mut a, new_color, &mut counts, "wm multi update a"),
+            1 => wm_visible_commit(&sess, &mut b, new_color, &mut counts, "wm multi update b"),
+            other => panic!("unexpected visible id {other}"),
+        };
+        model.colors[visible_id] = new_color;
+        let expected = model.expected();
+        wm_verify_output(
+            &sess,
+            Some(current_epoch),
+            &expected,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm multi visible update",
+        );
+        match visible_id {
+            0 => a.overwrite_backing(wm_junk_color(new_color), WM_W, WM_H),
+            1 => b.overwrite_backing(wm_junk_color(new_color), WM_W, WM_H),
+            _ => unreachable!(),
+        }
+        .expect("wm multi visible overwrite");
+        counts.overwrites += 1;
+        let live = wait_wm_quiet(&sess, "wm multi live quiet");
+        assert_wm_layout(&model, &live, "wm multi live layout");
+        assert_eq!(
+            field_u64(&live, "scene_generation"),
+            gen0 + 1,
+            "wm multi visible update generation"
+        );
+        // Hidden-workspace commit: retained only, no repaint/IPC/generation.
+        let hidden_id = if (rng.next() & 1) == 0 { 2 } else { 3 };
+        let hidden_color = wm_seeded_color(rng.next(), Some(model.colors[hidden_id]));
+        match hidden_id {
+            2 => wm_hidden_commit(
+                &sess,
+                &mut c,
+                &mut model,
+                2,
+                hidden_color,
+                pos,
+                &mut counts,
+                &mut wm,
+                true,
+                "wm multi hidden c",
+            ),
+            3 => wm_hidden_commit(
+                &sess,
+                &mut d,
+                &mut model,
+                3,
+                hidden_color,
+                pos,
+                &mut counts,
+                &mut wm,
+                true,
+                "wm multi hidden d",
+            ),
+            _ => unreachable!(),
+        }
+        let gen_hidden = field_u64(&sess.status(), "scene_generation");
+        assert_eq!(
+            gen_hidden,
+            gen0 + 1,
+            "wm multi hidden commit changed generation"
+        );
+        // Focus or swap shortcut on the visible workspace.
+        let cmd = rng.next() % 4;
+        let old_focus = model.focus[0].expect("wm multi focus");
+        let gen_cmd0 = gen_hidden;
+        match cmd {
+            0 | 1 => {
+                let next = cmd == 1;
+                wm_focus(&sess, next, &mut counts);
+                model.focus_step(next);
+                wm.focus_commands += 1;
+                let st = wait_wm_layout(&sess, &model, "wm multi focus layout");
+                let new_focus = model.focus[0].expect("wm multi new focus");
+                match new_focus {
+                    0 => a
+                        .wait_toplevel_configure(160, 240, true, T)
+                        .expect("wm multi a active configure"),
+                    1 => b
+                        .wait_toplevel_configure(160, 240, true, T)
+                        .expect("wm multi b active configure"),
+                    _ => unreachable!(),
+                }
+                match old_focus {
+                    0 => a
+                        .wait_toplevel_configure(160, 240, false, T)
+                        .expect("wm multi a inactive configure"),
+                    1 => b
+                        .wait_toplevel_configure(160, 240, false, T)
+                        .expect("wm multi b inactive configure"),
+                    _ => unreachable!(),
+                }
+                wm.configure_cases += 2;
+                assert_eq!(
+                    field_u64(&st, "scene_generation"),
+                    gen_cmd0,
+                    "wm multi focus change bumped scene generation"
+                );
+                let out = sess.read_output().expect("wm multi focus output");
+                assert_eq!(out.0.seq, pos.seq, "wm multi focus change published frame");
+                assert_eq!(out.0.epoch, pos.epoch);
+            }
+            2 | 3 => {
+                let next = cmd == 3;
+                wm_swap(&sess, next, &mut counts);
+                model.swap_step(next);
+                wm.swap_commands += 1;
+                let _ = wait_wm_layout(&sess, &model, "wm multi swap layout");
+                let expected_swap = model.expected();
+                wm_verify_output(
+                    &sess,
+                    Some(current_epoch),
+                    &expected_swap,
+                    &mut pos,
+                    &mut counts,
+                    &mut wm,
+                    "wm multi swap output",
+                );
+                let st = wait_wm_quiet(&sess, "wm multi swap quiet");
+                assert_eq!(
+                    field_u64(&st, "scene_generation"),
+                    gen_cmd0 + 1,
+                    "wm multi swap generation"
+                );
+            }
+            _ => unreachable!(),
+        }
+        let expected_final = model.expected();
+        // Kill and restore the exact tiled scene/layout/focus/configures.
+        counts.spawns += 1;
+        counts.restarts += 1;
+        let t0 = Instant::now();
+        kill_pid(current_pid);
+        let next_epoch = current_epoch + 1;
+        let st = wait_running_epoch(&sess, next_epoch, "wm multi recovery");
+        let header = wm_verify_output(
+            &sess,
+            Some(next_epoch),
+            &expected_final,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm multi recovery output",
+        );
+        let worker_pid = field_u64(&st, "worker_pid") as u32;
+        assert_ne!(worker_pid, current_pid, "wm multi pid unchanged");
+        assert_eq!(header.pid, worker_pid, "wm multi recovered output pid");
+        let verified_ms = t0.elapsed().as_millis() as u64;
+        let quiet = wait_wm_quiet(&sess, "wm multi recovery quiet");
+        assert_wm_quiet(
+            &model,
+            &quiet,
+            &counts,
+            4,
+            &conn_ids,
+            4,
+            &mut wm,
+            "wm multi recovery",
+        );
+        assert_eq!(
+            field(&quiet, "scene_generation"),
+            field(&quiet, "scene_acked_generation"),
+            "wm multi recovery generation ack"
+        );
+        let focused_id = model.focus[0].expect("wm multi focused id");
+        match focused_id {
+            0 => wm_check_input_routing(
+                &sess,
+                &mut a,
+                &mut [&mut b, &mut c, &mut d],
+                "wm multi input routing",
+            ),
+            1 => wm_check_input_routing(
+                &sess,
+                &mut b,
+                &mut [&mut a, &mut c, &mut d],
+                "wm multi input routing",
+            ),
+            _ => unreachable!(),
+        }
+        court.observe_status(&quiet, false);
+        court.record_recovery(
+            field_u64(&quiet, "last_detect_us"),
+            field_u64(&quiet, "last_recover_us"),
+            verified_ms,
+        );
+        trend.maybe_sample(ordinal as u64, &sess);
+        current_epoch = next_epoch;
+        current_pid = worker_pid;
+    }
+    let final_status = sess.status();
+    finish_session(court, counts, &baseline, &final_status, trend, "wm_multi");
+    court.wm.merge(&wm);
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// WM Court 4: retired-worker resume/arena reuse with hidden retained snapshots
+// shown on switch-back after overwritten released backing.
+// ---------------------------------------------------------------------------
+
+fn run_wm_retired_arena_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    const STALL_MS: u64 = 12;
+    const RETIRE_GRACE_MS: u64 = 1500;
+    let len = range_len(&range);
+    let mut sess =
+        SessionProc::launch_wm_arena_with_budget(STALL_MS, RETIRE_GRACE_MS, WM_RETIRED_ARENA_BYTES);
+    wait_running_epoch(&sess, 1, "wm retired initial running");
+    let baseline = sess.status();
+    let arena_bytes = field_u64(&baseline, "arena_bytes");
+    assert_eq!(
+        arena_bytes, WM_RETIRED_ARENA_BYTES,
+        "wm retired arena capacity changed"
+    );
+    let mut counts = Counts::default();
+    let mut wm = WmCounts::default();
+    let mut pos = WmOutputPos::default();
+    let colors = vec![
+        wm_fresh_color([0x20, 0x30, 0x40, 0xFF], None),
+        wm_fresh_color([0x60, 0x70, 0x80, 0xFF], None),
+    ];
+    let mut model = WmTestModel::new(colors);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("wm retired a");
+    let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("wm retired c");
+    counts.accepted_connections += 2;
+    model.map(0);
+    wm_visible_commit(
+        &sess,
+        &mut a,
+        model.colors[0],
+        &mut counts,
+        "wm retired a map",
+    );
+    let st = wait_wm_layout(&sess, &model, "wm retired a layout");
+    wm_capture_keys(&mut model, &st);
+    wm_switch_workspace(&sess, 1, &mut counts);
+    model.switch(1);
+    wm.workspace_switches += 1;
+    let _ = wait_wm_layout(&sess, &model, "wm retired ws2 empty");
+    model.map(1);
+    wm_visible_commit(
+        &sess,
+        &mut c,
+        model.colors[1],
+        &mut counts,
+        "wm retired c map",
+    );
+    let st = wait_wm_layout(&sess, &model, "wm retired c layout");
+    wm_capture_keys(&mut model, &st);
+    wm_switch_workspace(&sess, 0, &mut counts);
+    model.switch(0);
+    wm.workspace_switches += 1;
+    let _ = wait_wm_layout(&sess, &model, "wm retired back ws1");
+    let expected_initial = model.expected();
+    let initial = wm_verify_output(
+        &sess,
+        Some(1),
+        &expected_initial,
+        &mut pos,
+        &mut counts,
+        &mut wm,
+        "wm retired initial output",
+    );
+    let quiet = wait_wm_quiet(&sess, "wm retired initial quiet");
+    let conn_ids = field(&quiet, "active_connection_ids").to_string();
+    assert_eq!(initial.epoch, 1);
+    assert_wm_quiet(
+        &model,
+        &quiet,
+        &counts,
+        2,
+        &conn_ids,
+        2,
+        &mut wm,
+        "wm retired initial",
+    );
+    assert_eq!(
+        field_u64(&quiet, "arena_free_bytes"),
+        arena_bytes - 2 * ARENA_SLOT_BYTES,
+        "wm retired initial arena free"
+    );
+    a.overwrite_backing(wm_junk_color(model.colors[0]), WM_W, WM_H)
+        .expect("wm retired initial overwrite a");
+    c.overwrite_backing(wm_junk_color(model.colors[1]), WM_W, WM_H)
+        .expect("wm retired initial overwrite c");
+    counts.overwrites += 2;
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let completed_before = court.completed;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_wm(WmCourt::RetiredArenaHidden, global_index));
+        sess.arm_fault("before_completion_stale_exit");
+        let t0 = Instant::now();
+        counts.spawns += 1;
+        counts.restarts += 1;
+        kill_pid(current_pid);
+        let paused_epoch = current_epoch + 1;
+        let st_paused = wait_running_epoch(&sess, paused_epoch, "wm retired paused running");
+        let paused_pid = field_u64(&st_paused, "worker_pid") as u32;
+        assert_ne!(paused_pid, current_pid, "wm retired paused pid");
+        let expected_before = model.expected();
+        let paused_restore = wm_verify_output(
+            &sess,
+            Some(paused_epoch),
+            &expected_before,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm retired paused restore",
+        );
+        assert_eq!(paused_restore.pid, paused_pid);
+
+        // Visible frame committed under the paused worker (released at snapshot,
+        // callback deferred until the replacement restore watermark).
+        let a_new = wm_seeded_color(rng.next(), Some(model.colors[0]));
+        let (seq, released_before) = a
+            .begin_solid(a_new, WM_W, WM_H)
+            .expect("wm retired async begin");
+        a.wait_released(released_before + 1, T)
+            .expect("wm retired async release");
+        counts.commits += 1;
+        counts.releases += 1;
+        model.colors[0] = a_new;
+        let marker = wait_marker_for_epoch(&sess, paused_epoch, "wm retired stale_exit marker");
+        let expected_a = model.expected();
+        let paused_out = wm_verify_output(
+            &sess,
+            Some(paused_epoch),
+            &expected_a,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm retired paused visible frame",
+        );
+        assert_eq!(paused_out.pid, paused_pid);
+        a.overwrite_backing(wm_junk_color(a_new), WM_W, WM_H)
+            .expect("wm retired overwrite a");
+        counts.overwrites += 1;
+        // Hidden C commit while the worker is paused: retained, no IPC/frame.
+        let c_hidden = wm_seeded_color(rng.next(), Some(model.colors[1]));
+        wm_hidden_commit(
+            &sess,
+            &mut c,
+            &mut model,
+            1,
+            c_hidden,
+            pos,
+            &mut counts,
+            &mut wm,
+            false,
+            "wm retired hidden during pause",
+        );
+
+        // Stall deadline retires the paused epoch alive and spawns a replacement.
+        counts.spawns += 1;
+        counts.restarts += 1;
+        let replacement_epoch = paused_epoch + 1;
+        let st_rep = wait_running_epoch(&sess, replacement_epoch, "wm retired replacement running");
+        assert_eq!(
+            field_u64(&st_rep, "retired_workers"),
+            1,
+            "wm retired worker not quarantined alive"
+        );
+        let replacement_pid = field_u64(&st_rep, "worker_pid") as u32;
+        assert_ne!(replacement_pid, paused_pid, "wm retired replacement pid");
+        let restored = wm_verify_output(
+            &sess,
+            Some(replacement_epoch),
+            &expected_a,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm retired replacement restore",
+        );
+        assert_eq!(restored.pid, replacement_pid);
+        wm_wait_callback_once(&mut a, seq, "wm retired deferred callback");
+        counts.callbacks += 1;
+
+        // Pressure commits while the retired reader lives: its held slots stay
+        // quarantined and arena slots/reuse remain bounded.
+        let a_press = wm_seeded_color(rng.next(), Some(model.colors[0]));
+        wm_visible_commit(&sess, &mut a, a_press, &mut counts, "wm retired pressure a");
+        model.colors[0] = a_press;
+        wm_verify_output(
+            &sess,
+            Some(replacement_epoch),
+            &model.expected(),
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm retired pressure visible",
+        );
+        a.overwrite_backing(wm_junk_color(a_press), WM_W, WM_H)
+            .expect("wm retired overwrite pressure a");
+        counts.overwrites += 1;
+        let c_press = wm_seeded_color(rng.next(), Some(model.colors[1]));
+        wm_hidden_commit(
+            &sess,
+            &mut c,
+            &mut model,
+            1,
+            c_press,
+            pos,
+            &mut counts,
+            &mut wm,
+            false,
+            "wm retired pressure hidden",
+        );
+        let pressure = sess.status();
+        assert_eq!(field_u64(&pressure, "retired_workers"), 1);
+        assert_eq!(field_u64(&pressure, "snapshots"), 2);
+        assert_eq!(
+            field_u64(&pressure, "live_snapshot_bytes"),
+            2 * u64::from(WM_W) * u64::from(WM_H) * 4,
+            "wm retired live snapshot bytes"
+        );
+        assert_eq!(
+            field_u64(&pressure, "arena_retiring_slots"),
+            2,
+            "wm retired reader slots not quarantined"
+        );
+        assert_eq!(
+            field_u64(&pressure, "arena_free_bytes"),
+            arena_bytes - 4 * ARENA_SLOT_BYTES,
+            "wm retired arena free while retired alive"
+        );
+        assert!(
+            field_u64(&pressure, "reader_epoch_entries") <= 4,
+            "wm retired reader epochs unbounded: {}",
+            field_u64(&pressure, "reader_epoch_entries")
+        );
+        assert_wm_layout(&model, &pressure, "wm retired pressure layout");
+        wm.layout_checks += 1;
+        wm.configure_cases += 1;
+        court.observe_status(&pressure, true);
+
+        // Release the retired worker: stale completion rejected, slots reclaimed.
+        release_marker(&marker);
+        let stale_before = counts.stale;
+        let stale_status = fast_wait_status(&sess, "wm retired stale completion", T, |s| {
+            field_u64(s, "stale_rejected") > stale_before
+        });
+        assert_eq!(
+            field_u64(&stale_status, "stale_rejected"),
+            stale_before + 1,
+            "wm retired stale completion delta"
+        );
+        counts.stale += 1;
+        let reaped = fast_wait_status(&sess, "wm retired slots reclaimed", T, |s| {
+            field_u64(s, "retired_workers") == 0 && field_u64(s, "arena_retiring_slots") == 0
+        });
+        assert_eq!(
+            field_u64(&reaped, "arena_free_bytes"),
+            arena_bytes - 2 * ARENA_SLOT_BYTES,
+            "wm retired arena free after reap"
+        );
+        assert_eq!(field_u64(&reaped, "snapshots"), 2);
+        assert!(
+            field_u64(&reaped, "reader_epoch_entries") <= 4,
+            "wm retired reader epochs after reap: {}",
+            field_u64(&reaped, "reader_epoch_entries")
+        );
+        let after_stale = wm_verify_output(
+            &sess,
+            Some(replacement_epoch),
+            &model.expected(),
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm retired output after stale resume",
+        );
+        assert_eq!(after_stale.pid, replacement_pid);
+        court.observe_status(&reaped, true);
+
+        // Switch to ws2: hidden retained snapshot (overwritten backing) shows
+        // exactly; then switch back to ws1.
+        wm_switch_workspace(&sess, 1, &mut counts);
+        model.switch(1);
+        wm.workspace_switches += 1;
+        let _ = wait_wm_layout(&sess, &model, "wm retired ws2 layout");
+        let expected_hidden = model.expected();
+        let ws2_hdr = wm_verify_output(
+            &sess,
+            Some(replacement_epoch),
+            &expected_hidden,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm retired hidden retained output",
+        );
+        assert_eq!(ws2_hdr.pid, replacement_pid);
+        wm_switch_workspace(&sess, 0, &mut counts);
+        model.switch(0);
+        wm.workspace_switches += 1;
+        let _ = wait_wm_layout(&sess, &model, "wm retired final ws1 layout");
+        let expected_back = model.expected();
+        let back_hdr = wm_verify_output(
+            &sess,
+            Some(replacement_epoch),
+            &expected_back,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm retired switch back output",
+        );
+        assert_eq!(back_hdr.pid, replacement_pid);
+        let final_quiet = wait_wm_quiet(&sess, "wm retired iteration quiet");
+        assert_wm_quiet(
+            &model,
+            &final_quiet,
+            &counts,
+            2,
+            &conn_ids,
+            2,
+            &mut wm,
+            "wm retired iteration end",
+        );
+        assert_eq!(
+            field_u64(&final_quiet, "arena_free_bytes"),
+            arena_bytes - 2 * ARENA_SLOT_BYTES,
+            "wm retired iteration arena free"
+        );
+        wm_check_input_routing(&sess, &mut a, &mut [&mut c], "wm retired input routing");
+        court.record_recovery(
+            field_u64(&reaped, "last_detect_us"),
+            field_u64(&reaped, "last_recover_us"),
+            t0.elapsed().as_millis() as u64,
+        );
+        trend.maybe_sample(ordinal as u64, &sess);
+        current_epoch = replacement_epoch;
+        current_pid = replacement_pid;
+    }
+    let final_status = sess.status();
+    let completed_local = court.completed.saturating_sub(completed_before);
+    let quarantine_reclaims = delta(&baseline, &final_status, "arena_quarantine_reclaims");
+    let arena_reuses = delta(&baseline, &final_status, "arena_reuses");
+    assert!(
+        quarantine_reclaims >= completed_local,
+        "wm retired quarantine reclaims {quarantine_reclaims} < completed {completed_local}"
+    );
+    assert!(
+        arena_reuses >= completed_local,
+        "wm retired arena reuses {arena_reuses} < completed {completed_local}"
+    );
+    finish_session(court, counts, &baseline, &final_status, trend, "wm_retired");
+    court.wm.merge(&wm);
+    sess.quit();
+}
+
+fn state_field<'a>(st: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+    field(st, key)
+}
+
+fn wm_check_input_routing(
+    sess: &SessionProc,
+    focused: &mut WmFixtureClient,
+    others: &mut [&mut WmFixtureClient],
+    what: &str,
+) {
+    let before_focused = focused.key_count();
+    let before_others: Vec<usize> = others.iter().map(|c| c.key_count()).collect();
+    let press = sess.ctl(&format!("synthetic-key {WM_KEY_X} pressed"));
+    assert!(
+        press.starts_with("ok") && press.contains("applied"),
+        "{what}: focused key press not applied: {press}"
+    );
+    let release = sess.ctl(&format!("synthetic-key {WM_KEY_X} released"));
+    assert!(
+        release.starts_with("ok") && release.contains("applied"),
+        "{what}: focused key release not applied: {release}"
+    );
+    focused
+        .wait_key_count(before_focused + 2, T)
+        .unwrap_or_else(|e| panic!("{what}: focused client key: {e}"));
+    for (client, before) in others.iter_mut().zip(before_others) {
+        client
+            .drain_now()
+            .unwrap_or_else(|e| panic!("{what}: drain unfocused: {e}"));
+        assert_eq!(
+            client.key_count(),
+            before,
+            "{what}: unbound key leaked to unfocused client"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WM Court 1: static two-window tiled scene, persistent arena snapshots.
+// ---------------------------------------------------------------------------
+
+fn run_wm_static_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch_wm_with_transport("arena");
+    wait_running_epoch(&sess, 1, "wm static initial running");
+    let baseline = sess.status();
+    let arena_bytes = field_u64(&baseline, "arena_bytes");
+    assert!(arena_bytes > 0, "wm static arena missing");
+    let mut counts = Counts::default();
+    let mut wm = WmCounts::default();
+    let mut pos = WmOutputPos::default();
+    let colors = vec![
+        wm_fresh_color([0x10, 0x20, 0x30, 0xFF], None),
+        wm_fresh_color([0x40, 0x50, 0x60, 0xFF], None),
+    ];
+    let mut model = WmTestModel::new(colors);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("wm static a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("wm static b");
+    counts.accepted_connections += 2;
+    model.map(0);
+    wm_visible_commit(
+        &sess,
+        &mut a,
+        model.colors[0],
+        &mut counts,
+        "wm static a map",
+    );
+    model.map(1);
+    wm_visible_commit(
+        &sess,
+        &mut b,
+        model.colors[1],
+        &mut counts,
+        "wm static b map",
+    );
+    let st = wait_wm_layout(&sess, &model, "wm static initial layout");
+    wm_capture_keys(&mut model, &st);
+    a.wait_toplevel_configure(160, 240, false, T)
+        .expect("wm static a configure");
+    b.wait_toplevel_configure(160, 240, true, T)
+        .expect("wm static b configure");
+    wm.configure_cases += 2;
+    let expected = model.expected();
+    let initial = wm_verify_output(
+        &sess,
+        Some(1),
+        &expected,
+        &mut pos,
+        &mut counts,
+        &mut wm,
+        "wm static initial output",
+    );
+    let initial_pid = field_u64(&baseline, "worker_pid") as u32;
+    assert_eq!(initial.pid, initial_pid, "wm static initial pid");
+    let quiet = wait_wm_quiet(&sess, "wm static initial quiet");
+    let conn_ids = field(&quiet, "active_connection_ids").to_string();
+    assert_wm_quiet(
+        &model,
+        &quiet,
+        &counts,
+        2,
+        &conn_ids,
+        2,
+        &mut wm,
+        "wm static initial",
+    );
+    let arena_free = field_u64(&quiet, "arena_free_bytes");
+    assert_eq!(arena_free, arena_bytes - 2 * ARENA_SLOT_BYTES);
+    let gen_fixed = field_u64(&quiet, "scene_generation");
+    a.overwrite_backing(wm_junk_color(model.colors[0]), WM_W, WM_H)
+        .expect("wm static a overwrite");
+    b.overwrite_backing(wm_junk_color(model.colors[1]), WM_W, WM_H)
+        .expect("wm static b overwrite");
+    counts.overwrites += 2;
+    let cfg_a = a.configure_count();
+    let cfg_b = b.configure_count();
+    let mut current_epoch = 1u64;
+    let mut current_pid = initial_pid;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let _rng = SplitMix64(seed_for_wm(WmCourt::StaticTiled, global_index));
+        counts.spawns += 1;
+        counts.restarts += 1;
+        let t0 = Instant::now();
+        kill_pid(current_pid);
+        let epoch_after = current_epoch + 1;
+        let st = wait_running_epoch(&sess, epoch_after, "wm static recovery");
+        let header = wm_verify_output(
+            &sess,
+            Some(epoch_after),
+            &expected,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm static recovery",
+        );
+        let worker_pid = field_u64(&st, "worker_pid") as u32;
+        assert_ne!(worker_pid, current_pid, "wm static worker pid unchanged");
+        assert_eq!(header.pid, worker_pid, "wm static recovered output pid");
+        let verified_ms = t0.elapsed().as_millis() as u64;
+        let quiet = wait_wm_quiet(&sess, "wm static recovery quiet");
+        assert_wm_quiet(
+            &model,
+            &quiet,
+            &counts,
+            2,
+            &conn_ids,
+            2,
+            &mut wm,
+            "wm static recovery",
+        );
+        assert_eq!(
+            field_u64(&quiet, "scene_generation"),
+            gen_fixed,
+            "wm static idle recovery changed scene_generation"
+        );
+        assert_eq!(
+            field_u64(&quiet, "arena_free_bytes"),
+            arena_free,
+            "wm static arena free drifted"
+        );
+        assert_eq!(
+            a.configure_count(),
+            cfg_a,
+            "wm static recovery reconfigured a"
+        );
+        assert_eq!(
+            b.configure_count(),
+            cfg_b,
+            "wm static recovery reconfigured b"
+        );
+        wm_check_input_routing(&sess, &mut b, &mut [&mut a], "wm static recovery input");
+        court.observe_status(&quiet, true);
+        court.record_recovery(
+            field_u64(&quiet, "last_detect_us"),
+            field_u64(&quiet, "last_recover_us"),
+            verified_ms,
+        );
+        trend.maybe_sample(ordinal as u64, &sess);
+        current_epoch = epoch_after;
+        current_pid = worker_pid;
+    }
+    let final_status = sess.status();
+    let completed_local = court.completed;
+    let _ = completed_local;
+    finish_session(court, counts, &baseline, &final_status, trend, "wm_static");
+    court.wm.merge(&wm);
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// WM Court 2: continuous single-client updates with workspace switches during
+// restoration (single coalesced pending scene per recovery).
+// ---------------------------------------------------------------------------
+
+fn run_wm_continuous_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch_wm_with_transport_and_timing(1000, 3000, "copy");
+    wait_running_epoch(&sess, 1, "wm continuous initial running");
+    let baseline = sess.status();
+    let mut counts = Counts::default();
+    let mut wm = WmCounts::default();
+    let mut pos = WmOutputPos::default();
+    let colors = vec![
+        wm_fresh_color([0x11, 0x21, 0x31, 0xFF], None),
+        wm_fresh_color([0x41, 0x51, 0x61, 0xFF], None),
+    ];
+    let mut model = WmTestModel::new(colors);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("wm continuous a");
+    let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("wm continuous c");
+    counts.accepted_connections += 2;
+    model.map(0);
+    wm_visible_commit(
+        &sess,
+        &mut a,
+        model.colors[0],
+        &mut counts,
+        "wm continuous a map",
+    );
+    let st = wait_wm_layout(&sess, &model, "wm continuous a layout");
+    wm_capture_keys(&mut model, &st);
+    wm_switch_workspace(&sess, 1, &mut counts);
+    model.switch(1);
+    let st = wait_wm_layout(&sess, &model, "wm continuous ws2");
+    let _ = st;
+    model.map(1);
+    wm_visible_commit(
+        &sess,
+        &mut c,
+        model.colors[1],
+        &mut counts,
+        "wm continuous c map",
+    );
+    let st = wait_wm_layout(&sess, &model, "wm continuous c layout");
+    wm_capture_keys(&mut model, &st);
+    wm_switch_workspace(&sess, 0, &mut counts);
+    model.switch(0);
+    let expected_initial = model.expected();
+    let initial = wm_verify_output(
+        &sess,
+        Some(1),
+        &expected_initial,
+        &mut pos,
+        &mut counts,
+        &mut wm,
+        "wm continuous initial output",
+    );
+    let quiet = wait_wm_quiet(&sess, "wm continuous initial quiet");
+    let conn_ids = field(&quiet, "active_connection_ids").to_string();
+    assert_eq!(initial.epoch, 1);
+    assert_wm_quiet(
+        &model,
+        &quiet,
+        &counts,
+        2,
+        &conn_ids,
+        2,
+        &mut wm,
+        "wm continuous initial",
+    );
+    a.overwrite_backing(wm_junk_color(model.colors[0]), WM_W, WM_H)
+        .expect("wm continuous initial overwrite a");
+    c.overwrite_backing(wm_junk_color(model.colors[1]), WM_W, WM_H)
+        .expect("wm continuous initial overwrite c");
+    counts.overwrites += 2;
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_wm(WmCourt::ContinuousSwitch, global_index));
+        let current_ws = model.current;
+        let other_ws = 1 - current_ws;
+        let visible_id = model.focus[current_ws].expect("visible focus");
+        let new_color = wm_seeded_color(rng.next(), Some(model.colors[visible_id]));
+        let pre_gen = field_u64(
+            &wait_wm_quiet(&sess, "wm continuous pre"),
+            "scene_generation",
+        );
+        if visible_id == 0 {
+            wm_visible_commit(
+                &sess,
+                &mut a,
+                new_color,
+                &mut counts,
+                "wm continuous update a",
+            );
+        } else {
+            wm_visible_commit(
+                &sess,
+                &mut c,
+                new_color,
+                &mut counts,
+                "wm continuous update c",
+            );
+        }
+        model.colors[visible_id] = new_color;
+        let expected_current = model.expected();
+        wm_verify_output(
+            &sess,
+            Some(current_epoch),
+            &expected_current,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm continuous live update",
+        );
+        if visible_id == 0 {
+            a.overwrite_backing(wm_junk_color(new_color), WM_W, WM_H)
+                .expect("wm continuous overwrite a");
+        } else {
+            c.overwrite_backing(wm_junk_color(new_color), WM_W, WM_H)
+                .expect("wm continuous overwrite c");
+        }
+        counts.overwrites += 1;
+        let st_live = wait_wm_layout(&sess, &model, "wm continuous live layout");
+        assert_eq!(
+            field_u64(&st_live, "scene_generation"),
+            pre_gen + 1,
+            "wm continuous visible update generation"
+        );
+
+        // Kill the worker with restore_pause and switch workspace while the
+        // Hello restoration is paused; the switch becomes one coalesced scene.
+        counts.spawns += 1;
+        counts.restarts += 1;
+        sess.arm_fault("restore_pause");
+        let t0 = Instant::now();
+        kill_pid(current_pid);
+        let next_epoch = current_epoch + 1;
+        let marker = wait_marker_for_epoch(&sess, next_epoch, "wm continuous restore marker");
+        let paused = fast_wait_status(&sess, "wm continuous restore paused", T, |s| {
+            field_u64(s, "epoch") == next_epoch
+                && field(s, "phase") == "recovering"
+                && field(s, "restoring") == "1"
+        });
+        let paused_header = wm_verify_output(
+            &sess,
+            Some(next_epoch),
+            &expected_current,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm continuous paused restore",
+        );
+        assert_eq!(paused_header.epoch, next_epoch);
+        let gen_paused = field_u64(&paused, "scene_generation");
+        wm_switch_workspace(&sess, other_ws, &mut counts);
+        model.switch(other_ws);
+        wm.workspace_switches += 1;
+        let pending = wait_wm_layout(&sess, &model, "wm continuous switch pending");
+        assert_eq!(field(&pending, "phase"), "recovering");
+        assert_eq!(field(&pending, "restoring"), "1");
+        assert_eq!(field(&pending, "scene_pending"), "1");
+        assert_eq!(field(&pending, "pending_scene_callbacks"), "0");
+        assert_eq!(field(&pending, "wm_tx_pending"), "0");
+        assert_eq!(
+            field_u64(&pending, "scene_generation"),
+            gen_paused + 1,
+            "wm continuous switch during restore generation"
+        );
+        assert_eq!(
+            sess.read_output()
+                .expect("wm continuous paused output")
+                .0
+                .seq,
+            paused_header.seq,
+            "switch during restore published before release"
+        );
+        release_marker(&marker);
+        let expected_other = model.expected();
+        let final_header = wm_verify_output(
+            &sess,
+            Some(next_epoch),
+            &expected_other,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm continuous final switched scene",
+        );
+        assert_eq!(
+            final_header.seq,
+            paused_header.seq + 1,
+            "one coalesced pending scene frame per recovery switch"
+        );
+        let st = wait_running_epoch(&sess, next_epoch, "wm continuous recovery running");
+        let worker_pid = field_u64(&st, "worker_pid") as u32;
+        assert_ne!(worker_pid, current_pid, "wm continuous pid unchanged");
+        assert_eq!(
+            final_header.pid, worker_pid,
+            "wm continuous final output pid"
+        );
+        let verified_ms = t0.elapsed().as_millis() as u64;
+        let quiet = wait_wm_quiet(&sess, "wm continuous recovery quiet");
+        assert_wm_quiet(
+            &model,
+            &quiet,
+            &counts,
+            2,
+            &conn_ids,
+            2,
+            &mut wm,
+            "wm continuous recovery",
+        );
+        assert_eq!(
+            field_u64(&quiet, "scene_generation"),
+            pre_gen + 2,
+            "wm continuous generation after update+switch"
+        );
+        assert_eq!(
+            field_u64(&quiet, "scene_coalesced"),
+            field_u64(&paused, "scene_coalesced"),
+            "single pending scene must not report coalescing"
+        );
+        if model.focus[model.current] == Some(0) {
+            wm_check_input_routing(&sess, &mut a, &mut [&mut c], "wm continuous input");
+        } else {
+            wm_check_input_routing(&sess, &mut c, &mut [&mut a], "wm continuous input");
+        }
+        court.observe_status(&quiet, false);
+        court.record_recovery(
+            field_u64(&quiet, "last_detect_us"),
+            field_u64(&quiet, "last_recover_us"),
+            verified_ms,
+        );
+        trend.maybe_sample(ordinal as u64, &sess);
+        current_epoch = next_epoch;
+        current_pid = worker_pid;
+        let _ = rng;
+    }
+    let final_status = sess.status();
+    finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        "wm_continuous",
+    );
+    court.wm.merge(&wm);
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// WM Court 5: atomic WM transaction admission saturation / backpressure with
+// coalesced pending transactions and a worker failure during saturation.
+// ---------------------------------------------------------------------------
+
+fn wait_solid_complete(client: &mut SolidPipelinedClient, what: &str) {
+    let deadline = Instant::now() + T;
+    loop {
+        client
+            .pump(Duration::from_millis(1))
+            .unwrap_or_else(|e| panic!("{what}: solid pump: {e}"));
+        let submitted = client.submitted_frames();
+        if client.processed_callbacks() == submitted as usize
+            && client.release_total() == submitted
+            && client.pending_callbacks() == 0
+            && !client.has_in_use_buffers()
+        {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "{what}: solid client timeout submitted={} callbacks={} releases={} pending={}",
+                submitted,
+                client.processed_callbacks(),
+                client.release_total(),
+                client.pending_callbacks()
+            );
+        }
+    }
+}
+
+fn run_wm_backpressure_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch_wm_with_transport_and_timing(5000, 3000, "arena");
+    wait_running_epoch(&sess, 1, "wm bp initial running");
+    let baseline = sess.status();
+    let mut counts = Counts::default();
+    let mut wm = WmCounts::default();
+    let mut pos = WmOutputPos::default();
+    let colors = vec![
+        wm_fresh_color([0x13, 0x23, 0x33, 0xFF], None),
+        wm_fresh_color([0x43, 0x53, 0x63, 0xFF], None),
+        wm_fresh_color([0x73, 0x83, 0x93, 0xFF], None),
+        wm_fresh_color([0xA3, 0xB3, 0xC3, 0xFF], None),
+    ];
+    let mut model = WmTestModel::new(colors);
+    let mut a =
+        SolidPipelinedClient::connect(&sess.socket_path, WM_W, WM_H, 16).expect("wm bp client a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("wm bp client b");
+    let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("wm bp client c");
+    let mut d = WmFixtureClient::connect(&sess.socket_path, true).expect("wm bp client d");
+    counts.accepted_connections += 4;
+    model.map(0);
+    a.submit_solid(model.colors[0]).expect("wm bp a submit");
+    counts.commits += 1;
+    wait_solid_complete(&mut a, "wm bp a map");
+    counts.callbacks += 1;
+    counts.releases += 1;
+    let st = wait_wm_layout(&sess, &model, "wm bp a layout");
+    wm_capture_keys(&mut model, &st);
+    model.map(1);
+    wm_visible_commit(&sess, &mut b, model.colors[1], &mut counts, "wm bp b map");
+    let st = wait_wm_layout(&sess, &model, "wm bp b layout");
+    wm_capture_keys(&mut model, &st);
+    wm_switch_workspace(&sess, 1, &mut counts);
+    model.switch(1);
+    wm.workspace_switches += 1;
+    let _ = wait_wm_layout(&sess, &model, "wm bp ws2 empty");
+    model.map(2);
+    wm_visible_commit(&sess, &mut c, model.colors[2], &mut counts, "wm bp c map");
+    model.map(3);
+    wm_visible_commit(&sess, &mut d, model.colors[3], &mut counts, "wm bp d map");
+    let st = wait_wm_layout(&sess, &model, "wm bp ws2 layout");
+    wm_capture_keys(&mut model, &st);
+    wm_switch_workspace(&sess, 0, &mut counts);
+    model.switch(0);
+    wm.workspace_switches += 1;
+    let _ = wait_wm_layout(&sess, &model, "wm bp back ws1");
+    let expected_initial = model.expected();
+    let initial = wm_verify_output(
+        &sess,
+        Some(1),
+        &expected_initial,
+        &mut pos,
+        &mut counts,
+        &mut wm,
+        "wm bp initial output",
+    );
+    let quiet = wait_wm_quiet(&sess, "wm bp initial quiet");
+    let conn_ids = field(&quiet, "active_connection_ids").to_string();
+    assert_eq!(initial.epoch, 1);
+    assert_wm_quiet(
+        &model,
+        &quiet,
+        &counts,
+        4,
+        &conn_ids,
+        4,
+        &mut wm,
+        "wm bp initial",
+    );
+    let arena_bytes = field_u64(&quiet, "arena_bytes");
+    let arena_free_initial = field_u64(&quiet, "arena_free_bytes");
+    assert_eq!(arena_free_initial, arena_bytes - 4 * ARENA_SLOT_BYTES);
+    b.overwrite_backing(wm_junk_color(model.colors[1]), WM_W, WM_H)
+        .expect("wm bp initial overwrite b");
+    c.overwrite_backing(wm_junk_color(model.colors[2]), WM_W, WM_H)
+        .expect("wm bp initial overwrite c");
+    d.overwrite_backing(wm_junk_color(model.colors[3]), WM_W, WM_H)
+        .expect("wm bp initial overwrite d");
+    counts.overwrites += 3;
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_wm(WmCourt::TransactionBackpressure, global_index));
+        let pre = wait_wm_quiet(&sess, "wm bp pre");
+        let gen0 = field_u64(&pre, "scene_generation");
+        let accepted_before = field_u64(&pre, "wm_tx_accepted");
+        let deferred_before = field_u64(&pre, "wm_tx_deferred");
+        let coalesced_before = field_u64(&pre, "wm_tx_coalesced");
+        assert_eq!(
+            field_u64(&pre, "arena_free_bytes"),
+            arena_free_initial,
+            "wm bp pre arena free drifted"
+        );
+        // Replace the idle worker with a recv_pause worker; it restores ws1,
+        // then stalls on the first received Scene.
+        sess.arm_fault("recv_pause");
+        counts.spawns += 1;
+        counts.restarts += 1;
+        kill_pid(current_pid);
+        let paused_epoch = current_epoch + 1;
+        let st_paused = wait_running_epoch(&sess, paused_epoch, "wm bp paused running");
+        let paused_pid = field_u64(&st_paused, "worker_pid") as u32;
+        assert_ne!(paused_pid, current_pid, "wm bp paused pid");
+        let expected_ws1 = model.expected();
+        let restored = wm_verify_output(
+            &sess,
+            Some(paused_epoch),
+            &expected_ws1,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm bp paused restore",
+        );
+        assert_eq!(restored.pid, paused_pid);
+        let paused_quiet = wait_wm_quiet(&sess, "wm bp paused quiet");
+        assert_eq!(
+            field_u64(&paused_quiet, "scene_generation"),
+            gen0,
+            "wm bp idle recovery changed generation"
+        );
+        assert_wm_layout(&model, &paused_quiet, "wm bp paused layout");
+        let b_conf_before = b.configure_count();
+        let d_conf_before = d.configure_count();
+
+        // Attempts beyond MAX_IN_FLIGHT are rejected atomically; accepted
+        // visible transactions fill the in-flight and callback budgets.
+        let mut prev = model.colors[0];
+        let mut try_colors = Vec::with_capacity(WM_BACKPRESSURE_ATTEMPTS);
+        for i in 0..WM_BACKPRESSURE_ATTEMPTS {
+            let color = wm_seeded_color(rng.next().wrapping_add(i as u64), Some(prev));
+            try_colors.push(color);
+            prev = color;
+        }
+        let submitted_before = a.submitted_frames();
+        let released_before = a.release_total();
+        let callbacks_before = a.processed_callbacks();
+        let mut idx = 0usize;
+        let mut saw_marker = false;
+        let submit_deadline = Instant::now() + T;
+        while idx < WM_BACKPRESSURE_ATTEMPTS {
+            a.dispatch_pending_and_absorb()
+                .expect("wm bp dispatch during submit");
+            while a.has_free_buffer() && idx < WM_BACKPRESSURE_ATTEMPTS {
+                a.submit_solid(try_colors[idx])
+                    .expect("wm bp saturation submit");
+                idx += 1;
+                if !saw_marker {
+                    let marker = wait_marker_for_epoch(&sess, paused_epoch, "wm bp recv marker");
+                    assert!(marker.exists());
+                    saw_marker = true;
+                }
+            }
+            if idx < WM_BACKPRESSURE_ATTEMPTS {
+                if Instant::now() >= submit_deadline {
+                    panic!("wm bp submit timeout at idx {idx}");
+                }
+                a.pump(Duration::from_millis(1))
+                    .expect("wm bp pump during submit");
+            }
+        }
+        let saturation_deadline = Instant::now() + T;
+        let saturated = loop {
+            a.dispatch_pending_and_absorb()
+                .expect("wm bp dispatch saturation");
+            let st = sess.status();
+            let rejected = field_u64(&st, "rejected_commits");
+            let inflight = field_u64(&st, "in_flight");
+            let pending = field_u64(&st, "pending_callbacks");
+            if rejected == counts.rejected + (WM_BACKPRESSURE_ATTEMPTS - 64) as u64
+                && inflight == 64
+                && pending == 64
+                && a.release_total() - released_before == WM_BACKPRESSURE_ATTEMPTS as u64
+                && a.processed_callbacks() - callbacks_before == WM_BACKPRESSURE_ATTEMPTS - 64
+                && a.pending_callbacks() == 64
+            {
+                break st;
+            }
+            if Instant::now() >= saturation_deadline {
+                panic!(
+                    "wm bp saturation timeout: st={st:?} submitted_delta={} released_delta={} callbacks_delta={}",
+                    a.submitted_frames() - submitted_before,
+                    a.release_total() - released_before,
+                    a.processed_callbacks() - callbacks_before
+                );
+            }
+            a.pump(Duration::from_millis(1))
+                .expect("wm bp pump saturation");
+        };
+        assert_eq!(
+            a.submitted_frames() - submitted_before,
+            WM_BACKPRESSURE_ATTEMPTS as u64
+        );
+        assert_eq!(field_u64(&saturated, "workers_spawned"), 1 + counts.spawns);
+        assert_eq!(field_u64(&saturated, "worker_pid"), u64::from(paused_pid));
+        assert_eq!(field_u64(&saturated, "epoch"), paused_epoch);
+        assert_eq!(field_u64(&saturated, "commits"), counts.commits + 64);
+        assert_eq!(
+            field_u64(&saturated, "rejected_commits"),
+            counts.rejected + (WM_BACKPRESSURE_ATTEMPTS - 64) as u64
+        );
+        assert_eq!(
+            field_u64(&saturated, "scene_generation"),
+            gen0 + 64,
+            "wm bp saturation generation"
+        );
+        assert_eq!(
+            field_u64(&saturated, "scene_acked_generation"),
+            gen0,
+            "wm bp stalled worker acked a scene"
+        );
+        assert_eq!(
+            field_u64(&saturated, "wm_tx_accepted"),
+            accepted_before + 64,
+            "wm bp accepted transaction count"
+        );
+        assert_eq!(
+            field_u64(&saturated, "wm_tx_deferred"),
+            deferred_before,
+            "wm bp unexpected deferral during commits"
+        );
+        assert_eq!(
+            field_u64(&saturated, "snapshots"),
+            64 + 3,
+            "wm bp live snapshots at saturation"
+        );
+        // The restored A snapshot is still referenced by the stalled epoch and
+        // was replaced by the first saturation commit: its arena slot stays
+        // quarantined until that epoch is killed/reaped.
+        assert_eq!(
+            field_u64(&saturated, "arena_retiring_slots"),
+            1,
+            "wm bp saturated retiring snapshot slot"
+        );
+        assert_wm_layout(&model, &saturated, "wm bp saturated layout");
+        let sat_out = sess.read_output().expect("wm bp saturated output");
+        assert_eq!(sat_out.0.seq, pos.seq);
+        assert_eq!(sat_out.0.epoch, pos.epoch);
+        assert!(sat_out.1 == expected_ws1);
+        assert_eq!(b.configure_count(), b_conf_before);
+        assert_eq!(d.configure_count(), d_conf_before);
+
+        // Coalesced pending WM target while saturated: two swaps + workspace
+        // switch rejected atomically and kept as one pending candidate.
+        let mut intended = model.clone();
+        intended.colors[0] = try_colors[63];
+        let swap_next = (rng.next() & 1) == 0;
+        wm_swap(&sess, swap_next, &mut counts);
+        intended.swap_step(swap_next);
+        wm.swap_commands += 1;
+        let st1 = sess.status();
+        assert_eq!(field(&st1, "wm_tx_pending"), "1");
+        assert_eq!(field_u64(&st1, "workspace"), 1);
+        assert_eq!(field_u64(&st1, "wm_tx_deferred"), deferred_before + 1);
+        assert_eq!(field_u64(&st1, "wm_tx_coalesced"), coalesced_before);
+        assert_eq!(field_u64(&st1, "scene_generation"), gen0 + 64);
+        assert_eq!(field_u64(&st1, "wm_tx_accepted"), accepted_before + 64);
+        assert_wm_layout(&model, &st1, "wm bp first pending");
+        wm_switch_workspace(&sess, 1, &mut counts);
+        intended.switch(1);
+        wm.workspace_switches += 1;
+        let st2 = sess.status();
+        assert_eq!(field(&st2, "wm_tx_pending"), "1");
+        assert_eq!(field_u64(&st2, "workspace"), 1);
+        assert_eq!(field_u64(&st2, "wm_tx_deferred"), deferred_before + 2);
+        assert_eq!(field_u64(&st2, "wm_tx_coalesced"), coalesced_before + 1);
+        assert_eq!(field_u64(&st2, "scene_generation"), gen0 + 64);
+        assert_wm_layout(&model, &st2, "wm bp second pending");
+        let focus_next = (rng.next() & 1) == 0;
+        wm_focus(&sess, focus_next, &mut counts);
+        intended.focus_step(focus_next);
+        wm.focus_commands += 1;
+        let st3 = sess.status();
+        assert_eq!(field(&st3, "wm_tx_pending"), "1");
+        assert_eq!(field_u64(&st3, "workspace"), 1);
+        assert_eq!(field_u64(&st3, "wm_tx_deferred"), deferred_before + 3);
+        assert_eq!(field_u64(&st3, "wm_tx_coalesced"), coalesced_before + 2);
+        assert_eq!(field_u64(&st3, "scene_generation"), gen0 + 64);
+        let model_focus = model.focused_key();
+        assert_eq!(field(&st3, "wm_focus"), model_focus);
+        assert_eq!(field(&st3, "keyboard_focus"), model_focus);
+        assert_wm_layout(&model, &st3, "wm bp third pending");
+        assert_eq!(b.configure_count(), b_conf_before);
+        assert_eq!(d.configure_count(), d_conf_before);
+        let paused_out = sess.read_output().expect("wm bp pending output");
+        assert_eq!(paused_out.0.seq, pos.seq);
+
+        // Kill the stalled worker while transactions/windows are pending; the
+        // pending target is accepted and the replacement restores it exactly.
+        wm.pending_window_kills += 1;
+        counts.spawns += 1;
+        counts.restarts += 1;
+        let t0 = Instant::now();
+        kill_pid(paused_pid);
+        let final_epoch = paused_epoch + 1;
+        let st_final = wait_running_epoch(&sess, final_epoch, "wm bp final running");
+        let final_pid = field_u64(&st_final, "worker_pid") as u32;
+        assert_ne!(final_pid, paused_pid, "wm bp final pid unchanged");
+        let expected_ws2 = intended.expected();
+        let final_header = wm_verify_output(
+            &sess,
+            Some(final_epoch),
+            &expected_ws2,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm bp converged ws2 output",
+        );
+        assert_eq!(final_header.pid, final_pid);
+        let verified_ms = t0.elapsed().as_millis() as u64;
+        let quiet = wait_wm_quiet(&sess, "wm bp converged quiet");
+        counts.commits += 64;
+        counts.rejected += (WM_BACKPRESSURE_ATTEMPTS - 64) as u64;
+        counts.callbacks += WM_BACKPRESSURE_ATTEMPTS as u64;
+        counts.releases += WM_BACKPRESSURE_ATTEMPTS as u64;
+        wait_solid_complete(&mut a, "wm bp converged solid client");
+        assert_eq!(a.processed_callbacks(), a.submitted_frames() as usize);
+        assert_eq!(a.release_total(), a.submitted_frames());
+        assert_eq!(
+            field_u64(&quiet, "scene_generation"),
+            gen0 + 65,
+            "wm bp converged generation (64 accepted + 1 pending)"
+        );
+        assert_eq!(
+            field_u64(&quiet, "wm_tx_accepted"),
+            accepted_before + 65,
+            "wm bp converged accepted transactions"
+        );
+        assert_eq!(
+            field_u64(&quiet, "wm_tx_deferred"),
+            deferred_before + 3,
+            "wm bp converged deferred transactions"
+        );
+        assert_eq!(
+            field_u64(&quiet, "wm_tx_coalesced"),
+            coalesced_before + 2,
+            "wm bp converged coalesced transactions"
+        );
+        assert_eq!(field_u64(&quiet, "snapshots"), 4);
+        assert_eq!(field_u64(&quiet, "arena_retiring_slots"), 0);
+        assert_eq!(
+            field_u64(&quiet, "arena_free_bytes"),
+            arena_free_initial,
+            "wm bp converged arena free"
+        );
+        assert!(
+            field_u64(&quiet, "reader_epoch_entries") <= 8,
+            "wm bp reader epochs unbounded: {}",
+            field_u64(&quiet, "reader_epoch_entries")
+        );
+        assert_wm_quiet(
+            &intended,
+            &quiet,
+            &counts,
+            4,
+            &conn_ids,
+            4,
+            &mut wm,
+            "wm bp converged",
+        );
+        if intended.current == 1 && intended.focus[1] == Some(2) {
+            wm_check_input_routing(
+                &sess,
+                &mut c,
+                &mut [&mut b, &mut d],
+                "wm bp converged input",
+            );
+        } else {
+            wm_check_input_routing(
+                &sess,
+                &mut d,
+                &mut [&mut b, &mut c],
+                "wm bp converged input",
+            );
+        }
+        court.observe_status(&quiet, true);
+        // Return to ws1 with the coalesced swaps applied and verify it.
+        model = intended;
+        wm_switch_workspace(&sess, 0, &mut counts);
+        model.switch(0);
+        wm.workspace_switches += 1;
+        let _ = wait_wm_layout(&sess, &model, "wm bp return ws1 layout");
+        let expected_back = model.expected();
+        let back_header = wm_verify_output(
+            &sess,
+            Some(final_epoch),
+            &expected_back,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm bp return ws1 output",
+        );
+        assert_eq!(back_header.pid, final_pid);
+        let back_quiet = wait_wm_quiet(&sess, "wm bp return quiet");
+        assert_wm_quiet(
+            &model,
+            &back_quiet,
+            &counts,
+            4,
+            &conn_ids,
+            4,
+            &mut wm,
+            "wm bp return",
+        );
+        assert_eq!(
+            field_u64(&back_quiet, "scene_generation"),
+            gen0 + 66,
+            "wm bp return generation"
+        );
+        assert_eq!(
+            field_u64(&back_quiet, "arena_free_bytes"),
+            arena_free_initial
+        );
+        court.record_recovery(
+            field_u64(&quiet, "last_detect_us"),
+            field_u64(&quiet, "last_recover_us"),
+            verified_ms,
+        );
+        trend.maybe_sample(ordinal as u64, &sess);
+        current_epoch = final_epoch;
+        current_pid = final_pid;
+    }
+    let final_status = sess.status();
+    wait_solid_complete(&mut a, "wm bp final solid client");
+    assert_eq!(a.processed_callbacks(), a.submitted_frames() as usize);
+    assert_eq!(a.release_total(), a.submitted_frames());
+    finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        "wm_backpressure",
+    );
+    court.wm.merge(&wm);
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// WM Court 6: output-establishment failures under WM transactions / workspace
+// switches (create/invalidate/publish refusal, retry, restored WM state).
+// ---------------------------------------------------------------------------
+
+fn run_wm_output_fault_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let stages = ["create", "invalidate", "publish"];
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch_wm(1500, 2000, None);
+    wait_running_epoch(&sess, 1, "wm output initial running");
+    let baseline = sess.status();
+    let mut counts = Counts::default();
+    let mut wm = WmCounts::default();
+    let mut pos = WmOutputPos::default();
+    let colors = vec![
+        wm_fresh_color([0x12, 0x22, 0x32, 0xFF], None),
+        wm_fresh_color([0x42, 0x52, 0x62, 0xFF], None),
+    ];
+    let mut model = WmTestModel::new(colors);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("wm output a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("wm output b");
+    counts.accepted_connections += 2;
+    model.map(0);
+    wm_visible_commit(
+        &sess,
+        &mut a,
+        model.colors[0],
+        &mut counts,
+        "wm output a map",
+    );
+    let st = wait_wm_layout(&sess, &model, "wm output a layout");
+    wm_capture_keys(&mut model, &st);
+    wm_switch_workspace(&sess, 1, &mut counts);
+    model.switch(1);
+    wm.workspace_switches += 1;
+    let _ = wait_wm_layout(&sess, &model, "wm output ws2 empty");
+    model.map(1);
+    wm_visible_commit(
+        &sess,
+        &mut b,
+        model.colors[1],
+        &mut counts,
+        "wm output b map",
+    );
+    let st = wait_wm_layout(&sess, &model, "wm output b layout");
+    wm_capture_keys(&mut model, &st);
+    wm_switch_workspace(&sess, 0, &mut counts);
+    model.switch(0);
+    wm.workspace_switches += 1;
+    let _ = wait_wm_layout(&sess, &model, "wm output back ws1");
+    let expected_initial = model.expected();
+    let initial = wm_verify_output(
+        &sess,
+        Some(1),
+        &expected_initial,
+        &mut pos,
+        &mut counts,
+        &mut wm,
+        "wm output initial",
+    );
+    let quiet = wait_wm_quiet(&sess, "wm output initial quiet");
+    let conn_ids = field(&quiet, "active_connection_ids").to_string();
+    assert_eq!(initial.epoch, 1);
+    assert_wm_quiet(
+        &model,
+        &quiet,
+        &counts,
+        2,
+        &conn_ids,
+        2,
+        &mut wm,
+        "wm output initial",
+    );
+    a.overwrite_backing(wm_junk_color(model.colors[0]), WM_W, WM_H)
+        .expect("wm output initial overwrite a");
+    b.overwrite_backing(wm_junk_color(model.colors[1]), WM_W, WM_H)
+        .expect("wm output initial overwrite b");
+    counts.overwrites += 2;
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_wm(WmCourt::OutputFaultSwitch, global_index));
+        let target_ws = 1 - model.current;
+        let pre = wait_wm_quiet(&sess, "wm output pre");
+        let gen0 = field_u64(&pre, "scene_generation");
+        // WM transaction: switch workspace before the output failure.
+        wm_switch_workspace(&sess, target_ws, &mut counts);
+        model.switch(target_ws);
+        wm.workspace_switches += 1;
+        let _ = wait_wm_layout(&sess, &model, "wm output switched layout");
+        let expected_target = model.expected();
+        wm_verify_output(
+            &sess,
+            Some(current_epoch),
+            &expected_target,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm output switched scene",
+        );
+        let switched = wait_wm_quiet(&sess, "wm output switched quiet");
+        assert_eq!(field_u64(&switched, "scene_generation"), gen0 + 1);
+
+        let stage = stages[(global_index % 3) as usize];
+        let armed = sess.ctl(&format!("arm-output-fault {stage}"));
+        assert!(
+            armed.starts_with("ok"),
+            "arm-output-fault {stage} failed: {armed}"
+        );
+        let refused_epoch = current_epoch + 1;
+        let retry_epoch = refused_epoch + 1;
+        counts.spawns += 1;
+        counts.restarts += 2;
+        counts.spawn_refusals += 1;
+        counts.output_failures += 1;
+        let needle = format!("refusing to spawn worker epoch {refused_epoch}");
+        let t0 = Instant::now();
+        kill_pid(current_pid);
+        let refused = fast_wait_status(&sess, "wm output spawn refusal", T, |s| {
+            field(s, "phase") == "recovering"
+                && field_u64(s, "epoch") == retry_epoch
+                && field_u64(s, "spawn_refusals") == counts.spawn_refusals
+                && field_u64(s, "output_failures") == counts.output_failures
+                && field_u64(s, "worker_pid") == 0
+                && field(s, "last_worker_error").contains(&needle)
+                && field(s, "last_worker_error").contains("no output established for that epoch")
+        });
+        assert_eq!(
+            field_u64(&refused, "output_epoch"),
+            retry_epoch,
+            "wm output retry epoch established"
+        );
+        assert_eq!(
+            field_u64(&refused, "workers_spawned"),
+            counts.spawns,
+            "wm output refused epoch spawned a worker"
+        );
+        assert_eq!(
+            field_u64(&refused, "restarts"),
+            counts.restarts,
+            "wm output refusal restart count"
+        );
+        assert_eq!(
+            field_u64(&refused, "scene_generation"),
+            gen0 + 1,
+            "wm output refusal changed scene_generation"
+        );
+        assert_wm_layout(&model, &refused, "wm output refusal layout");
+        assert_eq!(
+            field(&refused, "wm_focus"),
+            model.focused_key(),
+            "wm output refusal focus"
+        );
+        assert_eq!(field(&refused, "keyboard_focus"), model.focused_key());
+        let st = wait_running_epoch(&sess, retry_epoch, "wm output recovery");
+        let header = wm_verify_output(
+            &sess,
+            Some(retry_epoch),
+            &expected_target,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm output recovery",
+        );
+        let worker_pid = field_u64(&st, "worker_pid") as u32;
+        assert_ne!(worker_pid, current_pid, "wm output pid unchanged");
+        assert_eq!(header.pid, worker_pid, "wm output recovered pid");
+        let verified_ms = t0.elapsed().as_millis() as u64;
+        let quiet = wait_wm_quiet(&sess, "wm output recovery quiet");
+        assert_wm_quiet(
+            &model,
+            &quiet,
+            &counts,
+            2,
+            &conn_ids,
+            2,
+            &mut wm,
+            "wm output recovery",
+        );
+        assert_eq!(
+            field_u64(&quiet, "scene_generation"),
+            gen0 + 1,
+            "wm output recovery changed scene_generation"
+        );
+        assert_eq!(
+            field_u64(&quiet, "output_epoch"),
+            retry_epoch,
+            "wm output_epoch after recovery"
+        );
+
+        // Post-recovery continuous update over the same connection.
+        let new_color = wm_seeded_color(rng.next(), Some(model.colors[target_ws]));
+        match target_ws {
+            0 => wm_visible_commit(&sess, &mut a, new_color, &mut counts, "wm output post a"),
+            1 => wm_visible_commit(&sess, &mut b, new_color, &mut counts, "wm output post b"),
+            _ => unreachable!(),
+        };
+        model.colors[target_ws] = new_color;
+        let expected_after = model.expected();
+        wm_verify_output(
+            &sess,
+            Some(retry_epoch),
+            &expected_after,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm output post-recovery commit",
+        );
+        match target_ws {
+            0 => a.overwrite_backing(wm_junk_color(new_color), WM_W, WM_H),
+            1 => b.overwrite_backing(wm_junk_color(new_color), WM_W, WM_H),
+            _ => unreachable!(),
+        }
+        .expect("wm output post overwrite");
+        counts.overwrites += 1;
+        let post = wait_wm_quiet(&sess, "wm output post quiet");
+        assert_wm_layout(&model, &post, "wm output post layout");
+        assert_eq!(
+            field_u64(&post, "scene_generation"),
+            gen0 + 2,
+            "wm output post update generation"
+        );
+        match target_ws {
+            0 => wm_check_input_routing(&sess, &mut a, &mut [&mut b], "wm output input routing"),
+            1 => wm_check_input_routing(&sess, &mut b, &mut [&mut a], "wm output input routing"),
+            _ => unreachable!(),
+        }
+        court.observe_status(&quiet, false);
+        court.record_recovery(
+            field_u64(&quiet, "last_detect_us"),
+            field_u64(&quiet, "last_recover_us"),
+            verified_ms,
+        );
+        trend.maybe_sample(ordinal as u64, &sess);
+        current_epoch = retry_epoch;
+        current_pid = worker_pid;
+    }
+    let final_status = sess.status();
+    finish_session(court, counts, &baseline, &final_status, trend, "wm_output");
+    court.wm.merge(&wm);
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// WM Court 7: mixed adversarial WM transitions (workspace/focus/swap, hidden
+// animation, destroy/disconnect during restoration, configure/ack invalid
+// cases, and worker kills during pending restoration scene transactions).
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RawXdgState {
+    configure_serials: Vec<u32>,
+    released: u32,
+    callbacks: u32,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for RawXdgState {
+    fn event(
+        _state: &mut Self,
+        _registry: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for RawXdgState {
+    fn event(
+        state: &mut Self,
+        _buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            state.released = state.released.saturating_add(1);
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for RawXdgState {
+    fn event(
+        state: &mut Self,
+        _callback: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.callbacks = state.callbacks.saturating_add(1);
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for RawXdgState {
+    fn event(
+        _state: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for RawXdgState {
+    fn event(
+        state: &mut Self,
+        _xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // Deliberately do not ack: these mixed cases drive invalid ack/commit.
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.configure_serials.push(serial);
+        }
+    }
+}
+
+delegate_noop!(RawXdgState: ignore wl_compositor::WlCompositor);
+delegate_noop!(RawXdgState: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(RawXdgState: ignore wl_surface::WlSurface);
+delegate_noop!(RawXdgState: ignore wl_shm::WlShm);
+delegate_noop!(RawXdgState: ignore wl_shm_pool::WlShmPool);
+
+struct RawXdgClient {
+    conn: Connection,
+    queue: EventQueue<RawXdgState>,
+    state: RawXdgState,
+    qh: QueueHandle<RawXdgState>,
+    _compositor: wl_compositor::WlCompositor,
+    _wm_base: xdg_wm_base::XdgWmBase,
+    shm: wl_shm::WlShm,
+    surface: wl_surface::WlSurface,
+    xdg_surface: xdg_surface::XdgSurface,
+    _toplevel: xdg_toplevel::XdgToplevel,
+    buffers: Vec<(File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer)>,
+}
+
+impl RawXdgClient {
+    fn connect(socket_path: &Path) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, queue) =
+            registry_queue_init::<RawXdgState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 4..=4, ())
+            .map_err(|e| format!("bind compositor: {e:?}"))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind shm: {e:?}"))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind wm_base: {e:?}"))?;
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_title("pikes-raw-xdg".to_string());
+        toplevel.set_app_id("pikes.raw.xdg".to_string());
+        surface.commit();
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        let mut client = Self {
+            conn,
+            queue,
+            state: RawXdgState::default(),
+            qh,
+            _compositor: compositor,
+            _wm_base: wm_base,
+            shm,
+            surface,
+            xdg_surface,
+            _toplevel: toplevel,
+            buffers: Vec::new(),
+        };
+        client.pump_until(
+            |s| !s.configure_serials.is_empty(),
+            Duration::from_secs(5),
+            "raw initial configure",
+        )?;
+        Ok(client)
+    }
+
+    fn initial_serial(&self) -> u32 {
+        *self
+            .state
+            .configure_serials
+            .last()
+            .expect("raw configure serial")
+    }
+
+    fn pump_until<F: FnMut(&RawXdgState) -> bool>(
+        &mut self,
+        mut pred: F,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if pred(&self.state) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout waiting for {what}"));
+            }
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 5_000_000,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+
+    fn ack_serial(&mut self, serial: u32) -> Result<(), String> {
+        self.xdg_surface.ack_configure(serial);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn commit_solid(&mut self, color: [u8; 4]) -> Result<(), String> {
+        let pixels = solid_pixels(color, WM_W, WM_H);
+        let size = pixels.len();
+        let fd = rustix::fs::memfd_create(
+            "pikes-raw-xdg-shm",
+            rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|e| format!("memfd: {e}"))?;
+        rustix::fs::ftruncate(&fd, size as u64).map_err(|e| format!("ftruncate: {e}"))?;
+        let file = File::from(fd);
+        file.write_all_at(&pixels, 0)
+            .map_err(|e| format!("write pixels: {e}"))?;
+        let pool = self
+            .shm
+            .create_pool(file.as_fd(), size as i32, &self.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            WM_W as i32,
+            WM_H as i32,
+            (WM_W * 4) as i32,
+            wl_shm::Format::Xrgb8888,
+            &self.qh,
+            (),
+        );
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage(0, 0, WM_W as i32, WM_H as i32);
+        let _callback = self.surface.frame(&self.qh, ());
+        self.surface.commit();
+        self.buffers.push((file, pool, buffer));
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn wait_protocol_error(&mut self, timeout: Duration) -> Option<(u32, String)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(err) = self.conn.protocol_error() {
+                return Some((err.code, err.object_interface.clone()));
+            }
+            let _ = self.queue.dispatch_pending(&mut self.state);
+            if let Some(err) = self.conn.protocol_error() {
+                return Some((err.code, err.object_interface.clone()));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(
+                fd,
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 5_000_000,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
+    }
+}
+
+const WM_RAW_COLOR: [u8; 4] = [0x33, 0x44, 0x55, 0xFF];
+
+struct WmMixed {
+    sess: SessionProc,
+    model: WmTestModel,
+    a: WmFixtureClient,
+    b: WmFixtureClient,
+    c: WmFixtureClient,
+    temp: Option<WmFixtureClient>,
+    counts: Counts,
+    wm: WmCounts,
+    pos: WmOutputPos,
+    current_epoch: u64,
+    current_pid: u32,
+    conn_ids: String,
+    arena: bool,
+    arena_free_initial: u64,
+    baseline: BTreeMap<String, String>,
+}
+
+impl WmMixed {
+    fn new(transport: &str) -> Self {
+        let arena = transport == "arena";
+        let sess = SessionProc::launch_wm_with_transport_and_timing(2000, 3000, transport);
+        wait_running_epoch(&sess, 1, "wm mixed initial running");
+        let baseline = sess.status();
+        let mut counts = Counts::default();
+        let mut wm = WmCounts::default();
+        let colors = vec![
+            wm_fresh_color([0x14, 0x24, 0x34, 0xFF], None),
+            wm_fresh_color([0x44, 0x54, 0x64, 0xFF], None),
+            wm_fresh_color([0x74, 0x84, 0x94, 0xFF], None),
+            wm_fresh_color([0xA4, 0xB4, 0xC4, 0xFF], None),
+        ];
+        let mut model = WmTestModel::new(colors);
+        let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("wm mixed a");
+        let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("wm mixed b");
+        let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("wm mixed c");
+        counts.accepted_connections += 3;
+        model.map(0);
+        wm_visible_commit(
+            &sess,
+            &mut a,
+            model.colors[0],
+            &mut counts,
+            "wm mixed a map",
+        );
+        let st = wait_wm_layout(&sess, &model, "wm mixed a layout");
+        wm_capture_keys(&mut model, &st);
+        model.map(1);
+        wm_visible_commit(
+            &sess,
+            &mut b,
+            model.colors[1],
+            &mut counts,
+            "wm mixed b map",
+        );
+        let st = wait_wm_layout(&sess, &model, "wm mixed b layout");
+        wm_capture_keys(&mut model, &st);
+        a.wait_toplevel_configure(160, 240, false, T)
+            .expect("wm mixed a tiled configure");
+        b.wait_toplevel_configure(160, 240, true, T)
+            .expect("wm mixed b tiled configure");
+        wm.configure_cases += 2;
+        wm_switch_workspace(&sess, 1, &mut counts);
+        model.switch(1);
+        wm.workspace_switches += 1;
+        let _ = wait_wm_layout(&sess, &model, "wm mixed ws2 empty");
+        model.map(2);
+        wm_visible_commit(
+            &sess,
+            &mut c,
+            model.colors[2],
+            &mut counts,
+            "wm mixed c map",
+        );
+        let st = wait_wm_layout(&sess, &model, "wm mixed ws2 layout");
+        wm_capture_keys(&mut model, &st);
+        c.wait_toplevel_configure(320, 240, true, T)
+            .expect("wm mixed c full configure");
+        wm.configure_cases += 1;
+        wm_switch_workspace(&sess, 0, &mut counts);
+        model.switch(0);
+        wm.workspace_switches += 1;
+        let _ = wait_wm_layout(&sess, &model, "wm mixed back ws1");
+        let mut pos = WmOutputPos::default();
+        let expected = model.expected();
+        let initial = wm_verify_output(
+            &sess,
+            Some(1),
+            &expected,
+            &mut pos,
+            &mut counts,
+            &mut wm,
+            "wm mixed initial output",
+        );
+        let quiet = wait_wm_quiet(&sess, "wm mixed initial quiet");
+        let conn_ids = field(&quiet, "active_connection_ids").to_string();
+        assert_eq!(initial.epoch, 1);
+        assert_wm_quiet(
+            &model,
+            &quiet,
+            &counts,
+            3,
+            &conn_ids,
+            3,
+            &mut wm,
+            "wm mixed initial",
+        );
+        let arena_free_initial = field_u64(&quiet, "arena_free_bytes");
+        if arena {
+            let arena_bytes = field_u64(&quiet, "arena_bytes");
+            assert_eq!(arena_free_initial, arena_bytes - 3 * ARENA_SLOT_BYTES);
+        }
+        for (client, id) in [(&a, 0usize), (&b, 1), (&c, 2)] {
+            client
+                .overwrite_backing(wm_junk_color(model.colors[id]), WM_W, WM_H)
+                .expect("wm mixed initial overwrite");
+        }
+        counts.overwrites += 3;
+        let current_epoch = 1u64;
+        let current_pid = field_u64(&quiet, "worker_pid") as u32;
+        Self {
+            sess,
+            model,
+            a,
+            b,
+            c,
+            temp: None,
+            counts,
+            wm,
+            pos,
+            current_epoch,
+            current_pid,
+            conn_ids,
+            arena,
+            arena_free_initial,
+            baseline,
+        }
+    }
+
+    fn verify(&mut self, epoch: Option<u64>, expected: &[u8], what: &str) -> OutputHeader {
+        wm_verify_output(
+            &self.sess,
+            epoch,
+            expected,
+            &mut self.pos,
+            &mut self.counts,
+            &mut self.wm,
+            what,
+        )
+    }
+
+    fn layout(&self, what: &str) -> BTreeMap<String, String> {
+        wait_wm_layout(&self.sess, &self.model, what)
+    }
+
+    fn commit_visible(&mut self, id: usize, color: [u8; 4], what: &str) {
+        match id {
+            0 => {
+                wm_visible_commit(&self.sess, &mut self.a, color, &mut self.counts, what);
+            }
+            1 => {
+                wm_visible_commit(&self.sess, &mut self.b, color, &mut self.counts, what);
+            }
+            2 => {
+                wm_visible_commit(&self.sess, &mut self.c, color, &mut self.counts, what);
+            }
+            3 => {
+                let temp = self.temp.as_mut().expect("wm mixed temp client");
+                wm_visible_commit(&self.sess, temp, color, &mut self.counts, what);
+            }
+            other => panic!("unexpected mixed client id {other}"),
+        }
+        self.model.colors[id] = color;
+        let expected = self.model.expected();
+        self.verify(Some(self.current_epoch), &expected, what);
+        match id {
+            0 => self.a.overwrite_backing(wm_junk_color(color), WM_W, WM_H),
+            1 => self.b.overwrite_backing(wm_junk_color(color), WM_W, WM_H),
+            2 => self.c.overwrite_backing(wm_junk_color(color), WM_W, WM_H),
+            3 => self
+                .temp
+                .as_ref()
+                .expect("wm mixed temp")
+                .overwrite_backing(wm_junk_color(color), WM_W, WM_H),
+            _ => unreachable!(),
+        }
+        .unwrap_or_else(|e| panic!("{what}: overwrite visible backing: {e}"));
+        self.counts.overwrites += 1;
+        let st = wait_wm_quiet(&self.sess, what);
+        assert_wm_layout(&self.model, &st, what);
+    }
+
+    fn hidden_c(&mut self, color: [u8; 4], quiet: bool, what: &str) {
+        let pos = self.pos;
+        wm_hidden_commit(
+            &self.sess,
+            &mut self.c,
+            &mut self.model,
+            2,
+            color,
+            pos,
+            &mut self.counts,
+            &mut self.wm,
+            quiet,
+            what,
+        );
+    }
+
+    fn switch(&mut self, ws: usize, verify_output: bool, what: &str) -> BTreeMap<String, String> {
+        wm_switch_workspace(&self.sess, ws, &mut self.counts);
+        self.model.switch(ws);
+        self.wm.workspace_switches += 1;
+        let st = self.layout(what);
+        if verify_output {
+            let expected = self.model.expected();
+            self.verify(Some(self.current_epoch), &expected, what);
+        }
+        st
+    }
+
+    fn create_temp_visible(&mut self, color: [u8; 4], what: &str) {
+        let mut temp = WmFixtureClient::connect(&self.sess.socket_path, true)
+            .unwrap_or_else(|e| panic!("{what}: temp connect: {e}"));
+        self.counts.accepted_connections += 1;
+        self.model.map(3);
+        wm_visible_commit(&self.sess, &mut temp, color, &mut self.counts, what);
+        self.model.colors[3] = color;
+        let st = wait_wm_layout(&self.sess, &self.model, what);
+        wm_capture_keys(&mut self.model, &st);
+        temp.overwrite_backing(wm_junk_color(color), WM_W, WM_H)
+            .unwrap_or_else(|e| panic!("{what}: temp overwrite: {e}"));
+        self.counts.overwrites += 1;
+        let expected = self.model.expected();
+        self.verify(Some(self.current_epoch), &expected, what);
+        let quiet = wait_wm_quiet(&self.sess, what);
+        assert_wm_layout(&self.model, &quiet, what);
+        self.temp = Some(temp);
+    }
+
+    fn raw_invalid(&mut self, kind: u8, strategy: u8, what: &str) {
+        let before = wait_wm_quiet(&self.sess, &format!("{what} pre"));
+        let before_seq = self.sess.read_output().expect("raw pre output").0;
+        assert_eq!(before_seq.seq, self.pos.seq);
+        assert_eq!(before_seq.epoch, self.pos.epoch);
+        let mut raw = RawXdgClient::connect(&self.sess.socket_path)
+            .unwrap_or_else(|e| panic!("{what}: raw connect: {e}"));
+        self.counts.accepted_connections += 1;
+        if kind == 0 {
+            raw.commit_solid(WM_RAW_COLOR)
+                .unwrap_or_else(|e| panic!("{what}: raw commit: {e}"));
+            let error = raw
+                .wait_protocol_error(T)
+                .unwrap_or_else(|| panic!("{what}: missing unconfigured_buffer error"));
+            assert_eq!(error.0, 3, "{what}: unconfigured_buffer code");
+            assert_eq!(
+                error.1, "xdg_surface",
+                "{what}: unconfigured_buffer interface"
+            );
+        } else {
+            let serial = raw.initial_serial();
+            match strategy % 3 {
+                0 => raw.ack_serial(0).expect("raw ack 0 request"),
+                1 => raw
+                    .ack_serial(serial.wrapping_add(1000))
+                    .expect("raw never-sent ack request"),
+                _ => {
+                    raw.ack_serial(serial).expect("raw valid ack request");
+                    raw.ack_serial(serial).expect("raw duplicate ack request");
+                }
+            }
+            let error = raw
+                .wait_protocol_error(T)
+                .unwrap_or_else(|| panic!("{what}: missing invalid_serial error"));
+            assert_eq!(error.0, 4, "{what}: invalid_serial code");
+            assert_eq!(error.1, "xdg_surface", "{what}: invalid_serial interface");
+        }
+        self.wm.configure_invalid_cases += 1;
+        drop(raw);
+        let disc = fast_wait_status(&self.sess, what, T, |s| {
+            field_u64(s, "active_connections") == 3
+                && field(s, "active_connection_ids") == self.conn_ids
+                && field_u64(s, "accepted_connections") == self.counts.accepted_connections
+        });
+        let after = wait_wm_quiet(&self.sess, &format!("{what} post"));
+        assert_eq!(
+            field_u64(&after, "commits"),
+            field_u64(&before, "commits"),
+            "{what}: invalid raw client changed commits"
+        );
+        assert_eq!(
+            field_u64(&after, "snapshots"),
+            field_u64(&before, "snapshots"),
+            "{what}: invalid raw client changed snapshots"
+        );
+        assert_eq!(
+            field(&after, "scene_generation"),
+            field(&before, "scene_generation"),
+            "{what}: invalid raw client changed generation"
+        );
+        assert_eq!(field_u64(&disc, "active_connections"), 3);
+        assert_wm_layout(&self.model, &after, what);
+        let after_out = self.sess.read_output().expect("raw post output");
+        assert_eq!(after_out.0.seq, self.pos.seq);
+        assert_eq!(after_out.0.epoch, self.pos.epoch);
+    }
+
+    fn wait_retile_configure(&mut self, what: &str) {
+        let focus_id = self.model.focus[0].expect("wm mixed ws1 focus after retile");
+        let (active, inactive) = match focus_id {
+            0 => (&mut self.a, &mut self.b),
+            1 => (&mut self.b, &mut self.a),
+            other => panic!("{what}: unexpected retiled focus id {other}"),
+        };
+        active
+            .wait_toplevel_configure(160, 240, true, T)
+            .unwrap_or_else(|e| panic!("{what}: focused retile configure: {e}"));
+        inactive
+            .wait_toplevel_configure(160, 240, false, T)
+            .unwrap_or_else(|e| panic!("{what}: unfocused retile configure: {e}"));
+        self.wm.configure_cases += 2;
+    }
+
+    fn kill_idle_restore(&mut self, what: &str) -> (Instant, BTreeMap<String, String>) {
+        self.counts.spawns += 1;
+        self.counts.restarts += 1;
+        let t0 = Instant::now();
+        kill_pid(self.current_pid);
+        let next_epoch = self.current_epoch + 1;
+        let st = wait_running_epoch(&self.sess, next_epoch, what);
+        let expected = self.model.expected();
+        let header = self.verify(Some(next_epoch), &expected, what);
+        let worker_pid = field_u64(&st, "worker_pid") as u32;
+        assert_ne!(worker_pid, self.current_pid, "{what}: worker pid unchanged");
+        assert_eq!(header.pid, worker_pid, "{what}: recovered pid");
+        self.current_epoch = next_epoch;
+        self.current_pid = worker_pid;
+        let quiet = wait_wm_quiet(&self.sess, what);
+        (t0, quiet)
+    }
+
+    fn end_iteration(
+        &mut self,
+        ordinal: u64,
+        verified_ms: u64,
+        court: &mut CourtStats,
+        trend: &mut TrendCollector,
+        what: &str,
+    ) {
+        let quiet = wait_wm_quiet(&self.sess, what);
+        assert_wm_quiet(
+            &self.model,
+            &quiet,
+            &self.counts,
+            3,
+            &self.conn_ids,
+            3,
+            &mut self.wm,
+            what,
+        );
+        if self.arena {
+            assert_eq!(
+                field_u64(&quiet, "arena_free_bytes"),
+                self.arena_free_initial,
+                "{what}: arena free drifted"
+            );
+            assert_eq!(
+                field_u64(&quiet, "arena_retiring_slots"),
+                0,
+                "{what}: arena retiring slots"
+            );
+        }
+        let focused_id = self.model.focus[0].expect("wm mixed ws1 focus");
+        match focused_id {
+            0 => wm_check_input_routing(
+                &self.sess,
+                &mut self.a,
+                &mut [&mut self.b, &mut self.c],
+                what,
+            ),
+            1 => wm_check_input_routing(
+                &self.sess,
+                &mut self.b,
+                &mut [&mut self.a, &mut self.c],
+                what,
+            ),
+            other => panic!("{what}: unexpected focused id {other}"),
+        }
+        court.observe_status(&quiet, self.arena);
+        court.record_recovery(
+            field_u64(&quiet, "last_detect_us"),
+            field_u64(&quiet, "last_recover_us"),
+            verified_ms,
+        );
+        trend.maybe_sample(ordinal, &self.sess);
+    }
+}
+
+impl WmMixed {
+    #[allow(clippy::type_complexity)]
+    fn pause_restore(
+        &mut self,
+        what: &str,
+    ) -> (
+        Instant,
+        u64,
+        u32,
+        PathBuf,
+        BTreeMap<String, String>,
+        OutputHeader,
+    ) {
+        self.sess.arm_fault("restore_pause");
+        self.counts.spawns += 1;
+        self.counts.restarts += 1;
+        let t0 = Instant::now();
+        kill_pid(self.current_pid);
+        let next_epoch = self.current_epoch + 1;
+        let marker = wait_marker_for_epoch(&self.sess, next_epoch, what);
+        let paused = fast_wait_status(&self.sess, what, T, |s| {
+            field_u64(s, "epoch") == next_epoch
+                && field(s, "phase") == "recovering"
+                && field(s, "restoring") == "1"
+                && field_u64(s, "worker_pid") > 0
+        });
+        let paused_pid = field_u64(&paused, "worker_pid") as u32;
+        assert_ne!(paused_pid, self.current_pid, "{what}: paused pid");
+        let expected = self.model.expected();
+        let paused_hdr = self.verify(Some(next_epoch), &expected, what);
+        assert_eq!(paused_hdr.pid, paused_pid, "{what}: paused output pid");
+        (t0, next_epoch, paused_pid, marker, paused, paused_hdr)
+    }
+}
+
+fn run_wm_mixed_session(
+    indices: &[u64],
+    transport: &str,
+    deadline: &Deadline,
+    court: &mut CourtStats,
+) {
+    if indices.is_empty() || deadline.expired() {
+        return;
+    }
+    let mut m = WmMixed::new(transport);
+    let mut trend = TrendCollector::new(indices.len() as u64);
+    for (ordinal, global_index) in indices.iter().enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_wm(WmCourt::MixedAdversarial, *global_index));
+        let kind = (rng.next() % 9) as u8;
+        let what = format!("wm mixed kind {kind} iter {global_index}");
+        match kind {
+            0 => {
+                // Hidden animation interleaved with an idle kill, then hidden
+                // retained contents shown on switch-back.
+                let pre = wait_wm_quiet(&m.sess, &format!("{what} pre"));
+                let gen0 = field_u64(&pre, "scene_generation");
+                let c1 = wm_seeded_color(rng.next(), Some(m.model.colors[2]));
+                m.hidden_c(c1, true, &format!("{what} hidden 1"));
+                let c2 = wm_seeded_color(rng.next(), Some(m.model.colors[2]));
+                m.hidden_c(c2, true, &format!("{what} hidden 2"));
+                assert_eq!(
+                    field_u64(&m.sess.status(), "scene_generation"),
+                    gen0,
+                    "{what}: hidden animation bumped generation"
+                );
+                let (t0, quiet) = m.kill_idle_restore(&format!("{what} recovery"));
+                assert_eq!(
+                    field_u64(&quiet, "scene_generation"),
+                    gen0,
+                    "{what}: recovery bumped generation"
+                );
+                assert_wm_layout(&m.model, &quiet, &what);
+                let _ = m.switch(1, true, &format!("{what} switch ws2"));
+                let st2 = wait_wm_quiet(&m.sess, &format!("{what} ws2 quiet"));
+                assert_eq!(field_u64(&st2, "scene_generation"), gen0 + 1);
+                assert_wm_layout(&m.model, &st2, &what);
+                let _ = m.switch(0, true, &format!("{what} switch ws1"));
+                let st3 = wait_wm_quiet(&m.sess, &format!("{what} ws1 quiet"));
+                assert_eq!(field_u64(&st3, "scene_generation"), gen0 + 2);
+                assert_wm_layout(&m.model, &st3, &what);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            1 => {
+                // One workspace switch during paused Hello restoration.
+                let (t0, next_epoch, _paused_pid, marker, paused, paused_hdr) =
+                    m.pause_restore(&format!("{what} paused"));
+                let gen_paused = field_u64(&paused, "scene_generation");
+                let st = m.switch(1, false, &format!("{what} switch during restore"));
+                assert_eq!(field(&st, "restoring"), "1");
+                assert_eq!(field(&st, "scene_pending"), "1");
+                assert_eq!(field(&st, "pending_scene_callbacks"), "0");
+                assert_eq!(field(&st, "wm_tx_pending"), "0");
+                assert_eq!(field_u64(&st, "scene_generation"), gen_paused + 1);
+                assert_wm_layout(&m.model, &st, &what);
+                assert_eq!(
+                    m.sess.read_output().expect("wm mixed output").0.seq,
+                    paused_hdr.seq
+                );
+                release_marker(&marker);
+                let expected = m.model.expected();
+                let final_hdr = m.verify(Some(next_epoch), &expected, &format!("{what} final"));
+                assert_eq!(final_hdr.seq, paused_hdr.seq + 1);
+                let st_run = wait_running_epoch(&m.sess, next_epoch, &what);
+                let worker_pid = field_u64(&st_run, "worker_pid") as u32;
+                assert_ne!(worker_pid, m.current_pid, "{what}: pid unchanged");
+                m.current_epoch = next_epoch;
+                m.current_pid = worker_pid;
+                assert_eq!(final_hdr.pid, worker_pid);
+                let quiet = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen_paused + 1);
+                assert_wm_layout(&m.model, &quiet, &what);
+                let _ = m.switch(0, true, &format!("{what} back ws1"));
+                let back = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&back, "scene_generation"), gen_paused + 2);
+                assert_wm_layout(&m.model, &back, &what);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            2 => {
+                // Repeated alternating switches during restoration coalesce to
+                // one final atomic scene frame.
+                let (t0, next_epoch, _paused_pid, marker, paused, paused_hdr) =
+                    m.pause_restore(&format!("{what} paused"));
+                let gen_paused = field_u64(&paused, "scene_generation");
+                let coalesced_paused = field_u64(&paused, "scene_coalesced");
+                for (i, ws) in [1usize, 0, 1, 0, 1].into_iter().enumerate() {
+                    let step = (i + 1) as u64;
+                    let st = m.switch(ws, false, &format!("{what} switch {step}"));
+                    assert_eq!(field(&st, "restoring"), "1");
+                    assert_eq!(field(&st, "scene_pending"), "1");
+                    assert_eq!(field(&st, "pending_scene_callbacks"), "0");
+                    assert_eq!(field(&st, "wm_tx_pending"), "0");
+                    assert_eq!(field_u64(&st, "scene_generation"), gen_paused + step);
+                    assert_wm_layout(&m.model, &st, &what);
+                    assert_eq!(
+                        m.sess.read_output().expect("wm mixed output").0.seq,
+                        paused_hdr.seq
+                    );
+                }
+                let st_after = m.sess.status();
+                assert_eq!(
+                    field_u64(&st_after, "scene_coalesced"),
+                    coalesced_paused + 4,
+                    "{what}: repeated restoration switches did not coalesce"
+                );
+                release_marker(&marker);
+                let expected = m.model.expected();
+                let final_hdr = m.verify(Some(next_epoch), &expected, &format!("{what} final"));
+                assert_eq!(final_hdr.seq, paused_hdr.seq + 1);
+                let st_run = wait_running_epoch(&m.sess, next_epoch, &what);
+                let worker_pid = field_u64(&st_run, "worker_pid") as u32;
+                assert_ne!(worker_pid, m.current_pid, "{what}: pid unchanged");
+                m.current_epoch = next_epoch;
+                m.current_pid = worker_pid;
+                assert_eq!(final_hdr.pid, worker_pid);
+                let quiet = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen_paused + 5);
+                assert_wm_layout(&m.model, &quiet, &what);
+                let _ = m.switch(0, true, &format!("{what} back ws1"));
+                let back = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&back, "scene_generation"), gen_paused + 6);
+                assert_wm_layout(&m.model, &back, &what);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            3 => {
+                // Live visible update + swap + focus change, then idle kill.
+                let focus_id = m.model.focus[0].expect("wm mixed focus");
+                let color = wm_seeded_color(rng.next(), Some(m.model.colors[focus_id]));
+                m.commit_visible(focus_id, color, &format!("{what} live update"));
+                let pre = wait_wm_quiet(&m.sess, &what);
+                let gen0 = field_u64(&pre, "scene_generation");
+                let swap_next = (rng.next() & 1) == 0;
+                wm_swap(&m.sess, swap_next, &mut m.counts);
+                m.model.swap_step(swap_next);
+                m.wm.swap_commands += 1;
+                let _ = m.layout(&format!("{what} swap layout"));
+                let expected = m.model.expected();
+                m.verify(
+                    Some(m.current_epoch),
+                    &expected,
+                    &format!("{what} swap output"),
+                );
+                let st_swap = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&st_swap, "scene_generation"), gen0 + 1);
+                assert_wm_layout(&m.model, &st_swap, &what);
+                let old_focus = m.model.focus[0].expect("wm mixed old focus");
+                let focus_next = (rng.next() & 1) == 0;
+                wm_focus(&m.sess, focus_next, &mut m.counts);
+                m.model.focus_step(focus_next);
+                m.wm.focus_commands += 1;
+                let st_focus = wait_wm_layout(&m.sess, &m.model, &format!("{what} focus"));
+                let new_focus = m.model.focus[0].expect("wm mixed new focus");
+                assert_ne!(new_focus, old_focus, "{what}: focus did not change");
+                match new_focus {
+                    0 => {
+                        m.a.wait_toplevel_configure(160, 240, true, T)
+                            .expect("wm mixed a active configure")
+                    }
+                    1 => {
+                        m.b.wait_toplevel_configure(160, 240, true, T)
+                            .expect("wm mixed b active configure")
+                    }
+                    _ => panic!("{what}: bad focus id"),
+                }
+                match old_focus {
+                    0 => {
+                        m.a.wait_toplevel_configure(160, 240, false, T)
+                            .expect("wm mixed a inactive configure")
+                    }
+                    1 => {
+                        m.b.wait_toplevel_configure(160, 240, false, T)
+                            .expect("wm mixed b inactive configure")
+                    }
+                    _ => panic!("{what}: bad old focus id"),
+                }
+                m.wm.configure_cases += 2;
+                assert_eq!(
+                    field_u64(&st_focus, "scene_generation"),
+                    gen0 + 1,
+                    "{what}: focus change bumped generation"
+                );
+                let out = m.sess.read_output().expect("wm mixed focus output");
+                assert_eq!(out.0.seq, m.pos.seq);
+                assert_eq!(out.0.epoch, m.pos.epoch);
+                let (t0, quiet) = m.kill_idle_restore(&format!("{what} recovery"));
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen0 + 1);
+                assert_wm_layout(&m.model, &quiet, &what);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            4 => {
+                // Destroy a visible third window during paused restoration: the
+                // removal and re-tile coalesce into one pending scene.
+                let temp_color = wm_seeded_color(rng.next(), Some(m.model.colors[3]));
+                m.create_temp_visible(temp_color, &format!("{what} temp map"));
+                let (t0, next_epoch, _paused_pid, marker, paused, paused_hdr) =
+                    m.pause_restore(&format!("{what} paused"));
+                let gen_paused = field_u64(&paused, "scene_generation");
+                let mut temp = m.temp.take().expect("{what}: temp client");
+                temp.destroy_surface()
+                    .unwrap_or_else(|e| panic!("{what}: destroy temp surface: {e}"));
+                m.model.remove(3);
+                let st = m.layout(&format!("{what} destroy layout"));
+                assert_eq!(field(&st, "restoring"), "1");
+                assert_eq!(field(&st, "scene_pending"), "1");
+                assert_eq!(field(&st, "pending_scene_callbacks"), "0");
+                assert_eq!(field(&st, "wm_tx_pending"), "0");
+                assert_eq!(field_u64(&st, "wm_windows"), 3);
+                assert_eq!(field_u64(&st, "workspace"), 1);
+                assert_eq!(field_u64(&st, "active_connections"), 4);
+                assert_eq!(field_u64(&st, "scene_generation"), gen_paused + 1);
+                assert_wm_layout(&m.model, &st, &what);
+                m.wait_retile_configure(&what);
+                assert_eq!(
+                    m.sess.read_output().expect("wm mixed output").0.seq,
+                    paused_hdr.seq
+                );
+                release_marker(&marker);
+                let expected = m.model.expected();
+                let final_hdr = m.verify(Some(next_epoch), &expected, &format!("{what} final"));
+                assert_eq!(final_hdr.seq, paused_hdr.seq + 1);
+                let st_run = wait_running_epoch(&m.sess, next_epoch, &what);
+                let worker_pid = field_u64(&st_run, "worker_pid") as u32;
+                assert_ne!(worker_pid, m.current_pid, "{what}: pid unchanged");
+                m.current_epoch = next_epoch;
+                m.current_pid = worker_pid;
+                assert_eq!(final_hdr.pid, worker_pid);
+                drop(temp);
+                let _ = fast_wait_status(&m.sess, &what, T, |s| {
+                    field_u64(s, "active_connections") == 3
+                        && field(s, "active_connection_ids") == m.conn_ids
+                        && field_u64(s, "accepted_connections") == m.counts.accepted_connections
+                });
+                let quiet = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen_paused + 1);
+                assert_wm_layout(&m.model, &quiet, &what);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            5 => {
+                // Disconnect a visible third window during paused restoration.
+                let temp_color = wm_seeded_color(rng.next(), Some(m.model.colors[3]));
+                m.create_temp_visible(temp_color, &format!("{what} temp map"));
+                let (t0, next_epoch, _paused_pid, marker, paused, paused_hdr) =
+                    m.pause_restore(&format!("{what} paused"));
+                let gen_paused = field_u64(&paused, "scene_generation");
+                let temp = m.temp.take().expect("{what}: temp client");
+                drop(temp);
+                m.model.remove(3);
+                let st = fast_wait_status(&m.sess, &what, T, |s| {
+                    field_u64(s, "active_connections") == 3
+                        && field_u64(s, "wm_windows") == 3
+                        && field(s, "restoring") == "1"
+                        && field(s, "scene_pending") == "1"
+                });
+                assert_eq!(field(&st, "pending_scene_callbacks"), "0");
+                assert_eq!(field(&st, "wm_tx_pending"), "0");
+                assert_eq!(field_u64(&st, "workspace"), 1);
+                assert_eq!(field(&st, "active_connection_ids"), m.conn_ids.as_str());
+                assert_eq!(
+                    field_u64(&st, "accepted_connections"),
+                    m.counts.accepted_connections
+                );
+                assert_eq!(field_u64(&st, "scene_generation"), gen_paused + 1);
+                assert_wm_layout(&m.model, &st, &what);
+                m.wait_retile_configure(&what);
+                assert_eq!(
+                    m.sess.read_output().expect("wm mixed output").0.seq,
+                    paused_hdr.seq
+                );
+                release_marker(&marker);
+                let expected = m.model.expected();
+                let final_hdr = m.verify(Some(next_epoch), &expected, &format!("{what} final"));
+                assert_eq!(final_hdr.seq, paused_hdr.seq + 1);
+                let st_run = wait_running_epoch(&m.sess, next_epoch, &what);
+                let worker_pid = field_u64(&st_run, "worker_pid") as u32;
+                assert_ne!(worker_pid, m.current_pid, "{what}: pid unchanged");
+                m.current_epoch = next_epoch;
+                m.current_pid = worker_pid;
+                assert_eq!(final_hdr.pid, worker_pid);
+                let quiet = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen_paused + 1);
+                assert_wm_layout(&m.model, &quiet, &what);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            6 => {
+                // Invalid configure/ack: unconfigured buffer commit (code 3).
+                let pre = wait_wm_quiet(&m.sess, &format!("{what} pre"));
+                let gen0 = field_u64(&pre, "scene_generation");
+                m.raw_invalid(0, 0, &format!("{what} raw"));
+                assert_wm_layout(&m.model, &m.sess.status(), &what);
+                let (t0, quiet) = m.kill_idle_restore(&format!("{what} recovery"));
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen0);
+                assert_wm_layout(&m.model, &quiet, &what);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            7 => {
+                // Invalid configure/ack serial (zero/never-sent/duplicate, code 4).
+                let pre = wait_wm_quiet(&m.sess, &format!("{what} pre"));
+                let gen0 = field_u64(&pre, "scene_generation");
+                let strategy = (rng.next() % 3) as u8;
+                m.raw_invalid(1, strategy, &format!("{what} raw"));
+                assert_wm_layout(&m.model, &m.sess.status(), &what);
+                let (t0, quiet) = m.kill_idle_restore(&format!("{what} recovery"));
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen0);
+                assert_wm_layout(&m.model, &quiet, &what);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            8 => {
+                // Kill the paused worker while a workspace switch is pending in
+                // the restoration scene transaction; replacement restores it.
+                let (t0, next_epoch, _paused_pid, marker, paused, paused_hdr) =
+                    m.pause_restore(&format!("{what} paused"));
+                let gen_paused = field_u64(&paused, "scene_generation");
+                let st = m.switch(1, false, &format!("{what} switch during restore"));
+                assert_eq!(field(&st, "restoring"), "1");
+                assert_eq!(field(&st, "scene_pending"), "1");
+                assert_eq!(field(&st, "pending_scene_callbacks"), "0");
+                assert_eq!(field(&st, "wm_tx_pending"), "0");
+                assert_eq!(field_u64(&st, "scene_generation"), gen_paused + 1);
+                assert_wm_layout(&m.model, &st, &what);
+                assert_eq!(
+                    m.sess.read_output().expect("wm mixed output").0.seq,
+                    paused_hdr.seq
+                );
+                let paused_pid = field_u64(&paused, "worker_pid") as u32;
+                m.wm.pending_window_kills += 1;
+                m.counts.spawns += 1;
+                m.counts.restarts += 1;
+                let before_kill = m.sess.status();
+                assert_eq!(field_u64(&before_kill, "epoch"), next_epoch);
+                assert_eq!(field(&before_kill, "restoring"), "1");
+                assert_eq!(field(&before_kill, "scene_pending"), "1");
+                assert_eq!(field_u64(&before_kill, "worker_pid"), u64::from(paused_pid));
+                kill_pid(paused_pid);
+                let final_epoch = next_epoch + 1;
+                let st_run = wait_running_epoch(&m.sess, final_epoch, &what);
+                let final_pid = field_u64(&st_run, "worker_pid") as u32;
+                assert_ne!(final_pid, paused_pid, "{what}: paused pid unchanged");
+                assert_ne!(final_pid, m.current_pid, "{what}: old pid unchanged");
+                let expected = m.model.expected();
+                let final_hdr = m.verify(Some(final_epoch), &expected, &format!("{what} final"));
+                assert_eq!(final_hdr.pid, final_pid);
+                m.current_epoch = final_epoch;
+                m.current_pid = final_pid;
+                let quiet = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen_paused + 1);
+                assert_wm_layout(&m.model, &quiet, &what);
+                assert_wm_quiet(
+                    &m.model,
+                    &quiet,
+                    &m.counts,
+                    3,
+                    &m.conn_ids,
+                    3,
+                    &mut m.wm,
+                    &what,
+                );
+                let _ = m.switch(0, true, &format!("{what} back ws1"));
+                let back = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&back, "scene_generation"), gen_paused + 2);
+                assert_wm_layout(&m.model, &back, &what);
+                let _ = marker;
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    let final_status = wait_wm_quiet(&m.sess, "wm mixed final quiet");
+    let WmMixed {
+        mut sess,
+        baseline,
+        counts,
+        wm,
+        ..
+    } = m;
+    finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        &format!("wm_mixed_{transport}"),
+    );
+    court.wm.merge(&wm);
+    sess.quit();
+}
+
+fn run_wm_mixed_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let copy: Vec<u64> = range.clone().filter(|idx| idx % 2 == 0).collect();
+    let arena: Vec<u64> = range.clone().filter(|idx| idx % 2 == 1).collect();
+    if !copy.is_empty() && !deadline.expired() {
+        run_wm_mixed_session(&copy, "copy", deadline, court);
+    }
+    if !arena.is_empty() && !deadline.expired() {
+        run_wm_mixed_session(&arena, "arena", deadline, court);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Reporting and receipts.
 // ---------------------------------------------------------------------------
 
@@ -3059,6 +6933,26 @@ fn print_court(c: &CourtStats) {
         c.arena_reuses,
         c.arena_allocations
     );
+    println!(
+        "faults-extended: court={} wm_workspace_switches={} wm_focus_commands={} wm_swap_commands={} wm_pending_window_kills={} wm_hidden_commits={} wm_hidden_isolated_checks={} wm_configure_cases={} wm_configure_invalid_cases={} wm_mixed_frame_checks={} wm_layout_checks={} wm_tx_accepted_observed={} wm_tx_deferred_observed={} wm_tx_coalesced_observed={} wm_hidden_commits_observed={} wm_commands_observed={} wm_coalesced_scene_observed={}",
+        c.name,
+        c.wm.workspace_switches,
+        c.wm.focus_commands,
+        c.wm.swap_commands,
+        c.wm.pending_window_kills,
+        c.wm.hidden_commits,
+        c.wm.hidden_isolated_checks,
+        c.wm.configure_cases,
+        c.wm.configure_invalid_cases,
+        c.wm.mixed_frame_checks,
+        c.wm.layout_checks,
+        c.wm.tx_accepted_observed,
+        c.wm.tx_deferred_observed,
+        c.wm.tx_coalesced_observed,
+        c.wm.hidden_commits_observed,
+        c.wm.wm_commands_observed,
+        c.wm.coalesced_scene_observed
+    );
 }
 
 fn write_receipt(
@@ -3071,12 +6965,18 @@ fn write_receipt(
     wall: Duration,
 ) -> PathBuf {
     fs::create_dir_all(&cfg.receipt_dir).expect("create receipt directory");
+    let prefix = match cfg.suite {
+        Suite::Headless => "faults-extended".to_string(),
+        Suite::Wm => "faults-extended-wm".to_string(),
+        Suite::All => "faults-extended-all".to_string(),
+    };
     let path = cfg.receipt_dir.join(format!(
-        "faults-extended-shard-{}-of-{}.json",
+        "{prefix}-shard-{}-of-{}.json",
         cfg.shard, cfg.shards
     ));
     let mut out = String::new();
     out.push_str("{\n");
+    out.push_str(&format!("  \"suite\": \"{}\",\n", cfg.suite.name()));
     out.push_str(&format!("  \"status\": \"{status}\",\n"));
     out.push_str(&format!("  \"profile\": \"{}\",\n", cfg.profile));
     out.push_str(&format!("  \"seed_base\": \"{:#x}\",\n", BASE_SEED));
@@ -3207,7 +7107,7 @@ fn write_receipt(
             c.trend.samples
         ));
         out.push_str(&format!(
-            "      \"resources\": {{\"snapshots_max\": {}, \"reader_epoch_max\": {}, \"outbound_peak_max\": {}, \"arena_retiring_max\": {}, \"arena_free_min\": {afree_min}, \"arena_free_max\": {afree_max}, \"arena_quarantine_reclaims\": {}, \"arena_direct_reclaims\": {}, \"arena_reuses\": {}, \"arena_allocations\": {}}}\n",
+            "      \"resources\": {{\"snapshots_max\": {}, \"reader_epoch_max\": {}, \"outbound_peak_max\": {}, \"arena_retiring_max\": {}, \"arena_free_min\": {afree_min}, \"arena_free_max\": {afree_max}, \"arena_quarantine_reclaims\": {}, \"arena_direct_reclaims\": {}, \"arena_reuses\": {}, \"arena_allocations\": {}}},\n",
             c.snapshots_max,
             c.reader_epoch_max,
             c.outbound_peak_max,
@@ -3216,6 +7116,25 @@ fn write_receipt(
             c.arena_direct_reclaims,
             c.arena_reuses,
             c.arena_allocations
+        ));
+        out.push_str(&format!(
+            "      \"wm\": {{\"workspace_switches\": {}, \"focus_commands\": {}, \"swap_commands\": {}, \"pending_window_kills\": {}, \"hidden_commits\": {}, \"hidden_isolated_checks\": {}, \"configure_cases\": {}, \"configure_invalid_cases\": {}, \"mixed_frame_checks\": {}, \"layout_checks\": {}, \"tx_accepted_observed\": {}, \"tx_deferred_observed\": {}, \"tx_coalesced_observed\": {}, \"hidden_commits_observed\": {}, \"wm_commands_observed\": {}, \"coalesced_scene_observed\": {}}}\n",
+            c.wm.workspace_switches,
+            c.wm.focus_commands,
+            c.wm.swap_commands,
+            c.wm.pending_window_kills,
+            c.wm.hidden_commits,
+            c.wm.hidden_isolated_checks,
+            c.wm.configure_cases,
+            c.wm.configure_invalid_cases,
+            c.wm.mixed_frame_checks,
+            c.wm.layout_checks,
+            c.wm.tx_accepted_observed,
+            c.wm.tx_deferred_observed,
+            c.wm.tx_coalesced_observed,
+            c.wm.hidden_commits_observed,
+            c.wm.wm_commands_observed,
+            c.wm.coalesced_scene_observed
         ));
         out.push_str("    }");
         if i + 1 == courts.len() {
@@ -3235,30 +7154,92 @@ fn extended_court_shards() {
     assert_eq!(
         Court::ALL.iter().map(|c| c.total()).sum::<u64>(),
         100_000,
-        "extended court totals must sum to 100,000"
+        "headless extended court totals must sum to 100,000"
+    );
+    assert_eq!(
+        WmCourt::ALL.iter().map(|c| c.total()).sum::<u64>(),
+        100_000,
+        "WM extended court totals must sum to 100,000"
     );
     let cfg = ShardConfig::from_env();
     let deadline = Deadline::new(cfg.max_seconds);
     let started = Instant::now();
-    let mut courts: Vec<CourtStats> = Court::ALL
-        .iter()
-        .map(|court| CourtStats::new(*court, range_len(&cfg.slice(court.total()))))
-        .collect();
-    for (i, court) in Court::ALL.iter().enumerate() {
-        let range = cfg.slice(court.total());
-        let t = Instant::now();
-        if !deadline.expired() {
-            match court {
-                Court::Static => run_static_court(range, &deadline, &mut courts[i]),
-                Court::Continuous => run_continuous_court(range, &deadline, &mut courts[i]),
-                Court::Multi => run_multi_court(range, &deadline, &mut courts[i]),
-                Court::RetiredArena => run_retired_arena_court(range, &deadline, &mut courts[i]),
-                Court::Backpressure => run_backpressure_court(range, &deadline, &mut courts[i]),
-                Court::OutputFault => run_output_fault_court(range, &deadline, &mut courts[i]),
-                Court::Mixed => run_mixed_court(range, &deadline, &mut courts[i]),
+    let mut courts: Vec<CourtStats> = Vec::new();
+    let headless_offset = if cfg.suite.runs_headless() {
+        let off = courts.len();
+        courts.extend(
+            Court::ALL
+                .iter()
+                .map(|court| CourtStats::new(*court, range_len(&cfg.slice(court.total())))),
+        );
+        Some(off)
+    } else {
+        None
+    };
+    let wm_offset = if cfg.suite.runs_wm() {
+        let off = courts.len();
+        courts.extend(
+            WmCourt::ALL
+                .iter()
+                .map(|court| CourtStats::new_wm(*court, range_len(&cfg.slice(court.total())))),
+        );
+        Some(off)
+    } else {
+        None
+    };
+    if let Some(off) = headless_offset {
+        for (i, court) in Court::ALL.iter().enumerate() {
+            let idx = off + i;
+            let range = cfg.slice(court.total());
+            let t = Instant::now();
+            if !deadline.expired() {
+                match court {
+                    Court::Static => run_static_court(range, &deadline, &mut courts[idx]),
+                    Court::Continuous => run_continuous_court(range, &deadline, &mut courts[idx]),
+                    Court::Multi => run_multi_court(range, &deadline, &mut courts[idx]),
+                    Court::RetiredArena => {
+                        run_retired_arena_court(range, &deadline, &mut courts[idx])
+                    }
+                    Court::Backpressure => {
+                        run_backpressure_court(range, &deadline, &mut courts[idx])
+                    }
+                    Court::OutputFault => {
+                        run_output_fault_court(range, &deadline, &mut courts[idx])
+                    }
+                    Court::Mixed => run_mixed_court(range, &deadline, &mut courts[idx]),
+                }
             }
+            courts[idx].wall_ms = t.elapsed().as_millis();
         }
-        courts[i].wall_ms = t.elapsed().as_millis();
+    }
+    if let Some(off) = wm_offset {
+        for (i, court) in WmCourt::ALL.iter().enumerate() {
+            let idx = off + i;
+            let range = cfg.slice(court.total());
+            let t = Instant::now();
+            if !deadline.expired() {
+                match court {
+                    WmCourt::StaticTiled => run_wm_static_court(range, &deadline, &mut courts[idx]),
+                    WmCourt::ContinuousSwitch => {
+                        run_wm_continuous_court(range, &deadline, &mut courts[idx])
+                    }
+                    WmCourt::MultiTiled => run_wm_multi_court(range, &deadline, &mut courts[idx]),
+                    WmCourt::RetiredArenaHidden => {
+                        run_wm_retired_arena_court(range, &deadline, &mut courts[idx])
+                    }
+                    WmCourt::TransactionBackpressure => {
+                        run_wm_backpressure_court(range, &deadline, &mut courts[idx])
+                    }
+                    WmCourt::OutputFaultSwitch => {
+                        run_wm_output_fault_court(range, &deadline, &mut courts[idx])
+                    }
+                    WmCourt::MixedAdversarial => {
+                        run_wm_mixed_court(range, &deadline, &mut courts[idx])
+                    }
+                }
+            }
+            courts[idx].wall_ms = t.elapsed().as_millis();
+        }
     }
     let wall = started.elapsed();
     for c in &courts {
@@ -3279,7 +7260,8 @@ fn extended_court_shards() {
         wall,
     );
     println!(
-        "faults-extended: shard={}/{} status={} expected={} completed={} remaining={} wall_ms={} profile={} receipt={}",
+        "faults-extended: suite={} shard={}/{} status={} expected={} completed={} remaining={} wall_ms={} profile={} receipt={}",
+        cfg.suite.name(),
         cfg.shard,
         cfg.shards,
         status,

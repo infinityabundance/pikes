@@ -2939,3 +2939,109 @@ integration or model is implemented.
   keeper validation of pure pending-writeback worker termination (this
   directive), the still-wedging explicit writeback-disable commit, and the
   unfixed upstream kernel limitation.
+
+## D44 — 100,000-recovery extended court repeated on WM-enabled transactional paths
+
+- **Decision:** Add a second independent 100,000-recovery suite to
+  `tests/faults_extended.rs` selected by `--suite headless|wm|all` /
+  `PIKES_COURT_SUITE` (default `headless` preserves the legacy invocation and
+  receipt name; `wm` writes `faults-extended-wm-shard-<S>-of-<N>.json`;
+  `all` runs both 200,000 for the same shard partition). The WM suite keeps the
+  deterministic contiguous shard partition, per-index `SplitMix64` seeding
+  (court ids 11–17), long-lived real-Wayland-client `--wm` sessions and exact
+  solid-scene oracles, with the same distribution as the headless suite:
+  `wm_static_tiled` 20,000 (arena, two tiled windows, idle worker replacement,
+  unchanged layout/focus/configures/input/generation, overwritten released
+  backing); `wm_continuous_switch` 20,000 (copy, continuous visible updates,
+  `restore_pause` restoration with one workspace switch accepted into the
+  coalesced pending scene, one final frame `seq+1`); `wm_multi_tiled` 20,000
+  (copy, four clients/two workspaces, visible updates, focus/swap shortcuts,
+  hidden-workspace commits asserting no generation/IPC/present/output change);
+  `wm_retired_arena_hidden` 10,000 (arena 6×77,824 B, `before_completion_stale_exit`
+  retired-worker resume/quarantine/reuse, hidden retained snapshot shown on
+  switch-back after overwritten released backing);
+  `wm_transaction_backpressure` 10,000 (arena, `recv_pause` worker + 66
+  pipelined visible commits filling 64 in-flight/pending-callback slots with 2
+  atomic rejections, coalesced pending swap/switch/focus (`deferred+3`,
+  `coalesced+2`), no accepted-state/configure/generation advance while
+  rejected, kill with pending windows, convergence to intended ws2 with 65
+  accepted transactions and exact callbacks/releases);
+  `wm_output_fault_switch` 10,000 (copy, workspace switch + deterministic
+  create/invalidate/publish output refusal/retry with unchanged WM state and
+  exact restored/updated scenes); `wm_mixed_adversarial` 10,000 (copy even /
+  arena odd, nine seeded scenarios: hidden animation + idle kill + switch-back,
+  switch during restore, five repeated restoration switches coalescing to one
+  frame, live focus/swap + idle kill, visible third-window destroy during
+  restore, visible third-window disconnect during restore, raw `unconfigured_buffer`
+  code 3, raw `invalid_serial` zero/never-sent/duplicate code 4, and kill while
+  a restoration pending scene is in flight). Per-recovery assertions check
+  intended==presented layout/focus/keyboard-focus/visible configures and
+  configure/ack counters, no mixed/unexpected presented `(epoch, seq)` frame,
+  no baseline connection loss, legal callbacks/releases, no premature arena/
+  snapshot reuse, stale/duplicate counters, hidden isolation, FD/RSS bounds and
+  clean teardown; receipts/printing add WM coverage counters (`workspace_switches`,
+  `focus_commands`, `swap_commands`, `pending_window_kills`, `hidden_commits`,
+  `hidden_isolated_checks`, `configure_cases`, `configure_invalid_cases`,
+  `mixed_frame_checks`, `layout_checks`) plus observed tx/hidden/command/
+  scene-coalesce deltas.
+- **Finding fixed (production):** the campaign found that the session's single
+  coalesced `pending_wm` candidate was a clone of `Wm` including the transient
+  `consumed_keys` set. Accepting a pending target later could overwrite live
+  input tracking: a currently held shortcut could lose its consumed release
+  (leaking the release to the focused client), and already-released shortcut
+  keys could be resurrected in `consumed_keys`. Fix: add
+  `Wm::copy_consumed_from` (`src/core/wm.rs`) and apply it from the live
+  accepted `Wm` before every candidate apply/accept (`wm_try_apply`, and
+  `wm_drop_window` in `src/session/mod.rs`), keeping layout/transaction state
+  in the candidate while consumed-key tracking stays live input state. Minimal
+  regressions: `core::wm::tests::coalesced_candidate_inherits_live_consumed_keys`
+  and `tests/wm.rs::wm_pending_transaction_acceptance_preserves_live_consumed_shortcut_releases`
+  (saturate two windows to 64 in-flight, defer a swap whose pending candidate
+  holds H, then a second swap L toggles back to the accepted scene and is
+  accepted immediately; release L must still be consumed with no client key
+  leak). Existing invariants were not weakened.
+- **Alternatives:** merely repeating the headless suite with `--wm` toggled on
+  (rejected: the original seven courts do not exercise tiling/workspace/
+  hidden/focus/configure paths); replacing the headless suite by default
+  (rejected: loses legacy invocation/receipt compatibility and direct
+  comparison with `667438e`/`d56f290`/`cfac67b`); excluding cancelled/no-op
+  pending targets from admission (rejected: a net-unchanged pending target is
+  legal atomic convergence; the bug was transient input state in the
+  candidate, not accepting the no-op); queuing pending commands (rejected:
+  D42 bounded single coalesced target); adding a new test crate/fixture or
+  weakening recovery/transaction assertions for speed (rejected; per-shard
+  runtime was already bounded).
+- **Risk / honest limits:** this is a headless software-worker SHM/arena court
+  over `--wm` authority state and real Wayland client fixtures (deterministic
+  solid clients, no foot in the 100k suite); no GPU/DRM/accelerated imports,
+  physical presentation/scanout, seat/logind/login/lock, physical input,
+  multi-output/hotplug, popups/subsurfaces/CSD, broad app compatibility or
+  broad Hyprland/Quickshell compatibility is claimed. Raw configure/ack cases
+  cover the single-toplevel subset; exact pixel oracles are for solid clients
+  (foot remains verified by configure/source/hash checks in `wm-court`).
+  `--suite all` is available but not run as a 200k campaign here. Timings are
+  warm release-lab observations, not production SLOs.
+- **Acceptance (fresh bounded-lab artifacts in `docs/evidence.md`):** sequential
+  release shards `./lab/run faults-extended --suite wm --shard S --shards 4
+  --timeout 2400` for S=0..3 PASS 25,000/25,000 each = **100,000/100,000**
+  (32 sessions, test wall 625,993 ms, container walls 166/157/156/157 s,
+  `oom_kill=0`, artifacts `faults-extended-1798240057`, `-1798240230`,
+  `-1798240390`, `-1798240549`); all invariant expected==observed deltas match
+  (121,106 spawns, 131,106 restarts, 20,000 rejected, 10,000 stale, 0
+  duplicate/stale-accepted/reconnection/mixed-frame violations); WM counters
+  hit >0 in every targeted court (83,386 workspace switches, 21,157 focus and
+  21,111 swap commands, 11,106 pending-window kills, 42,204 hidden commits and
+  isolation checks, 218,058 configure checks, 2,164 invalid configure/ack
+  cases, 275,681 mixed-frame checks, 866,932 accepted tx observed, 30,000
+  deferred, 20,000 coalesced, 4,480 coalesced scenes); headless bounded smoke
+  compatibility PASS 1000/1000 (`faults-extended-1798240727`); `./lab/run test`
+  PASS 136 passed + 5 ignored (`test-1798240021`); `faults` 101/101 copy+arena
+  (`faults-1798240051`); `wm-court` 2/2 (`wm-court-1798240052`); `app-court`
+  2/2 (`app-court-1798240740`); `seam` PASS (`seam-1798240741`); `gl-seam`
+  PASS 5/5 + 101 GL recoveries (`gl-seam-1798240750`); fmt/clippy PASS.
+- **Reverse if:** the WM extended suite proves too slow or brittle for routine
+  maintainer runs (split into more shards or trim per-court iteration work
+  without dropping the distinct paths/assertions), or WM mode is replaced by
+  a different transaction/input model (update the pure reducer, session
+  candidate handling and this court with fresh artifacts before claiming the
+  100k WM path).
