@@ -2,3 +2,6 @@
 
 pub mod software;
 pub mod worker;
+
+#[cfg(feature = "accelerated-seam")]
+pub mod accelerated_probe;

@@ -12,6 +12,19 @@ wayland-server = "=0.31.14"
 wayland-protocols = { version = "=0.32.8", features = ["server", "client"] }
 rustix = { version = "1.0.7", features = ["fs", "mm", "net", "pipe", "process", "event", "time", "system"] }
 
+[features]
+default = []
+# Compile-only M2 seam probe for the accelerated presentation worker.
+# Must stay non-default: the authority build never pulls renderer/DRM types.
+accelerated-seam = [
+    "smithay/backend_drm",
+    "smithay/backend_gbm",
+    "smithay/backend_egl",
+    "smithay/backend_session_libseat",
+    "smithay/backend_udev",
+    "smithay/renderer_gl",
+]
+
 [dev-dependencies]
 wayland-client = "=0.31.14"
 

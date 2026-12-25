@@ -1,0 +1,105 @@
+//! Source-boundary checks for the authority/pure-core split.
+//!
+//! The session authority and pure core must never depend on renderer, DRM, EGL,
+//! GBM or seat types. The compile-only accelerated seam probe must live under
+//! `src/backend` and stay behind the non-default `accelerated-seam` feature.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rust_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn assert_no_forbidden_tokens(path: &Path) {
+    let source =
+        fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let lower = source.to_ascii_lowercase();
+    let forbidden = [
+        "glesrenderer",
+        "glestexture",
+        "drmdevice",
+        "drmsurface",
+        "drmcompositor",
+        "exportframebuffer",
+        "render_frame",
+        "libseat",
+        "backend_drm",
+        "backend_gbm",
+        "backend_egl",
+        "renderer_gl",
+        "gbmdevice",
+        "gbmallocator",
+        "gbmbuffer",
+        "egl",
+        "gbm",
+        "drm::",
+        "gbm::",
+    ];
+    for token in forbidden {
+        assert!(
+            !lower.contains(token),
+            "{} must not reference renderer/DRM token {token:?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn authority_modules_reference_no_renderer_or_drm_types() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in ["src/core", "src/session"] {
+        let dir = manifest.join(rel);
+        let mut files = Vec::new();
+        collect_rust_files(&dir, &mut files);
+        assert!(
+            !files.is_empty(),
+            "expected sources under {}",
+            dir.display()
+        );
+        for file in files {
+            assert_no_forbidden_tokens(&file);
+        }
+    }
+    for rel in ["src/ipc.rs", "src/output.rs", "src/ctl.rs"] {
+        assert_no_forbidden_tokens(&manifest.join(rel));
+    }
+}
+
+#[test]
+fn accelerated_probe_is_cfg_gated_and_only_under_backend() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend_mod =
+        fs::read_to_string(manifest.join("src/backend/mod.rs")).expect("read src/backend/mod.rs");
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"accelerated-seam\")]\npub mod accelerated_probe;"),
+        "accelerated_probe must be gated behind the accelerated-seam feature"
+    );
+    assert!(
+        manifest.join("src/backend/accelerated_probe.rs").is_file(),
+        "probe module must live under src/backend"
+    );
+
+    let mut all_sources = Vec::new();
+    collect_rust_files(&manifest.join("src"), &mut all_sources);
+    for file in all_sources {
+        let rel = file.strip_prefix(&manifest).unwrap_or(&file);
+        if rel == Path::new("src/backend/mod.rs") {
+            continue;
+        }
+        let source = fs::read_to_string(&file).expect("read source");
+        assert!(
+            !source.contains("accelerated_probe"),
+            "{} must not reference the probe module",
+            rel.display()
+        );
+    }
+}

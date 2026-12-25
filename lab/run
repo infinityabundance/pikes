@@ -375,7 +375,7 @@ echo "state_writable=$(test -w /lab/out && echo yes || echo no)"
         _rv_out="$_probe_out/rustc"
         mkdir -p "$_rv_out"
         run_bounded "doctor-toolchain" "$PIKES_IMAGE_TAG" "1000:1000" "none" 60 "$_rv_out" "none" -- \
-            sh -c 'echo "rustc=$(rustc --version)"; echo "cargo=$(cargo --version)"; echo "clippy=$(command -v cargo-clippy || echo missing)"; echo "rustfmt=$(command -v rustfmt || echo missing)"; echo "jq=$(command -v jq || echo missing)"; echo "node=$(command -v node || echo missing)"; echo "omarchy_path=${OMARCHY_PATH-unset}"; echo "omarchy_release=$(cat /etc/pikes-lab-omarchy 2>/dev/null || echo missing)"; echo "omarchy_bin=$(test -x /usr/share/omarchy/bin/omarchy && echo yes || echo no)"; echo "omarchy_test=$(test -f /usr/share/omarchy/test/all && echo yes || echo no)"; echo "omarchy_shell=$(test -d /usr/share/omarchy/shell && echo yes || echo no)"' >/dev/null 2>&1 || true
+            sh -c 'echo "rustc=$(rustc --version)"; echo "cargo=$(cargo --version)"; echo "clippy=$(command -v cargo-clippy || echo missing)"; echo "rustfmt=$(command -v rustfmt || echo missing)"; echo "jq=$(command -v jq || echo missing)"; echo "node=$(command -v node || echo missing)"; echo "pkgconf=$(command -v pkg-config || echo missing)"; for pc in gbm egl glesv2 libdrm libseat libudev libinput; do echo "pc_$pc=$(pkg-config --modversion "$pc" 2>/dev/null || echo missing)"; done; echo "omarchy_path=${OMARCHY_PATH-unset}"; echo "omarchy_release=$(cat /etc/pikes-lab-omarchy 2>/dev/null || echo missing)"; echo "omarchy_bin=$(test -x /usr/share/omarchy/bin/omarchy && echo yes || echo no)"; echo "omarchy_test=$(test -f /usr/share/omarchy/test/all && echo yes || echo no)"; echo "omarchy_shell=$(test -d /usr/share/omarchy/shell && echo yes || echo no)"' >/dev/null 2>&1 || true
         _tc() { awk -v k="$1" -F= '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_rv_out/console.log"; }
         _rv="$(_tc rustc)"
         case "$_rv" in
@@ -405,6 +405,19 @@ echo "state_writable=$(test -w /lab/out && echo yes || echo no)"
             log "doctor: PASS no python package in image"
         fi
         log "doctor: toolchain: $(_tc rustc); $(_tc cargo); clippy=$(_tc clippy); rustfmt=$(_tc rustfmt); jq=$(_tc jq); node=$(_tc node)"
+        if [ "$(_tc pkgconf)" = missing ]; then
+            log "doctor: FAIL pkg-config missing"; _fail=1
+        else
+            log "doctor: PASS pkg-config=$(_tc pkgconf)"
+        fi
+        for _pc in gbm egl glesv2 libdrm libseat libudev libinput; do
+            _pcv="$(_tc "pc_$_pc")"
+            if [ -n "$_pcv" ] && [ "$_pcv" != missing ]; then
+                log "doctor: PASS pkg-config $_pc=$_pcv"
+            else
+                log "doctor: FAIL pkg-config $_pc missing"; _fail=1
+            fi
+        done
     else
         log "doctor: FAIL image $PIKES_IMAGE_TAG not built; run ./lab/run image"; _fail=1
     fi
@@ -448,6 +461,12 @@ cmd_image() {
             fi
             rustc --version >/dev/null
             cargo --version >/dev/null
+            : > /lab/out/pkgconfig-versions.txt
+            for pc in gbm egl glesv2 libdrm libseat libudev libinput; do
+                ver=\$(pkg-config --modversion \"\$pc\")
+                test -n \"\$ver\"
+                printf '%s=%s\\n' \"\$pc\" \"\$ver\" >> /lab/out/pkgconfig-versions.txt
+            done
             mkdir -p /usr/share/omarchy
             echo 'fetching pinned Omarchy $PIKES_OMARCHY_TAG ($PIKES_OMARCHY_COMMIT) sparse checkout'
             git -C /usr/share/omarchy init -q
@@ -514,6 +533,8 @@ cmd_image() {
     docker rm -f "$_cid" >/dev/null 2>&1 || true
     _pkgs_sha="$(sha256sum "$_out/packages.txt" | awk '{print $1}')"
     _rust_ver="$(awk '{print $2}' "$_out/rustc.txt" 2>/dev/null || true)"
+    _pc_ver() { awk -v k="$1" -F= '$1 == k { print $2; exit }' "$_out/pkgconfig-versions.txt" 2>/dev/null || true; }
+    _pkg_ver() { awk -v k="$1" '$1 == k { print $2; exit }' "$_out/packages.txt" 2>/dev/null || true; }
     {
         printf 'omarchy_tag=%s\n' "$PIKES_OMARCHY_TAG"
         printf 'omarchy_commit=%s\n' "$PIKES_OMARCHY_COMMIT"
@@ -529,6 +550,19 @@ cmd_image() {
         printf 'omarchy_tag=%s\n' "$PIKES_OMARCHY_TAG"
         printf 'omarchy_commit=%s\n' "$PIKES_OMARCHY_COMMIT"
         printf 'packages_sha256=%s\n' "$_pkgs_sha"
+        printf 'mesa_version=%s\n' "$(_pkg_ver mesa)"
+        printf 'libdrm_version=%s\n' "$(_pkg_ver libdrm)"
+        printf 'seatd_version=%s\n' "$(_pkg_ver seatd)"
+        printf 'libglvnd_version=%s\n' "$(_pkg_ver libglvnd)"
+        printf 'systemd_libs_version=%s\n' "$(_pkg_ver systemd-libs)"
+        printf 'libinput_version=%s\n' "$(_pkg_ver libinput)"
+        printf 'pkgconfig_gbm=%s\n' "$(_pc_ver gbm)"
+        printf 'pkgconfig_egl=%s\n' "$(_pc_ver egl)"
+        printf 'pkgconfig_glesv2=%s\n' "$(_pc_ver glesv2)"
+        printf 'pkgconfig_libdrm=%s\n' "$(_pc_ver libdrm)"
+        printf 'pkgconfig_libseat=%s\n' "$(_pc_ver libseat)"
+        printf 'pkgconfig_libudev=%s\n' "$(_pc_ver libudev)"
+        printf 'pkgconfig_libinput=%s\n' "$(_pc_ver libinput)"
         printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     } > "$IMAGE_LOCK"
     cp "$_out/packages.txt" "$LAB/image-packages.lock"
@@ -652,6 +686,17 @@ cmd_clippy() {
         cargo clippy --locked --offline -j "$PIKES_CARGO_JOBS" --all-targets -- -D warnings
 }
 
+cmd_seam() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir seam)"
+    run_bounded "seam" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_BUILD_TIMEOUT" "$_out" "ro" -- \
+        sh -c 'set -e
+            cargo clippy --locked --offline -j "$CARGO_BUILD_JOBS" --all-targets --features accelerated-seam -- -D warnings
+            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-seam --lib accelerated_probe::tests -- --test-threads="$RUST_TEST_THREADS"
+            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-seam --test authority_boundary -- --test-threads="$RUST_TEST_THREADS"'
+}
+
 cmd_oom_court() {
     need_cmd docker
     require_image; compute_budget; refuse_budget; check_disk
@@ -760,6 +805,7 @@ case "$cmd" in
     fmt)     cmd_fmt "$@" ;;
     fmt-fix) cmd_fmt_fix "$@" ;;
     clippy)  cmd_clippy "$@" ;;
+    seam)    cmd_seam "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
     clean)   cmd_clean "$@" ;;
     shell)   cmd_shell "$@" ;;
@@ -783,6 +829,7 @@ commands:
   fmt         cargo fmt --check inside the bounded container
   fmt-fix     cargo fmt --all inside the bounded container (repo writable)
   clippy      cargo clippy -D warnings inside the bounded container
+  seam        offline feature-gated accelerated-seam clippy + compile probe tests
   omarchy     pinned Omarchy shell fixture court (unavailable at M0)
   shell -- .. run a command inside the bounded container (source read-only)
   clean [--image] [--target] [--cargo]   remove only pikes-lab resources
