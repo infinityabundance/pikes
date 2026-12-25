@@ -100,9 +100,18 @@ claim is made.
   in-flight-only snapshots are released if unreferenced. A replacement worker
   receives a `Hello` containing metadata for the current scene and one fd per
   snapshot (descriptor transferred once per restore, not once per draw).
+- Aggregate snapshot budget: before copying or allocating a new snapshot the
+  authority checks `live_snapshot_bytes + new_snapshot_bytes <= snapshot_budget_bytes`
+  (default 64 MiB; override with `--snapshot-budget-bytes N`). The check is
+  conservative: it counts all currently live snapshots without crediting a
+  snapshot that this commit might release afterwards, so the transient peak
+  never exceeds the budget. Rejection happens before `vec` allocation or
+  memfd creation; the client buffer is released, callbacks complete, the
+  previous scene stays displayed, and `rejected_commits` increments.
 - Size/accounting counters exposed in status: `snapshots` (live count),
-  `snapshot_bytes_copied`, `snapshots_created`. Per-commit copy is
-  `width*height*4` bytes; a fixture frame is 76,800 bytes.
+  `snapshot_budget_bytes`, `live_snapshot_bytes`, `snapshot_bytes_copied`,
+  `snapshots_created`. Per-commit copy is `width*height*4` bytes; a fixture
+  frame is 76,800 bytes.
 
 ## 4. Recovery state machine and evidence
 
@@ -229,7 +238,8 @@ invariant is claimed yet).
 |---|---|---|
 | Output | 320×240 fixed | core constants |
 | Surface dimension | ≤ 4096 per axis | snapshot validation + `Layer::validate` |
-| Snapshot bytes | ≤ 8 MiB (checked before allocation/copy) | snapshot validation |
+| Snapshot bytes (per snapshot) | ≤ 8 MiB (checked before allocation/copy) | snapshot validation |
+| Aggregate live snapshot bytes | ≤ 64 MiB default, configurable `--snapshot-budget-bytes` (checked before allocation/copy, conservative no-release-credit) | commit preflight in authority |
 | Layers (scene surfaces) | ≤ 16 | core reduce |
 | In-flight commits (Running) | ≤ 64 | core reduce; rejection allowed under backpressure |
 | Pending callbacks | ≤ 128 | core reduce |
@@ -240,10 +250,11 @@ invariant is claimed yet).
 | Worker send/recv would-block deadline | 2 s | worker IPC helpers |
 | Worker queue/ring 4 MiB / 256 msgs | **NOT IMPLEMENTED as a ring**; bounded indirectly by above counters and synchronous per-message sends | — |
 
-Known gap: bounded queues are per-counter, not a single global byte budget
-over live snapshots; a synchronous SHM snapshot copy happens inside Wayland
-dispatch within the per-surface size cap. This is called out in D13 and must
-be revisited with stress measurements before increasing protocol scope.
+Remaining gap: the aggregate snapshot byte budget is enforced conservatively
+at commit time, but there is still no IPC ring byte budget; synchronous SHM
+snapshot copying happens inside Wayland dispatch within the per-surface and
+aggregate budgets. Stress measurements are still required before increasing
+protocol scope.
 
 ## 9. Safety / FFI / unsafe contract
 

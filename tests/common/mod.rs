@@ -119,6 +119,15 @@ pub struct SessionProc {
 
 impl SessionProc {
     pub fn launch(stall_ms: u64, retire_ms: u64, worker_fault: Option<&str>) -> Self {
+        Self::launch_with_snapshot_budget(stall_ms, retire_ms, worker_fault, None)
+    }
+
+    pub fn launch_with_snapshot_budget(
+        stall_ms: u64,
+        retire_ms: u64,
+        worker_fault: Option<&str>,
+        snapshot_budget_bytes: Option<u64>,
+    ) -> Self {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -141,6 +150,9 @@ impl SessionProc {
             .arg(stall_ms.to_string())
             .arg("--worker-retire-grace-ms")
             .arg(retire_ms.to_string());
+        if let Some(budget) = snapshot_budget_bytes {
+            cmd.arg("--snapshot-budget-bytes").arg(budget.to_string());
+        }
         if let Some(fault) = worker_fault {
             cmd.arg("--worker-fault").arg(fault);
         }

@@ -38,7 +38,8 @@ use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 use crate::backend::worker::FAULT_NAMES;
 use crate::core::{
     ConnectionId, Effect, Event, FailureReason, Layer, PixelFormat, SessionCore, SnapshotId,
-    SurfaceKey, WorkerEpoch, WorkerPhase, MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
+    SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_SURFACE_DIM,
+    OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
 use crate::ipc::{recv_message, send_message, IpcError, LayerMeta, Message};
 use crate::output::{create_output_file, invalidate_output};
@@ -52,6 +53,9 @@ pub struct SessionConfig {
     pub socket_name: String,
     pub worker_stall_ms: u64,
     pub worker_retire_grace_ms: u64,
+    /// Aggregate live snapshot memory budget in bytes, enforced before a
+    /// commit copies or allocates snapshot storage.
+    pub snapshot_budget_bytes: u64,
     /// Persistent fault injected into every spawned worker (crash-loop tests).
     pub worker_fault: Option<String>,
 }
@@ -63,6 +67,7 @@ impl SessionConfig {
             socket_name: "wayland-0".to_string(),
             worker_stall_ms: DEFAULT_WORKER_STALL_MS,
             worker_retire_grace_ms: DEFAULT_RETIRE_GRACE_MS,
+            snapshot_budget_bytes: MAX_AGGREGATE_SNAPSHOT_BYTES,
             worker_fault: None,
         }
     }
@@ -73,6 +78,14 @@ pub struct SnapshotEntry {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
+}
+
+impl SnapshotEntry {
+    pub fn byte_len(&self) -> u64 {
+        u64::from(self.width)
+            .saturating_mul(u64::from(self.height))
+            .saturating_mul(4)
+    }
 }
 
 pub(crate) struct XdgSurfaceRecord {
@@ -791,7 +804,9 @@ impl SessionState {
                 self.remove_surface_key(key);
             }
             BufferAssignment::NewBuffer(buffer) => {
-                let snapshot_result = self.create_snapshot(&buffer);
+                let live_bytes = self.live_snapshot_bytes();
+                let budget = self.config.snapshot_budget_bytes;
+                let snapshot_result = self.create_snapshot(&buffer, live_bytes, budget);
                 // Authority owns an immutable copy now; client buffer is free.
                 buffer.release();
                 match snapshot_result {
@@ -869,7 +884,18 @@ impl SessionState {
         }
     }
 
-    fn create_snapshot(&mut self, buffer: &wl_buffer::WlBuffer) -> Result<SnapshotEntry, String> {
+    fn live_snapshot_bytes(&self) -> u64 {
+        self.snapshots
+            .values()
+            .fold(0u64, |acc, entry| acc.saturating_add(entry.byte_len()))
+    }
+
+    fn create_snapshot(
+        &mut self,
+        buffer: &wl_buffer::WlBuffer,
+        live_bytes: u64,
+        budget_bytes: u64,
+    ) -> Result<SnapshotEntry, String> {
         let copied = with_buffer_contents(
             buffer,
             |ptr, len, data| -> Result<(Vec<u8>, u32, u32, PixelFormat), &'static str> {
@@ -904,6 +930,12 @@ impl SessionState {
                     .ok_or("snapshot overflow")?;
                 if snap_len > crate::core::MAX_SNAPSHOT_BYTES {
                     return Err("snapshot over limit");
+                }
+                // Aggregate budget is enforced before allocating or copying
+                // the snapshot bytes. New bytes are counted in addition to all
+                // currently live snapshots (conservative; no release credit).
+                if live_bytes.saturating_add(snap_len as u64) > budget_bytes {
+                    return Err("aggregate snapshot budget exceeded");
                 }
                 let mut snap = vec![0u8; snap_len];
                 // SAFETY: `ptr` is valid for `len` bytes for the duration of this
@@ -1122,6 +1154,14 @@ impl SessionState {
             self.core.pending_callbacks()
         ));
         out.push_str(&format!("snapshots={}\n", self.snapshots.len()));
+        out.push_str(&format!(
+            "snapshot_budget_bytes={}\n",
+            self.config.snapshot_budget_bytes
+        ));
+        out.push_str(&format!(
+            "live_snapshot_bytes={}\n",
+            self.live_snapshot_bytes()
+        ));
         out.push_str(&format!("output_path={}\n", self.output_path.display()));
         out.push_str(&format!(
             "fault_armed={}\n",

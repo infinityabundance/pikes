@@ -97,11 +97,14 @@ integration or model is implemented.
   process memory (rejected: fd transfer to another process and file-backed
   sealing are needed, and snapshot lifetime is easier to audit as a resource).
 - **Risk:** An extra full-frame copy per committed SHM frame on the software
-  path, counted in `snapshot_bytes_copied` and measured in `tests/bench.rs`
-  (+145% CPU vs the in-process control for this small headless workload). The
-  snapshot budget (8 MiB per snapshot) is checked before allocation; the
-  overall number of live snapshots is one per scene surface plus in-flight
-  references in M0.
+  path, counted in `snapshot_bytes_copied` and measured in `tests/bench.rs`.
+  The per-snapshot (8 MiB) and aggregate live-snapshot (64 MiB default,
+  configurable via `--snapshot-budget-bytes`) budgets are both checked before
+  allocation/copy. The aggregate check is conservative (no credit for a
+  snapshot the same commit will later release), so a replacement at exact
+  capacity can be rejected until another surface releases; this keeps the
+  transient peak within the budget. Admission is covered by
+  `tests/hostile.rs::aggregate_snapshot_budget_enforced_before_copy`.
 - **Acceptance:** `tests/integration.rs` (frame A observed, buffer released,
   client overwrites backing memory without commit, worker killed, restored
   frame is still A, then frame B over the same connection),
@@ -340,11 +343,13 @@ integration or model is implemented.
 - **Alternatives:** Unbounded queues (rejected); a generic IPC serialization
   framework (rejected: overkill); reusing Smithay/calloop queues without
   explicit bounds (rejected for M0 auditability).
-- **Risk:** 64 in-flight commits of 8 MiB snapshots worst-case scene memory is
-  bounded per-layer but not yet a single global snapshot-bytes budget across
-  many clients; the authority performs SHM snapshots synchronously inside
-  Wayland dispatch and could stall on a very large/malicious burst within
-  those bounds. This must be measured/limited as the surface area grows.
+- **Risk:** The aggregate live snapshot byte budget (64 MiB default,
+  configurable) now bounds scene plus in-flight snapshot memory across
+  clients, checked before allocation/copy. The authority still performs SHM
+  snapshots synchronously inside Wayland dispatch and could stall on a large
+  burst within that budget; the IPC ring byte budget is still not implemented
+  (bounded by message/fd/counter limits and synchronous sends). Measure with
+  stress cases before expanding protocol scope.
 - **Acceptance:** Unit/integration tests cover rejection at each bound
   (layer/in-flight/callback limits via reducer, message/fd bounds via IPC
   tests, dimension/snapshot bounds via hostile tests).

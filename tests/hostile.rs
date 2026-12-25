@@ -10,7 +10,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::{expected_empty_output, make_memfd, BufferSpec, FixtureClient, SessionProc};
+use common::{
+    expected_empty_output, expected_output, make_memfd, BufferSpec, FixtureClient, SessionProc,
+};
 use rustix::process::Signal;
 use wayland_client::protocol::wl_shm;
 
@@ -256,6 +258,73 @@ fn malformed_buffer_requests_kill_only_the_offending_connection() {
         .expect("good client continues again");
     sess.wait_output(1, 3, T);
     assert_eq!(st["stale_rejected"], "0");
+    sess.quit();
+}
+
+#[test]
+fn aggregate_snapshot_budget_enforced_before_copy() {
+    const BUDGET: u64 = 160_000;
+    const FRAME_BYTES: u64 = (160 * 120 * 4) as u64;
+    let mut sess = SessionProc::launch_with_snapshot_budget(1000, 3000, None, Some(BUDGET));
+    sess.wait_epoch_running(1, T);
+    let mut c1 = FixtureClient::connect(&sess.socket_path).expect("client 1");
+    let mut c2 = FixtureClient::connect(&sess.socket_path).expect("client 2");
+    let mut c3 = FixtureClient::connect(&sess.socket_path).expect("client 3");
+
+    c1.commit_frame(1, T).expect("client 1 frame 1");
+    sess.wait_output(1, 1, T);
+    let st = sess.status();
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["live_snapshot_bytes"], FRAME_BYTES.to_string());
+    assert_eq!(st["snapshot_budget_bytes"], BUDGET.to_string());
+
+    c2.commit_frame(2, T).expect("client 2 frame 2");
+    sess.wait_output(1, 2, T);
+    let st = sess.status();
+    assert_eq!(st["snapshots"], "2");
+    assert_eq!(st["live_snapshot_bytes"], (2 * FRAME_BYTES).to_string());
+    let created_before: u64 = st["snapshots_created"].parse().unwrap();
+    let copied_before: u64 = st["snapshot_bytes_copied"].parse().unwrap();
+
+    // A third 76,800-byte snapshot would put live bytes at 230,400 > 160,000.
+    // It must be rejected before copying or allocating snapshot storage.
+    c3.commit_frame(3, T)
+        .expect("rejected commit still releases and completes");
+    sess.wait_status(
+        |s| s["rejected_commits"].parse::<u64>().unwrap_or(0) == 1,
+        T,
+        "aggregate snapshot budget rejection",
+    );
+    let st = sess.status();
+    assert_eq!(st["snapshots_created"], created_before.to_string());
+    assert_eq!(st["snapshot_bytes_copied"], copied_before.to_string());
+    assert_eq!(st["snapshots"], "2");
+    assert_eq!(st["live_snapshot_bytes"], (2 * FRAME_BYTES).to_string());
+    assert_eq!(st["accepted_connections"], "3");
+    assert_eq!(st["active_connections"], "3");
+    let (_, pixels) = sess.read_output().expect("output readable");
+    assert_eq!(pixels, expected_output(2), "rejected frame must not appear");
+
+    // A client leaving releases its snapshot, freeing budget for updates.
+    drop(c2);
+    sess.wait_status(
+        |s| {
+            s["active_connections"] == "2"
+                && s["snapshots"] == "1"
+                && s["live_snapshot_bytes"] == FRAME_BYTES.to_string()
+        },
+        T,
+        "snapshot released on client disconnect",
+    );
+    c1.commit_frame(4, T)
+        .expect("commit accepted after budget freed");
+    sess.wait_output(1, 4, T);
+    let st = sess.status();
+    assert_eq!(st["rejected_commits"], "1");
+    // Replacing c1's layer allocates the new snapshot while the old one is
+    // still live (76,800 + 76,800 <= 160,000), then releases the old one.
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["live_snapshot_bytes"], FRAME_BYTES.to_string());
     sess.quit();
 }
 

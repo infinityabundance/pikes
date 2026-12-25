@@ -15,6 +15,10 @@ pub const OUTPUT_HEIGHT: u32 = 240;
 pub const MAX_LAYERS: usize = 16;
 pub const MAX_SURFACE_DIM: u32 = 4096;
 pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+/// Aggregate budget over all live authority snapshots, checked before copying
+/// or allocating a new snapshot. The default is sized for the headless lab
+/// workload; sessions may override it (for example in admission tests).
+pub const MAX_AGGREGATE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_IN_FLIGHT: usize = 64;
 pub const MAX_PENDING_CALLBACKS: usize = 128;
