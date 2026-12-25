@@ -193,14 +193,29 @@ invariant is claimed yet).
 ## 7. Headless output contract (`src/output.rs`)
 
 - Path: `<private runtime dir>/headless-0.frame`, 0600.
-- 48-byte header: magic `PIKO`, version 1, format 1 (XRGB8888), width/height,
-  epoch, seq, writer pid; then `width*height*4` pixel bytes (B,G,R,X order;
+- Version 2 layout: a 64-byte checksummed header followed by **two** fixed
+  pixel slots (`width*height*4` bytes each). Header fields: magic `PIKO`,
+  version 2, format 1 (XRGB8888), width/height, epoch, seq, writer pid, active
+  slot (0/1), reserved zeros, and a FNV-1a 64 checksum over the header with
+  the checksum bytes zeroed. Pixels are `width*height*4` bytes (B,G,R,X;
   X forced opaque on output).
-- Authoritative write order: pixels first, header last (`pwrite`). Reader
-  reads header, pixels, header again and accepts only when both header reads
-  match; invalid/short/mismatched/oversized frames are rejected. `seq=0`
-  means no valid frame for the epoch. The worker is the only writer; the
-  authority only invalidates to `seq=0` for a new epoch.
+- Publication: a single writer writes the new pixels into the pixel slot
+  **not** referenced by the currently published header, then writes the new
+  checksummed header pointing at that slot. The reader reads a checksum-valid
+  header, copies the indicated slot, invokes its (test-only) post-pixel hook,
+  re-reads the header, and accepts only when both header reads are valid and
+  identical in all fields and slot. A mismatch or checksum failure is retried
+  (up to 64 attempts) and otherwise returns `None`. Therefore a reader cannot
+  observe the next frame's pixels under the previous header; checksum failure
+  rejects a torn header write, and `seq=0` means no valid frame for the epoch.
+  The worker is the only writer; the authority only invalidates to `seq=0`
+  for a new epoch.
+- Deterministic regression tests (`src/output.rs` unit tests): a writer hook
+  pauses after pixel write but before header publication and asserts a
+  concurrent reader still sees the whole previous frame; a reader hook lets a
+  writer publish mid-read and asserts retry returns the new whole frame;
+  corrupted checksum/out-of-range slot are rejected; geometry/pixel-length/
+  reserved `seq=0` writes and geometry mismatches are rejected.
 - Composition (software worker, `src/backend/software.rs`): fill background
   `[0x20,0x18,0x10,0xFF]`; draw scene layers in `SurfaceKey` order (connection,
   then surface), clipping to output; XRGB copies RGB and sets alpha 255; ARGB

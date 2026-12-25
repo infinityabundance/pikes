@@ -168,24 +168,35 @@ integration or model is implemented.
   accepted hardware/lab profiles, or bounded restart policy conflicts with an
   implemented watchdog/health contract. Reevaluate numbers with evidence.
 
-## D7 — Headless output is a file protocol with torn-frame detection
+## D7 — Headless output is a double-buffered file protocol with checksummed publication
 
-- **Decision:** The worker is the single writer of `<runtime>/headless-0.frame`:
-  48-byte header (`PIKO`, version, format, size, epoch, seq, writer pid)
-  followed by XRGB8888 pixels. `write_frame` writes pixels first then the
-  header; `read_frame` re-reads headers and retries if the header changed.
-  `invalidate_output` writes `seq=0` for a new epoch on failure.
+- **Decision:** The worker is the single writer of `<runtime>/headless-0.frame`
+  with a version 2 layout: a 64-byte checksummed header plus two fixed pixel
+  slots. Publication writes the new pixels into the inactive slot and then
+  publishes the checksummed header pointing at it; readers validate the
+  header checksum, copy the referenced slot, and re-read an identical valid
+  header before accepting. `invalidate_output` writes a valid `seq=0` header
+  for a new epoch on failure. (An earlier single-slot layout wrote pixels in
+  place before publishing the header; a concurrent reader could observe
+  identical old headers around partially updated pixels. That race is fixed
+  and covered by deterministic writer/reader hook tests.)
 - **Alternatives:** A pipe or Unix socket for frames (rejected: independent
   test oracle and crash evidence are easier with a file; a socket would add
   another blocking path); trusting callback logs (rejected: callbacks do not
   prove output).
 - **Risk:** File writes are not a GPU/presentation measure; durability
   assumptions are limited to one writer in a private 0700 runtime directory.
-  A frame file is not a security boundary.
+  A frame file is not a security boundary. Double buffering doubles the
+  fixed output file size (header + 2 slots) and adds a header read per write,
+  measured in the benchmark. The checksum catches torn 64-byte header reads;
+  publication relies on Linux page-cache read/write ordering between the
+  single writer and readers, not on a kernel lock.
 - **Acceptance:** `tests/integration.rs`, `tests/faults.rs` and
   `tests/hostile.rs` compare the actual output pixels and header
   epoch/pid/seq against independent predictions; the oracle rejects stale
-  epochs and mismatched PIDs.
+  epochs and mismatched PIDs. `src/output.rs` unit tests deterministically
+  force the write-between-pixel-and-header and publish-during-read
+  interleavings, plus checksum/slot/geometry rejection.
 - **Reverse if:** A real presentation backend (nested/DRM) supersedes the
   software output oracle; keep this format only as a lab evidence artifact.
 
