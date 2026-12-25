@@ -20,7 +20,7 @@ snapshots, composes and reads back through `GlesRenderer`, and passes a
 scanout and is not R2/R3. The working tree adds a read-only feature-gated
 EGL/software capability probe (`./lab/run egl-caps`, observed facts in
 `docs/evidence.md`/D27), re-verifies the 100,000-recovery extended court on
-`d56f290` (100,000/100,000, counts identical to `667438e`), and records
+`cfac67b` (100,000/100,000, counts identical to `667438e`/`d56f290`), and records
 **M2(b) DMA-BUF/explicit-sync, M2(c) atomic DRM/KMS/VKMS and Hardware court as
 BLOCKED for production/physical** with a bounded plan and authorization
 procedure in `docs/m2-hardware-plan.md`. The committed tree adds a **QEMU TCG
@@ -124,9 +124,9 @@ compositor yet.
   arena transports** in the fault court with constant FD count and bounded RSS.
   The separately invoked extended court (`./lab/run faults-extended`) passes
   **100,000/100,000** recoveries across seven courts and four deterministic
-  shards (32 long-lived sessions, 482.83 s total test wall on the `d56f290`
-  re-run, counts identical to `667438e`, lower baseline RSS; software headless
-  only).
+  shards (32 long-lived sessions, 486.42 s total test wall on the `cfac67b`
+  re-run, counts identical to `667438e`/`d56f290`, flat FD/RSS span with a
+  higher ~3.7–4.2 MiB baseline; software headless only).
 - Snapshot transport selection: `--snapshot-transport copy|mapped|arena`
   (default `copy`; worker `--arena-fd` for arena). The arena transport creates
   one authority memfd sized from the snapshot budget (capped at 64 MiB), maps
