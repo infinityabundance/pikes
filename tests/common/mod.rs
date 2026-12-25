@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt};
-use std::os::unix::process::CommandExt;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,7 @@ use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 pub const FIXTURE_WIDTH: u32 = 160;
@@ -610,18 +610,27 @@ impl FixtureClient {
             let ms = remaining.as_millis().min(10) as i64;
             let ts = Timespec {
                 tv_sec: 0,
-                tv_nsec: ms * 1_000_000,
+                tv_nsec: ms.max(1) * 1_000_000,
             };
-            let fd = self.conn.connection_fd();
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
             let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
-            let _ = poll(&mut pfds, Some(&ts));
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            drop(pfds);
+            if ready {
+                guard.read().map_err(|e| format!("read: {e:?}"))?;
+            } else {
+                drop(guard);
+            }
         }
         Ok(())
     }
 }
 
 fn pump_until<F: FnMut(&ClientState) -> bool>(
-    conn: &Connection,
+    _conn: &Connection,
     event_queue: &mut EventQueue<ClientState>,
     state: &mut ClientState,
     mut pred: F,
@@ -648,9 +657,18 @@ fn pump_until<F: FnMut(&ClientState) -> bool>(
             tv_sec: 0,
             tv_nsec: ms.max(1) * 1_000_000,
         };
-        let fd = conn.connection_fd();
+        let Some(guard) = event_queue.prepare_read() else {
+            continue;
+        };
+        let fd = guard.connection_fd();
         let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
-        let _ = poll(&mut pfds, Some(&ts));
+        let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+        drop(pfds);
+        if ready {
+            guard.read().map_err(|e| format!("read: {e:?}"))?;
+        } else {
+            drop(guard);
+        }
     }
 }
 

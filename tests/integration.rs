@@ -146,7 +146,8 @@ fn second_client_makes_progress_while_first_is_stalled() {
         T,
         "both commits accepted while worker stalled",
     );
-    assert!(seq2 > seq1);
+    // Frame numbers are per-connection; both clients start at their own 0.
+    assert_eq!((seq1, seq2), (1, 1));
 
     sess.kill_worker(Signal::KILL);
     sess.wait_epoch_running(epoch0 + 2, T);
