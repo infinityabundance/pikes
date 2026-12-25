@@ -1,0 +1,12 @@
+[options]
+Architecture = auto
+CheckSpace
+SigLevel = Required DatabaseOptional
+LocalFileSigLevel = Optional
+ParallelDownloads = 4
+
+[core]
+Server = https://archive.archlinux.org/repos/@SNAPSHOT@/$repo/os/$arch
+
+[extra]
+Server = https://archive.archlinux.org/repos/@SNAPSHOT@/$repo/os/$arch

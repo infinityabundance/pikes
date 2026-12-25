@@ -1,0 +1,691 @@
+#!/bin/sh
+# Pikes bounded lab launcher.
+#
+# Every build, test, fault court and benchmark runs inside a resource-limited,
+# unprivileged, network-disabled Docker container. The host is only used to
+# start containers and to read effective resource capacity for the doctor
+# reserve policy. Nothing is installed on the host.
+set -eu
+
+LAB="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+ROOT="$(CDPATH= cd -- "$LAB/.." && pwd)"
+. "$LAB/manifest.env"
+
+STATE="$LAB/.state"
+RUNS="$STATE/runs"
+CARGO_HOME_DIR="$STATE/cargo"
+TARGET_DIR="$STATE/target"
+IMAGE_LOCK="$LAB/image.lock"
+LABEL="pikes.lab=$PIKES_LAB_ID"
+
+log() { printf '%s\n' "$*"; }
+die() { printf 'lab: %s\n' "$*" >&2; exit 1; }
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "required host command missing: $1"; }
+
+human_bytes() {
+    awk -v b="$1" 'BEGIN {
+        split("B KiB MiB GiB TiB", u, " ");
+        i = 1; v = b;
+        while (v >= 1024 && i < 5) { v /= 1024; i++ }
+        printf "%.2f %s", v, u[i]
+    }'
+}
+
+# Compute the memory ceiling from effective host capacity and parent cgroup
+# limits. Headroom is max(4 GiB, 30% of usable memory), where usable memory is
+# the memory currently available for new work, capped by the host total and by
+# every ancestor cgroup's limit and remaining budget. The requested ceiling is
+# reduced as needed and refused if it drops below 1 GiB.
+compute_budget() {
+    CG_REL="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup 2>/dev/null || true)"
+    [ -n "$CG_REL" ] || CG_REL="/"
+    _eval="$(awk -v cgrel="$CG_REL" -v requested="$PIKES_MEMORY_CEILING" -v cpus="$PIKES_CPUS" -v pids="$PIKES_PIDS" '
+        function readnum(path,    line) {
+            if ((getline line < path) <= 0) return -1
+            close(path)
+            if (line !~ /^[0-9]+$/) return -1
+            return line + 0
+        }
+        BEGIN {
+            mem_total = 0; mem_avail = 0
+            while ((getline line < "/proc/meminfo") > 0) {
+                if (line ~ /^MemTotal:/)      { split(line, a, /[ \t]+/); mem_total = a[2] * 1024 }
+                if (line ~ /^MemAvailable:/)  { split(line, a, /[ \t]+/); mem_avail = a[2] * 1024 }
+            }
+            close("/proc/meminfo")
+            parent_max = -1; parent_avail = -1
+            path = cgrel
+            if (path == "/") path = ""
+            while (1) {
+                base = "/sys/fs/cgroup" path
+                m = readnum(base "/memory.max")
+                if (m >= 0) {
+                    if (parent_max < 0 || m < parent_max) parent_max = m
+                    cur = readnum(base "/memory.current")
+                    if (cur < 0) cur = 0
+                    if (m - cur >= 0 && (parent_avail < 0 || m - cur < parent_avail)) parent_avail = m - cur
+                }
+                if (path == "" || path == "/") break
+                sub(/\/[^\/]*$/, "", path)
+            }
+            usable = mem_avail
+            if (mem_total > 0 && (usable <= 0 || usable > mem_total)) usable = mem_total
+            if (parent_max >= 0 && parent_max < usable) usable = parent_max
+            if (parent_avail >= 0 && parent_avail < usable) usable = parent_avail
+            if (usable < 0) usable = 0
+            headroom = usable * 0.30
+            floor = 4 * 1024 * 1024 * 1024
+            if (headroom < floor) headroom = floor
+            max_ceiling = usable - headroom
+            if (max_ceiling < 0) max_ceiling = 0
+            req = requested
+            if (req ~ /g$/) req = substr(req, 1, length(req) - 1) * 1024 * 1024 * 1024
+            else if (req ~ /m$/) req = substr(req, 1, length(req) - 1) * 1024 * 1024
+            ceiling = req
+            if (ceiling > max_ceiling) ceiling = max_ceiling
+            if (ceiling < 0) ceiling = 0
+            printf "BUDGET_MEM_BYTES=%d\n", int(ceiling)
+            printf "BUDGET_USABLE_BYTES=%d\n", int(usable)
+            printf "BUDGET_HEADROOM_BYTES=%d\n", int(headroom)
+            printf "BUDGET_REQUESTED_BYTES=%d\n", int(req)
+            printf "BUDGET_HOST_TOTAL_BYTES=%d\n", int(mem_total)
+            printf "BUDGET_HOST_AVAIL_BYTES=%d\n", int(mem_avail)
+            printf "BUDGET_PARENT_MAX=%d\n", int(parent_max)
+            printf "BUDGET_PARENT_AVAIL=%d\n", int(parent_avail)
+            printf "BUDGET_CPUS=%s\n", cpus
+            printf "BUDGET_PIDS=%s\n", pids
+        }
+    ')"
+    eval "$_eval"
+    BUDGET_USABLE_HUMAN="$(human_bytes "$BUDGET_USABLE_BYTES")"
+    BUDGET_HEADROOM_HUMAN="$(human_bytes "$BUDGET_HEADROOM_BYTES")"
+    BUDGET_MEM_HUMAN="$(human_bytes "$BUDGET_MEM_BYTES")"
+    BUDGET_REQUESTED_HUMAN="$(human_bytes "$BUDGET_REQUESTED_BYTES")"
+}
+
+refuse_budget() {
+    [ "$BUDGET_MEM_BYTES" -ge 1073741824 ] || die "memory ceiling $(human_bytes "$BUDGET_MEM_BYTES") is below the 1 GiB floor after reserving $(human_bytes "$BUDGET_HEADROOM_BYTES") headroom from $(human_bytes "$BUDGET_USABLE_BYTES") usable host memory; refusing heavy work"
+}
+
+docker_free_mib() {
+    root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+    [ -n "$root" ] || { echo 0; return; }
+    df -Pm "$root" 2>/dev/null | awk 'NR == 2 { print $4 }' || echo 0
+}
+
+check_disk() {
+    mkdir -p "$STATE" "$RUNS" "$CARGO_HOME_DIR" "$TARGET_DIR"
+    state_free="$(df -Pm "$STATE" 2>/dev/null | awk 'NR == 2 { print $4 }' || echo 0)"
+    docker_free="$(docker_free_mib)"
+    [ "${state_free:-0}" -ge "$PIKES_MIN_STATE_FREE_MIB" ] || die "state filesystem has ${state_free:-0} MiB free, need >= ${PIKES_MIN_STATE_FREE_MIB} MiB ($STATE)"
+    [ "${docker_free:-0}" -ge "$PIKES_MIN_DOCKER_FREE_MIB" ] || die "Docker data root has ${docker_free:-0} MiB free, need >= ${PIKES_MIN_DOCKER_FREE_MIB} MiB"
+}
+
+# Start the bounded container described by the _R_* globals below.
+# Usage: start_bounded_container CMD...
+_r_docker_run() {
+    if [ "$_R_REPO" = "ro" ]; then
+        docker run -d --name "$_R_CNAME" --label "$LABEL" \
+            --init --memory="$BUDGET_MEM_BYTES" --memory-swap="$BUDGET_MEM_BYTES" \
+            --cpus="$BUDGET_CPUS" --pids-limit="$BUDGET_PIDS" \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --network="$_R_NET" --user "$_R_USER" \
+            --ulimit nofile=4096:4096 --ulimit core=0:0 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m \
+            --tmpfs /dev/shm:rw,nosuid,nodev,size=128m \
+            --workdir /pikes \
+            --env "HOME=/lab/home" --env "CARGO_HOME=/lab/cargo" \
+            --env "CARGO_TARGET_DIR=/lab/target" \
+            --env "CARGO_BUILD_JOBS=$PIKES_CARGO_JOBS" \
+            --env "RUST_TEST_THREADS=$PIKES_TEST_THREADS" \
+            --env "CARGO_INCREMENTAL=0" \
+            --env "XDG_RUNTIME_DIR=/lab/run" \
+            --env "XDG_CACHE_HOME=/lab/home/.cache" \
+            --env "TMPDIR=/tmp" \
+            --env "PIKES_ARTIFACT_DIR=/lab/out" \
+            --env "PIKES_RUN_ID=$_R_NAME" --env "RUST_BACKTRACE=1" \
+            -v "$STATE/cargo:/lab/cargo:rw" \
+            -v "$STATE/target:/lab/target:rw" \
+            -v "$_R_DIR/home:/lab/home:rw" \
+            -v "$_R_DIR/run:/lab/run:rw" \
+            -v "$_R_OUT:/lab/out:rw" \
+            -v "$ROOT:/pikes:ro" \
+            -v "$LAB/exec.sh:/lab/exec.sh:ro" \
+            "$_R_IMAGE" sh /lab/exec.sh "$@"
+    elif [ "$_R_REPO" = "rw" ]; then
+        docker run -d --name "$_R_CNAME" --label "$LABEL" \
+            --init --memory="$BUDGET_MEM_BYTES" --memory-swap="$BUDGET_MEM_BYTES" \
+            --cpus="$BUDGET_CPUS" --pids-limit="$BUDGET_PIDS" \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --network="$_R_NET" --user "$_R_USER" \
+            --ulimit nofile=4096:4096 --ulimit core=0:0 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m \
+            --tmpfs /dev/shm:rw,nosuid,nodev,size=128m \
+            --workdir /pikes \
+            --env "HOME=/lab/home" --env "CARGO_HOME=/lab/cargo" \
+            --env "CARGO_TARGET_DIR=/lab/target" \
+            --env "CARGO_BUILD_JOBS=$PIKES_CARGO_JOBS" \
+            --env "RUST_TEST_THREADS=$PIKES_TEST_THREADS" \
+            --env "CARGO_INCREMENTAL=0" \
+            --env "XDG_RUNTIME_DIR=/lab/run" \
+            --env "XDG_CACHE_HOME=/lab/home/.cache" \
+            --env "TMPDIR=/tmp" \
+            --env "PIKES_ARTIFACT_DIR=/lab/out" \
+            --env "PIKES_RUN_ID=$_R_NAME" --env "RUST_BACKTRACE=1" \
+            -v "$STATE/cargo:/lab/cargo:rw" \
+            -v "$STATE/target:/lab/target:rw" \
+            -v "$_R_DIR/home:/lab/home:rw" \
+            -v "$_R_DIR/run:/lab/run:rw" \
+            -v "$_R_OUT:/lab/out:rw" \
+            -v "$ROOT:/pikes:rw" \
+            -v "$LAB/exec.sh:/lab/exec.sh:ro" \
+            "$_R_IMAGE" sh /lab/exec.sh "$@"
+    else
+        docker run -d --name "$_R_CNAME" --label "$LABEL" \
+            --init --memory="$BUDGET_MEM_BYTES" --memory-swap="$BUDGET_MEM_BYTES" \
+            --cpus="$BUDGET_CPUS" --pids-limit="$BUDGET_PIDS" \
+            --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --network="$_R_NET" --user "$_R_USER" \
+            --ulimit nofile=4096:4096 --ulimit core=0:0 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m \
+            --tmpfs /dev/shm:rw,nosuid,nodev,size=128m \
+            --workdir /pikes \
+            --env "HOME=/lab/home" --env "CARGO_HOME=/lab/cargo" \
+            --env "CARGO_TARGET_DIR=/lab/target" \
+            --env "CARGO_BUILD_JOBS=$PIKES_CARGO_JOBS" \
+            --env "RUST_TEST_THREADS=$PIKES_TEST_THREADS" \
+            --env "CARGO_INCREMENTAL=0" \
+            --env "XDG_RUNTIME_DIR=/lab/run" \
+            --env "XDG_CACHE_HOME=/lab/home/.cache" \
+            --env "TMPDIR=/tmp" \
+            --env "PIKES_ARTIFACT_DIR=/lab/out" \
+            --env "PIKES_RUN_ID=$_R_NAME" --env "RUST_BACKTRACE=1" \
+            -v "$STATE/cargo:/lab/cargo:rw" \
+            -v "$STATE/target:/lab/target:rw" \
+            -v "$_R_DIR/home:/lab/home:rw" \
+            -v "$_R_DIR/run:/lab/run:rw" \
+            -v "$_R_OUT:/lab/out:rw" \
+            -v "$LAB/exec.sh:/lab/exec.sh:ro" \
+            "$_R_IMAGE" sh /lab/exec.sh "$@"
+    fi
+}
+
+# Wait for a running container, capture logs and cgroup v2 metrics, remove it.
+# Reads _W_CID _W_CNAME _W_DIR _W_OUT _W_TIMEOUT; sets LAST_STATUS and LAST_OUT.
+_wait_finish() {
+    _timeout_file="$_W_DIR/timed-out"
+    rm -f "$_timeout_file"
+    (
+        sleep "$_W_TIMEOUT"
+        : > "$_timeout_file"
+        docker kill "$_W_CID" >/dev/null 2>&1 || true
+    ) &
+    _watcher=$!
+
+    printf '0\n' > "$_W_DIR/exit"
+    docker wait "$_W_CID" > "$_W_DIR/exit.raw" 2>/dev/null || true
+    if [ -s "$_W_DIR/exit.raw" ]; then mv "$_W_DIR/exit.raw" "$_W_DIR/exit"; fi
+    LAST_STATUS="$(cat "$_W_DIR/exit" 2>/dev/null || echo 125)"
+    case "$LAST_STATUS" in ''|*[!0-9]*) LAST_STATUS=125 ;; esac
+    kill "$_watcher" >/dev/null 2>&1 || true
+    wait "$_watcher" 2>/dev/null || true
+    _finished=$(date +%s)
+    _dur=$(( _finished - _W_STARTED ))
+
+    docker logs "$_W_CID" > "$_W_OUT/console.log" 2>&1 || true
+
+    _cg="$(find /sys/fs/cgroup -maxdepth 6 -type d -name "docker-$_W_CID.scope" 2>/dev/null | head -n1 || true)"
+    _metrics="$_W_OUT/metrics.txt"
+    {
+        printf 'container=%s\n' "$_W_CNAME"
+        printf 'exit_status=%s\n' "$LAST_STATUS"
+        printf 'timed_out=%s\n' "$([ -f "$_timeout_file" ] && echo yes || echo no)"
+        printf 'duration_s=%s\n' "$_dur"
+        printf 'requested_memory_bytes=%s\n' "$BUDGET_MEM_BYTES"
+        printf 'requested_cpus=%s\n' "$BUDGET_CPUS"
+        printf 'requested_pids=%s\n' "$BUDGET_PIDS"
+        printf 'image=%s\n' "$_W_IMAGE"
+        if [ -n "$_cg" ] && [ -d "$_cg" ]; then
+            for _f in memory.max memory.current memory.peak memory.swap.max memory.events cpu.max pids.max pids.peak; do
+                if [ -r "$_cg/$_f" ]; then
+                    printf '%s=%s\n' "$_f" "$(tr '\n' ' ' < "$_cg/$_f")"
+                fi
+            done
+        else
+            printf 'cgroup_metrics=UNAVAILABLE\n'
+        fi
+    } > "$_metrics"
+
+    if [ -r "$_W_OUT/container-metrics.txt" ]; then
+        grep -E '^(memory\.|cpu\.|pids\.)' "$_W_OUT/container-metrics.txt" >> "$_metrics" 2>/dev/null || true
+    fi
+    docker rm -f "$_W_CID" >/dev/null 2>&1 || true
+
+    _ev="$(grep '^memory.events=' "$_metrics" 2>/dev/null | tail -n1 | sed 's/^memory.events=//' || true)"
+    _oom="$(printf '%s\n' "$_ev" | awk '{for(i=1;i<=NF;i++) if($i=="oom_kill") print $(i+1)}' | tail -n1 || true)"
+    _peak="$(awk -F= '$1 == "memory.peak" { print $2 }' "$_metrics" 2>/dev/null | tail -n1 || true)"
+    _timed="no"; [ -f "$_timeout_file" ] && _timed=yes
+    printf 'lab: run=%s exit=%s duration=%ss peak=%s oom_kill=%s timed_out=%s\n' \
+        "$_W_NAME" "$LAST_STATUS" "$_dur" "${_peak:-n/a}${_peak:+ bytes}" "${_oom:-n/a}" "$_timed" >&2
+    printf 'lab: artifacts=%s\n' "$_W_OUT" >&2
+
+    if [ "$LAST_STATUS" = "0" ]; then
+        head -c 262144 "$_W_OUT/console.log" 2>/dev/null || true
+        printf '\n' >&2
+    else
+        tail -c 65536 "$_W_OUT/console.log" 2>/dev/null >&2 || true
+        if [ "$_timed" = "yes" ]; then
+            printf 'lab: FAIL: container timed out after %ss (timeout, not OOM)\n' "$_W_TIMEOUT" >&2
+        elif [ "${_oom:-0}" -gt 0 ] 2>/dev/null; then
+            printf 'lab: FAIL: container OOM-killed (memory.events oom_kill=%s peak=%s bytes)\n' "$_oom" "${_peak:-n/a}" >&2
+        fi
+    fi
+    LAST_OUT="$_W_OUT"
+}
+
+# Run a command in the bounded lab container.
+# Usage: run_bounded NAME IMAGE USER NETWORK TIMEOUT OUTDIR REPO_MODE -- CMD...
+run_bounded() {
+    _R_NAME="$1"; _R_IMAGE="$2"; _R_USER="$3"; _R_NET="$4"; _W_TIMEOUT="$5"; _W_OUT="$6"; _R_REPO="$7"
+    shift 7
+    [ "${1:-}" = "--" ] && shift
+    _R_DIR="$RUNS/$_R_NAME"
+    _R_OUT="$_W_OUT"
+    mkdir -p "$_W_OUT" "$_R_DIR/home" "$_R_DIR/run"
+    chmod 700 "$_R_DIR" "$_R_DIR/home" "$_R_DIR/run"
+    _R_CNAME="pikes-lab-$(date +%s)-$$-$_R_NAME"
+    _W_CNAME="$_R_CNAME"
+    _W_NAME="$_R_NAME"
+    _W_IMAGE="$_R_IMAGE"
+    _W_DIR="$_R_DIR"
+    _W_STARTED=$(date +%s)
+
+    if ! _W_CID="$(_r_docker_run "$@" 2>&1)"; then
+        printf 'lab: failed to start container: %s\n' "$_W_CID" >&2
+        docker rm -f "$_R_CNAME" >/dev/null 2>&1 || true
+        LAST_STATUS=125
+        return 125
+    fi
+    _W_CID="$(printf '%s' "$_W_CID" | tail -n1)"
+    _wait_finish
+    return "$LAST_STATUS"
+}
+
+require_image() {
+    docker image inspect "$PIKES_IMAGE_TAG" >/dev/null 2>&1 || die "lab image $PIKES_IMAGE_TAG is not built; run ./lab/run image (explicit network fetch phase)"
+}
+
+artifact_dir() {
+    printf '%s/%s-%s\n' "$LAB/artifacts" "$1" "$(date +%s)"
+}
+
+cmd_doctor() {
+    need_cmd docker; need_cmd awk; need_cmd df; need_cmd find
+    log "== pikes lab doctor =="
+    docker info >/dev/null 2>&1 || die "docker daemon not reachable"
+    log "docker: $(docker --version 2>/dev/null || true)"
+    [ -d /sys/fs/cgroup ] || die "cgroup v2 filesystem not present"
+    for c in memory cpu pids; do
+        grep -qw "$c" /sys/fs/cgroup/cgroup.controllers 2>/dev/null || die "cgroup v2 controller missing on host: $c"
+    done
+    log "host cgroup v2 controllers: $(tr '\n' ' ' < /sys/fs/cgroup/cgroup.controllers)"
+
+    compute_budget
+    log "host memory: total=$(human_bytes "$BUDGET_HOST_TOTAL_BYTES") available=$(human_bytes "$BUDGET_HOST_AVAIL_BYTES") parent_max=$BUDGET_PARENT_MAX parent_avail=$BUDGET_PARENT_AVAIL"
+    log "budget: usable=$(human_bytes "$BUDGET_USABLE_BYTES") headroom=$(human_bytes "$BUDGET_HEADROOM_BYTES") requested=$(human_bytes "$BUDGET_REQUESTED_BYTES") ceiling=$(human_bytes "$BUDGET_MEM_BYTES") cpus=$BUDGET_CPUS pids=$BUDGET_PIDS"
+    if [ "$BUDGET_MEM_BYTES" -lt "$BUDGET_REQUESTED_BYTES" ]; then
+        log "NOTE: memory ceiling reduced from $(human_bytes "$BUDGET_REQUESTED_BYTES") to preserve headroom"
+    fi
+    refuse_budget
+
+    mkdir -p "$STATE" "$RUNS" "$CARGO_HOME_DIR" "$TARGET_DIR" "$LAB/artifacts"
+    state_free="$(df -Pm "$STATE" | awk 'NR == 2 { print $4 }')"
+    docker_free="$(docker_free_mib)"
+    log "disk: state_free=${state_free}MiB (need >= ${PIKES_MIN_STATE_FREE_MIB}) docker_root_free=${docker_free}MiB (need >= ${PIKES_MIN_DOCKER_FREE_MIB})"
+    check_disk
+
+    _probe_out="$LAB/artifacts/doctor-$(date +%s)"
+    mkdir -p "$_probe_out"
+    _image="$PIKES_BASE_IMAGE"
+    if docker image inspect "$PIKES_IMAGE_TAG" >/dev/null 2>&1; then
+        _image="$PIKES_IMAGE_TAG"
+    fi
+    _probe_status=0
+    run_bounded "doctor-probe" "$_image" "1000:1000" "none" 60 "$_probe_out" "ro" -- \
+        sh -c '
+set -e
+echo "uid=$(id -u)"
+echo "gid=$(id -g)"
+echo "memory.max=$(cat /sys/fs/cgroup/memory.max)"
+echo "memory.swap.max=$(cat /sys/fs/cgroup/memory.swap.max)"
+echo "cpu.max=$(cat /sys/fs/cgroup/cpu.max)"
+echo "pids.max=$(cat /sys/fs/cgroup/pids.max)"
+echo "noprivs=$(awk "/^NoNewPrivs:/{print \$2}" /proc/self/status)"
+echo "seccomp=$(awk "/^Seccomp:/{print \$2}" /proc/self/status)"
+echo "capeff=$(awk "/^CapEff:/{print \$2}" /proc/self/status)"
+echo "wayland_display=${WAYLAND_DISPLAY-unset}"
+echo "display=${DISPLAY-unset}"
+echo "dbus_session=${DBUS_SESSION_BUS_ADDRESS-unset}"
+echo "xdg_runtime_dir=${XDG_RUNTIME_DIR-unset}"
+echo "env_dump_has_host_paths=$(env | grep -cE "^(WAYLAND_DISPLAY|DISPLAY|DBUS_SESSION_BUS_ADDRESS|HYPRLAND_INSTANCE_SIGNATURE)=" || true)"
+echo "net_non_lo=$(ls /sys/class/net | grep -vc "^lo$" || true)"
+echo "net_lo=$(test -e /sys/class/net/lo && echo yes || echo no)"
+echo "routes=$(awk "NR>1 && \$2 != \"00000000\"" /proc/net/route 2>/dev/null | wc -l)"
+echo "state_writable=$(test -w /lab/out && echo yes || echo no)"
+' || _probe_status=$?
+
+    _probe_log="$_probe_out/console.log"
+    if [ "$_probe_status" != "0" ]; then
+        log "doctor: FAIL: probe container exited $_probe_status"
+        [ -f "$_probe_log" ] && tail -n 40 "$_probe_log"
+        return 1
+    fi
+    _val() { awk -v k="$1" -F= '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_probe_log"; }
+    _fail=0
+    _expect() {
+        _k="$1"; _want="$2"; _got="$(_val "$_k")"
+        if [ "$_got" = "$_want" ]; then
+            log "doctor: PASS $_k=$_got"
+        else
+            log "doctor: FAIL $_k=$_got (expected $_want)"; _fail=1
+        fi
+    }
+    _expect uid 1000
+    _expect gid 1000
+    _expect memory.max "$BUDGET_MEM_BYTES"
+    _expect memory.swap.max 0
+    _expect cpu.max "${BUDGET_CPUS}00000 100000"
+    _expect pids.max "$BUDGET_PIDS"
+    _expect noprivs 1
+    _expect seccomp 2
+    _expect capeff 0000000000000000
+    _expect wayland_display unset
+    _expect display unset
+    _expect dbus_session unset
+    _expect xdg_runtime_dir /lab/run
+    _expect env_dump_has_host_paths 0
+    _expect net_non_lo 0
+    _expect net_lo yes
+    _expect routes 0
+    _expect state_writable yes
+
+    if docker image inspect "$PIKES_IMAGE_TAG" >/dev/null 2>&1; then
+        _actual="$(docker image inspect "$PIKES_IMAGE_TAG" --format '{{.Id}}')"
+        if [ -f "$IMAGE_LOCK" ]; then
+            _locked="$(awk -F= '$1 == "image_id" { print $2 }' "$IMAGE_LOCK")"
+            if [ "$_actual" = "$_locked" ]; then
+                log "doctor: PASS image=$PIKES_IMAGE_TAG id=$_actual (matches lab/image.lock)"
+            else
+                log "doctor: FAIL image id mismatch: built=$_actual locked=$_locked"; _fail=1
+            fi
+        else
+            log "doctor: FAIL lab/image.lock missing; run ./lab/run image"; _fail=1
+        fi
+        _rv_out="$_probe_out/rustc"
+        mkdir -p "$_rv_out"
+        run_bounded "doctor-toolchain" "$PIKES_IMAGE_TAG" "1000:1000" "none" 60 "$_rv_out" "none" -- \
+            sh -c 'echo "rustc=$(rustc --version)"; echo "cargo=$(cargo --version)"; echo "clippy=$(command -v cargo-clippy || echo missing)"; echo "rustfmt=$(command -v rustfmt || echo missing)"; echo "jq=$(command -v jq || echo missing)"; echo "node=$(command -v node || echo missing)"; echo "omarchy_path=${OMARCHY_PATH-unset}"; echo "omarchy_release=$(cat /etc/pikes-lab-omarchy 2>/dev/null || echo missing)"; echo "omarchy_bin=$(test -x /usr/share/omarchy/bin/omarchy && echo yes || echo no)"; echo "omarchy_test=$(test -f /usr/share/omarchy/test/all && echo yes || echo no)"; echo "omarchy_shell=$(test -d /usr/share/omarchy/shell && echo yes || echo no)"' >/dev/null 2>&1 || true
+        _tc() { awk -v k="$1" -F= '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_rv_out/console.log"; }
+        _rv="$(_tc rustc)"
+        case "$_rv" in
+            "rustc $PIKES_RUST_VERSION "*) log "doctor: PASS $_rv" ;;
+            *) log "doctor: FAIL rustc version: '$_rv' (expected $PIKES_RUST_VERSION)"; _fail=1 ;;
+        esac
+        _om="$(_tc omarchy_release)"
+        if [ "$_om" = "$PIKES_OMARCHY_TAG $PIKES_OMARCHY_COMMIT" ] && [ "$(_tc omarchy_bin)" = yes ] && [ "$(_tc omarchy_test)" = yes ] && [ "$(_tc omarchy_shell)" = yes ] && [ "$(_tc omarchy_path)" = /usr/share/omarchy ]; then
+            log "doctor: PASS omarchy fixture: $PIKES_OMARCHY_TAG ($PIKES_OMARCHY_COMMIT) at /usr/share/omarchy"
+        else
+            log "doctor: FAIL omarchy fixture: release='$_om' bin=$(_tc omarchy_bin) test=$(_tc omarchy_test) shell=$(_tc omarchy_shell) path=$(_tc omarchy_path)"; _fail=1
+        fi
+        if [ -f "$LAB/omarchy.lock" ] && [ -f "$IMAGE_LOCK" ]; then
+            _lsha="$(awk -F= '$1 == "omarchy_tarball_sha256" { print $2 }' "$LAB/omarchy.lock")"
+            _isha="$(awk -F= '$1 == "omarchy_tarball_sha256" { print $2 }' "$IMAGE_LOCK")"
+            if [ -n "$_lsha" ] && [ "$_lsha" = "$_isha" ]; then
+                log "doctor: PASS omarchy tarball sha256=$_lsha"
+            else
+                log "doctor: FAIL omarchy tarball sha256 mismatch: lock=$_lsha image=$_isha"; _fail=1
+            fi
+        fi
+        log "doctor: toolchain: $(_tc rustc); $(_tc cargo); clippy=$(_tc clippy); rustfmt=$(_tc rustfmt); jq=$(_tc jq); node=$(_tc node)"
+    else
+        log "doctor: FAIL image $PIKES_IMAGE_TAG not built; run ./lab/run image"; _fail=1
+    fi
+    log "doctor probe artifacts: $_probe_out"
+    if [ "$_fail" = "0" ]; then log "doctor: PASS"; else log "doctor: FAIL"; return 1; fi
+}
+
+cmd_image() {
+    need_cmd docker; need_cmd awk; need_cmd df
+    compute_budget; refuse_budget
+    mkdir -p "$STATE" "$LAB" "$LAB/artifacts"
+    _out="$(artifact_dir image)"
+    mkdir -p "$_out"
+    _cname="pikes-lab-image-$(date +%s)-$$"
+    _conf="$STATE/pacman.conf"
+    sed "s|@SNAPSHOT@|$PIKES_ARCH_SNAPSHOT|g" "$LAB/pacman.conf.in" > "$_conf"
+    log "building $PIKES_IMAGE_TAG: omarchy $PIKES_OMARCHY_TAG ($PIKES_OMARCHY_COMMIT) on $PIKES_BASE_IMAGE snapshot=$PIKES_ARCH_SNAPSHOT (bounded, explicit network phase)"
+    _cid=""
+    if ! _cid="$(docker run -d --name "$_cname" --label "$LABEL" \
+        --init --memory="$BUDGET_MEM_BYTES" --memory-swap="$BUDGET_MEM_BYTES" \
+        --cpus="$BUDGET_CPUS" --pids-limit="$BUDGET_PIDS" \
+        --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --network=host --user 0:0 \
+        --ulimit core=0:0 \
+        --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+        -v "$_conf:/etc/pacman.conf:ro" \
+        -v "$_out:/lab/out:rw" \
+        --workdir / \
+        "$PIKES_BASE_IMAGE" \
+        sh -c "set -e
+            pacman -Syu --noconfirm --disable-download-timeout
+            pacman -S --noconfirm --needed --disable-download-timeout $PIKES_PACKAGES
+            mkdir -p /usr/share/omarchy
+            echo 'fetching pinned Omarchy $PIKES_OMARCHY_TAG tarball'
+            curl -fsSL '$PIKES_OMARCHY_URL' -o /lab/out/omarchy.tar.gz
+            sha256sum /lab/out/omarchy.tar.gz > /lab/out/omarchy-tarball.sha256
+            tar -xzf /lab/out/omarchy.tar.gz -C /usr/share/omarchy --strip-components=1
+            rm -f /lab/out/omarchy.tar.gz
+            test -x /usr/share/omarchy/bin/omarchy
+            test -f /usr/share/omarchy/test/all
+            test -d /usr/share/omarchy/shell
+            printf '%s\n' '$PIKES_OMARCHY_TAG $PIKES_OMARCHY_COMMIT' > /etc/pikes-lab-omarchy
+            sync
+            pacman -Q > /lab/out/packages.txt
+            rustc --version > /lab/out/rustc.txt
+            cargo --version > /lab/out/cargo.txt
+            find /usr/share/omarchy -maxdepth 2 -type d | sort > /lab/out/omarchy-tree.txt
+            pacman -Scc --noconfirm >/dev/null
+            rm -rf /tmp/* /var/tmp/* /var/cache/pacman/pkg/*
+            " 2>&1)"; then
+        printf 'lab: failed to start image build: %s\n' "$_cid" >&2
+        return 1
+    fi
+    _cid="$(printf '%s' "$_cid" | tail -n1)"
+    _started=$(date +%s)
+    (
+        sleep 1800
+        : > "$_out/timed-out"
+        docker kill "$_cid" >/dev/null 2>&1 || true
+    ) &
+    _watcher=$!
+    _status=0
+    docker wait "$_cid" > "$_out/exit" 2>/dev/null || true
+    _status="$(cat "$_out/exit" 2>/dev/null || echo 125)"
+    kill "$_watcher" >/dev/null 2>&1 || true; wait "$_watcher" 2>/dev/null || true
+    docker logs "$_cid" > "$_out/console.log" 2>&1 || true
+    _cg="$(find /sys/fs/cgroup -maxdepth 6 -type d -name "docker-$_cid.scope" 2>/dev/null | head -n1 || true)"
+    {
+        printf 'exit_status=%s\n' "$_status"
+        printf 'duration_s=%s\n' "$(( $(date +%s) - _started ))"
+        if [ -n "$_cg" ] && [ -d "$_cg" ]; then
+            for _f in memory.max memory.peak memory.swap.max memory.events cpu.max pids.max; do
+                [ -r "$_cg/$_f" ] && printf '%s=%s\n' "$_f" "$(tr '\n' ' ' < "$_cg/$_f")"
+            done
+        fi
+    } > "$_out/metrics.txt"
+    tail -n 20 "$_out/console.log" >&2 || true
+    if [ "$_status" != "0" ] || [ -f "$_out/timed-out" ]; then
+        log "image build FAILED (status=$_status); container left for inspection: $_cname"
+        return 1
+    fi
+    _id="$(docker commit \
+        --change 'USER root' --change 'WORKDIR /pikes' \
+        --change 'ENV OMARCHY_PATH=/usr/share/omarchy' \
+        --change 'ENV PATH=/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+        -m "pikes lab minimal Omarchy $PIKES_OMARCHY_TAG userspace fixture on Arch snapshot $PIKES_ARCH_SNAPSHOT" \
+        "$_cname" "$PIKES_IMAGE_TAG")"
+    docker rm -f "$_cid" >/dev/null 2>&1 || true
+    _pkgs_sha="$(sha256sum "$_out/packages.txt" | awk '{print $1}')"
+    _rust_ver="$(awk '{print $2}' "$_out/rustc.txt" 2>/dev/null || true)"
+    _omarchy_sha="$(awk '{print $1}' "$_out/omarchy-tarball.sha256" 2>/dev/null || true)"
+    {
+        printf 'omarchy_tag=%s\n' "$PIKES_OMARCHY_TAG"
+        printf 'omarchy_commit=%s\n' "$PIKES_OMARCHY_COMMIT"
+        printf 'omarchy_url=%s\n' "$PIKES_OMARCHY_URL"
+        printf 'omarchy_tarball_sha256=%s\n' "$_omarchy_sha"
+    } > "$LAB/omarchy.lock"
+    {
+        printf 'image_tag=%s\n' "$PIKES_IMAGE_TAG"
+        printf 'image_id=%s\n' "$_id"
+        printf 'base_image=%s\n' "$PIKES_BASE_IMAGE"
+        printf 'arch_snapshot=%s\n' "$PIKES_ARCH_SNAPSHOT"
+        printf 'rust_version=%s\n' "$_rust_ver"
+        printf 'omarchy_tag=%s\n' "$PIKES_OMARCHY_TAG"
+        printf 'omarchy_commit=%s\n' "$PIKES_OMARCHY_COMMIT"
+        printf 'omarchy_tarball_sha256=%s\n' "$_omarchy_sha"
+        printf 'packages_sha256=%s\n' "$_pkgs_sha"
+        printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$IMAGE_LOCK"
+    cp "$_out/packages.txt" "$LAB/image-packages.lock"
+    log "built $PIKES_IMAGE_TAG id=$_id rust=$_rust_ver omarchy=$PIKES_OMARCHY_TAG($PIKES_OMARCHY_COMMIT) tarball_sha256=$_omarchy_sha packages_sha256=$_pkgs_sha"
+    log "wrote lab/image.lock, lab/omarchy.lock and lab/image-packages.lock"
+}
+
+cmd_fetch() {
+    require_image; compute_budget; refuse_budget; check_disk
+    _out="$(artifact_dir fetch)"
+    log "fetching Cargo dependencies inside the bounded container (network=host, source rw)"
+    run_bounded "fetch" "$PIKES_IMAGE_TAG" "1000:1000" "host" 900 "$_out" "rw" -- \
+        sh -c 'if [ -f Cargo.toml ]; then cargo fetch; else echo "no Cargo.toml yet"; exit 2; fi'
+}
+
+cmd_shell() {
+    require_image; compute_budget; refuse_budget; check_disk
+    _out="$(artifact_dir shell)"
+    run_bounded "shell" "$PIKES_IMAGE_TAG" "1000:1000" "none" 600 "$_out" "ro" -- "$@"
+}
+
+cmd_build() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir build)"
+    run_bounded "build" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_BUILD_TIMEOUT" "$_out" "ro" -- \
+        cargo build --locked --offline -j "$PIKES_CARGO_JOBS"
+}
+
+cmd_test() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir test)"
+    run_bounded "test" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_TEST_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" -- --test-threads="$PIKES_TEST_THREADS"
+}
+
+cmd_faults() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir faults)"
+    run_bounded "faults" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_FAULT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test faults -- --test-threads="$PIKES_TEST_THREADS" --nocapture
+}
+
+cmd_bench() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir bench)"
+    run_bounded "bench" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_FAULT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --release --test bench -- --test-threads=1 --nocapture
+}
+
+cmd_fmt() {
+    require_image; compute_budget; refuse_budget; check_disk
+    _out="$(artifact_dir fmt)"
+    run_bounded "fmt" "$PIKES_IMAGE_TAG" "1000:1000" "none" 300 "$_out" "ro" -- \
+        cargo fmt --all -- --check
+}
+
+cmd_clippy() {
+    require_image; compute_budget; refuse_budget; check_disk
+    _out="$(artifact_dir clippy)"
+    run_bounded "clippy" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_BUILD_TIMEOUT" "$_out" "ro" -- \
+        cargo clippy --locked --offline -j "$PIKES_CARGO_JOBS" --all-targets -- -D warnings
+}
+
+cmd_omarchy() {
+    log "SKIP: ./lab/run omarchy is not available at M0 (no pinned Omarchy shell fixture yet)."
+    log "A fixture stub is not evidence of shell integration. Gate G4 remains open."
+    return 3
+}
+
+cmd_clean() {
+    need_cmd docker
+    _rm_image=0; _rm_target=0; _rm_cargo=0
+    for a in "$@"; do
+        case "$a" in
+            --image) _rm_image=1 ;;
+            --target) _rm_target=1 ;;
+            --cargo) _rm_cargo=1 ;;
+            *) die "unknown clean option: $a" ;;
+        esac
+    done
+    _ids="$(docker ps -aq --filter "label=$LABEL" 2>/dev/null || true)"
+    if [ -n "$_ids" ]; then
+        # shellcheck disable=SC2086
+        docker rm -f $_ids >/dev/null 2>&1 || true
+    fi
+    rm -rf "$RUNS"
+    [ "$_rm_target" = "1" ] && rm -rf "$TARGET_DIR"
+    [ "$_rm_cargo" = "1" ] && rm -rf "$CARGO_HOME_DIR"
+    if [ "$_rm_image" = "1" ]; then
+        docker image rm "$PIKES_IMAGE_TAG" >/dev/null 2>&1 || true
+        rm -f "$IMAGE_LOCK" "$LAB/image-packages.lock"
+    fi
+    log "cleaned pikes-lab containers and run dirs (label=$LABEL)"
+}
+
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    doctor)  cmd_doctor "$@" ;;
+    image)   cmd_image "$@" ;;
+    fetch)   cmd_fetch "$@" ;;
+    build)   cmd_build "$@" ;;
+    test)    cmd_test "$@" ;;
+    faults)  cmd_faults "$@" ;;
+    bench)   cmd_bench "$@" ;;
+    fmt)     cmd_fmt "$@" ;;
+    clippy)  cmd_clippy "$@" ;;
+    omarchy) cmd_omarchy "$@" ;;
+    clean)   cmd_clean "$@" ;;
+    shell)   cmd_shell "$@" ;;
+    help|-h|--help)
+        cat <<'EOF'
+usage: ./lab/run <command> [args]
+
+commands:
+  doctor      verify Docker, cgroup limits, host reserve, image pin, isolation
+  image       build the pinned minimal Arch/Rust lab image (explicit network phase)
+  fetch       fetch Cargo dependencies into the bounded cache (explicit network phase)
+  build       cargo build --locked --offline inside the bounded container
+  test        cargo test --locked --offline inside the bounded container
+  faults      run the fault-injection court inside the bounded container
+  bench       run the same-backend benchmark suite inside the bounded container
+  fmt         cargo fmt --check inside the bounded container
+  clippy      cargo clippy -D warnings inside the bounded container
+  omarchy     pinned Omarchy shell fixture court (unavailable at M0)
+  shell -- .. run a command inside the bounded container (source read-only)
+  clean [--image] [--target] [--cargo]   remove only pikes-lab resources
+EOF
+        ;;
+    *) die "unknown command: $cmd (try ./lab/run help)" ;;
+esac

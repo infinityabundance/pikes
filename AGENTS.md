@@ -6,6 +6,8 @@ Pikes is an independent Rust display system being developed for Omarchy Quattro.
 
 All work and testing must be done inside a docker minimal omarchy vm. do not run or test anything on the local host, ever.
 
+No python anywhere. Native Rust only.
+
 Read the nearest applicable AGENTS.md, the current Cargo manifest, the lab launcher and the tests for the code you will change, where present. Establish which behavior the current checkout actually implements. Use the implementation brief for design intent and the target revisions in the repository for API behavior. Keep the diff focused on the requested task. A roadmap entry alone is insufficient reason to add a crate, daemon, protocol or compatibility shim.
 
 On a new checkout with no implementation, build one vertical slice first. Set up the memory-limited lab. Start a Wayland server, a changing shared-memory (SHM) client and a separate software presentation worker. Kill the worker during a commit and demonstrate the recovery described below. Keep the login session, physical GPU backend and model integration for subsequent milestones.
