@@ -2511,3 +2511,120 @@ integration or model is implemented.
   crash recovery and this limitation note can be tightened. Until then keep
   the distinction between scheduled-kill avoidance and arbitrary-crash
   recovery explicit and keep observed kernel faults as evidence.
+
+## D40 — M1.1 first real unmodified terminal application court (`foot`), basic-US keymap expansion, minimal data-device object graph and toplevel-only scene role guard
+
+- **Decision:** deliver one real, unmodified terminal application under Pikes
+  and prove state preservation across presentation-worker termination in the
+  bounded offline lab. Pin Arch `foot 1.29.0-2` (pixman/SHM, no GPU) with
+  `ttf-dejavu 2.37+18+g9b5d1b2f-8` (plus transitive `fcft 3.3.3-1`, `fontconfig
+  2:2.18.4-1`, `freetype2 2.15.0-1`, `graphite 1:1.3.15-1`, `harfbuzz
+  15.2.0-1`, `libutf8proc 2.12.0-1`) in `PIKES_PACKAGES`, rebuild the lab image
+  through the explicit network phase `./lab/run image` as
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app` (id
+  `sha256:05d39d50f63fc21fb35ba9cf4e63b6f3259ec482776db999ad61e8ebf743e254`,
+  231 packages, `packages_sha256
+  d40badec86a55ca65b7aefe5f2a575ad8154bc5e617a4364ac69842fe4ebc333`; Omarchy
+  fixture `v4.6.3` commit `470ba00c…` unchanged), and add `foot_banner`/
+  version fields plus `doctor` foot/font checks. Run the unmodified binary
+  under the production authority with a private `XDG_RUNTIME_DIR`/home and
+  the existing headless software worker: new ignored `tests/app_terminal.rs`
+  (2 tests) and `./lab/run app-court` (offline, artifact dir
+  `lab/artifacts/app-court-*`, timeout `PIKES_APP_COURT_TIMEOUT=300`). Fix only
+  the minimal authority protocol gaps observed for the real app:
+  1. `src/session/wayland.rs` / `src/session/mod.rs`: advertise a minimal
+     `wl_data_device_manager` v3 global with `wl_data_source`/`wl_data_device`
+     object lifecycle (foot refuses to start without this global). Selection,
+     primary selection, offers and drag-and-drop data transfer are **not**
+     implemented.
+  2. `src/session/wayland.rs`: expand the static sealed-memfd XKB keymap text
+     from the tiny M1 subset to a self-contained basic-US alphanumeric subset
+     (letters/digits/basic punctuation/Escape/Tab/Return/BackSpace/Space/
+     Caps_Lock/Shift/Control/Alt + `modifier_map`; `ONE_LEVEL`/`TWO_LEVEL`),
+     validated by `xkbcli compile-keymap` (rc=0) and pinned libxkbcommon
+     base/shift translation. No system XKB database, compose, dead keys,
+     multi-layout groups, LEDs or new crate/XKB library in Pikes.
+  3. `src/session/mod.rs` `on_commit`: only surfaces holding an active
+     `xdg_toplevel` role enter the committed scene; roleless/cursor/subsurface
+     buffer commits release the buffer and complete callbacks immediately
+     without creating snapshots or top-level layers (subsurface composition
+     remains unsupported; foot CSD is disabled via its normal `csd.preferred=none`
+     option and its unused overlay subsurface is not committed).
+  Add default-suite protocol regressions `tests/app_protocol.rs` (3 tests: data
+  device manager v3 + compositor/seat minimum versions, expanded keymap text +
+  xkbcli compilation, non-toplevel commit guard) so `./lab/run test` covers the
+  gaps without foot. No new ctl commands, no new crates, `Cargo.lock` unchanged;
+  authority/pure-core boundary remains free of renderer/DRM/EGL/GBM/libseat
+  tokens.
+- **Court scenarios:** (1) idle worker `SIGKILL` with a real foot terminal
+  running its `/bin/sh` PTY fixture: synthetic `a,b,c,Return` yields proof
+  `abc` and a changed display; restored output after replacement worker is
+  byte-equal to the pre-kill pixels with new epoch/pid; terminal PID and opaque
+  connection identity/focus unchanged, `accepted_connections=1`, no reconnect;
+  then `d,e,Backspace,Return` → proof `d` and `Shift+a,Return` → proof `A` over
+  the same connection; (2) `restore_pause` replacement is killed while paused
+  after writing its restored epoch frame but before its restore `Presented`
+  ack; next epoch restores the same pixels with unchanged terminal/connection/
+  focus, and `a,b,c,Return` still reaches the PTY and updates the display.
+  Both assert `stale_rejected=duplicates_ignored=rejected_commits=in_flight=
+  pending_callbacks=restoring=0`, bounded FD/RSS, bounded journal response
+  (`worker_failed`/`restoration_completed` observed), and clean teardown
+  (terminal, shell child, worker and authority PIDs gone).
+- **Why foot:** it is Wayland-native with a software/pixman SHM renderer, so
+  it needs no GPU/DRM/EGL, and it is a real terminal with a real shell/PTY
+  path rather than a Pikes-specific fixture; its startup requirements exercise
+  real Wayland globals, xdg configure/ack, SHM buffers/callbacks/releases,
+  output/seat/keyboard and XKB handling. The image build succeeded at the
+  pinned snapshot with `foot 1.29.0-2` and DejaVu Sans Mono, so no alternative
+  terminal was needed.
+- **Alternatives:** a toy/mock terminal or test-only shell hooks (rejected:
+  not evidence of a real app); patching/forking foot (rejected: unmodified
+  binary is the requirement); `weston-terminal` fallback (not needed; would
+  add Weston); a full XKB database/xkbcommon crate in Pikes (rejected: offline
+  lock/dependency change and would advertise layout semantics Pikes does not
+  manage); Smithay `DataDeviceState`/`Seat` input stack (rejected: requires
+  owning seat/focus state that Pikes deliberately implements in its pure
+  `InputState`, and would add clipboard state); implementing clipboard/DnD
+  transfer just to satisfy startup (rejected: not needed for the observed
+  use case and touches sensitive content); presenting non-toplevel surfaces as
+  top-level layers (rejected: protocol-incorrect scene pollution); enabling
+  foot CSD (rejected: requires unsupported subsurfaces; normal foot option
+  disables it).
+- **Risk / honest limits:** the `wl_data_device_manager` global is an object
+  graph only — foot believes clipboard exists at startup but copy/paste data
+  transfer is absent and no clipboard contents enter the authority or
+  diagnostics. Foot logs non-fatal warnings for optional globals it does not
+  find (primary selection, XDG activation, fractional scaling, server-side
+  cursors, toplevel icon, text input/IME). The keymap is a static basic-US
+  subset without compose/dead keys/multi-layout/key repeat timers; only
+  synthetic input via private `ctl.sock` is used. Only the main xdg_toplevel
+  is composited; subcompositor presence is required by foot startup but
+  synchronized subsurface/CSD composition is not implemented. Software
+  headless 320×240 only; no GPU/DRM, physical seat/login/lock, shell or broad
+  application compatibility claim. Court timings are debug-lab bounds, not
+  performance claims.
+- **Acceptance (fresh bounded-lab artifacts):** `./lab/run doctor` PASS
+  (`doctor-1798223758`, image id matches lock, foot banner + DejaVu monospace
+  checks PASS); `./lab/run test` PASS **112 passed + 3 ignored**
+  (`test-1798224182`, post-format re-run; same counts as `test-1798223814`:
+  52 lib, 3 `app_protocol`, 8 `authority_boundary`, 8 bench, 1 faults, 8
+  hostile, 7 input, 21 integration, 4 journal; ignored 2 `app_terminal`, 1
+  `faults_extended`); `./lab/run faults` PASS 101/101 copy + 101/101 arena
+  (`faults-1798223843`); authority boundary direct PASS 8/8
+  (`shell-1798223845`); `./lab/run app-court` PASS 2/2
+  (`app-court-1798223855`, `app-court-1798224160`, final
+  `app-court-1798224231`; foot 1.29.0-2; exact restored pixels; FD 12/12,
+  RSS delta ≤4 KiB); `fmt-fix`/`fmt` PASS (`fmt-fix-1798224228`,
+  `fmt-1798224229`); `clippy` PASS (`clippy-1798224230`); `seam` PASS
+  (`seam-1798223859`); `gl-seam` PASS
+  (`gl-seam-1798223881`, 5 release GL tests + probes/boundary); `bench` PASS
+  8/8 (`bench-1798223955`, release; observed plus/minus noise vs D37, no new
+  performance claim). Full 100,000 extended court and guest DRM courts NOT
+  RUN (production recovery state machines and feature-gated guest modules
+  unchanged).
+- **Reverse if:** a needed real application requires actual clipboard/DnD
+  transfer, popups/subsurfaces/CSD, full keyboard layout/compose/IME, or
+  another terminal/app; implement the smallest honest protocol behavior with
+  a corresponding real-app court and fresh evidence before broadening any
+  compatibility claim. Keep the role guard, static-keymap honesty, private
+  synthetic input gating and boundary checks.

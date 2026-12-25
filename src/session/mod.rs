@@ -2091,6 +2091,28 @@ impl SessionState {
             (buffer, callbacks)
         });
         let connection = key.connection;
+        // Only mapped xdg_toplevel surfaces enter the committed scene. Other
+        // client-visible roles (cursor surfaces, subsurfaces, roleless
+        // surfaces) are not composited in this minimal subset: release the
+        // buffer and complete callbacks immediately so a real client such as a
+        // terminal is never blocked, but do not present them as top-level
+        // scene layers. Subsurface semantics remain unsupported.
+        if !self.xdg_records.contains_key(&surface.id()) {
+            match buffer {
+                Some(BufferAssignment::NewBuffer(buffer)) => {
+                    buffer.release();
+                    self.complete_callbacks_now(callbacks);
+                }
+                Some(BufferAssignment::Removed) => {
+                    self.complete_callbacks_now(callbacks);
+                    if self.generations.contains_key(&key) {
+                        self.remove_surface_key(key);
+                    }
+                }
+                None => self.complete_callbacks_now(callbacks),
+            }
+            return;
+        }
         let Some(assignment) = buffer else {
             self.complete_callbacks_now(callbacks);
             return;
@@ -3507,6 +3529,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
     let shm_state = ShmState::new::<SessionState>(&dh, []);
     let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(1, ());
     wayland::create_seat_global(&dh);
+    wayland::create_data_device_manager_global(&dh);
     let output_manager_state = OutputManagerState::new();
 
     let output = Output::new(

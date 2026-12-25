@@ -52,7 +52,19 @@ out-fences for that boot while scanout stays healthy (no kernel oops in the
 avoids it, and no kernel fix is claimed. All guest results are
 **synthetic virtual-kernel evidence**, not physical GPU/R2/R3, and the
 production DRM worker is not promoted; the VKMS writeback-window limitation
-remains distinct and is not solved by D38/D39. There is still no hardware GPU/DRM/EGL presentation,
+remains distinct and is not solved by D38/D39. The working tree also adds the
+**M1.1 real terminal application court** (`./lab/run app-court`, D40): one real,
+unmodified Wayland terminal (`foot 1.29.0-2` + DejaVu Sans Mono, pinned in image
+`pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app`) runs under the production
+authority on the headless software output, receives synthetic `wl_keyboard`
+input through a real PTY to `/bin/sh`, and keeps its terminal process,
+connection identity, focus and exact displayed pixels across idle and active
+presentation-worker kills. Minimal protocol additions are a
+`wl_data_device_manager` v3 object graph (no clipboard transfer), an expanded
+static basic-US keymap subset and toplevel-only scene role handling. This is
+one terminal only: **no broad application compatibility, GPU/DRM/EGL, physical
+seat/input/lock, Omarchy/Quickshell shell compatibility or diagnostic/model
+process**. There is still no hardware GPU/DRM/EGL presentation, physical
 seat/input, session-lock, Xwayland, Omarchy shell integration or diagnostic/
 model process. The Omarchy integration matrix in `docs/compatibility.md` is
 almost entirely `NOT IMPLEMENTED`; gate G4 is open. This is not a daily-driver
@@ -68,9 +80,11 @@ compositor yet.
 - Persistent session authority (`pikes session`) with real Wayland/SHM clients
   on a fixed headless `HEADLESS-1` output (320×240): `wl_compositor`,
   `wl_surface`, `wl_shm` (ARGB8888/XRGB8888), `wl_output`, a minimal direct
-  `xdg-shell` v1 toplevel subset (popups explicitly rejected), and the M1
+  `xdg-shell` v1 toplevel subset (popups explicitly rejected), the M1
   synthetic headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no
-  physical devices; contract in `docs/contracts.md` §17). Output establishment
+  physical devices; contract in `docs/contracts.md` §17), and the M1.1 minimal
+  `wl_data_device_manager` v3 object graph (no clipboard/DnD transfer) plus
+  toplevel-only scene role handling (`docs/contracts.md` §20). Output establishment
   is guarded per epoch: a worker is spawned only after that epoch's output
   generation is successfully created, initialized and published; rotation
   failures are deterministic and reportable.
@@ -96,7 +110,25 @@ compositor yet.
   worker recovery, bounded input dispatch while a worker is stalled or killed,
   unfocused-release/focus-move physical-state accuracy, and bounded control-
   plane churn with idle-slot reaping; the static keymap is validated once with
-  `xkbcli compile-keymap` (rc=0).
+  `xkbcli compile-keymap` (rc=0; expanded in M1.1 to a static basic-US
+  alphanumeric subset for real terminal typing).
+- **M1.1 real terminal application court** (`./lab/run app-court`, `tests/app_terminal.rs`,
+  `tests/app_protocol.rs`, D40): the pinned lab image adds `foot 1.29.0-2` and
+  `ttf-dejavu`; an **unmodified foot binary** connects to the production
+  authority over a real Wayland socket, spawns `/bin/sh` in its real PTY
+  (fixture script prints `PIKES-TERMINAL-READY`, appends input lines to a proof
+  file and prints `MARKER:<line>`), and is driven only through the existing
+  private `synthetic-key`/`synthetic-modifiers` hooks. Idle and active
+  (`restore_pause` before restore ack) worker `SIGKILL`s replace the worker,
+  extend the epoch, restore **byte-exact** pre-kill terminal pixels from the
+  authority snapshot, and keep the terminal PID/connection id/focus unchanged;
+  `a b c Return` → proof `abc`, then `d e Backspace Return` → `d` and
+  `Shift+a Return` → `A` over the same connection. Default `./lab/run test`
+  includes 3 focused `app_protocol` tests without foot (data-device manager
+  v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard), 112
+  passed + 3 ignored in total; `app-court-1798223855` 2/2, FD 12/12, RSS delta
+  ≤4 KiB. One terminal only — no broad app compatibility, no clipboard
+  transfer, no popups/subsurface composition/CSD, no GPU/seat/lock.
 - Bounded structured diagnostic journal (`src/core/journal.rs`, contract
   `docs/contracts.md` §18, decision D33): a closed typed event enum records
   redacted recovery/fault/supervision lifecycle metadata (client connect/
@@ -402,11 +434,14 @@ compositor yet.
   presentation-time, fractional scale or multi-output.
 - No **physical** seat, keyboard/pointer input, hotplug, touch/tablet,
   relative-pointer, grabs, key repeat timers, full XKB layout/compose database,
-  cursor rendering, clipboard/data-device, popups, subsurface semantics or
-  layer-shell. The M1 `wl_seat` v5 is synthetic/headless only, with a minimal
-  deterministic focus policy and private-control-socket test injection; it does
-  not claim evdev/libinput/udev/logind/seatd, login/session integration, lock
-  state, or nested/physical presentation.
+  cursor rendering, clipboard/primary selection/DnD data transfer, popups,
+  subsurface/CSD composition or layer-shell. M1.1 advertises only a minimal
+  `wl_data_device_manager` v3 object graph and a static basic-US keymap subset;
+  only the unmodified `foot` terminal is tested as a real application, so no
+  broad app compatibility is claimed. The M1 `wl_seat` v5 is synthetic/headless
+  only, with a minimal deterministic focus policy and private-control-socket
+  test injection; it does not claim evdev/libinput/udev/logind/seatd,
+  login/session integration, lock state, or nested/physical presentation.
 - No session-lock, idle, portals/capture/screen-sharing or Xwayland.
 - No Omarchy Quickshell/Hyprland IPC adapter (`./lab/run omarchy` reports SKIP;
   the fixture is sparse and upstream tests rely on Python/Node).
@@ -533,7 +568,8 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench tests (81 + 1 ignored; extended ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol tests (112 passed + 3 ignored; foot app court and extended court ignored)
+./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery court (release default; receipts)
@@ -575,8 +611,11 @@ writeback oracle; defaults seed `20261225`, count `16`, max-seconds `180`, bound
 pending-job failure-boundary matrix (one fresh TCG guest per fixed case, 13
 cases, observed oopses recorded rather than hidden; not physical GPU/R2/R3);
 `./lab/run bench` runs all five paths
-including `wayland_split_arena`, and `./lab/run faults` runs the seeded court on
-copy and arena. `./lab/run faults-extended` runs deterministic contiguous
+including `wayland_split_arena`, `./lab/run app-court` runs the bounded offline
+unmodified `foot` terminal app court (idle and active `restore_pause`
+worker-kill state-preservation scenarios; artifacts under
+`lab/artifacts/app-court-*`, timeout `PIKES_APP_COURT_TIMEOUT=300`), and
+`./lab/run faults` runs the seeded court on copy and arena. `./lab/run faults-extended` runs deterministic contiguous
 shards (`--shard S --shards N`) and writes
 `faults-extended-shard-<S>-of-<N>.json` receipts under the artifact directory;
 `--max-seconds` stops after the current recovery with an `INCOMPLETE` non-zero
@@ -620,6 +659,8 @@ tests/
   integration.rs         # recovery, boundary kills, stale/duplicate completions, occlusion
   hostile.rs             # malformed SHM, truncation, lifecycle during recovery
   input.rs               # M1 synthetic seat/keyboard/pointer court + recovery/stall dispatch
+  app_protocol.rs        # M1.1 focused protocol tests (data-device graph, keymap, toplevel role guard)
+  app_terminal.rs        # ignored M1.1 unmodified foot terminal court (run via ./lab/run app-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery court (shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing

@@ -15,7 +15,8 @@ use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags
 use smithay::output::Output;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{
-    wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch,
+    wl_buffer, wl_data_device, wl_data_device_manager, wl_data_source, wl_keyboard, wl_output,
+    wl_pointer, wl_seat, wl_surface, wl_touch,
 };
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -42,6 +43,12 @@ use crate::core::{ConnectionId, Layer, SurfaceKey};
 /// deliberately not advertised; there is no `wl_touch` capability.
 pub(super) const SEAT_VERSION: u32 = 5;
 
+/// Advertised `wl_data_device_manager` version. A real Wayland terminal (foot)
+/// refuses to start without this global. Pikes advertises only the request
+/// object graph (data source, data device) so clients initialize; selection and
+/// drag-and-drop data transfer are NOT implemented and no offers are emitted.
+pub(super) const DATA_DEVICE_MANAGER_VERSION: u32 = 3;
+
 /// Synthetic single-seat identifier, not backed by a physical device.
 const SEAT_NAME: &str = "pikes-seat0";
 const SEAT_REPEAT_RATE: i32 = 25;
@@ -49,10 +56,14 @@ const SEAT_REPEAT_DELAY: i32 = 600;
 /// Bound on tracked keyboard/pointer protocol objects per client connection.
 const MAX_SEAT_OBJECTS_PER_CONNECTION: usize = 16;
 
-/// Minimal self-contained XKB keymap text. It intentionally covers only a small
-/// fixed evdev key subset (`ESC`, `1..3`, `a`, `b`, `space`) and does not load
-/// any system XKB layout database. It is sent as `XKB_V1` (NUL terminated) over
-/// a sealed memfd. No client-side XKB library is linked by Pikes.
+/// Static, self-contained US basic alphanumeric XKB keymap text. It covers the
+/// fixed evdev subset needed for real typing through a terminal: letters
+/// `a..z`, digits `0..9`, basic US punctuation, `Escape`, `Tab`, `Return`,
+/// `BackSpace`, `Space`, `Caps_Lock`, `Shift`/`Control`/`Alt` modifiers and
+/// their modifier map. It does NOT load any system XKB layout database and
+/// implements no compose rules, dead keys, multi-layout groups, LEDs or full
+/// keyboard geometry. It is sent as `XKB_V1` (NUL terminated) over a sealed
+/// memfd. No client-side XKB library is linked by Pikes.
 const MINIMAL_KEYMAP_TEXT: &str = "\
 xkb_keymap {
 xkb_keycodes \"pikes\" {
@@ -62,9 +73,59 @@ xkb_keycodes \"pikes\" {
     <AE01> = 10;
     <AE02> = 11;
     <AE03> = 12;
-    <AB01> = 38;
-    <AB02> = 56;
+    <AE04> = 13;
+    <AE05> = 14;
+    <AE06> = 15;
+    <AE07> = 16;
+    <AE08> = 17;
+    <AE09> = 18;
+    <AE10> = 19;
+    <AE11> = 20;
+    <AE12> = 21;
+    <BKSP> = 22;
+    <TAB> = 23;
+    <AD01> = 24;
+    <AD02> = 25;
+    <AD03> = 26;
+    <AD04> = 27;
+    <AD05> = 28;
+    <AD06> = 29;
+    <AD07> = 30;
+    <AD08> = 31;
+    <AD09> = 32;
+    <AD10> = 33;
+    <AD11> = 34;
+    <AD12> = 35;
+    <RTRN> = 36;
+    <LCTL> = 37;
+    <AC01> = 38;
+    <AC02> = 39;
+    <AC03> = 40;
+    <AC04> = 41;
+    <AC05> = 42;
+    <AC06> = 43;
+    <AC07> = 44;
+    <AC08> = 45;
+    <AC09> = 46;
+    <AC10> = 47;
+    <AC11> = 48;
+    <TLDE> = 49;
+    <LFSH> = 50;
+    <BKSL> = 51;
+    <AB10> = 52;
+    <AB01> = 53;
+    <AB02> = 54;
+    <AB03> = 55;
+    <AB04> = 56;
+    <AB05> = 57;
+    <AB06> = 58;
+    <AB07> = 59;
+    <AB08> = 60;
+    <AB09> = 61;
+    <RTSH> = 62;
+    <LALT> = 64;
     <SPCE> = 65;
+    <CAPS> = 66;
 };
 xkb_types \"pikes\" {
     type \"ONE_LEVEL\" {
@@ -89,9 +150,63 @@ xkb_symbols \"pikes\" {
     key <AE01> { type[Group1] = \"TWO_LEVEL\", [ 1, exclam ] };
     key <AE02> { type[Group1] = \"TWO_LEVEL\", [ 2, at ] };
     key <AE03> { type[Group1] = \"TWO_LEVEL\", [ 3, numbersign ] };
-    key <AB01> { type[Group1] = \"TWO_LEVEL\", [ a, A ] };
-    key <AB02> { type[Group1] = \"TWO_LEVEL\", [ b, B ] };
+    key <AE04> { type[Group1] = \"TWO_LEVEL\", [ 4, dollar ] };
+    key <AE05> { type[Group1] = \"TWO_LEVEL\", [ 5, percent ] };
+    key <AE06> { type[Group1] = \"TWO_LEVEL\", [ 6, asciicircum ] };
+    key <AE07> { type[Group1] = \"TWO_LEVEL\", [ 7, ampersand ] };
+    key <AE08> { type[Group1] = \"TWO_LEVEL\", [ 8, asterisk ] };
+    key <AE09> { type[Group1] = \"TWO_LEVEL\", [ 9, parenleft ] };
+    key <AE10> { type[Group1] = \"TWO_LEVEL\", [ 0, parenright ] };
+    key <AE11> { type[Group1] = \"TWO_LEVEL\", [ minus, underscore ] };
+    key <AE12> { type[Group1] = \"TWO_LEVEL\", [ equal, plus ] };
+    key <BKSP> { type[Group1] = \"ONE_LEVEL\", [ BackSpace ] };
+    key <TAB> { type[Group1] = \"ONE_LEVEL\", [ Tab ] };
+    key <AD01> { type[Group1] = \"TWO_LEVEL\", [ q, Q ] };
+    key <AD02> { type[Group1] = \"TWO_LEVEL\", [ w, W ] };
+    key <AD03> { type[Group1] = \"TWO_LEVEL\", [ e, E ] };
+    key <AD04> { type[Group1] = \"TWO_LEVEL\", [ r, R ] };
+    key <AD05> { type[Group1] = \"TWO_LEVEL\", [ t, T ] };
+    key <AD06> { type[Group1] = \"TWO_LEVEL\", [ y, Y ] };
+    key <AD07> { type[Group1] = \"TWO_LEVEL\", [ u, U ] };
+    key <AD08> { type[Group1] = \"TWO_LEVEL\", [ i, I ] };
+    key <AD09> { type[Group1] = \"TWO_LEVEL\", [ o, O ] };
+    key <AD10> { type[Group1] = \"TWO_LEVEL\", [ p, P ] };
+    key <AD11> { type[Group1] = \"TWO_LEVEL\", [ bracketleft, braceleft ] };
+    key <AD12> { type[Group1] = \"TWO_LEVEL\", [ bracketright, braceright ] };
+    key <RTRN> { type[Group1] = \"ONE_LEVEL\", [ Return ] };
+    key <LCTL> { type[Group1] = \"ONE_LEVEL\", [ Control_L ] };
+    key <AC01> { type[Group1] = \"TWO_LEVEL\", [ a, A ] };
+    key <AC02> { type[Group1] = \"TWO_LEVEL\", [ s, S ] };
+    key <AC03> { type[Group1] = \"TWO_LEVEL\", [ d, D ] };
+    key <AC04> { type[Group1] = \"TWO_LEVEL\", [ f, F ] };
+    key <AC05> { type[Group1] = \"TWO_LEVEL\", [ g, G ] };
+    key <AC06> { type[Group1] = \"TWO_LEVEL\", [ h, H ] };
+    key <AC07> { type[Group1] = \"TWO_LEVEL\", [ j, J ] };
+    key <AC08> { type[Group1] = \"TWO_LEVEL\", [ k, K ] };
+    key <AC09> { type[Group1] = \"TWO_LEVEL\", [ l, L ] };
+    key <AC10> { type[Group1] = \"TWO_LEVEL\", [ semicolon, colon ] };
+    key <AC11> { type[Group1] = \"TWO_LEVEL\", [ apostrophe, quotedbl ] };
+    key <TLDE> { type[Group1] = \"TWO_LEVEL\", [ grave, asciitilde ] };
+    key <LFSH> { type[Group1] = \"ONE_LEVEL\", [ Shift_L ] };
+    key <BKSL> { type[Group1] = \"TWO_LEVEL\", [ backslash, bar ] };
+    key <AB10> { type[Group1] = \"TWO_LEVEL\", [ z, Z ] };
+    key <AB01> { type[Group1] = \"TWO_LEVEL\", [ x, X ] };
+    key <AB02> { type[Group1] = \"TWO_LEVEL\", [ c, C ] };
+    key <AB03> { type[Group1] = \"TWO_LEVEL\", [ v, V ] };
+    key <AB04> { type[Group1] = \"TWO_LEVEL\", [ b, B ] };
+    key <AB05> { type[Group1] = \"TWO_LEVEL\", [ n, N ] };
+    key <AB06> { type[Group1] = \"TWO_LEVEL\", [ m, M ] };
+    key <AB07> { type[Group1] = \"TWO_LEVEL\", [ comma, less ] };
+    key <AB08> { type[Group1] = \"TWO_LEVEL\", [ period, greater ] };
+    key <AB09> { type[Group1] = \"TWO_LEVEL\", [ slash, question ] };
+    key <RTSH> { type[Group1] = \"ONE_LEVEL\", [ Shift_R ] };
+    key <LALT> { type[Group1] = \"ONE_LEVEL\", [ Alt_L ] };
     key <SPCE> { type[Group1] = \"ONE_LEVEL\", [ space ] };
+    key <CAPS> { type[Group1] = \"ONE_LEVEL\", [ Caps_Lock ] };
+    modifier_map Shift { <LFSH>, <RTSH> };
+    modifier_map Lock { <CAPS> };
+    modifier_map Control { <LCTL> };
+    modifier_map Mod1 { <LALT> };
 };
 };
 ";
@@ -121,6 +236,12 @@ pub struct KeyboardData;
 
 pub struct PointerData;
 
+pub struct DataDeviceManagerData;
+
+pub struct DataDeviceData;
+
+pub struct DataSourceData;
+
 impl std::fmt::Debug for SeatData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SeatData(conn={})", self.connection.0)
@@ -139,8 +260,103 @@ impl std::fmt::Debug for PointerData {
     }
 }
 
+impl std::fmt::Debug for DataDeviceManagerData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DataDeviceManagerData")
+    }
+}
+
+impl std::fmt::Debug for DataDeviceData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DataDeviceData")
+    }
+}
+
+impl std::fmt::Debug for DataSourceData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DataSourceData")
+    }
+}
+
+/*
+ * Minimal wl_data_device_manager v3 object graph: present so real Wayland
+ * terminals initialize. No selection/DnD data transfer or offers are emitted.
+ */
+
+impl GlobalDispatch<wl_data_device_manager::WlDataDeviceManager, (), SessionState>
+    for SessionState
+{
+    fn bind(
+        _state: &mut SessionState,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<wl_data_device_manager::WlDataDeviceManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        data_init.init(resource, DataDeviceManagerData);
+    }
+}
+
+impl Dispatch<wl_data_device_manager::WlDataDeviceManager, DataDeviceManagerData, SessionState>
+    for SessionState
+{
+    fn request(
+        _state: &mut SessionState,
+        _client: &Client,
+        _manager: &wl_data_device_manager::WlDataDeviceManager,
+        request: wl_data_device_manager::Request,
+        _data: &DataDeviceManagerData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            wl_data_device_manager::Request::CreateDataSource { id } => {
+                data_init.init(id, DataSourceData);
+            }
+            wl_data_device_manager::Request::GetDataDevice { id, seat: _ } => {
+                data_init.init(id, DataDeviceData);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, DataDeviceData, SessionState> for SessionState {
+    fn request(
+        _state: &mut SessionState,
+        _client: &Client,
+        _device: &wl_data_device::WlDataDevice,
+        _request: wl_data_device::Request,
+        _data: &DataDeviceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, DataSourceData, SessionState> for SessionState {
+    fn request(
+        _state: &mut SessionState,
+        _client: &Client,
+        _source: &wl_data_source::WlDataSource,
+        _request: wl_data_source::Request,
+        _data: &DataSourceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+    }
+}
+
 pub(super) fn create_seat_global(dh: &DisplayHandle) {
     let _ = dh.create_global::<SessionState, wl_seat::WlSeat, ()>(SEAT_VERSION, ());
+}
+
+pub(super) fn create_data_device_manager_global(dh: &DisplayHandle) {
+    let _ = dh.create_global::<SessionState, wl_data_device_manager::WlDataDeviceManager, ()>(
+        DATA_DEVICE_MANAGER_VERSION,
+        (),
+    );
 }
 
 impl CompositorHandler for SessionState {

@@ -17,12 +17,12 @@ lab's pinned Cargo cache (`lab/.state/cargo/registry/src/...`).
 |---|---|---|
 | Base image | `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334` | `lab/manifest.env`, `lab/image.lock` |
 | Arch package snapshot | `2026/12/20` | `lab/image.lock` |
-| Lab image (current, M2-drm guest lab) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-drm`, id `sha256:2091d47ba2ff8a729145baad422e417593a34fa7729381a7ebf5710f883d6441` | `lab/image.lock`; `./lab/run doctor` PASS; supersedes the historical M2 Step 0 `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2` (`sha256:20019923c17bb29e4c5e81312464ab11b9bdaff4c3659698e9ff1cff205dddf6`) and `pikes-lab-omarchy:4.6.3-arch2026-12-20` (`sha256:4326102d33bd93cff3452c8692d4c0e15bc91d7b9e279d308b6406fe220fbf9f`) |
-| Package manifest (current, M2-drm) | 223 packages, sha256 `b56d0248c590beffeab73aa1f5ea4b40143e46d5c7c17b1fc4ff1fc85d16d38c`; **no python**, no `llvm-lit`; adds QEMU `11.1.4-1` | `lab/image-packages.lock`; the historical M2 Step 0 190-package manifest sha256 `a1b3ff37cfae18c812b1fea39a90e7a6562a476a8e293d1f2cfa46a635b959de` and 168-package manifest sha256 `7bd97da8792c34ad666a76e0097cbcc2e89fdf8a5d33a9efe6e94d2f12f68c4c` are superseded |
+| Lab image (current, M1.1 real terminal app) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app`, id `sha256:05d39d50f63fc21fb35ba9cf4e63b6f3259ec482776db999ad61e8ebf743e254` | `lab/image.lock`; `./lab/run doctor` PASS; supersedes historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
+| Package manifest (current, M1.1 real terminal app) | 231 packages, sha256 `d40badec86a55ca65b7aefe5f2a575ad8154bc5e617a4364ac69842fe4ebc333`; **no python**, no `llvm-lit`; adds QEMU `11.1.4-1` and M1.1 `foot 1.29.0-2`, `ttf-dejavu 2.37+18+g9b5d1b2f-8` (+ transitive `fcft`, `fontconfig`, `freetype2`, `graphite`, `harfbuzz`, `libutf8proc`) | `lab/image-packages.lock`; historical 223-package `-m2-drm` manifest sha256 `b56d0248c590beffeab73aa1f5ea4b40143e46d5c7c17b1fc4ff1fc85d16d38c`, M2 Step 0 190-package `a1b3ff37…` and 168-package `7bd97da8…` are superseded |
 | Rust toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Arch `rust 1:1.100.1-2`; `cargo-clippy` and `rustfmt` present; **no python**, no node | `./lab/run doctor` PASS |
 | Omarchy source | tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1`, `https://github.com/omacom/omarchy.git` | `lab/omarchy.lock`, `lab/manifest.env`, `./lab/run doctor` PASS |
 | Omarchy fixture root | `/usr/share/omarchy`, sparse checkout of `/bin/ /default/ /config/ /shell/ /test/ /docs/ /agents/ /migrations/ /manual/ /themes/*/colors.toml` | `lab/manifest.env`; **not** a full shell install (see `docs/compatibility.md`) |
-| Key image packages | `wayland 1.26.0-1`, `wayland-protocols 1.50-1`, `libxkbcommon 1.13.3-1`, `gcc 16.2.1+r23+gd564253eb6c8-1`, `glibc 2.44+r95+ga19add984c22-1`, `gawk 5.4.2-1`, `bash 5.3.20-1`; M2 additions `mesa 1:26.3.2-1`, `libdrm 2.4.134-1`, `seatd 0.9.3-1`, `systemd-libs 262.2-1`, `libglvnd 1.7.1-1`, `libinput 1.33.1-1`; M2-drm additions `qemu-system-x86 11.1.4-1`, `qemu-img 11.1.4-1`, `qemu-hw-display-virtio-gpu 11.1.4-1`, `qemu-hw-display-virtio-gpu-pci 11.1.4-1`, `cpio 2.15-3` | `lab/image-packages.lock` |
+| Key image packages | `wayland 1.26.0-1`, `wayland-protocols 1.50-1`, `libxkbcommon 1.13.3-1`, `gcc 16.2.1+r23+gd564253eb6c8-1`, `glibc 2.44+r95+ga19add984c22-1`, `gawk 5.4.2-1`, `bash 5.3.20-1`; M2 additions `mesa 1:26.3.2-1`, `libdrm 2.4.134-1`, `seatd 0.9.3-1`, `systemd-libs 262.2-1`, `libglvnd 1.7.1-1`, `libinput 1.33.1-1`; M2-drm additions `qemu-system-x86 11.1.4-1`, `qemu-img 11.1.4-1`, `qemu-hw-display-virtio-gpu 11.1.4-1`, `qemu-hw-display-virtio-gpu-pci 11.1.4-1`, `cpio 2.15-3`; M1.1 additions `foot 1.29.0-2`, `fcft 3.3.3-1`, `fontconfig 2:2.18.4-1`, `freetype2 2.15.0-1`, `graphite 1:1.3.15-1`, `harfbuzz 15.2.0-1`, `libutf8proc 2.12.0-1`, `ttf-dejavu 2.37+18+g9b5d1b2f-8` | `lab/image-packages.lock` |
 | Docker | `Docker version 29.1.5, build 0e6fee6`; host cgroup v2 controllers `cpuset cpu io memory hugetlb pids rdma misc dmem` | `./lab/run doctor` |
 
 **Superseded/historical image record:** the earlier `pikes-lab-omarchy:4.6.3-arch2026-12-20`
@@ -34,8 +34,10 @@ the source-only audit in `docs/smithay-seam.md`; it lacked Mesa/GBM, libdrm,
 libseat, libudev and libinput. The M2 Step 0 image
 `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2` (id `sha256:20019923…`, 190
 packages) is also historical (records `c8b68d2` through `d56f290`/`333e6d4`,
-QEMU absent); the current `-m2-drm` image adds the QEMU guest toolchain listed
-below.
+QEMU absent), and the M2-drm image `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-drm`
+(id `sha256:2091d47b…`, 223 packages, QEMU guest toolchain) is historical for
+the guest records; the current `-m3-app` image adds the M1.1 `foot` terminal and
+DejaVu font packages listed below.
 
 ### M2 Step 0 accelerated inputs and seam probe (`c8b68d2`)
 
@@ -241,6 +243,45 @@ below.
   are pinned virtual-driver observations, not universal statements about
   hardware drivers. Court details are in `docs/evidence.md` and
   `docs/contracts.md` §14–§15; all evidence is synthetic, not physical GPU/R3.
+
+### M1.1 real terminal application inputs (`foot`)
+
+- **Image pin:** `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app`, id
+  `sha256:05d39d50f63fc21fb35ba9cf4e63b6f3259ec482776db999ad61e8ebf743e254`,
+  base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  Arch snapshot `2026/12/20`, Rust `1.100.1`, Omarchy `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1` unchanged, 231 packages,
+  `packages_sha256`
+  `d40badec86a55ca65b7aefe5f2a575ad8154bc5e617a4364ac69842fe4ebc333`
+  (`image-1798222968`, built via `./lab/run image`). `PIKES_PACKAGES` appends
+  `foot ttf-dejavu`; observed versions: `foot 1.29.0-2` (banner `foot version:
+  1.29.0 (Dec 19 2026, branch 'makepkg') +pgo +ime +graphemes
+  +toplevel-tag +blur -assertions`), `fcft 3.3.3-1`, `fontconfig
+  2:2.18.4-1`, `freetype2 2.15.0-1`, `graphite 1:1.3.15-1`, `harfbuzz
+  15.2.0-1`, `libutf8proc 2.12.0-1`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`; no
+  python package, no new Cargo crates, `Cargo.lock` unchanged.
+- **Observed foot startup requirements (lab + Arch PKGBUILD/foot 1.29.0 source
+  inspection):** foot requires `wl_compositor >= 4`, `wl_subcompositor >= 1`,
+  `wl_shm >= 1`, `xdg_wm_base >= 1`, `wl_seat >= 5`, `wl_output >= 2` and
+  `wl_data_device_manager >= 3`; `wl_data_device_manager` absence is fatal
+  (`no clipboard available`) even though the court performs no clipboard
+  transfer. Optional globals foot does not find produce non-fatal warnings in
+  the lab (`primary selection`, `XDG activation`, `fractional scaling`,
+  `server-side cursors`, `xdg-toplevel-icon`, `text input/IME`). Foot creates an
+  overlay subsurface and, absent `xdg-decoration`, client-side decorations; the
+  court disables CSD with the normal foot option `csd.preferred=none`, so only
+  the main `xdg_toplevel` commits buffers. Foot 1.29.0's `slave.c` executes the
+  configured command/shell in a real PTY; no patch or fork is used.
+- **Pikes minimal additions justified by that use:** `wl_data_device_manager`
+  v3 object graph (`wl_data_source`/`wl_data_device` requests accepted and
+  destroyed cleanly; no offers/selection/DnD transfer), expanded static basic-US
+  XKB keymap text (`xkbcli compile-keymap` rc=0, 7,939 B; pinned libxkbcommon
+  base/shift keysym probe in lab), and toplevel-only scene role handling
+  (non-toplevel/cursor/subsurface buffer commits release buffer + complete
+  callbacks without presenting top-level layers). Keymap and protocol subsets
+  remain deliberately small; no full XKB database, compose/dead keys,
+  multi-layout, clipboard transfer, popups or subsurface composition is
+  claimed.
 
 ### Cargo dependencies (all locked in `Cargo.lock`)
 

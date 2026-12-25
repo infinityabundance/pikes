@@ -1,12 +1,15 @@
-# Pikes contracts (M0 executed subset + M1 synthetic headless seat/input)
+# Pikes contracts (M0 executed subset + M1 synthetic headless seat/input + M1.1 real terminal app court)
 
 These are the contracts the current checkout implements and tests. Anything
 not listed here is `NOT IMPLEMENTED` (see `docs/compatibility.md`). Statuses
 refer to the bounded Docker lab only; no hardware/GPU, physical input, lock or
 shell claim is made. M1 adds only the synthetic headless `wl_seat`/keyboard/
 pointer contract in §17 (authority-owned focus/serials, control-socket test
-injection; no physical devices). M2 Step 0 adds only the compile-only probe
-contract in §12; no runtime accelerated behavior is implemented.
+injection; no physical devices). M1.1 adds only the real unmodified terminal
+application court in §20 plus the minimal protocol additions in §2/§17 (one
+unmodified `foot` terminal; no broad application compatibility claim). M2 Step
+0 adds only the compile-only probe contract in §12; no runtime accelerated
+behavior is implemented.
 
 ## 1. Process and ownership model
 
@@ -28,8 +31,13 @@ contract in §12; no runtime accelerated behavior is implemented.
 
 - Global `wl_compositor` v5 (from `CompositorState::new`), `wl_shm` with only
   the mandatory `ARGB8888`/`XRGB8888` formats advertised, `wl_output`
-  `HEADLESS-1` at 320×240 scale 1, `xdg_wm_base` version 1, and the M1
-  synthetic `wl_seat` v5 (keyboard + pointer only; contract in §17).
+  `HEADLESS-1` at 320×240 scale 1, `xdg_wm_base` version 1, the M1 synthetic
+  `wl_seat` v5 (keyboard + pointer only; contract in §17), and a minimal
+  `wl_data_device_manager` v3 global (`wl_data_source`/`wl_data_device` object
+  graph only) so real Wayland terminals initialize. Selection/DnD data transfer
+  and offers are **not** implemented; `set_selection`/`start_drag` are accepted
+  without emitting offers/copying data (non-claim in §20). `wl_subcompositor`
+  v1 comes from `CompositorState::new` (presence only).
 - `wl_compositor`/`wl_shm`/`wl_output` semantics come from Smithay; see
   `docs/upstreams.md` for the inspected commit/buffer/SIGBUS paths.
 - **Minimal xdg-shell v1 toplevel subset:**
@@ -51,6 +59,11 @@ contract in §12; no runtime accelerated behavior is implemented.
 - **Commit path:** at `CompositorHandler::commit`, the authority takes the
   committed buffer assignment and frame callbacks from the surface's current
   state:
+  - Only surfaces holding an active `xdg_toplevel` role enter the committed
+    scene. A buffer commit on any other role (roleless surface, cursor surface
+    from `wl_pointer.set_cursor`, or subsurface) releases the client buffer and
+    completes its callbacks immediately without copying a snapshot or creating a
+    scene layer. Synchronized subsurface composition is not implemented.
   - A new SHM buffer is validated (`ARGB8888`/`XRGB8888`, positive
     dimensions, each ≤ 4096, `row = width*4` checked, stride ≥ row, offset and
     stride*height checked and inside the mapped pool, snapshot ≤ 8 MiB) and
@@ -100,8 +113,12 @@ contract in §12; no runtime accelerated behavior is implemented.
   `wl_subcompositor` global existing; synchronized subsurface semantics are not
   implemented/tested), no damage semantics beyond consuming the attribute, no
   presentation-time, no session-lock, no DMA-BUF. The `wl_subcompositor` global
-  currently comes from `CompositorState::new`; clients using it are outside the
-  tested contract. Seat/input is the synthetic headless subset in §17 only.
+  currently comes from `CompositorState::new`; presence is enough for a real
+  terminal to create its unused overlay subsurface, but synchronized subsurface
+  composition/positioning is outside the tested contract. `wl_data_device_manager`
+  advertises only the object graph: no clipboard/primary selection transfer or
+  drag-and-drop is implemented. Seat/input is the synthetic headless subset in
+  §17 only; the real terminal court is §20.
 
 ## 3. Snapshot resource lifetime
 
@@ -1311,13 +1328,19 @@ advertised as a supported session or recovery mode.
     `enter`, `leave`, `motion`, `button`, `axis`, `frame` (v5). `axis_source`,
     `axis_stop`, `axis_discrete` and `warp` are not emitted; touch, grabs,
     data-device, relative-pointer and lock protocols are absent.
-- **Keymap:** a static, self-contained minimal XKB text (evdev keycodes `ESC`,
-  `1..3`, `a`, `b`, `space`; `ONE_LEVEL`/`TWO_LEVEL` types) is written
-  NUL-terminated into a sealed memfd and sent with `wl_keyboard.keymap`
-  (`XKB_V1`, size includes the NUL). It was validated once in the lab with
-  `xkbcli compile-keymap` (rc=0). Pikes links no XKB library and ships no full
-  XKB layout database, compose rules, dead keys, multi-layout groups or LED
-  state; keycodes are forwarded unchanged as synthetic evdev codes.
+- **Keymap (expanded in M1.1):** a static, self-contained basic-US alphanumeric
+  XKB text is written NUL-terminated into a sealed memfd and sent with
+  `wl_keyboard.keymap` (`XKB_V1`, size includes the NUL). It covers the fixed
+  evdev keycode subset (`evdev+8` XKB keycodes) for letters `a..z` (and shifted
+  `A..Z`), digits `0..9`, basic US punctuation, `Escape`, `Tab`, `Return`,
+  `BackSpace`, `Space`, `Caps_Lock`, `Shift_L`/`Shift_R`, `Control_L` and
+  `Alt_L`, with `ONE_LEVEL`/`TWO_LEVEL` types and `modifier_map` entries for
+  Shift/Lock/Control/Mod1. It was validated with `xkbcli compile-keymap` (rc=0)
+  and the pinned libxkbcommon base/shift key translation in the lab. Pikes links
+  no XKB library and ships no full XKB layout database, compose rules, dead
+  keys, multi-layout groups or LED state; keycodes are forwarded unchanged as
+  synthetic evdev codes. This remains a deliberately small static subset, not a
+  general keyboard layout implementation.
 - **Focus policy (authority-owned, deterministic):**
   - Keyboard focus is the most recently **mapped** xdg_toplevel, where mapped
     means a successful buffer commit while the surface holds `xdg_toplevel`.
@@ -1747,3 +1770,121 @@ advertised as a supported session or recovery mode.
   no host touch; coordinator holds no DRM fd; oracle is a guest test process
   only. Guest TCG timings are labelled `guest_qemu_tcg_not_native` and are not
   native performance.
+
+## 20. M1.1 real terminal application court contract (`app-court`)
+
+- **Scope and non-claims:** one real, unmodified Wayland terminal application
+  (`foot` 1.29.0-2 from the pinned lab image; pixman/SHM renderer, no GPU)
+  connects to the production Pikes authority over a real Wayland socket and
+  runs its shell in a PTY. Evidence is headless software 320×240 only, with
+  synthetic keyboard input injected only through existing private `ctl.sock`
+  hooks. There is no physical input/devices, no login/seat/lock integration, no
+  Omarchy shell/Quickshell compatibility, no broad application compatibility
+  claim, no clipboard/primary selection transfer, no popups/subsurfaces/CSD,
+  no tiling/workspaces/layer-shell, and the terminal is the only real app
+  tested. Timings are bounded debug-lab observations, not performance claims.
+- **Image and pins (explicit network phase `./lab/run image`):** image
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app`, id
+  `sha256:05d39d50f63fc21fb35ba9cf4e63b6f3259ec482776db999ad61e8ebf743e254`,
+  base Arch image/snapshot `2026/12/20`, Rust `1.100.1`, Omarchy fixture
+  `v4.6.3` commit `470ba00c2fc246eaa5903863d9a81c48225687e1` unchanged; 231
+  packages, `packages_sha256`
+  `d40badec86a55ca65b7aefe5f2a575ad8154bc5e617a4364ac69842fe4ebc333`.
+  Additions: `foot 1.29.0-2`, `ttf-dejavu 2.37+18+g9b5d1b2f-8` and their
+  transitive packages (`fcft 3.3.3-1`, `fontconfig 2:2.18.4-1`, `freetype2
+  2.15.0-1`, `graphite 1:1.3.15-1`, `harfbuzz 15.2.0-1`, `libutf8proc
+  2.12.0-1`). `doctor` checks the foot banner and that monospace resolves to
+  DejaVu Sans Mono; `lab/image.lock` records `foot_version`, `foot_banner`,
+  `ttf_dejavu_version`, `fcft_version`, `fontconfig_version`. No new Cargo
+  crates; `Cargo.lock` unchanged.
+- **Processes and roles (all separate OS processes in the bounded offline
+  container, uid 1000:1000, no network, repo read-only, private 0700 runtime
+  and home dirs, no host display/bus/devices):**
+  - *Production authority*: unmodified `pikes session` on a private Wayland
+    socket and headless output (no new session flags/modes).
+  - *Replaceable software worker*: spawned and supervised by the authority's
+    existing production `spawn_worker`/IPC/recovery path.
+  - *Unmodified `foot`*: launched with private `HOME`/`XDG_*` and
+    `WAYLAND_DISPLAY`, `foot -o font=DejaVu Sans Mono:size=8 -o pad=0x0
+    -o csd.preferred=none -w 320x240 -D <runtime> /bin/sh <fixture.sh>`; no
+    patches, forks or terminal-specific test hooks. The normal foot option
+    `csd.preferred=none` disables foot CSD subsurfaces; foot's unused overlay
+    subsurface is not committed. Foot spawns `/bin/sh` in its real PTY; the
+    fixture script prints `PIKES-TERMINAL-READY`, then for each input line
+    appends it to a private proof file and prints `MARKER:<line>`.
+  - *Harness/test process*: launches authority/foot, injects synthetic input
+    through `ctl.sock`, samples status/`/proc` metrics, writes artifacts, and
+    asserts teardown.
+- **Protocol surface and minimal gaps fixed:** the court exercises the real
+  globals `wl_compositor` v5 (foot requires ≥4), `wl_shm`, `wl_output` v4,
+  `wl_seat` v5 + `wl_keyboard` v5 + `wl_pointer` v5, `wl_subcompositor` v1
+  (presence only), `xdg_wm_base` v1/xdg_surface/xdg_toplevel (initial
+  configure on first commit, ack, title/app_id accepted/ignored, popups still
+  rejected), `wl_data_device_manager` v3 minimal object graph, and the expanded
+  basic-US static keymap. Minimal production fixes: (1) `wl_data_device_manager`
+  v3 with `wl_data_source`/`wl_data_device` object lifecycle so foot initializes
+  (no offers, selection transfer or drag-and-drop are implemented); (2) expanded
+  static keymap (letters/digits/basic punctuation/Escape/Tab/Return/BackSpace/
+  Space/Caps/Shift/Control/Alt + modifier map; no system XKB database/compose/
+  dead keys/multi-layout); (3) only mapped `xdg_toplevel` surfaces enter the
+  committed scene; roleless/cursor/subsurface buffer commits release the
+  buffer and complete callbacks immediately without presenting top-level
+  layers. Frame callbacks and buffer release remain authority/worker completion
+  driven; no new ctl commands.
+- **Synthetic input (existing hooks only):** `synthetic-key KEYCODE pressed|
+  released` and `synthetic-modifiers DEPRESSED LATCHED LOCKED GROUP` only. The
+  real path is authority `wl_keyboard` events → foot's XKB/keysym handling →
+  PTY → `/bin/sh`; evdev codes used are `A=30`, `B=48`, `C=46`, `D=32`,
+  `E=18`, `Backspace=14`, `Return=28`, and Shift is `synthetic-modifiers 1 0 0
+  0`. No `/dev/input`, evdev/libinput/udev/seat-manager or host input is read.
+- **Court scenarios and assertions:**
+  1. *Idle worker kill*: wait for a startup terminal frame differing from the
+     independently predicted empty background (non-background pixel count and
+     stable hash recorded; observed 74,412 non-background pixels of a 318×234
+     terminal layer inside 320×240); type `a b c Return` and verify the proof
+     file contains exactly `abc` and the output pixels/hash changed; capture
+     pre-kill pixels; `SIGKILL` the idle worker; wait for epoch+1 `running`;
+     assert restored output header epoch == new epoch, writer pid == new
+     worker pid, and pixels byte-equal to the pre-kill reference; assert the
+     terminal PID is unchanged/alive, `accepted_connections == 1`, active
+     connection id and `keyboard_focus` unchanged, no reconnect, and
+     stale/duplicates/rejected/in_flight/pending_callbacks/restoring all zero.
+     Then type `d e Backspace Return` → proof second line `d` (Backspace
+     verified) and `Shift + a Return` → proof third line `A` (modifier path
+     verified); display changes over the same connection; clean teardown
+     (terminal, its shell child, worker and authority PIDs gone).
+  2. *Active recovery kill before restore acknowledgement*: arm the existing
+     one-shot `restore_pause` on the next worker, kill the current worker, and
+     wait for the replacement to pause after writing its restored frame but
+     before sending restore `Presented` (phase `recovering`); verify the paused
+     epoch frame is valid/pid-matched and pixel-equal to the startup frame;
+     `SIGKILL` the paused replacement while restoration is in flight; wait for
+     the next epoch `running`; verify restored pixels are byte-equal to the
+     reference again with unchanged connection/focus/terminal PID; type
+     `a b c Return` over the same connection → proof `abc` and display update;
+     status invariants and clean teardown.
+  - Both tests assert bounded journal response (`worker_failed` and
+    `restoration_completed` observed in the idle test), zero
+    stale/duplicate/rejected commits, no panics, authority FD growth
+    ≤ baseline+16 and RSS growth ≤ 32 MiB observed during each test, per-step
+    ≤ 10 s bounds and total test < 60 s; observed debug-lab recovery
+    detect/recover times are reported separately from kill-to-verified timing.
+  - **Pixel verification documented:** (a) startup output differs from the
+    independent `expected_empty_output()` background with a non-background
+    pixel count threshold; (b) FNV-1a 64 hashes over the fixed 320×240 pixel
+    region change after input and stabilize after status is quiet; (c)
+    restored frames are compared byte-for-byte with the pre-kill reference; (d)
+    output header epoch/pid are checked. This is pixel-change plus exact
+    authority-snapshot restoration verification, not OCR or an independent
+    terminal-glyph oracle.
+- **Commands, flags, bounds and artifacts:** `./lab/run app-court` runs offline
+  in the bounded container (image above, network `none`, repo read-only) with
+  `cargo test --locked --offline --test app_terminal -- --ignored
+  --test-threads=1 --nocapture`, timer `PIKES_APP_COURT_TIMEOUT=300` from
+  `lab/manifest.env`, artifacts under `lab/artifacts/app-court-*` (per-test
+  `app-court-*.txt` summaries, console and cgroup metrics). The two foot tests
+  are `#[ignore]` in the default suite; `./lab/run test` runs focused
+  `tests/app_protocol.rs` (3 tests) without foot, covering the
+  `wl_data_device_manager` v3 object graph/compositor/seat minimum versions,
+  expanded keymap text + `xkbcli compile-keymap` validation, and the
+  non-toplevel surface commit guard.

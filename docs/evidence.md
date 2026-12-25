@@ -2901,3 +2901,156 @@ storage are now implemented).
   are feature-gated guest test fixture, lab launcher/script and docs. Kernel
   build/patch verification — infeasible in the bounded 4 GiB/2 CPU immutable-
   guest lab as explained above; candidate fix documented, not claimed.
+
+## Record: working tree (M1.1 one real unmodified terminal application under Pikes with worker-kill state preservation)
+
+- **Scope:** M1.1 adds one real, unmodified Wayland terminal application
+  (`foot 1.29.0-2`, pixman/SHM renderer, no GPU) running under the production
+  Pikes session authority in the bounded offline Docker lab, preserving the
+  client connection/terminal process/PTY/state across presentation-worker
+  kills. This is one terminal only: **no broad application compatibility
+  claim, no GPU/DRM/EGL/GBM, no physical seat/input/login/lock, no Omarchy
+  shell/Quickshell compatibility, no clipboard/primary selection transfer,
+  no popups/subsurface/CSD composition, no tiling/workspaces/layer-shell.**
+  Synthetic keyboard input only via existing private `ctl.sock` hooks.
+- **Image pin and package additions (explicit network phase `./lab/run image`,
+  artifact `image-1798222968`):** image
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app`, id
+  `sha256:05d39d50f63fc21fb35ba9cf4e63b6f3259ec482776db999ad61e8ebf743e254`,
+  base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  Arch snapshot `2026/12/20`, Rust `1.100.1`, Omarchy fixture `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1` unchanged; 231 packages,
+  `packages_sha256=d40badec86a55ca65b7aefe5f2a575ad8154bc5e617a4364ac69842fe4ebc333`
+  (`lab/image.lock`, `lab/image-packages.lock`). Added `foot 1.29.0-2`,
+  `ttf-dejavu 2.37+18+g9b5d1b2f-8`, `fcft 3.3.3-1`, `fontconfig 2:2.18.4-1`,
+  `freetype2 2.15.0-1`, `graphite 1:1.3.15-1`, `harfbuzz 15.2.0-1`,
+  `libutf8proc 2.12.0-1`; no python package added. `doctor` now checks foot's
+  exact banner (`foot version: 1.29.0 (Dec 19 2026, branch 'makepkg') +pgo
+  +ime +graphemes +toplevel-tag +blur -assertions`) and that
+  `fc-match monospace` resolves `DejaVuSansMono.ttf: "DejaVu Sans Mono"
+  "Book"`. Omarchy fixture pin unchanged; no new Cargo crates; `Cargo.lock`
+  unchanged.
+- **Protocol gaps fixed (minimal production authority changes):**
+  1. `src/session/wayland.rs` + `src/session/mod.rs`: minimal
+     `wl_data_device_manager` v3 global with `wl_data_source`/`wl_data_device`
+     object lifecycle/request handling. `foot` refuses to start without this
+     global (`no clipboard available (wl_data_device_manager not implemented by
+     server)` was observed on the pre-fix run). **Selection, primary selection,
+     offers and drag-and-drop data transfer are NOT implemented**; requests are
+     accepted/destroyed cleanly and no offers are emitted.
+  2. `src/session/wayland.rs`: static self-contained basic-US alphanumeric XKB
+     keymap text expanded from `ESC,1..3,a,b,space` to letters `a..z`/`A..Z`,
+     digits `0..9`, basic US punctuation, `Escape`, `Tab`, `Return`,
+     `BackSpace`, `Space`, `Caps_Lock`, `Shift_L/R`, `Control_L`, `Alt_L` with
+     `ONE_LEVEL`/`TWO_LEVEL` types and `modifier_map`. Still a static subset:
+     no system XKB layout database, compose/dead keys, multi-layout groups,
+     LEDs or key-repeat timers; Pikes links no XKB library. Lab validation:
+     `xkbcli compile-keymap` rc=0, compiled output 7,939 B (`shell-1798223419`),
+     and a temporary lab-only libxkbcommon probe confirmed base/shift keysyms
+     (`a/A,b/B,c/C,d/D,Return,BackSpace,space,Shift_L,Escape`;
+     `shell-1798223423`).
+  3. `src/session/mod.rs` (`on_commit`): only surfaces holding an active
+     `xdg_toplevel` role enter the committed scene. Roleless/cursor/subsurface
+     buffer commits release the client buffer and complete callbacks
+     immediately (no snapshot, no top-level layer); synchronized subsurface
+     composition remains unsupported. Foot is run with its normal option
+     `csd.preferred=none` so CSD subsurfaces are not instantiated; the unused
+     overlay subsurface is not committed. `wl_subcompositor` v1 from Smithay
+     remained present (foot requires its presence at startup).
+- **Court processes and fixture:** production `pikes session` authority with
+  private 0700 runtime/home; replaceable software worker via the existing
+  production spawn/IPC/recovery path; unmodified
+  `foot -o font=DejaVu Sans Mono:size=8 -o pad=0x0 -o csd.preferred=none
+  -w 320x240 -D <runtime> /bin/sh <fixture.sh>` with private `HOME`/`XDG_*` and
+  `WAYLAND_DISPLAY`; fixture script prints `PIKES-TERMINAL-READY`, then for
+  each input line appends it to a private proof file and prints
+  `MARKER:<line>`. Real path: synthetic `ctl.sock` key/modifier injection →
+  authority `wl_keyboard` events → foot XKB → real PTY → `/bin/sh`. No foot
+  patches, forks or terminal test hooks. Foot logs non-fatal warnings for
+  optional globals it does not find (`primary selection`, `XDG activation`,
+  `fractional scaling`, `server-side cursors`, `xdg-toplevel-icon`, `text
+  input/IME`); no fatal startup message occurred.
+- **Court scenarios and assertions (`tests/app_terminal.rs`):**
+  - *Idle worker kill* (`terminal_app_court_idle_worker_kill_preserves_client_state`):
+    terminal startup frame differed from background (non-background pixels
+    74,412; FNV hash `0x339aa48c00ce0726`); synthetic `a b c Return`→ proof
+    `abc`, display hash changed to `0x9b1434513489d999`; kill idle worker
+    `SIGKILL`; authority advanced epoch 1→2, worker pid 44→67, restored epoch-2
+    output pixels byte-equal to pre-kill reference (`restored_pixels_equal_pre_kill=true`,
+    same hash), writer pid matched new worker; terminal pid 45 alive/unchanged,
+    connection id `1` unchanged, `accepted_connections=1`,
+    `active_connections=1`, `keyboard_focus=1:2`, no reconnect; then
+    `d e Backspace Return` → proof `d`, display changed
+    (`0xfc9c34b289245fa6`), and `Shift+a Return` → proof `A`, display changed
+    (`0xf46ba8c223246571`). Status: stale/duplicates/rejected=0,
+    in_flight/pending_callbacks/restoring=0, synthetic events 22,
+    ignored/rejected 0; FD 12/12, RSS 5132→5136 KiB; idle detect/recover
+    0/2126 µs; total 138 ms (debug container, not performance); teardown
+    verified terminal/shell/worker/authority PIDs gone.
+  - *Active recovery kill before restore acknowledgement*
+    (`terminal_app_court_active_recovery_kill_before_restore_ack`): armed
+    existing one-shot `restore_pause`, killed current worker, replacement epoch
+    2 paused at restore completion with phase `recovering`; its written epoch-2
+    frame was valid/pid-matched and pixel-equal to startup frame
+    (`0x339aa48c00ce0726`); killed the paused replacement; epoch 3 replacement
+    restored the same pixels exactly (`restored_pixels_equal_ready=true`), same
+    terminal pid 16/connection id `1`/focus `1:2`; synthetic `a b c Return` →
+    proof `abc`, display changed (`0x9b1434513489d999`); stale/duplicates/
+    rejected=0, in_flight/pending/restoring=0, synthetic events 8, FD 12/12,
+    RSS 5156→5156 KiB, detect/recover 4890/27055 µs; total 107 ms; clean
+    teardown.
+  - Pixel verification documented in `docs/contracts.md` §20: independent
+    empty-background comparison/count, pixel FNV hashes stable/change checks,
+    byte-exact restored-frame comparison to pre-kill reference, and output
+    header epoch/pid checks; not OCR or an independent terminal-glyph oracle.
+  - Default-suite protocol regressions (`tests/app_protocol.rs`, 3 tests,
+    run without foot): data-device manager v3 plus compositor/seat minimum
+    versions/object lifecycle; expanded keymap text assertions plus
+    `xkbcli compile-keymap` execution; non-toplevel surface commit is released/
+    callback-completed but not presented, while xdg_toplevel still presents.
+- **Commands, results and fresh artifacts:**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run image` | **PASS** | Built `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app` id `sha256:05d39d50f63fc21fb35ba9cf4e63b6f3259ec482776db999ad61e8ebf743e254`, 231 packages; foot 1.29.0-2; Omarchy fixture unchanged. | `image-1798222968` |
+| `./lab/run doctor` | **PASS** | 4 GiB/0 swap/2 CPU/256 PID limits, image id matches lock, rustc 1.100.1, Omarchy lock, no Python, **foot banner + DejaVu monospace PASS**, network/host-env isolation PASS. | `doctor-1798223758` |
+| `./lab/run test` | **PASS** | **112 passed + 3 ignored**: 52 lib, 3 `app_protocol`, 8 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 7 input, 21 integration, 4 journal; ignored 2 `app_terminal`, 1 `faults_extended`; 27 s, peak 444,559,360 B, `oom_kill=0` (post-format re-run; same counts as `test-1798223814`). | `test-1798224182` |
+| `./lab/run faults` | **PASS** | **101/101 copy** and **101/101 arena**; copy FD 12/12 RSS 4612→4612 KiB, arena FD 12/12 RSS 4712→4716 KiB (+4 KiB); seed `0x50696b6573210001`. | `faults-1798223843` |
+| `./lab/run shell -- sh -c 'cargo test --locked --offline --test authority_boundary'` | **PASS** | Authority boundary **8/8** (no forbidden renderer/DRM tokens in production authority/core). | `shell-1798223845` |
+| `./lab/run app-court` | **PASS** | 2/2 foot tests: idle worker kill + active `restore_pause` kill before restore ack; exact restored pixels, unchanged connection/focus/terminal PID, proof lines `abc`, `d`, `A`; FD 12/12, RSS delta ≤4 KiB; teardown clean. Re-runs `app-court-1798224160`, final `app-court-1798224231` PASS 2/2 (same hashes/proof; final idle recover 2274 µs, active detect/recover 2803/27209 µs, FD 12/12, RSS delta ≤4 KiB). | `app-court-1798223855`, `app-court-1798224160`, `app-court-1798224231` (summaries `app-court-idle-kill.txt`, `app-court-active-recovery.txt`) |
+| `./lab/run fmt-fix`, `./lab/run fmt` | **PASS** | Formatting applied/checked (final). | `fmt-fix-1798224228`, `fmt-1798224229` |
+| `./lab/run clippy` | **PASS** | Default `--all-targets -- -D warnings` (final). | `clippy-1798224230` |
+| `./lab/run seam` | **PASS** | accelerated-seam clippy, probe 1/1, `authority_boundary` 8/8. | `seam-1798223859` |
+| `./lab/run gl-seam` | **PASS** | accelerated-gl clippy, `gles_worker` 1/1, `egl_probe` 1/1, boundary 8/8, release `accelerated_gl` 5/5 (software llvmpipe only). | `gl-seam-1798223881` |
+| `./lab/run bench` | **PASS** | Release 8/8 (`bench-1798223955`, 41 s, peak 1,189,859,328 B, `oom_kill=0`): direct 14.05, monolithic 31.45, split copy 52.61, split mapped 70.36, split arena 39.52 µs/frame; informational `split_cpu_budget_5pct=FAIL` 25.7%; no new performance claim. | `bench-1798223955` |
+
+- **What this record proves:** in the bounded headless software lab, an
+  **unmodified real Wayland terminal application** (`foot 1.29.0-2`) establishes
+  a real client connection to the production authority, renders through the
+  replaceable software worker, receives real keyboard events through
+  `wl_seat`/`wl_keyboard` and a valid static XKB keymap, runs `/bin/sh` in its
+  real PTY, writes proof through that PTY, and preserves its process,
+  connection identity, focus and previously displayed terminal pixels across
+  idle and active (before-restore-ack) presentation-worker kills. Restored
+  frames are verified byte-exact against pre-kill pixels; post-kill input
+  (`d`/Backspace/Shift-uppercase) continues over the same connection. The
+  default suite covers the added `wl_data_device_manager` object graph,
+  expanded keymap compilation and toplevel role guard without foot; authority
+  boundary, faults (both transports), seam/gl-seam, formatting/clippy and the
+  existing bench remain green.
+- **What this record does not prove / non-claims:** only one real application
+  (foot) is tested; no other terminal/application compatibility claim. No
+  GPU/DRM/EGL/GBM/KMS, physical display, hardware/accelerated path, physical
+  input device/hotplug/seatd/logind/VT/lock, login integration, Omarchy
+  shell/Quickshell, clipboard/primary selection/DnD data transfer (only the
+  data-device object graph exists), popups/subsurface composition/CSD,
+  tiling/workspaces/layer-shell, screencopy/portal, or broad protocol
+  compliance. The keymap remains a static basic-US subset (no compose/dead
+  keys/multi-layout/LEDs/key repeat timers), and input is synthetic through the
+  private control socket. Timings are debug-lab bounds, not performance.
+- **NOT RUN:** `./lab/run faults-extended` (full 100,000-recovery extended
+  court) — production recovery state machines were not changed; faults
+  101/101 both transports and the app court recovery tests cover the touched
+  paths. Guest DRM courts (`drm-court`, `drm-smithay-seam`, `drm-session-court`,
+  `drm-wb-crash`, `drm-image`) — feature-gated guest modules and pinned guest
+  artifacts were not changed; no guest/GPU/hardware run was performed.
