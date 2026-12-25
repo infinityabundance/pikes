@@ -12,10 +12,13 @@ commands actually run and observed results. Statuses:
   banner, `368c3c4` double-buffered checksummed output, `10a146e` aggregate
   snapshot budget, `c40bff1` equivalent monolithic Wayland benchmark,
   `eee3260` accelerated-seam research); review-2 fixes (`79c91be` per-epoch
-  output ownership) plus the final working tree: reusable composition
+  output ownership) plus the `c0c630f` working tree: reusable composition
   buffers/views, worker import-buffer reuse, selectable snapshot transport
   with ablation (`copy` default, `mapped` negative result), retired-worker
-  output regression, and research-note refinements.
+  output regression, and research-note refinements; then `2d24531`
+  (output-establishment epoch guard, restoration watermark/reconciliation,
+  removal acknowledgements) and `46077fd` (reusable IPC buffers, persistent
+  snapshot arena transport, five-path high-resolution benchmark).
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)` (Arch `rust 1:1.100.1-2`), clippy/rustfmt present,
   no Python, no Node.
@@ -30,16 +33,143 @@ commands actually run and observed results. Statuses:
   wayland-protocols `0.32.8`; wayland-backend `0.3.17`. See
   `docs/upstreams.md`, `docs/smithay-seam.md`, `docs/accelerated-recovery.md`.
 - **Target/backend:** bounded headless lab container; software SHM worker
-  (copy transport default; mapped transport ablation) or benchmark-only
-  in-process presenter; double-buffered checksummed 320×240 output; per-epoch
-  output descriptor with atomically published symlink. No GPU/DRM/VKMS/seat/
-  lock.
+  (copy transport default; mapped and arena transports selectable for
+  ablation/evaluation) or benchmark-only in-process presenter; double-buffered
+  checksummed 320×240 output; per-epoch output descriptor with atomically
+  published symlink and epoch-establishment guard. No GPU/DRM/VKMS/seat/lock.
 - **Environment topology:** Docker 29.1.5, cgroup v2; `doctor` verifies 4 GiB
   RAM, zero swap, 2 CPUs, 256 PIDs, user 1000:1000, no-new-privileges,
   seccomp 2, caps 0, `--network=none`, host display/session env unset,
   private `XDG_RUNTIME_DIR=/lab/run`.
 
-## Commands and results (final batch)
+## Record: 2d24531 + 46077fd (correctness batch, arena transport, high-resolution benchmark)
+
+- **Scope:** correctness batch `2d24531` (output-establishment epoch guard +
+  deterministic rotation-fault injection; restoration watermark + intervening
+  commit/remove reconciliation + removal acknowledgements + `restore_pause`)
+  and performance batch `46077fd` (reusable IPC buffers; persistent snapshot
+  arena transport with explicit slot retirement/quarantine; five-path
+  high-resolution benchmark). Both commits were verified together before push.
+- **Backend/scope:** bounded headless Docker lab, software SHM worker, one
+  fixed 320×240 headless output, 1×160×120 XRGB fixture, 76,800 snapshot bytes
+  per frame (77,824-byte page-rounded arena slot). These are **software SHM
+  headless numbers only — not GPU/DRM/KMS or physical-presentation evidence**.
+
+### Commands and results
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run fmt` | **PASS** | `cargo fmt --all -- --check`, exit 0. | `lab/artifacts/fmt-1798179165` |
+| `./lab/run clippy` | **PASS** | `cargo clippy --locked --offline --all-targets -- -D warnings`, exit 0. | `lab/artifacts/clippy-1798179169` |
+| `./lab/run test` | **PASS** | 53 tests passed, 0 failed: 28 lib unit tests, 8 `hostile`, 15 `integration`, 1 `faults`, 1 `bench` (debug, bench 33.15 s; total 37 s, peak RSS 150,659,072 bytes, oom_kill=0). Exit 0. | `lab/artifacts/test-1798179179` |
+| `./lab/run faults` | **PASS** | Seeded court (seed `0x50696b6573210001`, 63 iterations, 101 recoveries) passed on **both** transports. Copy: FD min=max=12, RSS 4956→4960 KiB (+4 KiB post-warmup over 58 samples); `recover_running_us` p50=1444 p95=26513 max=26627; `kill_to_verified_ms` p50=2 p95=27 max=27. Arena: FD min=max=12, RSS 5096→5096 KiB (+0 KiB over 58 samples); `recover_running_us` p50=1336 p95=26426 max=26513; `kill_to_verified_ms` p50=2 p95=27 max=27; zero per-frame fds and `arena_retiring_slots=0`. 1.80 s. | `lab/artifacts/faults-1798179059` |
+| `./lab/run bench` | **PASS (measurement executed); split CPU budget FAIL** | Release, 5000 frames after 200 warmup, five paths; high-resolution server CPU from `/proc/<pid>/task/*/schedstat` with 10 ms ticks cross-check, minor faults and context switches. Latest run: direct 34.10 µs/frame; monolithic 57.61 (client 15.46 + server 42.15), p50 55.7; split copy 78.84 (18.12 + 60.73), p50 68.8, **+36.9%**; split mapped 94.84 (18.31 + 76.53), p50 87.1, **+64.6%**; split arena 65.81 (18.13 + 47.68), p50 59.5, **+14.2%**. `split_cpu_budget_5pct=FAIL overhead_pct=14.2`. All paths copy 76,800 snapshot bytes/frame; split authority sends 1 Present/frame (+ Presented reply); copy/mapped pass 1 fd/frame, arena 0. | `lab/artifacts/bench-1798179173` (earlier `bench-1798179135`) |
+
+### Latest bench detail (`bench-1798179173`, software SHM headless)
+
+- **Direct:** mean 34.10 µs CPU/frame, p50 33.5 µs.
+- **Monolithic Wayland:** mean 57.61 µs/frame (client 15.46 + server
+  42.15), p50 55.7; `server_ticks_10ms=21`, minflt=18, vol_ctx=4999,
+  nonvol_ctx=53; authority/server FDs 10; memory 3580→4060 KiB.
+- **Split copy:** mean 78.84 (client 18.12 + authority+worker 60.73), p50
+  68.8, **+36.9%** (1.37× vs monolithic); `server_ticks_10ms=30`, minflt=1,
+  vol_ctx=15000, nonvol_ctx=97; authority 12 FDs, worker 5 FDs / 1 thread.
+- **Split mapped:** mean 94.84 (18.31 + 76.53), p50 87.1, **+64.6%** (1.65×);
+  `server_ticks_10ms=37`, minflt=105,000, vol_ctx=15011, nonvol_ctx=212.
+  Negative result at 76.8 KiB; remains ablation only.
+- **Split arena:** mean 65.81 (18.13 + 47.68), p50 59.5, **+14.2%** (1.14×);
+  `server_ticks_10ms=23`, minflt=0, vol_ctx=14999, nonvol_ctx=63;
+  `arena_free_bytes=67,031,040`, `arena_allocations=5200
+  (= WARMUP+FRAMES)`, `arena_retiring_slots=0`, `ipc_fds=0/frame`;
+  authority 12 FDs, worker 5 FDs / 1 thread.
+- **Earlier run (`bench-1798179135`):** printed arena 64.66 µs/frame (+9.8%,
+  p50 57.6 vs 56.9), monolithic 58.87, copy 78.96 (+34.1%), mapped 93.20
+  (+58.3%). That run exited FAIL on the pre-fix benchmark assertion
+  (`arena_allocations` expected 5000 vs observed 5200); the assertion was
+  corrected to `WARMUP+FRAMES = 5200` before the passing `bench-1798179173`
+  run. The printed timing range is valid run-to-run variation, but the failing
+  artifact must not be cited as a passing run.
+- **Corrective analysis:** the persistent arena reduced split-only CPU overhead
+  from **~35–37% to ~10–14%** on this workload (copy 34.1–36.9%, mapped
+  58.3–64.6%, arena 9.8–14.2%). It **still misses the provisional 5% split CPU
+  budget and the -20% target**; the ~8 µs/frame residual versus monolithic
+  remains IPC round trip, worker process scheduling, composition and output
+  writes. Mapped remains negative. No GPU/DRM evidence exists, and these are
+  not production SLO numbers.
+
+### What this record proves
+
+1. **Output-establishment epoch guard (D17):** `spawn_worker(epoch)` refuses
+   unless the authority established that exact epoch's output generation. A
+   failed rotation (`create`, `invalidate`, `publish`) removes the partial
+   file, leaves the previous generation published as last-known-good, clears
+   `output_epoch` to 0 and increments `output_failures`; refusals increment
+   `spawn_refusals`, while `workers_spawned` counts only actual spawns.
+   `integration::output_rotation_failure_blocks_worker_spawn_until_output_is_established`
+   covers each stage once (`output_failures=1`, `spawn_refusals=1`,
+   `workers_spawned=2`, restored frame A on epoch `n+2`);
+   `persistent_output_rotation_failure_degrades_without_spawning_on_stale_output`
+   with `publish:always` reaches `Degraded` with `workers_spawned=1`,
+   `output_epoch=0`, `output_failures≥1`, `spawn_refusals≥1`, and published
+   generation still epoch 1.
+2. **Restoration watermark and reconciliation (D18):** `Restoration { seq,
+   watermark }` limits restore-completion callbacks to commits covered by the
+   `Hello` snapshot. Commits during restoration are queued and presented
+   after restore; removals during restore are reconciled; removal
+   acknowledgements advance `presented_seq` and are not duplicates; a fresh
+   `Hello` supersedes queued restore work. Core tests
+   `commit_during_restore_is_presented_only_after_watermark_callbacks`,
+   `remove_during_restore_is_reconciled_after_restore`,
+   `fresh_hello_supersedes_queued_restore_commits`; integration tests
+   `commit_during_scene_restoration_is_presented_after_restore`,
+   `surface_destroy_during_restore_is_reconciled`; `restore_pause` is exercised
+   in the fault court across both transports.
+3. **Reusable IPC buffers (D19):** `encode_message_into`,
+   `send_message_into`, `recv_message_into`; authority and worker reuse
+   send/recv buffers. The arena benchmark reports minflt=0 and no per-frame
+   64 KiB receive allocation (copy minflt=1). All 53 tests pass with reused
+   buffers.
+4. **Persistent snapshot arena (D20):** one authority memfd capped at 64 MiB,
+   `F_SEAL_SHRINK|F_SEAL_GROW` only, worker maps read-only once, zero per-frame
+   fds/memfd/mapping. Tests: arena allocator/capacity/copy/read-only-slice/
+   unsealed-rejection units; `ipc::arena_messages_roundtrip_and_validate_slices`;
+   `integration::arena_snapshot_transport_recovers_and_reuses_slots`
+   (200,000 B budget → 200,704 B arena → two 77,824 B slots, 60 frames reuse,
+   exact `arena_free_bytes=122,880`, `ipc_fds_passed=0`);
+   `arena_transport_recovers_at_submission_boundaries`;
+   `arena_commit_during_restore_retires_only_after_ack`
+   (`arena_retiring_slots=1` with `pending_restore_commits=1` until the
+   restoration `Hello` is acknowledged; restored frame A is still rendered
+   from the quarantined slot, then the slot is freed). The 101-recovery court
+   runs on both copy and arena and asserts zero arena fds and zero quarantined
+   slots after verified recovery. Bench asserts `arena_allocations=5200`,
+   `ipc_fds=0` and `arena_retiring_slots=0`.
+5. **Benchmark evidence upgrade:** server CPU now uses per-thread
+   `schedstat` runtime nanoseconds cross-checked against 10 ms ticks; minor
+   faults and voluntary/non-voluntary context switches are recorded; fifth
+   path `wayland_split_arena`; explicit `split_cpu_budget_5pct=FAIL` line.
+6. **Remaining gap and unverified behavior:** the 5% split CPU budget is still
+   **FAIL** and the -20% target is far off; arena improved the relative
+   overhead but did not eliminate the IPC/process floor. The arena
+   retirement/quarantine contract is covered by targeted tests and the fault
+   court, not by exhaustive interleaving or a 100,000-recovery court, and
+   published-slot immutability is ownership-enforced (no `F_SEAL_WRITE`).
+   Still NOT RUN / NOT IMPLEMENTED: GPU/DRM/KMS/VKMS, physical presentation,
+   DMA-BUF/leases/fences, multi-output, seat/input/lock/capture, Omarchy shell
+   court (`./lab/run omarchy` remains SKIP, G4 open), Miri, external
+   coverage-guided fuzzing, and retired-worker resume at every ownership
+   transition. Single-headless-host runs; `schedstat` is high-resolution for
+   server CPU but the 10 ms tick cross-check remains coarse; fault
+   `kill_to_verified_ms` has 2 ms polling granularity. Passing 101 seeded
+   recoveries per transport is not proof of all interleavings.
+
+## Prior record: previous review batches (through c0c630f working tree)
+
+Statuses below are as of that earlier record and are superseded by the new
+record above where they differ (for example, reusable IPC buffers and arena
+storage are now implemented).
+
+### Commands and results (prior record)
 
 | Command | Result | Evidence summary | Artifacts |
 |---|---|---|---|

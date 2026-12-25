@@ -346,7 +346,8 @@ integration or model is implemented.
   serialization, retire per-frame memfd/mapping overhead via retained resource
   generations/pools) or revisit the ownership boundary. Do not lower the
   reported measurement. Re-test mapped transport at larger frames before
-  selecting it by size.
+  selecting it by size. D19/D20 record the subsequent reusable IPC buffers and
+  persistent arena transport under the same measurement rules.
 
 ## D13 — Initial hard bounds are configurable-in-code hypotheses
 
@@ -422,7 +423,9 @@ integration or model is implemented.
   per-epoch files and fds.
 - **Reverse if:** A real DRM/nested backend replaces the file output path;
   keep the same principle (authority-owned per-epoch output/lease identity,
-  never a shared mutable target reachable by retired workers).
+  never a shared mutable target reachable by retired workers). D17 adds the
+  output-establishment epoch guard and deterministic rotation-failure
+  injection.
 
 ## D15 — Accelerated presentation seam: worker owns renderer/DRM/seat; authority owns resources
 
@@ -466,3 +469,171 @@ integration or model is implemented.
 - **Reverse if:** A public-API experiment shows scanout/reacquisition cannot be
   made safe in the tested tier; retain the software R1 tier and document the
   narrower recovery contract instead of over-claiming.
+
+## D17 — Worker spawn requires an established output generation; deterministic rotation-failure injection
+
+- **Decision:** `spawn_worker(epoch)` refuses to spawn unless the authority
+  holds a successfully established output generation for that exact epoch
+  (`output_epoch == epoch.0` and the epoch path matches the current epoch).
+  Output rotation (`create`, `invalidate`, `publish`) is all-or-nothing: on any
+  failure the partial new file is removed, the previously published symlink
+  and generation remain last-known-good, `output_epoch` is cleared to `0`, and
+  `output_failures` increments. A refused spawn increments `spawn_refusals`
+  and never `workers_spawned` (that counter increments only after a child is
+  actually spawned); the refusal enters the normal bounded failure/backoff path
+  (D6). Deterministic lab injection
+  `--fault-output-rotate create|invalidate|publish[:COUNT|always]` fails the
+  named rotation stage for the next `COUNT` rotations (default 1) or always.
+- **Alternatives:** Spawn with the last-known-good output anyway (rejected: a
+  new epoch could inherit/overwrite a generation belonging to another epoch);
+  rely on the worker failing after spawn (rejected: wastes an epoch/spawn and
+  still exposes a stale output descriptor); test-only `cfg` faults (rejected:
+  single binary and the deterministic injection pattern of D11).
+- **Risk:** Persistent rotation failure cannot present frames; the session
+  honestly reaches `Degraded` with `output_epoch=0`, `worker_pid=0`, unchanged
+  `workers_spawned` and the last established output still readable as
+  last-known-good (not handed to any new worker). The guard adds one more
+  deterministic failure mode to supervise, so status exposes
+  `output_failures`/`spawn_refusals` and `last_worker_error` for diagnosis.
+- **Acceptance:**
+  `tests/integration.rs::output_rotation_failure_blocks_worker_spawn_until_output_is_established`
+  injects each stage once: epoch `n+1` is refused (`output_failures=1`,
+  `spawn_refusals=1`, `workers_spawned=2`), epoch `n+2` establishes a fresh
+  generation, spawns, restores frame A and publishes the matching symlink;
+  `persistent_output_rotation_failure_degrades_without_spawning_on_stale_output`
+  uses `publish:always`: `Degraded`, `workers_spawned=1`, `output_epoch=0`,
+  `restarts=4`, published generation stays epoch 1.
+- **Reverse if:** A real DRM/nested backend replaces file/symlink output
+  establishment; keep the invariant that no worker epoch receives output
+  identity until its generation is acquired, and redesign atomicity for DRM
+  leases instead of weakening the guard.
+
+## D18 — Restoration watermark, intervening commit/remove reconciliation and removal acknowledgements
+
+- **Decision:** `SessionCore` records `Restoration { seq, watermark }` when a
+  replacement worker sends `Ready` and `Hello` is emitted; `watermark` is the
+  highest commit sequence allocated before the `Hello` snapshot was captured.
+  On `WorkerPresented` for the restoration `seq`, only uncompleted callbacks
+  with `seq <= watermark` complete. Commits accepted after that `Hello` while
+  restoration is in flight are queued (`restore_commits`) and presented after
+  the restored frame; their callbacks stay pending until their own
+  presentation. Removals during restoration are recorded (`restore_removes`)
+  and reconciled after restore, emitting `Remove` only for surfaces still
+  absent from the current scene. A fresh `Hello` supersedes earlier queued
+  restoration commits/removals and releases superseded snapshot references.
+  `pending_removes` tracks sent `Remove` messages; the worker's `Presented`
+  acknowledgement for a remove seq advances `presented_seq` (the worker
+  acknowledgement watermark) and is not counted as a duplicate. The worker
+  fault `restore_pause` pauses deterministically at restore completion for
+  tests.
+- **Alternatives:** Complete all pending callbacks when restoration completes
+  (rejected: a callback for a commit absent from the restored frame would be
+  phantom progress); present queued commits ahead of or together with the
+  restored frame (rejected: reorders committed scene state); reconcile
+  removals immediately during restore (rejected: worker may still render the
+  surface); treat remove acknowledgements as duplicates (rejected: stalls the
+  acknowledgement watermark and inflates `duplicates_ignored`).
+- **Risk:** Intervening commit snapshots are retained until presented; they are
+  bounded by the existing pending-callback/in-flight limits and released on
+  failure or supersession. A worker that never acknowledges a `Remove` keeps
+  `pending_removes` and the acknowledgement watermark pending until failure
+  handling. Callbacks remain pacing permissions, not proof of physical
+  presentation.
+- **Acceptance:** Core tests
+  `commit_during_restore_is_presented_only_after_watermark_callbacks`,
+  `remove_during_restore_is_reconciled_after_restore`,
+  `fresh_hello_supersedes_queued_restore_commits`; integration tests
+  `commit_during_scene_restoration_is_presented_after_restore`,
+  `surface_destroy_during_restore_is_reconciled`; `restore_pause` is exercised
+  by `tests/faults.rs` across both transports.
+- **Reverse if:** A protocol/backend provides native per-commit presentation
+  ordering or asynchronous presentation evidence; retain the watermark
+  invariant (never complete a callback for a commit not contained in the
+  restored frame).
+
+## D19 — Reusable IPC buffers
+
+- **Decision:** `src/ipc.rs` provides `encode_message_into(msg, &mut Vec<u8>)`,
+  `send_message_into(socket, msg, fds, &mut Vec<u8>)` and
+  `recv_message_into(socket, nonblocking, &mut Vec<u8>)`. The authority and
+  each worker reuse long-lived send and receive buffers (retired workers drain
+  through a separate reused buffer), so steady-state frames do not allocate a
+  fresh 64 KiB receive buffer per message. The allocating
+  `encode_message`/`send_message`/`recv_message` wrappers remain for tests and
+  simple callers.
+- **Alternatives:** Allocate per message (rejected: benchmark showed
+  allocation churn on the split path and a measurable difference against the
+  arena transport); an mmap IPC ring (deferred: larger change, not required
+  for this batch); a per-kind buffer pool (rejected: one bounded buffer per
+  direction per process is sufficient at M0).
+- **Risk:** Buffers persist for process lifetime and must never be interpreted
+  by stale length; decode uses only the declared, validated message length and
+  clears/reuses capacity only within the 64 KiB bound. A borrowed slice must
+  not outlive the call. Reuse does not weaken descriptor ownership: received
+  descriptors are still `OwnedFd` and validated per message kind.
+- **Acceptance:** IPC unit tests (roundtrip, fd-count rejection, arena slice
+  validation, bounded decoder fuzz) pass; the release benchmark reports
+  `minflt=0` for the arena path and no per-frame 64 KiB receive allocation;
+  all 53 tests pass with reused buffers.
+- **Reverse if:** Messages grow beyond 64 KiB or concurrent/pipelined sends
+  require multiple in-flight buffers; then add a bounded pool or ring with an
+  explicit byte budget (D13) rather than unbounded per-message allocation.
+
+## D20 — Persistent snapshot arena transport with explicit slot retirement and quarantine
+
+- **Decision:** `src/arena.rs` adds an authority-owned snapshot arena
+  (`SnapshotTransport::Arena`, `--snapshot-transport arena`, worker
+  `--arena-fd`). The authority creates one anonymous memfd at session start,
+  sized `arena_capacity(snapshot_budget_bytes)` — page-rounded and capped at
+  `MAX_ARENA_BYTES` (64 MiB) — seals only
+  `F_SEAL_SHRINK|F_SEAL_GROW` (`F_SEAL_WRITE` is intentionally omitted so
+  slots can be reused), and maps it writable once. Each worker inherits the
+  descriptor, verifies the size seals, and maps it read-only once. A frame is
+  copied once by the authority directly into a page-aligned slot from a
+  deterministic first-fit coalescing free list; `HelloArena`/`PresentArena`
+  IPC carry `(offset, len)` with zero descriptors. Published-slot immutability
+  is enforced by explicit slot retirement: releasing a published snapshot
+  pushes `ArenaRetire { offset, alloc_len, epoch, seq }`; the slot is reusable
+  only when `epoch == current epoch && core.presented_seq >= seq`, or when
+  `epoch` is superseded and no quarantined retired worker of that epoch
+  remains. Retired workers carry their epoch and remain quarantined until
+  reaped; `arena_retiring_slots` exposes the quarantine. Default transport
+  remains `copy`; arena is selectable for ablation/evaluation.
+- **Alternatives:** Per-frame sealed memfd copy/mapped transport (default
+  `copy`; mapped measured negative at this frame size — see D12); arena with
+  `F_SEAL_WRITE` plus per-frame remap (`F_SEAL_WRITE` forbids reuse; remapping
+  per frame reintroduces the mapped-overhead problem); fixed-size ring slots
+  (simpler but wastes the aggregate budget and fits variable geometry poorly);
+  growable arena (rejected: fixed capacity with explicit allocation failure
+  keeps the budget honest and the mapping/lifetime simple); reference counting
+  without acknowledgement/quarantine (rejected: a worker may still read a
+  published slot after a replacement retires the old epoch).
+- **Risk:** Because `F_SEAL_WRITE` is absent, a buggy authority could overwrite
+  a slot a live worker still reads; memory safety of `WorkerArenaMap::slice`
+  depends on the explicit retirement/quarantine contract. The worker already
+  maps read-only, but immutability is ownership-enforced rather than
+  kernel-enforced. Capacity is capped by the aggregate budget and allocation
+  failure follows the existing commit-rejection path; page rounding wastes
+  padding on small frames (77,824 B per 76,800 B fixture frame). Copy stays
+  default until larger-frame/accelerated evidence justifies another default.
+- **Acceptance:** Arena unit tests (allocator, capacity, authority copy +
+  worker read-only slice, unsealed rejection); IPC
+  `arena_messages_roundtrip_and_validate_slices`; integration
+  `arena_snapshot_transport_recovers_and_reuses_slots` (200,000 B budget ->
+  200,704 B arena -> two 77,824 B slots, 60 frames prove reuse, exact
+  `arena_free_bytes`, `ipc_fds_passed=0`),
+  `arena_transport_recovers_at_submission_boundaries`,
+  `arena_commit_during_restore_retires_only_after_ack` (`arena_retiring_slots=1`
+  until the restoration `Hello` is acknowledged; restored frame A remains
+  visible from the quarantined slot); `tests/faults.rs` runs the 101-recovery
+  seeded court on both copy and arena; `tests/bench.rs` adds the fifth path
+  `wayland_split_arena` asserting `arena_allocations = WARMUP+FRAMES = 5200`,
+  `ipc_fds=0` and `arena_retiring_slots=0`. Latest release run (software SHM
+  headless, 76.8 KiB frames): arena 65.81 µs/frame (+14.2% vs monolithic
+  57.61) vs copy 78.84 (+36.9%); p50 59.5 vs 55.7 µs. The split overhead is
+  reduced from ~35–37% to ~10–14% across two runs but still misses the 5%
+  budget and the -20% target; mapped remains slower (+64.6%).
+- **Reverse if:** Larger-frame or accelerated-path measurements reverse the
+  copy/arena tradeoff, a threat model requires kernel `F_SEAL_WRITE`
+  protection, or dmabuf/lease ownership supersedes arena snapshots; keep the
+  explicit retirement/quarantine invariant in any replacement.

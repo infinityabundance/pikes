@@ -19,22 +19,36 @@ compositor yet.
 
 - Pure deterministic session core (`src/core/mod.rs`, no unsafe/I/O/clocks):
   commits, presentation intents, in-flight uses, callback bookkeeping, sealed
-  snapshot lifetimes, worker epochs, bounded restart/backoff to `Degraded`.
+  snapshot lifetimes, worker epochs, bounded restart/backoff to `Degraded`,
+  restoration watermark with queued intervening commits, reconciled removals
+  and removal acknowledgements.
 - Persistent session authority (`pikes session`) with real Wayland/SHM clients
   on a fixed headless `HEADLESS-1` output (320×240): `wl_compositor`,
   `wl_surface`, `wl_shm` (ARGB8888/XRGB8888), `wl_output`, and a minimal direct
-  `xdg-shell` v1 toplevel subset (popups explicitly rejected).
+  `xdg-shell` v1 toplevel subset (popups explicitly rejected). Output
+  establishment is guarded per epoch: a worker is spawned only after that
+  epoch's output generation is successfully created, initialized and
+  published; rotation failures are deterministic and reportable.
 - Replaceable software worker (`pikes worker`) over bounded `SOCK_SEQPACKET` +
-  `SCM_RIGHTS` IPC. Client SHM is validated, copied into a sealed memfd
-  authority snapshot at commit, the client buffer is released immediately, and
-  restores read only the authority snapshot — never released/overwritten client
-  memory.
+  `SCM_RIGHTS` IPC with reusable send/recv buffers. Client SHM is validated,
+  copied into an authority-owned snapshot at commit (a sealed memfd under the
+  default `copy` transport, or a page-aligned slot in a persistent arena under
+  `arena`), the client buffer is released immediately, and restores read only
+  the authority snapshot — never released/overwritten client memory.
 - Recovery evidence: one real client connection survives kills at running,
   recv, after-import, before-completion, after-completion and startup
   boundaries; restored output is verified by exact pixels + header epoch/PID;
-  duplicate/stale/superseded completions are rejected; second clients keep
-  progressing; 101 seeded recoveries run in the fault court with constant FD
-  count and bounded RSS.
+  duplicate/stale/superseded completions are rejected; commits during
+  restoration are presented after watermark callbacks, removals are
+  reconciled, and removal acknowledgements advance the presentation watermark;
+  second clients keep progressing; 101 seeded recoveries run on **both copy and
+  arena transports** in the fault court with constant FD count and bounded RSS.
+- Snapshot transport selection: `--snapshot-transport copy|mapped|arena`
+  (default `copy`; worker `--arena-fd` for arena). The arena transport creates
+  one authority memfd sized from the snapshot budget (capped at 64 MiB), maps
+  it read-only once in the worker, passes `(offset, len)` with zero per-frame
+  descriptors, and retires published slots only after the acknowledgement
+  watermark or retired-worker reaping (explicit quarantine).
 - Hostile SHM inputs (oversized geometry, 64 MiB over-budget buffer without
   copying, truncated pool SIGBUS, malformed stride, unsupported format) are
   contained to the offending connection/commit; a good client continues.
@@ -56,17 +70,23 @@ compositor yet.
   render, recover or shut down).
 - Against an **equivalent monolithic Wayland baseline** (real client + same
   authority/protocol/snapshot copy/composition/output, in-process presentation
-  with memory snapshots), the split authority+worker pipeline (default copy
-  transport) measured **79.7–80.2 µs CPU/frame vs 57.0–59.1 µs monolithic**
-  across three release runs (**+34.8% to +40.4%**; p50 latency 70.1–72.5 vs
-  56.2–57.7 µs). Reusable composition buffers and worker import-buffer reuse
-  lowered both absolute costs (split was 84.2–85.7 µs, monolithic 63.0–63.1 µs
-  before). The mapped-memfd/read-only-mapping transport is slower at this
-  76.8 KiB fixture (95.9–101.5 µs, +62% to +76%) and remains selectable for
-  ablation only. The remaining gap is memfd create/write/seal, descriptor
-  pass, worker process and IPC round trip. The provisional 5% split CPU budget
-  is recorded as **FAIL**; accelerated-path measurement is future work. See
-  `docs/evidence.md` and D12/D16 in `docs/decisions.md`.
+  with memory snapshots), the latest release run (software SHM headless only,
+  not GPU/DRM evidence) measured: direct 34.10 µs CPU/frame; monolithic
+  57.61 µs/frame (client 15.46 + server 42.15, p50 55.7); **split copy
+  78.84 µs/frame** (client 18.12 + authority+worker 60.73, p50 68.8,
+  **+36.9%**); **split mapped 94.84 µs/frame** (p50 87.1, **+64.6%**, negative
+  at this 76.8 KiB fixture); **split arena 65.81 µs/frame** (client 18.13 +
+  authority+worker 47.68, p50 59.5, **+14.2%**, `minflt=0`,
+  `ipc_fds=0`, `arena_allocations=5200`, `arena_retiring_slots=0`). An earlier
+  run printed arena 64.66 (+9.8%) vs copy 78.96 (+34.1%) and mapped 93.20
+  (+58.3%). Arena therefore reduced split-only overhead from **~35–37% to
+  ~10–14%** on this workload, but it **still misses the 5% provisional budget
+  and the -20% target**; mapped remains negative and copy stays the default.
+  The remaining arena gap is IPC round trip, worker process scheduling,
+  composition and output writes; all paths still copy 76,800 snapshot bytes
+  per frame. The 5% budget is recorded as **FAIL**; accelerated-path
+  measurement is future work. See `docs/evidence.md` and D12/D16/D17/D19/D20 in
+  `docs/decisions.md`.
 
 ## Lab usage
 
@@ -77,8 +97,8 @@ host. There is no Python anywhere.
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
 ./lab/run test       # unit + integration + hostile + faults tests
-./lab/run faults     # seeded 100+ recovery court (same as faults test target)
-./lab/run bench      # release monolithic vs split-worker benchmark
+./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
+./lab/run bench      # release five-path benchmark (incl. split arena)
 ./lab/run oom-court  # disposable 64 MiB cgroup OOM classification court
 ./lab/run reserve-selftest  # budget/headroom formula with mocked small hosts
 ./lab/run fmt        # cargo fmt --check
@@ -89,7 +109,11 @@ host. There is no Python anywhere.
 ./lab/run clean [--image] [--target] [--cargo]
 ```
 
-`./lab/run image` and `./lab/run fetch` are the explicit limited-network phases;
+Session/worker options include `--snapshot-transport copy|mapped|arena`
+(default `copy`) and worker `--arena-fd`; `./lab/run bench` runs all five paths
+including `wayland_split_arena`, and `./lab/run faults` runs the seeded court on
+copy and arena. `./lab/run image` and `./lab/run fetch` are the explicit
+limited-network phases;
 execution and tests run offline (`--network=none`) with 4 GiB RAM, zero swap,
 2 CPUs, 256 PIDs, 2 Cargo jobs and 2 test threads by default (lowered
 automatically to preserve host reserve). Run artifacts and cgroup metrics are
@@ -102,7 +126,8 @@ Cargo.toml Cargo.lock
 src/
   lib.rs, main.rs        # session / worker / ctl process modes
   core/mod.rs            # pure deterministic reducer (deny unsafe)
-  ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing
+  arena.rs               # authority-owned persistent snapshot arena
+  ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing (reused buffers)
   output.rs              # headless frame file with torn-frame detection
   backend/software.rs    # deterministic software composition
   backend/worker.rs      # replaceable worker + controlled lab fault points

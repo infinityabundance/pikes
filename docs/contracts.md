@@ -9,8 +9,8 @@ claim is made.
 
 | Process | Owns | Does not own |
 |---|---|---|
-| Session authority (`pikes session`) | Wayland display + listener, accepted connections and protocol objects, xdg configure serials and acks, committed scene metadata, sealed snapshot resources, outstanding presentation uses, frame callback objects, worker epochs/supervision, per-epoch output file creation and published-generation symlink (`headless-0.frame` → current epoch file), private `ctl.sock` | Pixel composition, worker output writes (each worker writes only its inherited per-epoch fd) |
-| Presentation worker (`pikes worker`) | Imported snapshot descriptors (sealed read-only; mapped or read into reusable buffer), composition into a reusable frame buffer, writes only its authority-created epoch output descriptor, completion reports for its epoch | Client connections, protocol objects, resource release decisions, epochs, output publication |
+| Session authority (`pikes session`) | Wayland display + listener, accepted connections and protocol objects, xdg configure serials and acks, committed scene metadata, snapshot resources (sealed memfds and/or slots in the persistent snapshot arena), outstanding presentation uses, frame callback objects, worker epochs/supervision, per-epoch output establishment and published-generation symlink (`headless-0.frame` → current epoch file), reusable send/recv IPC buffers, private `ctl.sock` | Pixel composition, worker output writes (each worker writes only its inherited per-epoch fd) |
+| Presentation worker (`pikes worker`) | Imported snapshot descriptors (sealed read-only; mapped or read into reusable buffer) or a read-only mapping of the authority arena (mapped once), composition into a reusable frame buffer, writes only its authority-created epoch output descriptor, completion reports for its epoch, reusable send/recv IPC buffers | Client connections, protocol objects, resource release decisions, epochs, output publication |
 | Test/client process | Its own Wayland connection, SHM pool/buffers, callbacks, connection lifetime | Session state |
 
 - The authority is the single writer of session state. The core reducer
@@ -50,8 +50,10 @@ claim is made.
   - A new SHM buffer is validated (`ARGB8888`/`XRGB8888`, positive
     dimensions, each ≤ 4096, `row = width*4` checked, stride ≥ row, offset and
     stride*height checked and inside the mapped pool, snapshot ≤ 8 MiB) and
-    copied into authority-owned sealed memfd storage. **All checks occur before
-    pixel copying or snapshot allocation.**
+    copied into authority-owned storage: a sealed memfd for the `copy`/`mapped`
+    transports, or a page-aligned slot in the persistent snapshot arena for the
+    `arena` transport (§3). **All checks occur before pixel copying or snapshot
+    allocation.**
   - The client `wl_buffer` is released once the committed contents have been
     copied, regardless of whether the commit was accepted or rejected. A
     release only tells the client it may reuse/overwrite memory; it does not
@@ -68,13 +70,23 @@ claim is made.
     worker completion matching `(current epoch, commit seq)` — i.e., after the
     worker reports presentation/completion for that scene update. A callback
     is a pacing permission, not physical scanout proof.
-  - During recovery, commits accepted while the phase is not `Running` are
-    recorded in the scene and their callbacks complete after the replacement
-    worker confirms restoration (`WorkerPresented` for the restore sequence).
-  - On worker failure, in-flight callbacks remain pending until restoration;
-    upon `WorkerPresented` for the restore sequence all uncompleted callbacks
-    are completed once. Duplicate or unknown completion sequences are ignored
-    (counter `duplicates_ignored`), stale-epoch completions are rejected
+  - During recovery, a `Hello` captures the current scene and a restoration
+    watermark (the highest commit sequence allocated before that `Hello` was
+    sent). When the replacement worker reports the restored frame
+    (`WorkerPresented` for the restore sequence), **only uncompleted callbacks
+    with `seq <= watermark`** complete; they are the commits contained in the
+    restored frame. Commits accepted after that `Hello` while restoration is in
+    flight are queued (`restore_commits`), their callbacks stay pending, and
+    the worker presents them after restoration completes. Removals during
+    restoration are recorded (`restore_removes`) and reconciled after restore,
+    emitting `Remove` only for surfaces still absent from the current scene.
+    A fresh `Hello` supersedes earlier queued restoration commits/removals and
+    releases superseded snapshot references.
+  - `pending_removes` tracks sent `Remove` messages. The worker's `Presented`
+    acknowledgement for a remove sequence advances `presented_seq` (the worker
+    acknowledgement watermark) and is not counted as a duplicate. Duplicate,
+    unknown or out-of-order completion sequences are ignored (counter
+    `duplicates_ignored`); stale-epoch completions are rejected
     (`stale_rejected`) and never retire current resources.
 - **No advertised unsupported features:** no `wl_seat`, no popups, no
   subsurfaces (beyond Smithay's `wl_subcompositor` global existing; synchronized
@@ -85,10 +97,34 @@ claim is made.
 
 ## 3. Snapshot resource lifetime
 
-- A snapshot (`SnapshotEntry`) is a sealed memfd containing tightly packed
-  pixels (`width*height*4` bytes, row=width*4). It has identity `SnapshotId`.
+- A snapshot (`SnapshotEntry`) contains tightly packed pixels
+  (`width*height*4` bytes, row=width*4) and has identity `SnapshotId`. Its
+  storage depends on the selected transport:
+  - `copy` (default) and `mapped` (ablation): a sealed memfd
+    (`F_SEAL_SHRINK|GROW|WRITE|SEAL`).
+  - `arena` (`--snapshot-transport arena`): one page-aligned slot in the
+    authority-owned persistent snapshot arena (`src/arena.rs`). The arena is a
+    single anonymous memfd created at session start, sized
+    `arena_capacity(snapshot_budget_bytes)` (page-rounded, capped at
+    `MAX_ARENA_BYTES = 64 MiB`), sealed with `F_SEAL_SHRINK|F_SEAL_GROW` only
+    (`F_SEAL_WRITE` is intentionally omitted; see below). The authority maps it
+    writable once, copies each committed frame directly into a page-aligned
+    slot from a deterministic first-fit coalescing free list, and passes
+    `(offset, len)` in `HelloArena`/`PresentArena` with zero descriptors. Each
+    worker inherits the arena descriptor (`--arena-fd`) and maps it read-only
+    once.
 - A snapshot is referenced by at most the scene layer for its surface and/or
   an in-flight presentation use for the current epoch.
+- **Arena slot retirement and quarantine:** a published slot is immutable
+  until explicitly retired. Releasing an arena snapshot that was sent with
+  `(epoch, seq)` records `ArenaRetire { offset, alloc_len, epoch, seq }`; it is
+  reusable only when `epoch == current epoch && core.presented_seq >= seq`, or
+  when `epoch` is superseded and no quarantined retired worker of that epoch
+  remains (retired workers carry their epoch until reaped). Otherwise the slot
+  stays quarantined (`arena_retiring_slots`). Published-slot immutability is
+  therefore enforced by this ownership state machine rather than
+  `F_SEAL_WRITE`; a slot allocation failure follows the normal commit
+  rejection path.
 - Release rule: a snapshot is released (removed from the authority map and
   its fd dropped) only when no scene layer and no in-flight use references it.
   This includes replacement of a surface layer by a newer commit, surface
@@ -110,8 +146,11 @@ claim is made.
   previous scene stays displayed, and `rejected_commits` increments.
 - Size/accounting counters exposed in status: `snapshots` (live count),
   `snapshot_budget_bytes`, `live_snapshot_bytes`, `snapshot_bytes_copied`,
-  `snapshots_created`. Per-commit copy is `width*height*4` bytes; a fixture
-  frame is 76,800 bytes.
+  `snapshots_created`; for the arena: `arena_bytes`, `arena_free_bytes`,
+  `arena_allocations`, `arena_retiring_slots` (zero and `arena_bytes=0` when
+  the arena transport is not selected). Per-commit copy is `width*height*4`
+  bytes; a fixture frame is 76,800 bytes (77,824 bytes as a page-rounded arena
+  slot).
 
 ## 4. Recovery state machine and evidence
 
@@ -132,6 +171,19 @@ invariant is claimed yet).
   2. `epoch` increments; failure counters/backoff update; a spawn is scheduled
      or the phase becomes `Degraded` after `MAX_RESTART_ATTEMPTS = 4`
      (5 consecutive failures).
+  3. **Output-establishment guard:** a worker is spawned only after the
+     authority has successfully created, initialized and published the output
+     generation for that exact epoch (`output_epoch == epoch.0` and matching
+     epoch path). Any rotation failure (`create`, `invalidate`, `publish`)
+     removes the partial new file, leaves the previous published generation
+     last-known-good, clears `output_epoch` to `0`, and increments
+     `output_failures`; `spawn_worker` refuses (`spawn_refusals`, never
+     `workers_spawned`) rather than handing a new epoch a stale generation.
+     The next epoch retries rotation through the normal bounded backoff;
+     persistent failure reaches `Degraded` with `output_epoch=0`,
+     `worker_pid=0`, unchanged `workers_spawned`, and the last established
+     output still readable (never given to a new worker). Deterministic lab
+     injection: `--fault-output-rotate create|invalidate|publish[:COUNT|always]`.
   3. A stalled still-alive worker is moved to a bounded `retired` list with
      its socket readable for up to `worker_retire_grace_ms`; completions on a
      retired socket are drained and validated (stale epoch/seq rejected), and
@@ -140,12 +192,17 @@ invariant is claimed yet).
      reaped immediately; their sockets are dropped.
 - **Replacement:** the authority spawns exactly one worker per epoch with a
   fresh `SEQPACKET` socketpair and inherited child fd (CLOEXEC cleared only
-  for that spawn). A worker sends `Ready { epoch }`; the authority replies
-  `Hello { epoch, seq, layers }` with one sealed fd per scene layer; the
-  worker imports each snapshot (validating length), composes, writes the output
-  frame for the new epoch, and sends `Presented { epoch, seq }` for the
-  restore sequence. The core moves to `Running` only on that restore
-  completion; callbacks pending from before/during recovery complete then.
+  for that spawn; the arena transport also passes the arena fd via
+  `--arena-fd`). A worker sends `Ready { epoch }`; the authority replies
+  `Hello { epoch, seq, layers }` with one sealed fd per scene layer (or
+  `HelloArena { epoch, seq, layers }` with `(offset, len)` per layer and zero
+  fds); the worker imports each snapshot or borrows the arena slice (validating
+  length/bounds), composes, writes the output frame for the new epoch, and
+  sends `Presented { epoch, seq }` for the restore sequence. The core records
+  `Restoration { seq, watermark }`; the core moves to `Running` only on that
+  restore completion, completing callbacks only up to the watermark and
+  presenting/reconciling intervening commits and removals afterwards (§2). The
+  `restore_pause` worker fault pauses deterministically at restore completion.
 - **Recovery completion evidence:** tests require a *verified output frame*:
   exact expected pixels, output header `epoch >= new epoch`, `pid == current
   worker pid`, exact header epoch equality at the restore point, plus the
@@ -154,7 +211,10 @@ invariant is claimed yet).
 - **Bounded restart policy:** `restart_attempts` stops at 4; `phase=degraded`,
   `worker_pid=0`; the authority keeps existing connections/state and does not
   spawn further workers. Degraded commits update scene state without
-  presentation and complete callbacks immediately (no phantom frames).
+  presentation and complete callbacks immediately (no phantom frames). Status
+  exposes `workers_spawned` (successful child spawns only), `spawn_refusals`,
+  `output_failures`, `restoring`, `restore_watermark`,
+  `pending_restore_commits` and `pending_removes`.
 - **No lock/input claims:** there is no input routing, focus, seat, grab or
   lock state at M0; none can be leaked or preserved. These remain mandatory
   before any production/login claim.
@@ -169,14 +229,31 @@ invariant is claimed yet).
   fields, and any fd count that does not exactly match the message kind's
   expected count. Unknown message kinds are rejected. Unexpected fds are
   closed with the received fd vector; all received descriptors are `OwnedFd`.
+- **Reusable buffer contract:** `encode_message_into(msg, &mut Vec<u8>)`,
+  `send_message_into(socket, msg, fds, &mut Vec<u8>)` and
+  `recv_message_into(socket, nonblocking, &mut Vec<u8>)` reuse caller-owned
+  buffers. The authority and each worker keep one send buffer and one receive
+  buffer (retired workers drain through a separate reused receive buffer), so
+  steady-state frames do not allocate a fresh 64 KiB receive buffer. Decode
+  trusts only the declared, validated length within the 64 KiB cap; stale
+  buffer contents are never interpreted, and buffers remain bounded.
 - Message kinds (M0):
   - authority → worker: `Hello { epoch, seq, layers }` (+ one sealed fd per
     layer), `Present { epoch, seq, layer }` (+ exactly one snapshot fd),
-    `Remove { epoch, seq, surface, generation }`, `Shutdown { epoch }`.
+    `HelloArena { epoch, seq, layers }` (zero fds; each layer carries
+    `(offset, len)`), `PresentArena { epoch, seq, layer, offset, len }` (zero
+    fds), `Remove { epoch, seq, surface, generation }`, `Shutdown { epoch }`.
   - worker → authority: `Ready { epoch }`, `Presented { epoch, seq, frame_seq,
     timestamp_ns }`, `Error { epoch, code, detail }`.
   - Geometry/dimension/format fields are validated against checked bounds on
     encode/decode; malformed fields are rejected before state use.
+- **Arena message bounds:** `HelloArena` carries at most `MAX_LAYERS = 16`
+  layers (64-byte arena records; payload stays ≤ 64 KiB); `PresentArena` has a
+  fixed 40-byte payload. For each arena slice, `len` must equal the layer's
+  exact pixel length (`width*height*4`, ≤ 8 MiB), `offset` must be a multiple
+  of `ARENA_PAGE = 4096`, `offset + len` must not overflow and must be ≤
+  `MAX_ARENA_BYTES` (64 MiB). Arena messages must carry exactly zero
+  descriptors; any passed descriptor is rejected and closed.
 - The authority sends `Present`/`Remove`/`Hello` with bounded sequence
   numbers; worker send/receive loops have a 2-second deadline on would-block
   send/receive stalls and exit with an error (which triggers worker failure
@@ -193,8 +270,16 @@ invariant is claimed yet).
 - Private `ctl.sock` inside the private 0700 runtime directory.
 - Line commands: `status`, `arm-fault NAME|none`, `release-fault`, `quit`.
   Responses are `ok...` or `err ...`. `status` is `ok\nkey=value...end\n`.
-- `arm-fault` accepts only the compiled fault-name list; it applies to the
-  next spawned worker and is consumed on spawn. Unknown names are rejected.
+- `arm-fault` accepts only the compiled fault-name list (including
+  `restore_pause`); it applies to the next spawned worker and is consumed on
+  spawn. Unknown names are rejected.
+- Status keys added with the correctness/performance batches:
+  `output_epoch`, `output_failures`, `workers_spawned`, `spawn_refusals`,
+  `restoring`, `restore_watermark`, `pending_restore_commits`, `pending_removes`,
+  `arena_bytes`, `arena_free_bytes`, `arena_allocations`,
+  `arena_retiring_slots` (plus existing `output_path`, `ipc_messages`,
+  `ipc_fds_passed`, `presented_seq`, `duplicates_ignored`, `stale_rejected`,
+  snapshot/supervision counters).
 - This socket is trusted-local harness control, not a public API and not a
   sandbox boundary against same-UID processes in the same runtime dir; it
   does not accept shell/Lua or arbitrary commands.
@@ -208,7 +293,14 @@ invariant is claimed yet).
   unlinks the previous epoch path; the worker receives its epoch file as an
   inherited descriptor via `--output-fd` and cannot write any other
   generation. Observers open `headless-0.frame` per read. `output_epoch` in
-  status reports the published generation.
+  status reports the established published generation (`0` when no current
+  generation is established).
+- Establishment guard: creation, header initialization and symlink publication
+  must all succeed before any worker for that epoch is spawned. A failure at
+  any stage removes the partial file, keeps the previous generation published
+  as last-known-good, clears `output_epoch`, increments `output_failures` and
+  causes `spawn_worker` to refuse (`spawn_refusals`). Deterministic injection
+  for tests: `--fault-output-rotate create|invalidate|publish[:COUNT|always]`.
 - Version 2 layout: a 64-byte checksummed header followed by **two** fixed
   pixel slots (`width*height*4` bytes each). Header fields: magic `PIKO`,
   version 2, format 1 (XRGB8888), width/height, epoch, seq, writer pid, active
@@ -253,6 +345,10 @@ invariant is claimed yet).
 | In-flight commits (Running) | ≤ 64 | core reduce; rejection allowed under backpressure |
 | Pending callbacks | ≤ 128 | core reduce |
 | IPC payload | ≤ 64 KiB; ≤ 17 fds; header 64 bytes | ipc encode/decode |
+| Reusable IPC buffers | one send + one receive buffer per process (plus one retired-drain receive buffer on the authority), each bounded ≤ 64 KiB | authority/worker IPC loops |
+| Snapshot arena capacity | page-rounded `snapshot_budget_bytes`, capped at `MAX_ARENA_BYTES = 64 MiB`; fixed, non-growing | `arena_capacity` / `AuthorityArena::create` |
+| Arena slot | page-rounded snapshot bytes (fixture 76,800 B → 77,824 B slot), page-aligned offset, within arena; allocation failure rejects commit | allocator + IPC `validate_arena_slice` |
+| Arena seals | `F_SEAL_SHRINK` + `F_SEAL_GROW` only; `F_SEAL_WRITE` intentionally omitted; published-slot immutability enforced by explicit retirement/quarantine | `src/arena.rs` + session retirement state |
 | Restart attempts | 4, then `Degraded` | core reducer |
 | Worker stall deadline | 500 ms default (`--worker-stall-ms`) | authority timers |
 | Retired stalled worker grace | 3000 ms default (`--worker-retire-grace-ms`) | authority timers |
@@ -262,8 +358,10 @@ invariant is claimed yet).
 Remaining gap: the aggregate snapshot byte budget is enforced conservatively
 at commit time, but there is still no IPC ring byte budget; synchronous SHM
 snapshot copying happens inside Wayland dispatch within the per-surface and
-aggregate budgets. Stress measurements are still required before increasing
-protocol scope.
+aggregate budgets. The arena path removes per-frame memfd creation, sealing,
+fd transfer and remapping, but its published-slot immutability depends on the
+explicit retirement/quarantine state machine rather than `F_SEAL_WRITE`.
+Stress measurements are still required before increasing protocol scope.
 
 ## 8.1 Benchmark-only in-process presenter (not a session mode)
 
@@ -274,12 +372,18 @@ keeps the same authority protocol handlers, snapshot validation/copy,
 aggregate budget, scene/reducer, callbacks and output writer, but stores
 snapshots in memory (`SnapshotStorage::Memory`), composes from them directly
 into a reusable frame buffer (`compose_views_into`) and never spawns a worker,
-creates memfds or passes fds. The split benchmark also runs both snapshot
-transports for ablation: `--snapshot-transport copy` (default; copy rows to a
-Vec, write the memfd, worker reads into a reusable Vec) and
-`--snapshot-transport mapped` (direct mapped memfd copy plus read-only worker
-mappings). Mapped is measured slower at the 76.8 KiB fixture and is not the
-default.
+creates memfds or passes fds. The benchmark exercises five release paths:
+direct loop, equivalent monolithic Wayland baseline, split `copy`, split
+`mapped` (ablation), and split `arena`. Transports are selectable with
+`--snapshot-transport copy|mapped|arena` (worker `--import-transport` and
+`--arena-fd`): `copy` (default; copy rows to a Vec, write the memfd, worker
+reads into a reusable Vec), `mapped` (direct mapped memfd copy plus read-only
+worker mappings), and `arena` (persistent authority arena, one copy into a
+page-aligned slot, worker mapped once, `(offset, len)` slices, zero per-frame
+memfd/mapping/fd). Mapped is measured slower at the 76.8 KiB fixture; copy
+remains the default. Benchmark assertions require arena
+`arena_allocations = WARMUP+FRAMES = 5200`, `ipc_fds=0` and
+`arena_retiring_slots=0`.
 Status reports `presenter=in-process` (normal sessions report
 `presenter=worker`). It performs no recovery and must not be described or
 advertised as a supported session or recovery mode.
@@ -288,26 +392,39 @@ advertised as a supported session or recovery mode.
 
 - `src/core/mod.rs` and `src/backend/software.rs` deny unsafe.
 - The only production `unsafe` blocks in M0:
-  1. **SHM snapshot copy** (`src/session/mod.rs::copy_rows_volatile`, called
-     from `create_snapshot`): pointer and length come from Smithay's
+  1. **SHM snapshot copy** (`src/session/mod.rs::copy_rows_volatile` and
+     `src/arena.rs::AuthorityArena::copy_rows_volatile`, called from
+     `create_snapshot`): source pointer and length come from Smithay's
      `with_buffer_contents` closure contract and are valid only inside the
-     closure; bounds are checked first; byte-wise `read_volatile`/`write_volatile`
-     copies client rows into a private `Vec` or a fresh writable memfd mapping;
-     no slice/reference into client memory is created and no pointer is
-     stored. `build_sealed_snapshot` maps a fresh memfd RW, copies, unmaps,
-     then applies SHRINK|GROW|WRITE|SEAL; no writable mapping remains when
-     sealing.
-  2. **Worker snapshot mapping** (`src/backend/worker.rs::MappedPixels`): in
-     mapped transport only, the worker verifies the inherited snapshot has all
-     four seals and length ≥ geometry, maps it `PROT_READ`/`MAP_SHARED`,
-     exposes a slice for the mapping's lifetime, and unmaps once in `Drop`; an
-     `mmap` error is rejected before use.
-  3. **Worker IPC/output fd takeover** (`src/backend/worker.rs::run_worker`):
-     both descriptors are inherited from the authority at exec, are open, and
+     closure; bounds are checked first; byte-wise
+     `read_volatile`/`write_volatile` copies client rows into a private `Vec`, a
+     fresh writable memfd mapping, or an allocated arena slot whose destination
+     bounds are checked and which is not published while written; no
+     slice/reference into client memory is created and no pointer is stored.
+     `build_sealed_snapshot` maps a fresh memfd RW, copies, unmaps, then
+     applies SHRINK|GROW|WRITE|SEAL; no writable mapping remains when sealing.
+     `AuthorityArena` owns one RW `MAP_SHARED` mapping of its fixed-size memfd
+     and unmaps once in `Drop`; its raw pointer is only used through checked
+     copy methods on `&self`.
+  2. **Worker snapshot mapping** (`src/backend/worker.rs::MappedPixels` and
+     `src/arena.rs::WorkerArenaMap`): in mapped transport only, the worker
+     verifies the inherited snapshot has all four seals and length ≥ geometry,
+     maps it `PROT_READ`/`MAP_SHARED`, exposes a slice for the mapping's
+     lifetime, and unmaps once in `Drop`. In arena transport, the worker
+     verifies the inherited arena has `F_SEAL_SHRINK|F_SEAL_GROW`, is page-sized
+     and ≤ `MAX_ARENA_BYTES`, maps it `PROT_READ`/`MAP_SHARED` once, and
+     `slice(offset, len)` returns a bounds-checked borrow valid for the mapping
+     lifetime; no concurrent write to a published slot can occur because the
+     authority reuses a slot only after the acknowledgement watermark or
+     retired-worker reaping contract above. An `mmap` error is rejected before
+     use.
+  3. **Worker IPC/output/arena fd takeover** (`src/backend/worker.rs::run_worker`):
+     descriptors are inherited from the authority at exec, are open, and
      ownership is transferred exactly once into `OwnedFd`/`File`. The
      authority clears CLOEXEC on only the child ends for that spawn and drops
      its copies immediately. The output fd is the epoch-specific file created
-     by the authority.
+     by the authority; the arena fd (arena transport only) is the
+     authority-created arena memfd.
 - Descriptors are `OwnedFd`/closed at drop; path/runtime directories are 0700
   and files 0600. No manual unsafe is used for speculative performance.
 
@@ -315,10 +432,10 @@ advertised as a supported session or recovery mode.
 
 | Suite | Proves | Does not prove |
 |---|---|---|
-| `src` unit tests (20) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection; 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose determinism/blend | Coverage-guided fuzzing, real protocol connections |
-| `tests/integration.rs` (8) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
+| `src` unit tests (28) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose determinism/blend | Coverage-guided fuzzing, real protocol connections |
+| `tests/integration.rs` (15) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
-| `tests/faults.rs` (1, 101 seeded recoveries) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings | All interleavings, physical presentation, GPU fences |
-| `tests/bench.rs` (1) | Four-path release benchmark: direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy transport and split mapped transport (ablation); pixel oracle + accounting assertions (monolithic 0 IPC/fds, both split paths 1 Present/1 fd per frame; all 1 snapshot copy/frame) | Production SLO, GPU path, multi-run uncertainty |
+| `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds and `arena_retiring_slots=0` | All interleavings, physical presentation, GPU fences |
+| `tests/bench.rs` (1) | Five-path release benchmark: direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
