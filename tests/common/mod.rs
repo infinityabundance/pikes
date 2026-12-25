@@ -43,12 +43,18 @@ pub fn fixture_pixels(frame: u32, width: u32, height: u32) -> Vec<u8> {
     v
 }
 
-/// Independent prediction of the headless output for one committed fixture frame.
-pub fn expected_output(frame: u32) -> Vec<u8> {
+/// Independent prediction of the empty-scene headless output.
+pub fn expected_empty_output() -> Vec<u8> {
     let mut out = vec![0u8; (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize];
     for chunk in out.chunks_exact_mut(4) {
         chunk.copy_from_slice(&pikes::backend::software::BACKGROUND);
     }
+    out
+}
+
+/// Independent prediction of the headless output for one committed fixture frame.
+pub fn expected_output(frame: u32) -> Vec<u8> {
+    let mut out = expected_empty_output();
     let src = fixture_pixels(frame, FIXTURE_WIDTH, FIXTURE_HEIGHT);
     for y in 0..FIXTURE_HEIGHT {
         for x in 0..FIXTURE_WIDTH {
@@ -58,6 +64,17 @@ pub fn expected_output(frame: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Create a memfd-backed client SHM segment of `size` bytes.
+pub fn make_memfd(name: &str, size: u64) -> File {
+    let fd = rustix::fs::memfd_create(
+        name,
+        rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+    )
+    .expect("memfd_create");
+    rustix::fs::ftruncate(&fd, size).expect("ftruncate memfd");
+    File::from(fd)
 }
 
 pub fn wait_until<F: FnMut() -> bool>(
@@ -269,6 +286,21 @@ impl SessionProc {
         timeout: Duration,
     ) -> (OutputHeader, Vec<u8>) {
         let expected = expected_output(expected_frame);
+        self.wait_output_raw(
+            min_epoch,
+            &expected,
+            timeout,
+            &format!("frame {expected_frame}"),
+        )
+    }
+
+    pub fn wait_output_raw(
+        &self,
+        min_epoch: u64,
+        expected: &[u8],
+        timeout: Duration,
+        what: &str,
+    ) -> (OutputHeader, Vec<u8>) {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some((header, pixels)) = self.read_output() {
@@ -279,7 +311,7 @@ impl SessionProc {
             if Instant::now() >= deadline {
                 let got = self.read_output().map(|(h, _)| h);
                 panic!(
-                    "timeout waiting for output frame {expected_frame} epoch>={min_epoch}; got header {:?}",
+                    "timeout waiting for output {what} epoch>={min_epoch}; got header {:?}",
                     got
                 );
             }
@@ -362,6 +394,7 @@ impl Drop for SessionProc {
 #[derive(Default)]
 struct ClientState {
     configured: bool,
+    configure_count: u32,
     released: u64,
     callbacks_done: Vec<u64>,
 }
@@ -434,6 +467,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surface.ack_configure(serial);
             state.configured = true;
+            state.configure_count = state.configure_count.saturating_add(1);
         }
     }
 }
@@ -449,6 +483,9 @@ pub struct FixtureClient {
     event_queue: EventQueue<ClientState>,
     state: ClientState,
     qh: QueueHandle<ClientState>,
+    compositor: wl_compositor::WlCompositor,
+    wm_base: xdg_wm_base::XdgWmBase,
+    shm: wl_shm::WlShm,
     file: File,
     surface: wl_surface::WlSurface,
     _xdg_surface: xdg_surface::XdgSurface,
@@ -490,7 +527,7 @@ impl FixtureClient {
             &conn,
             &mut event_queue,
             &mut state,
-            |s| s.configured,
+            |s| s.configure_count > 0,
             Duration::from_secs(5),
             "initial xdg configure",
         )?;
@@ -519,6 +556,9 @@ impl FixtureClient {
             event_queue,
             state,
             qh,
+            compositor,
+            wm_base,
+            shm,
             file,
             surface,
             _xdg_surface: xdg_surface,
@@ -527,6 +567,110 @@ impl FixtureClient {
             _pool: pool,
             next_frame: 0,
         })
+    }
+
+    /// Create an additional wl_shm_pool and wl_buffer from `file` with caller
+    /// chosen (possibly hostile) geometry/format. The returned proxies must be
+    /// kept alive by the caller as long as the buffer is referenced.
+    pub fn create_pool_buffer(
+        &self,
+        file: &File,
+        pool_size: i32,
+        offset: i32,
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: wl_shm::Format,
+    ) -> (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
+        let pool = self.shm.create_pool(file.as_fd(), pool_size, &self.qh, ());
+        let buffer = pool.create_buffer(offset, width, height, stride, format, &self.qh, ());
+        let _ = self.conn.flush();
+        (pool, buffer)
+    }
+
+    /// Attach `buffer` (which need not be the fixture buffer), request a frame
+    /// callback and commit. No pixel writes are performed.
+    pub fn begin_frame_with_buffer(
+        &mut self,
+        buffer: &wl_buffer::WlBuffer,
+        width: i32,
+        height: i32,
+    ) -> Result<u64, String> {
+        self.surface.attach(Some(buffer), 0, 0);
+        self.surface.damage(0, 0, width, height);
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(seq)
+    }
+
+    /// Destroy the current xdg_toplevel, xdg_surface and wl_surface, keeping
+    /// the connection and other objects alive.
+    pub fn destroy_surface(&mut self) -> Result<(), String> {
+        self._toplevel.destroy();
+        self._xdg_surface.destroy();
+        self.surface.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    /// Create a fresh xdg toplevel role on a new wl_surface over this same
+    /// connection and wait for its initial configure.
+    pub fn create_role_surface(&mut self) -> Result<(), String> {
+        let before = self.state.configure_count;
+        self.surface = self.compositor.create_surface(&self.qh, ());
+        self._xdg_surface = self.wm_base.get_xdg_surface(&self.surface, &self.qh, ());
+        self._toplevel = self._xdg_surface.get_toplevel(&self.qh, ());
+        self._toplevel.set_title("pikes-fixture".to_string());
+        self._toplevel.set_app_id("pikes.fixture".to_string());
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.configure_count > before,
+            Duration::from_secs(5),
+            "recreated surface configure",
+        )
+    }
+
+    /// Wait until the server reports a protocol error on this connection or
+    /// closes it. Returns false on timeout.
+    pub fn wait_protocol_error(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.conn.protocol_error().is_some() {
+                return true;
+            }
+            let _ = self.event_queue.dispatch_pending(&mut self.state);
+            if self.conn.protocol_error().is_some() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(
+                fd,
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 5_000_000,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            drop(pfds);
+            if ready {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
     }
 
     fn write_pattern(&self, frame: u32) -> Result<(), String> {
@@ -620,7 +764,12 @@ impl FixtureClient {
             let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
             drop(pfds);
             if ready {
-                guard.read().map_err(|e| format!("read: {e:?}"))?;
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
             } else {
                 drop(guard);
             }
@@ -665,7 +814,12 @@ fn pump_until<F: FnMut(&ClientState) -> bool>(
         let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
         drop(pfds);
         if ready {
-            guard.read().map_err(|e| format!("read: {e:?}"))?;
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(format!("read: {e:?}")),
+            }
         } else {
             drop(guard);
         }
