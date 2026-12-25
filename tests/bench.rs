@@ -30,16 +30,26 @@
 mod common;
 
 use std::fs;
+
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
-use common::{fixture_pixels, FixtureClient, SessionProc, FIXTURE_HEIGHT, FIXTURE_WIDTH};
+use common::{
+    expected_empty_output, expected_output, fixture_pixels, FixtureClient, PipelinedClient,
+    SessionProc, FIXTURE_HEIGHT, FIXTURE_WIDTH,
+};
+use pikes::arena::{SlotAllocator, ARENA_PAGE};
 use pikes::backend::software::{compose_views_into, layer_rect, FrameComposer, LayerView};
-use pikes::core::{ConnectionId, PixelFormat, SurfaceKey, OUTPUT_HEIGHT, OUTPUT_WIDTH};
-use pikes::ipc::LayerMeta;
+use pikes::core::{
+    ConnectionId, Effect, Event, Layer, PixelFormat, SessionCore, SnapshotId, SurfaceKey,
+    WorkerEpoch, WorkerPhase, OUTPUT_HEIGHT, OUTPUT_WIDTH,
+};
+use pikes::ipc::{decode_message, encode_message_into, LayerMeta, Message};
 use pikes::output::{
     create_output_file, write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION,
 };
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::process::Signal;
 
 const WARMUP: usize = 200;
 const FRAMES: usize = 5000;
@@ -787,4 +797,1588 @@ fn monolithic_vs_split_worker_same_backend() {
             "bench: split_cpu_budget_5pct=FAIL overhead_pct={best_pct:.1} (copy={copy_pct:.1}, mapped={mapped_pct:.1}, arena={arena_pct:.1}; vs equivalent Wayland monolithic baseline; software SHM path)"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// P7 workload court: pipelined clients, occlusion, idle, recovery,
+// saturation/backpressure and nanosecond primitives.
+// ---------------------------------------------------------------------------
+
+fn profile_name() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    }
+}
+
+fn frames_for(start: usize, count: usize) -> Vec<u32> {
+    (0..count).map(|i| frame_for(start + i)).collect()
+}
+
+#[derive(Clone, Copy)]
+struct ProcSample {
+    client_cpu_ns: u64,
+    server_sched_ns: Option<u64>,
+    server_ticks: u64,
+    server_minflt: u64,
+    server_vol: u64,
+    server_nonvol: u64,
+}
+
+fn proc_sample(sess: &SessionProc, worker_pid: u32) -> ProcSample {
+    let (vol, nonvol) = proc_ctxt_switches(sess.pid);
+    let (wvol, wnonvol) = proc_ctxt_switches(worker_pid);
+    ProcSample {
+        client_cpu_ns: process_cpu_ns(),
+        server_sched_ns: pair_schedstat_ns(sess.pid, worker_pid),
+        server_ticks: proc_cpu_ticks(sess.pid).saturating_add(proc_cpu_ticks(worker_pid)),
+        server_minflt: proc_minflt(sess.pid).saturating_add(proc_minflt(worker_pid)),
+        server_vol: vol.saturating_add(wvol),
+        server_nonvol: nonvol.saturating_add(wnonvol),
+    }
+}
+
+struct WindowSample {
+    wall: Duration,
+    client_cpu_ns: u64,
+    server_cpu_ns: u64,
+    server_cpu_source: &'static str,
+    server_ticks: u64,
+    server_minflt: u64,
+    server_vol: u64,
+    server_nonvol: u64,
+}
+
+fn window_delta(before: ProcSample, after: ProcSample, wall: Duration) -> WindowSample {
+    let server_ticks = after.server_ticks.saturating_sub(before.server_ticks);
+    let ticks_ns = server_ticks.saturating_mul(10_000_000);
+    let (server_cpu_ns, server_cpu_source) = match (before.server_sched_ns, after.server_sched_ns) {
+        (Some(a), Some(b)) if b >= a => (b - a, "schedstat_ns"),
+        _ => (ticks_ns, "proc_ticks_10ms"),
+    };
+    WindowSample {
+        wall,
+        client_cpu_ns: after.client_cpu_ns.saturating_sub(before.client_cpu_ns),
+        server_cpu_ns,
+        server_cpu_source,
+        server_ticks,
+        server_minflt: after.server_minflt.saturating_sub(before.server_minflt),
+        server_vol: after.server_vol.saturating_sub(before.server_vol),
+        server_nonvol: after.server_nonvol.saturating_sub(before.server_nonvol),
+    }
+}
+
+fn launch_bench_session(in_process: bool, transport: &str) -> SessionProc {
+    if in_process {
+        SessionProc::launch_bench_in_process()
+    } else if transport == "arena" {
+        SessionProc::launch_with_snapshot_transport("arena")
+    } else if transport == "mapped" {
+        SessionProc::launch_with_snapshot_transport("mapped")
+    } else {
+        SessionProc::launch(1000, 3000, None)
+    }
+}
+
+struct DriverOutcome {
+    wall: Duration,
+    latencies_ns: Vec<u64>,
+    frames: usize,
+}
+
+fn poll_clients(clients: &[PipelinedClient], timeout: Duration) -> Result<Vec<bool>, String> {
+    let ts = Timespec {
+        tv_sec: timeout.as_secs() as i64,
+        tv_nsec: timeout.subsec_nanos() as i64,
+    };
+    let mut pfds: Vec<PollFd<'_>> = clients
+        .iter()
+        .map(|c| {
+            PollFd::new(
+                c.connection(),
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )
+        })
+        .collect();
+    let polled = poll(&mut pfds, Some(&ts)).map_err(|e| format!("poll: {e}"))?;
+    if polled == 0 {
+        return Ok(vec![false; clients.len()]);
+    }
+    Ok(pfds
+        .iter()
+        .map(|p| {
+            p.revents()
+                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+        })
+        .collect())
+}
+
+/// Round-robin single driver loop: submit a frame whenever a client has a
+/// released buffer, dispatch/poll for callbacks and releases, and stop only
+/// after every submitted frame has both completed its callback and released
+/// its buffer. Never waits for one callback before submitting the next.
+fn drive_pipelined(
+    clients: &mut [PipelinedClient],
+    batches: &[Vec<u32>],
+    timeout: Duration,
+) -> Result<DriverOutcome, String> {
+    assert_eq!(clients.len(), batches.len());
+    let n = clients.len();
+    let lat_start: Vec<usize> = clients.iter().map(|c| c.latencies_ns().len()).collect();
+    let mut next_idx = vec![0usize; n];
+    let deadline = Instant::now() + timeout;
+    let wall_start = Instant::now();
+    let mut cursor = 0usize;
+    loop {
+        for c in clients.iter_mut() {
+            c.dispatch_pending_and_absorb()?;
+        }
+        for _ in 0..n {
+            let i = cursor % n;
+            cursor = cursor.wrapping_add(1);
+            if next_idx[i] < batches[i].len() && clients[i].has_free_buffer() {
+                let frame = batches[i][next_idx[i]];
+                clients[i].submit(frame)?;
+                next_idx[i] += 1;
+            }
+        }
+        let all_submitted = (0..n).all(|i| next_idx[i] == batches[i].len());
+        if all_submitted
+            && clients
+                .iter()
+                .all(|c| c.pending_callbacks() == 0 && !c.has_in_use_buffers())
+        {
+            break;
+        }
+        let can_submit_more =
+            (0..n).any(|i| next_idx[i] < batches[i].len() && clients[i].has_free_buffer());
+        if can_submit_more {
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "pipelined driver timeout: submitted={next_idx:?} pending={:?}",
+                clients
+                    .iter()
+                    .map(|c| c.pending_callbacks())
+                    .collect::<Vec<_>>()
+            ));
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+        let ready = poll_clients(clients, slice)?;
+        for (i, is_ready) in ready.into_iter().enumerate() {
+            if is_ready {
+                clients[i].read_now()?;
+            }
+        }
+    }
+    let wall = wall_start.elapsed();
+    for c in clients.iter_mut() {
+        c.dispatch_pending_and_absorb()?;
+    }
+    let latencies_ns: Vec<u64> = clients
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| c.latencies_ns()[lat_start[i]..].iter().copied())
+        .collect();
+    let frames = batches.iter().map(|b| b.len()).sum();
+    Ok(DriverOutcome {
+        wall,
+        latencies_ns,
+        frames,
+    })
+}
+
+/// Submit a pipelined batch without waiting for callbacks; wait only until
+/// every submitted buffer has been released by the authority.
+fn submit_pipelined_release_only(
+    clients: &mut [PipelinedClient],
+    batches: &[Vec<u32>],
+    timeout: Duration,
+) -> Result<Duration, String> {
+    assert_eq!(clients.len(), batches.len());
+    let n = clients.len();
+    let start_release: Vec<u64> = clients.iter().map(|c| c.release_total()).collect();
+    let start_submitted: Vec<u64> = clients.iter().map(|c| c.submitted_frames()).collect();
+    let mut next_idx = vec![0usize; n];
+    let deadline = Instant::now() + timeout;
+    let wall_start = Instant::now();
+    let mut cursor = 0usize;
+    loop {
+        for c in clients.iter_mut() {
+            c.dispatch_pending_and_absorb()?;
+        }
+        for _ in 0..n {
+            let i = cursor % n;
+            cursor = cursor.wrapping_add(1);
+            if next_idx[i] < batches[i].len() && clients[i].has_free_buffer() {
+                clients[i].submit(batches[i][next_idx[i]])?;
+                next_idx[i] += 1;
+            }
+        }
+        let all_submitted = (0..n).all(|i| next_idx[i] == batches[i].len());
+        let all_released = (0..n).all(|i| {
+            let submitted = clients[i].submitted_frames() - start_submitted[i];
+            let released = clients[i].release_total() - start_release[i];
+            submitted == batches[i].len() as u64 && released == submitted
+        });
+        if all_submitted && all_released {
+            break;
+        }
+        let can_submit_more =
+            (0..n).any(|i| next_idx[i] < batches[i].len() && clients[i].has_free_buffer());
+        if can_submit_more {
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "release-only timeout: submitted={next_idx:?} in_use={:?}",
+                clients
+                    .iter()
+                    .map(|c| c.has_in_use_buffers())
+                    .collect::<Vec<_>>()
+            ));
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+        let ready = poll_clients(clients, slice)?;
+        for (i, is_ready) in ready.into_iter().enumerate() {
+            if is_ready {
+                clients[i].read_now()?;
+            }
+        }
+    }
+    Ok(wall_start.elapsed())
+}
+
+struct WorkloadMetrics {
+    mode: &'static str,
+    transport: &'static str,
+    frames: usize,
+    window: WindowSample,
+    latencies_ns: Vec<u64>,
+    idle_server_rss_kib: u64,
+    idle_worker_rss_kib: u64,
+    end_server_rss_kib: u64,
+    end_worker_rss_kib: u64,
+    end_server_fds: usize,
+    end_worker_fds: usize,
+    accepted_connections: u64,
+    active_connections: u64,
+    rejected_commits: u64,
+    workers_spawned: u64,
+    worker_pid: u32,
+    arena_retiring_slots: u64,
+}
+
+fn print_pipelined_mode(workload: &str, m: &WorkloadMetrics) {
+    let lat = stats_us(&m.latencies_ns);
+    let frames = m.frames.max(1) as f64;
+    let wall_s = m.window.wall.as_secs_f64().max(1e-9);
+    let fps = m.frames as f64 / wall_s;
+    let client_us = m.window.client_cpu_ns as f64 / frames / 1000.0;
+    let server_us = m.window.server_cpu_ns as f64 / frames / 1000.0;
+    let total_us = client_us + server_us;
+    println!(
+        "bench: {workload} mode={} transport={} profile={} frames={} wall_ms={:.1} frames_per_sec={:.1} total_cpu_us_per_frame={:.2} client_cpu_us_per_frame={:.2} authority_plus_worker_cpu_us_per_frame={:.2} server_cpu_source={} server_ticks_10ms={} minflt={} voluntary_ctx_per_frame={:.3} nonvoluntary_ctx_per_frame={:.3} idle_authority_rss_kib={} idle_worker_rss_kib={} end_authority_rss_kib={} end_worker_rss_kib={} end_authority_fds={} end_worker_fds={} accepted_connections={} active_connections={} rejected_commits={} workers_spawned={} worker_pid={} arena_retiring_slots={}",
+        m.mode,
+        m.transport,
+        profile_name(),
+        m.frames,
+        m.window.wall.as_secs_f64() * 1000.0,
+        fps,
+        total_us,
+        client_us,
+        server_us,
+        m.window.server_cpu_source,
+        m.window.server_ticks,
+        m.window.server_minflt,
+        m.window.server_vol as f64 / frames,
+        m.window.server_nonvol as f64 / frames,
+        m.idle_server_rss_kib,
+        m.idle_worker_rss_kib,
+        m.end_server_rss_kib,
+        m.end_worker_rss_kib,
+        m.end_server_fds,
+        m.end_worker_fds,
+        m.accepted_connections,
+        m.active_connections,
+        m.rejected_commits,
+        m.workers_spawned,
+        m.worker_pid,
+        m.arena_retiring_slots
+    );
+    println!(
+        "bench: {workload} mode={} latency_us p50={:.1} p95={:.1} p99={:.1} max={:.1} mean={:.1}",
+        m.mode, lat.p50_us, lat.p95_us, lat.p99_us, lat.max_us, lat.mean_us
+    );
+}
+
+fn run_workload2_case(in_process: bool, transport: &'static str) -> WorkloadMetrics {
+    let mode = if in_process {
+        "monolithic_control"
+    } else {
+        "split_arena"
+    };
+    let mut sess = launch_bench_session(in_process, transport);
+    sess.wait_epoch_running(1, T);
+    assert_eq!(
+        sess.status()["presenter"],
+        if in_process { "in-process" } else { "worker" }
+    );
+    let idle_server_rss_kib = sess.rss_kib();
+    let worker_pid = sess.worker_pid();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+
+    let mut clients = vec![
+        PipelinedClient::connect(&sess.socket_path, 4).expect("workload2 client 0"),
+        PipelinedClient::connect(&sess.socket_path, 4).expect("workload2 client 1"),
+    ];
+    let warm = if cfg!(debug_assertions) { 2 } else { 8 };
+    let warm_batches = vec![frames_for(0, warm), frames_for(50, warm)];
+    drive_pipelined(&mut clients, &warm_batches, T).expect("workload2 warmup");
+    sess.wait_status(
+        |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+        T,
+        "workload2 warmup quiescent",
+    );
+    let warm_top_last = *warm_batches[1].last().expect("warm last frame");
+    sess.wait_output(1, warm_top_last, T);
+
+    let before_status = sess.status();
+    let ids_before = before_status["active_connection_ids"].clone();
+    let workers_before: u64 = before_status["workers_spawned"].parse().unwrap_or(0);
+    let rejected_before: u64 = before_status["rejected_commits"].parse().unwrap_or(0);
+    assert_eq!(before_status["accepted_connections"], "2");
+    assert_eq!(before_status["active_connections"], "2");
+    assert_eq!(sess.worker_pid(), worker_pid);
+
+    let fpc = if cfg!(debug_assertions) { 16 } else { 1000 };
+    let batches = vec![frames_for(200, fpc), frames_for(1000, fpc)];
+    let before = proc_sample(&sess, worker_pid);
+    let outcome = drive_pipelined(&mut clients, &batches, T).expect("workload2 measured");
+    let after = proc_sample(&sess, worker_pid);
+    let window = window_delta(before, after, outcome.wall);
+
+    assert_eq!(
+        sess.worker_pid(),
+        worker_pid,
+        "worker changed during workload"
+    );
+    let end = sess.status();
+    assert_eq!(
+        end["workers_spawned"],
+        workers_before.to_string(),
+        "worker restarted during workload"
+    );
+    assert_eq!(end["accepted_connections"], "2");
+    assert_eq!(end["active_connections"], "2");
+    assert_eq!(end["active_connection_ids"], ids_before);
+    assert_eq!(end["stale_rejected"], "0");
+    assert_eq!(end["duplicates_ignored"], "0");
+    assert_eq!(end["in_flight"], "0");
+    assert_eq!(end["pending_callbacks"], "0");
+    let rejected_commits = end["rejected_commits"]
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_sub(rejected_before);
+    assert_eq!(
+        rejected_commits, 0,
+        "unexpected rejects in pipelined workload"
+    );
+    for (i, c) in clients.iter().enumerate() {
+        assert_eq!(
+            c.submitted_frames(),
+            (warm + fpc) as u64,
+            "client {i} submitted"
+        );
+        assert!(
+            c.all_callbacks_once(),
+            "client {i} callbacks not exactly once"
+        );
+        assert!(c.releases_complete(), "client {i} releases incomplete");
+        assert!(c.callback_counts_all_one(), "client {i} duplicate callback");
+    }
+    let top_last = *batches[1].last().expect("top last frame");
+    let epoch = sess.epoch();
+    let (hdr, _) = sess.wait_output(epoch, top_last, T);
+    assert_eq!(hdr.epoch, epoch);
+    assert_eq!(
+        hdr.pid,
+        if in_process { sess.pid } else { worker_pid },
+        "output publisher pid"
+    );
+
+    let end_server_rss_kib = sess.rss_kib();
+    let end_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let end_server_fds = sess.fd_count();
+    let end_worker_fds = proc_fd_count(worker_pid);
+    let arena_retiring_slots: u64 = end["arena_retiring_slots"].parse().unwrap_or(0);
+    if transport == "arena" {
+        assert_eq!(arena_retiring_slots, 0, "arena slots quarantined");
+    }
+    let metrics = WorkloadMetrics {
+        mode,
+        transport,
+        frames: outcome.frames,
+        window,
+        latencies_ns: outcome.latencies_ns,
+        idle_server_rss_kib,
+        idle_worker_rss_kib,
+        end_server_rss_kib,
+        end_worker_rss_kib,
+        end_server_fds,
+        end_worker_fds,
+        accepted_connections: end["accepted_connections"].parse().unwrap_or(0),
+        active_connections: end["active_connections"].parse().unwrap_or(0),
+        rejected_commits,
+        workers_spawned: end["workers_spawned"].parse().unwrap_or(0),
+        worker_pid,
+        arena_retiring_slots,
+    };
+    sess.quit();
+    metrics
+}
+
+fn run_workload3_case(in_process: bool, transport: &'static str) -> WorkloadMetrics {
+    let mode = if in_process {
+        "monolithic_control"
+    } else {
+        "split_arena"
+    };
+    let mut sess = launch_bench_session(in_process, transport);
+    sess.wait_epoch_running(1, T);
+    assert_eq!(
+        sess.status()["presenter"],
+        if in_process { "in-process" } else { "worker" }
+    );
+    let idle_server_rss_kib = sess.rss_kib();
+    let worker_pid = sess.worker_pid();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let mut clients =
+        vec![PipelinedClient::connect(&sess.socket_path, 4).expect("workload3 client")];
+
+    let warm = if cfg!(debug_assertions) { 2 } else { 8 };
+    let warm_batches = vec![frames_for(0, warm)];
+    drive_pipelined(&mut clients, &warm_batches, T).expect("workload3 warmup");
+    sess.wait_status(
+        |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+        T,
+        "workload3 warmup quiescent",
+    );
+    sess.wait_output(1, *warm_batches[0].last().expect("warm last"), T);
+
+    let before_status = sess.status();
+    let ids_before = before_status["active_connection_ids"].clone();
+    let workers_before: u64 = before_status["workers_spawned"].parse().unwrap_or(0);
+    let rejected_before: u64 = before_status["rejected_commits"].parse().unwrap_or(0);
+    let fpc = if cfg!(debug_assertions) { 24 } else { 2000 };
+    let batches = vec![frames_for(300, fpc)];
+    let before = proc_sample(&sess, worker_pid);
+    let outcome = drive_pipelined(&mut clients, &batches, T).expect("workload3 measured");
+    let after = proc_sample(&sess, worker_pid);
+    let window = window_delta(before, after, outcome.wall);
+
+    assert_eq!(
+        sess.worker_pid(),
+        worker_pid,
+        "worker changed during animation"
+    );
+    let end = sess.status();
+    assert_eq!(end["workers_spawned"], workers_before.to_string());
+    assert_eq!(end["accepted_connections"], "1");
+    assert_eq!(end["active_connections"], "1");
+    assert_eq!(end["active_connection_ids"], ids_before);
+    assert_eq!(end["stale_rejected"], "0");
+    assert_eq!(end["duplicates_ignored"], "0");
+    assert_eq!(end["in_flight"], "0");
+    assert_eq!(end["pending_callbacks"], "0");
+    let rejected_commits = end["rejected_commits"]
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_sub(rejected_before);
+    assert_eq!(rejected_commits, 0, "unexpected rejects in animation");
+    let c = &clients[0];
+    assert_eq!(c.submitted_frames(), (warm + fpc) as u64);
+    assert!(
+        c.all_callbacks_once(),
+        "animation callbacks not exactly once"
+    );
+    assert!(c.releases_complete(), "animation releases incomplete");
+    let last_frame = *batches[0].last().expect("last animation frame");
+    let epoch = sess.epoch();
+    let (hdr, _) = sess.wait_output(epoch, last_frame, T);
+    assert_eq!(hdr.epoch, epoch);
+    assert_eq!(hdr.pid, if in_process { sess.pid } else { worker_pid });
+
+    let end_server_rss_kib = sess.rss_kib();
+    let end_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let end_server_fds = sess.fd_count();
+    let end_worker_fds = proc_fd_count(worker_pid);
+    let arena_retiring_slots: u64 = end["arena_retiring_slots"].parse().unwrap_or(0);
+    if transport == "arena" {
+        assert_eq!(arena_retiring_slots, 0);
+    }
+    let metrics = WorkloadMetrics {
+        mode,
+        transport,
+        frames: outcome.frames,
+        window,
+        latencies_ns: outcome.latencies_ns,
+        idle_server_rss_kib,
+        idle_worker_rss_kib,
+        end_server_rss_kib,
+        end_worker_rss_kib,
+        end_server_fds,
+        end_worker_fds,
+        accepted_connections: end["accepted_connections"].parse().unwrap_or(0),
+        active_connections: end["active_connections"].parse().unwrap_or(0),
+        rejected_commits,
+        workers_spawned: end["workers_spawned"].parse().unwrap_or(0),
+        worker_pid,
+        arena_retiring_slots,
+    };
+    sess.quit();
+    metrics
+}
+
+fn run_workload4_case(in_process: bool, transport: &'static str) -> WorkloadMetrics {
+    let mode = if in_process {
+        "monolithic_control"
+    } else {
+        "split_arena"
+    };
+    let mut sess = launch_bench_session(in_process, transport);
+    sess.wait_epoch_running(1, T);
+    let idle_server_rss_kib = sess.rss_kib();
+    let worker_pid = sess.worker_pid();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let mut clients = vec![
+        PipelinedClient::connect(&sess.socket_path, 4).expect("workload4 bottom"),
+        PipelinedClient::connect(&sess.socket_path, 1).expect("workload4 top"),
+    ];
+    let warm = if cfg!(debug_assertions) { 2 } else { 4 };
+    // Establish a static opaque top layer covering the whole bottom fixture.
+    drive_pipelined(&mut clients, &[frames_for(0, warm), vec![]], T)
+        .expect("workload4 bottom warm");
+    drive_pipelined(&mut clients, &[vec![], vec![2]], T).expect("workload4 top setup");
+    sess.wait_status(
+        |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+        T,
+        "workload4 setup quiescent",
+    );
+    sess.wait_output(1, 2, T);
+    let (hdr_before, pixels_before) = sess.read_output().expect("workload4 static output");
+    assert_eq!(pixels_before, expected_output(2));
+
+    let before_status = sess.status();
+    let ids_before = before_status["active_connection_ids"].clone();
+    let workers_before: u64 = before_status["workers_spawned"].parse().unwrap_or(0);
+    let rejected_before: u64 = before_status["rejected_commits"].parse().unwrap_or(0);
+    assert_eq!(before_status["accepted_connections"], "2");
+    assert_eq!(before_status["active_connections"], "2");
+
+    let hidden_frames = if cfg!(debug_assertions) { 24 } else { 1500 };
+    let batches = vec![frames_for(500, hidden_frames), vec![]];
+    let before = proc_sample(&sess, worker_pid);
+    let outcome = drive_pipelined(&mut clients, &batches, T).expect("workload4 hidden");
+    let after = proc_sample(&sess, worker_pid);
+    let window = window_delta(before, after, outcome.wall);
+
+    assert_eq!(sess.worker_pid(), worker_pid);
+    let end = sess.status();
+    assert_eq!(end["workers_spawned"], workers_before.to_string());
+    assert_eq!(end["accepted_connections"], "2");
+    assert_eq!(end["active_connections"], "2");
+    assert_eq!(end["active_connection_ids"], ids_before);
+    assert_eq!(end["stale_rejected"], "0");
+    assert_eq!(end["duplicates_ignored"], "0");
+    assert_eq!(end["in_flight"], "0");
+    assert_eq!(end["pending_callbacks"], "0");
+    let rejected_commits = end["rejected_commits"]
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_sub(rejected_before);
+    assert_eq!(rejected_commits, 0, "unexpected rejects in hidden workload");
+    assert_eq!(clients[0].submitted_frames(), (warm + hidden_frames) as u64);
+    assert_eq!(clients[1].submitted_frames(), 1);
+    for (i, c) in clients.iter().enumerate() {
+        assert!(c.all_callbacks_once(), "hidden client {i} callbacks");
+        assert!(c.releases_complete(), "hidden client {i} releases");
+    }
+    // Hidden bottom updates must not compose or publish a frame.
+    let (hdr_after, pixels_after) = sess.read_output().expect("workload4 output after hidden");
+    assert_eq!(
+        hdr_after.seq, hdr_before.seq,
+        "hidden update published a frame (header seq changed)"
+    );
+    assert_eq!(hdr_after.epoch, hdr_before.epoch);
+    assert_eq!(pixels_after, expected_output(2));
+    assert_eq!(hdr_after.pid, hdr_before.pid);
+
+    let end_server_rss_kib = sess.rss_kib();
+    let end_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let end_server_fds = sess.fd_count();
+    let end_worker_fds = proc_fd_count(worker_pid);
+    let arena_retiring_slots: u64 = end["arena_retiring_slots"].parse().unwrap_or(0);
+    if transport == "arena" {
+        assert_eq!(arena_retiring_slots, 0);
+    }
+    let metrics = WorkloadMetrics {
+        mode,
+        transport,
+        frames: outcome.frames,
+        window,
+        latencies_ns: outcome.latencies_ns,
+        idle_server_rss_kib,
+        idle_worker_rss_kib,
+        end_server_rss_kib,
+        end_worker_rss_kib,
+        end_server_fds,
+        end_worker_fds,
+        accepted_connections: end["accepted_connections"].parse().unwrap_or(0),
+        active_connections: end["active_connections"].parse().unwrap_or(0),
+        rejected_commits,
+        workers_spawned: end["workers_spawned"].parse().unwrap_or(0),
+        worker_pid,
+        arena_retiring_slots,
+    };
+    sess.quit();
+    metrics
+}
+
+fn compare_workload(label: &str, mono: &WorkloadMetrics, split: &WorkloadMetrics) {
+    let mono_lat = stats_us(&mono.latencies_ns);
+    let split_lat = stats_us(&split.latencies_ns);
+    let mono_frames = mono.frames.max(1) as f64;
+    let split_frames = split.frames.max(1) as f64;
+    let mono_wall = mono.window.wall.as_secs_f64().max(1e-9);
+    let split_wall = split.window.wall.as_secs_f64().max(1e-9);
+    let mono_fps = mono.frames as f64 / mono_wall;
+    let split_fps = split.frames as f64 / split_wall;
+    let mono_cpu =
+        (mono.window.client_cpu_ns + mono.window.server_cpu_ns) as f64 / mono_frames / 1000.0;
+    let split_cpu =
+        (split.window.client_cpu_ns + split.window.server_cpu_ns) as f64 / split_frames / 1000.0;
+    let ratio = if mono_fps > 0.0 {
+        split_fps / mono_fps
+    } else {
+        0.0
+    };
+    println!(
+        "bench: {label}_compare mode_mono=monolithic_control mode_split=split_arena frames_mono={} frames_split={} mono_frames_per_sec={:.1} split_frames_per_sec={:.1} throughput_ratio_split_over_mono={:.2}x mono_total_cpu_us_per_frame={:.2} split_total_cpu_us_per_frame={:.2} mono_p50_us={:.1} split_p50_us={:.1} mono_p99_us={:.1} split_p99_us={:.1} mono_vol_ctx_per_frame={:.3} split_vol_ctx_per_frame={:.3} mono_nonvol_ctx_per_frame={:.3} split_nonvol_ctx_per_frame={:.3} mono_authority_rss_kib={} split_authority_plus_worker_rss_kib={} mono_fds={} split_authority_fds={} split_worker_fds={}",
+        mono.frames,
+        split.frames,
+        mono_fps,
+        split_fps,
+        ratio,
+        mono_cpu,
+        split_cpu,
+        mono_lat.p50_us,
+        split_lat.p50_us,
+        mono_lat.p99_us,
+        split_lat.p99_us,
+        mono.window.server_vol as f64 / mono_frames,
+        split.window.server_vol as f64 / split_frames,
+        mono.window.server_nonvol as f64 / mono_frames,
+        split.window.server_nonvol as f64 / split_frames,
+        mono.end_server_rss_kib,
+        split.end_server_rss_kib + split.end_worker_rss_kib,
+        mono.end_server_fds,
+        split.end_server_fds,
+        split.end_worker_fds
+    );
+}
+
+#[test]
+fn workload2_multi_client_pipelined() {
+    let fpc = if cfg!(debug_assertions) { 16 } else { 1000 };
+    let warm = if cfg!(debug_assertions) { 2 } else { 8 };
+    println!(
+        "bench: workload2_multi_client_pipelined profile={} clients=2 buffers_per_client=4 frames_per_client={fpc} total_frames={} warmup_frames_per_client={warm} driver=round_robin_single_loop transport_split=arena",
+        profile_name(),
+        fpc * 2
+    );
+    let mono = run_workload2_case(true, "memory");
+    let split = run_workload2_case(false, "arena");
+    print_pipelined_mode("workload2_multi_client_pipelined", &mono);
+    print_pipelined_mode("workload2_multi_client_pipelined", &split);
+    compare_workload("workload2_multi_client_pipelined", &mono, &split);
+    assert_eq!(mono.frames, fpc * 2);
+    assert_eq!(split.frames, fpc * 2);
+}
+
+#[test]
+fn workload3_high_frequency_animation() {
+    let frames = if cfg!(debug_assertions) { 24 } else { 2000 };
+    let warm = if cfg!(debug_assertions) { 2 } else { 8 };
+    println!(
+        "bench: workload3_high_frequency_animation profile={} clients=1 buffers=4 frames={frames} warmup_frames={warm} full_surface_updates=1 transport_split=arena",
+        profile_name()
+    );
+    let mono = run_workload3_case(true, "memory");
+    let split = run_workload3_case(false, "arena");
+    print_pipelined_mode("workload3_high_frequency_animation", &mono);
+    print_pipelined_mode("workload3_high_frequency_animation", &split);
+    compare_workload("workload3_high_frequency_animation", &mono, &split);
+    assert_eq!(mono.frames, frames);
+    assert_eq!(split.frames, frames);
+}
+
+#[test]
+fn workload4_occluded_hidden_updates() {
+    let frames = if cfg!(debug_assertions) { 24 } else { 1500 };
+    let warm = if cfg!(debug_assertions) { 2 } else { 4 };
+    println!(
+        "bench: workload4_occluded_hidden_updates profile={} clients=2 buffers_bottom=4 buffers_top=1 hidden_frames={frames} warmup_frames={warm} static_top_opaque=1 transport_split=arena",
+        profile_name()
+    );
+    let mono = run_workload4_case(true, "memory");
+    let split = run_workload4_case(false, "arena");
+    print_pipelined_mode("workload4_occluded_hidden_updates", &mono);
+    print_pipelined_mode("workload4_occluded_hidden_updates", &split);
+    compare_workload("workload4_occluded_hidden_updates", &mono, &split);
+    assert_eq!(mono.frames, frames);
+    assert_eq!(split.frames, frames);
+}
+
+struct IdleMetrics {
+    mode: &'static str,
+    transport: &'static str,
+    interval_ms: u64,
+    window: WindowSample,
+    server_rss_kib: u64,
+    worker_rss_kib: u64,
+    server_fds: usize,
+    worker_fds: usize,
+}
+
+fn run_idle_case(in_process: bool, transport: &'static str) -> IdleMetrics {
+    let mode = if in_process {
+        "monolithic_control"
+    } else {
+        "split_arena"
+    };
+    let mut sess = launch_bench_session(in_process, transport);
+    sess.wait_epoch_running(1, T);
+    let (hdr, _) = sess.wait_output_raw(1, &expected_empty_output(), T, "initial empty output");
+    assert!(hdr.seq > 0);
+    sess.wait_status(
+        |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+        T,
+        "idle quiescent",
+    );
+    let worker_pid = sess.worker_pid();
+    std::thread::sleep(Duration::from_millis(50));
+    let server_rss_kib = sess.rss_kib();
+    let worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let server_fds = sess.fd_count();
+    let worker_fds = proc_fd_count(worker_pid);
+    let interval = Duration::from_millis(400);
+    let before = proc_sample(&sess, worker_pid);
+    std::thread::sleep(interval);
+    let after = proc_sample(&sess, worker_pid);
+    let window = window_delta(before, after, interval);
+    assert_eq!(sess.rss_kib(), server_rss_kib, "idle authority RSS changed");
+    assert_eq!(
+        proc_status_kv(worker_pid, "VmRSS:"),
+        worker_rss_kib,
+        "idle worker RSS changed"
+    );
+    assert_eq!(sess.fd_count(), server_fds, "idle authority FDs changed");
+    assert_eq!(
+        proc_fd_count(worker_pid),
+        worker_fds,
+        "idle worker FDs changed"
+    );
+    assert_eq!(sess.worker_pid(), worker_pid, "idle worker changed");
+    assert!(
+        window.server_cpu_ns <= 10_000_000,
+        "idle server+worker CPU too high: {} ns over {:?}",
+        window.server_cpu_ns,
+        interval
+    );
+    assert!(
+        window.server_vol + window.server_nonvol <= 20,
+        "idle context switches too high: vol={} nonvol={}",
+        window.server_vol,
+        window.server_nonvol
+    );
+    let metrics = IdleMetrics {
+        mode,
+        transport,
+        interval_ms: interval.as_millis() as u64,
+        window,
+        server_rss_kib,
+        worker_rss_kib,
+        server_fds,
+        worker_fds,
+    };
+    sess.quit();
+    metrics
+}
+
+#[test]
+fn workload5_static_desktop_idle() {
+    println!(
+        "bench: workload5_static_desktop_idle profile={} clients=0 buffers=0 frames=0 interval_ms=400 warmup=settle_50ms transport_split=arena",
+        profile_name()
+    );
+    let mono = run_idle_case(true, "memory");
+    let split = run_idle_case(false, "arena");
+    for m in [&mono, &split] {
+        let secs = m.interval_ms as f64 / 1000.0;
+        let cpu_us = m.window.server_cpu_ns as f64 / 1000.0;
+        println!(
+            "bench: workload5_static_desktop_idle mode={} transport={} profile={} interval_ms={} server_worker_cpu_ns={} server_worker_cpu_us={:.1} server_worker_cpu_us_per_sec={:.1} voluntary_ctx_switches={} nonvoluntary_ctx_switches={} authority_rss_kib={} worker_rss_kib={} authority_fds={} worker_fds={} server_cpu_source={} client_cpu_delta_ns={}",
+            m.mode,
+            m.transport,
+            profile_name(),
+            m.interval_ms,
+            m.window.server_cpu_ns,
+            cpu_us,
+            cpu_us / secs,
+            m.window.server_vol,
+            m.window.server_nonvol,
+            m.server_rss_kib,
+            m.worker_rss_kib,
+            m.server_fds,
+            m.worker_fds,
+            m.window.server_cpu_source,
+            m.window.client_cpu_ns
+        );
+    }
+    println!(
+        "bench: workload5_static_desktop_idle_compare mono_server_worker_cpu_ns={} split_server_worker_cpu_ns={} mono_cpu_us_per_sec={:.1} split_cpu_us_per_sec={:.1} mono_ctx_switches={} split_ctx_switches={} mono_rss_kib={} split_authority_plus_worker_rss_kib={}",
+        mono.window.server_cpu_ns,
+        split.window.server_cpu_ns,
+        mono.window.server_cpu_ns as f64 / 1000.0 / (mono.interval_ms as f64 / 1000.0),
+        split.window.server_cpu_ns as f64 / 1000.0 / (split.interval_ms as f64 / 1000.0),
+        mono.window.server_vol + mono.window.server_nonvol,
+        split.window.server_vol + split.window.server_nonvol,
+        mono.server_rss_kib,
+        split.server_rss_kib + split.worker_rss_kib
+    );
+}
+
+struct RecoveryMetrics {
+    frames_before: usize,
+    frames_after: usize,
+    pre_wall: Duration,
+    post_wall: Duration,
+    kill_to_verified: Duration,
+    epoch_before: u64,
+    epoch_after: u64,
+    workers_spawned_before: u64,
+    workers_spawned_after: u64,
+    authority_detect_us: u64,
+    authority_recover_us: u64,
+    accepted_connections: u64,
+    connection_ids: String,
+    end_authority_rss_kib: u64,
+    end_worker_rss_kib: u64,
+    end_authority_fds: usize,
+    end_worker_fds: usize,
+    arena_retiring_slots: u64,
+}
+
+fn run_recovery_case() -> RecoveryMetrics {
+    let mut sess = SessionProc::launch_with_transport_timing(2000, 3000, "arena");
+    sess.wait_epoch_running(1, T);
+    let idle_server_rss_kib = sess.rss_kib();
+    let idle_worker_pid = sess.worker_pid();
+    let idle_worker_rss_kib = proc_status_kv(idle_worker_pid, "VmRSS:");
+    let mut clients = vec![
+        PipelinedClient::connect(&sess.socket_path, 4).expect("recovery client 0"),
+        PipelinedClient::connect(&sess.socket_path, 4).expect("recovery client 1"),
+    ];
+    let warm = if cfg!(debug_assertions) { 2 } else { 4 };
+    let warm_batches = vec![frames_for(0, warm), frames_for(20, warm)];
+    drive_pipelined(&mut clients, &warm_batches, T).expect("recovery warmup");
+    sess.wait_status(
+        |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+        T,
+        "recovery warmup quiescent",
+    );
+    let warm_top_last = *warm_batches[1].last().expect("warm top last");
+    sess.wait_output(1, warm_top_last, T);
+
+    let before_status = sess.status();
+    let ids_before = before_status["active_connection_ids"].clone();
+    assert_eq!(before_status["accepted_connections"], "2");
+    assert_eq!(before_status["active_connections"], "2");
+    let workers_spawned_before: u64 = before_status["workers_spawned"].parse().unwrap_or(0);
+    let epoch_before = sess.epoch();
+    let worker_pid_before = sess.worker_pid();
+    assert!(worker_pid_before > 0);
+    let rejected_before: u64 = before_status["rejected_commits"].parse().unwrap_or(0);
+
+    let per_phase = if cfg!(debug_assertions) { 4 } else { 10 };
+    let pre_batches = vec![frames_for(50, per_phase), frames_for(80, per_phase)];
+    let pre_wall = submit_pipelined_release_only(&mut clients, &pre_batches, T)
+        .expect("recovery pre-kill submission");
+    let frames_before: usize = pre_batches.iter().map(|b| b.len()).sum();
+    let pre_status = sess.status();
+    assert_eq!(
+        pre_status["workers_spawned"],
+        workers_spawned_before.to_string(),
+        "worker failed before kill"
+    );
+
+    let kill_at = Instant::now();
+    sess.kill_worker(Signal::KILL);
+
+    let post_batches = vec![frames_for(120, per_phase), frames_for(150, per_phase)];
+    let post_outcome =
+        drive_pipelined(&mut clients, &post_batches, T).expect("recovery post-kill drive");
+    let frames_after: usize = post_batches.iter().map(|b| b.len()).sum();
+    let top_last = *post_batches[1].last().expect("post top last");
+    let (hdr, _) = sess.wait_output(epoch_before + 1, top_last, T);
+    let kill_to_verified = kill_at.elapsed();
+
+    let end = sess.wait_status(
+        |s| {
+            s.get("phase").map(|p| p == "running").unwrap_or(false)
+                && s.get("in_flight") == Some(&"0".to_string())
+                && s.get("pending_callbacks") == Some(&"0".to_string())
+                && s.get("pending_restore_commits") == Some(&"0".to_string())
+        },
+        T,
+        "recovery quiescent",
+    );
+    let epoch_after: u64 = end["epoch"].parse().unwrap_or(0);
+    let workers_spawned_after: u64 = end["workers_spawned"].parse().unwrap_or(0);
+    let new_worker_pid = sess.worker_pid();
+    assert!(epoch_after > epoch_before, "epoch did not advance");
+    assert!(
+        new_worker_pid > 0 && new_worker_pid != worker_pid_before,
+        "worker was not replaced"
+    );
+    assert_eq!(
+        workers_spawned_after,
+        workers_spawned_before + 1,
+        "unexpected worker restarts during recovery"
+    );
+    assert_eq!(end["accepted_connections"], "2", "accepted changed");
+    assert_eq!(end["active_connections"], "2", "active changed");
+    assert_eq!(end["active_connection_ids"], ids_before, "ids changed");
+    assert_eq!(end["stale_rejected"], "0");
+    assert_eq!(end["duplicates_ignored"], "0");
+    assert_eq!(end["rejected_commits"], rejected_before.to_string());
+    assert_eq!(end["arena_retiring_slots"], "0");
+    assert_eq!(hdr.epoch, epoch_after);
+    assert_eq!(hdr.pid, new_worker_pid);
+    for (i, c) in clients.iter().enumerate() {
+        assert_eq!(
+            c.submitted_frames(),
+            (warm + per_phase + per_phase) as u64,
+            "recovery client {i} submitted count"
+        );
+        assert!(c.all_callbacks_once(), "recovery client {i} callbacks");
+        assert!(
+            c.callback_counts_all_one(),
+            "recovery client {i} duplicate callbacks"
+        );
+        assert!(c.releases_complete(), "recovery client {i} releases");
+    }
+
+    let end_authority_rss_kib = sess.rss_kib();
+    let end_worker_rss_kib = proc_status_kv(new_worker_pid, "VmRSS:");
+    let end_authority_fds = sess.fd_count();
+    let end_worker_fds = proc_fd_count(new_worker_pid);
+    let authority_detect_us: u64 = end["last_detect_us"].parse().unwrap_or(0);
+    let authority_recover_us: u64 = end["last_recover_us"].parse().unwrap_or(0);
+    let metrics = RecoveryMetrics {
+        frames_before,
+        frames_after,
+        pre_wall,
+        post_wall: post_outcome.wall,
+        kill_to_verified,
+        epoch_before,
+        epoch_after,
+        workers_spawned_before,
+        workers_spawned_after,
+        authority_detect_us,
+        authority_recover_us,
+        accepted_connections: end["accepted_connections"].parse().unwrap_or(0),
+        connection_ids: end["active_connection_ids"].clone(),
+        end_authority_rss_kib,
+        end_worker_rss_kib,
+        end_authority_fds,
+        end_worker_fds,
+        arena_retiring_slots: end["arena_retiring_slots"].parse().unwrap_or(0),
+    };
+    assert_eq!(metrics.accepted_connections, 2);
+    assert_eq!(metrics.connection_ids, ids_before);
+    assert_eq!(metrics.arena_retiring_slots, 0);
+    println!(
+        "bench: workload6_recovery mode=split_arena transport=arena profile={} clients=2 buffers_per_client=4 frames_before={} frames_after={} warmup_frames_per_client={warm} pre_wall_ms={:.1} post_wall_ms={:.1} pre_frames_per_sec={:.1} post_frames_per_sec={:.1} epoch_before={} epoch_after={} workers_spawned_before={} workers_spawned_after={} authority_detect_us={} authority_recover_detect_to_running_us={} kill_to_verified_output_ms={:.1} accepted_connections={} connection_ids={} stale_rejected=0 duplicates_ignored=0 arena_retiring_slots={} end_authority_rss_kib={} end_worker_rss_kib={} end_authority_fds={} end_worker_fds={} idle_authority_rss_kib={} idle_worker_rss_kib={}",
+        profile_name(),
+        metrics.frames_before,
+        metrics.frames_after,
+        metrics.pre_wall.as_secs_f64() * 1000.0,
+        metrics.post_wall.as_secs_f64() * 1000.0,
+        metrics.frames_before as f64 / metrics.pre_wall.as_secs_f64().max(1e-9),
+        metrics.frames_after as f64 / metrics.post_wall.as_secs_f64().max(1e-9),
+        metrics.epoch_before,
+        metrics.epoch_after,
+        metrics.workers_spawned_before,
+        metrics.workers_spawned_after,
+        metrics.authority_detect_us,
+        metrics.authority_recover_us,
+        metrics.kill_to_verified.as_secs_f64() * 1000.0,
+        metrics.accepted_connections,
+        metrics.connection_ids,
+        metrics.arena_retiring_slots,
+        metrics.end_authority_rss_kib,
+        metrics.end_worker_rss_kib,
+        metrics.end_authority_fds,
+        metrics.end_worker_fds,
+        idle_server_rss_kib,
+        idle_worker_rss_kib
+    );
+    println!(
+        "bench: workload6_recovery_compare mode_mono=monolithic_control recovery=N/A reason=in_process_presenter_has_no_recoverable_worker mode_split=split_arena recovery_verified=1"
+    );
+    sess.quit();
+    metrics
+}
+
+#[test]
+fn workload6_concurrent_recovery_and_rendering() {
+    let _ = run_recovery_case();
+}
+
+struct SaturationMetrics {
+    transport: &'static str,
+    attempts: usize,
+    accepted: usize,
+    rejected: u64,
+    max_in_flight_observed: u64,
+    workers_spawned_before: u64,
+    workers_spawned_after: u64,
+    baseline_authority_fds: usize,
+    peak_authority_fds: usize,
+    end_authority_fds: usize,
+    baseline_worker_fds: usize,
+    peak_worker_fds: usize,
+    end_worker_fds: usize,
+    baseline_authority_rss_kib: u64,
+    peak_authority_rss_kib: u64,
+    end_authority_rss_kib: u64,
+    accepted_last_frame: u32,
+    arena_free_bytes_end: u64,
+    drain_wall: Duration,
+}
+
+fn run_saturation_case(
+    transport: &'static str,
+    stall_ms: u64,
+    retire_ms: u64,
+) -> SaturationMetrics {
+    let mut sess = SessionProc::launch_with_transport_timing(stall_ms, retire_ms, transport);
+    sess.wait_epoch_running(1, T);
+    let mut clients =
+        vec![PipelinedClient::connect(&sess.socket_path, 4).expect("saturation client")];
+    drive_pipelined(&mut clients, &[vec![1]], T).expect("saturation seed");
+    sess.wait_status(
+        |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+        T,
+        "saturation seed quiescent",
+    );
+    sess.wait_output(1, 1, T);
+    let seed_status = sess.status();
+    let ids_before = seed_status["active_connection_ids"].clone();
+    let epoch_seed = sess.epoch();
+    let baseline_authority_fds = sess.fd_count();
+    let baseline_worker_fds = proc_fd_count(sess.worker_pid());
+    let baseline_authority_rss_kib = sess.rss_kib();
+
+    // Arm recv_pause on the next worker, then replace the idle worker. The
+    // replacement restores the scene via Hello (not Present) and pauses on the
+    // first Present, leaving its receive queue unread.
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    let epoch_stall = epoch_seed + 1;
+    sess.wait_epoch_running(epoch_stall, T);
+    sess.wait_output(epoch_stall, 1, T);
+    let stalled_status = sess.status();
+    let workers_spawned_before: u64 = stalled_status["workers_spawned"].parse().unwrap_or(0);
+    let worker_pid_stalled = sess.worker_pid();
+    let epoch_before_stall = sess.epoch();
+    assert_eq!(epoch_before_stall, epoch_stall);
+    assert_eq!(workers_spawned_before, 2, "expected initial + replacement");
+    let rejected_before_stall: u64 = stalled_status["rejected_commits"].parse().unwrap_or(0);
+
+    let attempts = 80usize; // > MAX_IN_FLIGHT (64)
+    let frames = frames_for(100, attempts);
+    clients[0]
+        .submit(frames[0])
+        .expect("saturation first submit");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "recv_pause marker missing");
+
+    let mut idx = 1usize;
+    let mut max_in_flight_observed = 0u64;
+    let mut next_checkpoint = 8usize;
+    let deadline = Instant::now() + T;
+    while idx < attempts {
+        clients[0]
+            .dispatch_pending_and_absorb()
+            .expect("saturation absorb");
+        while clients[0].has_free_buffer() && idx < attempts {
+            clients[0].submit(frames[idx]).expect("saturation submit");
+            idx += 1;
+            if idx >= next_checkpoint || idx == attempts {
+                let st = sess.status();
+                let inflight: u64 = st["in_flight"].parse().unwrap_or(0);
+                assert!(
+                    inflight <= 64,
+                    "in_flight {inflight} exceeds MAX_IN_FLIGHT at idx {idx}: {st:?}"
+                );
+                max_in_flight_observed = max_in_flight_observed.max(inflight);
+                assert_eq!(
+                    st["workers_spawned"],
+                    workers_spawned_before.to_string(),
+                    "worker restarted while socket unread at idx {idx}: {st:?}"
+                );
+                assert_eq!(
+                    st["worker_pid"],
+                    worker_pid_stalled.to_string(),
+                    "worker pid changed while socket unread"
+                );
+                assert_eq!(
+                    st["epoch"],
+                    epoch_before_stall.to_string(),
+                    "epoch changed while socket unread"
+                );
+                next_checkpoint += 8;
+            }
+        }
+        if idx >= attempts {
+            break;
+        }
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "timeout submitting saturation frames at {idx}"
+        );
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+        let ready = poll_clients(&clients, slice).expect("saturation poll");
+        for (i, is_ready) in ready.into_iter().enumerate() {
+            if is_ready {
+                clients[i].read_now().expect("saturation read");
+            }
+        }
+    }
+
+    // Wait until every submitted buffer has been released (accepted and
+    // rejected commits both release the client buffer) and rejected callbacks
+    // have arrived, while accepted callbacks stay pending.
+    let deadline = Instant::now() + T;
+    loop {
+        clients[0]
+            .dispatch_pending_and_absorb()
+            .expect("saturation release absorb");
+        if clients[0].releases_complete()
+            && clients[0].pending_callbacks() == 64
+            && clients[0].submitted_frames() == (attempts + 1) as u64
+        {
+            break;
+        }
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "timeout waiting saturation releases: submitted={} released={} pending_callbacks={}",
+            clients[0].submitted_frames(),
+            clients[0].release_total(),
+            clients[0].pending_callbacks()
+        );
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+        let ready = poll_clients(&clients, slice).expect("saturation release poll");
+        for (i, is_ready) in ready.into_iter().enumerate() {
+            if is_ready {
+                clients[i].read_now().expect("saturation release read");
+            }
+        }
+    }
+
+    let stalled_status = sess.status();
+    assert_eq!(stalled_status["in_flight"], "64", "expected MAX_IN_FLIGHT");
+    assert_eq!(stalled_status["pending_callbacks"], "64");
+    let rejected = stalled_status["rejected_commits"]
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_sub(rejected_before_stall);
+    assert_eq!(
+        rejected,
+        (attempts - 64) as u64,
+        "unexpected rejection count under saturation: {stalled_status:?}"
+    );
+    assert_eq!(
+        stalled_status["workers_spawned"],
+        workers_spawned_before.to_string(),
+        "worker restarted under backpressure: {stalled_status:?}"
+    );
+    assert_eq!(stalled_status["worker_pid"], worker_pid_stalled.to_string());
+    assert_eq!(stalled_status["epoch"], epoch_before_stall.to_string());
+    assert_eq!(stalled_status["accepted_connections"], "1");
+    assert_eq!(stalled_status["active_connections"], "1");
+    assert_eq!(stalled_status["active_connection_ids"], ids_before);
+    let peak_authority_fds = sess.fd_count();
+    let peak_worker_fds = proc_fd_count(worker_pid_stalled);
+    let peak_authority_rss_kib = sess.rss_kib();
+    assert!(
+        peak_authority_fds <= baseline_authority_fds + 200,
+        "authority FDs grew beyond bound: baseline={baseline_authority_fds} peak={peak_authority_fds}"
+    );
+    assert!(
+        peak_worker_fds <= baseline_worker_fds + 8,
+        "worker FDs grew beyond bound"
+    );
+    assert!(
+        peak_authority_rss_kib <= baseline_authority_rss_kib + 64 * 1024,
+        "authority RSS grew beyond bound: baseline={baseline_authority_rss_kib} peak={peak_authority_rss_kib}"
+    );
+
+    let drain_start = Instant::now();
+    sess.release_fault();
+    let _ = drive_pipelined(&mut clients, &[vec![]], T).expect("saturation drain after resume");
+    let drain_wall = drain_start.elapsed();
+    let after = sess.wait_status(
+        |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+        T,
+        "saturation drained",
+    );
+    assert_eq!(after["workers_spawned"], workers_spawned_before.to_string());
+    assert_eq!(after["worker_pid"], worker_pid_stalled.to_string());
+    assert_eq!(after["epoch"], epoch_before_stall.to_string());
+    assert_eq!(
+        after["rejected_commits"],
+        (rejected_before_stall + rejected).to_string()
+    );
+    assert_eq!(after["stale_rejected"], "0");
+    assert_eq!(after["duplicates_ignored"], "0");
+    assert_eq!(after["accepted_connections"], "1");
+    assert_eq!(after["active_connections"], "1");
+    assert_eq!(after["active_connection_ids"], ids_before);
+    let arena_free_bytes_end: u64 = after["arena_free_bytes"].parse().unwrap_or(0);
+    if transport == "arena" {
+        assert_eq!(after["arena_retiring_slots"], "0");
+        assert!(arena_free_bytes_end >= SNAPSHOT_BYTES as u64 / 2);
+    }
+    let accepted_last_frame = frames[63];
+    let (hdr, _) = sess.wait_output(epoch_before_stall, accepted_last_frame, T);
+    assert_eq!(hdr.epoch, epoch_before_stall);
+    assert_eq!(hdr.pid, worker_pid_stalled);
+    let c = &clients[0];
+    assert_eq!(c.submitted_frames(), (attempts + 1) as u64);
+    assert!(
+        c.all_callbacks_once(),
+        "saturation callbacks not exactly once"
+    );
+    assert!(
+        c.callback_counts_all_one(),
+        "saturation duplicate callbacks"
+    );
+    assert!(c.releases_complete(), "saturation releases incomplete");
+
+    let end_authority_fds = sess.fd_count();
+    let end_worker_fds = proc_fd_count(worker_pid_stalled);
+    let end_authority_rss_kib = sess.rss_kib();
+    assert!(
+        end_authority_fds <= baseline_authority_fds + 16,
+        "authority FDs not reclaimed: baseline={baseline_authority_fds} end={end_authority_fds}"
+    );
+    assert!(
+        end_worker_fds <= baseline_worker_fds + 8,
+        "worker FDs not reclaimed"
+    );
+    assert!(
+        end_authority_rss_kib <= baseline_authority_rss_kib + 64 * 1024,
+        "authority RSS not bounded after drain"
+    );
+    let metrics = SaturationMetrics {
+        transport,
+        attempts,
+        accepted: 64,
+        rejected,
+        max_in_flight_observed: max_in_flight_observed.max(64),
+        workers_spawned_before,
+        workers_spawned_after: after["workers_spawned"].parse().unwrap_or(0),
+        baseline_authority_fds,
+        peak_authority_fds,
+        end_authority_fds,
+        baseline_worker_fds,
+        peak_worker_fds,
+        end_worker_fds,
+        baseline_authority_rss_kib,
+        peak_authority_rss_kib,
+        end_authority_rss_kib,
+        accepted_last_frame,
+        arena_free_bytes_end,
+        drain_wall,
+    };
+    sess.quit();
+    metrics
+}
+
+#[test]
+fn saturation_backpressure_bounds_and_worker_stability() {
+    let stall_ms = if cfg!(debug_assertions) {
+        30_000
+    } else {
+        5_000
+    };
+    println!(
+        "bench: workload7_saturation_backpressure profile={} stall=fault_recv_pause stall_ms={stall_ms} retire_ms=3000 buffers=4 attempts=80 max_in_flight=64 transports=copy,arena",
+        profile_name()
+    );
+    for transport in ["copy", "arena"] {
+        let m = run_saturation_case(transport, stall_ms, 3000);
+        println!(
+            "bench: workload7_saturation_backpressure transport={} profile={} attempts={} accepted={} rejected={} max_in_flight_observed={} workers_spawned_before={} workers_spawned_after={} worker_restarted=0 baseline_authority_fds={} peak_authority_fds={} end_authority_fds={} baseline_worker_fds={} peak_worker_fds={} end_worker_fds={} baseline_authority_rss_kib={} peak_authority_rss_kib={} end_authority_rss_kib={} accepted_last_frame={} final_output_verified=1 arena_free_bytes_end={} drain_after_resume_ms={:.1}",
+            m.transport,
+            profile_name(),
+            m.attempts,
+            m.accepted,
+            m.rejected,
+            m.max_in_flight_observed,
+            m.workers_spawned_before,
+            m.workers_spawned_after,
+            m.baseline_authority_fds,
+            m.peak_authority_fds,
+            m.end_authority_fds,
+            m.baseline_worker_fds,
+            m.peak_worker_fds,
+            m.end_worker_fds,
+            m.baseline_authority_rss_kib,
+            m.peak_authority_rss_kib,
+            m.end_authority_rss_kib,
+            m.accepted_last_frame,
+            m.arena_free_bytes_end,
+            m.drain_wall.as_secs_f64() * 1000.0
+        );
+        assert_eq!(m.workers_spawned_after, m.workers_spawned_before);
+        assert_eq!(m.max_in_flight_observed, 64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nanosecond primitive benchmarks (isolated in-process primitives).
+// ---------------------------------------------------------------------------
+
+struct PrimitiveStats {
+    mean_ns: f64,
+    p50_ns: f64,
+    p99_ns: f64,
+}
+
+fn ns_stats(ns: &[u64]) -> PrimitiveStats {
+    let mut v = ns.to_vec();
+    v.sort_unstable();
+    let n = v.len();
+    let pct = |p: usize| -> f64 {
+        if n == 0 {
+            return 0.0;
+        }
+        let rank = (n * p).div_ceil(100).max(1).min(n);
+        v[rank - 1] as f64
+    };
+    let mean = if n == 0 {
+        0.0
+    } else {
+        v.iter().map(|&x| x as f64).sum::<f64>() / n as f64
+    };
+    PrimitiveStats {
+        mean_ns: mean,
+        p50_ns: pct(50),
+        p99_ns: pct(99),
+    }
+}
+
+fn print_primitive(label: &str, ns: &[u64], iters: usize) {
+    let st = ns_stats(ns);
+    println!(
+        "bench: primitive {label} ns_per_op mean={:.1} p50={:.0} p99={:.0} iterations={iters} profile={} note=isolated_in_process_primitive_not_end_to_end_frame_latency",
+        st.mean_ns,
+        st.p50_ns,
+        st.p99_ns,
+        profile_name()
+    );
+}
+
+fn primitive_layer(n: u64) -> Layer {
+    Layer {
+        surface: SurfaceKey {
+            connection: ConnectionId(1),
+            surface: 1,
+        },
+        snapshot: SnapshotId(n),
+        generation: n,
+        width: FIXTURE_WIDTH,
+        height: FIXTURE_HEIGHT,
+        x: 0,
+        y: 0,
+        format: PixelFormat::Xrgb8888,
+    }
+}
+
+fn core_running() -> SessionCore {
+    let mut core = SessionCore::new(WorkerEpoch(1));
+    let epoch = core.epoch;
+    let effects = core
+        .reduce(Event::WorkerReady { epoch })
+        .expect("worker ready reduce");
+    let seq = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendHello { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .expect("hello seq");
+    core.reduce(Event::WorkerPresented { epoch, seq })
+        .expect("restore presented reduce");
+    assert_eq!(core.phase, WorkerPhase::Running);
+    core
+}
+
+fn run_primitive_benchmarks() {
+    let iters: usize = if cfg!(debug_assertions) {
+        2_000
+    } else {
+        100_000
+    };
+
+    // 1. SessionCore Commit reduction in Running (ack outside timed region to
+    // keep in_flight/scene bounded and snapshots unique).
+    let mut core = core_running();
+    let epoch = core.epoch;
+    let mut commit_lat = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let layer = primitive_layer(i as u64 + 1);
+        let start = Instant::now();
+        let effects = core.reduce(Event::Commit { layer }).expect("commit reduce");
+        commit_lat.push(start.elapsed().as_nanos() as u64);
+        let seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Committed { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("committed seq");
+        core.reduce(Event::WorkerPresented { epoch, seq })
+            .expect("ack reduce");
+    }
+    print_primitive("session_core_commit_running", &commit_lat, iters);
+
+    // 2. SessionCore WorkerPresented reduction in Running (commit setup untimed).
+    let mut core = core_running();
+    let epoch = core.epoch;
+    let mut presented_lat = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let layer = primitive_layer(i as u64 + 1);
+        let effects = core.reduce(Event::Commit { layer }).expect("commit setup");
+        let seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Committed { seq } => Some(*seq),
+                _ => None,
+            })
+            .expect("setup seq");
+        let start = Instant::now();
+        core.reduce(Event::WorkerPresented { epoch, seq })
+            .expect("presented reduce");
+        presented_lat.push(start.elapsed().as_nanos() as u64);
+    }
+    print_primitive(
+        "session_core_worker_presented_running",
+        &presented_lat,
+        iters,
+    );
+
+    // 3. IPC encode/decode for Present (one descriptor reused across decodes).
+    let meta = layer_meta();
+    let mut buf = Vec::new();
+    let mut encode_lat = Vec::with_capacity(iters);
+    let mut seq = 1u64;
+    for _ in 0..iters {
+        let msg = Message::Present {
+            epoch: 1,
+            seq,
+            layer: meta,
+        };
+        seq = seq.wrapping_add(1);
+        let start = Instant::now();
+        encode_message_into(&msg, &mut buf).expect("encode present");
+        encode_lat.push(start.elapsed().as_nanos() as u64);
+    }
+    print_primitive("ipc_encode_message_into_present", &encode_lat, iters);
+
+    let raw_fd = rustix::fs::memfd_create(
+        "pikes-primitive-fd",
+        rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+    )
+    .expect("primitive memfd");
+    let mut fd = Some(raw_fd);
+    let mut decode_lat = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let owned = fd.take().expect("primitive fd");
+        let start = Instant::now();
+        let (msg, mut fds) = decode_message(&buf, vec![owned]).expect("decode present");
+        decode_lat.push(start.elapsed().as_nanos() as u64);
+        std::hint::black_box(&msg);
+        fd = Some(fds.pop().expect("decode returned fd"));
+    }
+    print_primitive("ipc_decode_message_present", &decode_lat, iters);
+
+    // 4. Arena SlotAllocator alloc/free of one page-rounded fixture slot.
+    let mut allocator = SlotAllocator::new(ARENA_PAGE * 38);
+    let mut alloc_lat = Vec::with_capacity(iters);
+    let mut free_lat = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let start = Instant::now();
+        let (offset, len) = allocator.alloc(SNAPSHOT_BYTES).expect("slot alloc");
+        alloc_lat.push(start.elapsed().as_nanos() as u64);
+        let start = Instant::now();
+        allocator.free(offset, len);
+        free_lat.push(start.elapsed().as_nanos() as u64);
+    }
+    print_primitive("arena_slot_allocator_alloc", &alloc_lat, iters);
+    print_primitive("arena_slot_allocator_free", &free_lat, iters);
+
+    // 5. Damage Rect union + clip operations.
+    let old = layer_rect(&meta);
+    let mut shifted_meta = meta;
+    shifted_meta.x = 16;
+    shifted_meta.y = 8;
+    let new = layer_rect(&shifted_meta);
+    let mut rect_lat = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let start = Instant::now();
+        let damage = old.union(new).clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        std::hint::black_box(damage);
+        rect_lat.push(start.elapsed().as_nanos() as u64);
+    }
+    print_primitive("damage_rect_union_clip", &rect_lat, iters);
+}
+
+#[test]
+fn workload8_nanosecond_primitives() {
+    println!(
+        "bench: workload8_nanosecond_primitives profile={} iterations={} timer=std_instant_now scope=isolated_in_process_primitives",
+        profile_name(),
+        if cfg!(debug_assertions) { 2_000 } else { 100_000 }
+    );
+    run_primitive_benchmarks();
 }

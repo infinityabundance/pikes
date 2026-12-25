@@ -138,6 +138,18 @@ impl SessionProc {
         Self::launch_internal(1000, 3000, None, None, Some(transport), false, None)
     }
 
+    pub fn launch_with_transport_timing(stall_ms: u64, retire_ms: u64, transport: &str) -> Self {
+        Self::launch_internal(
+            stall_ms,
+            retire_ms,
+            None,
+            None,
+            Some(transport),
+            false,
+            None,
+        )
+    }
+
     pub fn launch_arena_with_budget(stall_ms: u64, retire_ms: u64, budget: u64) -> Self {
         Self::launch_internal(
             stall_ms,
@@ -484,6 +496,7 @@ struct ClientState {
     configured: bool,
     configure_count: u32,
     released: u64,
+    released_buffers: Vec<usize>,
     callbacks_done: Vec<u64>,
 }
 
@@ -510,6 +523,22 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for ClientState {
     ) {
         if matches!(event, wl_buffer::Event::Release) {
             state.released += 1;
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, usize> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        data: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            state.released += 1;
+            state.released_buffers.push(*data);
         }
     }
 }
@@ -884,6 +913,271 @@ impl FixtureClient {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-buffer pipelined Wayland client fixture (never reconnects).
+// ---------------------------------------------------------------------------
+
+/// A real Wayland SHM client with `buffers` shared-memory buffers backed by one
+/// memfd/pool. A buffer is only overwritten after its `wl_buffer.release`
+/// event; each commit requests one frame callback. The client never reconnects.
+pub struct PipelinedClient {
+    conn: Connection,
+    event_queue: EventQueue<ClientState>,
+    state: ClientState,
+    qh: QueueHandle<ClientState>,
+    _shm: wl_shm::WlShm,
+    _wm_base: xdg_wm_base::XdgWmBase,
+    file: File,
+    surface: wl_surface::WlSurface,
+    _xdg_surface: xdg_surface::XdgSurface,
+    _toplevel: xdg_toplevel::XdgToplevel,
+    buffers: Vec<wl_buffer::WlBuffer>,
+    _pool: wl_shm_pool::WlShmPool,
+    frame_bytes: usize,
+    next_frame: u64,
+    in_use: Vec<Option<u64>>,
+    committed_at: BTreeMap<u64, Instant>,
+    latencies_ns: Vec<u64>,
+    callback_counts: BTreeMap<u64, u64>,
+    release_counts_by_buffer: Vec<u64>,
+    release_total: u64,
+    submitted_frames: u64,
+    processed_callbacks: usize,
+    processed_releases: usize,
+}
+
+impl PipelinedClient {
+    pub fn connect(socket_path: &Path, buffers: usize) -> Result<Self, String> {
+        if buffers == 0 {
+            return Err("pipelined client requires at least one buffer".to_string());
+        }
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, mut event_queue) =
+            registry_queue_init::<ClientState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let mut state = ClientState::default();
+
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind compositor: {e:?}"))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind shm: {e:?}"))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_title("pikes-pipelined".to_string());
+        toplevel.set_app_id("pikes.pipelined".to_string());
+        surface.commit();
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+
+        pump_until(
+            &conn,
+            &mut event_queue,
+            &mut state,
+            |s| s.configure_count > 0,
+            Duration::from_secs(5),
+            "initial pipelined configure",
+        )?;
+
+        let frame_bytes = (FIXTURE_WIDTH * FIXTURE_HEIGHT * 4) as usize;
+        let size = frame_bytes
+            .checked_mul(buffers)
+            .ok_or_else(|| "pipelined pool size overflow".to_string())?;
+        let fd = rustix::fs::memfd_create(
+            "pikes-pipelined-shm",
+            rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|e| format!("memfd: {e}"))?;
+        rustix::fs::ftruncate(&fd, size as u64).map_err(|e| format!("ftruncate: {e}"))?;
+        let file = File::from(fd);
+        let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
+        let mut wl_buffers = Vec::with_capacity(buffers);
+        for i in 0..buffers {
+            let buffer = pool.create_buffer(
+                (i * frame_bytes) as i32,
+                FIXTURE_WIDTH as i32,
+                FIXTURE_HEIGHT as i32,
+                FIXTURE_STRIDE as i32,
+                wl_shm::Format::Xrgb8888,
+                &qh,
+                i,
+            );
+            wl_buffers.push(buffer);
+        }
+
+        Ok(Self {
+            conn,
+            event_queue,
+            state,
+            qh,
+            _shm: shm,
+            _wm_base: wm_base,
+            file,
+            surface,
+            _xdg_surface: xdg_surface,
+            _toplevel: toplevel,
+            buffers: wl_buffers,
+            _pool: pool,
+            frame_bytes,
+            next_frame: 0,
+            in_use: vec![None; buffers],
+            committed_at: BTreeMap::new(),
+            latencies_ns: Vec::new(),
+            callback_counts: BTreeMap::new(),
+            release_counts_by_buffer: vec![0; buffers],
+            release_total: 0,
+            submitted_frames: 0,
+            processed_callbacks: 0,
+            processed_releases: 0,
+        })
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn buffer_count(&self) -> usize {
+        self.buffers.len()
+    }
+
+    pub fn has_free_buffer(&self) -> bool {
+        self.in_use.iter().any(|s| s.is_none())
+    }
+
+    pub fn has_in_use_buffers(&self) -> bool {
+        self.in_use.iter().any(|s| s.is_some())
+    }
+
+    pub fn pending_callbacks(&self) -> usize {
+        self.committed_at.len()
+    }
+
+    pub fn submitted_frames(&self) -> u64 {
+        self.submitted_frames
+    }
+
+    pub fn release_total(&self) -> u64 {
+        self.release_total
+    }
+
+    pub fn callback_count(&self, seq: u64) -> u64 {
+        self.callback_counts.get(&seq).copied().unwrap_or(0)
+    }
+
+    pub fn all_callbacks_once(&self) -> bool {
+        self.callback_counts.len() as u64 == self.submitted_frames
+            && self.callback_counts.values().all(|&c| c == 1)
+    }
+
+    pub fn callback_counts_all_one(&self) -> bool {
+        self.callback_counts.values().all(|&c| c == 1)
+    }
+
+    pub fn releases_complete(&self) -> bool {
+        self.release_total == self.submitted_frames && !self.has_in_use_buffers()
+    }
+
+    pub fn latencies_ns(&self) -> &[u64] {
+        &self.latencies_ns
+    }
+
+    pub fn absorb_events(&mut self) -> Result<(), String> {
+        while self.processed_releases < self.state.released_buffers.len() {
+            let idx = self.state.released_buffers[self.processed_releases];
+            self.processed_releases += 1;
+            if idx >= self.in_use.len() {
+                return Err(format!("release for out-of-range buffer {idx}"));
+            }
+            if self.in_use[idx].is_none() {
+                return Err(format!("release for idle buffer {idx}"));
+            }
+            self.in_use[idx] = None;
+            self.release_counts_by_buffer[idx] =
+                self.release_counts_by_buffer[idx].saturating_add(1);
+            self.release_total = self.release_total.saturating_add(1);
+        }
+        while self.processed_callbacks < self.state.callbacks_done.len() {
+            let seq = self.state.callbacks_done[self.processed_callbacks];
+            self.processed_callbacks += 1;
+            let count = self.callback_counts.entry(seq).or_insert(0);
+            *count = (*count).saturating_add(1);
+            if *count == 1 {
+                if let Some(t) = self.committed_at.remove(&seq) {
+                    self.latencies_ns.push(t.elapsed().as_nanos() as u64);
+                } else {
+                    return Err(format!("callback for unknown seq {seq}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn dispatch_pending_and_absorb(&mut self) -> Result<(), String> {
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        self.absorb_events()
+    }
+
+    /// Read available events (nonblocking) and dispatch them.
+    pub fn read_now(&mut self) -> Result<(), String> {
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        if let Some(guard) = self.event_queue.prepare_read() {
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(format!("read: {e:?}")),
+            }
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        self.absorb_events()
+    }
+
+    /// Write `frame` into a released buffer and commit it, requesting a frame
+    /// callback. The buffer remains reserved until its release event arrives.
+    pub fn submit(&mut self, frame: u32) -> Result<(u64, usize), String> {
+        self.absorb_events()?;
+        let idx = self
+            .in_use
+            .iter()
+            .position(|s| s.is_none())
+            .ok_or_else(|| "no released buffer available".to_string())?;
+        self.write_pattern(idx, frame)?;
+        self.surface.attach(Some(&self.buffers[idx]), 0, 0);
+        self.surface
+            .damage(0, 0, FIXTURE_WIDTH as i32, FIXTURE_HEIGHT as i32);
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let _callback = self.surface.frame(&self.qh, seq);
+        let commit_at = Instant::now();
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        self.committed_at.insert(seq, commit_at);
+        self.in_use[idx] = Some(seq);
+        self.submitted_frames = self.submitted_frames.saturating_add(1);
+        Ok((seq, idx))
+    }
+
+    fn write_pattern(&self, idx: usize, frame: u32) -> Result<(), String> {
+        let pixels = fixture_pixels(frame, FIXTURE_WIDTH, FIXTURE_HEIGHT);
+        self.file
+            .write_all_at(&pixels, (idx * self.frame_bytes) as u64)
+            .map_err(|e| format!("write frame: {e}"))
     }
 }
 

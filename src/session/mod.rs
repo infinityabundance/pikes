@@ -292,6 +292,54 @@ struct ArenaRetire {
     reader_epochs: BTreeSet<u64>,
 }
 
+/// Post-send bookkeeping that must only run after a message actually reaches
+/// the worker socket, never while it is still queued for backpressure.
+enum SendBookkeeping {
+    None,
+    PresentArena {
+        snapshot: SnapshotId,
+        seq: u64,
+        surface: SurfaceKey,
+        offset: u64,
+    },
+    HelloArena {
+        seq: u64,
+        layers: Vec<(SnapshotId, SurfaceKey, u64)>,
+    },
+    Remove {
+        seq: u64,
+        surface: SurfaceKey,
+        arena: bool,
+    },
+}
+
+/// One authority-to-worker message awaiting a writable socket. The queue is
+/// FIFO and bounded by `MAX_OUTBOUND_WORKER_MESSAGES`; owned descriptors keep
+/// snapshot resources alive until the message is actually sent or the epoch
+/// ends (at which point the queue is cleared).
+struct QueuedSend {
+    message: Message,
+    fds: Vec<OwnedFd>,
+    bookkeeping: SendBookkeeping,
+}
+
+/// Hard cap on queued authority-to-worker messages. SessionCore bounds in-flight
+/// commits to `MAX_IN_FLIGHT` and the scene to `MAX_LAYERS`, so reachable
+/// protocol obligations for one epoch fit comfortably below this cap.
+const MAX_OUTBOUND_WORKER_MESSAGES: usize = 256;
+
+fn send_borrowed(
+    ipc: Option<&OwnedFd>,
+    buf: &mut Vec<u8>,
+    message: &Message,
+    fds: &[BorrowedFd<'_>],
+) -> Result<(), IpcError> {
+    let Some(ipc) = ipc else {
+        return Err(IpcError::Closed);
+    };
+    send_message_into(ipc.as_fd(), message, fds, buf)
+}
+
 /// One successfully sent authority-to-worker message that changes the worker's
 /// layer map, tagged with the session sequence that acknowledges it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -494,6 +542,7 @@ pub struct SessionState {
     worker_send_buf: Vec<u8>,
     worker_recv_buf: Vec<u8>,
     retired_recv_buf: Vec<u8>,
+    worker_outbound: VecDeque<QueuedSend>,
     snapshot_bytes_copied: u64,
     snapshots_created: u64,
     output_failures: u64,
@@ -701,6 +750,111 @@ impl SessionState {
         }
     }
 
+    fn note_worker_send(&mut self, message: &Message, bookkeeping: &SendBookkeeping) {
+        self.ipc_messages = self.ipc_messages.saturating_add(1);
+        let fds = message.expected_fds() as u64;
+        if fds > 0 {
+            self.ipc_fds_passed = self.ipc_fds_passed.saturating_add(fds);
+        }
+        let epoch = message.epoch();
+        match bookkeeping {
+            SendBookkeeping::None => {}
+            SendBookkeeping::PresentArena {
+                snapshot,
+                seq,
+                surface,
+                offset,
+            } => {
+                if let Some(entry) = self.snapshots.get_mut(snapshot) {
+                    entry.sent_epochs.insert(epoch);
+                }
+                self.worker.shadow.push_present(*seq, *surface, *offset);
+            }
+            SendBookkeeping::HelloArena { seq, layers } => {
+                for (snapshot, _, _) in layers {
+                    if let Some(entry) = self.snapshots.get_mut(snapshot) {
+                        entry.sent_epochs.insert(epoch);
+                    }
+                }
+                let pairs = layers
+                    .iter()
+                    .map(|(_, surface, offset)| (*surface, *offset))
+                    .collect();
+                self.worker.shadow.push_hello(*seq, pairs);
+            }
+            SendBookkeeping::Remove {
+                seq,
+                surface,
+                arena,
+            } => {
+                if *arena {
+                    self.worker.shadow.push_remove(*seq, *surface);
+                }
+            }
+        }
+    }
+
+    fn enqueue_worker_message(
+        &mut self,
+        message: Message,
+        fds: Vec<OwnedFd>,
+        bookkeeping: SendBookkeeping,
+    ) -> bool {
+        if self.worker.ipc.is_none() {
+            self.set_last_error("send without worker ipc");
+            return false;
+        }
+        if self.worker_outbound.len() >= MAX_OUTBOUND_WORKER_MESSAGES {
+            self.set_last_error("worker outbound queue capacity exhausted");
+            return false;
+        }
+        self.worker_outbound.push_back(QueuedSend {
+            message,
+            fds,
+            bookkeeping,
+        });
+        true
+    }
+
+    /// Hand queued authority-to-worker messages to the socket in FIFO order
+    /// while it is writable. Backpressure (WouldBlock) leaves the remaining
+    /// messages queued and is never treated as a worker failure.
+    fn drain_worker_outbound(&mut self) {
+        loop {
+            if self.worker_outbound.is_empty() {
+                return;
+            }
+            if self.worker.ipc.is_none() {
+                self.worker_outbound.clear();
+                return;
+            }
+            let result = {
+                let front = self.worker_outbound.front().expect("front exists");
+                let fds: Vec<BorrowedFd<'_>> = front.fds.iter().map(|f| f.as_fd()).collect();
+                send_borrowed(
+                    self.worker.ipc.as_ref(),
+                    &mut self.worker_send_buf,
+                    &front.message,
+                    &fds,
+                )
+            };
+            match result {
+                Ok(()) => {
+                    let q = self.worker_outbound.pop_front().expect("front exists");
+                    self.note_worker_send(&q.message, &q.bookkeeping);
+                }
+                Err(IpcError::WouldBlock) => return,
+                Err(e) => {
+                    self.worker_outbound.clear();
+                    self.set_last_error(format!("send queued worker message: {e}"));
+                    let epoch = self.core.epoch;
+                    self.handle_worker_failure(epoch, FailureReason::Protocol, 0);
+                    return;
+                }
+            }
+        }
+    }
+
     fn send_present(&mut self, seq: u64, layer: Layer) -> bool {
         let epoch = self.core.epoch.0;
         if !self.snapshots.contains_key(&layer.snapshot) {
@@ -717,52 +871,86 @@ impl SessionState {
             format: layer.format,
         };
         let arena_slice = self.snapshots.get(&layer.snapshot).and_then(|e| e.arena());
-        let Some(ipc) = self.worker.ipc.as_ref() else {
+        if self.worker.ipc.is_none() {
             self.set_last_error("present without worker ipc");
             return false;
-        };
-        let (message, fd_opt) = if let Some((offset, _alloc_len, len)) = arena_slice {
-            (
-                Message::PresentArena {
-                    epoch,
-                    seq,
-                    layer: meta,
-                    offset: offset as u64,
-                    len: len as u64,
-                },
-                None,
-            )
-        } else {
-            let Some(file) = self.snapshots.get(&layer.snapshot).and_then(|e| e.file()) else {
-                self.set_last_error("present references non-file snapshot");
-                return false;
+        }
+        if let Some((offset, _alloc_len, len)) = arena_slice {
+            let message = Message::PresentArena {
+                epoch,
+                seq,
+                layer: meta,
+                offset: offset as u64,
+                len: len as u64,
             };
-            (
-                Message::Present {
-                    epoch,
-                    seq,
-                    layer: meta,
-                },
-                Some(file.as_fd()),
-            )
+            let bookkeeping = SendBookkeeping::PresentArena {
+                snapshot: layer.snapshot,
+                seq,
+                surface: layer.surface,
+                offset: offset as u64,
+            };
+            if !self.worker_outbound.is_empty() {
+                return self.enqueue_worker_message(message, Vec::new(), bookkeeping);
+            }
+            let result = send_borrowed(
+                self.worker.ipc.as_ref(),
+                &mut self.worker_send_buf,
+                &message,
+                &[],
+            );
+            return match result {
+                Ok(()) => {
+                    self.note_worker_send(&message, &bookkeeping);
+                    true
+                }
+                Err(IpcError::WouldBlock) => {
+                    self.enqueue_worker_message(message, Vec::new(), bookkeeping)
+                }
+                Err(e) => {
+                    self.set_last_error(format!("send present: {e}"));
+                    false
+                }
+            };
+        }
+        let Some(file) = self.snapshots.get(&layer.snapshot).and_then(|e| e.file()) else {
+            self.set_last_error("present references non-file snapshot");
+            return false;
         };
-        let passes_fd = fd_opt.is_some();
-        let fds: Vec<BorrowedFd<'_>> = fd_opt.into_iter().collect();
-        match send_message_into(ipc.as_fd(), &message, &fds, &mut self.worker_send_buf) {
+        let message = Message::Present {
+            epoch,
+            seq,
+            layer: meta,
+        };
+        if !self.worker_outbound.is_empty() {
+            let owned = match file.try_clone() {
+                Ok(f) => OwnedFd::from(f),
+                Err(e) => {
+                    self.set_last_error(format!("present snapshot clone: {e}"));
+                    return false;
+                }
+            };
+            return self.enqueue_worker_message(message, vec![owned], SendBookkeeping::None);
+        }
+        let result = send_borrowed(
+            self.worker.ipc.as_ref(),
+            &mut self.worker_send_buf,
+            &message,
+            &[file.as_fd()],
+        );
+        match result {
             Ok(()) => {
-                self.ipc_messages = self.ipc_messages.saturating_add(1);
-                if passes_fd {
-                    self.ipc_fds_passed = self.ipc_fds_passed.saturating_add(1);
-                }
-                if let Some((offset, _alloc_len, _len)) = arena_slice {
-                    if let Some(entry) = self.snapshots.get_mut(&layer.snapshot) {
-                        entry.sent_epochs.insert(epoch);
-                    }
-                    self.worker
-                        .shadow
-                        .push_present(seq, layer.surface, offset as u64);
-                }
+                self.note_worker_send(&message, &SendBookkeeping::None);
                 true
+            }
+            Err(IpcError::WouldBlock) => {
+                let owned = match file.try_clone() {
+                    Ok(f) => OwnedFd::from(f),
+                    Err(e) => {
+                        self.set_last_error(format!("present snapshot clone: {e}"));
+                        return false;
+                    }
+                };
+                self.enqueue_worker_message(message, vec![owned], SendBookkeeping::None)
             }
             Err(e) => {
                 self.set_last_error(format!("send present: {e}"));
@@ -773,27 +961,37 @@ impl SessionState {
 
     fn send_remove(&mut self, seq: u64, surface: SurfaceKey) -> bool {
         let epoch = self.core.epoch.0;
-        let Some(ipc) = self.worker.ipc.as_ref() else {
+        if self.worker.ipc.is_none() {
             self.set_last_error("remove without worker ipc");
             return false;
+        }
+        let message = Message::Remove {
+            epoch,
+            seq,
+            surface,
+            generation: 0,
         };
-        match send_message_into(
-            ipc.as_fd(),
-            &Message::Remove {
-                epoch,
-                seq,
-                surface,
-                generation: 0,
-            },
-            &[],
+        let bookkeeping = SendBookkeeping::Remove {
+            seq,
+            surface,
+            arena: self.config.snapshot_transport == SnapshotTransport::Arena,
+        };
+        if !self.worker_outbound.is_empty() {
+            return self.enqueue_worker_message(message, Vec::new(), bookkeeping);
+        }
+        let result = send_borrowed(
+            self.worker.ipc.as_ref(),
             &mut self.worker_send_buf,
-        ) {
+            &message,
+            &[],
+        );
+        match result {
             Ok(()) => {
-                self.ipc_messages = self.ipc_messages.saturating_add(1);
-                if self.config.snapshot_transport == SnapshotTransport::Arena {
-                    self.worker.shadow.push_remove(seq, surface);
-                }
+                self.note_worker_send(&message, &bookkeeping);
                 true
+            }
+            Err(IpcError::WouldBlock) => {
+                self.enqueue_worker_message(message, Vec::new(), bookkeeping)
             }
             Err(e) => {
                 self.set_last_error(format!("send remove: {e}"));
@@ -825,37 +1023,60 @@ impl SessionState {
                 format: layer.format,
             });
         }
-        let Some(ipc) = self.worker.ipc.as_ref() else {
+        if self.worker.ipc.is_none() {
             self.set_last_error("hello without worker ipc");
             return false;
-        };
-        let fds: Vec<BorrowedFd<'_>> = layers
+        }
+        let files: Vec<&File> = layers
             .iter()
-            .filter_map(|l| {
-                self.snapshots
-                    .get(&l.snapshot)
-                    .and_then(|e| e.file())
-                    .map(|f| f.as_fd())
-            })
+            .filter_map(|l| self.snapshots.get(&l.snapshot).and_then(|e| e.file()))
             .collect();
-        if fds.len() != metas.len() {
+        if files.len() != metas.len() {
             self.set_last_error("hello snapshot resolution mismatch");
             return false;
         }
-        match send_message_into(
-            ipc.as_fd(),
-            &Message::Hello {
-                epoch: epoch.0,
-                seq,
-                layers: metas,
-            },
-            &fds,
+        let message = Message::Hello {
+            epoch: epoch.0,
+            seq,
+            layers: metas,
+        };
+        if !self.worker_outbound.is_empty() {
+            let mut owned = Vec::with_capacity(files.len());
+            for file in &files {
+                match file.try_clone() {
+                    Ok(f) => owned.push(OwnedFd::from(f)),
+                    Err(e) => {
+                        self.set_last_error(format!("hello snapshot clone: {e}"));
+                        return false;
+                    }
+                }
+            }
+            return self.enqueue_worker_message(message, owned, SendBookkeeping::None);
+        }
+        let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
+        let result = send_borrowed(
+            self.worker.ipc.as_ref(),
             &mut self.worker_send_buf,
-        ) {
+            &message,
+            &fds,
+        );
+        match result {
             Ok(()) => {
-                self.ipc_messages = self.ipc_messages.saturating_add(1);
-                self.ipc_fds_passed = self.ipc_fds_passed.saturating_add(fds.len() as u64);
+                self.note_worker_send(&message, &SendBookkeeping::None);
                 true
+            }
+            Err(IpcError::WouldBlock) => {
+                let mut owned = Vec::with_capacity(files.len());
+                for file in &files {
+                    match file.try_clone() {
+                        Ok(f) => owned.push(OwnedFd::from(f)),
+                        Err(e) => {
+                            self.set_last_error(format!("hello snapshot clone: {e}"));
+                            return false;
+                        }
+                    }
+                }
+                self.enqueue_worker_message(message, owned, SendBookkeeping::None)
             }
             Err(e) => {
                 self.set_last_error(format!("send hello: {e}"));
@@ -866,6 +1087,7 @@ impl SessionState {
 
     fn send_hello_arena(&mut self, epoch: WorkerEpoch, seq: u64, layers: &[Layer]) -> bool {
         let mut metas = Vec::with_capacity(layers.len());
+        let mut arena_bookkeeping = Vec::with_capacity(layers.len());
         for layer in layers {
             if !self.snapshots.contains_key(&layer.snapshot) {
                 self.set_last_error("hello references missing snapshot");
@@ -890,30 +1112,37 @@ impl SessionState {
                 offset: offset as u64,
                 len: len as u64,
             });
+            arena_bookkeeping.push((layer.snapshot, layer.surface, offset as u64));
         }
-        let hello_layers: Vec<(SurfaceKey, u64)> = metas
-            .iter()
-            .map(|layer| (layer.meta.surface, layer.offset))
-            .collect();
-        let Some(ipc) = self.worker.ipc.as_ref() else {
+        if self.worker.ipc.is_none() {
             self.set_last_error("hello without worker ipc");
             return false;
-        };
+        }
         let message = Message::HelloArena {
             epoch: epoch.0,
             seq,
             layers: metas,
         };
-        match send_message_into(ipc.as_fd(), &message, &[], &mut self.worker_send_buf) {
+        let bookkeeping = SendBookkeeping::HelloArena {
+            seq,
+            layers: arena_bookkeeping,
+        };
+        if !self.worker_outbound.is_empty() {
+            return self.enqueue_worker_message(message, Vec::new(), bookkeeping);
+        }
+        let result = send_borrowed(
+            self.worker.ipc.as_ref(),
+            &mut self.worker_send_buf,
+            &message,
+            &[],
+        );
+        match result {
             Ok(()) => {
-                self.ipc_messages = self.ipc_messages.saturating_add(1);
-                for layer in layers {
-                    if let Some(entry) = self.snapshots.get_mut(&layer.snapshot) {
-                        entry.sent_epochs.insert(epoch.0);
-                    }
-                }
-                self.worker.shadow.push_hello(seq, hello_layers);
+                self.note_worker_send(&message, &bookkeeping);
                 true
+            }
+            Err(IpcError::WouldBlock) => {
+                self.enqueue_worker_message(message, Vec::new(), bookkeeping)
             }
             Err(e) => {
                 self.set_last_error(format!("send hello arena: {e}"));
@@ -1105,6 +1334,7 @@ impl SessionState {
         let now = Instant::now();
         // The current epoch can no longer apply pending layer operations.
         // Older epochs remain quarantined via `retired` until reaped.
+        self.worker_outbound.clear();
         self.worker.shadow.clear();
         self.worker.worker_pid = None;
         self.worker.started_at = None;
@@ -1706,6 +1936,7 @@ impl SessionState {
         };
         let mut missing: Option<SnapshotId> = None;
         let mut ok = false;
+        let mut publish = true;
         {
             let mut views: Vec<LayerView<'_>> = Vec::with_capacity(self.core.scene.len());
             for layer in self.core.scene.values() {
@@ -1737,11 +1968,12 @@ impl SessionState {
                                     None => true,
                                 }
                             };
-                            ok = if visible {
-                                composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views, damage)
+                            if visible {
+                                ok = composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views, damage);
                             } else {
-                                true
-                            };
+                                ok = true;
+                                publish = false;
+                            }
                         } else {
                             ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
                         }
@@ -1756,11 +1988,12 @@ impl SessionState {
                                 .unwrap_or(self.core.scene.len());
                             let visible = !damage.is_empty()
                                 && !covered_by_opaque_layer(&views[higher_start..], damage);
-                            ok = if visible {
-                                composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views, damage)
+                            if visible {
+                                ok = composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views, damage);
                             } else {
-                                true
-                            };
+                                ok = true;
+                                publish = false;
+                            }
                         } else {
                             ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
                         }
@@ -1776,23 +2009,28 @@ impl SessionState {
             ));
             return false;
         }
-        let Some(frame_seq) = self.in_process_frame_seq.checked_add(1) else {
-            self.set_last_error("in-process frame sequence exhausted");
-            return false;
-        };
-        let header = OutputHeader {
-            version: OUTPUT_VERSION,
-            format: OUTPUT_FORMAT_XRGB8888,
-            width: OUTPUT_WIDTH,
-            height: OUTPUT_HEIGHT,
-            epoch: epoch.0,
-            seq: frame_seq,
-            pid: std::process::id(),
-        };
-        if let Err(e) = write_frame(&self.output_file, &header, &self.in_process_composer.buffer) {
-            self.in_process_composer.invalidate();
-            self.set_last_error(format!("in-process write_frame: {e}"));
-            return false;
+        if publish {
+            let Some(frame_seq) = self.in_process_frame_seq.checked_add(1) else {
+                self.set_last_error("in-process frame sequence exhausted");
+                return false;
+            };
+            let header = OutputHeader {
+                version: OUTPUT_VERSION,
+                format: OUTPUT_FORMAT_XRGB8888,
+                width: OUTPUT_WIDTH,
+                height: OUTPUT_HEIGHT,
+                epoch: epoch.0,
+                seq: frame_seq,
+                pid: std::process::id(),
+            };
+            if let Err(e) =
+                write_frame(&self.output_file, &header, &self.in_process_composer.buffer)
+            {
+                self.in_process_composer.invalidate();
+                self.set_last_error(format!("in-process write_frame: {e}"));
+                return false;
+            }
+            self.in_process_frame_seq = frame_seq;
         }
         match op {
             InProcessRenderOp::Hello => {
@@ -1810,7 +2048,6 @@ impl SessionState {
                 self.in_process_metas.remove(&surface);
             }
         }
-        self.in_process_frame_seq = frame_seq;
         true
     }
 
@@ -2100,6 +2337,7 @@ impl SessionState {
     }
 
     fn cleanup(&mut self) {
+        self.worker_outbound.clear();
         if let Some(mut child) = self.worker.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -2347,6 +2585,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         worker_send_buf: Vec::new(),
         worker_recv_buf: Vec::new(),
         retired_recv_buf: Vec::new(),
+        worker_outbound: VecDeque::new(),
         snapshot_bytes_copied: 0,
         snapshots_created: 0,
         output_failures: 0,
@@ -2371,6 +2610,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
 
     let loop_result: Result<(), String> = (|| {
         while !state.quitting {
+            state.drain_worker_outbound();
             let now = Instant::now();
             state.process_timers(now);
             state.update_outstanding(Instant::now());
@@ -2388,7 +2628,11 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
                 pfds.push(PollFd::new(&state.ctl_listener, PollFlags::IN));
                 targets.push(PollTarget::Control);
                 if let Some(ipc) = state.worker.ipc.as_ref() {
-                    pfds.push(PollFd::new(ipc, PollFlags::IN));
+                    let mut flags = PollFlags::IN;
+                    if !state.worker_outbound.is_empty() {
+                        flags |= PollFlags::OUT;
+                    }
+                    pfds.push(PollFd::new(ipc, flags));
                     targets.push(PollTarget::WorkerIpc);
                 }
                 for (i, retired) in state.worker.retired.iter().enumerate() {
@@ -2436,6 +2680,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
                 state.drain_retired(i);
             }
             state.drain_disconnects();
+            state.drain_worker_outbound();
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
             }
