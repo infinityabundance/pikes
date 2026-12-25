@@ -33,6 +33,7 @@ use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{PikesClientData, SessionState, XdgSurfaceRecord};
 use crate::core::input::{InputDelta, InputRect, InputResult, InputState, Modifiers};
+use crate::core::journal::{JournalEvent, SeatEventKind};
 use crate::core::{ConnectionId, Layer, SurfaceKey};
 
 /// Advertised `wl_seat` version. Version 5 covers `wl_seat.name` (v2),
@@ -216,6 +217,10 @@ impl GlobalDispatch<wl_seat::WlSeat, (), SessionState> for SessionState {
             .unwrap_or(ConnectionId(0));
         let seat = data_init.init(resource, SeatData { connection });
         state.seat_objects = state.seat_objects.saturating_add(1);
+        state.record_journal(JournalEvent::SeatLifecycle {
+            event: SeatEventKind::Bind,
+            count: state.seat_objects,
+        });
         if seat.version() >= 2 {
             seat.name(SEAT_NAME.to_string());
         }
@@ -242,6 +247,10 @@ impl Dispatch<wl_seat::WlSeat, SeatData, SessionState> for SessionState {
                     .filter(|record| record.connection == data.connection)
                     .count();
                 if count >= MAX_SEAT_OBJECTS_PER_CONNECTION {
+                    state.record_journal(JournalEvent::SeatLifecycle {
+                        event: SeatEventKind::LimitRejected,
+                        count: count.min(u32::MAX as usize) as u32,
+                    });
                     seat.post_error(
                         wl_seat::Error::MissingCapability,
                         "seat pointer object limit reached",
@@ -255,6 +264,10 @@ impl Dispatch<wl_seat::WlSeat, SeatData, SessionState> for SessionState {
                     pointer: pointer.clone(),
                     enter_serial: 0,
                 });
+                state.record_journal(JournalEvent::SeatLifecycle {
+                    event: SeatEventKind::PointerGet,
+                    count: state.pointers.len() as u32,
+                });
                 state.sync_new_pointer(&pointer, data.connection);
             }
             wl_seat::Request::GetKeyboard { id } => {
@@ -265,6 +278,10 @@ impl Dispatch<wl_seat::WlSeat, SeatData, SessionState> for SessionState {
                     .filter(|record| record.connection == data.connection)
                     .count();
                 if count >= MAX_SEAT_OBJECTS_PER_CONNECTION {
+                    state.record_journal(JournalEvent::SeatLifecycle {
+                        event: SeatEventKind::LimitRejected,
+                        count: count.min(u32::MAX as usize) as u32,
+                    });
                     seat.post_error(
                         wl_seat::Error::MissingCapability,
                         "seat keyboard object limit reached",
@@ -277,6 +294,10 @@ impl Dispatch<wl_seat::WlSeat, SeatData, SessionState> for SessionState {
                     connection: data.connection,
                     keyboard: keyboard.clone(),
                 });
+                state.record_journal(JournalEvent::SeatLifecycle {
+                    event: SeatEventKind::KeyboardGet,
+                    count: state.keyboards.len() as u32,
+                });
                 state.sync_new_keyboard(&keyboard, data.connection);
             }
             wl_seat::Request::GetTouch { id } => {
@@ -284,6 +305,10 @@ impl Dispatch<wl_seat::WlSeat, SeatData, SessionState> for SessionState {
                 // object avoids leaving an uninitialized server object, then
                 // the protocol error terminates the offending connection.
                 let _touch = data_init.init(id, ());
+                state.record_journal(JournalEvent::SeatLifecycle {
+                    event: SeatEventKind::TouchRejected,
+                    count: state.seat_objects,
+                });
                 seat.post_error(
                     wl_seat::Error::MissingCapability,
                     "wl_touch is not supported by the synthetic headless seat",
@@ -301,6 +326,10 @@ impl Dispatch<wl_seat::WlSeat, SeatData, SessionState> for SessionState {
         _data: &SeatData,
     ) {
         state.seat_objects = state.seat_objects.saturating_sub(1);
+        state.record_journal(JournalEvent::SeatLifecycle {
+            event: SeatEventKind::Release,
+            count: state.seat_objects,
+        });
     }
 }
 
@@ -317,6 +346,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, KeyboardData, SessionState> for SessionSt
         if matches!(request, wl_keyboard::Request::Release) {
             let id = keyboard.id();
             state.keyboards.retain(|record| record.id != id);
+            state.record_journal(JournalEvent::SeatLifecycle {
+                event: SeatEventKind::KeyboardRelease,
+                count: state.keyboards.len() as u32,
+            });
         }
     }
 
@@ -328,6 +361,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, KeyboardData, SessionState> for SessionSt
     ) {
         let id = resource.id();
         state.keyboards.retain(|record| record.id != id);
+        state.record_journal(JournalEvent::SeatLifecycle {
+            event: SeatEventKind::KeyboardRelease,
+            count: state.keyboards.len() as u32,
+        });
     }
 }
 
@@ -365,6 +402,10 @@ impl Dispatch<wl_pointer::WlPointer, PointerData, SessionState> for SessionState
             wl_pointer::Request::Release => {
                 let id = pointer.id();
                 state.pointers.retain(|record| record.id != id);
+                state.record_journal(JournalEvent::SeatLifecycle {
+                    event: SeatEventKind::PointerRelease,
+                    count: state.pointers.len() as u32,
+                });
             }
             _ => {}
         }
@@ -378,6 +419,10 @@ impl Dispatch<wl_pointer::WlPointer, PointerData, SessionState> for SessionState
     ) {
         let id = resource.id();
         state.pointers.retain(|record| record.id != id);
+        state.record_journal(JournalEvent::SeatLifecycle {
+            event: SeatEventKind::PointerRelease,
+            count: state.pointers.len() as u32,
+        });
     }
 }
 
@@ -491,6 +536,14 @@ impl SessionState {
 
     /// Emit protocol leave/enter/motion events for a pure input-state delta.
     pub(super) fn apply_input_delta(&mut self, delta: InputDelta) {
+        let any_change = delta.keyboard_changed() || delta.pointer_changed();
+        let focus_changed = delta.keyboard_leave.is_some()
+            || delta.keyboard_enter.is_some()
+            || delta.pointer_leave.is_some()
+            || delta.pointer_enter.is_some();
+        if any_change {
+            self.bump_state_generation();
+        }
         if let Some(old) = delta.keyboard_leave {
             let targets = self.keyboard_targets(old.connection);
             if let Some(surface) = self.live_surface(old) {
@@ -570,6 +623,30 @@ impl SessionState {
                 }
             }
         }
+        if focus_changed {
+            let mut mask = 0u8;
+            if delta.keyboard_leave.is_some() || delta.keyboard_enter.is_some() {
+                mask |= 1;
+            }
+            if delta.pointer_leave.is_some() || delta.pointer_enter.is_some() {
+                mask |= 2;
+            }
+            let keyboard_connection = self
+                .input
+                .keyboard_focus()
+                .map(|key| key.connection.0)
+                .unwrap_or(0);
+            let pointer_connection = self
+                .input
+                .pointer_focus()
+                .map(|key| key.connection.0)
+                .unwrap_or(0);
+            self.record_journal(JournalEvent::InputFocusChanged {
+                mask,
+                keyboard_connection,
+                pointer_connection,
+            });
+        }
     }
 
     pub(super) fn update_input_after_commit(
@@ -625,6 +702,7 @@ impl SessionState {
         }
         .map_err(|err| err.to_string())?;
         if result == InputResult::Applied {
+            self.bump_state_generation();
             if let Some(focus) = self.input.keyboard_focus() {
                 let time = self.now_ms();
                 let targets = self.keyboard_targets(focus.connection);
@@ -655,6 +733,7 @@ impl SessionState {
             locked,
             group,
         });
+        self.bump_state_generation();
         let Some(focus) = self.input.keyboard_focus() else {
             return InputResult::NoFocus;
         };
@@ -686,6 +765,7 @@ impl SessionState {
         }
         .map_err(|err| err.to_string())?;
         if result == InputResult::Applied {
+            self.bump_state_generation();
             if let Some(focus) = self.input.pointer_focus() {
                 let time = self.now_ms();
                 let targets = self.pointer_targets(focus.connection);

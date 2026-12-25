@@ -40,6 +40,7 @@ use common::{
 };
 use pikes::arena::{SlotAllocator, ARENA_PAGE};
 use pikes::backend::software::{compose_views_into, layer_rect, FrameComposer, LayerView};
+use pikes::core::journal::{Journal, JournalEvent, JOURNAL_CAPACITY};
 use pikes::core::{
     ConnectionId, Effect, Event, Layer, PixelFormat, SessionCore, SnapshotId, SurfaceKey,
     WorkerEpoch, WorkerPhase, OUTPUT_HEIGHT, OUTPUT_WIDTH,
@@ -2371,6 +2372,29 @@ fn run_primitive_benchmarks() {
         rect_lat.push(start.elapsed().as_nanos() as u64);
     }
     print_primitive("damage_rect_union_clip", &rect_lat, iters);
+
+    // 6. Bounded journal ring record (allocation-free fixed-slot overwrite).
+    let mut journal = Journal::new();
+    let mut journal_lat = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let start = Instant::now();
+        let seq = journal.record(
+            1,
+            i as u64,
+            JournalEvent::ClientConnected {
+                connection: (i as u64) & 0xffff,
+            },
+        );
+        std::hint::black_box(seq);
+        journal_lat.push(start.elapsed().as_nanos() as u64);
+    }
+    assert_eq!(journal.len(), iters.min(JOURNAL_CAPACITY));
+    assert_eq!(journal.total_recorded(), iters as u64);
+    assert_eq!(
+        journal.dropped(),
+        iters.saturating_sub(JOURNAL_CAPACITY) as u64
+    );
+    print_primitive("journal_ring_record", &journal_lat, iters);
 }
 
 #[test]

@@ -102,6 +102,86 @@ commands actually run and observed results. Statuses:
   seccomp 2, caps 0, `--network=none`, host display/session env unset,
   private `XDG_RUNTIME_DIR=/lab/run`.
 
+## Record: working tree (bounded structured diagnostic journal)
+
+- **Scope:** adds the pure-core bounded redacted journal (`src/core/journal.rs`,
+  exported from `src/core/mod.rs`), authority recording at real lifecycle
+  points (`src/session/mod.rs`, `src/session/wayland.rs`), nonblocking bounded
+  control-socket handling and the private `journal` snapshot command, status
+  counters (`journal_capacity/total/stored/dropped`), 5 core unit tests,
+  `tests/journal.rs` (4 real-client/integration tests), and the isolated
+  `journal_ring_record` benchmark primitive in `tests/bench.rs`. No new crate,
+  no `Cargo.toml`/`Cargo.lock` change, no public protocol/CLI API change, no
+  disk sink, and no diagnostic process/model/LLM/HTTP/network code. All
+  verification is the bounded headless software lab; no GPU/DRM/physical
+  claim.
+- **Schema and storage:** fixed record
+  `JournalRecord { seq, epoch, state_generation, kind: JournalKind, a, b, c, d }`
+  with closed enum kinds (client connect/disconnect, worker spawn schedule/
+  spawned/spawn failed/spawn refused/ready/failed/retired, epoch advanced,
+  restoration started/completed, output establish failed/invalidated, stale/
+  duplicate rejection, snapshot rejected/budget refused, commit rejected, IPC
+  rejected, outbound queue full/dropped, fault injected/released, input focus/
+  injection/rejected, seat lifecycle). Preallocated 128-record overwrite-oldest
+  ring; record path allocation-free, no I/O/clocks; `stored + dropped == total`;
+  bounded snapshot max 64 most recent records in chronological order. Redaction
+  is structural: closed code enums, bounded scalars and opaque numeric ids only
+  (no strings, pixels, keycodes/keysyms/buttons/coordinates, clipboard,
+  credentials, environment, paths, raw FDs).
+- **Control hook and nonblocking behavior:** private `ctl.sock` command
+  `journal` (extra args/unknown rejected) returns bounded ASCII `ok ... record
+  seq=... gen=... epoch=... kind=... a=... b=... c=... d=... end` with 64-record
+  and 32 KiB response caps. Control connections are nonblocking with a bounded
+  pending list (8) and 512-byte line cap; partial/stalled readers and oversized/
+  hostile lines are rejected or serviced incrementally without blocking Wayland/
+  input/presentation.
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | 4 GiB/zero swap/2 CPU/256 PID, isolation and pins verified. | `doctor-1798210659` |
+| `./lab/run fmt-fix`, `fmt` | **PASS** | Formatting applied/checked (exit 0). | `fmt-fix-1798211003`, `fmt-1798211004` |
+| `./lab/run clippy` | **PASS** | Default-feature `--all-targets -- -D warnings` exit 0. | `clippy-1798211004` |
+| `./lab/run test` | **PASS** | **98 passed + 1 ignored**: 45 lib (incl. 5 journal unit), 7 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 4 input, 21 integration, 4 `journal`; ignored `faults_extended` untouched. 35 s, peak 482,816,000 B, `oom_kill=0`. | `test-1798211009` |
+| `./lab/run faults` | **PASS** | 101/101 on copy and arena; copy FD 12→12, RSS 5,448→5,452 KiB (+4); arena FD 12→12, RSS 5,424→5,424 KiB (+0); seed `0x50696b6573210001`, 63 iterations, recoveries 101 both transports. | `faults-1798211046` |
+| `./lab/run shell -- sh -c 'cargo test --locked --offline --test authority_boundary'` | **PASS** | Authority-boundary **7/7**. | `shell-1798211048` |
+| `./lab/run bench` | **PASS (8/8)** | Release isolated primitives include `journal_ring_record`: mean 20.1 ns/op, p50 20, p99 30, iterations 100,000 (`isolated_in_process_primitive_not_end_to_end_frame_latency`). Existing five-path split numbers: direct 19.78, monolithic 44.26, copy 62.13 (+40.4%), mapped 79.64 (+79.9%), arena 51.64 (+16.7%) µs/frame; informational 5% split budget still **FAIL** (software SHM path). | `bench-1798211051` |
+| `./lab/run seam` | **PASS** | Probe 1/1; `authority_boundary` 7/7; peak 353,841,152 B, `oom_kill=0`. | `seam-1798211064` |
+| `./lab/run gl-seam` | **PASS** | GL lib oracle 1/1; `egl_probe` lib 1/1; boundary 7/7; release `accelerated_gl` 5/5; 24 s, peak 551,751,680 B, `oom_kill=0`. | `gl-seam-1798211069` |
+
+- **NOT RUN:** `faults-extended` (100k long court; journal is observational and did
+  not change recovery/snapshot/IPC state machines; separately invoked),
+  `drm-court`/`drm-smithay-seam` (guest QEMU TCG DRM experiments unaffected),
+  `oom-court` and `omarchy` (unchanged lab/GPU/Omarchy courts, not affected by
+  this increment).
+
+### What this record proves
+
+- Recording a bounded typed event is allocation-free inside the pure core and
+  cheap in isolation (20.1 ns mean / p50 20 / p99 30 ns over 100,000 release
+  iterations); the ring overwrites oldest with exact `stored + dropped == total`
+  accounting and bounded snapshot output.
+- Journal records exist for real recovery/fault/supervision paths with expected
+  closed kinds/fields: duplicate/stale completion rejection, fault injection/
+  release, worker failure/retire/epoch/spawn/ready, restoration start/complete,
+  output-establishment failure + spawn refusal, budget refusal; 16 repeated
+  idle-kill recoveries stay bounded (ring 128 stored, 64 returned, response <
+  16 KiB, authority FD 12/12 and RSS span within bound).
+- Redaction tests show client title/app-id strings, distinctive synthetic
+  keycodes/buttons/pointer coordinates and raw SHM pixel bytes never appear in
+  the snapshot; records parse under a strict closed ASCII/numeric schema.
+- A partial/stalled control reader, 10 unread journal requests, an oversized
+  line and invalid UTF-8/hostile title line do not block input dispatch or
+  presentation (both stay under the 2 s test bound) or panic the authority.
+
+### What this record does not prove
+
+- It does **not** implement or prove a diagnostic process, diagnostic IPC,
+  model proposal/action enum validation/rollback, LLM/HTTP/network behavior, a
+  disk journal sink, crash/durability of metadata, or any physical/GPU/DRM
+  presentation or R2/R3 recovery. The journal is observational metadata only;
+  verified pixel/epoch/PID oracles remain the presentation/recovery evidence.
+  No new dependency or protocol/CLI surface was added.
+
 ## Record: working tree (M2(c) guest Smithay DRM stack seam experiment: `drm-smithay-seam`)
 
 - **Scope:** feature-gated guest experiment only (`Cargo.toml` non-default

@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 pub mod input;
+pub mod journal;
 
 use std::collections::{BTreeMap, BTreeSet};
 

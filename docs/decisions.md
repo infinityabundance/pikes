@@ -1854,3 +1854,97 @@ integration or model is implemented.
   integration is authorized (must add device ownership, hotplug, session
   activation and lock routing separately); or the M1 protocol subset blocks
   observed shell/app use in a real lab client test.
+
+## D33 — Bounded redacted in-memory diagnostic journal with off-hot-path recording and private ctl snapshot hook
+
+- **Decision (extends D10/D14; observational foundation only):** add
+  `src/core/journal.rs` inside the pure core (`#![deny(unsafe_code)]`) with a
+  closed typed event enum and fixed-size records
+  `JournalRecord { seq, epoch, state_generation, kind, a, b, c, d }`. A fixed
+  `JOURNAL_CAPACITY = 128` preallocated ring stores records with an
+  overwrite-oldest policy; the record path writes one slot in place with no
+  allocation, I/O, clock, lock or unsafe code. `journal_total`,
+  `journal_dropped` and `journal_stored` satisfy `stored + dropped == total`,
+  and bounded snapshot reads return at most `MAX_SNAPSHOT_RECORDS = 64` most
+  recent retained records (`omitted`/`truncated` reported). Redaction is
+  structural: `JournalKind` variants carry only closed codes, bounded scalars
+  and opaque numeric ids (connection/epoch/sequence), never strings, pixels,
+  keycodes/keysyms/buttons/coordinates, clipboard, credentials, environment,
+  paths or raw FDs. Fault names, failure reasons, output stages, snapshot
+  rejection reasons, input command kinds/outcomes, seat event kinds, IPC
+  rejection categories and spawn refusal reasons are mapped to closed enums at
+  the recording point. Events are recorded at real authority lifecycle points
+  (`src/session/mod.rs`, `src/session/wayland.rs`): client connect/disconnect,
+  worker spawn/schedule/failure/retire/refusal, epoch advance, output
+  establish/invalidate failure, restoration start/complete with
+  detection/restore durations, stale/duplicate completion rejection, snapshot
+  rejection/budget refusal, commit rejection, IPC validation rejection,
+  outbound queue full/clear drops, fault injection/release, input focus/seat
+  lifecycle, and synthetic input kind/outcome (never keycodes/buttons/coords).
+  The private `ctl.sock` hook `journal` returns a bounded ASCII snapshot (max
+  64 records, 32 KiB response cap; extra arguments rejected); control
+  connections are now nonblocking with a bounded pending list (8), a 512-byte
+  line cap and incremental reads/writes so a slow/stalled control reader or
+  oversized/hostile line cannot stall input dispatch, Wayland dispatch or
+  presentation. Status also exposes `journal_capacity/total/stored/dropped`.
+  This increment is **in-memory only**: no disk sink is implemented.
+- **Why no disk sink / no diagnostic process / no model yet:** an in-memory
+  fixed ring is the smallest correct step and avoids blocking file I/O, writer
+  threads, paths and sensitive-data persistence on the authority paths. The
+  journal provides bounded, redacted incident metadata for a future diagnostic
+  process, but **no diagnostic process/IPC, model proposal schema/action enum
+  validation/rollback, LLM, HTTP, network or arbitrary-command interface is
+  implemented or claimed**. Known deterministic recovery remains the only
+  adaptation path; model integration stays deferred per D14 until the typed
+  proposal/validation gate exists.
+- **Alternatives:** write directly to a file in the authority loop (rejected:
+  synchronous I/O/rotation/blocking risk and disk-spread of metadata; a future
+  sink must be background/bounded and proven off the hot path); store free-form
+  strings or event text (rejected: unbounded memory and redaction risk); a
+  growable `Vec`/log (rejected: unbounded); include keycodes/buttons/coords or
+  client strings/titles/pixels (rejected: violates the diagnostic redaction
+  boundary and leak tests); add a diagnostic process/LLM/HTTP endpoint now
+  (rejected: unbounded scope and no validated proposal contract yet); leave the
+  existing blocking 500 ms ctl read/write timeouts (rejected: a slow control
+  client could delay input dispatch; nonblocking incremental service fixes it).
+- **Risk:** the ring is lossy under bursts (oldest records overwritten and
+  counted in `journal_dropped`), so a diagnostic consumer can observe only the
+  retained window; `state_generation` is an authority transition counter, not
+  a cryptographic digest; the fixed-size scalar schema must be extended
+  deliberately (closed enum change) for new diagnostics. Control pending
+  connections are bounded and trusted-local; a permanently unread response
+  holds one of at most 8 pending slots but never blocks the authority. No
+  physical/presentation or model/adaptive claim follows from journal records.
+- **Acceptance (fresh bounded-lab artifacts):** unit tests in
+  `src/core/journal.rs` (5: overwrite-oldest accounting, bounded snapshot
+  ordering/omission, per-record epoch/state generation, label uniqueness,
+  closed field layout) and `tests/journal.rs` (4: ring bounds/redaction/closed
+  snapshot shape with distinctive synthetic keycode/button/coordinates, client
+  title/app-id and pixel-pattern absence; recovery duplicate/stale/fault/epoch/
+  restoration event kinds and fields plus 16 repeated idle-kill recoveries with
+  ring overwrite and bounded response/FD/RSS; nonblocking partial/stalled ctl
+  readers, oversized/hostile lines and input+presentation timing bounds; output
+  failure + spawn refusal and snapshot budget refusal). Release isolated
+  primitive `journal_ring_record`: mean 20.1 ns/op, p50 20, p99 30
+  (`iterations=100000`, `bench-1798211051`, labeled
+  `isolated_in_process_primitive_not_end_to_end_frame_latency`). Verification:
+  `./lab/run doctor` PASS (`doctor-1798210659`); `fmt-fix`/`fmt`/`clippy` PASS
+  (`fmt-fix-1798211003`, `fmt-1798211004`, `clippy-1798211004`); `./lab/run test`
+  PASS **98 passed + 1 ignored** = 45 lib + 7 boundary + 8 bench + 1 faults +
+  8 hostile + 4 input + 21 integration + 4 journal (`test-1798211009`);
+  `./lab/run faults` PASS **101/101** copy+arena (`faults-1798211046`);
+  `authority_boundary` focused PASS **7/7** (`shell-1798211048`); `bench` PASS
+  8/8 with journal primitive above and unchanged informational split-budget
+  FAIL (`bench-1798211051`); `seam` PASS probe 1/1 +
+  boundary 7/7 (`seam-1798211064`); `gl-seam` PASS 5/5 + lib/boundary
+  (`gl-seam-1798211069`). `faults-extended`, `drm-court`,
+  `drm-smithay-seam`, `oom-court` and `omarchy` were **NOT RUN** in this batch
+  (unchanged guest/GPU/Omarchy courts not affected by the journal).
+- **Reverse if:** a diagnostic process requires durable incident history (add
+  a proven background bounded sink with off-hot-path tests and no sensitive
+  fields), a typed proposal/action schema is added (must keep the closed
+  redacted metadata boundary and authority-side validation/rollback), or
+  burst-loss/overflow becomes operationally unacceptable (raise capacity only
+  with bounded-memory evidence and keep overwrite accounting). Keep the closed
+  event enum, structural redaction, allocation-free record path, bounded
+  snapshot/response and nonblocking control service in any replacement.

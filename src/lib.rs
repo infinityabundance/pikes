@@ -2,7 +2,8 @@
 //!
 //! Modules:
 //! - [`arena`]: authority-owned snapshot arena (persistent slots and mappings).
-//! - [`core`]: pure deterministic session state and transitions (no unsafe).
+//! - [`core`]: pure deterministic session state and transitions (no unsafe),
+//!   including the bounded redacted diagnostic journal.
 //! - [`ipc`]: bounded authority/worker IPC with descriptor passing.
 //! - [`output`]: headless software output frame format.
 //! - [`backend`]: replaceable software presentation worker.

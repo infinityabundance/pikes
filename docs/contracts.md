@@ -349,16 +349,27 @@ invariant is claimed yet).
 ## 6. Control socket contract (`src/ctl.rs`, `ctl.sock`)
 
 - Private `ctl.sock` inside the private 0700 runtime directory.
-- Line commands: `status`, `arm-fault NAME|none`,
+- Line commands: `status`, `journal`, `arm-fault NAME|none`,
   `arm-output-fault STAGE[:COUNT|always]`, `release-fault`,
   `synthetic-key KEYCODE pressed|released`,
   `synthetic-modifiers DEPRESSED LATCHED LOCKED GROUP`,
   `synthetic-pointer-move X Y`,
   `synthetic-pointer-button BUTTON pressed|released`,
   `synthetic-pointer-axis AXIS VALUE`, `quit`.
-  Responses are `ok...` or `err ...`. `status` is `ok\nkey=value...end\n`.
+  Responses are `ok...` or `err ...`. `status` is `ok\nkey=value...end\n`;
+  `journal` is the bounded structured snapshot in §18.
   The `synthetic-*` commands are test-only synthetic injection hooks (no
   host input devices or `/dev/input`); see §17 for bounds and semantics.
+- **Nonblocking bounded control handling:** accepted `ctl.sock` connections
+  are set nonblocking and served incrementally from the authority event loop
+  with `poll` (bounded pending list `MAX_CONTROL_CONNECTIONS = 8`, read line
+  cap `MAX_CONTROL_LINE_BYTES = 512`, response cap
+  `MAX_CONTROL_RESPONSE_BYTES = 32 KiB`). A connection that sends a partial
+  line, a stalled reader that never drains a response, or an oversized line
+  cannot block Wayland/input dispatch or presentation; an oversized line is
+  rejected with `err control line too long` without execution and excess
+  pending connections are dropped. Responses larger than the cap become
+  `err response too large`.
 - `arm-fault` accepts only the compiled fault-name list (including
   `restore_pause`); it applies to the next spawned worker and is consumed on
   spawn. A fired one-shot worker fault consumes its name (`take_triggered_name`)
@@ -375,7 +386,8 @@ invariant is claimed yet).
   `modifiers` (`depressed:latched:locked:group`), `keys_down`,
   `pointer_buttons`, `input_serial_next`, `seat_objects`,
   `seat_keyboard_objects`, `seat_pointer_objects`, `synthetic_input_events`,
-  `synthetic_input_ignored`, `synthetic_input_rejected`.
+  `synthetic_input_ignored`, `synthetic_input_rejected`; journal counters
+  `journal_capacity`, `journal_total`, `journal_stored`, `journal_dropped`.
 - Status keys added with the correctness/performance batches:
   `output_epoch`, `output_failures`, `workers_spawned`, `spawn_refusals`,
   `restoring`, `restore_watermark`, `pending_restore_commits`, `pending_removes`,
@@ -588,15 +600,16 @@ advertised as a supported session or recovery mode.
 
 | Suite | Proves | Does not prove |
 |---|---|---|
-| `src` unit tests (40) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect`; 4 pure M1 input tests (`keyboard_focus_follows_mapping_order_and_falls_back`, `pointer_hit_test_is_topmost_bounded_and_geometry_aware`, `keys_buttons_modifiers_are_bounded_and_require_focus`, `serials_are_nonzero_and_increasing`) | Coverage-guided fuzzing, real protocol connections |
+| `src` unit tests (45) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect`; 4 pure M1 input tests (`keyboard_focus_follows_mapping_order_and_falls_back`, `pointer_hit_test_is_topmost_bounded_and_geometry_aware`, `keys_buttons_modifiers_are_bounded_and_require_focus`, `serials_are_nonzero_and_increasing`) | Coverage-guided fuzzing, real protocol connections |
 | `tests/input.rs` (4) | Executable M1 synthetic seat/input court with a real `wl_seat` v5 client: seat capabilities (pointer+keyboard, no touch), synthetic seat name, `XKB_V1` keymap memfd contents/NUL/size, `repeat_info`, keyboard enter+modifiers on mapped xdg_toplevel, synthetic key press/release/modifiers with nonzero increasing serials, duplicate/invalid injection handling, pointer enter/motion/button/axis/frame and leave-outside, focus move with leave-before-enter on a second client and fallback on toplevel destruction, client disconnect cleanup of focus and seat objects; focus/seat state and synthetic input survive a held `before_ready_pause` worker replacement with restored frame A over the same connection and frame B afterwards; synthetic injection stays bounded and reaches the original client while a `recv_pause` worker is stalled and across SIGKILL/recovery | Physical input devices, evdev/libinput, hotplug, touch, full XKB layout database, key repeat timing, cursor rendering, lock state, nested/physical presentation |
+| `tests/journal.rs` (4) | Bounded redacted journal: closed record schema and snapshot shape, ring bounds/overwrite/dropped accounting across repeated recoveries, FD/RSS stability, redaction of client title/app-id, distinctive synthetic keycodes/buttons/pointer coordinates and SHM pixels (strict ASCII numeric schema; no strings), sequence/generation ordering, recovery/duplicate/stale/fault/output/budget event kinds and fields, nonblocking `ctl.sock` behavior with partial/stalled readers and oversized/hostile lines, bounded snapshot/response size | Diagnostic process/diagnostic IPC, model proposals/action enum validation, disk sink, physical/production claims, GPU/DRM behavior |
 | `tests/authority_boundary.rs` (7, always-on) | `authority_modules_reference_no_renderer_or_drm_types` scans `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs` and `src/ctl.rs` for forbidden renderer/DRM/EGL/GBM/seat tokens; gating tests verify the exact non-default cfg gate and `src/backend` location for `accelerated_probe`, `accelerated_gl`, `drm_probe`, `drm_court`/`drm_court_worker`, `drm_smithay_seam` and `egl_probe`, plus that no other `src` file references the gated module (the seam module is excluded from the `drm_probe`/`drm_court` reference loops because it imports their guest helpers) | Full type-system isolation (token scan is a heuristic; the non-default feature gate is the compile boundary) |
 | `tests/integration.rs` (21) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap); occluded update preserves output and completion then removal reveals (copy and arena); worker recovery full-recomposes occluded scene then incremental damage (copy and arena); persistent arena snapshot reader epochs stay bounded across 24 recoveries (`reader_epoch_entries <= 2`); one-shot completion fault (`before_completion_duplicate`) does not repeat on later frames | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds, `arena_retiring_slots=0`, and bounded `reader_epoch_entries <= 2` after verified recovery | All interleavings, physical presentation, GPU fences |
 | `tests/faults_extended.rs` (1 ignored extended target; 100,000 recoveries across 7 courts when invoked via `./lab/run faults-extended`) | Deterministic contiguous shard partition, long-lived sessions, seven courts (static/continuous/multi/retired-arena/backpressure/output/mixed) with exact per-court expected counters and deltas; verified pixels/PID/epoch, callbacks/releases once and legal, bounded FD/RSS, arena slot/reader-epoch invariants, bounded outbound queue and worker stability, output-establishment refusals and retries, duration-cap INCOMPLETE receipt/non-zero exit; full run at `667438e` PASS 100,000/100,000 across shards 0–3 of 4 | All interleavings, GPU/DRM/accelerated path, physical presentation, production-SLO latency |
 | `tests/bench.rs` (8) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty, end-to-end latency from isolated primitives |
-| **Total `./lab/run test`** | **81 tests** = 36 unit + 7 authority_boundary + 8 bench + 1 faults + 8 hostile + 21 integration; plus 1 ignored extended target (`faults_extended`) skipped by the routine suite. With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
+| **Total `./lab/run test`** | **98 tests** = 45 unit + 7 authority_boundary + 8 bench + 1 faults + 8 hostile + 4 input + 21 integration + 4 journal; plus 1 ignored extended target (`faults_extended`) skipped by the routine suite. With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
 
@@ -1318,3 +1331,91 @@ advertised as a supported session or recovery mode.
   grabs/window-manager focus policy, no cursor image rendering, no lock state,
   no nested/physical presentation. Only `tests/input.rs` plus the core input
   unit tests establish this contract.
+
+## 18. Bounded structured diagnostic journal contract
+
+- **Module/purity:** `src/core/journal.rs` lives inside the pure core and
+  inherits `#![deny(unsafe_code)]`. It has no I/O, clocks, protocol handles,
+  renderer handles, file descriptors, locks or allocation on the record path.
+  The journal is observational metadata only; recording at an event point does
+  not change session state, effect order, recovery, callbacks, snapshots or
+  protocol behavior.
+- **Closed record schema:** every record is fixed size
+  `JournalRecord { seq: u64, epoch: u64, state_generation: u64,
+  kind: JournalKind, a: u64, b: u64, c: u64, d: u64 }`. `seq` starts at 1 and
+  increases per attempted record; `epoch` is the worker generation; `state_generation`
+  is the authority's non-decreasing state generation (incremented on accepted
+  core transitions and input state changes). `JournalKind` is the closed enum
+  below; `a..d` are kind-specific bounded scalars (unused fields are zero).
+  There is no string, byte blob, path, FD, pixel, keycode, keysym, button,
+  coordinate, clipboard, credential or environment field; opaque identifiers
+  are the authority's numeric connection/epoch/sequence ids. Fault names,
+  failure reasons, output stages, snapshot rejection reasons, input command
+  kinds/outcomes, seat event kinds, IPC rejection categories and spawn refusal
+  reasons are mapped to closed code enums before recording.
+- **Event kinds and field layout (`a`, `b`, `c`, `d`):**
+  - `client_connected`: connection; `client_disconnected`: connection.
+  - `worker_spawn_scheduled`: attempt, backoff_ms;
+    `worker_spawned`: attempt, fault code;
+    `worker_spawn_failed`: failure code;
+    `worker_spawn_refused`: refusal code, output_epoch;
+    `worker_ready`: epoch; `worker_failed`: failure code, detect_us;
+    `worker_retired`: failure code, killed flag (0/1).
+  - `epoch_advanced`: from epoch, to epoch.
+  - `restoration_started`: seq, watermark, layer count;
+    `restoration_completed`: seq, detect_us, recover_us.
+  - `output_establish_failed`: stage code, epoch;
+    `output_invalidated`: epoch.
+  - `stale_rejected`: seq, epoch; `duplicate_ignored`: seq.
+  - `snapshot_rejected`: rejection reason code;
+    `snapshot_budget_refused`: live bytes, budget bytes;
+    `commit_rejected`: `StateError` code.
+  - `ipc_rejected`: rejection reason code.
+  - `outbound_queue_full`: queued count;
+    `outbound_queue_dropped`: dropped count.
+  - `worker_fault_injected`: fault code; `fault_released`: 0/1.
+  - `input_focus_changed`: mask (1 keyboard, 2 pointer), keyboard focused
+    opaque connection id (0 none), pointer focused opaque connection id;
+    `input_injection`: input command kind code, outcome code;
+    `input_rejected`: input command kind code;
+    `seat_lifecycle`: seat event code, count. Keycodes, buttons, modifiers,
+    coordinates and keysyms are never recorded.
+  - `kind` labels in the control response are static `&'static str` values from
+    the closed enum, not stored data.
+- **Ring bounds and overflow:** the in-memory ring is a fixed preallocated
+  `[Option<JournalRecord>; JOURNAL_CAPACITY]` with `JOURNAL_CAPACITY = 128`.
+  Recording writes one slot in place (allocation-free) with overwrite-oldest
+  policy when full. `journal_total` counts all attempted records,
+  `journal_dropped` counts records evicted by overwrite, and
+  `journal_stored = journal_total - journal_dropped <= 128`. The fixed record
+  and fixed ring bound memory; no unbounded growth exists. The read path
+  (`Journal::snapshot(limit)`) returns at most `min(limit, 64)` most recent
+  retained records in chronological order (`MAX_SNAPSHOT_RECORDS = 64`) and
+  reports `omitted`/`truncated` plus the oldest/newest stored sequence; only
+  the bounded read path allocates.
+- **Private control hook (`journal`):** the test/control hook is the private
+  `ctl.sock` command `journal` (no arguments; extra arguments return `err
+  usage: journal`, unknown commands return `err unknown command`). It is not a
+  public protocol/CLI API. The response is ASCII and bounded: `ok`, header keys
+  `journal_capacity`, `journal_total`, `journal_dropped`, `journal_stored`,
+  `journal_omitted`, `journal_truncated`, `journal_oldest_seq`,
+  `journal_newest_seq`, `journal_returned`, at most 64 `record seq=... gen=...
+  epoch=... kind=... a=... b=... c=... d=...` lines, and `end`; responses over
+  `MAX_CONTROL_RESPONSE_BYTES = 32 KiB` are replaced with `err response too
+  large`. Status also exposes `journal_capacity`, `journal_total`,
+  `journal_stored`, `journal_dropped`.
+- **Nonblocking guarantee:** control connections are nonblocking, incrementally
+  read/written from the event loop and bounded to 8 pending connections; a
+  partial command line, stalled reader or oversized line cannot stall Wayland
+  dispatch, input injection or presentation. Tested by `tests/journal.rs`.
+- **In-memory only decision:** this increment implements no disk sink. The
+  journal is intentionally the smallest correct step: an in-memory bounded ring
+  with no file paths, no blocking writes, no writer thread and no on-disk
+  sensitive-data path. Any future sink must be background/bounded, drop rather
+  than block and be proven off the input/presentation/protocol paths. There is
+  no diagnostic process, diagnostic IPC, model proposal/action enum validation,
+  LLM, HTTP, network or arbitrary-command interface in this increment.
+- **Explicit non-claims:** the journal is observational metadata, not proof of
+  physical presentation or recovery (verified pixel/epoch/PID oracles remain
+  the evidence); it does not implement adaptive/model repair, persistence,
+  disk logging, credential/clipboard handling or a diagnostic sandbox.

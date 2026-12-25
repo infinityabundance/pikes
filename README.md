@@ -73,6 +73,25 @@ compositor yet.
   disconnect cleanup, focus/input preservation across held worker recovery,
   and bounded input dispatch while a worker is stalled or killed; the static
   keymap is validated once with `xkbcli compile-keymap` (rc=0).
+- Bounded structured diagnostic journal (`src/core/journal.rs`, contract
+  `docs/contracts.md` §18, decision D33): a closed typed event enum records
+  redacted recovery/fault/supervision lifecycle metadata (client connect/
+  disconnect opaque ids, worker spawn/schedule/failure/retire/refusal, epoch
+  transitions, output-establishment failure, restoration start/complete with
+  detection/restore durations, stale/duplicate rejection, snapshot budget/
+  rejection, IPC rejection, outbound backpressure drops, fault injection/
+  release, seat/focus lifecycle and input command kind/outcome only — never
+  keycodes/keysyms/buttons/coordinates, pixels, clipboard, credentials, env,
+  paths or raw fds) in a fixed preallocated 128-record overwrite-oldest ring
+  (record path allocation-free, bounded 64-record snapshot read, explicit
+  `journal_dropped`/`journal_total` accounting). A private `ctl.sock` test/control
+  hook `journal` returns a bounded ASCII snapshot (32 KiB response cap); control
+  connections are nonblocking/incremental with bounded pending count and line
+  length, so stalled readers or hostile/oversized lines cannot block input or
+  presentation. Release isolated `journal_ring_record` primitive measured
+  mean 20.1 ns/op (`bench-1798211051`). It is **observational metadata only,
+  in-memory only (no disk sink)**; there is still no diagnostic process/model/
+  proposal path.
 - Replaceable software worker (`pikes worker`) over bounded `SOCK_SEQPACKET` +
   `SCM_RIGHTS` IPC with reusable send/recv buffers. Client SHM is validated,
   copied into an authority-owned snapshot at commit (a sealed memfd under the
@@ -318,8 +337,11 @@ compositor yet.
 - No session-lock, idle, portals/capture/screen-sharing or Xwayland.
 - No Omarchy Quickshell/Hyprland IPC adapter (`./lab/run omarchy` reports SKIP;
   the fixture is sparse and upstream tests rely on Python/Node).
-- No diagnostic/model process (architecture invariant: none is required to
-  render, recover or shut down).
+- No diagnostic/model process and no diagnostic IPC/model proposal path
+  (architecture invariant: none is required to render, recover or shut down).
+  The bounded journal is in-memory observational metadata only; it has no disk
+  sink, no durable incident history, no LLM/HTTP/network integration and no
+  authority-validated action enum yet.
 - Against an **equivalent monolithic Wayland baseline** (real client + same
   authority/protocol/snapshot copy/composition/output, in-process presentation
   with memory snapshots), the latest release run (`bench-1798192223`, software

@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -42,6 +42,11 @@ use crate::backend::software::{
 };
 use crate::backend::worker::FAULT_NAMES;
 use crate::core::input::{InputResult, InputState};
+use crate::core::journal::{
+    failure_code, state_error_code, FaultKind, InputCommandKind, InputOutcome, IpcRejectReason,
+    Journal, JournalEvent, OutputFailureStage, SnapshotRejectReason, SpawnRefuseReason,
+    MAX_SNAPSHOT_RECORDS,
+};
 use crate::core::{
     ConnectionId, Effect, Event, FailureReason, Layer, PixelFormat, SessionCore, SnapshotId,
     SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_SURFACE_DIM,
@@ -55,6 +60,35 @@ use crate::output::{
 
 const DEFAULT_WORKER_STALL_MS: u64 = 500;
 const DEFAULT_RETIRE_GRACE_MS: u64 = 3000;
+
+/// Bounds for the nonblocking private control socket. Accepted connections are
+/// served incrementally from the event loop; a slow or stalled control reader
+/// never blocks input dispatch or presentation.
+const MAX_CONTROL_CONNECTIONS: usize = 8;
+const MAX_CONTROL_LINE_BYTES: usize = 512;
+const MAX_CONTROL_RESPONSE_BYTES: usize = 32 * 1024;
+
+struct ControlConnection {
+    stream: UnixStream,
+    read_buf: [u8; MAX_CONTROL_LINE_BYTES],
+    read_len: usize,
+    response: Vec<u8>,
+    response_offset: usize,
+    responded: bool,
+}
+
+impl ControlConnection {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            read_buf: [0u8; MAX_CONTROL_LINE_BYTES],
+            read_len: 0,
+            response: Vec::new(),
+            response_offset: 0,
+            responded: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotTransport {
@@ -567,6 +601,9 @@ pub struct SessionState {
     started: Instant,
     worker: WorkerRuntime,
     ctl_listener: UnixListener,
+    control_pending: Vec<ControlConnection>,
+    journal: Journal,
+    state_generation: u64,
     quitting: bool,
     rejected_commits: u64,
     last_worker_error: String,
@@ -597,6 +634,70 @@ impl SessionState {
         self.last_worker_error = msg.into();
     }
 
+    fn record_journal(&mut self, event: JournalEvent) {
+        let epoch = self.core.epoch.0;
+        let generation = self.state_generation;
+        self.journal.record(epoch, generation, event);
+    }
+
+    fn record_journal_at(&mut self, epoch: u64, event: JournalEvent) {
+        let generation = self.state_generation;
+        self.journal.record(epoch, generation, event);
+    }
+
+    fn bump_state_generation(&mut self) {
+        self.state_generation = self.state_generation.saturating_add(1);
+    }
+
+    fn note_input_injection(&mut self, kind: InputCommandKind, outcome: InputOutcome) {
+        self.record_journal(JournalEvent::InputInjection { kind, outcome });
+    }
+
+    fn note_input_rejected(&mut self, kind: InputCommandKind) {
+        self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+        self.record_journal(JournalEvent::InputRejected { kind });
+    }
+
+    fn journal_text(&self) -> String {
+        use std::fmt::Write as _;
+        let snapshot = self.journal.snapshot(MAX_SNAPSHOT_RECORDS);
+        let mut out = String::new();
+        let _ = writeln!(out, "ok");
+        let _ = writeln!(out, "journal_capacity={}", snapshot.capacity);
+        let _ = writeln!(out, "journal_total={}", snapshot.total);
+        let _ = writeln!(out, "journal_dropped={}", snapshot.dropped);
+        let _ = writeln!(out, "journal_stored={}", snapshot.stored);
+        let _ = writeln!(out, "journal_omitted={}", snapshot.omitted);
+        let _ = writeln!(out, "journal_truncated={}", u8::from(snapshot.truncated));
+        let _ = writeln!(
+            out,
+            "journal_oldest_seq={}",
+            snapshot.oldest_stored_seq.unwrap_or(0)
+        );
+        let _ = writeln!(
+            out,
+            "journal_newest_seq={}",
+            snapshot.newest_stored_seq.unwrap_or(0)
+        );
+        let _ = writeln!(out, "journal_returned={}", snapshot.records.len());
+        for record in &snapshot.records {
+            let _ = writeln!(
+                out,
+                "record seq={} gen={} epoch={} kind={} a={} b={} c={} d={}",
+                record.seq,
+                record.state_generation,
+                record.epoch,
+                record.kind.label(),
+                record.a,
+                record.b,
+                record.c,
+                record.d
+            );
+        }
+        let _ = writeln!(out, "end");
+        out
+    }
+
     fn dispatch_event(&mut self, event: Event, depth: u32) {
         if depth > 12 {
             self.set_last_error("event recursion bound reached");
@@ -604,6 +705,23 @@ impl SessionState {
         }
         let old_phase = self.core.phase;
         let old_epoch = self.core.epoch;
+        let old_stale = self.core.stale_rejected;
+        let old_duplicates = self.core.duplicates_ignored;
+        let completion = match &event {
+            Event::WorkerPresented { epoch, seq } => Some((*seq, epoch.0)),
+            Event::WorkerReady { epoch } => Some((0, epoch.0)),
+            Event::WorkerFailed { epoch, .. } => Some((0, epoch.0)),
+            _ => None,
+        };
+        let client_event = match &event {
+            Event::AcceptConnection { connection } => Some(Ok(connection.0)),
+            Event::DisconnectConnection { connection } => Some(Err(connection.0)),
+            _ => None,
+        };
+        let ready_epoch = match &event {
+            Event::WorkerReady { epoch } => Some(epoch.0),
+            _ => None,
+        };
         let effects = match self.core.reduce(event) {
             Ok(effects) => effects,
             Err(err) => {
@@ -611,21 +729,55 @@ impl SessionState {
                 return;
             }
         };
+        self.bump_state_generation();
         if self.core.epoch != old_epoch {
             self.reader_epochs_dirty = true;
+            self.record_journal(JournalEvent::EpochAdvanced {
+                from: old_epoch.0,
+                to: self.core.epoch.0,
+            });
+        }
+        if self.core.stale_rejected > old_stale {
+            let (seq, epoch) = completion.unwrap_or((0, old_epoch.0));
+            self.record_journal(JournalEvent::StaleRejected { seq, epoch });
+        }
+        if self.core.duplicates_ignored > old_duplicates {
+            let (seq, _) = completion.unwrap_or((0, old_epoch.0));
+            self.record_journal(JournalEvent::DuplicateIgnored { seq });
+        }
+        match client_event {
+            Some(Ok(connection)) => {
+                self.record_journal(JournalEvent::ClientConnected { connection });
+            }
+            Some(Err(connection)) => {
+                self.record_journal(JournalEvent::ClientDisconnected { connection });
+            }
+            None => {}
+        }
+        if let Some(epoch) = ready_epoch {
+            if epoch == old_epoch.0 && self.core.epoch == old_epoch {
+                self.record_journal(JournalEvent::WorkerReady { epoch });
+            }
         }
         let now = Instant::now();
         if old_phase != WorkerPhase::Running && self.core.phase == WorkerPhase::Running {
+            let mut recover_us = self.last_recover_us;
             if self.recovering_from_failure {
-                self.last_recover_us = self
+                recover_us = self
                     .detect_at
                     .map(|d| now.saturating_duration_since(d).as_micros() as u64)
                     .unwrap_or(0);
+                self.last_recover_us = recover_us;
             }
             self.recovering_from_failure = false;
             self.detect_at = None;
             self.worker.outstanding_since = None;
             self.worker.last_progress = now;
+            self.record_journal(JournalEvent::RestorationCompleted {
+                seq: self.core.presented_seq,
+                detect_us: self.last_detect_us,
+                recover_us,
+            });
         }
         self.apply_effects(effects, depth);
     }
@@ -663,6 +815,13 @@ impl SessionState {
                     self.release_snapshot(id);
                 }
                 Effect::SendHello { epoch, seq, layers } => {
+                    if epoch == self.core.epoch {
+                        self.record_journal(JournalEvent::RestorationStarted {
+                            seq,
+                            watermark: self.core.restore_watermark().unwrap_or(0),
+                            layers: layers.len() as u64,
+                        });
+                    }
                     if self.config.in_process_presenter {
                         if epoch == self.core.epoch {
                             if self.render_scene_in_process(epoch, InProcessRenderOp::Hello) {
@@ -680,12 +839,22 @@ impl SessionState {
                 }
                 Effect::SpawnWorker {
                     epoch,
-                    attempt: _,
+                    attempt,
                     backoff_ms,
                 } => {
+                    self.record_journal(JournalEvent::WorkerSpawnScheduled {
+                        attempt,
+                        backoff_ms,
+                    });
                     if backoff_ms == 0 {
                         if let Err(msg) = self.spawn_worker(epoch) {
                             self.set_last_error(msg);
+                            self.record_journal_at(
+                                epoch.0,
+                                JournalEvent::WorkerSpawnFailed {
+                                    reason: failure_code(FailureReason::SpawnFailed),
+                                },
+                            );
                             deferred.push((epoch, FailureReason::SpawnFailed));
                         }
                     } else {
@@ -708,7 +877,19 @@ impl SessionState {
                         // new epoch.
                         self.output_epoch = 0;
                         self.output_failures = self.output_failures.saturating_add(1);
+                        self.record_journal_at(
+                            epoch.0,
+                            JournalEvent::OutputEstablishFailed {
+                                stage: OutputFailureStage::DirectInvalidate,
+                                epoch: epoch.0,
+                            },
+                        );
                         self.set_last_error(format!("output establish failed: {e}"));
+                    } else {
+                        self.record_journal_at(
+                            epoch.0,
+                            JournalEvent::OutputInvalidated { epoch: epoch.0 },
+                        );
                     }
                 }
             }
@@ -897,8 +1078,10 @@ impl SessionState {
     /// queued epoch unreferenced, so mark reader-epoch metadata for pruning.
     fn clear_worker_outbound(&mut self) {
         if !self.worker_outbound.is_empty() {
+            let dropped = self.worker_outbound.len() as u64;
             self.worker_outbound.clear();
             self.reader_epochs_dirty = true;
+            self.record_journal(JournalEvent::OutboundQueueDropped { count: dropped });
         }
     }
 
@@ -913,6 +1096,9 @@ impl SessionState {
             return false;
         }
         if self.worker_outbound.len() >= MAX_OUTBOUND_WORKER_MESSAGES {
+            self.record_journal(JournalEvent::OutboundQueueFull {
+                queued: self.worker_outbound.len() as u64,
+            });
             self.set_last_error("worker outbound queue capacity exhausted");
             return false;
         }
@@ -1288,14 +1474,37 @@ impl SessionState {
     fn rotate_epoch_output(&mut self, epoch: u64) -> Result<(), String> {
         let new_path = epoch_output_path(&self.runtime_dir, epoch);
         if self.take_output_fault(OutputFaultStage::Create) {
+            self.record_journal_at(
+                epoch,
+                JournalEvent::OutputEstablishFailed {
+                    stage: OutputFailureStage::CreateFault,
+                    epoch,
+                },
+            );
             return Err(format!("injected output create failure for epoch {epoch}"));
         }
         let file = match create_output_file(&new_path, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
             Ok(file) => file,
-            Err(e) => return Err(format!("create epoch output: {e}")),
+            Err(e) => {
+                self.record_journal_at(
+                    epoch,
+                    JournalEvent::OutputEstablishFailed {
+                        stage: OutputFailureStage::CreateIo,
+                        epoch,
+                    },
+                );
+                return Err(format!("create epoch output: {e}"));
+            }
         };
         if self.take_output_fault(OutputFaultStage::Invalidate) {
             let _ = fs::remove_file(&new_path);
+            self.record_journal_at(
+                epoch,
+                JournalEvent::OutputEstablishFailed {
+                    stage: OutputFailureStage::InvalidateFault,
+                    epoch,
+                },
+            );
             return Err(format!(
                 "injected output invalidate failure for epoch {epoch}"
             ));
@@ -1303,11 +1512,25 @@ impl SessionState {
         if let Err(e) = invalidate_output(&file, epoch, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
             drop(file);
             let _ = fs::remove_file(&new_path);
+            self.record_journal_at(
+                epoch,
+                JournalEvent::OutputEstablishFailed {
+                    stage: OutputFailureStage::InvalidateIo,
+                    epoch,
+                },
+            );
             return Err(format!("invalidate epoch output: {e}"));
         }
         if self.take_output_fault(OutputFaultStage::Publish) {
             drop(file);
             let _ = fs::remove_file(&new_path);
+            self.record_journal_at(
+                epoch,
+                JournalEvent::OutputEstablishFailed {
+                    stage: OutputFailureStage::PublishFault,
+                    epoch,
+                },
+            );
             return Err(format!("injected output publish failure for epoch {epoch}"));
         }
         if let Err(e) =
@@ -1315,6 +1538,13 @@ impl SessionState {
         {
             drop(file);
             let _ = fs::remove_file(&new_path);
+            self.record_journal_at(
+                epoch,
+                JournalEvent::OutputEstablishFailed {
+                    stage: OutputFailureStage::PublishIo,
+                    epoch,
+                },
+            );
             return Err(e);
         }
         let old_path = std::mem::replace(&mut self.epoch_output_path, new_path);
@@ -1334,6 +1564,13 @@ impl SessionState {
             || self.epoch_output_path != epoch_output_path(&self.runtime_dir, epoch.0)
         {
             self.spawn_refusals = self.spawn_refusals.saturating_add(1);
+            self.record_journal_at(
+                epoch.0,
+                JournalEvent::WorkerSpawnRefused {
+                    reason: SpawnRefuseReason::NoOutput,
+                    output_epoch: self.output_epoch,
+                },
+            );
             let msg = format!(
                 "refusing to spawn worker epoch {}: no output established for that epoch (output_epoch={})",
                 epoch.0, self.output_epoch
@@ -1342,6 +1579,13 @@ impl SessionState {
             return Err(msg);
         }
         if self.worker.ipc.is_some() || self.worker.child.is_some() {
+            self.record_journal_at(
+                epoch.0,
+                JournalEvent::WorkerSpawnRefused {
+                    reason: SpawnRefuseReason::AlreadyAttached,
+                    output_epoch: self.output_epoch,
+                },
+            );
             self.set_last_error("refusing to spawn while a worker is attached");
             return Err("worker already attached".to_string());
         }
@@ -1386,6 +1630,7 @@ impl SessionState {
             .pending_fault
             .take()
             .or_else(|| self.config.worker_fault.clone());
+        let injected_fault = fault.as_deref().map(fault_kind);
         self.worker.fault_counter = self.worker.fault_counter.saturating_add(1);
         let marker = fault.as_ref().map(|_| {
             self.runtime_dir.join(format!(
@@ -1440,6 +1685,16 @@ impl SessionState {
         self.worker.outstanding_since = None;
         self.worker.last_progress = now;
         self.workers_spawned = self.workers_spawned.saturating_add(1);
+        if let Some(kind) = injected_fault {
+            self.record_journal_at(epoch.0, JournalEvent::WorkerFaultInjected { fault: kind });
+        }
+        self.record_journal_at(
+            epoch.0,
+            JournalEvent::WorkerSpawned {
+                attempt: self.core.consecutive_failures,
+                fault: injected_fault.unwrap_or(FaultKind::None),
+            },
+        );
         Ok(())
     }
 
@@ -1453,6 +1708,7 @@ impl SessionState {
         self.worker.worker_pid = None;
         self.worker.started_at = None;
         self.worker.current_fault_marker = None;
+        let code = failure_code(reason);
         match (self.worker.child.take(), self.worker.ipc.take()) {
             (Some(mut child), Some(ipc)) => {
                 let alive = matches!(child.try_wait(), Ok(None));
@@ -1467,17 +1723,35 @@ impl SessionState {
                         deadline,
                         epoch: self.core.epoch.0,
                     });
+                    self.record_journal(JournalEvent::WorkerRetired {
+                        reason: code,
+                        killed: false,
+                    });
                 } else {
                     let _ = child.kill();
                     let _ = child.wait();
                     drop(ipc);
+                    self.record_journal(JournalEvent::WorkerRetired {
+                        reason: code,
+                        killed: true,
+                    });
                 }
             }
             (Some(mut child), None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                self.record_journal(JournalEvent::WorkerRetired {
+                    reason: code,
+                    killed: true,
+                });
             }
-            (None, Some(ipc)) => drop(ipc),
+            (None, Some(ipc)) => {
+                drop(ipc);
+                self.record_journal(JournalEvent::WorkerRetired {
+                    reason: code,
+                    killed: false,
+                });
+            }
             (None, None) => {}
         }
     }
@@ -1489,6 +1763,13 @@ impl SessionState {
         let now = Instant::now();
         let base = self.worker.outstanding_since.unwrap_or(now);
         self.last_detect_us = now.saturating_duration_since(base).as_micros() as u64;
+        self.record_journal_at(
+            epoch.0,
+            JournalEvent::WorkerFailed {
+                reason: failure_code(reason),
+                detect_us: self.last_detect_us,
+            },
+        );
         self.detect_at = Some(now);
         self.recovering_from_failure = true;
         self.worker.pending_spawn = None;
@@ -1552,6 +1833,9 @@ impl SessionState {
             }
             _ => {
                 drop(fds);
+                self.record_journal(JournalEvent::IpcRejected {
+                    reason: IpcRejectReason::UnexpectedAuthorityMessage,
+                });
                 self.set_last_error("worker sent authority-only message");
                 self.handle_worker_failure(epoch, FailureReason::Protocol, 0);
                 true
@@ -1576,6 +1860,9 @@ impl SessionState {
                     return;
                 }
                 Err(IpcError::Protocol(reason)) => {
+                    self.record_journal(JournalEvent::IpcRejected {
+                        reason: IpcRejectReason::Protocol,
+                    });
                     self.set_last_error(format!("worker ipc protocol: {reason}"));
                     self.handle_worker_failure(self.core.epoch, FailureReason::Protocol, 0);
                     return;
@@ -1603,6 +1890,8 @@ impl SessionState {
                         if let Message::Presented { epoch, seq, .. } = msg {
                             // Old epochs are rejected by the core with no
                             // effects; this exercises stale-completion safety.
+                            let old_stale = self.core.stale_rejected;
+                            let old_duplicates = self.core.duplicates_ignored;
                             let _ = self
                                 .core
                                 .reduce(Event::WorkerPresented {
@@ -1614,6 +1903,11 @@ impl SessionState {
                                     // a bug; never execute it.
                                     debug_assert!(effects.is_empty());
                                 });
+                            if self.core.stale_rejected > old_stale {
+                                self.record_journal(JournalEvent::StaleRejected { seq, epoch });
+                            } else if self.core.duplicates_ignored > old_duplicates {
+                                self.record_journal(JournalEvent::DuplicateIgnored { seq });
+                            }
                         }
                     }
                     Ok(None) => break,
@@ -1783,6 +2077,7 @@ impl SessionState {
                         let effects_result = self.core.reduce(Event::Commit { layer });
                         match effects_result {
                             Ok(effects) => {
+                                self.bump_state_generation();
                                 let has_committed = effects
                                     .iter()
                                     .any(|e| matches!(e, Effect::Committed { .. }));
@@ -1811,6 +2106,9 @@ impl SessionState {
                             }
                             Err(err) => {
                                 self.rejected_commits = self.rejected_commits.saturating_add(1);
+                                self.record_journal(JournalEvent::CommitRejected {
+                                    reason: state_error_code(&err),
+                                });
                                 self.set_last_error(format!("commit rejected: {err:?}"));
                                 self.complete_callbacks_now(callbacks);
                                 self.release_snapshot(snapshot_id);
@@ -1819,6 +2117,16 @@ impl SessionState {
                     }
                     Err(reason) => {
                         self.rejected_commits = self.rejected_commits.saturating_add(1);
+                        if reason == "aggregate snapshot budget exceeded" {
+                            self.record_journal(JournalEvent::SnapshotBudgetRefused {
+                                live_bytes,
+                                budget_bytes: budget,
+                            });
+                        } else {
+                            self.record_journal(JournalEvent::SnapshotRejected {
+                                reason: snapshot_reject_reason(&reason),
+                            });
+                        }
                         self.set_last_error(format!("snapshot rejected: {reason}"));
                         self.complete_callbacks_now(callbacks);
                     }
@@ -2234,6 +2542,12 @@ impl SessionState {
                     let epoch = WorkerEpoch(epoch);
                     if let Err(msg) = self.spawn_worker(epoch) {
                         self.set_last_error(msg);
+                        self.record_journal_at(
+                            epoch.0,
+                            JournalEvent::WorkerSpawnFailed {
+                                reason: failure_code(FailureReason::SpawnFailed),
+                            },
+                        );
                         self.handle_worker_failure(epoch, FailureReason::SpawnFailed, 0);
                     }
                 }
@@ -2274,30 +2588,21 @@ impl SessionState {
         self.flush_arena_retire();
     }
 
+    /// Accept pending control connections without blocking; commands are read
+    /// and answered incrementally by `service_control` from the event loop.
     fn handle_control(&mut self) {
         loop {
             match self.ctl_listener.accept() {
-                Ok((mut stream, _addr)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                    let mut buf = [0u8; 512];
-                    let mut used = 0usize;
-                    loop {
-                        match stream.read(&mut buf[used..]) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                used += n;
-                                if buf[..used].contains(&b'\n') || used == buf.len() {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
+                Ok((stream, _addr)) => {
+                    if let Err(e) = stream.set_nonblocking(true) {
+                        self.set_last_error(format!("ctl nonblocking: {e}"));
+                        continue;
                     }
-                    let command = String::from_utf8_lossy(&buf[..used]);
-                    let response = self.execute_control(command.trim());
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.flush();
+                    if self.control_pending.len() >= MAX_CONTROL_CONNECTIONS {
+                        // Bounded queue: drop excess connections; they see EOF.
+                        continue;
+                    }
+                    self.control_pending.push(ControlConnection::new(stream));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => {
@@ -2306,6 +2611,94 @@ impl SessionState {
                 }
             }
         }
+        self.service_control();
+    }
+
+    /// Incrementally read one bounded command line per control connection and
+    /// write its bounded response. Nonblocking reads/writes and the bounded
+    /// pending list guarantee a slow/stalled reader cannot stall the authority
+    /// input, presentation or protocol paths.
+    fn service_control(&mut self) {
+        if self.control_pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.control_pending);
+        let mut keep = Vec::with_capacity(pending.len());
+        for mut conn in pending {
+            let mut done = false;
+            if !conn.responded {
+                let mut command: Option<String> = None;
+                let mut too_long = false;
+                loop {
+                    match conn.stream.read(&mut conn.read_buf[conn.read_len..]) {
+                        Ok(0) => {
+                            if conn.read_len > 0 {
+                                let text = String::from_utf8_lossy(&conn.read_buf[..conn.read_len]);
+                                command = Some(text.trim().to_string());
+                            } else {
+                                done = true;
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            conn.read_len += n;
+                            let has_newline = conn.read_buf[..conn.read_len].contains(&b'\n');
+                            if has_newline || conn.read_len == conn.read_buf.len() {
+                                if has_newline {
+                                    let text =
+                                        String::from_utf8_lossy(&conn.read_buf[..conn.read_len]);
+                                    command = Some(text.trim().to_string());
+                                } else {
+                                    too_long = true;
+                                }
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+                if too_long {
+                    conn.response = b"err control line too long\n".to_vec();
+                    conn.responded = true;
+                } else if let Some(command) = command {
+                    let response = self.execute_control(&command);
+                    conn.response = if response.len() > MAX_CONTROL_RESPONSE_BYTES {
+                        b"err response too large\n".to_vec()
+                    } else {
+                        response.into_bytes()
+                    };
+                    conn.responded = true;
+                }
+            }
+            if !done && conn.responded {
+                loop {
+                    if conn.response_offset >= conn.response.len() {
+                        done = true;
+                        break;
+                    }
+                    match conn.stream.write(&conn.response[conn.response_offset..]) {
+                        Ok(0) => {
+                            done = true;
+                            break;
+                        }
+                        Ok(n) => conn.response_offset += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !done {
+                keep.push(conn);
+            }
+        }
+        self.control_pending = keep;
     }
 
     fn status_text(&self) -> String {
@@ -2503,6 +2896,13 @@ impl SessionState {
             "synthetic_input_rejected={}\n",
             self.synthetic_input_rejected
         ));
+        out.push_str(&format!("journal_capacity={}\n", self.journal.capacity()));
+        out.push_str(&format!(
+            "journal_total={}\n",
+            self.journal.total_recorded()
+        ));
+        out.push_str(&format!("journal_stored={}\n", self.journal.len()));
+        out.push_str(&format!("journal_dropped={}\n", self.journal.dropped()));
         out
     }
 
@@ -2510,6 +2910,12 @@ impl SessionState {
         let mut parts = command.split_whitespace();
         match parts.next() {
             Some("status") => format!("ok\n{}end\n", self.status_text()),
+            Some("journal") => {
+                if parts.next().is_some() {
+                    return "err usage: journal\n".to_string();
+                }
+                self.journal_text()
+            }
             Some("arm-fault") => {
                 let name = parts.next().unwrap_or("");
                 if name.is_empty() || name == "none" {
@@ -2541,22 +2947,23 @@ impl SessionState {
                     _ => None,
                 };
                 let (Some(key), Some(pressed), None) = (key, pressed, parts.next()) else {
-                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    self.note_input_rejected(InputCommandKind::Key);
                     return "err usage: synthetic-key KEYCODE pressed|released\n".to_string();
                 };
                 match self.synthetic_key(key, pressed) {
                     Ok(InputResult::Applied) => {
                         self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                        self.note_input_injection(InputCommandKind::Key, InputOutcome::Applied);
                         "ok synthetic-key applied\n".to_string()
                     }
                     Ok(result) => {
                         self.synthetic_input_ignored =
                             self.synthetic_input_ignored.saturating_add(1);
+                        self.note_input_injection(InputCommandKind::Key, input_outcome(result));
                         format!("ok synthetic-key {}\n", input_result_label(result))
                     }
                     Err(err) => {
-                        self.synthetic_input_rejected =
-                            self.synthetic_input_rejected.saturating_add(1);
+                        self.note_input_rejected(InputCommandKind::Key);
                         format!("err {err}\n")
                     }
                 }
@@ -2566,16 +2973,18 @@ impl SessionState {
                     .map(|_| parts.next().and_then(|value| value.parse::<u32>().ok()))
                     .collect();
                 let Some(values) = values else {
-                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    self.note_input_rejected(InputCommandKind::Modifiers);
                     return "err usage: synthetic-modifiers DEPRESSED LATCHED LOCKED GROUP\n"
                         .to_string();
                 };
                 let result = self.synthetic_modifiers(values[0], values[1], values[2], values[3]);
                 if result == InputResult::Applied {
                     self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                    self.note_input_injection(InputCommandKind::Modifiers, InputOutcome::Applied);
                     "ok synthetic-modifiers applied\n".to_string()
                 } else {
                     self.synthetic_input_ignored = self.synthetic_input_ignored.saturating_add(1);
+                    self.note_input_injection(InputCommandKind::Modifiers, input_outcome(result));
                     format!("ok synthetic-modifiers {}\n", input_result_label(result))
                 }
             }
@@ -2583,17 +2992,20 @@ impl SessionState {
                 let x = parts.next().and_then(|value| value.parse::<i32>().ok());
                 let y = parts.next().and_then(|value| value.parse::<i32>().ok());
                 let (Some(x), Some(y), None) = (x, y, parts.next()) else {
-                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    self.note_input_rejected(InputCommandKind::PointerMove);
                     return "err usage: synthetic-pointer-move X Y\n".to_string();
                 };
                 match self.synthetic_pointer_move(x, y) {
                     Ok(()) => {
                         self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                        self.note_input_injection(
+                            InputCommandKind::PointerMove,
+                            InputOutcome::Applied,
+                        );
                         "ok synthetic-pointer-move applied\n".to_string()
                     }
                     Err(err) => {
-                        self.synthetic_input_rejected =
-                            self.synthetic_input_rejected.saturating_add(1);
+                        self.note_input_rejected(InputCommandKind::PointerMove);
                         format!("err {err}\n")
                     }
                 }
@@ -2606,26 +3018,33 @@ impl SessionState {
                     _ => None,
                 };
                 let (Some(button), Some(pressed), None) = (button, pressed, parts.next()) else {
-                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    self.note_input_rejected(InputCommandKind::PointerButton);
                     return "err usage: synthetic-pointer-button BUTTON pressed|released\n"
                         .to_string();
                 };
                 match self.synthetic_pointer_button(button, pressed) {
                     Ok(InputResult::Applied) => {
                         self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                        self.note_input_injection(
+                            InputCommandKind::PointerButton,
+                            InputOutcome::Applied,
+                        );
                         "ok synthetic-pointer-button applied\n".to_string()
                     }
                     Ok(result) => {
                         self.synthetic_input_ignored =
                             self.synthetic_input_ignored.saturating_add(1);
+                        self.note_input_injection(
+                            InputCommandKind::PointerButton,
+                            input_outcome(result),
+                        );
                         format!(
                             "ok synthetic-pointer-button {}\n",
                             input_result_label(result)
                         )
                     }
                     Err(err) => {
-                        self.synthetic_input_rejected =
-                            self.synthetic_input_rejected.saturating_add(1);
+                        self.note_input_rejected(InputCommandKind::PointerButton);
                         format!("err {err}\n")
                     }
                 }
@@ -2634,37 +3053,57 @@ impl SessionState {
                 let axis = parts.next().and_then(|value| value.parse::<u32>().ok());
                 let value = parts.next().and_then(|value| value.parse::<f64>().ok());
                 let (Some(axis), Some(value), None) = (axis, value, parts.next()) else {
-                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    self.note_input_rejected(InputCommandKind::PointerAxis);
                     return "err usage: synthetic-pointer-axis AXIS VALUE\n".to_string();
                 };
                 match self.synthetic_pointer_axis(axis, value) {
                     Ok(InputResult::Applied) => {
                         self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                        self.note_input_injection(
+                            InputCommandKind::PointerAxis,
+                            InputOutcome::Applied,
+                        );
                         "ok synthetic-pointer-axis applied\n".to_string()
                     }
                     Ok(result) => {
                         self.synthetic_input_ignored =
                             self.synthetic_input_ignored.saturating_add(1);
+                        self.note_input_injection(
+                            InputCommandKind::PointerAxis,
+                            input_outcome(result),
+                        );
                         format!("ok synthetic-pointer-axis {}\n", input_result_label(result))
                     }
                     Err(err) => {
-                        self.synthetic_input_rejected =
-                            self.synthetic_input_rejected.saturating_add(1);
+                        self.note_input_rejected(InputCommandKind::PointerAxis);
                         format!("err {err}\n")
                     }
                 }
             }
-            Some("release-fault") => match &self.worker.current_fault_marker {
-                Some(marker) => {
-                    let mut release = marker.as_os_str().to_os_string();
-                    release.push(".release");
-                    match fs::write(PathBuf::from(release), b"go\n") {
-                        Ok(()) => "ok released\n".to_string(),
-                        Err(e) => format!("err {e}\n"),
+            Some("release-fault") => {
+                let result = match &self.worker.current_fault_marker {
+                    Some(marker) => {
+                        let mut release = marker.as_os_str().to_os_string();
+                        release.push(".release");
+                        Some(fs::write(PathBuf::from(release), b"go\n"))
+                    }
+                    None => None,
+                };
+                match result {
+                    Some(Ok(())) => {
+                        self.record_journal(JournalEvent::FaultReleased { released: true });
+                        "ok released\n".to_string()
+                    }
+                    Some(Err(e)) => {
+                        self.record_journal(JournalEvent::FaultReleased { released: false });
+                        format!("err {e}\n")
+                    }
+                    None => {
+                        self.record_journal(JournalEvent::FaultReleased { released: false });
+                        "err no fault marker\n".to_string()
                     }
                 }
-                None => "err no fault marker\n".to_string(),
-            },
+            }
             Some("quit") => {
                 self.quitting = true;
                 "ok bye\n".to_string()
@@ -2773,6 +3212,60 @@ fn input_result_label(result: InputResult) -> &'static str {
         InputResult::Duplicate => "duplicate",
         InputResult::Limit => "limit",
         InputResult::Ignored => "ignored",
+    }
+}
+
+fn input_outcome(result: InputResult) -> InputOutcome {
+    match result {
+        InputResult::Applied => InputOutcome::Applied,
+        InputResult::NoFocus => InputOutcome::NoFocus,
+        InputResult::Duplicate => InputOutcome::Duplicate,
+        InputResult::Limit => InputOutcome::Limit,
+        InputResult::Ignored => InputOutcome::Ignored,
+    }
+}
+
+fn fault_kind(name: &str) -> FaultKind {
+    match name {
+        "exit_start" => FaultKind::ExitStart,
+        "before_ready_pause" => FaultKind::BeforeReadyPause,
+        "recv_pause" => FaultKind::RecvPause,
+        "after_import_pause" => FaultKind::AfterImportPause,
+        "before_completion_pause" => FaultKind::BeforeCompletionPause,
+        "restore_pause" => FaultKind::RestorePause,
+        "after_completion_pause" => FaultKind::AfterCompletionPause,
+        "before_completion_duplicate" => FaultKind::DuplicateCompletion,
+        "before_completion_stale_epoch" => FaultKind::StaleEpoch,
+        "before_completion_stale_seq" => FaultKind::StaleSeq,
+        "before_completion_stale_exit" => FaultKind::StaleExit,
+        _ => FaultKind::Unknown,
+    }
+}
+
+fn snapshot_reject_reason(reason: &str) -> SnapshotRejectReason {
+    match reason {
+        "unsupported format" => SnapshotRejectReason::UnsupportedFormat,
+        "nonpositive dimension" | "dimension over limit" => SnapshotRejectReason::InvalidGeometry,
+        "row overflow" | "negative stride" | "stride smaller than row" => {
+            SnapshotRejectReason::Stride
+        }
+        "negative offset" | "size overflow" | "offset overflow" | "buffer exceeds pool" => {
+            SnapshotRejectReason::Bounds
+        }
+        "snapshot overflow" | "snapshot over limit" => SnapshotRejectReason::OverLimit,
+        "snapshot arena missing" => SnapshotRejectReason::ArenaMissing,
+        "snapshot arena exhausted" => SnapshotRejectReason::ArenaExhausted,
+        "snapshot memfd"
+        | "snapshot truncate"
+        | "snapshot write"
+        | "snapshot seal"
+        | "snapshot mmap failed"
+        | "snapshot munmap failed"
+        | "snapshot memfd failed"
+        | "snapshot truncate failed"
+        | "snapshot seal failed" => SnapshotRejectReason::OutputIo,
+        other if other.starts_with("shm access:") => SnapshotRejectReason::ShmAccess,
+        _ => SnapshotRejectReason::Other,
     }
 }
 
@@ -2957,6 +3450,9 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         started: now,
         worker: WorkerRuntime::new(now),
         ctl_listener,
+        control_pending: Vec::new(),
+        journal: Journal::new(),
+        state_generation: 0,
         quitting: false,
         rejected_commits: 0,
         last_worker_error: String::new(),
@@ -2984,6 +3480,12 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         state.start_in_process_presenter();
     } else if let Err(msg) = state.spawn_worker(initial_epoch) {
         state.set_last_error(msg);
+        state.record_journal_at(
+            initial_epoch.0,
+            JournalEvent::WorkerSpawnFailed {
+                reason: failure_code(FailureReason::SpawnFailed),
+            },
+        );
         state.handle_worker_failure(initial_epoch, FailureReason::SpawnFailed, 0);
     }
 
@@ -3012,6 +3514,15 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
                 targets.push(PollTarget::WaylandAccept);
                 pfds.push(PollFd::new(&state.ctl_listener, PollFlags::IN));
                 targets.push(PollTarget::Control);
+                for conn in &state.control_pending {
+                    let flags = if conn.responded {
+                        PollFlags::OUT
+                    } else {
+                        PollFlags::IN
+                    };
+                    pfds.push(PollFd::new(&conn.stream, flags));
+                    targets.push(PollTarget::ControlPending);
+                }
                 if let Some(ipc) = state.worker.ipc.as_ref() {
                     let mut flags = PollFlags::IN;
                     if !state.worker_outbound.is_empty() {
@@ -3037,7 +3548,9 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
 
             let mut retired_index: Option<usize> = None;
             for (target, revents) in targets.into_iter().zip(revents) {
-                if !revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                if !revents
+                    .intersects(PollFlags::IN | PollFlags::OUT | PollFlags::HUP | PollFlags::ERR)
+                {
                     continue;
                 }
                 match target {
@@ -3051,6 +3564,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
                     PollTarget::Control => {
                         state.handle_control();
                     }
+                    PollTarget::ControlPending => {}
                     PollTarget::WorkerIpc => {
                         state.drain_current_worker();
                     }
@@ -3066,6 +3580,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
             }
             state.drain_disconnects();
             state.drain_worker_outbound();
+            state.service_control();
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
             }
@@ -3081,6 +3596,7 @@ enum PollTarget {
     Display,
     WaylandAccept,
     Control,
+    ControlPending,
     WorkerIpc,
     Retired(usize),
 }
@@ -3298,6 +3814,9 @@ mod tests {
             started: now,
             worker: WorkerRuntime::new(now),
             ctl_listener,
+            control_pending: Vec::new(),
+            journal: Journal::new(),
+            state_generation: 0,
             quitting: false,
             rejected_commits: 0,
             last_worker_error: String::new(),
