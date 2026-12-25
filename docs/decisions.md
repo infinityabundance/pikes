@@ -1124,3 +1124,122 @@ integration or model is implemented.
   non-default feature boundary, cfg gating, boundary test and compile-time
   assertions in any replacement, and do not infer runtime/GPU/DRM/R2/R3
   capability from this compile-only step.
+
+## D26 — M2 step (a): feature-gated software-GL worker experiment
+
+- **Decision (builds on D15, D25 and the (a) step in
+  `docs/accelerated-recovery.md` §8; executed at `333e6d4`):** Add a
+  **non-default** `accelerated-gl = ["accelerated-seam"]` Cargo feature to the
+  single package; `default = []` and `Cargo.lock` stay unchanged and no direct
+  dependency is added. Gate a new `src/backend/gles_worker.rs` behind
+  `#[cfg(feature = "accelerated-gl")]` in `src/backend/mod.rs` so the
+  authority/default build still pulls no renderer/EGL/DRM types. The worker
+  process owns a `GlesRenderer`/EGL context on Mesa surfaceless llvmpipe,
+  imports the authority's existing sealed-SHM snapshot bytes with
+  `ImportMem::import_memory`, composes background plus layers into a
+  worker-owned offscreen XRGB8888 target, reads the frame back with
+  `copy_framebuffer`/`map_texture`, and publishes it through the existing
+  double-buffered output file contract. A public `GlesCompositor`/`GlesLayer`
+  API is reused by a monolithic control test so the split and in-process GL
+  paths execute the same import/compose/readback code. `src/backend/worker.rs`
+  is refactored to share `worker_send`, `send_completion_message`,
+  `report_presentation_with_fault`, `load_pixels`, `FaultState` and
+  `FaultPoint` with the GL worker, giving both workers identical fault
+  semantics, including one-shot duplicate/stale completion injection.
+- **Worker EGL/format approach (empirical against pinned Mesa
+  `1:26.3.2-1`/Smithay 0.7.1):** Before EGL init the worker sets
+  `EGL_PLATFORM=surfaceless`, `LIBGL_ALWAYS_SOFTWARE=1`,
+  `GALLIUM_DRIVER=llvmpipe`, `LP_NUM_THREADS=2` and
+  `MESA_SHADER_CACHE_DISABLE=true`. `EGLDisplay::new(EGLSurfacelessDisplay)`
+  (`EGL_MESA_platform_surfaceless`) succeeds with no `/dev/dri`, display
+  socket or network; configless `EGLContext::new` succeeds; `GlesRenderer::new`
+  sets nearest down/upscale filters. `Fourcc::Xrgb8888`/`Argb8888` map to
+  Smithay's `BGRA_EXT` texture path and little-endian `[B,G,R,A]` authority
+  bytes match the output order. Background is drawn from a 1x1 exact XRGB
+  texture scaled to 320x240 (not a clear color) for exact bytes; readback rows
+  already match output top-to-bottom order with no flip; output alpha is forced
+  to `0xFF`. Only documented Smithay EGL display/renderer construction and
+  inherited fd ownership use `unsafe`; there is no fork or custom GL binding.
+- **Authority boundary:** The authority uses the neutral
+  `PresenterMode::{Software, Accelerated}` and CLI
+  `--presenter software|accelerated`, returns a clear error when the feature
+  is missing, and exposes `worker_presenter=` in `pikes ctl status`. No
+  GL/EGL/DRM/GBM type or token enters the authority modules;
+  `tests/authority_boundary.rs` adds a `gles_worker` cfg-gate/isolation check
+  (3 boundary tests total).
+- **Lab court:** New `./lab/run gl-seam` runs, offline and bounded, feature
+  clippy (`--features accelerated-gl -- -D warnings`), the GL unit oracle
+  (`gles_worker::tests`), `authority_boundary`, and the release
+  `accelerated_gl` court, bounded by `PIKES_GL_SEAM_TIMEOUT=1200`. New
+  feature-gated `tests/accelerated_gl.rs` covers a real-client pixel oracle,
+  two-process assertions, 101 seeded recoveries across
+  startup/running/recv/after-import/before-completion/after-completion/
+  retirement/restore/exit boundaries, duplicate/stale/one-shot fault
+  semantics, restore-during-commit, second-client progress plus disconnect
+  during recovery, and monolithic-vs-split GL timing.
+- **Recovery and copy invariant:** Seed `0x474c7365616d0001` runs 101
+  recoveries in 65 iterations over 8 kinds (`arm_replace` 36, `recv_pause` 13,
+  `before_ready_pause` 11, `after_completion_pause` 10, `after_import_pause` 7,
+  `before_completion_pause` 6, `idle_kill` 6, `startup_exit` 9,
+  `restore_pause` 3). Each iteration asserts `accepted_connections=1`, unchanged
+  connection IDs, callbacks exactly once, legal releases, zero stale/duplicate
+  completions, expected `workers_spawned`, expected worker PID distinct from the
+  authority PID and matching the output header PID, and
+  `snapshot_bytes_copied == 76,800` per committed frame and unchanged across
+  restore (no new authority full-frame copy). Latency (all 101): `detect_us`
+  p50 0/p95 34,357/p99 60,477/max 68,902 (planted faults include deliberate
+  barrier holds); `detect_to_running_us` p50 59,397/p95 85,164/p99 85,839/max
+  87,616; `kill_to_verified_ms` p50 61/p95 88/p99 88/max 90 (`~2 ms` polling).
+  Post-warmup 58 samples: authority FDs 12/12, authority RSS 3,356–3,360 KiB
+  (final +4 KiB), worker FDs 6/6, worker RSS 85,540–86,980 KiB.
+- **Monolithic control vs split (release, 200 frames, 20 warmup, 1x160x120
+  XRGB over 320x240):** Monolithic `import_memory`→background+layer→readback→
+  output write: 263.79 µs CPU/frame, latency p50 146.16/p95 153.58/p99 186.34/
+  max 223.02/mean 147.54 µs. Split GL worker: authority+worker 285.28 µs/frame
+  (schedstat) + client 18.06 = 303.34 µs/frame total, latency p50 190.56/p95
+  203.95/p99 239.16/max 306.86/mean 193.22 µs, 76,800 B/frame snapshot. The
+  software-llvmpipe split is slower per frame and higher latency than the
+  monolithic control; **no acceleration claim** is made.
+- **Alternatives:** Make `accelerated-gl` default (rejected: pulls renderer/
+  EGL/DRM dependencies into the authority/default build and violates the D25
+  boundary); implement incremental-damage GL composition now (deferred: full
+  recomposition with the occlusion skip preserves oracle parity; damage is
+  recorded as a gap); draw background with a clear color (rejected: fails the
+  exact-byte oracle); add custom GL bindings/fork Smithay (rejected: public
+  Smithay EGL/renderer APIs suffice); use hardware EGL/GBM/DRM in this step
+  (deferred to steps (b)/(c) in a disposable VM/approved host); reuse the
+  software worker without a GL renderer (rejected: does not validate the
+  `GlesRenderer` import/compose/readback seam).
+- **Risk:** `Argb8888` uses GL blending and is **not** covered by the
+  byte-exact oracle (the fixture and oracle are `Xrgb8888`); the GL worker
+  recomposes the full output on published updates (occlusion skip preserved),
+  not incremental damage, so cost scales with output size; the EGL/GL driver
+  behavior is empirically pinned to Mesa `1:26.3.2-1` and Smithay 0.7.1, so a
+  pinned update must re-audit surfaceless display, Fourcc/BGRA mapping,
+  readback row order and alpha handling rather than weakening the oracle;
+  replacement cost is ~61 ms p50 `kill→verified` (~86 ms p50 when the kill
+  lands during `before_ready`/`startup_exit`/`restore_pause`) with
+  85,540–86,980 KiB worker RSS; no DRM/KMS/physical presentation/device-loss/
+  fence/scanout evidence exists; GL context-loss/device-loss recovery is not
+  exercised; this is **not R2/R3** and claims **no hardware acceleration**.
+- **Acceptance:** `./lab/run fmt-fix`, `fmt`, `clippy` PASS; `./lab/run seam`
+  PASS (feature clippy, probe 1/1, boundary 3/3, `seam-1798192143`);
+  `./lab/run gl-seam` PASS (feature clippy, lib oracle 1/1, boundary 3/3,
+  release `accelerated_gl` 5/5; 37 s, peak 1,398,407,168 B, `oom_kill=0`,
+  `gl-seam-1798192145`); `./lab/run test` PASS 77 passed + 1 ignored (36 lib,
+  3 boundary, 8 bench, 1 faults, 8 hostile, 21 integration; `test-1798192184`);
+  `./lab/run faults` PASS 101/101 copy+arena (`faults-1798192219`);
+  `./lab/run bench` PASS 8/8 with direct 19.66, monolithic 44.00, copy 64.35,
+  mapped 76.88, arena 49.98 µs/frame and the existing informational budget
+  **FAIL** label (`bench-1798192223`). Details in `docs/contracts.md` §13 and
+  `docs/evidence.md`.
+- **Reverse if:** A pinned Mesa/Smithay/toolchain update changes surfaceless
+  EGL availability, `Fourcc`/BGRA mapping, readback row order or alpha
+  handling (re-audit the oracle instead of weakening it); a byte-exact ARGB
+  oracle or incremental-damage GL composition becomes required (extend or
+  replace this experiment); moving to DMA-BUF import, explicit sync or
+  hardware EGL requires a different feature/dependency/image set (steps (b)/
+  (c)); or the feature boundary leaks GL/EGL/DRM types into the authority or
+  default build. Keep `accelerated-gl` non-default, cfg gating, the boundary
+  test and software/GL fault parity in any replacement, and do not infer
+  hardware acceleration, scanout or R2/R3 recovery from this experiment.

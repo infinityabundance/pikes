@@ -716,3 +716,99 @@ advertised as a supported session or recovery mode.
   libseat/udev initialization, a nested/software-GL or accelerated worker,
   DMA-BUF/scanout/fence behavior, GPU/DRM/VKMS output, seat/master
   reacquisition, performance, or R2/R3 recovery; no such claim is made.
+
+## 13. M2 step (a) software-GL worker experiment contract (`333e6d4`)
+
+- **Feature boundary:** `Cargo.toml` adds the non-default
+  `accelerated-gl = ["accelerated-seam"]` feature. `default = []` and
+  `Cargo.lock` are unchanged; no new direct dependency is added and the
+  workspace stays one package. `src/backend/gles_worker.rs` is gated by
+  `#[cfg(feature = "accelerated-gl")] pub mod gles_worker;` in
+  `src/backend/mod.rs`; it compiles only with that feature and inherits the
+  Smithay 0.7.1 features enabled by `accelerated-seam` (`backend_drm`,
+  `backend_gbm`, `backend_egl`, `backend_session_libseat`, `backend_udev`,
+  `renderer_gl`).
+- **Presenter mode and status:** the authority uses the neutral enum
+  `PresenterMode::{Software, Accelerated}` (`src/session/mod.rs`), selected by
+  `--presenter software|accelerated` on both `pikes session` and `pikes worker`
+  (default `software`). Requesting `accelerated` without the compiled feature
+  returns a clear error
+  (`accelerated presenter requested but this binary was built without the accelerated-gl feature`),
+  and `pikes ctl status` exposes `worker_presenter=software|accelerated`. The
+  authority still owns protocol objects, scene state, snapshots and epochs; no
+  GL/EGL/DRM/GBM type or token enters `src/core`, `src/session`, `src/ipc.rs`,
+  `src/output.rs` or `src/ctl.rs`. `tests/authority_boundary.rs` adds a third
+  test (`accelerated_gl_worker_is_cfg_gated_and_only_under_backend`) checking
+  the cfg+module pair, the `src/backend/gles_worker.rs` location, and that no
+  other source references `gles_worker`.
+- **Worker composition path:** the worker process constructs a Smithay
+  `EGLDisplay` from `EGLSurfacelessDisplay` and a `GlesRenderer` on Mesa
+  llvmpipe, imports authority sealed-SHM snapshot bytes with
+  `ImportMem::import_memory`, composes background plus layers into an offscreen
+  XRGB8888 target via `Offscreen::create_buffer`/`Frame::render_texture_from_to`
+  (nearest filters), reads back with `ExportMem::copy_framebuffer(...,
+  Fourcc::Xrgb8888)`/`map_texture`, and writes the existing output file. Public
+  `GlesCompositor`/`GlesLayer` are reused by the monolithic control test.
+  `src/backend/worker.rs` shares `worker_send`, `send_completion_message`,
+  `report_presentation_with_fault`, `load_pixels`, `FaultState` and `FaultPoint`
+  with `gles_worker`, so the software and GL workers have identical fault
+  semantics.
+- **EGL environment/format/alpha assumptions (empirical, pinned Mesa
+  `1:26.3.2-1` and Smithay 0.7.1):** before EGL init the worker sets
+  `EGL_PLATFORM=surfaceless`, `LIBGL_ALWAYS_SOFTWARE=1`,
+  `GALLIUM_DRIVER=llvmpipe`, `LP_NUM_THREADS=2` and
+  `MESA_SHADER_CACHE_DISABLE=true`. Surfaceless EGL works with no `/dev/dri`, no
+  display socket and no network (`EGLSurfacelessDisplay` /
+  `EGL_MESA_platform_surfaceless`); configless `EGLContext::new` succeeds;
+  `GlesRenderer::new` uses nearest down/upscale filters. `Fourcc::Xrgb8888` and
+  `Argb8888` map to Smithay's `BGRA_EXT` texture path; authority bytes are
+  little-endian `[B,G,R,A]`, matching output order. Background is a 1x1 exact
+  XRGB texture scaled to 320x240 (not a clear color) for exact bytes; `copy_framebuffer`
+  readback rows already match output top-to-bottom order (no flip); output
+  alpha is forced to `0xFF`. Only documented Smithay EGL display/renderer
+  construction and inherited fd ownership use `unsafe`; there is no fork or
+  custom GL binding. `Argb8888` blending is not byte-exact tested.
+- **Fault parity and one-shot semantics:** the GL worker shares the software
+  worker's `FaultPoint`/`FaultState` and completion injection path. Tests cover
+  duplicate completion, wrong-epoch completion, unknown-sequence completion and
+  superseded-worker (`stale_exit`) completion; each injected fault fires once
+  and is not replayed on later frames from the same worker. In the recovery
+  court, stale and duplicate counters must remain zero; in the dedicated fault
+  test the injected duplicate/stale events are observed and rejected without
+  extra callbacks, releases or snapshots.
+- **No-new-authority-copy assertion:** the real-client and recovery courts
+  assert `snapshot_bytes_copied == committed_frames * 76,800` (160x120 XRGB8888)
+  after every commit and unchanged across worker restores, plus
+  `snapshots_created == committed_frames` and `snapshots <= 1` during recovery.
+  A replacement worker restores from the existing authority snapshot; no extra
+  authority full-frame copy is made. The client callback/release contract and
+  output publisher PID equal to the current worker PID (and not the authority
+  PID) are also asserted.
+- **Lab invocation (`./lab/run gl-seam`):** bounded offline
+  (`--network=none`) container running, in order, `cargo clippy --locked
+  --offline --all-targets --features accelerated-gl -- -D warnings`, the
+  feature lib oracle test (`--lib gles_worker::tests`), the feature
+  `authority_boundary` test, and `cargo test --release --features accelerated-gl
+  --test accelerated_gl` with `--test-threads=1`; bounded by
+  `PIKES_GL_SEAM_TIMEOUT=1200`. Verified PASS at `333e6d4`: 1 GL lib oracle,
+  3 boundary tests and 5 release `accelerated_gl` tests; 37 s, peak
+  1,398,407,168 B, `oom_kill=0`, `gl-seam-1798192145`.
+- **Test-suite counts at `333e6d4`:** default `./lab/run test` PASS **77 passed
+  + 1 ignored** = 36 lib unit + 3 `authority_boundary` + 8 bench + 1 faults + 8
+  hostile + 21 integration; the ignored `faults_extended` target remains
+  separately invoked. `./lab/run gl-seam` additionally runs the 1 feature-gated
+  GL lib oracle test plus the 5 release `accelerated_gl` tests (and the 3
+  boundary tests). `./lab/run faults` PASS 101/101 on copy and arena; `./lab/run
+  bench` PASS 8/8 (direct 19.66, monolithic 44.00, copy 64.35, mapped 76.88,
+  arena 49.98 µs/frame) with the existing informational 5% budget **FAIL**
+  label. These remain software headless/SHM measurements plus the nested
+  software-GL experiment; there is no hardware acceleration evidence.
+- **Honest limitations:** the GL path is Mesa llvmpipe on surfaceless EGL, not
+  hardware acceleration; there is no DRM/KMS, physical presentation, device
+  loss, fence, scanout or seat/input evidence; `Argb8888` blending is not
+  covered by the byte-exact oracle (fixture XRGB8888); the GL worker
+  recomposes the full output on published updates (occlusion skip preserved),
+  not incremental damage; replacement is ~61 ms p50 `kill→verified` with
+  85,540–86,980 KiB worker RSS; the software-llvmpipe split is slower per frame
+  and higher latency than the monolithic GL control. This is **not R2/R3** and
+  no acceleration or scanout claim is made.

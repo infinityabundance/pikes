@@ -28,10 +28,14 @@ commands actually run and observed results. Statuses:
   `de5b589` (arena historical reader-epoch pruning and enqueue-time arena
   pinning), `667438e` (extended 100,000-recovery court with deterministic
   shards, duration cap, long-lived sessions, one-shot completion-fault
-  consumption fix and test-only `arm-output-fault` hook), and `c8b68d2`
+  consumption fix and test-only `arm-output-fault` hook), `c8b68d2`
   (M2 Step 0: pinned accelerated lab image adding Mesa/GBM, libdrm,
   seatd/libseat, libglvnd, systemd-libs/libudev and libinput, plus a
-  non-default compile-only Smithay seam probe and authority-boundary test).
+  non-default compile-only Smithay seam probe and authority-boundary test),
+  and `333e6d4` (M2 step (a): non-default `accelerated-gl` software-GL worker
+  import/compose/readback experiment, neutral presenter mode, shared fault
+  semantics and 101-recovery court; still no hardware acceleration/scanout or
+  R2/R3 claim).
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)` (Arch `rust 1:1.100.1-2`), clippy/rustfmt present,
   no Python, no Node.
@@ -55,13 +59,185 @@ commands actually run and observed results. Statuses:
   (copy transport default; mapped and arena transports selectable for
   ablation/evaluation) or benchmark-only in-process presenter; double-buffered
   checksummed 320×240 output; per-epoch output descriptor with atomically
-  published symlink and epoch-establishment guard. M2 Step 0 adds only a
+  published symlink and epoch-establishment guard. M2 Step 0 added a
   compile-only seam probe behind the non-default `accelerated-seam` feature;
-  there is still no runtime GL/DRM/EGL/seat path. No GPU/DRM/VKMS/seat/lock.
+  M2 step (a) adds a non-default `accelerated-gl` nested software-GL worker
+  (Mesa surfaceless llvmpipe, no hardware acceleration). There is still no
+  hardware GPU/DRM/KMS/VKMS/seat/lock path.
 - **Environment topology:** Docker 29.1.5, cgroup v2; `doctor` verifies 4 GiB
   RAM, zero swap, 2 CPUs, 256 PIDs, user 1000:1000, no-new-privileges,
   seccomp 2, caps 0, `--network=none`, host display/session env unset,
   private `XDG_RUNTIME_DIR=/lab/run`.
+
+## Record: 333e6d4 (M2 step (a): feature-gated software-GL worker import/compose/readback and seeded recovery experiment)
+
+- **Scope:** commit `333e6d4` adds the non-default feature
+  `accelerated-gl = ["accelerated-seam"]` (`default = []` and `Cargo.lock`
+  unchanged; no new direct dependency; one package), the feature-gated
+  `src/backend/gles_worker.rs` worker (worker-owned `GlesRenderer`/surfaceless
+  EGL on Mesa llvmpipe, offscreen XRGB8888 target, authority sealed-SHM snapshot
+  `import_memory` → background + layer draw → `copy_framebuffer`/`map_texture`
+  readback → existing output write; public `GlesCompositor`/`GlesLayer` reused
+  by the monolithic control), shared worker helpers in
+  `src/backend/worker.rs` (`worker_send`, `send_completion_message`,
+  `report_presentation_with_fault`, `load_pixels`, `FaultState`/`FaultPoint`),
+  neutral `PresenterMode::{Software, Accelerated}` (`--presenter
+  software|accelerated`, clear missing-feature error, `worker_presenter=` in
+  status), the authority-boundary `gles_worker` gate check (3 boundary tests),
+  `./lab/run gl-seam` (`PIKES_GL_SEAM_TIMEOUT=1200`), and feature-gated
+  `tests/accelerated_gl.rs`. **Software-GL contract experiment only — no
+  hardware acceleration, no DRM/KMS scanout, no R2/R3 claim.**
+- **Artifact verification note:** the task-guide values were checked against
+  `Cargo.toml`, `lab/manifest.env`, `lab/run`, `lab/image.lock`,
+  `src/backend/gles_worker.rs`, `src/backend/worker.rs`, `src/main.rs`,
+  `src/session/mod.rs`, `src/backend/mod.rs`, `tests/accelerated_gl.rs`,
+  `tests/authority_boundary.rs`, `tests/common/mod.rs` and the named artifacts.
+  **No numerical mismatches were found.** Two wording nuances: (1) the
+  two-layer unit scene (160x120 at 0,0; 40x30 at 27,19) is offset/overlapping
+  but is not clipped by the 320x240 output, so clipping-to-bounds is not
+  literally exercised there (the source comment calls it "clipped/overlapping");
+  (2) worker RSS `85,540–86,980 KiB` is ~83.5–84.9 MiB (~87.6–89.1 MB decimal),
+  so the "~85–87 MB" shorthand is approximate.
+- **EGL/platform/format findings:** image
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2`, Mesa `1:26.3.2-1`; surfaceless
+  EGL works with no `/dev/dri`, display socket or network
+  (`EGLSurfacelessDisplay`/`EGL_MESA_platform_surfaceless`); the worker sets
+  `EGL_PLATFORM=surfaceless`, `LIBGL_ALWAYS_SOFTWARE=1`,
+  `GALLIUM_DRIVER=llvmpipe`, `LP_NUM_THREADS=2`,
+  `MESA_SHADER_CACHE_DISABLE=true` before EGL init; configless
+  `EGLContext::new` succeeds; `GlesRenderer::new` uses nearest filters;
+  `Fourcc::Xrgb8888`/`Argb8888` map to Smithay `BGRA_EXT` and little-endian
+  `[B,G,R,A]` matches output order; background is drawn from a 1x1 exact XRGB
+  texture scaled to 320x240 (not a clear color); `copy_framebuffer(...,
+  Fourcc::Xrgb8888)` rows match the output top-to-bottom (no flip); output
+  alpha is forced to `0xFF`; only documented Smithay EGL display/renderer
+  construction and inherited fd ownership use `unsafe` (no fork or custom GL
+  bindings).
+
+### Commands and results
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run fmt-fix`, `fmt`, `clippy` | **PASS** | Formatting applied/checked and default-feature clippy `--all-targets -- -D warnings` exit 0; `exit_status=0`, `timed_out=no`, no OOM. | `fmt-fix-1798191512`, `fmt-1798192143`, `clippy-1798192132` |
+| `./lab/run seam` | **PASS** | Feature clippy; probe unit test 1/1; `authority_boundary` 3/3 (adds `accelerated_gl_worker_is_cfg_gated_and_only_under_backend`); exit 0, peak 65,253,376 B. | `seam-1798192143` |
+| `./lab/run gl-seam` | **PASS** | Offline bounded feature clippy; GL lib oracle 1/1; `authority_boundary` 3/3; release `accelerated_gl` 5/5. 37 s, peak 1,398,407,168 B, `oom_kill=0`, `pids.peak=52`. | `gl-seam-1798192145` |
+| `./lab/run test` | **PASS** | **77 passed + 1 ignored**: 36 lib unit, 3 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 21 integration; ignored `faults_extended` separately invoked. 33 s, peak 398,479,360 B, `oom_kill=0`. | `test-1798192184` |
+| `./lab/run faults` | **PASS** | 101/101 seeded recoveries on copy and arena, seed `0x50696b6573210001`, 63 iterations; copy FD 12→12 / RSS 4,296→4,300 KiB (+4); arena FD 12→12 / RSS 4,504→4,508 KiB (+4). | `faults-1798192219` |
+| `./lab/run bench` | **PASS (8 bench tests); informational budget FAIL** | Release, 8/8, 10 s, peak 258,064,384 B. Five-path CPU/frame: direct 19.66, monolithic 44.00 (client 15.13 + server 28.87, p50 42.9), split copy 64.35 (+46.2%, p50 55.2), mapped 76.88 (+74.7%, p50 70.0), arena 49.98 (+13.6%, p50 43.8). Budget line `split_cpu_budget_5pct=FAIL overhead_pct=13.6 (copy=46.2, mapped=74.7, arena=13.6; software SHM path)`. | `bench-1798192223` |
+
+### Pixel oracle and two-process evidence
+
+- **Unit oracle (`gl_compositor_matches_software_reference_pixels`, 1/1):**
+  empty GL scene equals the exact background from `compose_views_into`; a
+  two-layer XRGB scene (160x120 at 0,0 and 40x30 at 27,19) byte-matches
+  `compose_views_into`; unit source pixels deliberately carry alpha `0x00` and
+  the output alpha is forced to `0xFF`.
+- **Real client (`gl_worker_real_client_pixel_oracle_and_two_processes`):**
+  initial background output is exact; fixture frames 1–3 byte-match the
+  independent `expected_output` and the software `compose_views_into`
+  reference; `worker_presenter=accelerated`; authority PID != worker PID;
+  output header PID == current worker PID; frame callbacks complete exactly
+  once and releases are legal; `snapshot_bytes_copied == 76,800` per committed
+  frame and `snapshots_created == committed_frames`; `accepted_connections=1`,
+  IDs unchanged, stale/duplicates 0.
+
+### Seeded recovery court (101 recoveries, seed `0x474c7365616d0001`)
+
+- **Counts:** 101 recoveries in 65 iterations across 8 kill/pause kinds:
+  `arm_replace` 36, `recv_pause` 13, `before_ready_pause` 11,
+  `after_completion_pause` 10, `after_import_pause` 7,
+  `before_completion_pause` 6, `idle_kill` 6, `startup_exit` 9,
+  `restore_pause` 3.
+- **Invariants asserted every iteration:** `accepted_connections=1`,
+  `active_connections=1`, unchanged `active_connection_ids`, callbacks exactly
+  once, legal releases, zero stale/duplicate completions, zero
+  `in_flight`/`pending_callbacks`/`retired_workers`, expected
+  `workers_spawned`, `snapshots <= 1`, `snapshots_created == committed_frames`,
+  `snapshot_bytes_copied == committed_frames * 76,800` (recovery adds no new
+  authority full-frame copy), and restored output header PID == current worker
+  PID != authority PID.
+- **Latency distributions (all 101, includes deliberate barrier holds):**
+  - `detect_us`: p50 `0`, p95 `34,357`, p99 `60,477`, max `68,902`
+  - `detect_to_running_us`: p50 `59,397`, p95 `85,164`, p99 `85,839`, max `87,616`
+  - `kill_to_verified_ms`: p50 `61`, p95 `88`, p99 `88`, max `90` (`~2 ms` polling)
+  - Notable per-kind: `arm_replace`/`recv_pause`/`idle_kill`/`after_completion_pause`
+    have `kill_to_verified_ms` p50 61 / max 65; `startup_exit`,
+    `before_ready_pause` and `restore_pause` have p50 86 / max 90 (process
+    replacement/EGL setup dominates); `restore_pause` `detect_us` p50 60,477
+    reflects the deliberate barrier hold.
+- **Post-warmup trends (58 samples):** authority FDs 12/12, authority RSS
+  3,356–3,360 KiB (base 3,356, final 3,360, +4 KiB); worker FDs 6/6; worker
+  RSS 85,540–86,980 KiB.
+- **PASS line:** `backend=software-GL(llvmpipe/surfaceless EGL)
+  scope=nested contract experiment; recoveries=101 no_hardware_scanout=yes
+  R2/R3=not_advertised`.
+
+### Fault semantics and recovery-window behavior
+
+- **Duplicate completion:** `before_completion_duplicate` is observed in
+  `duplicates_ignored`, the frame callback still fires once, and later frames
+  from the same worker do not replay the injection (one-shot consumption).
+- **Stale-epoch completion:** `before_completion_stale_epoch` is observed in
+  `stale_rejected`; the callback still fires once.
+- **Unknown-sequence completion:** `before_completion_stale_seq` completes the
+  frame callback exactly once with no duplicate effects.
+- **Superseded/superseded-worker completion (`stale_exit`):** the paused old
+  worker is not released; the authority's progress deadline moves to a new
+  epoch and the replacement restores frame 7. Releasing the old worker
+  afterwards increments `stale_rejected`; callback remains once, output remains
+  frame 7 at the new epoch, snapshot bytes unchanged.
+- **Restore during commit:** `restore_pause` holds the restored frame 7 (A)
+  visible and defers the commit-B (frame 8) callback; the client's released
+  backing is overwritten without a commit and the restored A remains correct.
+  After the marker is released, frame 8 is presented with exactly one callback;
+  `accepted_connections=1`, pending callbacks/in-flight 0, no extra snapshot
+  bytes.
+- **Second client / disconnect during recovery:** two clients are accepted;
+  a kill at `before_ready_pause` leaves client 1 disconnected while client 2
+  keeps its connection, progresses after restore (frame 2 then frame 3), and
+  preserves `snapshot_bytes_copied` 153,600→230,400 (only the client commits).
+
+### Monolithic GL control vs split GL worker (release, 200 frames, 20 warmup)
+
+| Mode | CPU µs/frame | Latency µs p50 / p95 / p99 / max / mean | Snapshot |
+|---|---:|---|---:|
+| monolithic `GlesCompositor` (import→background+layer→readback→output write) | 263.79 | 146.16 / 153.58 / 186.34 / 223.02 / 147.54 | — |
+| split GL worker (authority+worker 285.28 + client 18.06) | 303.34 total | 190.56 / 203.95 / 239.16 / 306.86 / 193.22 | 76,800 B/frame |
+
+The software-llvmpipe split is slower per frame and higher latency than the
+monolithic control. No acceleration claim, no hardware scanout, and R2/R3 are
+not advertised.
+
+### What this record proves
+
+- The non-default `accelerated-gl` feature compiles a worker process that owns
+  surfaceless-EGL/`GlesRenderer`, imports authority sealed-SHM snapshots as
+  textures, composes background+layers into an offscreen target, reads back and
+  publishes through the existing output file, all without GL/EGL/DRM types in
+  the authority/default build.
+- A real Wayland client sees byte-exact correct frames from a distinct worker
+  process (header PID == worker PID != authority PID), with one-shot duplicate/
+  stale fault semantics identical to the software worker.
+- 101 seeded recoveries across the listed boundaries preserve the client
+  connection/scene, legal callbacks/releases, zero stale/duplicate effects, no
+  new authority full-frame copy (76,800 B per committed frame only), and bounded
+  post-warmup FDs/RSS.
+- Restore-during-commit defers the new callback correctly; a second client
+  progresses while the first disconnects; the monolithic control and split
+  worker share the same GL composition path and timing baseline is recorded.
+
+### What this record does not prove
+
+- No hardware acceleration, GPU/DRM/KMS/VKMS output, physical presentation or
+  scanout, device-loss/reset, fence or DMA-BUF behavior, seat/master
+  acquisition/reacquisition, or R2/R3 recovery; no hardware acceleration claim.
+- `Argb8888` uses GL blending and is not covered by the byte-exact oracle
+  (fixture XRGB8888); GL worker recomposes the full output on published updates
+  (occlusion skip preserved), not incremental damage; llvmpipe replacement cost
+  is ~61 ms p50 `kill→verified` (~86 ms p50 for kills during
+  `before_ready`/`startup_exit`/`restore_pause`) with 85,540–86,980 KiB worker
+  RSS; split GL is slower than the monolithic GL control.
+- Passing 101 seeded recoveries is not proof of all interleavings.
 
 ## Record: c8b68d2 (M2 Step 0: pinned accelerated lab image + feature-gated compile-only Smithay seam probe)
 
@@ -916,6 +1092,13 @@ storage are now implemented).
   occluded hidden updates show no split advantage (0.92×). The residual is IPC
   round trip, worker process scheduling, composition and output writes; all
   paths still copy 76,800 snapshot bytes per frame.
+- **Software-GL experiment is not acceleration:** the M2 step (a) GL worker
+  (`333e6d4`) runs Mesa llvmpipe on surfaceless EGL; the split GL path is
+  slower (303.34 vs 263.79 µs/frame) and higher latency (p50 190.56 vs 146.16
+  µs) than its monolithic control, with no DRM/KMS scanout, hardware
+  acceleration, device-loss/fence evidence or R2/R3 claim; `Argb8888` blending
+  is not byte-exact tested and GL composition is full-frame (occlusion skip
+  only).
 - **Not yet implemented from the latest performance direction:** shared-memory
   IPC ring (explicitly **NOT INTRODUCED**); 100,000-recovery extended court
   (**NOT RUN**, still 101 seeds × copy/arena); asynchronous/multi-worker
@@ -934,12 +1117,14 @@ storage are now implemented).
   occlusion and full-recomposition rules and skips output publication for
   fully occluded updates, but has no recovery; it exists only to isolate split
   overhead fairly and must not be advertised as a session/recovery mode.
-- **Not implemented:** runtime GPU/DRM/KMS/VKMS (M2 Step 0 is image pins plus
-  a compile-only seam probe only), DMA-BUF import/leases/fences/direct
-  scanout, presentation-time, fractional scale, multi-output/hotplug,
-  seat/input, popups/subsurfaces semantics, layer-shell, session-lock, idle,
-  portals, capture, Xwayland, IME/accessibility, shell adapter, diagnostic/
-  model process.
+- **Not implemented:** hardware GPU/DRM/KMS/VKMS output and scanout (M2 Step 0
+  is image pins plus a compile-only seam probe; M2 step (a) adds only a nested
+  software-GL llvmpipe worker experiment), DMA-BUF import/leases/fences/direct
+  scanout, device-loss/fence recovery, ARGB byte-exact GL oracle or GL
+  incremental damage, presentation-time, fractional scale,
+  multi-output/hotplug, seat/input, popups/subsurfaces semantics, layer-shell,
+  session-lock, idle, portals, capture, Xwayland, IME/accessibility, shell
+  adapter, diagnostic/model process.
 - **Sparse Omarchy fixture:** upstream tests use Python/Node and were NOT RUN;
   `./lab/run omarchy` SKIP, G4 open.
 - **Measurement uncertainty:** single-headless-machine runs per invocation;
@@ -967,8 +1152,11 @@ storage are now implemented).
    retired-worker resume at every ownership transition; broaden
    backpressure/concurrent recovery stress within bounded runtime.
 3. M2 Step 0 is complete at `c8b68d2` (pinned accelerated image + compile-only
-   seam probe). Next execute the feature-gated nested/software-GL worker from
-   `docs/accelerated-recovery.md` §8, then GPU/DRM/VKMS courts in a disposable
-   VM or approved host, before any R2/R3 claim.
+   seam probe) and M2 step (a) is complete at `333e6d4` (feature-gated
+   software-GL llvmpipe worker experiment; see `docs/evidence.md` and
+   `docs/contracts.md` §13). Next execute step (b) DMA-BUF import/export and
+   explicit sync in a nested compositor, then step (c)/(d) GPU/DRM/VKMS and
+   kill/reacquire courts in a disposable VM or approved host, before any R2/R3
+   claim. Keep the software-GL non-claim explicit.
 4. Implement the bounded structured diagnostic journal and M1 seat/input /
    broader xdg-shell semantics with executable courts.

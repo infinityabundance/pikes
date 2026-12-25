@@ -984,6 +984,33 @@ minimal vertical slice, executable courts, and measured data before the next.
   renderer ownership to the worker's loop; nested output oracle design; no
   acceleration claim.
 
+**Execution result (M2 step (a), `333e6d4`):** Executed in the bounded lab with
+pinned image `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2` (Mesa `1:26.3.2-1`).
+The non-default `accelerated-gl` feature adds a worker-owned
+`GlesRenderer`/surfaceless EGL (llvmpipe) path that imports authority sealed-SHM
+snapshots, composes an offscreen XRGB8888 target and reads back into the
+existing output file; the authority stays neutral (`--presenter accelerated`,
+`worker_presenter=`), and shared worker fault helpers preserve one-shot
+duplicate/stale semantics. `./lab/run gl-seam` PASS: feature clippy, 1 GL lib
+oracle, 3 boundary tests, 5 release `accelerated_gl` tests; 37 s, peak
+1,398,407,168 B, `oom_kill=0` (`gl-seam-1798192145`). The real-client oracle
+matches the background and fixture frames 1–3 plus the software
+`compose_views_into`; the seeded court ran 101 recoveries (seed
+`0x474c7365616d0001`, 65 iterations) across startup/running/recv/import/
+completion/retirement/restore boundaries with `accepted_connections=1`, legal
+callbacks/releases, zero stale/duplicate effects, 76,800 B/frame snapshot
+unchanged across restore, and flat post-warmup FDs/RSS (authority 12/12,
+3,356–3,360 KiB; worker 6/6, 85,540–86,980 KiB). Latency (all 101): `detect_us`
+p50 0/p95 34,357/max 68,902; `detect_to_running_us` p50 59,397/p95 85,164/max
+87,616; `kill_to_verified_ms` p50 61/p95 88/max 90. Release monolithic-vs-split
+GL control (200 frames, 20 warmup): monolithic 263.79 µs/frame (latency p50
+146.16); split 303.34 µs/frame (p50 190.56), 76,800 B/frame. **Explicit
+non-claim:** this is software llvmpipe on surfaceless EGL — not hardware
+acceleration, not DRM/KMS scanout or physical presentation, not device-loss/
+fence evidence, and **not R2/R3**; ARGB8888 blending is not byte-exact tested
+and GL composition is full-frame (occlusion skip only). See
+`docs/decisions.md` D26, `docs/contracts.md` §13 and `docs/evidence.md`.
+
 ### (b) DMA-BUF import/export and explicit sync in a nested compositor
 
 - **Hypothesis H-B1 (protocol/descriptor split):** Authority owns

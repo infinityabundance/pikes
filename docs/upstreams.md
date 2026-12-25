@@ -1,8 +1,9 @@
-# Upstream pins and source audit (M0–M2 Step 0)
+# Upstream pins and source audit (M0–M2 step (a))
 
-This file records the exact inputs inspected for the M0 vertical slice and the
-M2 Step 0 accelerated-image/compile-probe work, and separates **observed
-source facts** from **hypotheses**. Nothing here is a claim that an upstream
+This file records the exact inputs inspected for the M0 vertical slice, the
+M2 Step 0 accelerated-image/compile-probe work and the M2 step (a)
+software-GL worker experiment, and separates **observed source facts** from
+**hypotheses**: Nothing here is a claim that an upstream
 feature works for Pikes until an executable test shows it.
 
 All repository builds/tests and all source inspection of the pinned Omarchy
@@ -16,7 +17,7 @@ lab's pinned Cargo cache (`lab/.state/cargo/registry/src/...`).
 |---|---|---|
 | Base image | `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334` | `lab/manifest.env`, `lab/image.lock` |
 | Arch package snapshot | `2026/12/20` | `lab/image.lock` |
-| Lab image (current, M2 Step 0) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2`, id `sha256:20019923c17bb29e4c5e81312464ab11b9bdaff4c3659698e9ff1cff205dddf6` | `lab/image.lock`; `./lab/run doctor` PASS; supersedes the historical `pikes-lab-omarchy:4.6.3-arch2026-12-20` (`sha256:4326102d33bd93cff3452c8692d4c0e15bc91d7b9e279d308b6406fe220fbf9f`) |
+| Lab image (current, M2 Step 0; unchanged for step (a)) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2`, id `sha256:20019923c17bb29e4c5e81312464ab11b9bdaff4c3659698e9ff1cff205dddf6` | `lab/image.lock`; `./lab/run doctor` PASS; supersedes the historical `pikes-lab-omarchy:4.6.3-arch2026-12-20` (`sha256:4326102d33bd93cff3452c8692d4c0e15bc91d7b9e279d308b6406fe220fbf9f`) |
 | Package manifest (current, M2 Step 0) | 190 packages, sha256 `a1b3ff37cfae18c812b1fea39a90e7a6562a476a8e293d1f2cfa46a635b959de`; **no python**, no `llvm-lit` | `lab/image-packages.lock`; the historical 168-package manifest sha256 `7bd97da8792c34ad666a76e0097cbcc2e89fdf8a5d33a9efe6e94d2f12f68c4c` is superseded |
 | Rust toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Arch `rust 1:1.100.1-2`; `cargo-clippy` and `rustfmt` present; **no python**, no node | `./lab/run doctor` PASS |
 | Omarchy source | tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1`, `https://github.com/omacom/omarchy.git` | `lab/omarchy.lock`, `lab/manifest.env`, `./lab/run doctor` PASS |
@@ -138,6 +139,49 @@ libinput development/runtime packages.
   entries appear and no host libraries are linked. The probe is **compile-only**;
   no runtime GL/DRM/EGL/seat initialization, nested/software-GL worker or
   GPU/DRM evidence exists yet. See `docs/contracts.md` §12 and `docs/evidence.md`.
+
+### M2 step (a) software-GL worker observations (`333e6d4`)
+
+- **No image or lockfile change:** the image remains
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2` (id `sha256:20019923…`, 190
+  packages, Mesa `1:26.3.2-1`, no python/`llvm-lit`) and `Cargo.lock` is
+  unchanged. The `accelerated-gl` feature only selects the feature-gated
+  worker module and implies `accelerated-seam`.
+- **Feature mapping:** `Cargo.toml` adds the non-default
+  `accelerated-gl = ["accelerated-seam"]` feature, adding no direct dependency
+  and leaving `default = []`/the authority build unchanged. Because
+  `accelerated-seam` already enables Smithay 0.7.1 `backend_drm`, `backend_gbm`,
+  `backend_egl`, `backend_session_libseat`, `backend_udev` and `renderer_gl`,
+  the worker uses public Smithay paths without a fork:
+  `smithay::backend::egl::display::EGLDisplay`,
+  `smithay::backend::egl::native::EGLSurfacelessDisplay`,
+  `smithay::backend::egl::context::{EGLContext, GlAttributes,
+  PixelFormatRequirements}`, `smithay::backend::renderer::gles::{GlesRenderer,
+  GlesTexture}`, `ImportMem::import_memory`, `Offscreen::create_buffer`,
+  `Frame::render_texture_from_to`, `ExportMem::copy_framebuffer`/`map_texture`
+  and `TextureFilter::Nearest`.
+- **Observed EGL surfaceless/llvmpipe behavior (empirical, pinned Mesa
+  `1:26.3.2-1`):** in the bounded container with no `/dev/dri`, no display
+  socket and `--network=none`, setting `EGL_PLATFORM=surfaceless`,
+  `LIBGL_ALWAYS_SOFTWARE=1`, `GALLIUM_DRIVER=llvmpipe`, `LP_NUM_THREADS=2` and
+  `MESA_SHADER_CACHE_DISABLE=true` before EGL init lets
+  `EGLDisplay::new(EGLSurfacelessDisplay)` (`EGL_MESA_platform_surfaceless`) and
+  `GlesRenderer::new` initialize successfully. Configless `EGLContext::new`
+  succeeded in this image; the `new_with_config` fallback
+  (`hardware_accelerated: Some(false)`) was not needed. This validates the
+  software EGL path only; no hardware EGL/GBM/DRM device was opened.
+- **Observed Fourcc/format/readback behavior (empirical, Smithay 0.7.1):**
+  `Fourcc::Xrgb8888`/`Argb8888` map to Smithay's `BGRA_EXT` texture path and
+  little-endian `[B,G,R,A]` authority bytes match the output file byte order
+  with no conversion. A 1x1 exact XRGB background texture scaled to 320x240
+  reproduces the software oracle bytes (a clear color does not).
+  `copy_framebuffer(..., Fourcc::Xrgb8888)` readback rows already match the
+  output's top-to-bottom row order with no flip, and output alpha is forced to
+  `0xFF`. `Argb8888` blending was not byte-exact tested. These are observations
+  against the pinned versions and must be re-audited on a pinned update.
+- **Scope/non-claims:** software llvmpipe surfaceless GL only; no hardware
+  acceleration, DRM/KMS scanout, device-loss/fence evidence, seat/input or
+  R2/R3 claim. See `docs/contracts.md` §13 and `docs/evidence.md`.
 
 ### Cargo dependencies (all locked in `Cargo.lock`)
 
@@ -270,7 +314,11 @@ observed facts that constrain later gates:
   can plausibly own DRM/renderer/seat and compose imported dmabufs into its own
   swapchain, but no runtime accelerated code exists and live seat / DRM-master
   reacquisition after worker death is unproven. Treat as an open M2 experiment
-  (D15/D25).
+  (D15/D25). M2 step (a) (`333e6d4`) now provides a runtime software-GL
+  (surfaceless llvmpipe) worker that imports sealed-SHM snapshots, composes and
+  reads back through `GlesRenderer`, and passes the seeded recovery court, but
+  it still does not exercise DMA-BUF/DRM/hardware scanout, seat acquisition or
+  R2/R3 recovery (D26).
 - **H4 (Omarchy adapter):** A small stable Pikes control API can satisfy the
   audited Quickshell/Hyprland integration points without impersonating
   unsupported Hyprland operations. Not designed or tested yet.
