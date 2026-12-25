@@ -54,7 +54,7 @@ use crate::core::{
 };
 use crate::ipc::{recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message};
 use crate::output::{
-    create_output_file, invalidate_output, write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888,
+    create_output_file, invalidate_output, FrameWriterState, OutputHeader, OUTPUT_FORMAT_XRGB8888,
     OUTPUT_VERSION,
 };
 
@@ -598,6 +598,7 @@ pub struct SessionState {
     epoch_output_path: PathBuf,
     output_epoch: u64,
     output_file: File,
+    output_writer: FrameWriterState,
     output_fault: Option<OutputFault>,
     arena: Option<AuthorityArena>,
     arena_retire: Vec<ArenaRetire>,
@@ -1556,6 +1557,21 @@ impl SessionState {
             );
             return Err(format!("invalidate epoch output: {e}"));
         }
+        let writer = match FrameWriterState::new(&file, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
+            Ok(writer) => writer,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&new_path);
+                self.record_journal_at(
+                    epoch,
+                    JournalEvent::OutputEstablishFailed {
+                        stage: OutputFailureStage::InvalidateIo,
+                        epoch,
+                    },
+                );
+                return Err(format!("output writer state: {e}"));
+            }
+        };
         if self.take_output_fault(OutputFaultStage::Publish) {
             drop(file);
             let _ = fs::remove_file(&new_path);
@@ -1584,6 +1600,7 @@ impl SessionState {
         }
         let old_path = std::mem::replace(&mut self.epoch_output_path, new_path);
         self.output_file = file;
+        self.output_writer = writer;
         self.output_epoch = epoch;
         if old_path != self.epoch_output_path {
             let _ = fs::remove_file(&old_path);
@@ -1879,35 +1896,35 @@ impl SessionState {
         }
     }
 
-    /// Drain messages from the current worker socket. Returns true if the
-    /// socket reached EOF or a protocol error (worker failure already handled).
+    /// Read at most one queued message from the current worker socket and
+    /// handle it (including failure/EOF paths).
     fn drain_current_worker(&mut self) {
-        loop {
-            let Some(ipc) = self.worker.ipc.as_ref() else {
-                return;
-            };
-            match recv_message_into(ipc.as_fd(), true, &mut self.worker_recv_buf) {
-                Ok(Some((msg, fds))) => {
-                    self.handle_current_message(msg, fds);
-                }
-                Ok(None) => return,
-                Err(IpcError::Closed) => {
-                    self.handle_worker_failure(self.core.epoch, FailureReason::Exit, 0);
-                    return;
-                }
-                Err(IpcError::Protocol(reason)) => {
-                    self.record_journal(JournalEvent::IpcRejected {
-                        reason: IpcRejectReason::Protocol,
-                    });
-                    self.set_last_error(format!("worker ipc protocol: {reason}"));
-                    self.handle_worker_failure(self.core.epoch, FailureReason::Protocol, 0);
-                    return;
-                }
-                Err(e) => {
-                    self.set_last_error(format!("worker ipc: {e}"));
-                    self.handle_worker_failure(self.core.epoch, FailureReason::Exit, 0);
-                    return;
-                }
+        // Level-triggered poll keeps any further queued message readable, so
+        // processing one message per wakeup delivers every message without a
+        // second nonblocking receive that would return `EAGAIN` every frame.
+        // Bounded worker sends (1/frame, or 2-3 for fault injection) are
+        // drained across subsequent event-loop iterations.
+        let Some(ipc) = self.worker.ipc.as_ref() else {
+            return;
+        };
+        match recv_message_into(ipc.as_fd(), true, &mut self.worker_recv_buf) {
+            Ok(Some((msg, fds))) => {
+                self.handle_current_message(msg, fds);
+            }
+            Ok(None) => {}
+            Err(IpcError::Closed) => {
+                self.handle_worker_failure(self.core.epoch, FailureReason::Exit, 0);
+            }
+            Err(IpcError::Protocol(reason)) => {
+                self.record_journal(JournalEvent::IpcRejected {
+                    reason: IpcRejectReason::Protocol,
+                });
+                self.set_last_error(format!("worker ipc protocol: {reason}"));
+                self.handle_worker_failure(self.core.epoch, FailureReason::Protocol, 0);
+            }
+            Err(e) => {
+                self.set_last_error(format!("worker ipc: {e}"));
+                self.handle_worker_failure(self.core.epoch, FailureReason::Exit, 0);
             }
         }
     }
@@ -2492,9 +2509,11 @@ impl SessionState {
                 seq: frame_seq,
                 pid: std::process::id(),
             };
-            if let Err(e) =
-                write_frame(&self.output_file, &header, &self.in_process_composer.buffer)
-            {
+            if let Err(e) = self.output_writer.write_frame(
+                &self.output_file,
+                &header,
+                &self.in_process_composer.buffer,
+            ) {
                 self.in_process_composer.invalidate();
                 self.set_last_error(format!("in-process write_frame: {e}"));
                 return false;
@@ -3258,13 +3277,7 @@ unsafe fn copy_rows_volatile(
     row: usize,
     height: usize,
 ) {
-    for y in 0..height {
-        let s = src.add(offset + y * stride);
-        let d = dst.add(y * row);
-        for x in 0..row {
-            d.add(x).write_volatile(s.add(x).read_volatile());
-        }
-    }
+    crate::arena::copy_rows_volatile(src.add(offset), dst, stride, row, height);
 }
 
 /// Build an immutable authority snapshot directly in a sealed memfd: map the
@@ -3461,6 +3474,8 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         OUTPUT_HEIGHT,
     )
     .map_err(|e| format!("initialize output epoch: {e}"))?;
+    let output_writer = FrameWriterState::new(&output_file, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        .map_err(|e| format!("output writer state: {e}"))?;
     publish_output_symlink(
         &config.runtime_dir,
         &output_path,
@@ -3529,6 +3544,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         epoch_output_path: epoch_path,
         output_epoch: initial_output_epoch,
         output_file,
+        output_writer,
         output_fault: config.output_fault,
         arena,
         arena_retire: Vec::new(),
@@ -3611,9 +3627,9 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
             state.drain_worker_outbound();
             let now = Instant::now();
             state.process_timers(now);
-            state.update_outstanding(Instant::now());
+            state.update_outstanding(now);
 
-            let timeout = state.next_timeout(Instant::now());
+            let timeout = state.next_timeout(now);
             let timeout_ts = timeout.and_then(|d| Timespec::try_from(d).ok());
 
             let (targets, revents) = {
@@ -3860,6 +3876,8 @@ mod tests {
         let epoch_path = epoch_output_path(&runtime_dir, 1);
         let output_file = create_output_file(&epoch_path, OUTPUT_WIDTH, OUTPUT_HEIGHT)
             .expect("create unit output");
+        let output_writer = FrameWriterState::new(&output_file, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+            .expect("create unit output writer");
         let ctl_listener = UnixListener::bind(runtime_dir.join("ctl.sock")).expect("bind unit ctl");
         ctl_listener
             .set_nonblocking(true)
@@ -3896,6 +3914,7 @@ mod tests {
             epoch_output_path: epoch_path,
             output_epoch: 1,
             output_file,
+            output_writer,
             output_fault: None,
             arena,
             arena_retire: Vec::new(),

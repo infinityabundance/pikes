@@ -47,7 +47,7 @@ use pikes::core::{
 };
 use pikes::ipc::{decode_message, encode_message_into, LayerMeta, Message};
 use pikes::output::{
-    create_output_file, write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION,
+    create_output_file, FrameWriterState, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION,
 };
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::process::Signal;
@@ -258,6 +258,8 @@ fn run_direct() -> DirectResult {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("direct temp perms");
     let path = dir.join("direct.frame");
     let file = create_output_file(&path, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("direct output");
+    let mut writer =
+        FrameWriterState::new(&file, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("direct writer");
     let meta = layer_meta();
     let damage = layer_rect(&meta);
     let pid = std::process::id();
@@ -286,7 +288,9 @@ fn run_direct() -> DirectResult {
             seq,
             pid,
         };
-        write_frame(&file, &header, &composer.buffer).expect("direct warmup write");
+        writer
+            .write_frame(&file, &header, &composer.buffer)
+            .expect("direct warmup write");
     }
 
     let cpu0 = process_cpu_ns();
@@ -313,7 +317,9 @@ fn run_direct() -> DirectResult {
             seq,
             pid,
         };
-        write_frame(&file, &header, &composer.buffer).expect("direct measured write");
+        writer
+            .write_frame(&file, &header, &composer.buffer)
+            .expect("direct measured write");
         latencies_ns.push(start.elapsed().as_nanos() as u64);
     }
     let cpu_ns = process_cpu_ns().saturating_sub(cpu0);
@@ -384,6 +390,8 @@ fn run_microbenchmarks() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("micro temp perms");
     let path = dir.join("micro.frame");
     let file = create_output_file(&path, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("micro output");
+    let mut writer =
+        FrameWriterState::new(&file, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("micro writer");
     let pid = std::process::id();
     let mut seq = 0u64;
     let mut header = OutputHeader {
@@ -400,7 +408,9 @@ fn run_microbenchmarks() {
     for _ in 0..iters {
         seq += 1;
         header.seq = seq;
-        write_frame(&file, &header, &damage_composer.buffer).expect("micro write");
+        writer
+            .write_frame(&file, &header, &damage_composer.buffer)
+            .expect("micro write");
     }
     let write_ns = process_cpu_ns().saturating_sub(t0);
 
@@ -411,7 +421,9 @@ fn run_microbenchmarks() {
         assert!(combined_composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &[view], damage));
         seq += 1;
         header.seq = seq;
-        write_frame(&file, &header, &combined_composer.buffer).expect("micro combined write");
+        writer
+            .write_frame(&file, &header, &combined_composer.buffer)
+            .expect("micro combined write");
     }
     let combined_ns = process_cpu_ns().saturating_sub(t0);
     drop(file);
@@ -448,6 +460,8 @@ struct PipelineResult {
     total_cpu_ns: u64,
     bench_cpu_ns: u64,
     server_cpu_ns: u64,
+    authority_sched_ns: Option<u64>,
+    worker_sched_ns: Option<u64>,
     server_cpu_source: &'static str,
     server_cpu_ticks: u64,
     server_minflt: u64,
@@ -508,6 +522,12 @@ fn run_wayland_pipeline(in_process: bool, transport: &str) -> PipelineResult {
     let bench_cpu0 = process_cpu_ns();
     let server_ticks0 = proc_cpu_ticks(sess.pid) + proc_cpu_ticks(worker_pid);
     let server_sched0 = pair_schedstat_ns(sess.pid, worker_pid);
+    let authority_sched0 = proc_schedstat_ns(sess.pid);
+    let worker_sched0 = if worker_pid != 0 && worker_pid != sess.pid {
+        proc_schedstat_ns(worker_pid)
+    } else {
+        Some(0)
+    };
     let server_minflt0 = proc_minflt(sess.pid) + proc_minflt(worker_pid);
     let (vol0, nonvol0) = proc_ctxt_switches(sess.pid);
     let (wvol0, wnonvol0) = proc_ctxt_switches(worker_pid);
@@ -530,6 +550,14 @@ fn run_wayland_pipeline(in_process: bool, transport: &str) -> PipelineResult {
     let (server_cpu_ns, server_cpu_source) = match (server_sched0, server_sched1) {
         (Some(a), Some(b)) if b >= a => (b - a, "schedstat_ns"),
         _ => (server_cpu_ns_ticks, "proc_ticks_10ms"),
+    };
+    let authority_sched_ns = match (authority_sched0, proc_schedstat_ns(sess.pid)) {
+        (Some(a), Some(b)) if b >= a => Some(b - a),
+        _ => None,
+    };
+    let worker_sched_ns = match (worker_sched0, proc_schedstat_ns(worker_pid)) {
+        (Some(a), Some(b)) if b >= a => Some(b - a),
+        _ => None,
     };
     let server_minflt =
         (proc_minflt(sess.pid) + proc_minflt(worker_pid)).saturating_sub(server_minflt0);
@@ -562,6 +590,8 @@ fn run_wayland_pipeline(in_process: bool, transport: &str) -> PipelineResult {
         total_cpu_ns: bench_cpu_ns.saturating_add(server_cpu_ns),
         bench_cpu_ns,
         server_cpu_ns,
+        authority_sched_ns,
+        worker_sched_ns,
         server_cpu_source,
         server_cpu_ticks: server_ticks,
         server_minflt,
@@ -674,10 +704,12 @@ fn monolithic_vs_split_worker_same_backend() {
     );
     let print_split = |label: &str, r: &PipelineResult, cpu: f64| {
         println!(
-            "bench: {label} cpu_us_per_frame={:.2} client={:.2} authority_plus_worker={:.2} server_cpu_source={} server_ticks_10ms={} minflt={} vol_ctx={} nonvol_ctx={} memory_kib idle_authority={} idle_worker={} end_authority={} end_worker={} end_authority_fds={} end_worker_fds={} end_worker_threads={} arena_free_bytes={} arena_allocations={} arena_retiring_slots={}",
+            "bench: {label} cpu_us_per_frame={:.2} client={:.2} authority_plus_worker={:.2} authority={:.2} worker={:.2} server_cpu_source={} server_ticks_10ms={} minflt={} vol_ctx={} nonvol_ctx={} memory_kib idle_authority={} idle_worker={} end_authority={} end_worker={} end_authority_fds={} end_worker_fds={} end_worker_threads={} arena_free_bytes={} arena_allocations={} arena_retiring_slots={}",
             cpu,
             r.bench_cpu_ns as f64 / FRAMES as f64 / 1000.0,
             r.server_cpu_ns as f64 / FRAMES as f64 / 1000.0,
+            r.authority_sched_ns.unwrap_or(0) as f64 / FRAMES as f64 / 1000.0,
+            r.worker_sched_ns.unwrap_or(0) as f64 / FRAMES as f64 / 1000.0,
             r.server_cpu_source,
             r.server_cpu_ticks,
             r.server_minflt,

@@ -398,113 +398,113 @@ compositor yet.
   authority-validated action enum yet.
 - Against an **equivalent monolithic Wayland baseline** (real client + same
   authority/protocol/snapshot copy/composition/output, in-process presentation
-  with memory snapshots), the latest release run (`bench-1798192223`, software
-  SHM headless only, not GPU/DRM evidence) measured: direct 19.66 µs CPU/frame;
-  monolithic 44.00 µs/frame (client 15.13 + server 28.87, p50 42.9); **split
-  copy 64.35 µs/frame** (client 17.63 + authority+worker 46.72, p50 55.2,
-  **+46.2%**); **split mapped 76.88 µs/frame** (client 17.81 + authority+worker
-  59.07, p50 70.0, **+74.7%**, negative at this 76.8 KiB fixture); **split arena
-  49.98 µs/frame** (client 18.14 + authority+worker 31.83, p50 43.8, **+13.6%**,
-  `minflt=0`, `arena_allocations=5200`, `arena_retiring_slots=0`). The latest
-  bench is behaviorally unchanged from the preceding run (arena +13.6% now vs
-  +15.7% at `bench-1798190775`) — ordinary run-to-run variance, no material
-  regression. Damage-based composition cut absolute CPU on every path
-  (direct 34.79→19.53; monolithic 57.18→43.22; copy 78.38→61.92; mapped
-  96.05→76.81; arena 65.31→50.13 in the P6/P7 runs), but relative split
-  overhead rose for copy/mapped because fixed IPC/process cost dominates once
-  composition is cheaper; arena remains ~14–17%. Arena still misses the 5%
-  provisional budget and the -20% target; mapped remains negative and copy
-  stays the default. All paths still copy 76,800 snapshot bytes per frame. The
-  5% budget is recorded as **FAIL**. The separate software-GL experiment is
-  also slower split than monolithic (303.34 vs 263.79 µs/frame) and makes no
-  acceleration claim. See `docs/evidence.md`, `docs/m2-hardware-plan.md` and
-  D12/D16/D17/D19/D20/D21/D22/D23/D24/D25/D26/D27 in `docs/decisions.md`.
+  with memory snapshots), fresh paired release runs (bounded 2-CPU software SHM
+  headless lab; not GPU/DRM evidence; 3 baseline samples `bench-1798218799/809/813`
+  and 5 optimized samples `bench-1798218819/829/832/834/837`) reduced absolute
+  CPU on every path: direct 19.60→**14.48**, monolithic 42.85→**33.68**, split
+  copy 63.31→**53.11**, mapped 78.98→**68.38**, split arena 50.98→**39.06**
+  µs/frame (medians; see §Performance and D37). The original **absolute** 5%
+  figure (~46.47 µs/frame) is met by arena's absolute CPU, and monolithic is
+  below the 35.41 µs stretch target, but the **relative** 5% split CPU budget
+  remains **FAIL** (arena median +17.4%, range 13.3–17.9%): the serial
+  single-buffer client alone pays ~2.9 µs/frame extra for the separate
+  release-before-completion flush/wakeup, exceeding the ~1.68 µs 5% allowance
+  at the optimized baseline, and server split-only delta is ~2.4 µs/frame. The
+  shared-memory IPC ring remains **NOT INTRODUCED**; copy remains default and
+  mapped remains negative. All paths still copy 76,800 snapshot bytes per
+  frame. See `docs/evidence.md`, `docs/m2-hardware-plan.md` and
+  D12/D16/D17/D19/D20/D21/D22/D23/D24/D25/D26/D27/D37 in `docs/decisions.md`.
 
 ## Performance and workloads
 
-The newest release run (`bench-1798192223`, bounded 2-CPU software SHM headless
-lab, 1×160×120 fixture over 320×240; **not GPU/DRM evidence**) reported direct
-19.66, monolithic 44.00, split copy 64.35 (+46.2%), mapped 76.88 (+74.7%) and
-arena 49.98 (+13.6%) µs/frame; behaviorally unchanged from the preceding run
-(`bench-1798190775`). The workload rows below are from `bench-1798192223`
-(workload2 split 68,747.4 vs monolithic 42,181.1 fps / 1.63×; workload3
-58,156.8 vs 34,398.8 fps / 1.69×; workload4 occluded 0.93×; idle server/worker
-CPU 0):
+Fresh back-to-back release runs (bounded 2-CPU software SHM headless lab,
+1×160×120 fixture over 320×240; **not GPU/DRM evidence**; baseline 3 samples
+`bench-1798218799/809/813`, optimized 5 samples
+`bench-1798218819/829/832/834/837`) report medians (ranges): direct
+19.60→**14.48** µs/frame; monolithic 42.85→**33.68** (32.83–34.49; client 15.24
++ server 18.44); split copy 63.31→**53.11** (52.23–54.11; +56.0% relative,
+`+47.7%→+57.7%`); split mapped 78.98→**68.38** (66.70–69.14; +103.2%); split
+arena 50.98→**39.06** (38.69–39.53; **+17.4%**, range 13.3–17.9%; client 18.10
++ authority 11.78 + worker 9.16; `minflt=0`, `ipc_fds=0`,
+`arena_allocations=5200`, `arena_retiring_slots=0`). The original absolute 5%
+figure (~46.47 µs/frame) is met by absolute CPU, but relative
+`split_cpu_budget_5pct` remains **FAIL** (see D37 and the floor analysis below).
+Workload rows below are optimized medians over the same 5 runs:
 
-| Workload (release run `bench-1798192223`) | Mode | Throughput | CPU µs/frame (client + server/authority+worker) | p50/p99 µs | Volume/nonvol ctx/frame |
+| Workload (optimized release medians) | Mode | Throughput | CPU µs/frame (client + server/authority+worker) | p50/p99 µs | Volume/nonvol ctx/frame |
 |---|---|---:|---|---:|---|
-| 2 clients ×4 buffers, 1000 frames/client, warm 8 | monolithic control | 42,181.1 fps | 33.52 (12.15 + 21.37) | 139.9/197.5 | 0.125/0.003 |
-| 2 clients ×4 buffers, 1000 frames/client, warm 8 | split arena | 68,747.4 fps (**1.63×**) | 37.92 (12.84 + 25.08) | 167.8/244.5 | 0.668/0.004 |
-| 1 client ×4 buffers, 2000 frames, warm 8 | monolithic control | 34,398.8 fps | 36.99 (12.22 + 24.77) | 91.0/166.8 | 0.250/0.000 |
-| 1 client ×4 buffers, 2000 frames, warm 8 | split arena | 58,156.8 fps (**1.69×**) | 43.79 (14.27 + 29.52) | 93.2/189.7 | 0.787/0.004 |
-| Occluded hidden bottom, 2 clients, 1500 frames, static opaque top | monolithic control | 68,159.3 fps | 24.98 (12.84 + 12.14) | 38.9/55.2 | 0.347/0.001 |
-| Occluded hidden bottom, 2 clients, 1500 frames, static opaque top | split arena | 63,327.1 fps (**0.93×**) | 27.97 (13.09 + 14.88) | 85.9/109.9 | 1.249/0.000 |
+| 2 clients ×4 buffers, 1000 frames/client, warm 8 | monolithic control | 64,738.8 fps | 25.60 (12.55 + 12.94) | 70.6/115.8 | 0.227/0.001 |
+| 2 clients ×4 buffers, 1000 frames/client, warm 8 | split arena | 77,233.9 fps (**1.19×**) | 29.53 (12.94 + 16.59) | 67.2/113.6 | 1.589/0.001 |
+| 1 client ×4 buffers, 2000 frames, warm 8 | monolithic control | 50,331.4 fps | 28.54 (12.50 + 16.04) | 53.5/77.7 | 0.251/0.003 |
+| 1 client ×4 buffers, 2000 frames, warm 8 | split arena | 73,083.5 fps (**1.43×**) | 33.19 (13.63 + 19.69) | 44.7/81.4 | 1.940/0.003 |
+| Occluded hidden bottom, 2 clients, 1500 frames, static opaque top | monolithic control | 72,920.0 fps | 22.64 (13.50 + 9.14) | 28.1/49.2 | 0.994/0.001 |
+| Occluded hidden bottom, 2 clients, 1500 frames, static opaque top | split arena | 73,731.1 fps (**0.99×**) | 25.41 (13.55 + 11.86) | 28.4/55.9 | 1.990/0.001 |
 | Static desktop idle, 400 ms | both | — | server/worker CPU 0 ns (0.0 µs/s) | — | 0/0 |
 
-- **Workload interpretation:** pipelined workloads show a 1.63–1.69×
-  throughput advantage from client/authority/worker parallelism on the 2-CPU
-  lab, with total split CPU/frame 13.1–18.4% higher and higher tail latency;
-  occluded hidden updates show no split throughput advantage (0.93×) and still
-  preserve output header `seq`/pixels with callbacks/releases exactly once,
-  connection IDs preserved and `arena_retiring_slots=0`; idle CPU is zero on
-  both paths; monolithic has no recovery. Concurrent recovery (split arena
-  only; monolithic `recovery=N/A`) ran 2 clients ×4 buffers with pre/post
-  54,679.0 / 30,391.7 fps, epoch 1→2, workers_spawned 1→2, detect→running
-  602 µs, kill→verified output 0.7 ms, accepted connections 2 (IDs 1,2),
-  stale/duplicates 0, retiring slots 0, final pixels oracle-verified.
-- **Composition microbenchmarks:** release, 20,000 ops: full compose 19.62
-  µs/op vs damage compose 5.64 (~71% cheaper, still short of the -80% research
-  target), write_frame 6.20, damage_plus_write 13.42 (previous P6 run: 19.58 /
-  5.94 / 5.56 / 11.63). Output publication is separately ~6.2 µs per visible
-  frame.
+- **Workload interpretation:** shared-path optimizations lowered absolute CPU
+  for both modes, so the pipelined parallelism advantage narrowed to 1.19×
+  (workload2) and 1.43× (workload3) with total split CPU/frame still higher;
+  occluded hidden updates are now ~parity (0.99×) and still preserve output
+  header `seq`/pixels, callbacks/releases exactly once, connection IDs and
+  `arena_retiring_slots=0`; idle CPU is zero on both; monolithic has no
+  recovery. Concurrent recovery (split arena; monolithic `recovery=N/A`) ran
+  2 clients ×4 buffers, epoch 1→2, workers_spawned 1→2, detect 25 µs,
+  detect→running 504 µs, kill→verified output 0.6 ms, accepted connections 2
+  (IDs 1,2), stale/duplicates 0, final pixels oracle-verified.
+- **Composition/publication microbenchmarks (optimized medians/ranges):**
+  release, 20,000 ops: full compose **5.36** (5.20–5.73) vs baseline 19.55;
+  damage compose **1.31** (1.30–1.46) vs 5.63; write_frame **4.85** (4.67–6.28)
+  vs 5.62; damage_plus_write **6.17** (6.07–6.71) vs 11.49 µs/op. Output
+  publication is full-frame for every visible update (no partial path).
 - **Backpressure:** saturation test (copy and arena), 80 attempts with
   `MAX_IN_FLIGHT=64`, paused worker (`recv_pause`, stall 5 s, retire grace 3 s):
   accepted 64, rejected 16, max in-flight 64, `workers_spawned` 2→2 with no
   worker restart; copy FDs 12→75 peak→12 (worker 5→6→5), authority RSS
-  2,828→3,164 KiB, drain 1.9 ms; arena FDs 12/12/12 and 5/5/5, RSS
-  2,972→8,196 KiB, drain 2.2 ms, `arena_free_bytes=67,031,040`. Without the
-  outbound queue this scenario restarted the worker; the queue kept the epoch
-  intact. Lab finding: `net.unix.max_dgram_qlen=10` fills the receive queue
-  around the 11th authority send. Queue is FIFO ≤256 messages with owned
-  descriptors, bookkeeping only on actual send, drained each loop and via
-  `POLLOUT`, cleared on epoch failure/retire/cleanup; stall deadline unchanged.
+  3,728→4,004 KiB, drain 2.1 ms; arena FDs 12/12/12 and 5/5/5, RSS
+  4,004→9,220 KiB, drain 1.6 ms, `arena_free_bytes=67,031,040`; final output
+  verified. Without the outbound queue this scenario restarted the worker; the
+  queue kept the epoch intact. Lab finding: `net.unix.max_dgram_qlen=10` fills
+  the receive queue around the 11th authority send. Queue is FIFO ≤256
+  messages with owned descriptors, bookkeeping only on actual send, drained
+  each loop and via `POLLOUT`, cleared on epoch failure/retire/cleanup; stall
+  deadline unchanged.
 - **Isolated primitives:** release, 100,000 iterations (mean ns/op; not
-  end-to-end frame latency): `session_core_commit_running` 56.5,
-  `session_core_worker_presented_running` 48.4,
-  `ipc_encode_message_into_present` 22.3, `ipc_decode_message_present` 29.1,
-  `arena_slot_allocator_alloc` 38.6, `arena_slot_allocator_free` 42.1,
-  `damage_rect_union_clip` 23.1.
-- **Suite status (fresh verification for the seam increment):**
-  `./lab/run test` passes **81 tests plus 1 ignored** extended target (36 unit +
-  7 `authority_boundary` + 8 bench + 1 faults + 8 hostile + 21 integration;
-  31 s, peak 48,345,088 B, `oom_kill=0`, artifact `test-1798209227`).
-  `./lab/run seam` passes 1 probe + 7 boundary (`seam-1798209258`);
-  `./lab/run gl-seam` passes 1 GL lib oracle + 1 `egl_probe` lib test + 7
-  boundary + 5 release `accelerated_gl` tests (10 s, peak 127,610,880 B,
-  `oom_kill=0`, pids peak 17, `gl-seam-1798209258`); `./lab/run egl-caps`
-  passes the read-only capability probe (`egl-caps-1798202052`); default
-  fmt/clippy/build pass (`fmt-1798209222`, `clippy-1798209222`); feature
-  `drm-smithay-seam` clippy passes (`shell-1798209225`).
-  `./lab/run faults` passes 101/101 seeded recoveries on both copy and arena
-  (`faults-1798208224`); `./lab/run faults-extended` shards 0–3 of 4 re-ran on
-  `d56f290` and pass **100,000/100,000** recoveries across seven courts
-  (482,826 ms test wall; artifacts
-  `faults-extended-1798201286/1411/1533/1655`); `./lab/run bench` passes 8 bench
-  tests (newest `bench-1798192223`: direct 19.66, monolithic 44.00, copy 64.35
-  +46.2%, mapped 76.88 +74.7%, arena 49.98 +13.6% p50 43.8 vs 42.9;
-  behaviorally unchanged, budget still **FAIL**); `./lab/run drm-court` passes
-  default both (`drm-court-1798209268`: probe ok=96/unsupported=9/failed=0,
-  court ok=105/unsupported=4/failed=0, 32/32 recoveries, 96 verified frames,
-  court wall 16,467 ms, 38/38 quarantined reclaimed by fence evidence, deferred
-  0); `./lab/run drm-smithay-seam` passes (`drm-smithay-seam-1798209206`,
-  synthetic guest-only): `ok=48 unsupported=2 failed=0`, court wall 5,581 ms,
-  guest 9 s, container 12 s, peak 1,063,137,280 B, `oom_kill=0`, pids peak 29.
-  A **shared-memory IPC ring is NOT INTRODUCED**; copy remains the default
-  transport and no hardware acceleration/GPU/DRM/scanout evidence is claimed
-  (M2 Step 0 is compile-only; M2 step (a) is a nested software-GL llvmpipe
-  contract experiment; M2(c) seam is a guest-only synthetic experiment; no
-  physical GPU/seat/production DRM worker/R2/R3). The extended court is
-  separately invoked and not part of routine `./lab/run test`.
+  end-to-end frame latency): `session_core_commit_running` 57.3,
+  `session_core_worker_presented_running` 49.4,
+  `ipc_encode_message_into_present` 22.3, `ipc_decode_message_present` 29.4,
+  `arena_slot_allocator_alloc` 37.6, `arena_slot_allocator_free` 37.6,
+  `damage_rect_union_clip` 23.0, `journal_ring_record` 20.1.
+- **Budget floor (measured):** at the optimized 33.68 µs monolithic baseline
+the 5% allowance is ~1.68 µs/frame. The serial single-buffer client alone
+pays ~2.86 µs/frame extra (18.10 vs 15.24) for the separate
+release-before-completion flush/wakeup, and server split-only delta is ~2.44
+µs/frame (20.88 vs 18.44: IPC send/recv, completion round-trip, extra flush and
+shadow bookkeeping). Even a zero-cost server transport cannot meet 5% on this
+serial workload without changing client release/callback batching, which was
+rejected because it harms real single-buffer pipelining and fault-court
+progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
+- **Suite status (fresh verification for D37):**
+  `./lab/run test` passes **105 tests plus 1 ignored** extended target (48 lib +
+  8 `authority_boundary` + 8 bench + 1 faults + 8 hostile + 7 input + 21
+  integration + 4 journal; 25 s, peak 625,635,328 B, `oom_kill=0`, artifact
+  `test-1798218897`). `./lab/run fmt-fix`, `fmt`, `clippy` pass
+  (`fmt-fix-1798218893`, `fmt-1798218893`, `clippy-1798218894`).
+  `./lab/run faults` passes 101/101 seeded recoveries on copy and 101/101 on
+  arena (FD 12/12 both, arena retiring 0, RSS 0/+4 KiB; `faults-1798218922`).
+  Bounded extended-court smoke `faults-extended --shard 0 --shards 100` passes
+  **1000/1000** across all seven courts (`faults-extended-1798218961`, 4.875 s);
+  the full **100,000/100,000** run remains the prior `cfac67b` record (no
+  recovery state-machine/ownership change here). Because shared
+  composition/output/worker modules changed, `seam` (1 probe + 8 boundary,
+  `seam-1798218927`) and `gl-seam` (1 GL lib + 1 `egl_probe` + 8 boundary + 5
+  release `accelerated_gl` tests, 27 s, `gl-seam-1798218932`) were re-run and
+  pass. Guest DRM courts were not re-run (feature-gated and untouched).
+  `./lab/run bench` passes 8 bench tests; newest optimized artifact
+  `bench-1798218837` (medians/ablation in `docs/evidence.md` and D37). A
+  **shared-memory IPC ring is NOT INTRODUCED**; copy remains the default
+  transport and no hardware acceleration/GPU/DRM/physical/scanout evidence is
+  claimed. The extended court is separately invoked and not part of routine
+  `./lab/run test`.
 
 ## Lab usage
 

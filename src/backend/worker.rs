@@ -19,7 +19,7 @@ use crate::backend::software::{
 };
 use crate::core::{SurfaceKey, MAX_LAYERS};
 use crate::ipc::{recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message};
-use crate::output::{write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
+use crate::output::{FrameWriterState, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
 
 pub const FAULT_EXIT_START: &str = "exit_start";
 pub const FAULT_BEFORE_READY_PAUSE: &str = "before_ready_pause";
@@ -391,6 +391,7 @@ struct Worker {
     epoch: u64,
     ipc: OwnedFd,
     output: File,
+    output_state: FrameWriterState,
     layers: BTreeMap<SurfaceKey, ImportedLayer>,
     import_mapped: bool,
     arena: Option<WorkerArenaMap>,
@@ -450,7 +451,8 @@ impl Worker {
             seq: next,
             pid: std::process::id(),
         };
-        write_frame(&self.output, &header, &self.composer.buffer)
+        self.output_state
+            .write_frame(&self.output, &header, &self.composer.buffer)
             .map_err(|e| format!("output write failed: {e}"))?;
         self.frame_seq = next;
         Ok(())
@@ -811,6 +813,12 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
     // this epoch and this process only; ownership is transferred here once.
     let ipc = unsafe { OwnedFd::from_raw_fd(opts.ipc_fd) };
     let output = File::from(unsafe { OwnedFd::from_raw_fd(opts.output_fd) });
+    let output_state = FrameWriterState::new(
+        &output,
+        crate::core::OUTPUT_WIDTH,
+        crate::core::OUTPUT_HEIGHT,
+    )
+    .map_err(|e| format!("output writer state: {e}"))?;
     let arena = match opts.arena_fd {
         Some(raw) => {
             // SAFETY: inherited arena descriptor owned by this worker process.
@@ -823,6 +831,7 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
         epoch: opts.epoch,
         ipc,
         output,
+        output_state,
         layers: BTreeMap::new(),
         import_mapped: opts.import_mapped,
         arena,

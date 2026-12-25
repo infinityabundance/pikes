@@ -141,6 +141,51 @@ pub fn arena_capacity(budget: u64) -> usize {
     rounded.clamp(ARENA_PAGE, MAX_ARENA_BYTES)
 }
 
+/// Copy `height` rows of `row` bytes from an untrusted shared-memory source to
+/// a private destination using volatile accesses only. Volatile reads keep the
+/// copy valid when a client mutates its SHM mapping concurrently; aligned
+/// 8/4-byte volatile word chunks are used when both row pointers are aligned,
+/// falling back to byte copies for unaligned rows. No Rust references into
+/// client memory are created.
+///
+/// # Safety
+/// `src` must be valid for reads up to `stride * height` bytes for the
+/// duration of the call; `dst` must be valid for writes of `row * height`
+/// bytes; the two regions must not overlap.
+pub(crate) unsafe fn copy_rows_volatile(
+    src: *const u8,
+    dst: *mut u8,
+    stride: usize,
+    row: usize,
+    height: usize,
+) {
+    if row == 0 || height == 0 {
+        return;
+    }
+    for y in 0..height {
+        let s = src.add(y * stride);
+        let d = dst.add(y * row);
+        let mut x = 0usize;
+        if (s as usize).is_multiple_of(8) && (d as usize).is_multiple_of(8) {
+            while x + 8 <= row {
+                let v = (s.add(x) as *const u64).read_volatile();
+                (d.add(x) as *mut u64).write_volatile(v);
+                x += 8;
+            }
+        } else if (s as usize).is_multiple_of(4) && (d as usize).is_multiple_of(4) {
+            while x + 4 <= row {
+                let v = (s.add(x) as *const u32).read_volatile();
+                (d.add(x) as *mut u32).write_volatile(v);
+                x += 4;
+            }
+        }
+        while x < row {
+            d.add(x).write_volatile(s.add(x).read_volatile());
+            x += 1;
+        }
+    }
+}
+
 /// Authority-side writable mapping and slot allocator for the snapshot arena.
 pub struct AuthorityArena {
     file: File,
@@ -259,14 +304,13 @@ impl AuthorityArena {
         // allocated slot and fit within `self.len` (checked above), and the
         // slot is not published while being written (session ownership state).
         unsafe {
-            let dst = self.ptr.add(slot_offset);
-            for y in 0..height {
-                let s = src.add(src_offset + y * stride);
-                let d = dst.add(y * row);
-                for x in 0..row {
-                    d.add(x).write_volatile(s.add(x).read_volatile());
-                }
-            }
+            copy_rows_volatile(
+                src.add(src_offset),
+                self.ptr.add(slot_offset),
+                stride,
+                row,
+                height,
+            );
         }
         Ok(())
     }
@@ -436,6 +480,44 @@ mod tests {
         drop(map);
         arena.free_slot(offset, alloc_len);
         assert_eq!(arena.free_bytes(), len);
+    }
+
+    #[test]
+    fn word_volatile_row_copy_matches_byte_copy_for_aligned_and_unaligned_rows() {
+        // Aligned, 4-byte-only and odd byte offsets/strides must all copy
+        // exactly the packed rows of `row` bytes.
+        let src: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(37) ^ 0x5A) as u8)
+            .collect();
+        for (offset, stride, row, height) in [
+            (0usize, 640usize, 640usize, 3usize),
+            (0, 644, 644, 2),
+            (4, 644, 640, 2),
+            (1, 641, 640, 2),
+            (3, 647, 13, 2),
+            (0, 12, 12, 1),
+            (2, 15, 9, 3),
+        ] {
+            let mut dst = vec![0u8; row * height];
+            unsafe {
+                copy_rows_volatile(
+                    src.as_ptr().add(offset),
+                    dst.as_mut_ptr(),
+                    stride,
+                    row,
+                    height,
+                );
+            }
+            let mut expected = vec![0u8; row * height];
+            for y in 0..height {
+                expected[y * row..(y + 1) * row]
+                    .copy_from_slice(&src[offset + y * stride..offset + y * stride + row]);
+            }
+            assert_eq!(
+                dst, expected,
+                "case offset={offset} stride={stride} row={row} height={height}"
+            );
+        }
     }
 
     #[test]

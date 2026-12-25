@@ -236,10 +236,56 @@ impl FrameComposer {
     }
 }
 
+/// Fill the background inside a half-open output rectangle.
+fn fill_background_rect(out: &mut [u8], width: u32, region: Rect) {
+    let mut pattern = [0u8; 16];
+    for chunk in pattern.as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&BACKGROUND);
+    }
+    let row_len = (region.x1 - region.x0) as usize * 4;
+    for oy in region.y0..region.y1 {
+        let row_start = ((oy as usize) * (width as usize) + region.x0 as usize) * 4;
+        let row = &mut out[row_start..row_start + row_len];
+        let mut i = 0usize;
+        while i + 16 <= row_len {
+            row[i..i + 16].copy_from_slice(&pattern);
+            i += 16;
+        }
+        while i + 4 <= row_len {
+            row[i..i + 4].copy_from_slice(&BACKGROUND);
+            i += 4;
+        }
+    }
+}
+
+/// Copy one XRGB8888 row, forcing every output alpha byte to `0xFF` in the
+/// same pass. `row_len` is always a multiple of 4 bytes (one pixel).
+fn copy_xrgb_row_masked(out: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(out.len(), src.len());
+    debug_assert_eq!(out.len() % 4, 0);
+    const ALPHA_16: u128 = 0xFF00_0000_FF00_0000_FF00_0000_FF00_0000;
+    const ALPHA_4: u32 = 0xFF00_0000;
+    let len = out.len();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let bytes: [u8; 16] = src[i..i + 16].try_into().expect("16-byte chunk");
+        let masked = u128::from_le_bytes(bytes) | ALPHA_16;
+        out[i..i + 16].copy_from_slice(&masked.to_le_bytes());
+        i += 16;
+    }
+    while i + 4 <= len {
+        let bytes: [u8; 4] = src[i..i + 4].try_into().expect("4-byte chunk");
+        let masked = u32::from_le_bytes(bytes) | ALPHA_4;
+        out[i..i + 4].copy_from_slice(&masked.to_le_bytes());
+        i += 4;
+    }
+}
+
 /// Incremental composition into a caller-owned buffer: clear the background
-/// only inside `damage` (clipped to the output), then composite all layers
-/// clipped to that region. Uses a row-copy fast path for opaque XRGB layers
-/// (forcing the output alpha byte to `0xFF`).
+/// only inside `damage` (clipped to the output) unless a valid opaque XRGB
+/// layer covers the whole region, then composite all layers clipped to that
+/// region. Uses a masked row-copy fast path for opaque XRGB layers (forcing
+/// the output alpha byte to `0xFF`).
 pub fn compose_damage_into(
     out: &mut [u8],
     width: u32,
@@ -257,12 +303,14 @@ pub fn compose_damage_into(
     if region.is_empty() {
         return true;
     }
-    for oy in region.y0..region.y1 {
-        let row_start = ((oy as usize) * (width as usize) + region.x0 as usize) * 4;
-        let row_len = (region.x1 - region.x0) as usize * 4;
-        for chunk in out[row_start..row_start + row_len].as_chunks_mut::<4>().0 {
-            chunk.copy_from_slice(&BACKGROUND);
-        }
+    // The background is unobservable when a valid opaque XRGB layer covers
+    // the entire clipped damage region: that layer (or a higher one) writes
+    // every pixel in the region regardless of what is underneath it.
+    let opaque_covers_region = layers
+        .iter()
+        .any(|layer| opaque_layer_rect(layer).is_some_and(|rect| rect.contains(region)));
+    if !opaque_covers_region {
+        fill_background_rect(out, width, region);
     }
     for layer in layers {
         composite_layer_in_region(out, width, height, layer, region);
@@ -297,16 +345,15 @@ fn composite_layer_in_region(
         PixelFormat::Xrgb8888 => {
             let sx0 = (clip.x0 - start_x) as usize;
             let sy0 = (clip.y0 - start_y) as usize;
-            let row_pixels = (clip.x1 - clip.x0) as usize;
-            let row_bytes = row_pixels * 4;
+            let row_bytes = (clip.x1 - clip.x0) as usize * 4;
             for oy in clip.y0..clip.y1 {
                 let sy = sy0 + (oy - clip.y0) as usize;
                 let src = (sy * (lw as usize) + sx0) * 4;
                 let dst = ((oy as usize) * (width as usize) + clip.x0 as usize) * 4;
-                out[dst..dst + row_bytes].copy_from_slice(&layer.pixels[src..src + row_bytes]);
-                for chunk in out[dst..dst + row_bytes].as_chunks_mut::<4>().0 {
-                    chunk[3] = 0xFF;
-                }
+                copy_xrgb_row_masked(
+                    &mut out[dst..dst + row_bytes],
+                    &layer.pixels[src..src + row_bytes],
+                );
             }
         }
         PixelFormat::Argb8888 => {
@@ -354,11 +401,18 @@ pub fn compose_views_into(
     if out.len() != out_len {
         return false;
     }
-    for chunk in out.as_chunks_mut::<4>().0 {
-        chunk.copy_from_slice(&BACKGROUND);
-    }
     let out_w = width as i64;
     let out_h = height as i64;
+    fill_background_rect(
+        out,
+        width,
+        Rect {
+            x0: 0,
+            y0: 0,
+            x1: out_w,
+            y1: out_h,
+        },
+    );
 
     for layer in layers {
         let lw = layer.meta.width as i64;
@@ -379,21 +433,28 @@ pub fn compose_views_into(
         if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
             continue;
         }
-        for oy in clip_y0..clip_y1 {
-            let sy = (oy - start_y) as usize;
-            for ox in clip_x0..clip_x1 {
-                let sx = (ox - start_x) as usize;
-                let src = (sy * (lw as usize) + sx) * 4;
-                let dst = ((oy as usize) * (width as usize) + ox as usize) * 4;
-                let s = &layer.pixels[src..src + 4];
-                match layer.meta.format {
-                    PixelFormat::Xrgb8888 => {
-                        out[dst] = s[0];
-                        out[dst + 1] = s[1];
-                        out[dst + 2] = s[2];
-                        out[dst + 3] = 0xFF;
-                    }
-                    PixelFormat::Argb8888 => {
+        match layer.meta.format {
+            PixelFormat::Xrgb8888 => {
+                let sx0 = (clip_x0 - start_x) as usize;
+                let row_bytes = (clip_x1 - clip_x0) as usize * 4;
+                for oy in clip_y0..clip_y1 {
+                    let sy = (oy - start_y) as usize;
+                    let src = (sy * (lw as usize) + sx0) * 4;
+                    let dst = ((oy as usize) * (width as usize) + clip_x0 as usize) * 4;
+                    copy_xrgb_row_masked(
+                        &mut out[dst..dst + row_bytes],
+                        &layer.pixels[src..src + row_bytes],
+                    );
+                }
+            }
+            PixelFormat::Argb8888 => {
+                for oy in clip_y0..clip_y1 {
+                    let sy = (oy - start_y) as usize;
+                    for ox in clip_x0..clip_x1 {
+                        let sx = (ox - start_x) as usize;
+                        let src = (sy * (lw as usize) + sx) * 4;
+                        let dst = ((oy as usize) * (width as usize) + ox as usize) * 4;
+                        let s = &layer.pixels[src..src + 4];
                         let a = s[3] as u32;
                         if a == 0 {
                             continue;

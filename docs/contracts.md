@@ -57,7 +57,10 @@ contract in §12; no runtime accelerated behavior is implemented.
     copied into authority-owned storage: a sealed memfd for the `copy`/`mapped`
     transports, or a page-aligned slot in the persistent snapshot arena for the
     `arena` transport (§3). **All checks occur before pixel copying or snapshot
-    allocation.**
+    allocation.** The row copy uses volatile accesses only; aligned rows use
+    8/4-byte volatile word copies and unaligned rows fall back to byte copies
+    (still volatile; no Rust reference into client memory is created).
+    Row copying semantics, bounds and ownership are unchanged.
   - The client `wl_buffer` is released once the committed contents have been
     copied, regardless of whether the commit was accepted or rejected. A
     release only tells the client it may reuse/overwrite memory; it does not
@@ -341,7 +344,13 @@ invariant is claimed yet).
   backpressure the authority's input/control/Wayland paths. A worker that
   violates the IPC contract is treated as a failed worker for its epoch;
   descriptors are closed with the socket (or with the cleared outbound queue
-  at epoch end).
+  at epoch end). The authority processes at most one queued worker message per
+  level-triggered `poll` wakeup (`drain_current_worker`); any further queued
+  message (for example fault-injected duplicate/stale completions) leaves the
+  socket readable and is processed on the next event-loop iteration. No
+  message is dropped, ordering is preserved, and epoch/sequence validation is
+  unchanged; this avoids a second nonblocking receive that returned `EAGAIN`
+  on every steady-state frame.
 - `ipc_messages`/`ipc_fds_passed` in status count authority→worker sends and
   fds passed. One healthy frame with one layer transfers: `Present` (+1 fd)
   and receives `Presented` (0 fds).
@@ -455,7 +464,14 @@ invariant is claimed yet).
   observe the next frame's pixels under the previous header; checksum failure
   rejects a torn header write, and `seq=0` means no valid frame for the epoch.
   The worker is the only writer; the authority only invalidates to `seq=0`
-  for a new epoch.
+  for a new epoch. The worker, in-process benchmark presenter and direct control
+  use a stateful `FrameWriterState` for the sole writer of a fixed-geometry
+  file: it validates geometry, file length and the currently published slot
+  once at construction, then alternates slots and writes only the pixel slot
+  and the checksummed header (no per-frame `fstat`/header `pread`). The
+  stateless `write_frame` path remains for compatibility and tests; the two
+  must not be mixed on one live file. Both paths use the same slot-alternation,
+  checksum and reader-retry semantics.
 - Deterministic regression tests (`src/output.rs` unit tests): a writer hook
   pauses after pixel write but before header publication and asserts a
   concurrent reader still sees the whole previous frame; a reader hook lets a
@@ -474,8 +490,13 @@ invariant is claimed yet).
   path (`full()`) delegates to the unchanged oracle
   `compose_views_into`/`compose_views`. The incremental path (`damage()`)
   clips the damage rect to the output, clears background only inside that
-  rect, then composites all layers clipped to the rect; opaque XRGB rows use a
-  row-copy fast path that forces the output alpha byte to `0xFF`. Damage is the
+  rect (skipping the background entirely when a valid opaque XRGB layer covers
+  the whole clipped region, since its pixels overwrite the background), then
+  composites all layers clipped to the rect; opaque XRGB rows use a masked
+  row-copy fast path (`u128`/`u32` word lanes, forcing the output alpha byte to
+  `0xFF` in the same pass) and background fill uses 16/4-byte chunks. The
+  full-frame oracle uses the same masked XRGB row path and background fill;
+  ARGB blending and malformed-layer rejection are unchanged. Damage is the
   union of the old and new layer rectangles clipped to the output on
   `Present`/`PresentArena`, and the old rectangle on `Remove`.
 - **Damage, occlusion and output publication semantics:** an update with empty

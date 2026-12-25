@@ -2166,3 +2166,126 @@ integration or model is implemented.
   independence argument can be revisited. Do not promote to a production DRM
   backend without physical/seat/lock/protocol evidence and a Smithay out-fence
   path.
+
+## D37 — Measured shared-path CPU reductions and one-message worker drain (split arena hot path)
+
+- **Decision:** Optimize the measured hot path of all software SHM paths
+  (monolithic/in-process control, direct control and split worker) while keeping
+  the worker boundary, arena ownership/epoch rules, output publication contract
+  and recovery state machines unchanged. Accepted changes:
+  1. **Snapshot row copy (`src/arena.rs`, used by `src/session/mod.rs`):**
+     `copy_rows_volatile` still uses volatile accesses only (no Rust reference
+     into client SHM), but copies aligned rows with 8-byte (`u64`) or 4-byte
+     (`u32`) volatile word chunks and falls back to byte copies for unaligned
+     rows. Bounds checks and the single-copy-into-authority-storage rule are
+     unchanged; a new unit test covers aligned, 4-byte-only and odd
+     offsets/strides against a byte-copy reference.
+  2. **Composition fast paths (`src/backend/software.rs`):**
+     `compose_damage_into` skips the background fill when a valid opaque XRGB
+     layer covers the whole clipped damage region (its pixels overwrite the
+     background anyway; ARGB and malformed layers never qualify), fills the
+     background in 16/4-byte pattern chunks, and copies XRGB rows with a
+     single masked `u128`/`u32` word pass that forces alpha `0xFF` instead of a
+     row copy plus a second alpha pass. `compose_views_into` (the independent
+     full-frame oracle) uses the same masked XRGB row path and background fill;
+     ARGB blending and malformed-layer rules are unchanged. Incremental/full
+     oracle parity tests and the XRGB alpha test remain green.
+  3. **Cached output publication (`src/output.rs`, worker/in-process/direct):**
+     Add `FrameWriterState`, a single-writer cached state that validates
+     geometry, file length and the current published slot once at construction,
+     then alternates the inactive slot and writes only the pixel slot and
+     checksummed header (no per-frame `fstat` or header `pread`). The stateless
+     `write_frame` remains for tests/compatibility; both use the same
+     double-buffer/checksum/reader-retry contract. Used by the worker, the
+     benchmark-only in-process presenter and the direct/microbench controls
+     equivalently. New unit test covers slot alternation, error parity and a
+     fresh state resuming from an existing published slot.
+  4. **Authority worker-message drain (`src/session/mod.rs`):**
+     `drain_current_worker` processes at most one queued worker message per
+     level-triggered `poll` wakeup instead of looping until a nonblocking
+     receive returns `EAGAIN`. Any remaining message leaves the socket readable
+     and is processed on the next event-loop iteration, preserving delivery,
+     ordering, epoch/sequence validation and fault-injection behavior while
+     removing one wasted `recvmsg` syscall per steady-state frame. The
+     `now` instant is reused for timers/outstanding/timeout in an iteration.
+- **Measured baseline bottleneck (temporary profiled run, artifact
+  `bench-1798218149`, stage-profile log preserved there):** monolithic server
+  28.25 µs/frame (snapshot copy 8.29, in-process render 13.54 = compose 6.06 +
+  output 7.39); split-arena authority 18.3 µs/frame and worker 18.1 µs/frame
+  with snapshot copy 8.35, send Present 0.81, authority worker recv 1.98 (two
+  `recvmsg` calls: message + `EAGAIN`), handle Presented 0.48, flush 1.29;
+  worker render 14.36 (compose 6.23 + output 7.05 + occlusion 0.05), completion
+  send 0.82, worker recv 1.78. Profiled constants are inflated by instrumentation;
+  paired unprofiled runs below are authoritative.
+- **Alternatives / negative results:** **fdless IPC syscall path** (`recv`/`send`
+  without ancillary parsing) was implemented and unit-tested, then reverted:
+  isolated two-run arena means were unchanged within noise (server 21.30 vs
+  21.26 µs/frame). **Worker stack-array layer views** (removing per-frame view
+  `Vec`s), **arena-retire allocation reuse**, and **fixed poll-set arrays**
+  (removing per-iteration poll `Vec`s) were also implemented and reverted:
+  individual effects were below run-to-run noise (arena server 20.7–21.9 vs
+  20.7–21.3 µs/frame); their extra code complexity did not earn a measurable
+  gain. **Memory-mapped output publication** was not adopted: page-cache
+  `pwrite` is already ~4.5 µs for 307 KiB and mapping both slots would add
+  ~600 KiB worker RSS plus cross-process mapping-coherence obligations for an
+  expected sub-microsecond gain. A **shared-memory IPC ring is NOT INTRODUCED**:
+  measurement shows the remaining split-only server delta (~2.4–2.6 µs/frame)
+  is IPC/wakeup/flush work, but the serial single-buffer client alone pays
+  ~2.9 µs/frame extra CPU because buffer release is delivered in an earlier
+  flush than the completion callback; that client-side wakeup exceeds the 5%
+  budget (1.68 µs at the optimized 33.68 µs monolithic baseline), so even a
+  zero-cost transport cannot reach 5% on this workload while keeping
+  release-before-completion semantics. Delaying release until completion to
+  merge client wakeups was rejected: it harms real single-buffer pipelining and
+  fault-court progress expectations that rely on release before worker
+  completion.
+- **Risk:** Volatile word copies require natural alignment (checked per row) and
+  preserve only byte-copy semantics under concurrent client mutation, not
+  snapshot atomicity (the existing contract already only promises a bounded
+  byte copy). Background skipping depends on the opaque-XRGB sufficient test
+  (exact pixel length, non-empty rect containing the clipped damage); ARGB and
+  malformed layers never skip background. The cached writer is valid only for a
+  single writer on a fixed-size file and must not be mixed with stateless
+  `write_frame` on a live file; construction validates length/geometry/slot and
+  error behavior matches the stateless path. One-message draining relies on
+  level-triggered `poll`; messages are never dropped or reordered, and each
+  event-loop iteration still services Wayland/control/worker readiness. No
+  arena retirement/epoch rule, snapshot immutability, callback/release
+  semantics, output epoch ownership or IPC protocol format changed; `copy`
+  remains the default transport and software SHM headless remains the only
+  evidence.
+- **Acceptance:** Fresh back-to-back release runs in the same bounded lab
+  config (`bench-1798218799/809/813` baseline 3 samples,
+  `bench-1798218819/829/832/834/837` optimized 5 samples; 2 CPUs, 4 GiB, no
+  swap, offline, unprivileged): monolithic median 42.85 → **33.68 µs/frame**
+  (range 32.83–34.49, −21.4%), split arena median 50.98 → **39.06 µs/frame**
+  (range 38.69–39.53, −23.4%), direct 19.60 → **14.48 µs/frame** (−26%), split
+  copy 63.31 → 53.11, mapped 78.98 → 68.38. Arena authority median 11.78 +
+  worker 9.16 µs/frame (client 18.10). Microbenchmarks: full compose 19.55 →
+  5.36 µs, damage compose 5.63 → 1.31 µs, write_frame 5.62 → 4.85 µs,
+  damage+write 11.49 → 6.17 µs. The original absolute 5% budget figure
+  (≈46.47 µs/frame) is met by absolute CPU (arena 39.06 µs), but the relative
+  `split_cpu_budget_5pct` remains **FAIL**: median overhead 18.8% → **17.4%**
+  (range 13.3–17.9%), because shared savings shrink the baseline denominator
+  and the irreducible client wakeup + IPC/flush delta remains ~5.4 µs
+  (client +2.86, server +2.44 µs/frame). Pipelined throughput advantage narrowed
+  honestly: workload2 median 1.19× (was 1.60–1.73×), workload3 1.43× (was
+  1.87–1.92×), occluded workload4 0.99× (was 0.92–0.93×), with lower absolute
+  CPU/frame on all paths. `./lab/run faults` PASS 101/101 copy and 101/101 arena
+  (FD 12/12, RSS 0/+4 KiB, arena retiring 0); `./lab/run test` PASS 105 passed +
+  1 ignored (48 lib, 8 authority_boundary, 8 bench, 1 faults, 8 hostile, 7
+  input, 21 integration, 4 journal); bounded extended smoke
+  `faults-extended --shard 0 --shards 100` PASS 1000/1000 across all seven
+  courts (`faults-extended-1798218961`); full 100,000-recovery court NOT RUN
+  (no recovery state-machine/ownership change; shard smoke plus 101×2 fault
+  court cover the drain change); fmt/fmt-fix/clippy PASS; `seam` and
+  `gl-seam` PASS because shared composition/output/worker modules changed
+  (1+8 and 1+1+8+5 tests; artifacts `seam-1798218927`, `gl-seam-1798218932`).
+- **Reverse if:** A later change makes client-side release/callback batching or
+  a different completion transport acceptable, or a hardware/accelerated path
+  changes the cost balance so the split-only floor becomes small relative to
+  the baseline; or if masked-copy/background-skip parity ever fails the oracle
+  tests, or a single-writer/multi-writer output use appears (restore stateless
+  or locking semantics). Keep the volatile-copy safety rule, opaque-only
+  background skip, full-frame oracle parity, single-writer publication contract
+  and level-triggered message delivery in any replacement.

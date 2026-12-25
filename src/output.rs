@@ -259,6 +259,98 @@ pub fn write_frame(file: &File, header: &OutputHeader, pixels: &[u8]) -> io::Res
     write_frame_with_hook(file, header, pixels, || {})
 }
 
+/// Cached publication state for the sole writer of a fixed-geometry output
+/// file. The published slot alternates on every write; the file length and
+/// initial slot are validated once at construction so steady-state publication
+/// needs only the pixel and header writes (no per-frame `fstat`/`pread`).
+/// A writer must not mix `FrameWriterState` with stateless `write_frame` calls
+/// on the same file, and the file must not be resized while the state is live.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameWriterState {
+    width: u32,
+    height: u32,
+    format: u16,
+    slot_bytes: usize,
+    last_slot: u8,
+}
+
+impl FrameWriterState {
+    /// Validate `file` for `width`x`height` XRGB8888 publication and capture
+    /// the currently published slot. Returns an error if the file is shorter
+    /// than the declared geometry or has mismatched geometry.
+    pub fn new(file: &File, width: u32, height: u32) -> io::Result<Self> {
+        let header = OutputHeader::invalid(0, width, height);
+        let slot_bytes = header.pixel_bytes().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid output geometry")
+        })?;
+        let expected_len = file_len_for_pixels(slot_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output size overflow"))?;
+        let actual_len = file.metadata()?.len();
+        if actual_len < expected_len as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output file shorter than declared geometry",
+            ));
+        }
+        let last_slot = match read_record(file)? {
+            Some((current, slot)) => {
+                if current.width != width || current.height != height {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "frame geometry does not match output file",
+                    ));
+                }
+                slot
+            }
+            None => 0,
+        };
+        Ok(Self {
+            width,
+            height,
+            format: OUTPUT_FORMAT_XRGB8888,
+            slot_bytes,
+            last_slot,
+        })
+    }
+
+    /// Present a complete frame using cached slot/geometry state.
+    pub fn write_frame(
+        &mut self,
+        file: &File,
+        header: &OutputHeader,
+        pixels: &[u8],
+    ) -> io::Result<()> {
+        if header.seq == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame sequence 0 is reserved for invalid output",
+            ));
+        }
+        if header.width != self.width
+            || header.height != self.height
+            || header.format != self.format
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame geometry does not match output file",
+            ));
+        }
+        if pixels.len() != self.slot_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pixel buffer length mismatch",
+            ));
+        }
+        let new_slot = if self.last_slot == 0 { 1 } else { 0 };
+        let offset = slot_offset(new_slot, self.slot_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "slot offset overflow"))?;
+        file.write_all_at(pixels, offset as u64)?;
+        file.write_all_at(&header.encode_record(new_slot), 0)?;
+        self.last_slot = new_slot;
+        Ok(())
+    }
+}
+
 /// Read a consistent frame, retrying if a writer publishes concurrently.
 /// Returns `Ok(None)` when no valid frame is published for the current header.
 pub fn read_frame(file: &File, max_pixels: usize) -> io::Result<Option<(OutputHeader, Vec<u8>)>> {
@@ -468,6 +560,63 @@ mod tests {
         zero_seq.seq = 0;
         let err = write_frame(&file, &zero_seq, &image(0)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn cached_writer_alternates_slots_and_matches_stateless_publication() {
+        let path = temp_path("cached");
+        let file = create_output_file(&path, 4, 2).unwrap();
+        let rfile = File::open(&path).unwrap();
+        let mut state = FrameWriterState::new(&file, 4, 2).unwrap();
+        let frame_a = image(0xA1);
+        let frame_b = image(0xB2);
+        let frame_c = image(0xC3);
+        let mut slots = Vec::new();
+        for (seq, pixels) in [(1u64, &frame_a), (2, &frame_b), (3, &frame_c)] {
+            state.write_frame(&file, &header(seq, 1), pixels).unwrap();
+            let (got, got_pixels) = read_frame(&rfile, 1024).unwrap().unwrap();
+            assert_eq!(got.seq, seq);
+            assert_eq!(&got_pixels, pixels);
+            slots.push(read_record(&file).unwrap().unwrap().1);
+        }
+        assert_ne!(slots[0], slots[1]);
+        assert_ne!(slots[1], slots[2]);
+
+        // Errors mirror the stateless writer.
+        let mut wrong = header(4, 1);
+        wrong.width = 8;
+        assert_eq!(
+            state
+                .write_frame(&file, &wrong, &[0u8; 8 * 2 * 4])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            state
+                .write_frame(&file, &header(0, 1), &frame_a)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            state
+                .write_frame(&file, &header(4, 1), &[0u8; 3])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // A fresh state captures the currently published slot and continues
+        // alternating without touching the published frame.
+        let mut restarted = FrameWriterState::new(&file, 4, 2).unwrap();
+        restarted
+            .write_frame(&file, &header(4, 1), &frame_a)
+            .unwrap();
+        let (got, got_pixels) = read_frame(&rfile, 1024).unwrap().unwrap();
+        assert_eq!(got.seq, 4);
+        assert_eq!(got_pixels, frame_a);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
