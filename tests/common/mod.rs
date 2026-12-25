@@ -138,6 +138,18 @@ impl SessionProc {
         Self::launch_internal(1000, 3000, None, None, Some(transport), false, None)
     }
 
+    pub fn launch_arena_with_budget(stall_ms: u64, retire_ms: u64, budget: u64) -> Self {
+        Self::launch_internal(
+            stall_ms,
+            retire_ms,
+            None,
+            Some(budget),
+            Some("arena"),
+            false,
+            None,
+        )
+    }
+
     pub fn launch_with_snapshot_budget(
         stall_ms: u64,
         retire_ms: u64,

@@ -19,6 +19,9 @@ pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 /// or allocating a new snapshot. The default is sized for the headless lab
 /// workload; sessions may override it (for example in admission tests).
 pub const MAX_AGGREGATE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound for the authority-owned snapshot arena byte range (defaults to
+/// the aggregate snapshot budget).
+pub const MAX_ARENA_BYTES: usize = MAX_AGGREGATE_SNAPSHOT_BYTES as usize;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_IN_FLIGHT: usize = 64;
 pub const MAX_PENDING_CALLBACKS: usize = 128;
@@ -444,7 +447,7 @@ impl SessionCore {
                     self.restore = None;
                     self.phase = WorkerPhase::Running;
                     self.consecutive_failures = 0;
-                    self.presented_seq = seq;
+                    self.presented_seq = self.presented_seq.max(seq);
                     // Only commits covered by the restoration Hello's watermark
                     // are satisfied by the restored frame.
                     let covered: Vec<u64> = self
@@ -482,13 +485,15 @@ impl SessionCore {
                     }
                 } else if let Some(use_) = self.in_flight.remove(&seq) {
                     self.uncompleted.remove(&seq);
-                    self.presented_seq = seq;
+                    self.presented_seq = self.presented_seq.max(seq);
                     effects.push(Effect::CompleteCallbacks { seq });
                     if !self.snapshot_referenced(use_.snapshot) {
                         effects.push(Effect::ReleaseSnapshot(use_.snapshot));
                     }
                 } else if self.pending_removes.remove(&seq) {
                     // Removal acknowledgement; no callback is associated with it.
+                    // It still advances the worker acknowledgement watermark.
+                    self.presented_seq = self.presented_seq.max(seq);
                 } else {
                     // Duplicate, unknown or out-of-order completion: idempotent.
                     self.duplicates_ignored += 1;

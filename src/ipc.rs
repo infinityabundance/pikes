@@ -16,6 +16,7 @@ use rustix::net::{
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
 };
 
+use crate::arena::{ARENA_PAGE, MAX_ARENA_BYTES};
 use crate::core::{
     PixelFormat, SurfaceKey, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES, MAX_SURFACE_DIM,
 };
@@ -24,13 +25,17 @@ pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
 pub const IPC_VERSION: u16 = 1;
 pub const IPC_HEADER_LEN: usize = 64;
 const LAYER_RECORD_LEN: usize = 48;
+const ARENA_LAYER_RECORD_LEN: usize = 64;
 const PRESENT_PAYLOAD_LEN: usize = 24;
+const PRESENT_ARENA_PAYLOAD_LEN: usize = 40;
 const MAX_ERROR_TEXT: usize = 512;
 
 pub const KIND_HELLO: u16 = 1;
 pub const KIND_PRESENT: u16 = 2;
 pub const KIND_REMOVE: u16 = 3;
 pub const KIND_SHUTDOWN: u16 = 4;
+pub const KIND_HELLO_ARENA: u16 = 5;
+pub const KIND_PRESENT_ARENA: u16 = 6;
 pub const KIND_READY: u16 = 10;
 pub const KIND_PRESENTED: u16 = 11;
 pub const KIND_ERROR: u16 = 12;
@@ -59,6 +64,13 @@ impl LayerMeta {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaLayer {
+    pub meta: LayerMeta,
+    pub offset: u64,
+    pub len: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     Hello {
@@ -70,6 +82,18 @@ pub enum Message {
         epoch: u64,
         seq: u64,
         layer: LayerMeta,
+    },
+    HelloArena {
+        epoch: u64,
+        seq: u64,
+        layers: Vec<ArenaLayer>,
+    },
+    PresentArena {
+        epoch: u64,
+        seq: u64,
+        layer: LayerMeta,
+        offset: u64,
+        len: u64,
     },
     Remove {
         epoch: u64,
@@ -101,7 +125,12 @@ impl Message {
         match self {
             Message::Hello { layers, .. } => layers.len(),
             Message::Present { .. } => 1,
-            _ => 0,
+            Message::HelloArena { .. } | Message::PresentArena { .. } => 0,
+            Message::Remove { .. }
+            | Message::Shutdown { .. }
+            | Message::Ready { .. }
+            | Message::Presented { .. }
+            | Message::Error { .. } => 0,
         }
     }
 
@@ -111,6 +140,8 @@ impl Message {
             Message::Present { .. } => KIND_PRESENT,
             Message::Remove { .. } => KIND_REMOVE,
             Message::Shutdown { .. } => KIND_SHUTDOWN,
+            Message::HelloArena { .. } => KIND_HELLO_ARENA,
+            Message::PresentArena { .. } => KIND_PRESENT_ARENA,
             Message::Ready { .. } => KIND_READY,
             Message::Presented { .. } => KIND_PRESENTED,
             Message::Error { .. } => KIND_ERROR,
@@ -121,6 +152,8 @@ impl Message {
         match self {
             Message::Hello { epoch, .. }
             | Message::Present { epoch, .. }
+            | Message::HelloArena { epoch, .. }
+            | Message::PresentArena { epoch, .. }
             | Message::Remove { epoch, .. }
             | Message::Shutdown { epoch }
             | Message::Ready { epoch }
@@ -151,9 +184,6 @@ impl fmt::Display for IpcError {
 
 impl std::error::Error for IpcError {}
 
-fn put_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
 fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -221,6 +251,28 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     Ok(())
 }
 
+fn validate_arena_slice(meta: &LayerMeta, offset: u64, len: u64) -> Result<(), IpcError> {
+    validate_layer_meta(meta)?;
+    let expect = u64::try_from(
+        meta.pixel_len()
+            .ok_or(IpcError::Protocol("snapshot over limit"))?,
+    )
+    .map_err(|_| IpcError::Protocol("arena length"))?;
+    if len != expect {
+        return Err(IpcError::Protocol("arena slice length mismatch"));
+    }
+    if !offset.is_multiple_of(ARENA_PAGE as u64) {
+        return Err(IpcError::Protocol("arena offset not page aligned"));
+    }
+    let end = offset
+        .checked_add(len)
+        .ok_or(IpcError::Protocol("arena slice overflow"))?;
+    if end > MAX_ARENA_BYTES as u64 {
+        return Err(IpcError::Protocol("arena slice over limit"));
+    }
+    Ok(())
+}
+
 fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_u64(out, meta.surface.connection.0);
     put_u64(out, meta.surface.surface);
@@ -265,28 +317,77 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
 }
 
 pub fn encode_message(msg: &Message) -> Result<Vec<u8>, IpcError> {
-    let mut payload = Vec::new();
-    let (kind, epoch, seq, arg0, arg1, arg2, arg3) = match msg {
+    let mut out = Vec::new();
+    encode_message_into(msg, &mut out)?;
+    Ok(out)
+}
+
+/// Encode `msg` into `out`, reusing its existing allocation. `out` is cleared
+/// and contains the complete frame on success. An error may leave partial
+/// bytes in `out`; the next call clears them.
+pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcError> {
+    out.clear();
+    out.resize(IPC_HEADER_LEN, 0);
+    let (kind, epoch, seq, arg0, arg1, arg2, arg3): (u16, u64, u64, u64, u64, u64, u64) = match msg
+    {
         Message::Hello { epoch, seq, layers } => {
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
             for layer in layers {
                 validate_layer_meta(layer)?;
-                encode_layer_meta(&mut payload, layer);
+                encode_layer_meta(out, layer);
             }
             (KIND_HELLO, *epoch, *seq, layers.len() as u64, 0, 0, 0)
         }
         Message::Present { epoch, seq, layer } => {
             validate_layer_meta(layer)?;
-            put_u32(&mut payload, layer.width);
-            put_u32(&mut payload, layer.height);
-            put_i32(&mut payload, layer.x);
-            put_i32(&mut payload, layer.y);
-            put_u32(&mut payload, layer.format.to_wl());
-            put_u32(&mut payload, 0);
+            put_u32(out, layer.width);
+            put_u32(out, layer.height);
+            put_i32(out, layer.x);
+            put_i32(out, layer.y);
+            put_u32(out, layer.format.to_wl());
+            put_u32(out, 0);
             (
                 KIND_PRESENT,
+                *epoch,
+                *seq,
+                layer.surface.connection.0,
+                layer.surface.surface,
+                layer.generation,
+                0,
+            )
+        }
+        Message::HelloArena { epoch, seq, layers } => {
+            if layers.len() > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            for layer in layers {
+                validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
+                encode_layer_meta(out, &layer.meta);
+                put_u64(out, layer.offset);
+                put_u64(out, layer.len);
+            }
+            (KIND_HELLO_ARENA, *epoch, *seq, layers.len() as u64, 0, 0, 0)
+        }
+        Message::PresentArena {
+            epoch,
+            seq,
+            layer,
+            offset,
+            len,
+        } => {
+            validate_arena_slice(layer, *offset, *len)?;
+            put_u32(out, layer.width);
+            put_u32(out, layer.height);
+            put_i32(out, layer.x);
+            put_i32(out, layer.y);
+            put_u32(out, layer.format.to_wl());
+            put_u32(out, 0);
+            put_u64(out, *offset);
+            put_u64(out, *len);
+            (
+                KIND_PRESENT_ARENA,
                 *epoch,
                 *seq,
                 layer.surface.connection.0,
@@ -333,27 +434,29 @@ pub fn encode_message(msg: &Message) -> Result<Vec<u8>, IpcError> {
             if message.len() > MAX_ERROR_TEXT {
                 return Err(IpcError::Protocol("error text too long"));
             }
-            payload.extend_from_slice(message.as_bytes());
+            out.extend_from_slice(message.as_bytes());
             (KIND_ERROR, *epoch, 0, *code as u64, 0, 0, 0)
         }
     };
-    if payload.len() > MAX_MESSAGE_BYTES - IPC_HEADER_LEN {
+    let payload_len = out.len() - IPC_HEADER_LEN;
+    if payload_len > MAX_MESSAGE_BYTES - IPC_HEADER_LEN {
+        out.clear();
         return Err(IpcError::Protocol("payload over limit"));
     }
-    let mut out = Vec::with_capacity(IPC_HEADER_LEN + payload.len());
-    put_u32(&mut out, IPC_MAGIC);
-    put_u16(&mut out, IPC_VERSION);
-    put_u16(&mut out, kind);
-    put_u64(&mut out, epoch);
-    put_u64(&mut out, seq);
-    put_u64(&mut out, arg0);
-    put_u64(&mut out, arg1);
-    put_u64(&mut out, arg2);
-    put_u64(&mut out, arg3);
-    put_u32(&mut out, payload.len() as u32);
-    put_u32(&mut out, msg.expected_fds() as u32);
-    out.extend_from_slice(&payload);
-    Ok(out)
+    let mut header = [0u8; IPC_HEADER_LEN];
+    header[0..4].copy_from_slice(&IPC_MAGIC.to_le_bytes());
+    header[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
+    header[6..8].copy_from_slice(&kind.to_le_bytes());
+    header[8..16].copy_from_slice(&epoch.to_le_bytes());
+    header[16..24].copy_from_slice(&seq.to_le_bytes());
+    header[24..32].copy_from_slice(&arg0.to_le_bytes());
+    header[32..40].copy_from_slice(&arg1.to_le_bytes());
+    header[40..48].copy_from_slice(&arg2.to_le_bytes());
+    header[48..56].copy_from_slice(&arg3.to_le_bytes());
+    header[56..60].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    header[60..64].copy_from_slice(&(msg.expected_fds() as u32).to_le_bytes());
+    out[..IPC_HEADER_LEN].copy_from_slice(&header);
+    Ok(())
 }
 
 pub fn decode_message(
@@ -444,6 +547,71 @@ pub fn decode_message(
             validate_layer_meta(&layer)?;
             Message::Present { epoch, seq, layer }
         }
+        KIND_HELLO_ARENA => {
+            if arg1 != 0 || arg2 != 0 || arg3 != 0 {
+                return Err(IpcError::Protocol("nonzero hello arena fields"));
+            }
+            let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
+            if count > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            if payload_len != count * ARENA_LAYER_RECORD_LEN {
+                return Err(IpcError::Protocol("hello arena payload length"));
+            }
+            let mut layers = Vec::with_capacity(count);
+            for _ in 0..count {
+                let meta = decode_layer_meta(&mut payload)?;
+                let offset = payload.u64()?;
+                let len = payload.u64()?;
+                validate_arena_slice(&meta, offset, len)?;
+                layers.push(ArenaLayer { meta, offset, len });
+            }
+            if payload.remaining() != 0 {
+                return Err(IpcError::Protocol("trailing hello arena bytes"));
+            }
+            Message::HelloArena { epoch, seq, layers }
+        }
+        KIND_PRESENT_ARENA => {
+            if arg3 != 0 {
+                return Err(IpcError::Protocol("nonzero present arena field"));
+            }
+            if payload_len != PRESENT_ARENA_PAYLOAD_LEN {
+                return Err(IpcError::Protocol("present arena payload length"));
+            }
+            let width = payload.u32()?;
+            let height = payload.u32()?;
+            let x = payload.i32()?;
+            let y = payload.i32()?;
+            let format_raw = payload.u32()?;
+            let reserved = payload.u32()?;
+            if reserved != 0 {
+                return Err(IpcError::Protocol("nonzero present arena reserved"));
+            }
+            let offset = payload.u64()?;
+            let len = payload.u64()?;
+            let format = PixelFormat::from_wl(format_raw)
+                .ok_or(IpcError::Protocol("unsupported pixel format"))?;
+            let layer = LayerMeta {
+                surface: SurfaceKey {
+                    connection: crate::core::ConnectionId(arg0),
+                    surface: arg1,
+                },
+                generation: arg2,
+                width,
+                height,
+                x,
+                y,
+                format,
+            };
+            validate_arena_slice(&layer, offset, len)?;
+            Message::PresentArena {
+                epoch,
+                seq,
+                layer,
+                offset,
+                len,
+            }
+        }
         KIND_REMOVE => {
             if payload_len != 0 || arg3 != 0 {
                 return Err(IpcError::Protocol("remove trailing data"));
@@ -510,17 +678,29 @@ pub fn send_message(
     msg: &Message,
     fds: &[BorrowedFd<'_>],
 ) -> Result<(), IpcError> {
+    let mut buf = Vec::new();
+    send_message_into(socket, msg, fds, &mut buf)
+}
+
+/// Send `msg` using `buf` as a reusable encoding buffer (no steady-state heap
+/// allocation once the buffer has grown to the message size).
+pub fn send_message_into(
+    socket: BorrowedFd<'_>,
+    msg: &Message,
+    fds: &[BorrowedFd<'_>],
+    buf: &mut Vec<u8>,
+) -> Result<(), IpcError> {
     if fds.len() != msg.expected_fds() {
         return Err(IpcError::Protocol("descriptor count mismatch on send"));
     }
-    let bytes = encode_message(msg)?;
+    encode_message_into(msg, buf)?;
     let mut cmsg_space =
         [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_MESSAGE))];
     let mut ctrl = SendAncillaryBuffer::new(&mut cmsg_space);
     if !fds.is_empty() && !ctrl.push(SendAncillaryMessage::ScmRights(fds)) {
         return Err(IpcError::Protocol("ancillary buffer full"));
     }
-    let iov = [IoSlice::new(&bytes)];
+    let iov = [IoSlice::new(buf)];
     loop {
         match sendmsg(
             socket,
@@ -528,7 +708,7 @@ pub fn send_message(
             &mut ctrl,
             SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
         ) {
-            Ok(n) if n == bytes.len() => return Ok(()),
+            Ok(n) if n == buf.len() => return Ok(()),
             Ok(_) => return Err(IpcError::Protocol("short send")),
             Err(Errno::INTR) => continue,
             Err(Errno::AGAIN) => return Err(IpcError::WouldBlock),
@@ -541,7 +721,21 @@ pub fn recv_message(
     socket: BorrowedFd<'_>,
     nonblocking: bool,
 ) -> Result<Option<(Message, Vec<OwnedFd>)>, IpcError> {
-    let mut buf = vec![0u8; MAX_MESSAGE_BYTES];
+    let mut buf = Vec::new();
+    recv_message_into(socket, nonblocking, &mut buf)
+}
+
+/// Receive one message using `buf` as a reusable receive buffer. The buffer is
+/// sized to `MAX_MESSAGE_BYTES` once and reused thereafter; decoded messages
+/// own their fields so `buf` is free for the next receive.
+pub fn recv_message_into(
+    socket: BorrowedFd<'_>,
+    nonblocking: bool,
+    buf: &mut Vec<u8>,
+) -> Result<Option<(Message, Vec<OwnedFd>)>, IpcError> {
+    if buf.len() != MAX_MESSAGE_BYTES {
+        buf.resize(MAX_MESSAGE_BYTES, 0);
+    }
     let mut cmsg_space =
         [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_MESSAGE))];
     let mut ctrl = RecvAncillaryBuffer::new(&mut cmsg_space);
@@ -550,7 +744,7 @@ pub fn recv_message(
         flags |= RecvFlags::DONTWAIT;
     }
     let result = loop {
-        let mut iov = [std::io::IoSliceMut::new(&mut buf)];
+        let mut iov = [std::io::IoSliceMut::new(buf.as_mut_slice())];
         match recvmsg(socket, &mut iov, &mut ctrl, flags) {
             Ok(r) => break r,
             Err(Errno::INTR) => continue,
@@ -584,8 +778,7 @@ pub fn recv_message(
     if result.bytes > buf.len() || result.flags.contains(ReturnFlags::TRUNC) {
         return Err(IpcError::Protocol("message truncated"));
     }
-    buf.truncate(result.bytes);
-    decode_message(&buf, fds).map(Some)
+    decode_message(&buf[..result.bytes], fds).map(Some)
 }
 
 #[cfg(test)]
@@ -623,6 +816,81 @@ mod tests {
         let _ = &mut fd;
         let (decoded, _fds) = decode_message(&bytes, vec![fd]).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn arena_messages_roundtrip_and_validate_slices() {
+        let pixel_len = u64::from(meta().width * meta().height * 4);
+        assert_eq!(pixel_len, 512);
+        let present = Message::PresentArena {
+            epoch: 3,
+            seq: 4,
+            layer: meta(),
+            offset: ARENA_PAGE as u64,
+            len: pixel_len,
+        };
+        let bytes = encode_message(&present).unwrap();
+        let (decoded, fds) = decode_message(&bytes, vec![]).unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(decoded, present);
+
+        let hello = Message::HelloArena {
+            epoch: 3,
+            seq: 5,
+            layers: vec![ArenaLayer {
+                meta: meta(),
+                offset: ARENA_PAGE as u64,
+                len: pixel_len,
+            }],
+        };
+        let bytes = encode_message(&hello).unwrap();
+        let (decoded, fds) = decode_message(&bytes, vec![]).unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(decoded, hello);
+
+        // Length must match geometry; offsets must be page aligned and in range.
+        for bad in [
+            Message::PresentArena {
+                epoch: 3,
+                seq: 4,
+                layer: meta(),
+                offset: ARENA_PAGE as u64,
+                len: pixel_len - 1,
+            },
+            Message::PresentArena {
+                epoch: 3,
+                seq: 4,
+                layer: meta(),
+                offset: 1,
+                len: pixel_len,
+            },
+            Message::PresentArena {
+                epoch: 3,
+                seq: 4,
+                layer: meta(),
+                offset: MAX_ARENA_BYTES as u64,
+                len: pixel_len,
+            },
+        ] {
+            assert!(matches!(encode_message(&bad), Err(IpcError::Protocol(_))));
+        }
+
+        // A descriptor passed with an arena message is rejected and closed.
+        let fd =
+            rustix::fs::memfd_create("arena-test-fd", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        assert!(matches!(
+            decode_message(&bytes, vec![fd]),
+            Err(IpcError::Protocol("descriptor count mismatch"))
+        ));
+
+        // Decoding rejects a corrupted unaligned offset.
+        let mut corrupt = encode_message(&present).unwrap();
+        let offset_at = IPC_HEADER_LEN + PRESENT_PAYLOAD_LEN;
+        corrupt[offset_at..offset_at + 8].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            decode_message(&corrupt, vec![]),
+            Err(IpcError::Protocol("arena offset not page aligned"))
+        ));
     }
 
     #[test]

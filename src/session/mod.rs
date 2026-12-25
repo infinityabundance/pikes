@@ -36,6 +36,7 @@ use wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 
+use crate::arena::{arena_capacity, AuthorityArena};
 use crate::backend::software::{compose_views_into, ensure_frame_buffer, LayerView};
 use crate::backend::worker::FAULT_NAMES;
 use crate::core::{
@@ -43,7 +44,7 @@ use crate::core::{
     SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_SURFACE_DIM,
     OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
-use crate::ipc::{recv_message, send_message, IpcError, LayerMeta, Message};
+use crate::ipc::{recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message};
 use crate::output::{
     create_output_file, invalidate_output, write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888,
     OUTPUT_VERSION,
@@ -60,6 +61,11 @@ pub enum SnapshotTransport {
     /// Copy client rows directly into a writable mapping of the memfd, unmap,
     /// seal it (fewer copies; measured slower for the 76.8 KiB lab fixture).
     Mapped,
+    /// Persistent authority-owned snapshot arena: client rows are copied once
+    /// directly into a page-aligned slot; the worker maps the arena read-only
+    /// once and receives `(offset, len)` slices without per-frame memfd,
+    /// mapping or descriptor transfer.
+    Arena,
 }
 
 /// Deterministic output-establishment failure injection for tests.
@@ -121,6 +127,14 @@ pub enum SnapshotStorage {
     /// Benchmark-only in-process presenter storage; same authority-owned copy
     /// without memfd sealing or descriptor transfer.
     Memory(Vec<u8>),
+    /// Slot in the authority-owned snapshot arena. `len` is the logical pixel
+    /// length; `alloc_len` is the page-rounded allocation returned by the
+    /// arena allocator.
+    Arena {
+        offset: usize,
+        alloc_len: usize,
+        len: usize,
+    },
 }
 
 pub struct SnapshotEntry {
@@ -128,6 +142,10 @@ pub struct SnapshotEntry {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
+    /// For arena slots: the last `(epoch, seq)` message that referenced this
+    /// slot. Its retirement waits for that epoch to acknowledge `seq` or for
+    /// the epoch's worker process to be gone.
+    pub sent: Option<(u64, u64)>,
 }
 
 impl SnapshotEntry {
@@ -140,14 +158,26 @@ impl SnapshotEntry {
     pub fn file(&self) -> Option<&File> {
         match &self.storage {
             SnapshotStorage::Sealed(file) => Some(file),
-            SnapshotStorage::Memory(_) => None,
+            SnapshotStorage::Memory(_) | SnapshotStorage::Arena { .. } => None,
         }
     }
 
     pub fn memory(&self) -> Option<&[u8]> {
         match &self.storage {
             SnapshotStorage::Memory(pixels) => Some(pixels.as_slice()),
-            SnapshotStorage::Sealed(_) => None,
+            SnapshotStorage::Sealed(_) | SnapshotStorage::Arena { .. } => None,
+        }
+    }
+
+    /// `(offset, alloc_len, len)` for an arena-backed snapshot.
+    pub fn arena(&self) -> Option<(usize, usize, usize)> {
+        match &self.storage {
+            SnapshotStorage::Arena {
+                offset,
+                alloc_len,
+                len,
+            } => Some((*offset, *alloc_len, *len)),
+            SnapshotStorage::Sealed(_) | SnapshotStorage::Memory(_) => None,
         }
     }
 }
@@ -223,6 +253,19 @@ struct RetiredWorker {
     ipc: Option<OwnedFd>,
     child: Option<Child>,
     deadline: Instant,
+    /// Worker epoch this process belongs to (for arena slot quarantine).
+    epoch: u64,
+}
+
+/// An arena slot awaiting retirement. `epoch`/`seq` identify the last message
+/// that published the slot's contents; the slot is reusable only after the
+/// worker acknowledgement watermark covers `seq` (current epoch) or after no
+/// retired worker of `epoch` remains (superseded epoch).
+struct ArenaRetire {
+    offset: usize,
+    alloc_len: usize,
+    epoch: u64,
+    seq: u64,
 }
 
 struct WorkerRuntime {
@@ -272,6 +315,8 @@ pub struct SessionState {
     output_epoch: u64,
     output_file: File,
     output_fault: Option<OutputFault>,
+    arena: Option<AuthorityArena>,
+    arena_retire: Vec<ArenaRetire>,
     config: SessionConfig,
     snapshots: BTreeMap<SnapshotId, SnapshotEntry>,
     next_snapshot_id: u64,
@@ -296,6 +341,9 @@ pub struct SessionState {
     recovering_from_failure: bool,
     ipc_messages: u64,
     ipc_fds_passed: u64,
+    worker_send_buf: Vec<u8>,
+    worker_recv_buf: Vec<u8>,
+    retired_recv_buf: Vec<u8>,
     snapshot_bytes_copied: u64,
     snapshots_created: u64,
     output_failures: u64,
@@ -370,7 +418,7 @@ impl SessionState {
                 }
                 Effect::CompleteCallbacks { seq } => self.complete_callbacks(seq),
                 Effect::ReleaseSnapshot(id) => {
-                    self.snapshots.remove(&id);
+                    self.release_snapshot(id);
                 }
                 Effect::SendHello { epoch, seq, layers } => {
                     if self.config.in_process_presenter {
@@ -426,6 +474,71 @@ impl SessionState {
         for (epoch, reason) in deferred {
             self.handle_worker_failure(epoch, reason, depth + 1);
         }
+        self.flush_arena_retire();
+    }
+
+    /// Remove a snapshot and retire its arena slot (if any) according to the
+    /// worker acknowledgement watermark / retired-worker quarantine.
+    fn release_snapshot(&mut self, id: SnapshotId) {
+        let Some(entry) = self.snapshots.remove(&id) else {
+            return;
+        };
+        if let SnapshotStorage::Arena {
+            offset, alloc_len, ..
+        } = entry.storage
+        {
+            match entry.sent {
+                Some((epoch, seq)) if seq > 0 => {
+                    self.arena_retire.push(ArenaRetire {
+                        offset,
+                        alloc_len,
+                        epoch,
+                        seq,
+                    });
+                    self.flush_arena_retire();
+                }
+                _ => self.free_arena_slot(offset, alloc_len),
+            }
+        }
+    }
+
+    fn free_arena_slot(&mut self, offset: usize, alloc_len: usize) {
+        if let Some(arena) = self.arena.as_mut() {
+            arena.free_slot(offset, alloc_len);
+        }
+    }
+
+    /// Return retired arena slots whose publication can no longer be read by
+    /// any live worker process. Slots released for a superseded epoch wait for
+    /// all retired workers of that epoch to be reaped; slots released for the
+    /// current epoch wait for its presentation acknowledgement watermark.
+    fn flush_arena_retire(&mut self) {
+        if self.arena.is_none() || self.arena_retire.is_empty() {
+            return;
+        }
+        let current_epoch = self.core.epoch.0;
+        let presented = self.core.presented_seq;
+        let retired_epochs: Vec<u64> = self.worker.retired.iter().map(|r| r.epoch).collect();
+        let mut keep = Vec::new();
+        let mut free = Vec::new();
+        for record in self.arena_retire.drain(..) {
+            let safe = if record.epoch == current_epoch {
+                presented >= record.seq
+            } else {
+                !retired_epochs.contains(&record.epoch)
+            };
+            if safe {
+                free.push((record.offset, record.alloc_len));
+            } else {
+                keep.push(record);
+            }
+        }
+        self.arena_retire = keep;
+        if let Some(arena) = self.arena.as_mut() {
+            for (offset, alloc_len) in free {
+                arena.free_slot(offset, alloc_len);
+            }
+        }
     }
 
     fn complete_callbacks(&mut self, seq: u64) {
@@ -439,14 +552,10 @@ impl SessionState {
 
     fn send_present(&mut self, seq: u64, layer: Layer) -> bool {
         let epoch = self.core.epoch.0;
-        let Some(entry) = self.snapshots.get(&layer.snapshot) else {
+        if !self.snapshots.contains_key(&layer.snapshot) {
             self.set_last_error("present references missing snapshot");
             return false;
-        };
-        let Some(ipc) = self.worker.ipc.as_ref() else {
-            self.set_last_error("present without worker ipc");
-            return false;
-        };
+        }
         let meta = LayerMeta {
             surface: layer.surface,
             generation: layer.generation,
@@ -456,23 +565,49 @@ impl SessionState {
             y: layer.y,
             format: layer.format,
         };
-        let Some(file) = entry.file() else {
-            self.set_last_error("present references non-file snapshot");
+        let arena_slice = self.snapshots.get(&layer.snapshot).and_then(|e| e.arena());
+        let Some(ipc) = self.worker.ipc.as_ref() else {
+            self.set_last_error("present without worker ipc");
             return false;
         };
-        let fd = file.as_fd();
-        match send_message(
-            ipc.as_fd(),
-            &Message::Present {
-                epoch,
-                seq,
-                layer: meta,
-            },
-            &[fd],
-        ) {
+        let (message, fd_opt) = if let Some((offset, _alloc_len, len)) = arena_slice {
+            (
+                Message::PresentArena {
+                    epoch,
+                    seq,
+                    layer: meta,
+                    offset: offset as u64,
+                    len: len as u64,
+                },
+                None,
+            )
+        } else {
+            let Some(file) = self.snapshots.get(&layer.snapshot).and_then(|e| e.file()) else {
+                self.set_last_error("present references non-file snapshot");
+                return false;
+            };
+            (
+                Message::Present {
+                    epoch,
+                    seq,
+                    layer: meta,
+                },
+                Some(file.as_fd()),
+            )
+        };
+        let passes_fd = fd_opt.is_some();
+        let fds: Vec<BorrowedFd<'_>> = fd_opt.into_iter().collect();
+        match send_message_into(ipc.as_fd(), &message, &fds, &mut self.worker_send_buf) {
             Ok(()) => {
                 self.ipc_messages = self.ipc_messages.saturating_add(1);
-                self.ipc_fds_passed = self.ipc_fds_passed.saturating_add(1);
+                if passes_fd {
+                    self.ipc_fds_passed = self.ipc_fds_passed.saturating_add(1);
+                }
+                if arena_slice.is_some() {
+                    if let Some(entry) = self.snapshots.get_mut(&layer.snapshot) {
+                        entry.sent = Some((epoch, seq));
+                    }
+                }
                 true
             }
             Err(e) => {
@@ -488,7 +623,7 @@ impl SessionState {
             self.set_last_error("remove without worker ipc");
             return false;
         };
-        match send_message(
+        match send_message_into(
             ipc.as_fd(),
             &Message::Remove {
                 epoch,
@@ -497,6 +632,7 @@ impl SessionState {
                 generation: 0,
             },
             &[],
+            &mut self.worker_send_buf,
         ) {
             Ok(()) => {
                 self.ipc_messages = self.ipc_messages.saturating_add(1);
@@ -512,6 +648,9 @@ impl SessionState {
     fn send_hello(&mut self, epoch: WorkerEpoch, seq: u64, layers: Vec<Layer>) -> bool {
         if epoch != self.core.epoch {
             return true;
+        }
+        if self.config.snapshot_transport == SnapshotTransport::Arena {
+            return self.send_hello_arena(epoch, seq, &layers);
         }
         let mut metas = Vec::with_capacity(layers.len());
         for layer in &layers {
@@ -546,7 +685,7 @@ impl SessionState {
             self.set_last_error("hello snapshot resolution mismatch");
             return false;
         }
-        match send_message(
+        match send_message_into(
             ipc.as_fd(),
             &Message::Hello {
                 epoch: epoch.0,
@@ -554,6 +693,7 @@ impl SessionState {
                 layers: metas,
             },
             &fds,
+            &mut self.worker_send_buf,
         ) {
             Ok(()) => {
                 self.ipc_messages = self.ipc_messages.saturating_add(1);
@@ -562,6 +702,59 @@ impl SessionState {
             }
             Err(e) => {
                 self.set_last_error(format!("send hello: {e}"));
+                false
+            }
+        }
+    }
+
+    fn send_hello_arena(&mut self, epoch: WorkerEpoch, seq: u64, layers: &[Layer]) -> bool {
+        let mut metas = Vec::with_capacity(layers.len());
+        for layer in layers {
+            if !self.snapshots.contains_key(&layer.snapshot) {
+                self.set_last_error("hello references missing snapshot");
+                return false;
+            }
+            let Some((offset, _alloc_len, len)) =
+                self.snapshots.get(&layer.snapshot).and_then(|e| e.arena())
+            else {
+                self.set_last_error("hello references non-arena snapshot");
+                return false;
+            };
+            metas.push(ArenaLayer {
+                meta: LayerMeta {
+                    surface: layer.surface,
+                    generation: layer.generation,
+                    width: layer.width,
+                    height: layer.height,
+                    x: layer.x,
+                    y: layer.y,
+                    format: layer.format,
+                },
+                offset: offset as u64,
+                len: len as u64,
+            });
+        }
+        let Some(ipc) = self.worker.ipc.as_ref() else {
+            self.set_last_error("hello without worker ipc");
+            return false;
+        };
+        let message = Message::HelloArena {
+            epoch: epoch.0,
+            seq,
+            layers: metas,
+        };
+        match send_message_into(ipc.as_fd(), &message, &[], &mut self.worker_send_buf) {
+            Ok(()) => {
+                self.ipc_messages = self.ipc_messages.saturating_add(1);
+                for layer in layers {
+                    if let Some(entry) = self.snapshots.get_mut(&layer.snapshot) {
+                        entry.sent = Some((epoch.0, seq));
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                self.set_last_error(format!("send hello arena: {e}"));
                 false
             }
         }
@@ -672,6 +865,21 @@ impl SessionState {
         fcntl_setfd(&child_output, FdFlags::empty())
             .map_err(|e| format!("clearing epoch output cloexec: {e}"))?;
         let child_output_raw = child_output.as_raw_fd();
+        let child_arena = if self.config.snapshot_transport == SnapshotTransport::Arena {
+            let Some(arena) = self.arena.as_ref() else {
+                return Err("arena transport without an authority arena".to_string());
+            };
+            let fd = arena
+                .file()
+                .try_clone()
+                .map_err(|e| format!("clone arena fd: {e}"))?;
+            fcntl_setfd(&fd, FdFlags::empty())
+                .map_err(|e| format!("clearing arena cloexec: {e}"))?;
+            Some(fd)
+        } else {
+            None
+        };
+        let child_arena_raw = child_arena.as_ref().map(|fd| fd.as_raw_fd());
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
 
         let fault = self
@@ -699,7 +907,11 @@ impl SessionState {
             .arg(match self.config.snapshot_transport {
                 SnapshotTransport::Copy => "copy",
                 SnapshotTransport::Mapped => "mapped",
+                SnapshotTransport::Arena => "arena",
             });
+        if let Some(raw) = child_arena_raw {
+            cmd.arg("--arena-fd").arg(raw.to_string());
+        }
         if let Some(name) = &fault {
             cmd.arg("--fault").arg(name);
             if let Some(marker) = &marker {
@@ -714,6 +926,7 @@ impl SessionState {
         // Parent's copies of the inherited child descriptors are no longer needed.
         drop(child_fd);
         drop(child_output);
+        drop(child_arena);
         self.worker.worker_pid = Some(child.id());
         self.worker.child = Some(child);
         self.worker.ipc = Some(parent_fd);
@@ -743,6 +956,7 @@ impl SessionState {
                         ipc: Some(ipc),
                         child: Some(child),
                         deadline,
+                        epoch: self.core.epoch.0,
                     });
                 } else {
                     let _ = child.kill();
@@ -834,7 +1048,7 @@ impl SessionState {
             let Some(ipc) = self.worker.ipc.as_ref() else {
                 return;
             };
-            match recv_message(ipc.as_fd(), true) {
+            match recv_message_into(ipc.as_fd(), true, &mut self.worker_recv_buf) {
                 Ok(Some((msg, fds))) => {
                     self.handle_current_message(msg, fds);
                 }
@@ -863,9 +1077,10 @@ impl SessionState {
         }
         let mut entry = self.worker.retired.remove(index);
         let mut keep = true;
+        let mut recv_buf = std::mem::take(&mut self.retired_recv_buf);
         if let Some(ipc) = entry.ipc.as_ref() {
             loop {
-                match recv_message(ipc.as_fd(), true) {
+                match recv_message_into(ipc.as_fd(), true, &mut recv_buf) {
                     Ok(Some((msg, _fds))) => {
                         if let Message::Presented { epoch, seq, .. } = msg {
                             // Old epochs are rejected by the core with no
@@ -910,6 +1125,8 @@ impl SessionState {
         if keep {
             self.worker.retired.push(entry);
         }
+        self.retired_recv_buf = recv_buf;
+        self.flush_arena_retire();
     }
 
     fn accepted_connection(&mut self, listener: &ListeningSocket, display: &mut Display<Self>) {
@@ -1068,7 +1285,7 @@ impl SessionState {
                                 self.rejected_commits = self.rejected_commits.saturating_add(1);
                                 self.set_last_error(format!("commit rejected: {err:?}"));
                                 self.complete_callbacks_now(callbacks);
-                                self.snapshots.remove(&snapshot_id);
+                                self.release_snapshot(snapshot_id);
                             }
                         }
                     }
@@ -1108,7 +1325,13 @@ impl SessionState {
             Memory(Vec<u8>),
             Mapped(File),
             Copy(Vec<u8>),
+            Arena {
+                offset: usize,
+                alloc_len: usize,
+                len: usize,
+            },
         }
+        self.flush_arena_retire();
         let snapshots_in_memory = self.config.in_process_presenter;
         let transport = self.config.snapshot_transport;
         let copied = with_buffer_contents(
@@ -1169,6 +1392,35 @@ impl SessionState {
                         );
                     }
                     CopiedSnapshot::Memory(snap)
+                } else if transport == SnapshotTransport::Arena {
+                    let Some(arena) = self.arena.as_mut() else {
+                        return Err("snapshot arena missing");
+                    };
+                    let Some((slot_offset, alloc_len)) = arena.alloc_slot(snap_len) else {
+                        return Err("snapshot arena exhausted");
+                    };
+                    // SAFETY: `ptr` is valid for `len` bytes for the duration of
+                    // this closure (Smithay contract); source bounds were
+                    // checked above; the destination slot was just allocated
+                    // and is not published while being written.
+                    if let Err(reason) = unsafe {
+                        arena.copy_rows_volatile(
+                            slot_offset,
+                            ptr,
+                            offset,
+                            stride as usize,
+                            row as usize,
+                            height as usize,
+                        )
+                    } {
+                        arena.free_slot(slot_offset, alloc_len);
+                        return Err(reason);
+                    }
+                    CopiedSnapshot::Arena {
+                        offset: slot_offset,
+                        alloc_len,
+                        len: snap_len,
+                    }
                 } else if transport == SnapshotTransport::Mapped {
                     CopiedSnapshot::Mapped(build_sealed_snapshot(
                         ptr,
@@ -1222,6 +1474,15 @@ impl SessionState {
                 .map_err(|e| format!("snapshot seal: {e}"))?;
                 SnapshotStorage::Sealed(file)
             }
+            CopiedSnapshot::Arena {
+                offset,
+                alloc_len,
+                len,
+            } => SnapshotStorage::Arena {
+                offset,
+                alloc_len,
+                len,
+            },
         };
         let byte_len = u64::from(width)
             .saturating_mul(u64::from(height))
@@ -1233,6 +1494,7 @@ impl SessionState {
             width,
             height,
             format,
+            sent: None,
         })
     }
 
@@ -1398,6 +1660,7 @@ impl SessionState {
         for i in kill_indices.into_iter().rev() {
             self.worker.retired.remove(i);
         }
+        self.flush_arena_retire();
     }
 
     fn handle_control(&mut self) {
@@ -1489,6 +1752,17 @@ impl SessionState {
         out.push_str(&format!(
             "live_snapshot_bytes={}\n",
             self.live_snapshot_bytes()
+        ));
+        if let Some(arena) = self.arena.as_ref() {
+            out.push_str(&format!("arena_bytes={}\n", arena.len()));
+            out.push_str(&format!("arena_free_bytes={}\n", arena.free_bytes()));
+            out.push_str(&format!("arena_allocations={}\n", arena.allocations()));
+        } else {
+            out.push_str("arena_bytes=0\narena_free_bytes=0\narena_allocations=0\n");
+        }
+        out.push_str(&format!(
+            "arena_retiring_slots={}\n",
+            self.arena_retire.len()
         ));
         out.push_str(&format!("output_path={}\n", self.output_path.display()));
         out.push_str(&format!("output_epoch={}\n", self.output_epoch));
@@ -1750,6 +2024,12 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
 
     let mut display = Display::<SessionState>::new().map_err(|e| format!("display: {e}"))?;
     let dh = display.handle();
+    let arena = if config.snapshot_transport == SnapshotTransport::Arena {
+        let capacity = arena_capacity(config.snapshot_budget_bytes);
+        Some(AuthorityArena::create(capacity).map_err(|e| format!("create snapshot arena: {e}"))?)
+    } else {
+        None
+    };
     let compositor_state = CompositorState::new::<SessionState>(&dh);
     let shm_state = ShmState::new::<SessionState>(&dh, []);
     let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(1, ());
@@ -1791,6 +2071,8 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         output_epoch: initial_output_epoch,
         output_file,
         output_fault: config.output_fault,
+        arena,
+        arena_retire: Vec::new(),
         config: config.clone(),
         snapshots: BTreeMap::new(),
         next_snapshot_id: 1,
@@ -1815,6 +2097,9 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         recovering_from_failure: false,
         ipc_messages: 0,
         ipc_fds_passed: 0,
+        worker_send_buf: Vec::new(),
+        worker_recv_buf: Vec::new(),
+        retired_recv_buf: Vec::new(),
         snapshot_bytes_copied: 0,
         snapshots_created: 0,
         output_failures: 0,

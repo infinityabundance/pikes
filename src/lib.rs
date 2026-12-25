@@ -1,6 +1,7 @@
 //! Pikes: recoverable, adaptive display system (M0 development slice).
 //!
 //! Modules:
+//! - [`arena`]: authority-owned snapshot arena (persistent slots and mappings).
 //! - [`core`]: pure deterministic session state and transitions (no unsafe).
 //! - [`ipc`]: bounded authority/worker IPC with descriptor passing.
 //! - [`output`]: headless software output frame format.
@@ -8,6 +9,7 @@
 //! - [`session`]: persistent session authority and Wayland compatibility.
 //! - [`ctl`]: private control socket client helper.
 
+pub mod arena;
 pub mod backend;
 pub mod core;
 pub mod ctl;

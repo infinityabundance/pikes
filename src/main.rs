@@ -9,7 +9,7 @@ use pikes::session::{
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped] [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -103,6 +103,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                     match take_value(args, &mut i, "--snapshot-transport")?.as_str() {
                         "copy" => SnapshotTransport::Copy,
                         "mapped" => SnapshotTransport::Mapped,
+                        "arena" => SnapshotTransport::Arena,
                         other => return Err(format!("unknown --snapshot-transport: {other}")),
                     }
             }
@@ -163,6 +164,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     let mut epoch: Option<u64> = None;
     let mut output_fd: Option<i32> = None;
     let mut import_mapped = false;
+    let mut arena_fd: Option<i32> = None;
     let mut fault: Option<String> = None;
     let mut fault_marker: Option<PathBuf> = None;
     let mut i = 0;
@@ -191,10 +193,17 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
             }
             "--import-transport" => {
                 import_mapped = match take_value(args, &mut i, "--import-transport")?.as_str() {
-                    "copy" => false,
+                    "copy" | "arena" => false,
                     "mapped" => true,
                     other => return Err(format!("unknown --import-transport: {other}")),
                 }
+            }
+            "--arena-fd" => {
+                arena_fd = Some(
+                    take_value(args, &mut i, "--arena-fd")?
+                        .parse()
+                        .map_err(|_| "invalid --arena-fd".to_string())?,
+                )
             }
             "--fault" => fault = Some(take_value(args, &mut i, "--fault")?),
             "--fault-marker" => {
@@ -209,6 +218,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
         epoch: epoch.ok_or_else(|| "--epoch required".to_string())?,
         output_fd: output_fd.ok_or_else(|| "--output-fd required".to_string())?,
         import_mapped,
+        arena_fd,
         fault,
         fault_marker,
     };

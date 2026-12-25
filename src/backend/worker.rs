@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use rustix::fs::{fcntl_get_seals, SealFlags};
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 
+use crate::arena::WorkerArenaMap;
 use crate::backend::software::{compose_views_into, ensure_frame_buffer, LayerView};
 use crate::core::{SurfaceKey, MAX_LAYERS};
-use crate::ipc::{recv_message, send_message, IpcError, LayerMeta, Message};
+use crate::ipc::{recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message};
 use crate::output::{write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
 
 pub const FAULT_EXIT_START: &str = "exit_start";
@@ -52,6 +53,8 @@ pub struct WorkerOptions {
     pub output_fd: RawFd,
     /// Use read-only mmap for snapshot import (false = read into reusable Vec).
     pub import_mapped: bool,
+    /// Inherited read-only snapshot arena descriptor (arena transport only).
+    pub arena_fd: Option<RawFd>,
     pub fault: Option<String>,
     pub fault_marker: Option<PathBuf>,
 }
@@ -228,13 +231,21 @@ impl Drop for MappedPixels {
 enum ImportedPixels {
     Mapped(MappedPixels),
     Owned(Vec<u8>),
+    /// Borrowed slice of the worker's read-only arena mapping.
+    Arena {
+        offset: usize,
+        len: usize,
+    },
 }
 
 impl ImportedPixels {
-    fn as_slice(&self) -> &[u8] {
+    fn as_slice<'a>(&'a self, arena: Option<&'a WorkerArenaMap>) -> Option<&'a [u8]> {
         match self {
-            ImportedPixels::Mapped(mapped) => mapped.as_slice(),
-            ImportedPixels::Owned(buf) => buf.as_slice(),
+            ImportedPixels::Mapped(mapped) => Some(mapped.as_slice()),
+            ImportedPixels::Owned(buf) => Some(buf.as_slice()),
+            ImportedPixels::Arena { offset, len } => {
+                arena.and_then(|mapping| mapping.slice(*offset, *len))
+            }
         }
     }
 }
@@ -250,7 +261,10 @@ struct Worker {
     output: File,
     layers: BTreeMap<SurfaceKey, ImportedLayer>,
     import_mapped: bool,
+    arena: Option<WorkerArenaMap>,
     frame_buffer: Vec<u8>,
+    recv_buf: Vec<u8>,
+    send_buf: Vec<u8>,
     frame_seq: u64,
     started: Instant,
     fault: FaultState,
@@ -259,10 +273,10 @@ struct Worker {
 type WorkerResult<T> = Result<T, String>;
 
 impl Worker {
-    fn send(&self, msg: &Message, fds: &[BorrowedFd<'_>]) -> WorkerResult<()> {
+    fn send(&mut self, msg: &Message, fds: &[BorrowedFd<'_>]) -> WorkerResult<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match send_message(self.ipc.as_fd(), msg, fds) {
+            match send_message_into(self.ipc.as_fd(), msg, fds, &mut self.send_buf) {
                 Ok(()) => return Ok(()),
                 Err(IpcError::WouldBlock) => {
                     if Instant::now() >= deadline {
@@ -286,14 +300,21 @@ impl Worker {
     }
 
     fn render(&mut self) -> WorkerResult<()> {
-        let views: Vec<LayerView<'_>> = self
-            .layers
-            .values()
-            .map(|layer| LayerView {
-                meta: layer.meta,
-                pixels: layer.pixels.as_slice(),
-            })
-            .collect();
+        let views: Vec<LayerView<'_>> = {
+            let arena = self.arena.as_ref();
+            let mut views = Vec::with_capacity(self.layers.len());
+            for layer in self.layers.values() {
+                let pixels = layer
+                    .pixels
+                    .as_slice(arena)
+                    .ok_or_else(|| "arena slice unavailable".to_string())?;
+                views.push(LayerView {
+                    meta: layer.meta,
+                    pixels,
+                });
+            }
+            views
+        };
         ensure_frame_buffer(
             &mut self.frame_buffer,
             crate::core::OUTPUT_WIDTH,
@@ -376,42 +397,52 @@ impl Worker {
         Ok(())
     }
 
-    fn handle_present(
+    fn handle_hello_arena(
         &mut self,
         seq: u64,
-        meta: LayerMeta,
+        layers: Vec<ArenaLayer>,
         fds: Vec<OwnedFd>,
-    ) -> WorkerResult<Option<String>> {
-        self.fault.hit(FaultPoint::Recv, self.epoch)?;
-        if fds.len() != 1 {
-            return Err("present fd count mismatch".to_string());
+    ) -> WorkerResult<()> {
+        if !fds.is_empty() {
+            return Err("hello arena fd count mismatch".to_string());
         }
-        let Some(fd) = fds.into_iter().next() else {
-            return Err("present missing fd".to_string());
-        };
-        if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
-            return Err("layer limit exceeded in worker".to_string());
-        }
-        // In copy-import mode reuse the surface's previous buffer to avoid a
-        // per-frame allocation; mapped imports own their mapping instead.
-        let reuse = match self.layers.remove(&meta.surface) {
-            Some(ImportedLayer {
-                pixels: ImportedPixels::Owned(buf),
-                ..
-            }) => Some(buf),
-            Some(other) => {
-                self.layers.insert(meta.surface, other);
-                None
+        let mut next = BTreeMap::new();
+        {
+            let Some(arena) = self.arena.as_ref() else {
+                return Err("arena message without arena mapping".to_string());
+            };
+            for layer in layers {
+                let need = layer
+                    .meta
+                    .pixel_len()
+                    .ok_or_else(|| "invalid snapshot length".to_string())?;
+                let offset = usize::try_from(layer.offset)
+                    .map_err(|_| "arena offset out of range".to_string())?;
+                let len = usize::try_from(layer.len)
+                    .map_err(|_| "arena length out of range".to_string())?;
+                if len != need || arena.slice(offset, len).is_none() {
+                    return Err("arena slice out of bounds".to_string());
+                }
+                next.insert(
+                    layer.meta.surface,
+                    ImportedLayer {
+                        meta: layer.meta,
+                        pixels: ImportedPixels::Arena { offset, len },
+                    },
+                );
             }
-            None => None,
-        };
-        let pixels = Self::load_pixels(&meta, fd, self.import_mapped, reuse)?;
-        self.layers
-            .insert(meta.surface, ImportedLayer { meta, pixels });
-        self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
+        }
+        self.layers = next;
         self.render()?;
-        self.fault.hit(FaultPoint::BeforeCompletion, self.epoch)?;
+        self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
+        self.send_completion(seq)?;
+        Ok(())
+    }
 
+    /// Report completion of a presentation already rendered to the output.
+    /// Shared by descriptor and arena transports so fault behaviour is equal.
+    fn report_presentation(&mut self, seq: u64) -> WorkerResult<Option<String>> {
+        self.fault.hit(FaultPoint::BeforeCompletion, self.epoch)?;
         let name = self.fault.triggered_name().map(|s| s.to_string());
         match name.as_deref() {
             Some(FAULT_STALE_EXIT) => {
@@ -452,6 +483,87 @@ impl Worker {
         Ok(None)
     }
 
+    fn handle_present(
+        &mut self,
+        seq: u64,
+        meta: LayerMeta,
+        fds: Vec<OwnedFd>,
+    ) -> WorkerResult<Option<String>> {
+        self.fault.hit(FaultPoint::Recv, self.epoch)?;
+        if fds.len() != 1 {
+            return Err("present fd count mismatch".to_string());
+        }
+        let Some(fd) = fds.into_iter().next() else {
+            return Err("present missing fd".to_string());
+        };
+        if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
+            return Err("layer limit exceeded in worker".to_string());
+        }
+        // In copy-import mode reuse the surface's previous buffer to avoid a
+        // per-frame allocation; mapped imports own their mapping instead.
+        let reuse = match self.layers.remove(&meta.surface) {
+            Some(ImportedLayer {
+                pixels: ImportedPixels::Owned(buf),
+                ..
+            }) => Some(buf),
+            Some(other) => {
+                self.layers.insert(meta.surface, other);
+                None
+            }
+            None => None,
+        };
+        let pixels = Self::load_pixels(&meta, fd, self.import_mapped, reuse)?;
+        self.layers
+            .insert(meta.surface, ImportedLayer { meta, pixels });
+        self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
+        self.render()?;
+        self.report_presentation(seq)
+    }
+
+    fn handle_present_arena(
+        &mut self,
+        seq: u64,
+        meta: LayerMeta,
+        offset: u64,
+        len: u64,
+        fds: Vec<OwnedFd>,
+    ) -> WorkerResult<Option<String>> {
+        self.fault.hit(FaultPoint::Recv, self.epoch)?;
+        if !fds.is_empty() {
+            return Err("present arena fd count mismatch".to_string());
+        }
+        {
+            let Some(arena) = self.arena.as_ref() else {
+                return Err("arena message without arena mapping".to_string());
+            };
+            let need = meta
+                .pixel_len()
+                .ok_or_else(|| "invalid snapshot length".to_string())?;
+            let off =
+                usize::try_from(offset).map_err(|_| "arena offset out of range".to_string())?;
+            let ln = usize::try_from(len).map_err(|_| "arena length out of range".to_string())?;
+            if ln != need || arena.slice(off, ln).is_none() {
+                return Err("arena slice out of bounds".to_string());
+            }
+            if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
+                return Err("layer limit exceeded in worker".to_string());
+            }
+            self.layers.insert(
+                meta.surface,
+                ImportedLayer {
+                    meta,
+                    pixels: ImportedPixels::Arena {
+                        offset: off,
+                        len: ln,
+                    },
+                },
+            );
+        }
+        self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
+        self.render()?;
+        self.report_presentation(seq)
+    }
+
     fn handle_remove(&mut self, seq: u64, surface: SurfaceKey) -> WorkerResult<()> {
         self.layers.remove(&surface);
         self.render()?;
@@ -461,7 +573,7 @@ impl Worker {
 
     fn run_loop(&mut self) -> WorkerResult<()> {
         loop {
-            let received = match recv_message(self.ipc.as_fd(), false) {
+            let received = match recv_message_into(self.ipc.as_fd(), false, &mut self.recv_buf) {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
                 Err(IpcError::Closed) => return Ok(()),
@@ -480,6 +592,29 @@ impl Worker {
                         return Err("present epoch mismatch".to_string());
                     }
                     if self.handle_present(seq, layer, fds)?.is_some() {
+                        return Ok(());
+                    }
+                }
+                Message::HelloArena { epoch, seq, layers } => {
+                    if epoch != self.epoch {
+                        return Err("hello arena epoch mismatch".to_string());
+                    }
+                    self.handle_hello_arena(seq, layers, fds)?;
+                }
+                Message::PresentArena {
+                    epoch,
+                    seq,
+                    layer,
+                    offset,
+                    len,
+                } => {
+                    if epoch != self.epoch {
+                        return Err("present arena epoch mismatch".to_string());
+                    }
+                    if self
+                        .handle_present_arena(seq, layer, offset, len, fds)?
+                        .is_some()
+                    {
                         return Ok(());
                     }
                 }
@@ -518,13 +653,24 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
     // this epoch and this process only; ownership is transferred here once.
     let ipc = unsafe { OwnedFd::from_raw_fd(opts.ipc_fd) };
     let output = File::from(unsafe { OwnedFd::from_raw_fd(opts.output_fd) });
+    let arena = match opts.arena_fd {
+        Some(raw) => {
+            // SAFETY: inherited arena descriptor owned by this worker process.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            Some(WorkerArenaMap::map(File::from(fd))?)
+        }
+        None => None,
+    };
     let mut worker = Worker {
         epoch: opts.epoch,
         ipc,
         output,
         layers: BTreeMap::new(),
         import_mapped: opts.import_mapped,
+        arena,
         frame_buffer: Vec::new(),
+        recv_buf: Vec::new(),
+        send_buf: Vec::new(),
         frame_seq: 0,
         started: Instant::now(),
         fault,

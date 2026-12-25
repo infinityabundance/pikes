@@ -672,3 +672,182 @@ fn surface_destroy_during_restore_is_reconciled() {
     assert_eq!(st["active_connection_ids"], ids);
     sess.quit();
 }
+
+/// Persistent snapshot arena: released-buffer overwrite recovery, zero
+/// per-frame descriptors, and bounded slot reuse with an arena that holds only
+/// two page-rounded slots for the fixture frame.
+#[test]
+fn arena_snapshot_transport_recovers_and_reuses_slots() {
+    let budget = 200_000u64;
+    // Fixture snapshot is 76,800 bytes -> 19 pages (77,824 bytes) per slot;
+    // the page-rounded arena holds two slots (155,648 of 200,704 bytes).
+    let mut sess = SessionProc::launch_arena_with_budget(1500, 2000, budget);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+    let ids = sess.status()["active_connection_ids"].clone();
+    let st = sess.status();
+    assert_eq!(st["arena_bytes"], "200704");
+    assert_eq!(st["arena_free_bytes"], "122880");
+    assert_eq!(st["ipc_fds_passed"], "0");
+
+    client
+        .overwrite_backing_without_commit(88)
+        .expect("overwrite released backing");
+    let epoch0 = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output(epoch0 + 1, 1, T);
+    let st = sess.status();
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connection_ids"], ids);
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["arena_retiring_slots"], "0");
+    assert_eq!(st["ipc_fds_passed"], "0");
+
+    // Many sequential frames must reuse the two arena slots; a leaked slot
+    // would exhaust the arena after the third commit.
+    for frame in 2..=60u32 {
+        client.commit_frame(frame, T).expect("arena frame commit");
+        sess.wait_output(epoch0 + 1, frame, T);
+    }
+    let st = sess.status();
+    assert_eq!(st["rejected_commits"], "0");
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["arena_retiring_slots"], "0");
+    assert_eq!(st["arena_free_bytes"], "122880");
+    assert_eq!(st["arena_allocations"], "60");
+    assert_eq!(st["ipc_fds_passed"], "0");
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connection_ids"], ids);
+    assert_eq!(st["stale_rejected"], "0");
+    assert_eq!(st["duplicates_ignored"], "0");
+    assert_eq!(st["pending_callbacks"], "0");
+    assert_eq!(st["in_flight"], "0");
+    sess.quit();
+}
+
+/// Arena transport under worker kills at each submission/retirement boundary.
+#[test]
+fn arena_transport_recovers_at_submission_boundaries() {
+    for point in [
+        "recv_pause",
+        "after_import_pause",
+        "before_completion_pause",
+        "after_completion_pause",
+    ] {
+        let mut sess = SessionProc::launch_with_snapshot_transport("arena");
+        sess.wait_epoch_running(1, T);
+        let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+        client.commit_frame(1, T).expect("commit frame A");
+        sess.wait_output(1, 1, T);
+        let ids = sess.status()["active_connection_ids"].clone();
+
+        let epoch0 = sess.epoch();
+        sess.arm_fault(point);
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(epoch0 + 1, T);
+        sess.wait_output(epoch0 + 1, 1, T);
+
+        let seq_b = client.begin_frame(2).expect("begin frame B");
+        let marker = sess.wait_fault_marker(T);
+        assert!(marker.exists(), "marker missing for {point}");
+        client
+            .overwrite_backing_without_commit(55)
+            .expect("overwrite released backing");
+
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(epoch0 + 2, T);
+        sess.wait_output(epoch0 + 2, 2, T);
+        client.wait_callback(seq_b, T).expect("callback B");
+        assert_eq!(client.callback_count(seq_b), 1, "callback count for B");
+        client.wait_released(seq_b + 1, T).expect("release B");
+
+        client.commit_frame(3, T).expect("commit frame C");
+        sess.wait_output(epoch0 + 2, 3, T);
+        let st = sess.status();
+        assert_eq!(st["accepted_connections"], "1", "point {point}");
+        assert_eq!(st["active_connection_ids"], ids, "point {point}");
+        assert_eq!(st["stale_rejected"], "0", "point {point}");
+        assert_eq!(st["duplicates_ignored"], "0", "point {point}");
+        assert_eq!(st["ipc_fds_passed"], "0", "point {point}");
+        assert_eq!(st["arena_retiring_slots"], "0", "point {point}");
+        assert_eq!(st["snapshots"], "1", "point {point}");
+        sess.quit();
+    }
+}
+
+/// Arena slots published in a restoration Hello are quarantined until the
+/// worker acknowledges the Hello, then the intervening commit is presented.
+#[test]
+fn arena_commit_during_restore_retires_only_after_ack() {
+    let mut sess = SessionProc::launch_with_snapshot_transport("arena");
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame A");
+    sess.wait_output(1, 1, T);
+    let ids = sess.status()["active_connection_ids"].clone();
+    let arena_bytes: u64 = sess.val_u64("arena_bytes");
+    let slot_bytes: u64 = (160u64 * 120 * 4).div_ceil(4096) * 4096;
+
+    let epoch0 = sess.epoch();
+    sess.arm_fault("restore_pause");
+    sess.kill_worker(Signal::KILL);
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists());
+    sess.wait_status(
+        |s| s.get("restoring") == Some(&"1".to_string()),
+        T,
+        "restoration in progress",
+    );
+
+    // The restoration Hello published frame A's slot. Replacing the scene with
+    // frame B releases A, but its slot must stay quarantined until the worker
+    // acknowledges the Hello.
+    let commits_before = sess.val_u64("commits");
+    let seq_b = client
+        .begin_frame(2)
+        .expect("commit frame B during restore");
+    sess.wait_status(
+        |s| s["commits"].parse::<u64>().unwrap_or(0) == commits_before + 1,
+        T,
+        "commit accepted during restoration",
+    );
+    client.wait_released(seq_b + 1, T).expect("release B");
+    let st = sess.status();
+    assert_eq!(st["pending_restore_commits"], "1");
+    assert_eq!(st["arena_retiring_slots"], "1");
+    assert_eq!(
+        st["arena_free_bytes"],
+        (arena_bytes - 2 * slot_bytes).to_string()
+    );
+    assert_eq!(st["ipc_fds_passed"], "0");
+
+    // Restored output is A, rendered from the still-quarantined arena slot.
+    let (hdr, pixels) = sess.read_output().expect("restored frame rendered");
+    assert_eq!(hdr.epoch, epoch0 + 1);
+    assert_eq!(pixels, expected_output(1));
+
+    release_from_marker(&marker);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output(epoch0 + 1, 2, T);
+    client.wait_callback(seq_b, T).expect("callback B");
+    client.pump(Duration::from_millis(50)).expect("pump");
+    assert_eq!(client.callback_count(seq_b), 1);
+    let st = sess.status();
+    assert_eq!(st["pending_restore_commits"], "0");
+    assert_eq!(st["arena_retiring_slots"], "0");
+    assert_eq!(
+        st["arena_free_bytes"],
+        (arena_bytes - slot_bytes).to_string()
+    );
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["duplicates_ignored"], "0");
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connection_ids"], ids);
+
+    client.commit_frame(3, T).expect("frame C");
+    sess.wait_output(epoch0 + 1, 3, T);
+    sess.quit();
+}

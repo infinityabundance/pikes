@@ -1,5 +1,5 @@
-//! Same-backend benchmark with three paths over the identical 160x120 XRGB
-//! fixture layer composed into the 320x240 headless output:
+//! Same-backend benchmark over the identical 160x120 XRGB fixture layer
+//! composed into the 320x240 headless output:
 //!
 //! 1. `direct`: one process loops fixture -> compose -> output write. No
 //!    Wayland client, protocol, snapshot or recovery contract.
@@ -8,20 +8,24 @@
 //!    in-process presenter (`--bench-in-process-presenter`). Authority-owned
 //!    snapshots are stored in memory; there is no worker process, memfd
 //!    sealing/import, descriptor transfer or IPC.
-//! 3. `wayland_split`: the real Wayland client + authority + separate worker
-//!    process over SOCK_SEQPACKET + SCM_RIGHTS with sealed memfd snapshots.
+//! 3. `wayland_split_*`: the real Wayland client + authority + separate worker
+//!    process over SOCK_SEQPACKET, with selectable snapshot transport:
+//!    - `copy`: sealed memfd per frame, worker reads into a reused buffer;
+//!    - `mapped`: direct mapped memfd copy, per-frame read-only worker mapping;
+//!    - `arena`: persistent authority-owned snapshot arena, worker mapped once,
+//!      `(offset, len)` slices with zero per-frame descriptors or memfd.
 //!
-//! Comparing 3 against 2 isolates the cost of the process boundary, memfd
-//! seal/import, descriptor pass and IPC round trip on this software SHM path.
-//! Comparing 2 against 1 shows the cost of real Wayland protocol processing,
-//! the authority snapshot copy and the recovery bookkeeping.
+//! Comparing each split path against `wayland_monolithic` isolates the cost of
+//! the process boundary for that transport on this software SHM path. Child
+//! CPU is the sum of `/proc/<pid>/task/*/schedstat` runtime nanoseconds (ns
+//! resolution; falls back to `/proc/<pid>/stat` 10 ms ticks if unavailable),
+//! with `/proc/<pid>/stat` ticks and minor faults and `/proc/<pid>/status`
+//! context switches recorded alongside for cross-check. Client-side CPU uses
+//! CLOCK_PROCESS_CPUTIME_ID and includes the test harness's Wayland polling.
 //!
 //! Honest scope: headless software backend, file-backed output, bounded lab
 //! container, one run per invocation. Not GPU/DRM evidence and not a
-//! production SLO. Child CPU uses /proc/<pid>/stat ticks (10 ms resolution on
-//! the lab kernel), so absolute per-frame child CPU has ~2-3% quantization.
-//! Client-side CPU uses CLOCK_PROCESS_CPUTIME_ID and includes the test
-//! harness's Wayland polling.
+//! production SLO.
 
 mod common;
 
@@ -96,6 +100,85 @@ fn proc_fd_count(pid: u32) -> usize {
     fs::read_dir(format!("/proc/{pid}/fd"))
         .map(|rd| rd.count())
         .unwrap_or(0)
+}
+
+/// Sum of per-task `schedstat` runtime nanoseconds under `/proc/<pid>/task`.
+/// This is a high-resolution CPU clock for another process; `None` when the
+/// kernel does not expose parseable schedstat entries.
+fn proc_schedstat_ns(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let entries = fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+    let mut total = 0u64;
+    let mut seen = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path().join("schedstat");
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Some(first) = text.split_whitespace().next() {
+                if let Ok(ns) = first.parse::<u64>() {
+                    total = total.saturating_add(ns);
+                    seen += 1;
+                }
+            }
+        }
+    }
+    if seen == 0 {
+        None
+    } else {
+        Some(total)
+    }
+}
+
+fn pair_schedstat_ns(a: u32, b: u32) -> Option<u64> {
+    let sa = proc_schedstat_ns(a)?;
+    let sb = if b != 0 && b != a {
+        proc_schedstat_ns(b)?
+    } else {
+        0
+    };
+    Some(sa.saturating_add(sb))
+}
+
+fn proc_minflt(pid: u32) -> u64 {
+    if pid == 0 {
+        return 0;
+    }
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return 0;
+    };
+    let Some(close) = stat.rfind(')') else {
+        return 0;
+    };
+    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // After `comm`: state=0 ... minflt=7, cminflt=8, majflt=9, cmajflt=10,
+    // utime=11, stime=12.
+    fields.get(7).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn proc_ctxt_switches(pid: u32) -> (u64, u64) {
+    if pid == 0 {
+        return (0, 0);
+    }
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let mut voluntary = 0u64;
+    let mut nonvoluntary = 0u64;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("voluntary_ctxt_switches:") {
+            voluntary = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
+            nonvoluntary = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    (voluntary, nonvoluntary)
 }
 
 #[derive(Debug)]
@@ -235,11 +318,18 @@ struct PipelineResult {
     total_cpu_ns: u64,
     bench_cpu_ns: u64,
     server_cpu_ns: u64,
+    server_cpu_source: &'static str,
     server_cpu_ticks: u64,
+    server_minflt: u64,
+    server_voluntary_switches: u64,
+    server_nonvoluntary_switches: u64,
     ipc_messages: u64,
     ipc_fds: u64,
     snapshots_created: u64,
     snapshot_bytes: u64,
+    arena_free_bytes: u64,
+    arena_allocations: u64,
+    arena_retiring_slots: u64,
     idle_server_rss_kib: u64,
     idle_worker_rss_kib: u64,
     end_server_rss_kib: u64,
@@ -255,6 +345,8 @@ fn run_wayland_pipeline(in_process: bool, transport: &str) -> PipelineResult {
         SessionProc::launch_bench_in_process()
     } else if transport == "mapped" {
         SessionProc::launch_with_snapshot_transport("mapped")
+    } else if transport == "arena" {
+        SessionProc::launch_with_snapshot_transport("arena")
     } else {
         SessionProc::launch(1000, 3000, None)
     };
@@ -285,6 +377,10 @@ fn run_wayland_pipeline(in_process: bool, transport: &str) -> PipelineResult {
 
     let bench_cpu0 = process_cpu_ns();
     let server_ticks0 = proc_cpu_ticks(sess.pid) + proc_cpu_ticks(worker_pid);
+    let server_sched0 = pair_schedstat_ns(sess.pid, worker_pid);
+    let server_minflt0 = proc_minflt(sess.pid) + proc_minflt(worker_pid);
+    let (vol0, nonvol0) = proc_ctxt_switches(sess.pid);
+    let (wvol0, wnonvol0) = proc_ctxt_switches(worker_pid);
     let mut latencies_ns = Vec::with_capacity(FRAMES);
     let mut last_frame = 0;
     for i in 0..FRAMES {
@@ -298,8 +394,23 @@ fn run_wayland_pipeline(in_process: bool, transport: &str) -> PipelineResult {
     }
     let bench_cpu_ns = process_cpu_ns().saturating_sub(bench_cpu0);
     let server_ticks1 = proc_cpu_ticks(sess.pid) + proc_cpu_ticks(worker_pid);
-    let server_cpu_ticks = server_ticks1.saturating_sub(server_ticks0);
-    let server_cpu_ns = server_cpu_ticks.saturating_mul(10_000_000);
+    let server_ticks = server_ticks1.saturating_sub(server_ticks0);
+    let server_cpu_ns_ticks = server_ticks.saturating_mul(10_000_000);
+    let server_sched1 = pair_schedstat_ns(sess.pid, worker_pid);
+    let (server_cpu_ns, server_cpu_source) = match (server_sched0, server_sched1) {
+        (Some(a), Some(b)) if b >= a => (b - a, "schedstat_ns"),
+        _ => (server_cpu_ns_ticks, "proc_ticks_10ms"),
+    };
+    let server_minflt =
+        (proc_minflt(sess.pid) + proc_minflt(worker_pid)).saturating_sub(server_minflt0);
+    let (vol1, nonvol1) = proc_ctxt_switches(sess.pid);
+    let (wvol1, wnonvol1) = proc_ctxt_switches(worker_pid);
+    let server_voluntary_switches = vol1
+        .saturating_sub(vol0)
+        .saturating_add(wvol1.saturating_sub(wvol0));
+    let server_nonvoluntary_switches = nonvol1
+        .saturating_sub(nonvol0)
+        .saturating_add(wnonvol1.saturating_sub(wnonvol0));
 
     assert_eq!(sess.worker_pid(), worker_pid, "worker changed during bench");
     let end = sess.status();
@@ -321,7 +432,11 @@ fn run_wayland_pipeline(in_process: bool, transport: &str) -> PipelineResult {
         total_cpu_ns: bench_cpu_ns.saturating_add(server_cpu_ns),
         bench_cpu_ns,
         server_cpu_ns,
-        server_cpu_ticks,
+        server_cpu_source,
+        server_cpu_ticks: server_ticks,
+        server_minflt,
+        server_voluntary_switches,
+        server_nonvoluntary_switches,
         ipc_messages: end["ipc_messages"]
             .parse::<u64>()
             .unwrap_or(0)
@@ -338,6 +453,9 @@ fn run_wayland_pipeline(in_process: bool, transport: &str) -> PipelineResult {
             .parse::<u64>()
             .unwrap_or(0)
             .saturating_sub(before_bytes),
+        arena_free_bytes: end["arena_free_bytes"].parse().unwrap_or(0),
+        arena_allocations: end["arena_allocations"].parse().unwrap_or(0),
+        arena_retiring_slots: end["arena_retiring_slots"].parse().unwrap_or(0),
         idle_server_rss_kib,
         idle_worker_rss_kib,
         end_server_rss_kib,
@@ -373,21 +491,25 @@ fn monolithic_vs_split_worker_same_backend() {
     let mono = run_wayland_pipeline(true, "memory");
     let split_copy = run_wayland_pipeline(false, "copy");
     let split_mapped = run_wayland_pipeline(false, "mapped");
+    let split_arena = run_wayland_pipeline(false, "arena");
 
     let direct_lat = stats_us(&direct.latencies_ns);
     let mono_lat = stats_us(&mono.latencies_ns);
     let split_copy_lat = stats_us(&split_copy.latencies_ns);
     let split_mapped_lat = stats_us(&split_mapped.latencies_ns);
+    let split_arena_lat = stats_us(&split_arena.latencies_ns);
     let direct_cpu = direct.cpu_ns as f64 / FRAMES as f64 / 1000.0;
     let mono_cpu = mono.total_cpu_ns as f64 / FRAMES as f64 / 1000.0;
     let split_copy_cpu = split_copy.total_cpu_ns as f64 / FRAMES as f64 / 1000.0;
     let split_mapped_cpu = split_mapped.total_cpu_ns as f64 / FRAMES as f64 / 1000.0;
+    let split_arena_cpu = split_arena.total_cpu_ns as f64 / FRAMES as f64 / 1000.0;
     let overhead = |cpu: f64| -> (f64, f64) {
         let ratio = if mono_cpu > 0.0 { cpu / mono_cpu } else { 0.0 };
         (ratio, (ratio - 1.0) * 100.0)
     };
     let (copy_ratio, copy_pct) = overhead(split_copy_cpu);
     let (mapped_ratio, mapped_pct) = overhead(split_mapped_cpu);
+    let (arena_ratio, arena_pct) = overhead(split_arena_cpu);
     let mono_vs_direct_ratio = if direct_cpu > 0.0 {
         mono_cpu / direct_cpu
     } else {
@@ -398,17 +520,22 @@ fn monolithic_vs_split_worker_same_backend() {
     print_latencies("wayland_monolithic", &mono_lat);
     print_latencies("wayland_split_copy", &split_copy_lat);
     print_latencies("wayland_split_mapped", &split_mapped_lat);
+    print_latencies("wayland_split_arena", &split_arena_lat);
 
     println!(
         "bench: direct cpu_us_per_frame={:.2} (no protocol/snapshot/recovery)",
         direct_cpu
     );
     println!(
-        "bench: wayland_monolithic cpu_us_per_frame={:.2} client={:.2} server={:.2} server_ticks_10ms={} ratio_vs_direct={:.2}x memory_kib idle_server={} end_server={} end_server_fds={}",
+        "bench: wayland_monolithic cpu_us_per_frame={:.2} client={:.2} server={:.2} server_cpu_source={} server_ticks_10ms={} minflt={} vol_ctx={} nonvol_ctx={} ratio_vs_direct={:.2}x memory_kib idle_server={} end_server={} end_server_fds={}",
         mono_cpu,
         mono.bench_cpu_ns as f64 / FRAMES as f64 / 1000.0,
         mono.server_cpu_ns as f64 / FRAMES as f64 / 1000.0,
+        mono.server_cpu_source,
         mono.server_cpu_ticks,
+        mono.server_minflt,
+        mono.server_voluntary_switches,
+        mono.server_nonvoluntary_switches,
         mono_vs_direct_ratio,
         mono.idle_server_rss_kib,
         mono.end_server_rss_kib,
@@ -416,22 +543,30 @@ fn monolithic_vs_split_worker_same_backend() {
     );
     let print_split = |label: &str, r: &PipelineResult, cpu: f64| {
         println!(
-            "bench: {label} cpu_us_per_frame={:.2} client={:.2} authority_plus_worker={:.2} server_ticks_10ms={} memory_kib idle_authority={} idle_worker={} end_authority={} end_worker={} end_authority_fds={} end_worker_fds={} end_worker_threads={}",
+            "bench: {label} cpu_us_per_frame={:.2} client={:.2} authority_plus_worker={:.2} server_cpu_source={} server_ticks_10ms={} minflt={} vol_ctx={} nonvol_ctx={} memory_kib idle_authority={} idle_worker={} end_authority={} end_worker={} end_authority_fds={} end_worker_fds={} end_worker_threads={} arena_free_bytes={} arena_allocations={} arena_retiring_slots={}",
             cpu,
             r.bench_cpu_ns as f64 / FRAMES as f64 / 1000.0,
             r.server_cpu_ns as f64 / FRAMES as f64 / 1000.0,
+            r.server_cpu_source,
             r.server_cpu_ticks,
+            r.server_minflt,
+            r.server_voluntary_switches,
+            r.server_nonvoluntary_switches,
             r.idle_server_rss_kib,
             r.idle_worker_rss_kib,
             r.end_server_rss_kib,
             r.end_worker_rss_kib,
             r.end_server_fds,
             r.end_worker_fds,
-            r.end_worker_threads
+            r.end_worker_threads,
+            r.arena_free_bytes,
+            r.arena_allocations,
+            r.arena_retiring_slots
         );
     };
     print_split("wayland_split_copy", &split_copy, split_copy_cpu);
     print_split("wayland_split_mapped", &split_mapped, split_mapped_cpu);
+    print_split("wayland_split_arena", &split_arena, split_arena_cpu);
     println!(
         "bench: split_copy_vs_wayland_monolithic cpu_ratio={:.2}x overhead_pct={:.1} p50_us_split={:.1} p50_us_mono={:.1}",
         copy_ratio, copy_pct, split_copy_lat.p50_us, mono_lat.p50_us
@@ -441,32 +576,41 @@ fn monolithic_vs_split_worker_same_backend() {
         mapped_ratio, mapped_pct, split_mapped_lat.p50_us, mono_lat.p50_us
     );
     println!(
-        "bench: ipc_per_frame split_copy: authority_sends={:.2} (Present; +1 Presented reply by protocol) authority_fds_passed={:.2}; split_mapped: authority_sends={:.2} authority_fds_passed={:.2}; monolithic: ipc_messages={:.2} ipc_fds={:.2}",
+        "bench: split_arena_vs_wayland_monolithic cpu_ratio={:.2}x overhead_pct={:.1} p50_us_split={:.1} p50_us_mono={:.1}",
+        arena_ratio, arena_pct, split_arena_lat.p50_us, mono_lat.p50_us
+    );
+    println!(
+        "bench: ipc_per_frame split_copy: authority_sends={:.2} (Present; +1 Presented reply by protocol) authority_fds_passed={:.2}; split_mapped: authority_sends={:.2} authority_fds_passed={:.2}; split_arena: authority_sends={:.2} authority_fds_passed={:.2}; monolithic: ipc_messages={:.2} ipc_fds={:.2}",
         split_copy.ipc_messages as f64 / FRAMES as f64,
         split_copy.ipc_fds as f64 / FRAMES as f64,
         split_mapped.ipc_messages as f64 / FRAMES as f64,
         split_mapped.ipc_fds as f64 / FRAMES as f64,
+        split_arena.ipc_messages as f64 / FRAMES as f64,
+        split_arena.ipc_fds as f64 / FRAMES as f64,
         mono.ipc_messages as f64 / FRAMES as f64,
         mono.ipc_fds as f64 / FRAMES as f64
     );
     println!(
-        "bench: snapshots_per_frame snapshot_bytes_copied: monolithic={:.0} split_copy={:.0} split_mapped={:.0} (all {SNAPSHOT_BYTES}/frame); worker_output_bytes_written={OUTPUT_FRAME_BYTES} (header 64 + pixels)",
+        "bench: snapshots_per_frame snapshot_bytes_copied: monolithic={:.0} split_copy={:.0} split_mapped={:.0} split_arena={:.0} (all {SNAPSHOT_BYTES}/frame); worker_output_bytes_written={OUTPUT_FRAME_BYTES} (header 64 + pixels)",
         mono.snapshot_bytes as f64 / FRAMES as f64,
         split_copy.snapshot_bytes as f64 / FRAMES as f64,
-        split_mapped.snapshot_bytes as f64 / FRAMES as f64
+        split_mapped.snapshot_bytes as f64 / FRAMES as f64,
+        split_arena.snapshot_bytes as f64 / FRAMES as f64
     );
     println!(
-        "bench: scope: direct = no Wayland/snapshot; wayland_monolithic = real client + same authority/protocol/snapshot/callback/composition/output, in-process memory snapshots, no worker/IPC/memfd/fd-pass; split_copy = copy-to-Vec + memfd write + worker read into reused buffer; split_mapped = direct mapped memfd copy + read-only worker mapping. All include the same real client/protocol/snapshot copy/composition/output."
+        "bench: scope: direct = no Wayland/snapshot; wayland_monolithic = real client + same authority/protocol/snapshot/callback/composition/output, in-process memory snapshots, no worker/IPC/memfd/fd-pass; split_copy = copy-to-Vec + memfd write + worker read into reused buffer; split_mapped = direct mapped memfd copy + read-only worker mapping; split_arena = single copy into persistent authority arena slot, worker mapped once, offset/len slices, zero per-frame memfd/mapping/fd. All include the same real client/protocol/snapshot copy/composition/output."
     );
 
     assert_eq!(direct_lat.n, FRAMES);
     assert_eq!(mono_lat.n, FRAMES);
     assert_eq!(split_copy_lat.n, FRAMES);
     assert_eq!(split_mapped_lat.n, FRAMES);
+    assert_eq!(split_arena_lat.n, FRAMES);
     for (name, r) in [
         ("monolithic", &mono),
         ("split_copy", &split_copy),
         ("split_mapped", &split_mapped),
+        ("split_arena", &split_arena),
     ] {
         assert_eq!(
             r.snapshots_created, FRAMES as u64,
@@ -481,25 +625,46 @@ fn monolithic_vs_split_worker_same_backend() {
     assert!(mono.in_process);
     assert_eq!(mono.ipc_messages, 0, "in-process must not use worker IPC");
     assert_eq!(mono.ipc_fds, 0, "in-process must not pass descriptors");
-    for (name, r) in [("split_copy", &split_copy), ("split_mapped", &split_mapped)] {
+    for (name, r, expect_fds) in [
+        ("split_copy", &split_copy, FRAMES as u64),
+        ("split_mapped", &split_mapped, FRAMES as u64),
+        ("split_arena", &split_arena, 0),
+    ] {
         assert_eq!(
             r.ipc_messages, FRAMES as u64,
             "{name}: expected one authority Present per frame"
         );
         assert_eq!(
-            r.ipc_fds, FRAMES as u64,
-            "{name}: expected one descriptor transfer per frame"
+            r.ipc_fds, expect_fds,
+            "{name}: unexpected descriptor transfer volume"
         );
     }
-    let best_ratio = copy_ratio.min(mapped_ratio);
-    let best_pct = copy_pct.min(mapped_pct);
+    // arena_allocations is cumulative over the session, including warmup frames.
+    assert_eq!(
+        split_arena.arena_allocations,
+        (WARMUP + FRAMES) as u64,
+        "arena should allocate one slot per frame including warmup"
+    );
+    assert_eq!(
+        split_arena.arena_retiring_slots, 0,
+        "no arena slot may remain quarantined after acks"
+    );
+    assert!(
+        split_arena.arena_free_bytes >= SNAPSHOT_BYTES as u64,
+        "arena free space collapsed: {}",
+        split_arena.arena_free_bytes
+    );
+    assert_eq!(split_copy.arena_free_bytes, 0);
+    assert_eq!(split_mapped.arena_free_bytes, 0);
+    let best_ratio = copy_ratio.min(mapped_ratio).min(arena_ratio);
+    let best_pct = copy_pct.min(mapped_pct).min(arena_pct);
     if best_ratio <= 1.05 {
         println!(
             "bench: split_cpu_budget_5pct=PASS overhead_pct={best_pct:.1} (best transport vs equivalent Wayland monolithic baseline)"
         );
     } else {
         println!(
-            "bench: split_cpu_budget_5pct=FAIL overhead_pct={best_pct:.1} (copy={copy_pct:.1}, mapped={mapped_pct:.1}; vs equivalent Wayland monolithic baseline; software SHM path)"
+            "bench: split_cpu_budget_5pct=FAIL overhead_pct={best_pct:.1} (copy={copy_pct:.1}, mapped={mapped_pct:.1}, arena={arena_pct:.1}; vs equivalent Wayland monolithic baseline; software SHM path)"
         );
     }
 }

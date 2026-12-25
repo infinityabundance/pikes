@@ -150,6 +150,16 @@ fn assert_recovery_invariants(sess: &SessionProc, conn_ids: &str, epoch: u64) {
     assert_eq!(st["retired_workers"], "0", "retired worker leaked");
     let snapshots: u64 = st["snapshots"].parse().unwrap_or(u64::MAX);
     assert!(snapshots <= 1, "snapshot count {} > 1", snapshots);
+    if st["arena_bytes"].parse::<u64>().unwrap_or(0) > 0 {
+        assert_eq!(
+            st["ipc_fds_passed"], "0",
+            "arena transport passed a per-frame descriptor"
+        );
+        assert_eq!(
+            st["arena_retiring_slots"], "0",
+            "arena slot still quarantined after verified recovery"
+        );
+    }
 }
 
 fn percentile(sorted: &[u64], p: u64) -> u64 {
@@ -175,7 +185,18 @@ fn summarize(label: &str, values: &[u64]) -> String {
 
 #[test]
 fn hundred_seeded_recoveries_preserve_connection_scene_and_bounds() {
-    let mut sess = SessionProc::launch(1000, 3000, None);
+    for transport in ["copy", "arena"] {
+        println!("faults: transport={transport}");
+        run_seeded_recoveries(transport);
+    }
+}
+
+fn run_seeded_recoveries(transport: &str) {
+    let mut sess = if transport == "arena" {
+        SessionProc::launch_with_snapshot_transport("arena")
+    } else {
+        SessionProc::launch(1000, 3000, None)
+    };
     sess.wait_epoch_running(1, T);
     let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
 
@@ -359,6 +380,10 @@ fn hundred_seeded_recoveries_preserve_connection_scene_and_bounds() {
     assert_eq!(final_status["active_connection_ids"], conn_ids);
     assert_eq!(final_status["stale_rejected"], "0");
     assert_eq!(final_status["duplicates_ignored"], "0");
+    if transport == "arena" {
+        assert_eq!(final_status["ipc_fds_passed"], "0");
+        assert_eq!(final_status["arena_retiring_slots"], "0");
+    }
 
     // Post-warmup FD/RSS trend: bounded, no monotonic growth.
     assert!(!trend.is_empty(), "no post-warmup trend samples");
@@ -428,6 +453,9 @@ fn hundred_seeded_recoveries_preserve_connection_scene_and_bounds() {
         println!("  {}", summarize("recover_running_us", &all_running));
         println!("  {}", summarize("kill_to_verified_ms", &all_verified));
     }
-    println!("faults: PASS recoveries={}", records.len());
+    println!(
+        "faults: PASS transport={transport} recoveries={}",
+        records.len()
+    );
     sess.quit();
 }
