@@ -684,7 +684,26 @@ writeback-connector-disable commit do not. Splitting scanout from writeback
 capture therefore only places scheduled kills outside the faulty window; it
 is **not** arbitrary-crash recovery inside that window, and the writeback
 oracle depends on VKMS writeback health for that boot. No kernel fix was built
-or verified (candidate lifecycle fix documented in D39). These remain synthetic
+or verified (candidate lifecycle fix documented in D39). D43 validates the
+**guest-test-only source-framebuffer keeper** workaround under arbitrary worker
+termination without moving DRM ownership into the production authority/core:
+the deterministic `./lab/run drm-wb-crash` matrix now has 18 fixed cases
+(`drm-wb-crash-1798238642`: 0 oops/WARN/taint, 18 scanout ok, 9 writeback
+healthy/exact; 4/4 asserted-healthy keeper-source cases healthy at after-flip,
+`pending_job`, at-vblank and close-fd), and
+`./lab/run drm-session-court --keeper-pending` kills the real presentation
+worker while the writeback capture job is pending across
+`capture_submit`/`capture_after_flip`/`capture_at_vblank` with the real client,
+persistent authority, replacement worker and independent writeback oracle
+(seeds 20261225/20261226: 16/16 recoveries each, 32 exact frames, keeper
+alive/clean release, kernel clean, FD growth 0). The explicit
+writeback-connector-disable commit while pending still wedges writeback even
+with keeper source fb and is recorded as an honest boundary; the keeper owns
+only source-fb lifetime (not authority state/presentation decisions) and has
+no read-only dma-buf mapping, so this is not an adversarial isolation boundary.
+The default court's scheduled kills still avoid the window and do not claim
+arbitrary-crash recovery; the VKMS kernel limitation itself remains unfixed
+and no kernel fix was built or verified. These remain synthetic
 VKMS/kernel observations: no libseat/logind/VT, no physical master-close/blank
 behavior, no device loss and no R2/R3 are proven.
 

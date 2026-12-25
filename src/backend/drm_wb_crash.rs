@@ -72,6 +72,7 @@ pub enum Point {
     Immediate,
     AfterFlip,
     AtVblank,
+    PendingJob,
 }
 
 impl Point {
@@ -80,6 +81,7 @@ impl Point {
             Point::Immediate => "immediate",
             Point::AfterFlip => "after_flip",
             Point::AtVblank => "at_vblank",
+            Point::PendingJob => "pending_job",
         }
     }
 
@@ -88,6 +90,7 @@ impl Point {
             "immediate" => Point::Immediate,
             "after_flip" => Point::AfterFlip,
             "at_vblank" => Point::AtVblank,
+            "pending_job" => Point::PendingJob,
             other => return Err(format!("invalid point: {other}")),
         })
     }
@@ -206,6 +209,7 @@ pub struct WbCrashConfig {
     pub wb_owner: WbOwner,
     pub wb_target: TargetKind,
     pub holder_fd: bool,
+    pub expect_healthy: bool,
     pub max_seconds: u64,
 }
 
@@ -233,6 +237,9 @@ impl WbCrashConfig {
         }
         if self.holder_fd && self.wb_owner != WbOwner::Actor {
             return Err("holder_fd requires wb_owner=actor".to_string());
+        }
+        if self.expect_healthy && self.wb_owner == WbOwner::None {
+            return Err("expect_healthy requires a writeback capture commit".to_string());
         }
         Ok(())
     }
@@ -296,6 +303,15 @@ pub fn parse_staged_config(text: &str) -> Result<Option<WbCrashConfig>, String> 
             "1" => true,
             other => return Err(format!("invalid holder_fd: {other}")),
         },
+        expect_healthy: match fields
+            .get("expect_healthy")
+            .map(|s| s.as_str())
+            .unwrap_or("0")
+        {
+            "0" => false,
+            "1" => true,
+            other => return Err(format!("invalid expect_healthy: {other}")),
+        },
         max_seconds: fields
             .get("max_seconds")
             .map(|v| v.parse::<u64>())
@@ -341,6 +357,11 @@ pub fn run_wb_crash_cli(args: &[String]) -> Result<(), String> {
             "0" => false,
             "1" => true,
             other => return Err(format!("invalid holder-fd: {other}")),
+        },
+        expect_healthy: match flag(&flags, "expect-healthy").unwrap_or("0") {
+            "0" => false,
+            "1" => true,
+            other => return Err(format!("invalid expect-healthy: {other}")),
         },
         max_seconds: flag(&flags, "max-seconds")
             .map(|v| v.parse::<u64>())
@@ -1226,7 +1247,7 @@ fn run_actor(
     let mut vblank_ok = "na".to_string();
     match point {
         Point::Immediate => {}
-        Point::AfterFlip | Point::AtVblank => {
+        Point::AfterFlip | Point::AtVblank | Point::PendingJob => {
             match wait_matching_event(fd, DRM_EVENT_FLIP_COMPLETE, token, WAIT_EVENT_MS) {
                 Ok(Some(_)) => flip_ok = "yes".to_string(),
                 Ok(None) => flip_ok = "no".to_string(),
@@ -1258,8 +1279,14 @@ fn run_actor(
     let since_commit_us = commit_start.elapsed().as_micros() as u64;
     let wb_signaled_pre = signed_fence(&wb_fence_fd, 0);
     let crtc_signaled_pre = signed_fence(&crtc_fence_fd, 0);
+    let pending_confirmed =
+        if wb_signaled_pre == "no" && (point == Point::Immediate || flip_ok == "yes") {
+            "yes"
+        } else {
+            "no"
+        };
     actor_emit(&format!(
-        "stage=at_point point={} flip_ok={flip_ok} vblank_ok={vblank_ok} wb_fence_signaled={wb_signaled_pre} crtc_fence_signaled={crtc_signaled_pre} wb_fence_present={} since_commit_us={since_commit_us}",
+        "stage=at_point point={} flip_ok={flip_ok} vblank_ok={vblank_ok} wb_fence_signaled={wb_signaled_pre} crtc_fence_signaled={crtc_signaled_pre} wb_fence_present={} pending_confirmed={pending_confirmed} since_commit_us={since_commit_us}",
         point.name(),
         u8::from(wb_fence_fd.is_some())
     ));
@@ -1682,6 +1709,27 @@ fn probe_inner() -> Result<String, String> {
         map.insert("crtc_fence".to_string(), yesno(crtc_fence_ok).to_string());
         map.insert("wb_fence".to_string(), yesno(wb_fence_ok).to_string());
         map.insert("wb_wait_ms".to_string(), wb_wait_ms.to_string());
+        let mut exact_ok = false;
+        let mut exact_checked = 0usize;
+        let mut exact_error = String::new();
+        if commit_ok && flip && vblank && crtc_fence_ok && wb_fence_ok {
+            if let Some(t) = target.as_ref() {
+                match t._target.verify_frame(1) {
+                    Ok(checked) => {
+                        exact_ok = true;
+                        exact_checked = checked;
+                    }
+                    Err(e) => {
+                        exact_error = sanitize(&e, 160).replace(' ', "_");
+                    }
+                }
+            }
+        }
+        map.insert("exact".to_string(), yesno(exact_ok).to_string());
+        map.insert("checked".to_string(), exact_checked.to_string());
+        if !exact_error.is_empty() {
+            map.insert("exact_error".to_string(), exact_error);
+        }
         let ok = commit_ok && flip && vblank && crtc_fence_ok && wb_fence_ok;
         map.insert("ok".to_string(), yesno(ok).to_string());
         if attempt == 1 {
@@ -1699,7 +1747,17 @@ fn probe_inner() -> Result<String, String> {
     }
     let first_ok = first.get("ok").map(|s| s.as_str()) == Some("yes");
     let second_ok = second.get("ok").map(|s| s.as_str()) == Some("yes");
+    let first_exact = first.get("exact").map(|s| s.as_str()) == Some("yes");
+    let second_exact = second.get("exact").map(|s| s.as_str()) == Some("yes");
     let writeback_ok = first_ok || second_ok;
+    let writeback_exact = (first_ok && first_exact) || (second_ok && second_exact);
+    let writeback_checked = if first_ok && first_exact {
+        first.get("checked").cloned().unwrap_or_default()
+    } else if second_ok && second_exact {
+        second.get("checked").cloned().unwrap_or_default()
+    } else {
+        "0".to_string()
+    };
     let recovered_later = if first_ok {
         "na"
     } else if second_ok {
@@ -1767,6 +1825,11 @@ fn probe_inner() -> Result<String, String> {
     }
     fields.insert("writeback_ok".to_string(), yesno(writeback_ok).to_string());
     fields.insert(
+        "writeback_exact".to_string(),
+        yesno(writeback_exact).to_string(),
+    );
+    fields.insert("writeback_checked".to_string(), writeback_checked);
+    fields.insert(
         "capture_retry".to_string(),
         yesno(!second.is_empty()).to_string(),
     );
@@ -1808,7 +1871,7 @@ fn run_case_coordinator(cfg: &WbCrashConfig) -> Result<(), String> {
     emit(
         "case_start",
         &format!(
-            "case={} point={} action={} source_owner={} wb_owner={} wb_target={} holder_fd={} max_seconds={} coordinator_drm_fds=none scope=synthetic-guest-vkms not-physical-gpu not-R2 not-R3",
+            "case={} point={} action={} source_owner={} wb_owner={} wb_target={} holder_fd={} expect_healthy={} max_seconds={} coordinator_drm_fds=none scope=synthetic-guest-vkms not-physical-gpu not-R2 not-R3",
             cfg.case_id,
             cfg.point.name(),
             cfg.action.name(),
@@ -1816,6 +1879,7 @@ fn run_case_coordinator(cfg: &WbCrashConfig) -> Result<(), String> {
             cfg.wb_owner.name(),
             cfg.wb_target.name(),
             u8::from(cfg.holder_fd),
+            u8::from(cfg.expect_healthy),
             cfg.max_seconds
         ),
     );
@@ -1985,7 +2049,7 @@ fn run_case_coordinator(cfg: &WbCrashConfig) -> Result<(), String> {
     emit(
         "actor_point",
         &format!(
-            "case={} actor_pid={actor_pid} point={} flip_ok={} vblank_ok={} wb_fence_signaled_before_fail={} crtc_fence_signaled_before_fail={} wb_fence_present={} since_commit_us={}",
+            "case={} actor_pid={actor_pid} point={} flip_ok={} vblank_ok={} wb_fence_signaled_before_fail={} crtc_fence_signaled_before_fail={} wb_fence_present={} pending_confirmed={} since_commit_us={}",
             cfg.case_id,
             cfg.point.name(),
             at_point_fields.get("flip_ok").map(|s| s.as_str()).unwrap_or("na"),
@@ -1993,6 +2057,7 @@ fn run_case_coordinator(cfg: &WbCrashConfig) -> Result<(), String> {
             at_point_fields.get("wb_fence_signaled").map(|s| s.as_str()).unwrap_or("na"),
             at_point_fields.get("crtc_fence_signaled").map(|s| s.as_str()).unwrap_or("na"),
             at_point_fields.get("wb_fence_present").map(|s| s.as_str()).unwrap_or("0"),
+            at_point_fields.get("pending_confirmed").map(|s| s.as_str()).unwrap_or("no"),
             at_point_fields.get("since_commit_us").map(|s| s.as_str()).unwrap_or("0"),
         ),
     );
@@ -2268,6 +2333,84 @@ fn run_case_coordinator(cfg: &WbCrashConfig) -> Result<(), String> {
         return Err(format!("case {} probe spawn failed: {err}", cfg.case_id));
     }
 
+    let writeback_exact = probe_result_fields
+        .get("writeback_exact")
+        .map(|v| v == "yes")
+        .unwrap_or(false);
+    let writeback_checked = probe_result_fields
+        .get("writeback_checked")
+        .cloned()
+        .unwrap_or_else(|| "0".to_string());
+    let actor_pending_confirmed = at_point_fields
+        .get("pending_confirmed")
+        .cloned()
+        .unwrap_or_else(|| "no".to_string());
+    let taint_die_new = tainted_die(&tainted_after) && !tainted_die(&tainted_before);
+    if cfg.expect_healthy {
+        let mut violations: Vec<String> = Vec::new();
+        if !scanout_ok {
+            violations.push("scanout_not_ok".to_string());
+        }
+        if !writeback_ok {
+            violations.push("writeback_wedged_or_failed".to_string());
+        }
+        if !writeback_exact {
+            violations.push("writeback_not_exact".to_string());
+        }
+        if oops_observed || panic_observed || new_warnings > 0 || taint_die_new {
+            violations.push(format!(
+                "kernel_fault oops={} panic={} warnings_delta={} taint_die_new={}",
+                yesno(oops_observed),
+                yesno(panic_observed),
+                new_warnings,
+                yesno(taint_die_new)
+            ));
+        }
+        let pending_required = matches!(
+            cfg.point,
+            Point::Immediate | Point::AfterFlip | Point::PendingJob
+        );
+        if pending_required && actor_pending_confirmed != "yes" {
+            violations.push(format!(
+                "writeback_not_pending_at_kill pending_confirmed={actor_pending_confirmed} wb_fence={}",
+                at_point_fields
+                    .get("wb_fence_signaled")
+                    .map(|s| s.as_str())
+                    .unwrap_or("na")
+            ));
+        }
+        if !violations.is_empty() {
+            let detail = violations.join("+").replace(' ', "_");
+            emit(
+                "case_result",
+                &format!(
+                    "case={} verdict=FAIL reason=keeper_expected_healthy_violated detail={} point={} action={} source_owner={} wb_owner={} wb_target={} holder_fd={} expect_healthy=1 actor_exit={actor_exit} actor_pending_confirmed={actor_pending_confirmed} scanout_ok={} writeback_ok={} writeback_exact={} writeback_checked={writeback_checked} oops_observed={} oops_function={function} vkms_composer_worker={} kernel_panic={} warnings_delta={new_warnings} tainted_before={} tainted_after={}",
+                    cfg.case_id,
+                    sanitize(&detail, 360),
+                    cfg.point.name(),
+                    cfg.action.name(),
+                    cfg.source_owner.name(),
+                    cfg.wb_owner.name(),
+                    cfg.wb_target.name(),
+                    u8::from(cfg.holder_fd),
+                    yesno(scanout_ok),
+                    yesno(writeback_ok),
+                    yesno(writeback_exact),
+                    yesno(oops_observed),
+                    u8::from(new_vkms_worker),
+                    u8::from(panic_observed),
+                    sanitize(&tainted_before, 20),
+                    sanitize(&tainted_after, 20),
+                ),
+            );
+            let _ = fs::remove_dir_all(&run_dir);
+            return Err(format!(
+                "case {} expected healthy but observed: {detail}",
+                cfg.case_id
+            ));
+        }
+    }
+
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let f = &mut fields;
     f.insert("case".into(), cfg.case_id.clone());
@@ -2277,6 +2420,16 @@ fn run_case_coordinator(cfg: &WbCrashConfig) -> Result<(), String> {
     f.insert("wb_owner".into(), cfg.wb_owner.name().into());
     f.insert("wb_target".into(), cfg.wb_target.name().into());
     f.insert("holder_fd".into(), u8::from(cfg.holder_fd).to_string());
+    f.insert(
+        "expect_healthy".into(),
+        u8::from(cfg.expect_healthy).to_string(),
+    );
+    f.insert(
+        "actor_pending_confirmed".into(),
+        actor_pending_confirmed.clone(),
+    );
+    f.insert("writeback_exact".into(), yesno(writeback_exact).into());
+    f.insert("writeback_checked".into(), writeback_checked.clone());
     f.insert("actor_exit".into(), actor_exit);
     f.insert("keeper_exit".into(), keeper_exit);
     for key in [
@@ -2326,7 +2479,7 @@ fn run_case_coordinator(cfg: &WbCrashConfig) -> Result<(), String> {
     f.insert("case_ms".into(), case_ms.to_string());
 
     let result_value = format!(
-        "case={} verdict=PASS point={} action={} source_owner={} wb_owner={} wb_target={} holder_fd={} actor_exit={} actor_wb_fence_pre_fail={} actor_crtc_fence_pre_fail={} actor_flip_ok={} actor_vblank_ok={} actor_disable_wb={} actor_drain={} actor_drain_ms={} keeper_exit={} oops_observed={} oops_function={} vkms_composer_worker={} kernel_panic={} oops_fault_markers={} warnings_delta={} tainted_before={} tainted_after={} scanout_ok={} writeback_ok={} capture1_ok={} capture2_ok={} writeback_recovered_later={} probe_unresponsive={} probe_reported={} probe_exit={} probe_missing={} case_ms={} scope=synthetic-guest-vkms observed-not-hidden not-physical-gpu not-R2 not-R3",
+        "case={} verdict=PASS point={} action={} source_owner={} wb_owner={} wb_target={} holder_fd={} expect_healthy={} actor_exit={} actor_pending_confirmed={actor_pending_confirmed} actor_wb_fence_pre_fail={} actor_crtc_fence_pre_fail={} actor_flip_ok={} actor_vblank_ok={} actor_disable_wb={} actor_drain={} actor_drain_ms={} keeper_exit={} oops_observed={} oops_function={} vkms_composer_worker={} kernel_panic={} oops_fault_markers={} warnings_delta={} tainted_before={} tainted_after={} scanout_ok={} writeback_ok={} writeback_exact={} writeback_checked={writeback_checked} capture1_ok={} capture2_ok={} writeback_recovered_later={} probe_unresponsive={} probe_reported={} probe_exit={} probe_missing={} case_ms={} scope=synthetic-guest-vkms observed-not-hidden not-physical-gpu not-R2 not-R3",
         cfg.case_id,
         cfg.point.name(),
         cfg.action.name(),
@@ -2334,6 +2487,7 @@ fn run_case_coordinator(cfg: &WbCrashConfig) -> Result<(), String> {
         cfg.wb_owner.name(),
         cfg.wb_target.name(),
         u8::from(cfg.holder_fd),
+        u8::from(cfg.expect_healthy),
         f.get("actor_exit").map(|s| s.as_str()).unwrap_or("?"),
         f.get("wb_fence_signaled").map(|s| s.as_str()).unwrap_or("na"),
         f.get("crtc_fence_signaled").map(|s| s.as_str()).unwrap_or("na"),
@@ -2353,6 +2507,7 @@ fn run_case_coordinator(cfg: &WbCrashConfig) -> Result<(), String> {
         sanitize(&tainted_after, 20),
         yesno(scanout_ok),
         yesno(writeback_ok),
+        yesno(writeback_exact),
         f.get("capture1_ok").map(|s| s.as_str()).unwrap_or("na"),
         f.get("capture2_ok").map(|s| s.as_str()).unwrap_or("na"),
         f.get("writeback_recovered_later").map(|s| s.as_str()).unwrap_or("na"),
@@ -2429,6 +2584,16 @@ mod tests {
                 .is_err()
         );
         assert!(parse_staged_config("mode=wb-crash\nmax_seconds=0\n").is_err());
+        let keeper = parse_staged_config(
+            "mode=wb-crash\ncase=keeper_source_pending_job_sigkill\npoint=pending_job\naction=sigkill\nsource_owner=keeper\nwb_owner=actor\nwb_target=dma_heap\nholder_fd=0\nexpect_healthy=1\nmax_seconds=60\n",
+        )
+        .expect("parse")
+        .expect("selected");
+        assert_eq!(keeper.point, Point::PendingJob);
+        assert_eq!(keeper.source_owner, FbOwner::Keeper);
+        assert!(keeper.expect_healthy);
+        assert!(parse_staged_config("mode=wb-crash\nexpect_healthy=2\n").is_err());
+        assert!(parse_staged_config("mode=wb-crash\nexpect_healthy=1\nwb_owner=none\n").is_err());
     }
 
     #[test]

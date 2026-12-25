@@ -111,20 +111,25 @@ done < /tmp/pikes-libs.txt
     printf 'libs=%s\n' "$(sed 's|.*/||' /tmp/pikes-libs.txt | tr '\n' ' ')"
 } > "$OUT/runtime-manifest.txt"
 
-# Fixed deterministic case list: id|point|action|source_owner|wb_owner|wb_target|holder_fd
-WB_CASES='control_scanout_sigkill|immediate|sigkill|actor|none|dma_heap|0
-capture_immediate_sigkill|immediate|sigkill|actor|actor|dma_heap|0
-capture_after_flip_sigkill|after_flip|sigkill|actor|actor|dma_heap|0
-capture_at_vblank_sigkill|at_vblank|sigkill|actor|actor|dma_heap|0
-capture_immediate_close_fd|immediate|close_fd|actor|actor|dma_heap|0
-capture_immediate_drop_master_close|immediate|drop_master_close|actor|actor|dma_heap|0
-capture_disable_wb_sigkill|after_flip|disable_wb_sigkill|actor|actor|dma_heap|0
-capture_drain_wb_close|at_vblank|drain_close|actor|actor|dma_heap|0
-keeper_owns_source_fb_sigkill|immediate|sigkill|keeper|actor|dma_heap|0
-keeper_owns_wb_fb_sigkill|immediate|sigkill|actor|keeper|dma_heap|0
-keeper_owns_both_sigkill|immediate|sigkill|keeper|keeper|dma_heap|0
-holder_device_dmabuf_sigkill|immediate|sigkill|actor|actor|dma_heap|1
-capture_dumb_target_sigkill|immediate|sigkill|actor|actor|dumb|0'
+# Fixed deterministic case list: id|point|action|source_owner|wb_owner|wb_target|holder_fd|expect_healthy
+WB_CASES='control_scanout_sigkill|immediate|sigkill|actor|none|dma_heap|0|0
+capture_immediate_sigkill|immediate|sigkill|actor|actor|dma_heap|0|0
+capture_after_flip_sigkill|after_flip|sigkill|actor|actor|dma_heap|0|0
+capture_at_vblank_sigkill|at_vblank|sigkill|actor|actor|dma_heap|0|0
+capture_immediate_close_fd|immediate|close_fd|actor|actor|dma_heap|0|0
+capture_immediate_drop_master_close|immediate|drop_master_close|actor|actor|dma_heap|0|0
+capture_disable_wb_sigkill|after_flip|disable_wb_sigkill|actor|actor|dma_heap|0|0
+capture_drain_wb_close|at_vblank|drain_close|actor|actor|dma_heap|0|0
+keeper_owns_source_fb_sigkill|immediate|sigkill|keeper|actor|dma_heap|0|0
+keeper_owns_wb_fb_sigkill|immediate|sigkill|actor|keeper|dma_heap|0|0
+keeper_owns_both_sigkill|immediate|sigkill|keeper|keeper|dma_heap|0|0
+holder_device_dmabuf_sigkill|immediate|sigkill|actor|actor|dma_heap|1|0
+capture_dumb_target_sigkill|immediate|sigkill|actor|actor|dumb|0|0
+keeper_source_after_flip_sigkill|after_flip|sigkill|keeper|actor|dma_heap|0|1
+keeper_source_at_vblank_sigkill|at_vblank|sigkill|keeper|actor|dma_heap|0|1
+keeper_source_pending_job_sigkill|pending_job|sigkill|keeper|actor|dma_heap|0|1
+keeper_source_close_fd|immediate|close_fd|keeper|actor|dma_heap|0|1
+keeper_source_disable_wb_sigkill|after_flip|disable_wb_sigkill|keeper|actor|dma_heap|0|0'
 
 kv_of() {
     printf '%s\n' "$1" | tr ' ' '\n' | awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print; exit }'
@@ -140,10 +145,13 @@ start_epoch="$(date +%s)"
 total=0; passed=0; failed=0; skipped=0
 oops_cases=0; vkms_cases=0; panic_cases=0; wedge_cases=0
 scanout_ok_cases=0; wb_ok_cases=0; unresponsive_cases=0
+keeper_expected_cases=0; keeper_healthy_cases=0; writeback_exact_cases=0
+pending_confirmed_cases=0
 serial_total=0
 
-while IFS='|' read -r cid point action src wb tgt holder; do
+while IFS='|' read -r cid point action src wb tgt holder expect_healthy; do
     [ -n "$cid" ] || continue
+    expect_healthy="${expect_healthy:-0}"
     if [ -n "$SELECTED" ] && ! printf '%s\n' "$SELECTED" | grep -qx "$cid"; then
         continue
     fi
@@ -155,8 +163,8 @@ while IFS='|' read -r cid point action src wb tgt holder; do
         failed=$((failed + 1))
         continue
     fi
-    printf 'mode=wb-crash\ncase=%s\npoint=%s\naction=%s\nsource_owner=%s\nwb_owner=%s\nwb_target=%s\nholder_fd=%s\nmax_seconds=%s\n' \
-        "$cid" "$point" "$action" "$src" "$wb" "$tgt" "$holder" "$CASE_MAX_SECONDS" > "$RUNTIME/court-config"
+    printf 'mode=wb-crash\ncase=%s\npoint=%s\naction=%s\nsource_owner=%s\nwb_owner=%s\nwb_target=%s\nholder_fd=%s\nexpect_healthy=%s\nmax_seconds=%s\n' \
+        "$cid" "$point" "$action" "$src" "$wb" "$tgt" "$holder" "$expect_healthy" "$CASE_MAX_SECONDS" > "$RUNTIME/court-config"
     chmod 644 "$RUNTIME/court-config"
     serial="$OUT/serial-case-$cid.log"
     receipt="$OUT/receipt-case-$cid.txt"
@@ -192,8 +200,8 @@ while IFS='|' read -r cid point action src wb tgt holder; do
     serial_total=$((serial_total + bytes))
     grep -a '^PIKES-DRM' "$serial" 2>/dev/null | tr -d '\r' > "$receipt" || true
     {
-        printf 'PIKES-DRM-WB-CRASH-HOST: case=%s point=%s action=%s source_owner=%s wb_owner=%s wb_target=%s holder_fd=%s qemu_exit=%s wall_s=%s serial_bytes=%s oversize=%s\n' \
-            "$cid" "$point" "$action" "$src" "$wb" "$tgt" "$holder" "$qemu_exit" "$wall" "$bytes" "$oversize"
+        printf 'PIKES-DRM-WB-CRASH-HOST: case=%s point=%s action=%s source_owner=%s wb_owner=%s wb_target=%s holder_fd=%s expect_healthy=%s qemu_exit=%s wall_s=%s serial_bytes=%s oversize=%s\n' \
+            "$cid" "$point" "$action" "$src" "$wb" "$tgt" "$holder" "$expect_healthy" "$qemu_exit" "$wall" "$bytes" "$oversize"
         cat "$receipt"
     } >> "$OUT/receipt.txt"
 
@@ -209,6 +217,8 @@ while IFS='|' read -r cid point action src wb tgt holder; do
     unresponsive="0"
     recovered="na"
     oops_fn="none"
+    writeback_exact="na"
+    actor_pending_confirmed="na"
     if [ -n "$result_line" ]; then
         verdict="$(kv_of "$result_line" verdict)"
         reason="$(kv_of "$result_line" reason)"
@@ -219,6 +229,8 @@ while IFS='|' read -r cid point action src wb tgt holder; do
         panic="$(kv_of "$result_line" kernel_panic)"
         scanout="$(kv_of "$result_line" scanout_ok)"
         wb_ok="$(kv_of "$result_line" writeback_ok)"
+        writeback_exact="$(kv_of "$result_line" writeback_exact)"
+        actor_pending_confirmed="$(kv_of "$result_line" actor_pending_confirmed)"
         unresponsive="$(kv_of "$result_line" probe_unresponsive)"
         recovered="$(kv_of "$result_line" writeback_recovered_later)"
         [ -n "$oops" ] || oops=no
@@ -227,6 +239,8 @@ while IFS='|' read -r cid point action src wb tgt holder; do
         [ -n "$panic" ] || panic=0
         [ -n "$scanout" ] || scanout=no
         [ -n "$wb_ok" ] || wb_ok=no
+        [ -n "$writeback_exact" ] || writeback_exact=na
+        [ -n "$actor_pending_confirmed" ] || actor_pending_confirmed=na
         [ -n "$unresponsive" ] || unresponsive=0
         [ -n "$verdict" ] || verdict=FAIL
         # Independence check: coordinator klog classification may miss a fault
@@ -272,9 +286,17 @@ while IFS='|' read -r cid point action src wb tgt holder; do
     if [ "$scanout" = "yes" ]; then scanout_ok_cases=$((scanout_ok_cases + 1)); fi
     if [ "$wb_ok" = "yes" ]; then wb_ok_cases=$((wb_ok_cases + 1)); fi
     if [ "$unresponsive" = "1" ]; then unresponsive_cases=$((unresponsive_cases + 1)); fi
+    if [ "$writeback_exact" = "yes" ]; then writeback_exact_cases=$((writeback_exact_cases + 1)); fi
+    if [ "$actor_pending_confirmed" = "yes" ]; then pending_confirmed_cases=$((pending_confirmed_cases + 1)); fi
+    if [ "$expect_healthy" = "1" ]; then
+        keeper_expected_cases=$((keeper_expected_cases + 1))
+        if [ "$verdict" = "PASS" ] && [ "$scanout" = "yes" ] && [ "$wb_ok" = "yes" ] && [ "$writeback_exact" = "yes" ] && [ "$oops" != "yes" ] && [ "$panic" != "1" ]; then
+            keeper_healthy_cases=$((keeper_healthy_cases + 1))
+        fi
+    fi
 
-    printf 'PIKES-DRM-WB-CRASH-HOST: case=%s verdict=%s reason=%s observation=%s oops_observed=%s oops_function=%s vkms_composer_worker=%s kernel_panic=%s scanout_ok=%s writeback_ok=%s writeback_recovered_later=%s probe_unresponsive=%s qemu_exit=%s wall_s=%s serial_bytes=%s artifact_serial=%s artifact_receipt=%s\n' \
-        "$cid" "$verdict" "${reason:-none}" "${observation:-none}" "$oops" "$oops_fn" "$vkms" "$panic" "$scanout" "$wb_ok" "$recovered" "$unresponsive" "$qemu_exit" "$wall" "$bytes" "$serial" "$receipt" >> "$OUT/cases.txt"
+    printf 'PIKES-DRM-WB-CRASH-HOST: case=%s verdict=%s reason=%s observation=%s oops_observed=%s oops_function=%s vkms_composer_worker=%s kernel_panic=%s scanout_ok=%s writeback_ok=%s writeback_exact=%s actor_pending_confirmed=%s writeback_recovered_later=%s probe_unresponsive=%s expect_healthy=%s qemu_exit=%s wall_s=%s serial_bytes=%s artifact_serial=%s artifact_receipt=%s\n' \
+        "$cid" "$verdict" "${reason:-none}" "${observation:-none}" "$oops" "$oops_fn" "$vkms" "$panic" "$scanout" "$wb_ok" "$writeback_exact" "$actor_pending_confirmed" "$recovered" "$unresponsive" "$expect_healthy" "$qemu_exit" "$wall" "$bytes" "$serial" "$receipt" >> "$OUT/cases.txt"
     printf 'PIKES-DRM-WB-CRASH-HOST: case=%s verdict=%s observation=%s oops_observed=%s oops_function=%s vkms_composer_worker=%s kernel_panic=%s scanout_ok=%s writeback_ok=%s probe_unresponsive=%s recovered_later=%s qemu_exit=%s wall_s=%s\n' \
         "$cid" "$verdict" "${observation:-none}" "$oops" "$oops_fn" "$vkms" "$panic" "$scanout" "$wb_ok" "$unresponsive" "$recovered" "$qemu_exit" "$wall"
     log "case=$cid verdict=$verdict oops=$oops fn=$oops_fn vkms_composer_worker=$vkms kernel_panic=$panic scanout_ok=$scanout writeback_ok=$wb_ok probe_unresponsive=$unresponsive wall=${wall}s qemu_exit=$qemu_exit"
@@ -303,6 +325,10 @@ fi
     printf 'observed_wedge_cases=%s\n' "$wedge_cases"
     printf 'observed_scanout_ok_cases=%s\n' "$scanout_ok_cases"
     printf 'observed_writeback_ok_cases=%s\n' "$wb_ok_cases"
+    printf 'observed_writeback_exact_cases=%s\n' "$writeback_exact_cases"
+    printf 'observed_pending_confirmed_cases=%s\n' "$pending_confirmed_cases"
+    printf 'keeper_expected_healthy_cases=%s\n' "$keeper_expected_cases"
+    printf 'keeper_healthy_cases=%s\n' "$keeper_healthy_cases"
     printf 'observed_probe_unresponsive_cases=%s\n' "$unresponsive_cases"
 } > "$OUT/host-summary.txt"
 
@@ -328,10 +354,11 @@ total_wall=$(( $(date +%s) - start_epoch ))
     printf 'mode=wb-crash\n'
 } > "$OUT/guest-metrics.txt"
 
-printf 'PIKES-DRM-WB-CRASH-HOST: result=%s reason=%s cases=%s passed=%s failed=%s skipped=%s observed_oops_cases=%s observed_vkms_composer_oops_cases=%s observed_kernel_panic_cases=%s observed_wedge_cases=%s observed_scanout_ok_cases=%s observed_writeback_ok_cases=%s observed_probe_unresponsive_cases=%s\n' \
+printf 'PIKES-DRM-WB-CRASH-HOST: result=%s reason=%s cases=%s passed=%s failed=%s skipped=%s observed_oops_cases=%s observed_vkms_composer_oops_cases=%s observed_kernel_panic_cases=%s observed_wedge_cases=%s observed_scanout_ok_cases=%s observed_writeback_ok_cases=%s observed_writeback_exact_cases=%s observed_pending_confirmed_cases=%s keeper_expected_healthy_cases=%s keeper_healthy_cases=%s observed_probe_unresponsive_cases=%s\n' \
     "$result" "$reason" "$total" "$passed" "$failed" "$skipped" \
     "$oops_cases" "$vkms_cases" "$panic_cases" "$wedge_cases" \
-    "$scanout_ok_cases" "$wb_ok_cases" "$unresponsive_cases" >> "$OUT/receipt.txt"
+    "$scanout_ok_cases" "$wb_ok_cases" "$writeback_exact_cases" "$pending_confirmed_cases" \
+    "$keeper_expected_cases" "$keeper_healthy_cases" "$unresponsive_cases" >> "$OUT/receipt.txt"
 if [ "$result" = "PASS" ]; then
     exit 0
 fi

@@ -2787,3 +2787,155 @@ integration or model is implemented.
   the same atomic worker apply/ack semantics), or the WM mode is promoted to a
   real compositor needing richer configure/unmap state (extend the pure
   configure state machine and real-app court with fresh evidence).
+
+## D43 — Guest-test-only source-framebuffer keeper validated under arbitrary worker termination during pending VKMS writeback
+
+- **Decision:** validate the D39 keeper workaround as an explicit
+  **guest-test-only** mechanism without moving DRM ownership into the
+  production authority/core and without changing the default court's scheduled
+  kill behavior. Two feature-gated guest-only extensions under the existing
+  non-default `drm-session-court` feature:
+  1. **Keeper process** (`src/backend/drm_session_keeper.rs`, internal
+     `pikes drm-session-keeper --socket --ready --release --status --width
+     --height --slots`): a separate guest test process that opens VKMS
+     `card0`, drops any implicit master (it never sets master), allocates one
+     bounded pool of `KEEPER_SLOTS = 4` source framebuffers (`dma_heap/system`
+     `TestBuf`, PRIME-imported to a GEM handle and `ADDFB2` framebuffer on its
+     own non-master DRM descriptor) and holds them alive for the whole court
+     run. It owns no authority state, client sockets, IPC, input, presentation
+     decisions or pixel contents; it only owns source framebuffer lifetime and
+     hands duplicated dma-buf descriptors to replaceable workers over a private
+     `SOCK_SEQPACKET` endpoint. The worker (`PIKES_DRM_SESSION_KEEPER_SOCK`)
+     maps the descriptors itself, composes committed snapshots into the shared
+     keeper-owned pages, `DMA_BUF_SYNC_WRITE`s them and submits the keeper's
+     framebuffer id in its atomic commits; it never RMFBs or destroys the
+     keeper source framebuffers (it still owns its DRM master and its own
+     writeback target framebuffer). Slot selection alternates a 2-slot pair by
+     worker epoch parity so a replacement epoch never immediately reuses the
+     killed epoch's pair; the pool is bounded and released deterministically on
+     coordinator release.
+  2. **Deterministic pending-writeback capture kill boundaries and mode:**
+     `drm-session-court --keeper-pending` (staged `keeper_pending=1`, bounded
+     `1..=256` cycles, default seed/count unchanged) arms three capture-phase
+     boundaries in the guest worker: `capture_submit` (immediately after the
+     capture atomic commit with the writeback job queued), `capture_after_flip`
+     (after `FLIP_COMPLETE`, before `VBLANK`) and `capture_at_vblank` (after
+     `VBLANK`, before fence waits). Each boundary receipt records whether the
+     writeback out-fence was `pending` or `signaled` at kill; the coordinator
+     requires non-zero hits for every stage, non-zero confirmed-pending kills
+     for `capture_submit` and `capture_after_flip`, exact replacement-worker
+     restored A and B oracle frames over the unchanged original connection,
+     keeper liveness/handshake count equal to started worker epochs, clean
+     keeper teardown, exact stale/duplicate counters (first-three-cycle
+     completion faults are released by `ctl` on replacement restores, giving
+     `stale_rejected=1 duplicates_ignored=2`), and zero kernel
+     oops/WARN/panic/taint delta. Default court and `--fault-matrix` receipts
+     and behavior are unchanged.
+  3. **Guest writeback-crash fixture extension** (`drm_wb_crash.rs`,
+     `./lab/run drm-wb-crash`): keep all 13 original case ids/columns, add
+     optional `expect_healthy` case flag, a `pending_job` point, probe
+     writeback-target exact pixel verification (`writeback_exact`,
+     `writeback_checked=307200`), and 5 keeper-source cases:
+     `keeper_source_after_flip_sigkill`, `keeper_source_at_vblank_sigkill`,
+     `keeper_source_pending_job_sigkill`, `keeper_source_close_fd` (asserted
+     healthy: scanout ok, writeback healthy/exact, confirmed pending at kill
+     where applicable, no oops/panic/WARN/taint) and
+     `keeper_source_disable_wb_sigkill` (observation only; see honest boundary
+     below).
+- **Observed results (fresh bounded TCG guests, synthetic VKMS only):**
+  - `./lab/run drm-wb-crash` PASS 18/18 (`drm-wb-crash-1798238642`, 98 s total,
+    0 oops/panic/WARN/taint, 0 probe unresponsive, all 18 scanout ok,
+    9 writeback ok/exact, 17 pending-confirmed kills, 4/4 asserted-healthy
+    keeper cases healthy). Previously-wedged points with keeper source fb:
+    `keeper_owns_source_fb_sigkill` (immediate) healthy; new
+    `keeper_source_after_flip_sigkill` healthy exact;
+    `keeper_source_pending_job_sigkill` (`pending_job` confirmed pending)
+    healthy exact; `keeper_source_close_fd` healthy exact; `at_vblank` healthy
+    (also healthy without keeper). No oops in any of the 18 fresh guests.
+  - **Honest boundary:** `keeper_source_disable_wb_sigkill` still wedges
+    writeback (`writeback_exact=no`) even with keeper-owned source fb. An
+    explicit atomic commit that disables the writeback connector replaces the
+    VKMS composer state while the job is pending, so keeper source-fb ownership
+    does not cover that separate state-replacement path. This is recorded,
+    not hidden; the pure-termination keeper cases do not include an action that
+    intentionally replaces writeback/composer state.
+  - `./lab/run drm-session-court --keeper-pending --seed 20261225` PASS
+    (`drm-session-court-1798238537`): 16/16 recoveries, 32 verified frames
+    (restored A 16, B 16), hits
+    `capture_submit:5,capture_after_flip:5,capture_at_vblank:6` all 16
+    confirmed `wb_fence=pending`, keeper handshakes 18 = worker epochs 18,
+    keeper alive/released exit 0, replacement master acquired, exact oracle
+    restored A/B, first-three-cycle completion faults released 3/3 with
+    `stale_rejected=1 duplicates_ignored=2`, FD growth 0 (warmup 12→12),
+    RSS +180 KiB, kernel health `tainted 0→0 fault_markers 0→0 warnings 0→0`.
+  - `--keeper-pending --seed 20261226` PASS
+    (`drm-session-court-1798238554`): same invariants, hits
+    `capture_submit:6,capture_after_flip:5,capture_at_vblank:5`, 16 pending
+    hits, exact frames, completion faults 3/3, `stale_rejected=1
+    duplicates_ignored=2`, FD growth 0, RSS +180 KiB, clean kernel/keeper.
+  - Default `./lab/run drm-session-court` PASS unchanged
+    (`drm-session-court-1798238581`: 16 recoveries, 39 verified frames,
+    boundaries `after_flip:3,handoff:3,idle:4,retiring:3,submit:3`),
+    `--fault-matrix` PASS 13/13 (`drm-session-court-1798238596`, same counters
+    and `reused_pending=0 fake_retirement_evidence=0`).
+- **Why guest-only, and why not production/authority ownership:** the keeper
+  is a workaround for a synthetic VKMS driver/kernel limitation in the
+  disposable QEMU TCG guest, not an architecture to promote. Keeping DRM
+  ownership in the production authority/core was explicitly rejected: it
+  violates the D15/ownership split (authority owns connections/protocol/scene/
+  epochs, worker owns DRM/seat), would make authority code depend on DRM/GEM/
+  fb lifetimes, and would still not be a kernel fix. A production keeper
+  sidecar was rejected: presentation correctness would depend on an extra
+  surviving privileged process/trust domain and shared writable dma-buf pages;
+  production still needs the upstream kernel lifecycle fix (or a driver-
+  compatible design) documented in D39. Like the oracle target, Linux dma-buf
+  has no read-only fd variant, so the keeper design is not an adversarial
+  isolation boundary: the worker can write shared source pages. No kernel fix
+  was written, built or loaded; the VKMS pending-job limitation remains
+  upstream-open and unverified here.
+- **Alternatives:** move source framebuffer ownership into the authority
+  (rejected: ownership violation and core/DRM coupling); make the keeper a
+  production daemon or always-on court participant (rejected: hides the
+  limitation and complicates the default court); keep the default 16-cycle
+  stage rotation and union new stages into it (rejected: would change default
+  receipts; `--keeper-pending` mode preserves default behavior); assert
+  `keeper_source_disable_wb_sigkill` healthy (rejected: observed wedge is real;
+  recorded as observation and documented limitation); require a kernel patch in
+  this task (rejected: no pinned kernel source/build fits the bounded 4 GiB/2
+  CPU immutable-guest lab); claim arbitrary-crash recovery in the normal court
+  (rejected: normal court still avoids the window by design; keeper is
+  guest-test-only validation).
+- **Risk:** the keeper adds one bounded guest test process and four persistent
+  source framebuffers (5 live FBs with writeback target, validated bound) plus
+  one private socket; it is compiled only with `drm-session-court` and absent
+  from default builds and production paths. Keeper-owned framebuffers are not
+  subject to worker retirement proof in keeper mode; receipts honestly record
+  `retired_fb=0 getfb2_after_rmfb=na source_fb_owner=keeper
+  keeper_fb_retained=yes` instead of claiming ENOENT retirement. Default court
+  retirement/lifecycle, fault matrix, core/authority/IPC and production paths
+  are unchanged. If the keeper dies during a pending writeback job the
+  limitation can reappear; the coordinator checks keeper liveness/handshakes
+  and requires clean teardown. Guest timings are TCG-only.
+- **Acceptance:** `./lab/run drm-wb-crash` PASS 18/18
+  (`drm-wb-crash-1798238642`); `./lab/run drm-session-court` PASS unchanged
+  (`drm-session-court-1798238581`); `--fault-matrix` PASS 13/13
+  (`drm-session-court-1798238596`); `--keeper-pending` PASS seeds 20261225 and
+  20261226 (`drm-session-court-1798238537`, `-1798238554`); `./lab/run test`
+  PASS 134 passed + 5 ignored (`test-1798238615`); feature lib tests 73 passed
+  (`shell-1798238570`); `faults` 101/101 copy+arena (`faults-1798238744`);
+  authority boundary 8/8 (`shell-1798238744`); `drm-court` PASS
+  (`drm-court-1798238748`); `drm-smithay-seam` PASS
+  (`drm-smithay-seam-1798238768`); `app-court` 2/2
+  (`app-court-1798238746`); `wm-court` 2/2 (`wm-court-1798238747`); fmt, clippy,
+  feature clippy and combined-feature clippy PASS; doctor PASS
+  (`doctor-1798238778`). Artifacts/timings in `docs/evidence.md`; contract in
+  `docs/contracts.md` §22.
+- **Reverse if:** a verified kernel/VKMS lifecycle fix (or a production-safe
+  design that does not depend on a surviving keeper, is not required for
+  pending-writeback recovery, and covers the explicit writeback-disable
+  path) lands and passes the same deterministic guest matrix; then the keeper
+  can be retired and keeper-mode receipts removed. Until then keep the
+  distinction between scheduled-kill avoidance (default court), guest-only
+  keeper validation of pure pending-writeback worker termination (this
+  directive), the still-wedging explicit writeback-disable commit, and the
+  unfixed upstream kernel limitation.

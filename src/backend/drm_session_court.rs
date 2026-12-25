@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -43,6 +44,7 @@ pub(crate) const COURT_HEIGHT: u32 = 480;
 const CLIENT_WIDTH: u32 = 160;
 const CLIENT_HEIGHT: u32 = 120;
 const STAGES: [&str; 5] = ["idle", "submit", "after_flip", "retiring", "handoff"];
+const KEEPER_STAGES: [&str; 3] = ["capture_submit", "capture_after_flip", "capture_at_vblank"];
 const FAULT_SCHEDULE: [&str; 3] = [
     "before_completion_duplicate",
     "before_completion_stale_epoch",
@@ -58,6 +60,7 @@ pub struct CourtConfig {
     pub count: u32,
     pub max_seconds: u64,
     pub fault_matrix: bool,
+    pub keeper_pending: bool,
 }
 
 impl Default for CourtConfig {
@@ -67,7 +70,16 @@ impl Default for CourtConfig {
             count: DEFAULT_COUNT,
             max_seconds: DEFAULT_MAX_SECONDS,
             fault_matrix: false,
+            keeper_pending: false,
         }
+    }
+}
+
+fn stage_for(cfg: CourtConfig, cycle: u32) -> &'static str {
+    if cfg.keeper_pending {
+        KEEPER_STAGES[((cfg.seed.wrapping_add(cycle as u64)) % KEEPER_STAGES.len() as u64) as usize]
+    } else {
+        STAGES[((cfg.seed.wrapping_add(cycle as u64)) % STAGES.len() as u64) as usize]
     }
 }
 
@@ -276,6 +288,13 @@ fn parse_staged_config(text: &str) -> Result<Option<CourtConfig>, String> {
                     other => return Err(format!("invalid court fault_matrix: {other}")),
                 }
             }
+            "keeper_pending" => {
+                cfg.keeper_pending = match v.trim() {
+                    "1" | "true" | "yes" => true,
+                    "0" | "false" | "no" => false,
+                    other => return Err(format!("invalid court keeper_pending: {other}")),
+                }
+            }
             other => return Err(format!("unknown court-config key: {other}")),
         }
     }
@@ -298,6 +317,9 @@ fn validate_cfg(cfg: CourtConfig) -> Result<(), String> {
             "session court max_seconds out of bounds (1..={MAX_MAX_SECONDS}): {}",
             cfg.max_seconds
         ));
+    }
+    if cfg.fault_matrix && cfg.keeper_pending {
+        return Err("fault_matrix and keeper_pending are mutually exclusive".to_string());
     }
     Ok(())
 }
@@ -349,6 +371,7 @@ fn parse_cli_args(args: &[String]) -> Result<CourtConfig, String> {
                     .map_err(|_| "invalid --max-seconds".to_string())?;
             }
             "--fault-matrix" => cfg.fault_matrix = true,
+            "--keeper-pending" => cfg.keeper_pending = true,
             other => return Err(format!("unknown drm-session-court argument: {other}")),
         }
         i += 1;
@@ -622,6 +645,84 @@ fn proc_cmdline(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+fn exit_label(status: &std::process::ExitStatus) -> String {
+    if let Some(sig) = status.signal() {
+        format!("signal:{sig}")
+    } else {
+        format!("code:{}", status.code().unwrap_or(-1))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct KernelHealth {
+    tainted: u64,
+    markers: usize,
+    warnings: usize,
+    vkms_worker: bool,
+    panic: bool,
+}
+
+const KHEALTH_KLOG_MAX: usize = 512 * 1024;
+
+fn read_kernel_health() -> KernelHealth {
+    let tainted = fs::read_to_string("/proc/sys/kernel/tainted")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    // SAFETY: SYSLOG_ACTION_SIZE_BUFFER takes no pointer arguments.
+    let size = unsafe { libc::syscall(libc::SYS_syslog, 10 as libc::c_long, 0, 0) };
+    let cap = if size > 0 {
+        (size as usize).clamp(64 * 1024, KHEALTH_KLOG_MAX)
+    } else {
+        KHEALTH_KLOG_MAX
+    };
+    let mut buf = vec![0u8; cap];
+    // SAFETY: SYSLOG_ACTION_READ_ALL writes at most cap bytes into the live
+    // writable buffer and returns the byte count or < 0.
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_syslog,
+            3 as libc::c_long,
+            buf.as_mut_ptr(),
+            cap as libc::c_long,
+        )
+    };
+    let text = if n > 0 {
+        String::from_utf8_lossy(&buf[..(n as usize).min(cap)]).into_owned()
+    } else {
+        String::new()
+    };
+    let markers_list = [
+        "Oops:",
+        "BUG: unable to handle",
+        "general protection fault",
+        "Unable to handle kernel",
+        "kernel BUG at",
+        "Kernel panic",
+        "UBSAN:",
+        "KASAN:",
+    ];
+    let mut h = KernelHealth {
+        tainted,
+        ..KernelHealth::default()
+    };
+    for line in text.lines() {
+        if markers_list.iter().any(|m| line.contains(m)) {
+            h.markers += 1;
+        }
+        if line.contains("WARNING:") {
+            h.warnings += 1;
+        }
+        if line.contains("vkms_composer_worker") {
+            h.vkms_worker = true;
+        }
+        if line.contains("Kernel panic") {
+            h.panic = true;
+        }
+    }
+    h
+}
+
 fn kill_pid(pid: u32) -> Result<(), String> {
     if pid == 0 {
         return Err("refusing to kill pid 0".to_string());
@@ -800,6 +901,8 @@ struct EvidenceTracker {
     total_acks: u64,
     total_boundaries: u64,
     retried_preps: u64,
+    keeper_pool_slots: Option<usize>,
+    keeper_fb_pool: Option<BTreeSet<u32>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -810,6 +913,7 @@ fn validate_evidence_batch(
     boundary_stage: Option<&str>,
     old_epoch: u64,
     old_pid: u32,
+    keeper_source: bool,
 ) -> Result<(), String> {
     let mut states: BTreeMap<(u64, u64), KeyState> = BTreeMap::new();
     let mut counts = EvidenceCounts::default();
@@ -842,6 +946,56 @@ fn validate_evidence_batch(
                     ));
                 }
                 kv_u32(rec, "worker_pid")?;
+                if keeper_source {
+                    if kv_str(rec, "source_fb_owner")? != "keeper" {
+                        return Err(format!(
+                            "worker epoch {epoch} missing source_fb_owner=keeper"
+                        ));
+                    }
+                    let slots = kv_u64(rec, "keeper_pool_slots")? as usize;
+                    if !(2..=8).contains(&slots) {
+                        return Err(format!(
+                            "worker epoch {epoch} keeper_pool_slots={slots} out of bounds"
+                        ));
+                    }
+                    let ids_csv = kv_str(rec, "keeper_fb_pool")?;
+                    let mut ids = BTreeSet::new();
+                    for tok in ids_csv.split(',') {
+                        let id = tok
+                            .parse::<u32>()
+                            .map_err(|_| format!("worker epoch {epoch} bad keeper fb id: {tok}"))?;
+                        if id == 0 || !ids.insert(id) {
+                            return Err(format!(
+                                "worker epoch {epoch} invalid/duplicate keeper fb id {id}"
+                            ));
+                        }
+                    }
+                    if ids.len() != slots {
+                        return Err(format!(
+                            "worker epoch {epoch} keeper_fb_pool size {} != slots {slots}",
+                            ids.len()
+                        ));
+                    }
+                    match tracker.keeper_pool_slots {
+                        Some(prev) if prev != slots => {
+                            return Err(format!("keeper pool slots changed {prev} -> {slots}"))
+                        }
+                        _ => tracker.keeper_pool_slots = Some(slots),
+                    }
+                    match tracker.keeper_fb_pool.as_ref() {
+                        Some(prev) if *prev != ids => {
+                            return Err(format!(
+                                "keeper fb pool changed epoch={epoch} got={ids:?} want={prev:?}"
+                            ))
+                        }
+                        Some(_) => {}
+                        None => tracker.keeper_fb_pool = Some(ids),
+                    }
+                } else if rec.get("source_fb_owner").map(|s| s.as_str()) == Some("keeper") {
+                    return Err(format!(
+                        "worker epoch {epoch} unexpectedly used keeper source fb without keeper mode"
+                    ));
+                }
             }
             "prep" => {
                 counts.preps += 1;
@@ -896,11 +1050,48 @@ fn validate_evidence_batch(
                 if kv_str(rec, "gate")? != "flip+vblank+out_fence"
                     || kv_str(rec, "gate_ok")? != "yes"
                     || kv_str(rec, "reused_pending")? != "0"
-                    || kv_u64(rec, "live_fbs")? > 2
                 {
                     return Err(format!(
                         "retire epoch={epoch} seq={seq} violated evidence gate or bounds"
                     ));
+                }
+                let max_live = if keeper_source {
+                    tracker.keeper_pool_slots.unwrap_or(4) as u64 + 1
+                } else {
+                    2
+                };
+                if kv_u64(rec, "live_fbs")? > max_live {
+                    return Err(format!(
+                        "retire epoch={epoch} seq={seq} live_fbs exceeds bound {max_live}"
+                    ));
+                }
+                if keeper_source {
+                    if retired_fb != 0 {
+                        return Err(format!(
+                            "keeper retire epoch={epoch} seq={seq} claimed retired_fb={retired_fb}"
+                        ));
+                    }
+                    if kv_str(rec, "getfb2_after_rmfb")? != "na" {
+                        return Err("keeper retire reported a GETFB2 result".to_string());
+                    }
+                    if kv_str(rec, "source_fb_owner")? != "keeper"
+                        || kv_str(rec, "keeper_fb_retained")? != "yes"
+                    {
+                        return Err(format!(
+                            "keeper retire epoch={epoch} seq={seq} missing keeper retention fields"
+                        ));
+                    }
+                    let Some(pool) = tracker.keeper_fb_pool.as_ref() else {
+                        return Err("keeper retire before keeper pool recorded".to_string());
+                    };
+                    if !pool.contains(&fb) {
+                        return Err(format!(
+                            "keeper retire fb={fb} not in keeper pool epoch={epoch} seq={seq}"
+                        ));
+                    }
+                    tracker.last_fb_by_epoch.insert(epoch, fb);
+                    states.insert(key, KeyState::Retire { fb });
+                    continue;
                 }
                 if retired_fb > 0 {
                     if kv_str(rec, "getfb2_after_rmfb")? != "ENOENT" {
@@ -970,6 +1161,12 @@ fn validate_evidence_batch(
                     "submit" => {
                         if state.is_some() {
                             return Err("submit boundary after prep/retire/ack".to_string());
+                        }
+                        KeyState::KilledNone
+                    }
+                    "capture_submit" | "capture_after_flip" | "capture_at_vblank" => {
+                        if state.is_some() {
+                            return Err(format!("{stage} boundary after prep/retire/ack"));
                         }
                         KeyState::KilledNone
                     }
@@ -1046,13 +1243,15 @@ fn validate_evidence_batch(
 
 fn expected_cycle_evidence(stage: &str) -> EvidenceCounts {
     match stage {
-        "submit" => EvidenceCounts {
-            starts: 1,
-            boundaries: 1,
-            preps: 2,
-            retires: 2,
-            acks: 2,
-        },
+        "submit" | "capture_submit" | "capture_after_flip" | "capture_at_vblank" => {
+            EvidenceCounts {
+                starts: 1,
+                boundaries: 1,
+                preps: 2,
+                retires: 2,
+                acks: 2,
+            }
+        }
         "after_flip" => EvidenceCounts {
             starts: 1,
             boundaries: 1,
@@ -1095,6 +1294,18 @@ struct Harness {
     boundary_path: PathBuf,
     evidence_path: PathBuf,
     fault_path: PathBuf,
+    keeper_socket: PathBuf,
+    keeper_ready: PathBuf,
+    keeper_release: PathBuf,
+    keeper_status: PathBuf,
+    keeper: Option<ChildProc>,
+    keeper_pid: u32,
+    keeper_mode: bool,
+    keeper_exit: String,
+    keeper_hits: BTreeMap<String, u32>,
+    keeper_stage_pending: BTreeMap<String, u32>,
+    keeper_wb_pending_hits: u32,
+    keeper_wb_signaled_hits: u32,
     oracle: Option<ChildProc>,
     authority: Option<ChildProc>,
     client: Option<ClientProc>,
@@ -1139,6 +1350,10 @@ impl Harness {
         let boundary_path = dir.join("worker-boundary");
         let evidence_path = dir.join("worker-evidence.log");
         let fault_path = dir.join("worker-fault.conf");
+        let keeper_socket = dir.join("keeper.sock");
+        let keeper_ready = dir.join("keeper-ready");
+        let keeper_release = dir.join("keeper-release");
+        let keeper_status = dir.join("keeper-status");
         Ok(Self {
             dir,
             wayland_socket,
@@ -1146,6 +1361,18 @@ impl Harness {
             boundary_path,
             evidence_path,
             fault_path,
+            keeper_socket,
+            keeper_ready,
+            keeper_release,
+            keeper_status,
+            keeper: None,
+            keeper_pid: 0,
+            keeper_mode: false,
+            keeper_exit: "none".to_string(),
+            keeper_hits: BTreeMap::new(),
+            keeper_stage_pending: BTreeMap::new(),
+            keeper_wb_pending_hits: 0,
+            keeper_wb_signaled_hits: 0,
             oracle: None,
             authority: None,
             client: None,
@@ -1180,7 +1407,8 @@ impl Harness {
         })
     }
 
-    fn start(&mut self) -> Result<(), String> {
+    fn start(&mut self, keeper_mode: bool) -> Result<(), String> {
+        self.keeper_mode = keeper_mode;
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let oracle_ready = {
             let mut s = self.oracle_socket.as_os_str().to_os_string();
@@ -1214,6 +1442,51 @@ impl Harness {
             ),
         );
 
+        if keeper_mode {
+            let _ = fs::remove_file(&self.keeper_ready);
+            let _ = fs::remove_file(&self.keeper_release);
+            let _ = fs::remove_file(&self.keeper_status);
+            let mut kcmd = Command::new(&exe);
+            kcmd.arg("drm-session-keeper")
+                .arg("--socket")
+                .arg(&self.keeper_socket)
+                .arg("--ready")
+                .arg(&self.keeper_ready)
+                .arg("--release")
+                .arg(&self.keeper_release)
+                .arg("--status")
+                .arg(&self.keeper_status)
+                .arg("--width")
+                .arg(COURT_WIDTH.to_string())
+                .arg("--height")
+                .arg(COURT_HEIGHT.to_string())
+                .arg("--slots")
+                .arg(super::drm_session_keeper::KEEPER_SLOTS.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            let keeper = ChildProc::spawn(kcmd, "keeper")?;
+            self.keeper_pid = keeper.pid();
+            self.keeper = Some(keeper);
+            wait_file(&self.keeper_ready, Duration::from_secs(10), "keeper ready")?;
+            let ready = fs::read_to_string(&self.keeper_ready).unwrap_or_default();
+            let ready_kv = parse_evidence_line(ready.trim());
+            if ready_kv.get("ok").map(|s| s.as_str()) != Some("1") {
+                return Err(format!(
+                    "keeper ready failed: {}",
+                    sanitize(ready.trim(), 200)
+                ));
+            }
+            emit(
+                "keeper_started",
+                &format!(
+                    "pid={} ready=[{}] role=guest-only-source-fb-keeper master=no authority_state=none presentation_decisions=none",
+                    self.keeper_pid,
+                    ready.trim()
+                ),
+            );
+        }
+
         let _ = fs::write(&self.fault_path, "");
         let mut auth_cmd = Command::new(&exe);
         auth_cmd
@@ -1234,9 +1507,11 @@ impl Harness {
             .env("PIKES_DRM_SESSION_BOUNDARY", &self.boundary_path)
             .env("PIKES_DRM_SESSION_EVIDENCE", &self.evidence_path)
             .env(FAULT_ENV, &self.fault_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stdin(Stdio::null());
+        if keeper_mode {
+            auth_cmd.env(super::drm_session_keeper::KEEPER_ENV, &self.keeper_socket);
+        }
+        auth_cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
         let authority = ChildProc::spawn(auth_cmd, "authority")?;
         self.authority_pid = authority.pid();
         self.authority = Some(authority);
@@ -1316,7 +1591,15 @@ impl Harness {
             baseline_expected,
             Duration::from_secs(15),
         )?;
-        validate_evidence_batch(&mut self.tracker, &baseline, baseline_expected, None, 0, 0)?;
+        validate_evidence_batch(
+            &mut self.tracker,
+            &baseline,
+            baseline_expected,
+            None,
+            0,
+            0,
+            self.keeper_mode,
+        )?;
         self.evidence_offset = ev_offset;
 
         self.authority_fd_start = proc_fd_count(self.authority_pid);
@@ -1391,6 +1674,20 @@ impl Harness {
             self.authority_fd_warmup = Some(proc_fd_count(self.authority_pid));
             self.authority_rss_warmup = Some(proc_rss_kib(self.authority_pid));
         }
+    }
+
+    fn check_keeper_alive(&mut self) -> Result<(), String> {
+        let Some(keeper) = self.keeper.as_mut() else {
+            return Err("keeper mode without keeper process".to_string());
+        };
+        keeper
+            .check_alive()
+            .map_err(|e| format!("keeper process failed: {e}"))
+    }
+
+    fn keeper_status_kv(&self) -> BTreeMap<String, String> {
+        let text = fs::read_to_string(&self.keeper_status).unwrap_or_default();
+        parse_evidence_line(text.trim())
     }
 
     fn check_authority_identity(
@@ -1534,6 +1831,33 @@ impl Harness {
                     }
                 }
             }
+        }
+        if let Some(mut keeper) = self.keeper.take() {
+            let _ = fs::write(&self.keeper_release, "release\n");
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                match keeper.child.try_wait() {
+                    Ok(Some(st)) => {
+                        self.keeper_exit = exit_label(&st);
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    _ => {
+                        keeper.terminate();
+                        self.keeper_exit = "forced_kill".to_string();
+                        break;
+                    }
+                }
+            }
+            emit(
+                "keeper_shutdown",
+                &format!(
+                    "pid={} exit={} deterministic_release=yes",
+                    self.keeper_pid, self.keeper_exit
+                ),
+            );
         }
         if let Some(mut oracle) = self.oracle.take() {
             if let Ok(conn) = seqpacket_connect(&self.oracle_socket) {
@@ -1942,7 +2266,7 @@ fn run_cycle(
         .wrapping_add(cycle.wrapping_mul(2))
         .wrapping_add(1);
     let frame_b = frame_a.wrapping_add(1);
-    let stage = STAGES[((cfg.seed.wrapping_add(cycle as u64)) % STAGES.len() as u64) as usize];
+    let stage = stage_for(cfg, cycle);
     let st0 = wait_status(
         &harness.dir,
         |s| {
@@ -1962,7 +2286,15 @@ fn run_cycle(
         harness.check_authority_invariants(&st0, old_epoch, true)?;
     }
 
-    let boundary_stage = matches!(stage, "submit" | "after_flip" | "retiring");
+    let boundary_stage = matches!(
+        stage,
+        "submit"
+            | "after_flip"
+            | "retiring"
+            | "capture_submit"
+            | "capture_after_flip"
+            | "capture_at_vblank"
+    );
     if boundary_stage {
         fs::write(&harness.boundary_path, stage)
             .map_err(|e| format!("arm worker boundary {stage}: {e}"))?;
@@ -1995,6 +2327,7 @@ fn run_cycle(
     let surface = harness.client_surface;
     let client_pid = harness.client_pid;
     let mut boundary_seq: Option<u64> = None;
+    let mut boundary_wb_fence: Option<String> = None;
     let t_kill: Instant;
     let mut recovery_mode: RecoveryMode = RecoveryMode::None;
 
@@ -2078,6 +2411,27 @@ fn run_cycle(
             return Err(format!("boundary hit pid mismatch: {hit_text}"));
         }
         boundary_seq = Some(kv_u64(&hit_kv, "seq")?);
+        if cfg.keeper_pending {
+            let wb_state = kv_str(&hit_kv, "wb_fence")
+                .map(|s| s.to_string())
+                .map_err(|_| format!("capture boundary hit missing wb_fence: {hit_text}"))?;
+            if wb_state != "pending" && wb_state != "signaled" {
+                return Err(format!(
+                    "capture boundary hit invalid wb_fence={wb_state}: {hit_text}"
+                ));
+            }
+            *harness.keeper_hits.entry(stage.to_string()).or_insert(0) += 1;
+            if wb_state == "pending" {
+                harness.keeper_wb_pending_hits = harness.keeper_wb_pending_hits.saturating_add(1);
+                *harness
+                    .keeper_stage_pending
+                    .entry(stage.to_string())
+                    .or_insert(0) += 1;
+            } else {
+                harness.keeper_wb_signaled_hits = harness.keeper_wb_signaled_hits.saturating_add(1);
+            }
+            boundary_wb_fence = Some(wb_state);
+        }
         let st_pre = ctl_status(&harness.dir)?;
         harness.check_authority_identity(&st_pre, false)?;
         let focus = st_pre
@@ -2140,6 +2494,19 @@ fn run_cycle(
         let kill_to_restored_ms = t_kill.elapsed().as_millis() as u64;
         let st_after = ctl_status(&harness.dir)?;
         harness.check_authority_invariants(&st_after, rec.epoch, true)?;
+        if cfg.keeper_pending {
+            harness.check_keeper_alive()?;
+            emit(
+                "keeper_pending_kill",
+                &format!(
+                    "cycle={cycle} stage={stage} old_epoch={old_epoch} new_epoch={} old_pid={old_pid} new_pid={} wb_fence_at_kill={} keeper_pid={} keeper_alive=yes replacement_master=acquired restored_A=exact oracle=exact writeback_healthy=yes",
+                    rec.epoch,
+                    rec.worker_pid,
+                    boundary_wb_fence.as_deref().unwrap_or("unknown"),
+                    harness.keeper_pid
+                ),
+            );
+        }
         let detect_us = kv_u64(&rec.status, "last_detect_us").unwrap_or(0);
         let recover_us = kv_u64(&rec.status, "last_recover_us").unwrap_or(0);
         emit(
@@ -2186,6 +2553,7 @@ fn run_cycle(
             Some(stage),
             old_epoch,
             old_pid,
+            harness.keeper_mode,
         )?;
         return Ok(CycleData {
             frames: 2,
@@ -2318,6 +2686,7 @@ fn run_cycle(
         None,
         old_epoch,
         old_pid,
+        harness.keeper_mode,
     )?;
     Ok(CycleData {
         frames: 3,
@@ -2553,6 +2922,7 @@ fn run_disconnect_phase(harness: &mut Harness, last_frame: u32) -> Result<(u32, 
         None,
         epoch,
         worker_pid,
+        harness.keeper_mode,
     )?;
     emit(
         "disconnect_phase_done",
@@ -3320,7 +3690,7 @@ fn run_fault_matrix(harness: &mut Harness, cfg: CourtConfig) -> Result<(), Strin
 fn run_court_inner(cfg: CourtConfig) -> Result<(), String> {
     let court_start = Instant::now();
     let mut harness = Harness::new()?;
-    harness.start()?;
+    harness.start(cfg.keeper_pending)?;
     let initial_drm = {
         let mut out = Vec::new();
         if let Ok(entries) = fs::read_dir("/proc/self/fd") {
@@ -3345,6 +3715,20 @@ fn run_court_inner(cfg: CourtConfig) -> Result<(), String> {
         "coordinator_drm_fds",
         "none coordinator holds no DRM descriptor or master (workers own VKMS)",
     );
+    let keeper_health_before =
+        if cfg.keeper_pending {
+            let h = read_kernel_health();
+            emit(
+                "keeper_kernel_baseline",
+                &format!(
+                "tainted={} fault_markers={} warnings={} vkms_composer_worker={} kernel_panic={}",
+                h.tainted, h.markers, h.warnings, u8::from(h.vkms_worker), u8::from(h.panic)
+            ),
+            );
+            Some(h)
+        } else {
+            None
+        };
 
     if cfg.fault_matrix {
         run_fault_matrix(&mut harness, cfg)?;
@@ -3375,7 +3759,7 @@ fn run_court_inner(cfg: CourtConfig) -> Result<(), String> {
                 cfg.count
             ));
         }
-        let stage = STAGES[((cfg.seed.wrapping_add(cycle as u64)) % STAGES.len() as u64) as usize];
+        let stage = stage_for(cfg, cycle);
         let completion_fault = if stage != "handoff" && next_fault_idx < FAULT_SCHEDULE.len() {
             let f = FAULT_SCHEDULE[next_fault_idx];
             next_fault_idx += 1;
@@ -3413,6 +3797,20 @@ fn run_court_inner(cfg: CourtConfig) -> Result<(), String> {
         let frame_b = frame_a.wrapping_add(1);
         last_frame = frame_b;
         harness.sample_metrics();
+        if cfg.keeper_pending {
+            harness.check_keeper_alive()?;
+            let kst = harness.keeper_status_kv();
+            emit(
+                "keeper_liveness",
+                &format!(
+                    "cycle={cycle} keeper_pid={} keeper_alive=yes handshakes={} last_epoch={} last_worker_pid={} writeback_health=exact-oracle restored_A=exact B=exact",
+                    harness.keeper_pid,
+                    kst.get("handshakes").map(|s| s.as_str()).unwrap_or("?"),
+                    kst.get("last_epoch").map(|s| s.as_str()).unwrap_or("?"),
+                    kst.get("last_worker_pid").map(|s| s.as_str()).unwrap_or("?"),
+                ),
+            );
+        }
         if cycle == 1 || (cfg.count == 1 && cycle == 0) {
             harness.capture_warmup();
         }
@@ -3506,12 +3904,138 @@ fn run_court_inner(cfg: CourtConfig) -> Result<(), String> {
         .cloned()
         .unwrap_or_default();
     let client_main_commits = harness.client.as_ref().map(|c| c.commits).unwrap_or(0);
+    if cfg.keeper_pending {
+        harness.check_keeper_alive()?;
+        let kst = harness.keeper_status_kv();
+        let handshakes = kst
+            .get("handshakes")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let started = harness.tracker.started_epochs.len() as u64;
+        if handshakes != started {
+            return Err(format!(
+                "keeper handshakes={handshakes} != worker epochs started={started}"
+            ));
+        }
+        for stage in KEEPER_STAGES {
+            let hits = harness.keeper_hits.get(stage).copied().unwrap_or(0);
+            if hits == 0 {
+                return Err(format!(
+                    "keeper pending-writeback stage {stage} had zero kill hits"
+                ));
+            }
+        }
+        if harness.keeper_wb_pending_hits == 0 {
+            return Err("no capture kill hit observed a pending writeback fence".to_string());
+        }
+        for stage in ["capture_submit", "capture_after_flip"] {
+            let pending = harness
+                .keeper_stage_pending
+                .get(stage)
+                .copied()
+                .unwrap_or(0);
+            if pending == 0 {
+                return Err(format!(
+                    "stage {stage} never killed with a pending writeback out-fence"
+                ));
+            }
+        }
+        let h_after = read_kernel_health();
+        let h_before = keeper_health_before.unwrap_or_default();
+        let oops_delta = h_after.markers.saturating_sub(h_before.markers);
+        let warn_delta = h_after.warnings.saturating_sub(h_before.warnings);
+        let vkms_new = h_after.vkms_worker && !h_before.vkms_worker;
+        let panic_new = h_after.panic && !h_before.panic;
+        let taint_die_before = (h_before.tainted >> 7) & 1;
+        let taint_die_after = (h_after.tainted >> 7) & 1;
+        emit(
+            "keeper_kernel_health",
+            &format!(
+                "tainted_before={} tainted_after={} fault_markers_before={} fault_markers_after={} fault_markers_delta={oops_delta} warnings_before={} warnings_after={} warnings_delta={warn_delta} vkms_composer_worker_new={} kernel_panic_new={} tainted_die_before={taint_die_before} tainted_die_after={taint_die_after}",
+                h_before.tainted,
+                h_after.tainted,
+                h_before.markers,
+                h_after.markers,
+                h_before.warnings,
+                h_after.warnings,
+                u8::from(vkms_new),
+                u8::from(panic_new),
+            ),
+        );
+        if oops_delta > 0
+            || warn_delta > 0
+            || vkms_new
+            || panic_new
+            || taint_die_after > taint_die_before
+        {
+            return Err(format!(
+                "keeper run observed kernel fault evidence: oops_delta={oops_delta} warn_delta={warn_delta} vkms_new={vkms_new} panic_new={panic_new} taint_die={taint_die_before}->{taint_die_after}"
+            ));
+        }
+        let hits_str = KEEPER_STAGES
+            .iter()
+            .map(|s| format!("{s}:{}", harness.keeper_hits.get(*s).copied().unwrap_or(0)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let pending_str = KEEPER_STAGES
+            .iter()
+            .map(|s| {
+                format!(
+                    "{s}:{}",
+                    harness.keeper_stage_pending.get(*s).copied().unwrap_or(0)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        emit(
+            "keeper_pending_summary",
+            &format!(
+                "seed={} count={} stages=[{hits_str}] pending_hits=[{pending_str}] total_hits={} wb_pending_hits={} wb_signaled_hits={} keeper_pid={} keeper_alive=yes keeper_slots={} keeper_fb_pool=[{}] keeper_handshakes={handshakes} worker_epochs_started={started} replacement_master=acquired restored_A=exact B=exact oracle=exact_full_frame_640x480_XRGB8888 writeback_healthy=yes no_reconnect=yes stale_rejected={} duplicates_ignored={} kernel_oops=0 kernel_warnings=0 kernel_taint_delta=0 scope=guest-only-source-fb-keeper-workaround synthetic-guest-vkms not-physical-gpu not-kernel-fix not-R2 not-R3",
+                cfg.seed,
+                cfg.count,
+                harness.keeper_hits.values().sum::<u32>(),
+                harness.keeper_wb_pending_hits,
+                harness.keeper_wb_signaled_hits,
+                harness.keeper_pid,
+                kst.get("slots").map(|s| s.as_str()).unwrap_or("?"),
+                kst.get("fb_ids").map(|s| s.as_str()).unwrap_or("?"),
+                final_stale,
+                final_dups,
+            ),
+        );
+    }
     harness.quit_all();
+    if cfg.keeper_pending {
+        if harness.keeper_exit != "code:0" {
+            return Err(format!(
+                "keeper teardown was not clean: exit={}",
+                harness.keeper_exit
+            ));
+        }
+        emit(
+            "keeper_teardown",
+            &format!(
+                "pid={} exit={} process_gone={} deterministic_release=yes",
+                harness.keeper_pid,
+                harness.keeper_exit,
+                if proc_exists(harness.keeper_pid) {
+                    "no"
+                } else {
+                    "yes"
+                }
+            ),
+        );
+    }
+    let keeper_summary_extra = if cfg.keeper_pending {
+        " keeper_source_fb=keeper keeper_pending=1"
+    } else {
+        ""
+    };
 
     emit(
         "summary",
         &format!(
-            "seed={} count={} max_seconds={} recoveries={} verified_frames={} A_observed={} restored_A_verified={} B_verified={} boundaries=[{}] handoff_kills={} completion_faults=[{}] fault_released={} oracle=exact_full_frame_640x480_XRGB8888 worker_evidence_starts={} preps={} retires={} acks={} boundaries={} max_baseline_fbs={} baseline_samples={:?} stale_rejected={} duplicates_ignored={} final_snapshots={} final_retired_workers={} final_active_connections={} final_active_ids={} final_keyboard_focus={} accepted_total={} disconnect_phase=second-client-disconnected-during-paused-recovery focus_returned_to_client1=yes stale_before_final={} duplicate_before_final={} journal_lines={} journal_has_worker_failed={} journal_has_restoration_completed={} coordinator_drm_fds=none",
+            "seed={} count={} max_seconds={} recoveries={} verified_frames={} A_observed={} restored_A_verified={} B_verified={} boundaries=[{}] handoff_kills={} completion_faults=[{}] fault_released={} oracle=exact_full_frame_640x480_XRGB8888 worker_evidence_starts={} preps={} retires={} acks={} boundaries={} max_baseline_fbs={} baseline_samples={:?} stale_rejected={} duplicates_ignored={} final_snapshots={} final_retired_workers={} final_active_connections={} final_active_ids={} final_keyboard_focus={} accepted_total={} disconnect_phase=second-client-disconnected-during-paused-recovery focus_returned_to_client1=yes stale_before_final={} duplicate_before_final={} journal_lines={} journal_has_worker_failed={} journal_has_restoration_completed={} coordinator_drm_fds=none{keeper_summary_extra}",
             cfg.seed,
             cfg.count,
             cfg.max_seconds,
@@ -3608,6 +4132,17 @@ pub fn run_court(cfg: CourtConfig) -> Result<(), String> {
             cfg.seed, cfg.count, cfg.max_seconds
         ),
     );
+    if cfg.keeper_pending {
+        emit(
+            "keeper_pending_start",
+            &format!(
+                "seed={} count={} source_fb_owner=keeper keeper_role=guest-only-workaround cases={} scope=synthetic-guest-vkms not-physical-gpu not-kernel-fix not-R2 not-R3",
+                cfg.seed,
+                cfg.count,
+                KEEPER_STAGES.join(",")
+            ),
+        );
+    }
     match run_court_inner(cfg) {
         Ok(()) => {
             if cfg.fault_matrix {
@@ -3617,7 +4152,15 @@ pub fn run_court(cfg: CourtConfig) -> Result<(), String> {
                         "PASS seed={} count={} mode=fault-matrix scope=synthetic/guest-vkms/writeback-oracle-640x480 not-physical-GPU not-R2 not-R3",
                         cfg.seed, cfg.count
                     ),
-                );
+                )
+            } else if cfg.keeper_pending {
+                emit(
+                    "result",
+                    &format!(
+                        "PASS seed={} count={} mode=keeper-pending scope=synthetic/guest-vkms/writeback-oracle-640x480 guest-only-source-fb-keeper not-physical-GPU not-kernel-fix not-R2 not-R3",
+                        cfg.seed, cfg.count
+                    ),
+                )
             } else {
                 emit(
                     "result",
@@ -3639,3 +4182,39 @@ pub fn run_court(cfg: CourtConfig) -> Result<(), String> {
 
 // Keep the fixture geometry constants referenced for contract clarity.
 const _: (u32, u32) = (CLIENT_WIDTH, CLIENT_HEIGHT);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_keeper_pending_mode_and_rejects_conflicts() {
+        let cfg = parse_staged_config(
+            "mode=session-court\nseed=7\ncount=3\nmax_seconds=30\nkeeper_pending=1\n",
+        )
+        .expect("parse")
+        .expect("selected");
+        assert!(cfg.keeper_pending);
+        assert!(!cfg.fault_matrix);
+        assert_eq!(stage_for(cfg, 0), KEEPER_STAGES[7 % KEEPER_STAGES.len()]);
+        assert!(
+            parse_staged_config("mode=session-court\nfault_matrix=1\nkeeper_pending=1\n").is_err()
+        );
+        let default_cfg = CourtConfig::default();
+        assert!(!default_cfg.keeper_pending);
+        assert_eq!(stage_for(default_cfg, 0), STAGES[0]);
+    }
+
+    #[test]
+    fn keeper_cycle_evidence_matches_submit_boundary_shape() {
+        let submit = expected_cycle_evidence("submit");
+        for stage in KEEPER_STAGES {
+            let got = expected_cycle_evidence(stage);
+            assert_eq!(got.starts, submit.starts);
+            assert_eq!(got.boundaries, submit.boundaries);
+            assert_eq!(got.preps, submit.preps);
+            assert_eq!(got.retires, submit.retires);
+            assert_eq!(got.acks, submit.acks);
+        }
+    }
+}

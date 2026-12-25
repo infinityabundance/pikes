@@ -63,7 +63,21 @@ boundary is avoidance, not arbitrary-crash recovery: killing/closing a client
 with a pending VKMS writeback capture job wedges writeback out-fences for that
 boot while scanout stays healthy (no oops in the 13 single-shot cases); a
 keeper owning the source fb or draining completion avoids it, and no kernel
-fix was built/verified (candidate lifecycle fix documented; D39). Stages below are updated with **[OBS-GUEST]**
+fix was built/verified (candidate lifecycle fix documented; D39). D43 validates
+that **guest-test-only keeper workaround** under arbitrary worker termination
+(`drm-wb-crash` 18/18 cases, `drm-wb-crash-1798238642`: 0 oops/WARN/taint,
+18 scanout ok, 9 writeback ok/exact; 4/4 asserted-healthy keeper-source cases
+healthy at after-flip/at-vblank/pending-job/close-fd; the explicit
+writeback-connector-disable case still wedges and is recorded honestly;
+`drm-session-court --keeper-pending` seeds 20261225/20261226:
+`drm-session-court-1798238537`/`-1798238554`, 16/16 recoveries each, 32
+exact-oracle frames, all 16 kills confirmed with pending writeback fence,
+keeper alive/clean release, kernel clean, completion faults 3/3,
+`stale_rejected=1 duplicates_ignored=2`, FD growth 0). The keeper is a guest
+workaround only: it does not move DRM ownership into the production authority/
+core and is not production architecture; production still needs the upstream
+kernel lifecycle fix or a driver-compatible design, and the limitation remains
+unfixed upstream. Stages below are updated with **[OBS-GUEST]**
 markers; M2(b)/C-work that requires EGL export, `linux-dmabuf`/
 `linux-drm-syncobj-v1` protocols, Smithay production integration, seat/logind,
 physical hardware, or production out-fence support remains **BLOCKED**.
@@ -374,9 +388,17 @@ CPU dumb-buffer composition and a synthetic VKMS composer-fault limitation
 matrix does not solve that kernel limitation and only drains its injected
 writeback-fence case; D39 deterministically reproduces the pending-job
 writeback wedge in 13 fresh guests (`drm-wb-crash-1798222698`, 0 oops, 5
-writeback-healthy/8 wedged, all scanout-healthy) and records that arbitrary
-SIGKILL/close inside the pending window is not recovered; oracle verification
-depends on VKMS writeback health for that boot). Remaining
+writeback-healthy/8 wedged, all scanout-healthy); D43 validates a guest-only
+source-fb keeper workaround under arbitrary worker termination in 18 fresh
+guests (`drm-wb-crash-1798238642`, 0 oops, 9 writeback-healthy/exact, 9
+wedged, all scanout-healthy; 4/4 asserted-healthy keeper cases pass) and in
+the integrated real-client/authority/oracle court (`--keeper-pending` seeds
+20261225/20261226, 16/16 each, exact restored A/B, kernel clean), while
+recording that an explicit writeback-connector-disable commit while pending
+still wedges and that the default court's scheduled kills still avoid the
+window; arbitrary SIGKILL recovery in the default court is not claimed;
+kernel limitation remains unfixed upstream; oracle verification depends on
+VKMS writeback health for that boot). Remaining
 C1/C2/C3 blockers are the production seat path
 (`LibSeatSession`/logind with pause/activate and VT), a Smithay-independent
 out-fence capture/report/validation wiring (Smithay 0.7.1 `DrmEvent` returns no
@@ -620,8 +642,11 @@ worked around on the live session.
   fault under a pending writeback job at client kill is documented and
   mitigated only in the guest fixture (D38 does not solve it; D39
   deterministically reproduces the pending-job writeback wedge and explicitly
-  separates scheduled-kill avoidance from arbitrary-crash recovery; no kernel
-  fix claimed); production DRM worker is not promoted. Procedure to unblock: §7 authorization
+  separates scheduled-kill avoidance from arbitrary-crash recovery; D43
+  validates the guest-only source-fb keeper workaround in the deterministic
+  fixture and `--keeper-pending` integrated mode, records the explicit
+  writeback-disable limitation, moves no DRM ownership into production and
+  claims no kernel fix); production DRM worker is not promoted. Procedure to unblock: §7 authorization
   of a disposable VKMS-enabled VM and a production path that uses Smithay/seat.
 - **Hardware court status:** **BLOCKED / NOT RUN** — no authorized hardware
   environment, no physical output observation fixture, no approved reset/

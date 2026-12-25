@@ -3337,3 +3337,131 @@ storage are now implemented).
   guest DRM worker/writeback/Smithay modules were not otherwise changed and
   `drm-session-court` covers the shared production authority/IPC guest path
   (synthetic VKMS only; not physical GPU/R2/R3).
+
+## Record: working tree (D43: guest-only source-framebuffer keeper validated under arbitrary worker termination during pending VKMS writeback)
+
+- **Scope and design:** guest-test-only validation of the D39 source-framebuffer
+  keeper workaround under feature `drm-session-court`; no production
+  authority/core/IPC/worker-path change and no DRM ownership moved into the
+  authority. New `src/backend/drm_session_keeper.rs` (compiled only with
+  `drm-session-court`) adds internal `pikes drm-session-keeper`: one bounded
+  keeper process per keeper-mode run opens VKMS `card0`, drops any implicit
+  master (never `SET_MASTER`), owns a fixed pool of 4 source framebuffers
+  (`dma_heap/system` PRIME-imported to GEM handles + `ADDFB2` on its own DRM
+  fd) for the whole run, and serves duplicated dma-buf descriptors over a
+  private guest `SOCK_SEQPACKET` socket. The replaceable guest worker maps the
+  descriptors, composes committed snapshot pixels into the shared keeper pages
+  (`DMA_BUF_SYNC_WRITE`), and submits keeper framebuffer ids in its atomic
+  commits; it never RMFBs/destroys keeper source framebuffers. It still owns
+  its DRM master and its own writeback target framebuffer. Slot pairs rotate by
+  epoch parity (2 of 4 slots per epoch). Keeper ownership is lifetime-only: it
+  owns no authority state, client connection, IPC, input, scene decision or
+  pixel content. **Honest limits:** guest synthetic VKMS workaround only, not a
+  production architecture or kernel fix; no read-only dma-buf fd exists, so a
+  worker can write shared source pages (not an adversarial isolation boundary);
+  the default court still avoids the writeback-pending window by scheduled
+  scanout-phase kills and makes no arbitrary-crash-recovery claim.
+- **Integrated court extension (`drm-session-court --keeper-pending`):**
+  staged `keeper_pending=1`, mutually exclusive with `--fault-matrix`, default
+  seed/count unchanged. The coordinator starts the keeper, passes its socket to
+  the authority (inherited by spawned workers), and rotates deterministic
+  seeded cycles over capture-phase kill boundaries `capture_submit`,
+  `capture_after_flip` and `capture_at_vblank`; each boundary receipt records
+  `wb_fence=pending|signaled` (0 ms poll at the boundary). Kills the real
+  presentation worker while the writeback capture job is pending, then requires
+  replacement-worker master acquisition, exact restored A and distinct B over
+  the unchanged original client connection (no reconnect), legal callbacks/
+  releases, exact stale/duplicate counters (first-three-cycle completion
+  faults `before_completion_duplicate`, `before_completion_stale_epoch`,
+  `before_completion_stale_seq` are armed and released via ctl on replacement
+  restores: `stale_rejected=1 duplicates_ignored=2 fault_released=3`), keeper
+  liveness/handshake count
+  equal to started epochs, clean keeper teardown (`code:0`, process gone), no
+  new kernel oops/panic/WARN/DIED taint (bounded guest syslog + taint
+  delta), and bounded FD/RSS. Keeper-mode worker evidence uses
+  `source_fb_owner=keeper`/`keeper_fb_retained=yes` with `retired_fb=0
+  getfb2_after_rmfb=na live_fbs=5` (no ENOENT retirement claim for keeper-owned
+  source FBs); default mode evidence/validation is unchanged.
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | 4 GiB/0 swap/2 CPU/256 PID, image id/pins, rustc 1.100.1, no Python, QEMU 11.1.4, no `/dev/kvm`, isolation. | `doctor-1798238778` |
+| `./lab/run fmt-fix`, `./lab/run fmt` | **PASS** | Formatting applied/checked. | `fmt-fix-1798238535`, `fmt-1798238536` |
+| `./lab/run clippy` | **PASS** | Default `--all-targets -- -D warnings`. | `clippy-1798238536` |
+| feature + combined clippy and lib tests (`cargo clippy --features drm-session-court`; combined `drm-session-court,drm-smithay-seam,accelerated-gl`; `cargo test --lib --features drm-session-court`) | **PASS** | Both clippy commands exit 0; feature lib tests **73 passed** (includes 2 new court keeper-mode parse/evidence tests and updated wb-crash parse test). | `shell-1798238570` |
+| `./lab/run test` | **PASS** | **134 passed + 5 ignored** (63 lib, 7 `app_protocol`, 8 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 7 input, 21 integration, 4 journal, 7 `wm`; ignored 2 `app_terminal`, 1 `faults_extended`, 2 `wm_court`); 21 s. | `test-1798238615` |
+| `./lab/run faults` | **PASS** | **101/101 copy** and **101/101 arena**. | `faults-1798238744` |
+| authority boundary (`cargo test --test authority_boundary`) | **PASS** | **8/8** (new keeper module allowlisted as guest backend module; no production authority/core DRM tokens). | `shell-1798238744` |
+| `./lab/run drm-court` | **PASS** | Unchanged guest probe+court `ok=105 unsupported=4 failed=0`. | `drm-court-1798238748` |
+| `./lab/run drm-smithay-seam` | **PASS** | Unchanged seam `ok=48 unsupported=2 failed=0`, `result=PASS`. | `drm-smithay-seam-1798238768` |
+| `./lab/run app-court` | **PASS** | M1.1 foot 2/2. | `app-court-1798238746` |
+| `./lab/run wm-court` | **PASS** | M1.2 foot 2/2. | `wm-court-1798238747` |
+| `./lab/run drm-session-court` | **PASS** | Default unchanged: seed `20261225`, 16 recoveries, 39 verified frames, boundaries `after_flip:3,handoff:3,idle:4,retiring:3,submit:3`, `present_attempts_gt1=0`, FD growth 0 (warmup 12→12), RSS +172 KiB, accepted_total=2, journal 75 lines, guest wall 11 s, serial 53,015 B. | `drm-session-court-1798238581` |
+| `./lab/run drm-session-court --fault-matrix` | **PASS** | 13/13 cases, same counters (`before_commit_retries=5 after_commit_uncertain=8 before_commit_exhausted=1 retire_rejected=2 fatal_epochs=11 authority_replacements=11 quarantined_no_reuse=8 reused_pending=0 fake_retirement_evidence=0 oracle=exact...`), FD growth 0, RSS +128 KiB, guest wall 17 s. | `drm-session-court-1798238596` |
+| `./lab/run drm-session-court --keeper-pending --seed 20261225` | **PASS** | 16/16 recoveries, 32 verified frames (restored A 16, B 16), hits `capture_submit:5,capture_after_flip:5,capture_at_vblank:6` = 16/16 confirmed `wb_fence=pending`; keeper alive/clean teardown `code:0`, pool `[56,57,58,59]`, handshakes 18 = started epochs 18; replacement master acquired, oracle exact; completion faults 3/3 `stale_rejected=1 duplicates_ignored=2`; FD growth 0, RSS +180 KiB; kernel `tainted 0→0 fault_markers 0→0 warnings 0→0 vkms_composer_worker_new=0 kernel_panic_new=0`; guest wall 11 s, serial 61,434 B. | `drm-session-court-1798238537` |
+| `./lab/run drm-session-court --keeper-pending --seed 20261226` | **PASS** | Same invariants; hits `capture_submit:6,capture_after_flip:5,capture_at_vblank:5` = 16/16 pending; handshakes 18 = epochs 18; completion faults 3/3 `stale_rejected=1 duplicates_ignored=2`; FD growth 0, RSS +180 KiB; kernel clean; guest wall 11 s, serial 61,416 B. | `drm-session-court-1798238554` |
+| `./lab/run drm-wb-crash` | **PASS** | **18/18** fixed cases (one fresh TCG guest each): 0 oops/vkms_composer_worker/kernel_panic, 0 probe unresponsive, 18 scanout ok, **9 writeback ok/exact / 9 wedged**; 17 pending-confirmed kills; `keeper_expected_healthy_cases=4 keeper_healthy_cases=4`; old 13 case ids unchanged (still 5 healthy/8 wedged); guest total wall 98 s, serial 80,720 B. | `drm-wb-crash-1798238642` |
+
+- **Writeback-crash case outcomes (fresh guests):**
+  - Old baseline 13 unchanged: `control_scanout_sigkill`, `capture_at_vblank_sigkill`,
+    `capture_drain_wb_close`, `keeper_owns_source_fb_sigkill`,
+    `keeper_owns_both_sigkill` writeback healthy/exact; the other 8 wedge
+    (`wb_fence=no` after 1501 ms x2, scanout ok), no oops.
+  - New keeper-source pure-termination cases (asserted healthy, all PASS):
+    `keeper_source_after_flip_sigkill` (after flip, pending confirmed),
+    `keeper_source_at_vblank_sigkill` (after vblank, pending confirmed),
+    `keeper_source_pending_job_sigkill` (`pending_job` point, pending
+    confirmed), `keeper_source_close_fd` (immediate explicit close, pending
+    confirmed): all scanout ok, replacement probe writeback ok and **exact
+    checked=307200**, `keeper_exit=code:0`, no oops/WARN/taint.
+  - Honest boundary case (observation only):
+    `keeper_source_disable_wb_sigkill` (after flip, explicit blocking commit
+    disabling the writeback connector, then SIGKILL) still **wedges** writeback
+    (`writeback_ok=no writeback_exact=no recovered_later=no`, scanout ok, no
+    oops). An explicit writeback-connector-disable commit replaces the VKMS
+    composer state while the job is pending, so keeper source-fb ownership does
+    not cover that separate state-replacement path; documented, not hidden or
+    asserted healthy.
+- **TCG timings (label=guest_qemu_tcg_not_native, not native):**
+  - `drm-wb-crash-1798238642`: 18 fresh guests, total wall 98 s, build 0 s
+    (cached), per-case 3–8 s (healthy/keeper cases 3–4 s; wedged cases 6–8 s
+    due to two 1501 ms writeback-fence waits); serial total 80,720 B; kernel
+    7.3.9-arch1-1, binary `76ae8f07...`.
+  - `drm-session-court-1798238537` (seed 20261225 keeper-pending): guest wall
+    11 s, kill_to_restored_verified_ms n=16 min 157 avg 175 max 204,
+    b_commit_to_verified_ms n=16 min 74 avg 83 max 91, authority_detect_us
+    n=16 min 30,510 avg 59,002 max 86,209, authority_recover_us n=16 min 85,318
+    avg 100,540 max 124,010, cycle_ms n=16 min 355 avg 403 max 490.
+  - `drm-session-court-1798238554` (seed 20261226 keeper-pending): guest wall
+    11 s, kill_to_restored_verified_ms n=16 min 167 avg 175 max 207,
+    b_commit_to_verified_ms n=16 min 77 avg 84 max 94, authority_detect_us
+    n=16 min 34,742 avg 55,424 max 80,787, authority_recover_us n=16 min 92,148
+    avg 100,693 max 126,516, cycle_ms n=16 min 377 avg 401 max 452.
+  - Default court `drm-session-court-1798238581`: guest wall 11 s,
+    kill_to_restored_verified_ms n=16 min 161 avg 184 max 239;
+    fault-matrix `drm-session-court-1798238596`: guest wall 17 s, total
+    13,010 ms for 13 cases. All guest timings are QEMU TCG only and not native
+    performance.
+- **What this record proves / non-claims:** in the synthetic VKMS guest, a
+  separate guest-only keeper owning the source framebuffer pool keeps VKMS
+  writeback healthy and exact under pure arbitrary worker SIGKILL/close while
+  a writeback capture job is pending at immediate/after-flip/pending-job/vblank
+  points; the real Wayland client, persistent authority, replacement worker
+  and independent writeback oracle preserve connection identity and present
+  restored A then B exactly, with no guest kernel oops/WARN/panic/taint, clean
+  keeper lifecycle and bounded FD/RSS. This is **not** a kernel fix (the VKMS
+  lifecycle limitation remains unfixed upstream; candidate fix still NOT RUN),
+  not a production architecture or production DRM/authority ownership, not
+  physical GPU/R2/R3, not seat/logind/VT/lock/device-loss evidence, not an
+  adversarial isolation boundary (writable dma-buf mapping), and not recovery
+  for an explicit writeback-connector-disable commit while pending (observed
+  wedge above). The normal court avoids the window by design and does not
+  claim arbitrary-crash recovery.
+- **NOT RUN:** full `./lab/run faults-extended` 100,000-recovery campaign
+  (production recovery state machines unchanged; changes are feature-gated
+  guest fixtures, lab scripts and docs); kernel patch/build/load verification
+  (no kernel source/build tree fits the bounded 4 GiB/2 CPU immutable-guest
+  lab; pins unchanged); physical/seat/lock/R2/R3. One accidental parallel
+  invocation of two lab runs raced the shared `/lab/run/runtime` staging and
+  produced one discarded `missing_binary` harness failure; every artifact
+  quoted above is from a serialized run.

@@ -23,17 +23,18 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::drm_court::{kv_get, recv_msg, send_msg};
+use super::drm_court::{dmabuf_sync, kv_get, recv_msg, send_msg};
 use super::drm_probe::{
     add_fb, add_fb2_handle, build_modeset_request, create_dumb, crtc_get_sequence, destroy_blob,
     destroy_dumb, find_plan, fourcc, gem_close, get_fb2, get_version, io_err, open_path, poll_fd,
     prime_fd_to_handle, request_vblank_event, resources, rmfb, set_client_cap, set_master,
-    wait_event, EventPayload, Mapping, ModesetPlan, DRM_CLIENT_CAP_ATOMIC,
+    wait_event, EventPayload, Mapping, ModesetPlan, DMA_BUF_SYNC_WRITE, DRM_CLIENT_CAP_ATOMIC,
     DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_WRITEBACK_CONNECTORS, DRM_EVENT_FLIP_COMPLETE,
     DRM_EVENT_VBLANK, DRM_FORMAT_XRGB8888, DRM_MODE_ATOMIC_ALLOW_MODESET, DRM_MODE_ATOMIC_NONBLOCK,
     DRM_MODE_PAGE_FLIP_EVENT,
 };
 use super::drm_session_court::{seqpacket_connect, PREFIX};
+use super::drm_session_keeper::{KeeperPool, KEEPER_ENV};
 use super::software::compose_views_into;
 use super::worker::{
     load_pixels, report_presentation_with_fault, worker_send, FaultPoint, FaultState,
@@ -113,7 +114,13 @@ impl BoundaryControl {
         }
     }
 
-    fn trigger(&self, stage: &str, epoch: u64, seq: u64) -> Result<(), String> {
+    fn trigger(
+        &self,
+        stage: &str,
+        epoch: u64,
+        seq: u64,
+        extra: Option<&str>,
+    ) -> Result<(), String> {
         let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
@@ -131,10 +138,11 @@ impl BoundaryControl {
         let tmp_path = PathBuf::from(tmp_os);
         // Publish the hit marker atomically so the coordinator never observes
         // an existing-but-empty marker before the fields are written.
+        let extra_field = extra.map(|e| format!(" {e}")).unwrap_or_default();
         fs::write(
             &tmp_path,
             format!(
-                "stage={stage} epoch={epoch} seq={seq} pid={}\n",
+                "stage={stage} epoch={epoch} seq={seq} pid={}{extra_field}\n",
                 std::process::id()
             ),
         )
@@ -596,6 +604,7 @@ struct GuestWorker {
     drm_fault: FaultSpec,
     current: Option<FrameHandle>,
     live_source_fbs: u32,
+    keeper_source: Option<KeeperPool>,
     abandon_drm_cleanup: bool,
 }
 
@@ -611,9 +620,16 @@ impl Drop for GuestWorker {
             return;
         }
         let fd = self.drm.fd.as_raw_fd();
-        if let Some(prev) = self.current.take() {
-            let _ = rmfb(fd, prev.fb);
-            let _ = destroy_dumb(fd, prev.dumb_handle);
+        if self.keeper_source.is_none() {
+            if let Some(prev) = self.current.take() {
+                let _ = rmfb(fd, prev.fb);
+                let _ = destroy_dumb(fd, prev.dumb_handle);
+            }
+        } else {
+            // Keeper-owned source framebuffers are never removed by the worker
+            // (owner-death-no-reuse is replaced by keeper lifetime for this
+            // guest-only synthetic VKMS workaround).
+            let _ = self.current.take();
         }
         if self.drm.wb_fb != 0 {
             let _ = rmfb(fd, self.drm.wb_fb);
@@ -758,6 +774,16 @@ fn oracle_handshake(epoch: u64) -> Result<(OwnedFd, u32, u32, String), String> {
     Ok((fds.remove(0), width, height, msg))
 }
 
+fn fence_pending_state(fence: &Option<OwnedFd>) -> &'static str {
+    match fence {
+        Some(f) => match poll_fd(f.as_raw_fd(), libc::POLLIN, 0) {
+            Ok(r) if r & libc::POLLIN != 0 => "signaled",
+            _ => "pending",
+        },
+        None => "none",
+    }
+}
+
 impl GuestWorker {
     /// Buffered per-worker epoch trace. Kept in memory during the hot path and
     /// flushed once on exit so it never perturbs presentation timing; only a
@@ -788,15 +814,25 @@ impl GuestWorker {
     }
 
     fn boundary_hit(&mut self, stage: &str, seq: u64) -> Result<(), String> {
+        self.boundary_hit_with(stage, seq, None)
+    }
+
+    fn boundary_hit_with(
+        &mut self,
+        stage: &str,
+        seq: u64,
+        extra: Option<&str>,
+    ) -> Result<(), String> {
         if self.boundary.armed_stage().as_deref() != Some(stage) {
             return Ok(());
         }
+        let extra_field = extra.map(|e| format!(" {e}")).unwrap_or_default();
         self.evidence.line(format!(
-            "kind=boundary stage={stage} epoch={} seq={seq} pid={}",
+            "kind=boundary stage={stage} epoch={} seq={seq} pid={}{extra_field}",
             self.epoch,
             std::process::id()
         ));
-        self.boundary.trigger(stage, self.epoch, seq)
+        self.boundary.trigger(stage, self.epoch, seq, extra)
     }
 
     /// Emit a retirement-rejected receipt and mark the epoch fatal without
@@ -836,72 +872,121 @@ impl GuestWorker {
             .checked_mul(height as usize)
             .and_then(|p| p.checked_mul(4))
             .ok_or_else(|| "frame size overflow".to_string())?;
-        let dumb =
-            create_dumb(fd, width, height).map_err(|e| format!("CREATE_DUMB: {}", io_err(&e)))?;
-        if dumb.pitch != pitch {
-            let _ = destroy_dumb(fd, dumb.handle);
-            return Err(format!("dumb pitch {} != expected {pitch}", dumb.pitch));
-        }
-        let mut map = match Mapping::new(fd, dumb.map_offset, dumb.size) {
-            Ok(map) => map,
-            Err(e) => {
-                let _ = destroy_dumb(fd, dumb.handle);
-                return Err(format!("map dumb: {}", io_err(&e)));
-            }
-        };
-        {
-            let mut views = Vec::with_capacity(self.layers.len());
-            for layer in self.layers.values() {
-                let pixels = layer
-                    .pixels
-                    .as_slice(None)
-                    .ok_or_else(|| "imported snapshot pixels unavailable".to_string())?;
-                views.push(super::software::LayerView {
-                    meta: layer.meta,
-                    pixels,
-                });
-            }
-            let bytes = map.bytes_mut();
-            if bytes.len() < frame_len
-                || !compose_views_into(&mut bytes[..frame_len], width, height, &views)
-            {
-                drop(map);
-                let _ = destroy_dumb(fd, dumb.handle);
-                return Err("composition buffer geometry mismatch".to_string());
-            }
-        }
-        let (fb, _method) = match add_fb(fd, &dumb, width, height) {
-            Ok(v) => v,
-            Err(e) => {
-                drop(map);
-                let _ = destroy_dumb(fd, dumb.handle);
-                return Err(format!("ADDFB: {}", io_err(&e)));
-            }
-        };
-        let fb2 = match get_fb2(fd, fb) {
-            Ok(v) => v,
-            Err(e) => {
-                drop(map);
-                guard_discard(fd, fb, dumb.handle);
-                return Err(format!("GETFB2: {}", io_err(&e)));
-            }
-        };
-        if fb2.width != width || fb2.height != height || fb2.pixel_format != DRM_FORMAT_XRGB8888 {
-            drop(map);
-            guard_discard(fd, fb, dumb.handle);
-            return Err(format!(
-                "new fb metadata mismatch {}x{} {}",
-                fb2.width,
-                fb2.height,
-                fourcc(fb2.pixel_format)
-            ));
-        }
-        drop(map);
-
-        self.frame_seq = self
+        let next_seq = self
             .frame_seq
             .checked_add(1)
             .ok_or_else(|| "frame sequence exhausted".to_string())?;
+        let (fb, dumb_handle) = if self.keeper_source.is_some() {
+            let epoch = self.epoch;
+            let slot_idx;
+            {
+                let pool = self.keeper_source.as_mut().expect("keeper source present");
+                let pool_len = pool.slot_count();
+                let pair_count = (pool_len / 2).max(1);
+                let pair = ((epoch as usize) % pair_count) * 2;
+                slot_idx = (pair + ((next_seq as usize - 1) % 2)) % pool_len;
+                let mut views = Vec::with_capacity(self.layers.len());
+                for layer in self.layers.values() {
+                    let pixels = layer
+                        .pixels
+                        .as_slice(None)
+                        .ok_or_else(|| "imported snapshot pixels unavailable".to_string())?;
+                    views.push(super::software::LayerView {
+                        meta: layer.meta,
+                        pixels,
+                    });
+                }
+                let (map, _slot_fb) = pool.map_for_slot(slot_idx);
+                let bytes = map.bytes_mut();
+                if bytes.len() < frame_len {
+                    return Err("keeper source slot buffer short".to_string());
+                }
+                if !compose_views_into(&mut bytes[..frame_len], width, height, &views) {
+                    return Err("composition buffer geometry mismatch".to_string());
+                }
+                let slot = &pool.slots[slot_idx];
+                dmabuf_sync(slot.fd(), DMA_BUF_SYNC_WRITE)
+                    .map_err(|e| format!("keeper source sync write: {}", io_err(&e)))?;
+            }
+            let fb = self
+                .keeper_source
+                .as_ref()
+                .expect("keeper source present")
+                .slots[slot_idx]
+                .fb;
+            self.trace(&format!(
+                "present_keeper_source seq={seq} epoch={epoch} slot={slot_idx} fb={fb}"
+            ));
+            (fb, 0u32)
+        } else {
+            let dumb = create_dumb(fd, width, height)
+                .map_err(|e| format!("CREATE_DUMB: {}", io_err(&e)))?;
+            if dumb.pitch != pitch {
+                let _ = destroy_dumb(fd, dumb.handle);
+                return Err(format!("dumb pitch {} != expected {pitch}", dumb.pitch));
+            }
+            let mut map = match Mapping::new(fd, dumb.map_offset, dumb.size) {
+                Ok(map) => map,
+                Err(e) => {
+                    let _ = destroy_dumb(fd, dumb.handle);
+                    return Err(format!("map dumb: {}", io_err(&e)));
+                }
+            };
+            {
+                let mut views = Vec::with_capacity(self.layers.len());
+                for layer in self.layers.values() {
+                    let pixels = layer
+                        .pixels
+                        .as_slice(None)
+                        .ok_or_else(|| "imported snapshot pixels unavailable".to_string())?;
+                    views.push(super::software::LayerView {
+                        meta: layer.meta,
+                        pixels,
+                    });
+                }
+                let bytes = map.bytes_mut();
+                if bytes.len() < frame_len
+                    || !compose_views_into(&mut bytes[..frame_len], width, height, &views)
+                {
+                    drop(map);
+                    let _ = destroy_dumb(fd, dumb.handle);
+                    return Err("composition buffer geometry mismatch".to_string());
+                }
+            }
+            let (fb, _method) = match add_fb(fd, &dumb, width, height) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(map);
+                    let _ = destroy_dumb(fd, dumb.handle);
+                    return Err(format!("ADDFB: {}", io_err(&e)));
+                }
+            };
+            let fb2 = match get_fb2(fd, fb) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(map);
+                    guard_discard(fd, fb, dumb.handle);
+                    return Err(format!("GETFB2: {}", io_err(&e)));
+                }
+            };
+            if fb2.width != width || fb2.height != height || fb2.pixel_format != DRM_FORMAT_XRGB8888
+            {
+                drop(map);
+                guard_discard(fd, fb, dumb.handle);
+                return Err(format!(
+                    "new fb metadata mismatch {}x{} {}",
+                    fb2.width,
+                    fb2.height,
+                    fourcc(fb2.pixel_format)
+                ));
+            }
+            drop(map);
+            self.frame_seq = next_seq;
+            (fb, dumb.handle)
+        };
+        if self.keeper_source.is_some() {
+            self.frame_seq = next_seq;
+        }
         let mut committed: Option<CommitEvidence> = None;
         let mut used_attempt = 0u32;
         let mut before_commit_retries = 0u32;
@@ -957,7 +1042,7 @@ impl GuestWorker {
                                 self.epoch,
                                 self.frame_seq,
                                 attempt + 1,
-                                dumb.handle,
+                                dumb_handle,
                                 evidence_token(&message),
                             ));
                             // No retry, no retirement, no reuse of the pending
@@ -985,7 +1070,7 @@ impl GuestWorker {
                                     "kind=retry_exhausted epoch={} seq={seq} frame_seq={} fb={fb} dumb_handle={} attempts={MAX_PRESENT_ATTEMPTS} before_commit_retries={before_commit_retries} reused_pending=0 retire_evidence=none fatal_epoch=yes {fault} reason={}",
                                     self.epoch,
                                     self.frame_seq,
-                                    dumb.handle,
+                                    dumb_handle,
                                     evidence_token(&last_err),
                                 ));
                                 self.abandon_drm_cleanup = true;
@@ -1017,85 +1102,105 @@ impl GuestWorker {
             ));
         };
 
+        let owner_field = if self.keeper_source.is_some() {
+            " source_fb_owner=keeper"
+        } else {
+            ""
+        };
         self.trace(&format!(
             "present_prep seq={seq} fb={fb} attempts={used_attempt}"
         ));
         self.evidence.line(format!(
-            "kind=prep epoch={} seq={seq} frame_seq={} fb={fb} attempts={used_attempt} flip_event=FLIP_COMPLETE flip_seq={} vblank=VBLANK vblank_seq={} crtc_seq={crtc_seq} crtc_seq_ns={crtc_seq_ns} out_fence=signaled wb_fence=signaled gate=flip+vblank+out_fence",
+            "kind=prep epoch={} seq={seq} frame_seq={} fb={fb} attempts={used_attempt} flip_event=FLIP_COMPLETE flip_seq={} vblank=VBLANK vblank_seq={} crtc_seq={crtc_seq} crtc_seq_ns={crtc_seq_ns} out_fence=signaled wb_fence=signaled gate=flip+vblank+out_fence{owner_field}",
             self.epoch, self.frame_seq, flip.sequence, vblank.sequence
         ));
         self.boundary_hit("after_flip", seq)?;
 
         let mut retired_fb = 0u32;
         let mut getfb2_after = "na";
-        if let Some(prev) = self.current.take() {
-            if prev.fb != fb {
-                if let Err(e) = rmfb(fd, prev.fb) {
-                    let detail = format!("RMFB prev {}: {}", prev.fb, io_err(&e));
-                    let detail = self.reject_retirement(seq, fb, prev.fb, "na", detail);
-                    return Err(detail);
-                }
-                let retire_error_injected = self.drm_fault.take_retire_fault(
-                    FaultKind::RetireGetfb2Error,
-                    self.epoch,
-                    self.frame_seq,
-                );
-                let still_present_injected = !retire_error_injected
-                    && self.drm_fault.take_retire_fault(
-                        FaultKind::RetireStillPresent,
+        if self.keeper_source.is_some() {
+            let _ = self.current.take();
+            self.current = Some(FrameHandle { fb, dumb_handle });
+            let live_fbs = self
+                .keeper_source
+                .as_ref()
+                .map(|p| p.slot_count() as u32)
+                .unwrap_or(0)
+                + 1; // keeper-owned source pool + persistent writeback fb
+            self.trace(&format!("present_keeper_retain seq={seq} fb={fb}"));
+            self.evidence.line(format!(
+                "kind=retire epoch={} seq={seq} frame_seq={} fb={fb} retired_fb=0 getfb2_after_rmfb=na gate=flip+vblank+out_fence gate_ok=yes live_fbs={live_fbs} source_fb_owner=keeper keeper_fb_retained=yes reused_pending=0",
+                self.epoch, self.frame_seq
+            ));
+        } else {
+            if let Some(prev) = self.current.take() {
+                if prev.fb != fb {
+                    if let Err(e) = rmfb(fd, prev.fb) {
+                        let detail = format!("RMFB prev {}: {}", prev.fb, io_err(&e));
+                        let detail = self.reject_retirement(seq, fb, prev.fb, "na", detail);
+                        return Err(detail);
+                    }
+                    let retire_error_injected = self.drm_fault.take_retire_fault(
+                        FaultKind::RetireGetfb2Error,
                         self.epoch,
                         self.frame_seq,
                     );
-                let proof_result: Result<(), i32> = if retire_error_injected {
-                    Err(libc::EIO)
-                } else if still_present_injected {
-                    Ok(())
-                } else {
-                    match get_fb2(fd, prev.fb) {
-                        Ok(_) => Ok(()),
-                        Err(e) => Err(e.raw_os_error().unwrap_or(-1)),
-                    }
-                };
-                match classify_retirement(proof_result) {
-                    RetirementProof::Retired => {}
-                    RetirementProof::StillPresent => {
-                        let detail = format!("prev fb {} still present after RMFB", prev.fb);
-                        let detail = self.reject_retirement(seq, fb, prev.fb, "present", detail);
-                        return Err(detail);
-                    }
-                    RetirementProof::CheckFailed(errno) => {
-                        let detail = format!(
-                            "retirement check for prev fb {} failed: {} (requires ENOENT)",
-                            prev.fb,
-                            io_err(&io::Error::from_raw_os_error(errno))
+                    let still_present_injected = !retire_error_injected
+                        && self.drm_fault.take_retire_fault(
+                            FaultKind::RetireStillPresent,
+                            self.epoch,
+                            self.frame_seq,
                         );
-                        let getfb2_result = format!("err(errno={errno})");
+                    let proof_result: Result<(), i32> = if retire_error_injected {
+                        Err(libc::EIO)
+                    } else if still_present_injected {
+                        Ok(())
+                    } else {
+                        match get_fb2(fd, prev.fb) {
+                            Ok(_) => Ok(()),
+                            Err(e) => Err(e.raw_os_error().unwrap_or(-1)),
+                        }
+                    };
+                    match classify_retirement(proof_result) {
+                        RetirementProof::Retired => {}
+                        RetirementProof::StillPresent => {
+                            let detail = format!("prev fb {} still present after RMFB", prev.fb);
+                            let detail =
+                                self.reject_retirement(seq, fb, prev.fb, "present", detail);
+                            return Err(detail);
+                        }
+                        RetirementProof::CheckFailed(errno) => {
+                            let detail = format!(
+                                "retirement check for prev fb {} failed: {} (requires ENOENT)",
+                                prev.fb,
+                                io_err(&io::Error::from_raw_os_error(errno))
+                            );
+                            let getfb2_result = format!("err(errno={errno})");
+                            let detail =
+                                self.reject_retirement(seq, fb, prev.fb, &getfb2_result, detail);
+                            return Err(detail);
+                        }
+                    }
+                    if let Err(e) = destroy_dumb(fd, prev.dumb_handle) {
                         let detail =
-                            self.reject_retirement(seq, fb, prev.fb, &getfb2_result, detail);
+                            format!("DESTROY_DUMB prev {}: {}", prev.dumb_handle, io_err(&e));
+                        let detail = self.reject_retirement(seq, fb, prev.fb, "ENOENT", detail);
                         return Err(detail);
                     }
+                    self.live_source_fbs = self.live_source_fbs.saturating_sub(1);
+                    retired_fb = prev.fb;
+                    getfb2_after = "ENOENT";
                 }
-                if let Err(e) = destroy_dumb(fd, prev.dumb_handle) {
-                    let detail = format!("DESTROY_DUMB prev {}: {}", prev.dumb_handle, io_err(&e));
-                    let detail = self.reject_retirement(seq, fb, prev.fb, "ENOENT", detail);
-                    return Err(detail);
-                }
-                self.live_source_fbs = self.live_source_fbs.saturating_sub(1);
-                retired_fb = prev.fb;
-                getfb2_after = "ENOENT";
             }
-        }
-        self.current = Some(FrameHandle {
-            fb,
-            dumb_handle: dumb.handle,
-        });
-        self.live_source_fbs = self.live_source_fbs.saturating_add(1);
-        let live_fbs = self.live_source_fbs.saturating_add(1); // + persistent writeback fb
-        self.trace(&format!("present_retire seq={seq} fb={fb}"));
-        self.evidence.line(format!(
+            self.current = Some(FrameHandle { fb, dumb_handle });
+            self.live_source_fbs = self.live_source_fbs.saturating_add(1);
+            let live_fbs = self.live_source_fbs.saturating_add(1); // + persistent writeback fb
+            self.trace(&format!("present_retire seq={seq} fb={fb}"));
+            self.evidence.line(format!(
             "kind=retire epoch={} seq={seq} frame_seq={} fb={fb} retired_fb={retired_fb} getfb2_after_rmfb={getfb2_after} gate=flip+vblank+out_fence gate_ok=yes live_fbs={live_fbs} reused_pending=0",
             self.epoch, self.frame_seq
         ));
+        }
         self.boundary_hit("retiring", seq)?;
 
         if restore {
@@ -1244,6 +1349,11 @@ impl GuestWorker {
             self.boundary_hit("submit", seq)
                 .map_err(AttemptError::AfterCommit)?;
         }
+        if writeback {
+            let wb_state = fence_pending_state(&wb_fence_fd);
+            self.boundary_hit_with("capture_submit", seq, Some(&format!("wb_fence={wb_state}")))
+                .map_err(AttemptError::AfterCommit)?;
+        }
         self.trace(&format!(
             "present_committed phase={phase} seq={seq} crtc_fence={crtc_fence} wb_fence={wb_fence}"
         ));
@@ -1274,6 +1384,15 @@ impl GuestWorker {
             "present_flip_ok phase={phase} seq={seq} seq_no={}",
             flip.sequence
         ));
+        if writeback {
+            let wb_state = fence_pending_state(&wb_fence_fd);
+            self.boundary_hit_with(
+                "capture_after_flip",
+                seq,
+                Some(&format!("wb_fence={wb_state}")),
+            )
+            .map_err(AttemptError::AfterCommit)?;
+        }
         let vblank_token = token ^ 0x5a5a_5a5a_5a5a_5a5a;
         let inject_vblank_error = self.drm_fault.take_fault(
             FaultKind::VblankIoctlError,
@@ -1310,6 +1429,15 @@ impl GuestWorker {
             "present_vblank_ok phase={phase} seq={seq} seq_no={}",
             vblank.sequence
         ));
+        if writeback {
+            let wb_state = fence_pending_state(&wb_fence_fd);
+            self.boundary_hit_with(
+                "capture_at_vblank",
+                seq,
+                Some(&format!("wb_fence={wb_state}")),
+            )
+            .map_err(AttemptError::AfterCommit)?;
+        }
         let inject_fence_error = self.drm_fault.take_fault(
             FaultKind::FenceWaitError,
             self.epoch,
@@ -1591,6 +1719,17 @@ pub fn run_guest_worker(opts: WorkerOptions) -> Result<(), String> {
     drop(wb_fd);
     drm.wb_handle = wb_handle;
     drm.wb_fb = wb_fb;
+    let keeper_source = match env::var_os(KEEPER_ENV) {
+        Some(sock) => Some(KeeperPool::connect(
+            Path::new(&sock),
+            opts.epoch,
+            fd,
+            drm.width,
+            drm.height,
+            drm.pitch,
+        )?),
+        None => None,
+    };
 
     let trace_path = env::var_os(EVIDENCE_ENV).map(|p| {
         let mut s = p;
@@ -1616,12 +1755,21 @@ pub fn run_guest_worker(opts: WorkerOptions) -> Result<(), String> {
         drm_fault,
         current: None,
         live_source_fbs: 0,
+        keeper_source,
         abandon_drm_cleanup: false,
     };
     worker.trace("start_done");
     let (fd_count, rss_kib) = super::drm_court::proc_metrics(None);
+    let keeper_field = match worker.keeper_source.as_ref() {
+        Some(pool) => format!(
+            " source_fb_owner=keeper keeper_pool_slots={} keeper_fb_pool={}",
+            pool.slot_count(),
+            pool.fb_csv()
+        ),
+        None => String::new(),
+    };
     worker.evidence.line(format!(
-        "kind=start epoch={} worker_pid={} presenter=guest master=acquired baseline_fbs={} node={} driver=vkms width={} height={} pitch={} connector={} crtc={} plane={} out_fence_prop_ok=yes wb_fence_prop_ok=yes oracle_handshake=ok oracle_geometry={}x{} fd_count={fd_count} rss_kib={rss_kib}",
+        "kind=start epoch={} worker_pid={} presenter=guest master=acquired baseline_fbs={} node={} driver=vkms width={} height={} pitch={} connector={} crtc={} plane={} out_fence_prop_ok=yes wb_fence_prop_ok=yes oracle_handshake=ok oracle_geometry={}x{} fd_count={fd_count} rss_kib={rss_kib}{keeper_field}",
         worker.epoch,
         std::process::id(),
         worker.drm.baseline_fbs,
