@@ -385,7 +385,8 @@ integration or model is implemented.
 
 ## D15 — Accelerated presentation seam: worker owns renderer/DRM/seat; authority owns resources
 
-- **Decision (provisional, from the source audit in `docs/smithay-seam.md`):**
+- **Decision (provisional, from the source audit in `docs/smithay-seam.md`
+  and the cited primary-source research in `docs/accelerated-recovery.md`):**
   For a future accelerated worker, the persistent authority should continue
   to own protocol objects, committed scene/resource identities and leases;
   the replaceable worker should own the process-local Smithay pieces
@@ -413,13 +414,14 @@ integration or model is implemented.
   tier must stay unadvertised. GL composition of authority dmabufs would still
   rely on contents remaining valid; a client dmabuf fd is not a recoverable
   committed image after release.
-- **Acceptance (all currently NOT RUN):** enable only the needed Smithay
-  features in a disposable build, implement the smallest nested/software-GL
-  experiment, then an atomic `TEST_ONLY`/scanout experiment in a disposable VM
-  or approved host; prove outstanding use tracking until page-flip completion,
-  safe retirement/quarantine when proof is missing, seat/master reacquisition
-  after worker death, and no extra full-frame copy on the healthy path. Only
-  then advertise R2/R3 for the tested backend.
+- **Acceptance (all currently NOT RUN):** `docs/accelerated-recovery.md` §8
+  proposes the first M2 sequence (pinned accelerated image + compile-only
+  seam probe, then a feature-gated nested/software-GL worker; later atomic
+  `TEST_ONLY`/scanout in a disposable VM or approved host). Before advertising
+  R2/R3, prove outstanding-use tracking until kernel page-flip/out-fence
+  completion, safe retirement/quarantine when proof is missing, seat/master
+  reacquisition after worker death, and no extra full-frame copy on the
+  healthy path. VKMS/fake-vblank/CRC evidence must be labelled synthetic.
 - **Reverse if:** A public-API experiment shows scanout/reacquisition cannot be
   made safe in the tested tier; retain the software R1 tier and document the
   narrower recovery contract instead of over-claiming.

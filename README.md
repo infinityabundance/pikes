@@ -120,6 +120,7 @@ docs/
   evidence.md            # commands, results, artifacts, known losses
   compatibility.md       # audited Omarchy v4.6.3 integration matrix
   smithay-seam.md        # source audit: DRM/exporter/seat seam for accelerated worker
+  accelerated-recovery.md # cited research: DMA-BUF/sync/DRM/seat/GPU-reset recovery seam
 ```
 
 ## License
