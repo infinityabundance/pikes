@@ -215,6 +215,8 @@ _r_docker_run() {
 _wait_finish() {
     _timeout_file="$_W_DIR/timed-out"
     rm -f "$_timeout_file"
+    docker logs -f "$_W_CID" 2>&1 &
+    _logf=$!
     (
         sleep "$_W_TIMEOUT"
         : > "$_timeout_file"
@@ -227,6 +229,8 @@ _wait_finish() {
     if [ -s "$_W_DIR/exit.raw" ]; then mv "$_W_DIR/exit.raw" "$_W_DIR/exit"; fi
     LAST_STATUS="$(cat "$_W_DIR/exit" 2>/dev/null || echo 125)"
     case "$LAST_STATUS" in ''|*[!0-9]*) LAST_STATUS=125 ;; esac
+    kill "$_logf" >/dev/null 2>&1 || true
+    wait "$_logf" 2>/dev/null || true
     kill "$_watcher" >/dev/null 2>&1 || true
     wait "$_watcher" 2>/dev/null || true
     _finished=$(date +%s)
@@ -270,8 +274,7 @@ _wait_finish() {
     printf 'lab: artifacts=%s\n' "$_W_OUT" >&2
 
     if [ "$LAST_STATUS" = "0" ]; then
-        head -c 262144 "$_W_OUT/console.log" 2>/dev/null || true
-        printf '\n' >&2
+        : # output was streamed live above; full log kept in console.log
     else
         tail -c 65536 "$_W_OUT/console.log" 2>/dev/null >&2 || true
         if [ "$_timed" = "yes" ]; then
@@ -438,13 +441,20 @@ echo "state_writable=$(test -w /lab/out && echo yes || echo no)"
             log "doctor: FAIL omarchy fixture: release='$_om' bin=$(_tc omarchy_bin) test=$(_tc omarchy_test) shell=$(_tc omarchy_shell) path=$(_tc omarchy_path)"; _fail=1
         fi
         if [ -f "$LAB/omarchy.lock" ] && [ -f "$IMAGE_LOCK" ]; then
-            _lsha="$(awk -F= '$1 == "omarchy_tarball_sha256" { print $2 }' "$LAB/omarchy.lock")"
-            _isha="$(awk -F= '$1 == "omarchy_tarball_sha256" { print $2 }' "$IMAGE_LOCK")"
-            if [ -n "$_lsha" ] && [ "$_lsha" = "$_isha" ]; then
-                log "doctor: PASS omarchy tarball sha256=$_lsha"
+            _lcommit="$(awk -F= '$1 == "omarchy_commit" { print $2 }' "$LAB/omarchy.lock")"
+            _icommit="$(awk -F= '$1 == "omarchy_commit" { print $2 }' "$IMAGE_LOCK")"
+            if [ "$_lcommit" = "$PIKES_OMARCHY_COMMIT" ] && [ "$_lcommit" = "$_icommit" ]; then
+                log "doctor: PASS omarchy lock commit=$_lcommit"
             else
-                log "doctor: FAIL omarchy tarball sha256 mismatch: lock=$_lsha image=$_isha"; _fail=1
+                log "doctor: FAIL omarchy lock commit mismatch: manifest=$PIKES_OMARCHY_COMMIT lock=$_lcommit image=$_icommit"; _fail=1
             fi
+        else
+            log "doctor: FAIL lab/omarchy.lock or lab/image.lock missing"; _fail=1
+        fi
+        if grep -q '^python' "$LAB/image-packages.lock" 2>/dev/null; then
+            log "doctor: NOTE python package present in image as an upstream package dependency: $(grep '^python ' "$LAB/image-packages.lock" || true)"
+        else
+            log "doctor: PASS no python package in image"
         fi
         log "doctor: toolchain: $(_tc rustc); $(_tc cargo); clippy=$(_tc clippy); rustfmt=$(_tc rustfmt); jq=$(_tc jq); node=$(_tc node)"
     else
@@ -480,11 +490,14 @@ cmd_image() {
             pacman -Syu --noconfirm --disable-download-timeout
             pacman -S --noconfirm --needed --disable-download-timeout $PIKES_PACKAGES
             mkdir -p /usr/share/omarchy
-            echo 'fetching pinned Omarchy $PIKES_OMARCHY_TAG tarball'
-            curl -fsSL '$PIKES_OMARCHY_URL' -o /lab/out/omarchy.tar.gz
-            sha256sum /lab/out/omarchy.tar.gz > /lab/out/omarchy-tarball.sha256
-            tar -xzf /lab/out/omarchy.tar.gz -C /usr/share/omarchy --strip-components=1
-            rm -f /lab/out/omarchy.tar.gz
+            echo 'fetching pinned Omarchy $PIKES_OMARCHY_TAG ($PIKES_OMARCHY_COMMIT) sparse checkout'
+            git -C /usr/share/omarchy init -q
+            git -C /usr/share/omarchy remote add origin '$PIKES_OMARCHY_REPO'
+            git -C /usr/share/omarchy fetch --depth 1 --filter=blob:none origin '$PIKES_OMARCHY_COMMIT'
+            git -C /usr/share/omarchy sparse-checkout init --no-cone
+            git -C /usr/share/omarchy sparse-checkout set $PIKES_OMARCHY_SPARSE
+            git -C /usr/share/omarchy checkout -q FETCH_HEAD
+            rm -rf /usr/share/omarchy/.git
             test -x /usr/share/omarchy/bin/omarchy
             test -f /usr/share/omarchy/test/all
             test -d /usr/share/omarchy/shell
@@ -494,6 +507,7 @@ cmd_image() {
             rustc --version > /lab/out/rustc.txt
             cargo --version > /lab/out/cargo.txt
             find /usr/share/omarchy -maxdepth 2 -type d | sort > /lab/out/omarchy-tree.txt
+            du -sh /usr/share/omarchy > /lab/out/omarchy-size.txt
             pacman -Scc --noconfirm >/dev/null
             rm -rf /tmp/* /var/tmp/* /var/cache/pacman/pkg/*
             " 2>&1)"; then
@@ -502,6 +516,8 @@ cmd_image() {
     fi
     _cid="$(printf '%s' "$_cid" | tail -n1)"
     _started=$(date +%s)
+    docker logs -f "$_cid" 2>&1 &
+    _logf=$!
     (
         sleep 1800
         : > "$_out/timed-out"
@@ -511,6 +527,8 @@ cmd_image() {
     _status=0
     docker wait "$_cid" > "$_out/exit" 2>/dev/null || true
     _status="$(cat "$_out/exit" 2>/dev/null || echo 125)"
+    kill "$_logf" >/dev/null 2>&1 || true
+    wait "$_logf" 2>/dev/null || true
     kill "$_watcher" >/dev/null 2>&1 || true; wait "$_watcher" 2>/dev/null || true
     docker logs "$_cid" > "$_out/console.log" 2>&1 || true
     _cg="$(find /sys/fs/cgroup -maxdepth 6 -type d -name "docker-$_cid.scope" 2>/dev/null | head -n1 || true)"
@@ -537,12 +555,11 @@ cmd_image() {
     docker rm -f "$_cid" >/dev/null 2>&1 || true
     _pkgs_sha="$(sha256sum "$_out/packages.txt" | awk '{print $1}')"
     _rust_ver="$(awk '{print $2}' "$_out/rustc.txt" 2>/dev/null || true)"
-    _omarchy_sha="$(awk '{print $1}' "$_out/omarchy-tarball.sha256" 2>/dev/null || true)"
     {
         printf 'omarchy_tag=%s\n' "$PIKES_OMARCHY_TAG"
         printf 'omarchy_commit=%s\n' "$PIKES_OMARCHY_COMMIT"
-        printf 'omarchy_url=%s\n' "$PIKES_OMARCHY_URL"
-        printf 'omarchy_tarball_sha256=%s\n' "$_omarchy_sha"
+        printf 'omarchy_repo=%s\n' "$PIKES_OMARCHY_REPO"
+        printf 'omarchy_sparse=%s\n' "$PIKES_OMARCHY_SPARSE"
     } > "$LAB/omarchy.lock"
     {
         printf 'image_tag=%s\n' "$PIKES_IMAGE_TAG"
@@ -552,12 +569,11 @@ cmd_image() {
         printf 'rust_version=%s\n' "$_rust_ver"
         printf 'omarchy_tag=%s\n' "$PIKES_OMARCHY_TAG"
         printf 'omarchy_commit=%s\n' "$PIKES_OMARCHY_COMMIT"
-        printf 'omarchy_tarball_sha256=%s\n' "$_omarchy_sha"
         printf 'packages_sha256=%s\n' "$_pkgs_sha"
         printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     } > "$IMAGE_LOCK"
     cp "$_out/packages.txt" "$LAB/image-packages.lock"
-    log "built $PIKES_IMAGE_TAG id=$_id rust=$_rust_ver omarchy=$PIKES_OMARCHY_TAG($PIKES_OMARCHY_COMMIT) tarball_sha256=$_omarchy_sha packages_sha256=$_pkgs_sha"
+    log "built $PIKES_IMAGE_TAG id=$_id rust=$_rust_ver omarchy=$PIKES_OMARCHY_TAG($PIKES_OMARCHY_COMMIT) packages_sha256=$_pkgs_sha"
     log "wrote lab/image.lock, lab/omarchy.lock and lab/image-packages.lock"
 }
 
