@@ -155,7 +155,9 @@ compositor yet.
   privileged container, no host devices/GPU/modules and no network** (`-accel
   tcg`, 512 MiB/2 vCPU guest, read-only 9p staging of the current binary + ldd
   closure, serial receipts, timeouts, teardown). Flags `--probe|--court|--mode`,
-  `--seed` (default `20261225`), `--count` (32), `--max-seconds` (60).
+  `--seed` (default `20261225`), `--count` (32; bound `1..=4096`),
+  `--max-seconds` (60; bound `1..=300`); guest timeout 300 s, container
+  timeout 360 s.
   Capability qualification (`drm-court-1798205229`): VKMS `card0` supports
   atomic `TEST_ONLY`/commit, page-flip/vblank/sequence, in/out fence, writeback
   exact pixel and PRIME udmabuf/`dma_heap/system`, but **lacks syncobj
@@ -164,23 +166,37 @@ compositor yet.
   DRM out-fence), but **cannot PRIME-import udmabuf/dma_heap (`ENODEV`), has no
   writeback or CRC**; cross-driver `virtio_gpu→vkms` PRIME OK,
   `vkms→virtio_gpu` `ENODEV`; vgem absent; future timeline-point export
-  `EINVAL`. The 9-item court (`drm-court-1798206652`, synthetic virtual-kernel,
-  guest 18 s, container 18 s, peak 393,777,152 B, `oom_kill=0`) passes: VKMS
+  `EINVAL`. Dead-epoch kill-during-B buffers are quarantined and then reclaimed
+  only after the worker is conclusively reaped and a replacement worker
+  acquires DRM master, with forwarded out-fence/writeback-fence evidence
+  (fence-signaled → reclaim by evidence; otherwise drop-only owner-death no
+  reuse; never rewritten/reused; deferred assertion 0). Exhaustion/fault
+  fixtures cover dmabuf/FB/syncobj pool cap refusal, quarantine saturation
+  (32 buffers/39,321,600 B, 33rd refused, reuse rejected), bounded fence-wait
+  timeout and unsignaled-fence paths, and post-reclamation stale/duplicate
+  rejection. The 9-item court (`drm-court-1798207958`, synthetic virtual-kernel,
+  guest 21 s, container 23 s, peak 428,367,872 B, `oom_kill=0`) passes: VKMS
   atomic modeset; FB retirement only after flip+vblank+out-fence with retired
   reuse `EINVAL`; out-fence signaled, second nonblock commit `EBUSY`, stale
-  token rejected, master-close pending-flip close 32 ms; coordinator holds no
-  DRM fds (33 spawns/32 replacements, 8 live-old-worker handoffs reaped);
-  udmabuf+dma_heap via `SCM_RIGHTS` → PRIME VKMS scanout with exact writeback
-  oracle, 32 reimports, overwrite-after-release exact, quarantine never reused;
-  syncobj/out-fence/IN_FENCE ordering; stale/oversized/extra-fd/duplicate
-  rejects (`release_by_evidence=96 release_stale=0 reused_quarantined=0`);
-  32 seeded recoveries / 96 verified frames restoring A exact then B exact;
-  32-buffer quarantine cap (39,321,600 B, 3 kill-during-B boundaries deferred);
-  pools 16 each; coordinator post-warmup FD growth 30 (bound 48), RSS growth
-  92 KiB (bound 128 MiB); court wall 13,914 ms. Feature-gated `drm-court`
-  modules stay under `src/backend/`; `tests/authority_boundary.rs` (6 tests)
-  excludes DRM/EGL/GBM/renderer tokens from production core; default tests
-  pass 80 + 1 ignored, boundary 6/6, faults 101/101, bench 8/8, seam/gl-seam
+  token rejected, master-close pending-flip close 23 ms; coordinator holds no
+  DRM fds (33 spawns/32 replacements, 6 handoffs reaped); udmabuf+dma_heap via
+  `SCM_RIGHTS` → PRIME VKMS scanout with exact writeback oracle, 32 reimports,
+  overwrite-after-release exact, quarantine never reused; syncobj/out-fence/
+  IN_FENCE ordering; stale/oversized/extra-fd/duplicate rejects
+  (`release_by_evidence=96 release_stale=0 reused_quarantined=0`); 32 seeded
+  recoveries / 96 verified frames restoring A exact then B exact; 38
+  quarantined buffers reclaimed by fence evidence, peak 2 buffers/2,457,600 B,
+  deferred 0; pools 16 each; coordinator post-warmup FD growth 0 (bound 48),
+  RSS growth 136 KiB (bound 128 MiB); court wall 16,991 ms. Sustained
+  `--court --seed 20261225 --count 500 --max-seconds 280`
+  (`drm-court-1798207983`): one coordinator, 500/500 recoveries / 1500 verified
+  frames (100 per boundary), exact oracle, 600/600 quarantined reclaimed by
+  fence evidence, deferred 0, `release_stale=0`, `reused_quarantined=0`, FD
+  growth 0, RSS growth 188 KiB, court wall 194,356 ms (guest 197 s, container
+  198 s, serial 442,131 B, `oom_kill=0`). Feature-gated `drm-court` modules
+  stay under `src/backend/`; `tests/authority_boundary.rs` (6 tests) excludes
+  DRM/EGL/GBM/renderer tokens from production core; default tests pass 80 + 1
+  ignored (feature lib tests 39), boundary 6/6, faults 101/101, seam/gl-seam
   PASS. **All guest results are SYNTHETIC VIRTUAL-KERNEL evidence; TCG timings
   are not native performance; no physical GPU, real scanout, seat/logind/lock,
   production DRM worker, Wayland client in the guest, or R2/R3.**

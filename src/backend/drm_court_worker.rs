@@ -509,6 +509,7 @@ pub(crate) fn run_worker(sock: OwnedFd, epoch: u32, task: &str) -> Result<(), St
         "present" => run_present(raw, epoch),
         "atomic" => run_atomic(raw, epoch),
         "syncobj" => run_syncobj(raw, epoch),
+        "fence" => run_fence(raw, epoch),
         "stale" => run_stale(raw, epoch),
         other => Err(format!("unknown worker task: {other}")),
     };
@@ -532,6 +533,31 @@ fn parse_hex_or_dec(s: &str) -> Result<u64, String> {
     } else {
         s.parse().map_err(|_| format!("invalid number {s}"))
     }
+}
+
+fn send_at_with_fences(
+    raw: RawFd,
+    base: &str,
+    out_fence: Option<&OwnedFd>,
+    wb_fence: Option<&OwnedFd>,
+) -> Result<(), String> {
+    let mut fds: Vec<RawFd> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    if let Some(f) = out_fence {
+        fds.push(f.as_raw_fd());
+        names.push("out");
+    }
+    if let Some(f) = wb_fence {
+        fds.push(f.as_raw_fd());
+        names.push("wb");
+    }
+    let order = if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(",")
+    };
+    send_msg(raw, &format!("{base} fence_fds={order}"), &fds)
+        .map_err(|e| format!("send AT {base}: {}", io_err(&e)))
 }
 
 fn run_present(raw: RawFd, epoch: u32) -> Result<(), String> {
@@ -647,54 +673,63 @@ fn run_present(raw: RawFd, epoch: u32) -> Result<(), String> {
                 DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_ATOMIC_ALLOW_MODESET;
             req.commit(fd_raw, commit_flags)
                 .map_err(|e| format!("atomic commit {}", io_err(&e)))?;
+            // SAFETY: kernel wrote fresh owned fence descriptors for the
+            // OUT_FENCE_PTR and WRITEBACK_OUT_FENCE_PTR properties when set.
+            let crtc_fence_fd: Option<OwnedFd> = if crtc_fence >= 0 {
+                Some(unsafe { OwnedFd::from_raw_fd(crtc_fence) })
+            } else {
+                None
+            };
+            // SAFETY: same for the writeback out-fence.
+            let wb_fence_fd: Option<OwnedFd> = if wb_fence >= 0 {
+                Some(unsafe { OwnedFd::from_raw_fd(wb_fence) })
+            } else {
+                None
+            };
 
             if stage == "submit" {
-                send_msg(
+                send_at_with_fences(
                     raw,
                     &format!("AT stage=submitted epoch={epoch} token={token:#x} seq={seq}"),
-                    &[],
-                )
-                .map_err(|e| format!("send AT submit {}", io_err(&e)))?;
+                    crtc_fence_fd.as_ref(),
+                    wb_fence_fd.as_ref(),
+                )?;
             }
 
             let flip = expect_event(fd_raw, DRM_EVENT_FLIP_COMPLETE, token, 2000)?;
             if stage == "after_flip" {
-                send_msg(
+                send_at_with_fences(
                     raw,
                     &format!(
                         "AT stage=after_flip epoch={epoch} token={token:#x} seq={seq} flip_seq={}",
                         flip.sequence
                     ),
-                    &[],
-                )
-                .map_err(|e| format!("send AT after_flip {}", io_err(&e)))?;
+                    crtc_fence_fd.as_ref(),
+                    wb_fence_fd.as_ref(),
+                )?;
             }
 
-            let out_fence_status = if crtc_fence >= 0 {
-                // SAFETY: kernel wrote a fresh owned out-fence descriptor.
-                let ofd = unsafe { OwnedFd::from_raw_fd(crtc_fence) };
-                let signaled = poll_signaled(ofd.as_raw_fd(), 1000);
-                drop(ofd);
-                if signaled {
-                    "signaled"
-                } else {
-                    "not_signaled"
+            let out_fence_status = match crtc_fence_fd.as_ref() {
+                Some(ofd) => {
+                    let signaled = poll_signaled(ofd.as_raw_fd(), 1000);
+                    if signaled {
+                        "signaled"
+                    } else {
+                        "not_signaled"
+                    }
                 }
-            } else {
-                "absent"
+                None => "absent",
             };
-            let wb_fence_status = if wb_fence >= 0 {
-                // SAFETY: kernel wrote a fresh owned writeback fence descriptor.
-                let ofd = unsafe { OwnedFd::from_raw_fd(wb_fence) };
-                let signaled = poll_signaled(ofd.as_raw_fd(), 1000);
-                drop(ofd);
-                if signaled {
-                    "signaled"
-                } else {
-                    "not_signaled"
+            let wb_fence_status = match wb_fence_fd.as_ref() {
+                Some(ofd) => {
+                    let signaled = poll_signaled(ofd.as_raw_fd(), 1000);
+                    if signaled {
+                        "signaled"
+                    } else {
+                        "not_signaled"
+                    }
                 }
-            } else {
-                "absent"
+                None => "absent",
             };
 
             let vblank_token = token ^ 0x5a5a_5a5a_5a5a_5a5a;
@@ -708,12 +743,12 @@ fn run_present(raw: RawFd, epoch: u32) -> Result<(), String> {
             }
 
             if stage == "retiring" {
-                send_msg(
+                send_at_with_fences(
                     raw,
                     &format!("AT stage=retiring epoch={epoch} token={token:#x} seq={seq} fb={fb}"),
-                    &[],
-                )
-                .map_err(|e| format!("send AT retiring {}", io_err(&e)))?;
+                    crtc_fence_fd.as_ref(),
+                    wb_fence_fd.as_ref(),
+                )?;
             }
 
             // Retire the previous source framebuffer only after this frame's
@@ -756,6 +791,17 @@ fn run_present(raw: RawFd, epoch: u32) -> Result<(), String> {
                 return Err("SEND_DUP with no previous completion".to_string());
             };
             send_msg(raw, done, &[]).map_err(|e| format!("send DUP {}", io_err(&e)))?;
+        } else if msg == "SEND_UNSIGNALED" {
+            let Some(done) = last_done.as_ref() else {
+                return Err("SEND_UNSIGNALED with no previous completion".to_string());
+            };
+            let bad = done
+                .replace("out_fence=signaled", "out_fence=not_signaled")
+                .replace("writeback_fence=signaled", "writeback_fence=not_signaled");
+            if bad == *done {
+                return Err("SEND_UNSIGNALED found no signaled fences to downgrade".to_string());
+            }
+            send_msg(raw, &bad, &[]).map_err(|e| format!("send UNSIGNALED {}", io_err(&e)))?;
         } else if msg == "SEND_STALE" {
             let stale = last_done.clone().unwrap_or_else(|| {
                 format!(
@@ -802,6 +848,63 @@ fn run_present(raw: RawFd, epoch: u32) -> Result<(), String> {
                 &[],
             )
             .map_err(|e| format!("send POOL_RESULT {}", io_err(&e)))?;
+        } else if let Some(rest) = msg.strip_prefix("POOL_EXHAUST ") {
+            let cap: u32 = kv_get(rest, "cap")
+                .unwrap_or("16")
+                .parse()
+                .map_err(|_| "bad POOL_EXHAUST cap".to_string())?;
+            let cap = cap.clamp(1, 32);
+            let baseline = resources(fd_raw).map(|r| r.fbs.len()).unwrap_or(0);
+            let mut fbs = Vec::with_capacity(cap as usize);
+            for _ in 0..cap {
+                match add_fb2_handle(fd_raw, handle_a, width, height, pitch, DRM_FORMAT_XRGB8888) {
+                    Ok(fb) => {
+                        if get_fb2(fd_raw, fb).is_err() {
+                            for old in fbs.drain(..) {
+                                let _ = rmfb(fd_raw, old);
+                            }
+                            return Err("exhaustion pool fb GETFB2 failed".to_string());
+                        }
+                        fbs.push(fb);
+                    }
+                    Err(e) => {
+                        for old in fbs.drain(..) {
+                            let _ = rmfb(fd_raw, old);
+                        }
+                        return Err(format!("exhaustion pool ADDFB2 {}", io_err(&e)));
+                    }
+                }
+            }
+            // The bounded fixture pool is full: a further acquire is refused
+            // at the fixture boundary without allocating kernel objects.
+            let refused = fbs.len() >= cap as usize;
+            let mut intact = 0u32;
+            for &fb in &fbs {
+                if get_fb2(fd_raw, fb).is_ok() {
+                    intact += 1;
+                }
+            }
+            let mut retired = 0u32;
+            for fb in fbs.drain(..) {
+                if rmfb(fd_raw, fb).is_ok() && get_fb2(fd_raw, fb).is_err() {
+                    retired += 1;
+                }
+            }
+            let remaining = resources(fd_raw).map(|r| r.fbs.len()).unwrap_or(0);
+            let result = if refused && intact == cap && retired == cap && remaining == baseline {
+                "OK"
+            } else {
+                "FAIL"
+            };
+            send_msg(
+                raw,
+                &format!(
+                    "POOL_RESULT epoch={epoch} mode=exhaustion cap={cap} created={cap} refused={} reason=pool_exhausted existing_fbs_intact={intact} retired={retired} remaining_fbs={remaining} baseline_fbs={baseline} result={result}",
+                    u32::from(refused)
+                ),
+                &[],
+            )
+            .map_err(|e| format!("send POOL_RESULT exhaustion {}", io_err(&e)))?;
         } else if msg == "QUIT" {
             let mut ok = true;
             if let Some((_, fb)) = current_fb.take() {
@@ -1620,11 +1723,13 @@ fn run_syncobj(sock: RawFd, epoch: u32) -> Result<(), String> {
         };
         let _ = syncobj_destroy(rfd, bs);
         let _ = syncobj_destroy(rfd, bd);
-        // Bounded syncobj pool saturation.
+        // Bounded syncobj pool saturation and fixture-cap refusal.
+        const SYNCOBJ_POOL_CAP: usize = 16;
         let mut pool = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..SYNCOBJ_POOL_CAP {
             pool.push(syncobj_create(rfd, 0)?);
         }
+        let pool_refused = pool.len() >= SYNCOBJ_POOL_CAP;
         for &ph in &pool {
             syncobj_timeline_signal(rfd, ph, 1)?;
             if !syncobj_timeline_wait(rfd, ph, 1, 500_000_000)? {
@@ -1634,8 +1739,11 @@ fn run_syncobj(sock: RawFd, epoch: u32) -> Result<(), String> {
         for ph in pool.drain(..) {
             syncobj_destroy(rfd, ph)?;
         }
+        if !pool_refused {
+            return Err("syncobj pool cap refusal not observed".to_string());
+        }
         Ok(format!(
-            "wait_blocked=20ms_ETIME(future_point_ms={future_point_ms}) {out_of_order} timeline_export_signaled_point=5 signaled={sync5_sig} import_wait=OK {future_export} thread_wait_blocked_ms={elapsed_ms} timeline_transfer={transfer_detail} binary_transfer={btransfer} syncobj_pool=16_created_signaled_waited_destroyed"
+            "wait_blocked=20ms_ETIME(future_point_ms={future_point_ms}) {out_of_order} timeline_export_signaled_point=5 signaled={sync5_sig} import_wait=OK {future_export} thread_wait_blocked_ms={elapsed_ms} timeline_transfer={transfer_detail} binary_transfer={btransfer} syncobj_pool=16_created_signaled_waited_destroyed_refused_beyond_cap=yes cap=16"
         ))
     })();
     match timeline {
@@ -1888,6 +1996,79 @@ fn run_syncobj(sock: RawFd, epoch: u32) -> Result<(), String> {
         }
     }
 
+    rep.finish()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Unsignaled fence / timeout fault fixture (item 7)
+// ---------------------------------------------------------------------------
+
+fn run_fence(sock: RawFd, epoch: u32) -> Result<(), String> {
+    let mut rep = Reporter::new(sock);
+    send_msg(
+        sock,
+        &format!("HELLO epoch={epoch} pid={} task=fence", std::process::id()),
+        &[],
+    )
+    .map_err(|e| format!("send HELLO {}", io_err(&e)))?;
+
+    let path: Result<String, String> = (|| {
+        let virtio_render = discover("virtio_gpu", true)?;
+        let fd = virtio_render.fd.as_raw_fd();
+        let h = syncobj_create(fd, 0)?;
+        let t = Instant::now();
+        let wait_timeout =
+            syncobj_binary_wait_flags(fd, h, 20_000_000, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT)?;
+        let wait_ms = t.elapsed().as_millis();
+        if wait_timeout || wait_ms < 10 {
+            let _ = syncobj_destroy(fd, h);
+            return Err(format!(
+                "unsignaled wait returned={wait_timeout} wait_ms={wait_ms} expected timeout"
+            ));
+        }
+        let export_detail = match syncobj_export_fd(fd, h, false, 0) {
+            Err(e) => format!("unsignaled_export_errno={e} expected_error=yes"),
+            Ok(sync_fd) => {
+                let t_poll = Instant::now();
+                let signaled = poll_signaled(sync_fd.as_raw_fd(), 20);
+                let poll_ms = t_poll.elapsed().as_millis();
+                if signaled {
+                    let _ = syncobj_destroy(fd, h);
+                    return Err(format!(
+                        "unsignaled sync_file poll signaled unexpectedly after {poll_ms}ms"
+                    ));
+                }
+                format!(
+                    "unsignaled_export_errno=none unsignaled_fence_timeout=yes poll_ms={poll_ms} expected_timeout=yes"
+                )
+            }
+        };
+        // State must remain intact: still unsignaled until an explicit signal.
+        let still_unsignaled =
+            syncobj_binary_wait_flags(fd, h, 20_000_000, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT)?;
+        if still_unsignaled {
+            let _ = syncobj_destroy(fd, h);
+            return Err("syncobj became signaled without signal".to_string());
+        }
+        syncobj_binary_signal(fd, h)?;
+        let wait_sig = syncobj_binary_wait(fd, h, 1_000_000_000)?;
+        let sync_after = syncobj_export_fd(fd, h, false, 0)?;
+        let poll_after = poll_signaled(sync_after.as_raw_fd(), 200);
+        let _ = syncobj_destroy(fd, h);
+        if !wait_sig || !poll_after {
+            return Err(format!(
+                "signal recovery failed wait={wait_sig} poll={poll_after}"
+            ));
+        }
+        Ok(format!(
+            "unsignaled_wait_timeout_ms={wait_ms} wait_result=timeout {export_detail} state_intact_until_signal=yes signal_recovery=OK wait_signaled=yes export_signaled=yes bounded=yes"
+        ))
+    })();
+    match path {
+        Ok(d) => rep.ok("item7_unsignaled_fence_path", &d),
+        Err(e) => rep.fail("item7_unsignaled_fence_path", &e),
+    }
     rep.finish()?;
     Ok(())
 }

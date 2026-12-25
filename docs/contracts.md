@@ -878,7 +878,7 @@ advertised as a supported session or recovery mode.
 - **`./lab/run drm-court` (offline execution):** container `--network=none`,
   repo read-only, guest artifacts read-only, no device mounts, no privileged
   mode, user 1000:1000, 4 GiB/2 CPUs/256 PIDs, timeout
-  `PIKES_DRM_COURT_TIMEOUT=300`. `lab/drm_court.sh` builds the current binary
+  `PIKES_DRM_COURT_TIMEOUT=360`. `lab/drm_court.sh` builds the current binary
   offline (`cargo build --locked --offline --features drm-court --bin pikes`),
   stages the binary and its `ldd` closure (observed `ld-linux-x86-64.so.2`,
   `libc.so.6`, `libgcc_s.so.1`) plus `court-config` (mode/seed/count/max_seconds)
@@ -890,7 +890,7 @@ advertised as a supported session or recovery mode.
   module list, mounts 9p read-only, copies the loader to `/lib64`, runs
   `/mnt/runtime/pikes drm-probe` (or the configured court) with
   `LD_LIBRARY_PATH=/mnt/runtime/lib`, then powers off. Bounds: guest timeout
-  `PIKES_GUEST_TIMEOUT=120` s, guest RAM `512M`, 2 vCPU; serial file cap
+  `PIKES_GUEST_TIMEOUT=300` s, guest RAM `512M`, 2 vCPU; serial file cap
   4 MiB (`guest_oversize=yes` fails the verdict); QEMU timeout `124`/killed
   `137` at the wall cap is a `FAIL`; the serial receipt is extracted as
   `PIKES-DRM*` lines and written to `receipt.txt`/`serial-receipt.txt`.
@@ -917,50 +917,89 @@ advertised as a supported session or recovery mode.
   `src/backend/drm_court_worker.rs` are gated under the non-default `drm-court`
   feature in `src/backend/mod.rs`; `pikes drm-court-run [--seed N --count N
   --max-seconds N]` and `pikes drm-court-worker --sock-fd FD --epoch N
-  [--task present|atomic|syncobj|stale]` are guest-internal modes. No authority/
-  worker default path, IPC message, snapshot or output format changes;
-  `tests/authority_boundary.rs` adds
+  [--task present|atomic|syncobj|fence|stale]` are guest-internal modes. No
+  authority/worker default path, IPC message, snapshot or output format
+  changes; `tests/authority_boundary.rs` adds
   `drm_court_modules_are_cfg_gated_and_only_under_backend` (6 boundary tests,
   still excluding DRM/EGL/GBM/renderer tokens from production core).
 - **Lab flags/defaults:** `./lab/run drm-court` accepts `--probe`, `--court`,
   `--mode both|probe|court` (default `both`), `--seed N` (default
   `PIKES_GUEST_COURT_SEED=20261225`), `--count N` (default `32`),
   `--max-seconds N` (default `60`); unknown flags, invalid modes or non-numeric
-  values fail; staged config enforces count `1..=256` and max_seconds
+  values fail; staged config enforces count `1..=4096` and max_seconds
   `1..=300`. `lab/drm_court.sh` passes flags into the guest via
   `/mnt/runtime/court-config` and records `court_mode`, `court_seed`,
-  `court_count`, `court_max_seconds` in `guest-metrics.txt`. Verdict logic
-  requires the selected probe and/or court result to be `PASS` and
-  `probe_exit=0`; timeout, harness failure, non-zero container/QEMU exit,
-  oversize serial or missing/FAIL result is `FAIL`.
+  `court_count`, `court_max_seconds` in `guest-metrics.txt`. Bounds remain
+  `PIKES_GUEST_TIMEOUT=300` s and `PIKES_DRM_COURT_TIMEOUT=360` s (default
+  32-recovery runs finish far below them). Verdict logic requires the selected
+  probe and/or court result to be `PASS` and `probe_exit=0`; timeout, harness
+  failure, non-zero container/QEMU exit, oversize serial or missing/FAIL result
+  is `FAIL`.
 - **Process and IPC model:** the coordinator process (`drm-court-run`) never
   opens a DRM node or holds DRM master (asserted `coordinator_drm_fds=OK none`).
   DRM fd/master are owned by replaceable child worker processes (`pikes
-  drm-court-worker`, tasks `present`, `atomic`, `syncobj`, `stale`) spawned by
-  the coordinator and killed at seeded boundaries. IPC is bounded
+  drm-court-worker`, tasks `present`, `atomic`, `syncobj`, `fence`, `stale`)
+  spawned by the coordinator and killed at seeded boundaries. IPC is bounded
   `SOCK_SEQPACKET` + `SCM_RIGHTS`: `MSG_MAX=4096` bytes and `MAX_FDS=8` per
   message; empty messages, newlines, oversized messages or excess descriptors
   are rejected. Coordinator-owned `udmabuf`/`dma_heap/system` fixtures cross to
   the worker via `SCM_RIGHTS`; worker-owned fds close on kill while the
   coordinator's dma-buf survives; worker tasks report `HELLO` with pid/epoch/
-  driver/fd count/geometry and bounded `REPORT`/completion messages.
+  driver/fd count/geometry and bounded `REPORT`/completion messages. For
+  kill-during-B stages the present worker forwards its CRTC out-fence and
+  writeback out-fence descriptors to the coordinator with the `AT` message
+  (`fence_fds=out,wb`, `SCM_RIGHTS`) so the coordinator can poll them after the
+  owner dies.
 - **Evidence-gated retirement and quarantine:** a worker framebuffer is retired
   only after flip event + vblank + out-fence evidence; `RMFB` is allowed while a
   commit is pending, but reusing a retired FB is rejected (`MODE_ATOMIC
   flags=0x500 errno=22(EINVAL)`, `GETFB2` ENOENT). The coordinator ledger
-  releases a use only on evidence (`release_by_evidence=96`, `release_stale=0`)
-  and quarantines in-flight uses at kill boundaries into a bounded
-  `QUARANTINE_CAP_BUFFERS=32` cap (39,321,600 B for 640×480 XRGB8888). Quarantined
-  buffers are never reused (`reused_quarantined=0`) and drop only at teardown
-  (`active_reuse=zero`); when a boundary would exceed the cap (kill-during-B)
-  it is deferred (`deferred_quarantine_boundaries=3`), not forced.
-- **Protocol validation:** stale epochs (e.g. old epoch 7000 vs current 11, and
-  old epochs on handoff cycles) and old-worker stale completions are classified
-  stale without changing ledger/resource state; duplicate completions are
-  rejected 32×; malformed messages and unexpected descriptors are rejected
-  (`descriptor_rejected_and_closed=yes`, coordinator fd 11→11). The court also
-  reports any `FAIL` key or invariant breach (stale release, quarantined reuse,
-  quarantine over cap) as a non-zero verdict.
+  releases a use only on evidence (`release_by_evidence=96` in the default
+  32-recovery run; `1500` in the 500-recovery campaign), never on a fence
+  timeout (`release_stale=0`). In-flight uses at a kill boundary are
+  quarantined into a bounded `QUARANTINE_CAP_BUFFERS=32` cap (39,321,600 B for
+  640×480 XRGB8888); quarantined buffers are never reused
+  (`reused_quarantined=0`) and are never returned to service.
+- **Dead-epoch reclamation rule:** buffers from a dead epoch become
+  reclaimable when (a) the worker was conclusively reaped by `waitpid`
+  (`SIGKILL`) and (b) a replacement worker acquired DRM master (`SET_MASTER`
+  success proves the dead worker's DRM fd/master references are closed). The
+  coordinator then polls the dead use's forwarded out-fence and writeback
+  out-fence with a bounded 500 ms wait. If both fences are present and
+  signaled, the entry is reclaimed by `ReclaimByFenceEvidence`; otherwise owner
+  death makes further proof-of-use impossible and the entry is reclaimed by
+  `ReclaimByOwnerDeathNoReuse`. Both decisions drop the coordinator's mapping
+  and fd only: the kernel's own dma-buf reference keeps any pending use alive,
+  and reclaimed storage is never overwritten or reused. Reclamation happens
+  only after reap + master reacquisition; otherwise the entry stays pending and
+  the old cap-deferral fallback applies (never forced). Each entry is removed
+  and dropped once; the receipt asserts
+  `quarantine_reclaimed_by_fence + quarantine_reclaimed_by_owner_death +
+  quarantine_pending_buffers == quarantine_ops`, `quarantine_refused=0` in the
+  main loop and `deferred_quarantine_boundaries=0` (a non-zero count fails
+  `item9_quarantine_deferral`). A separate deterministic saturation fixture
+  fills the 32-buffer/39,321,600 B cap, verifies a 33rd entry is refused
+  (`refused_count=1`, `over_cap=0`), verifies all 32 pixel patterns, exercises
+  rejected reuse and reclaims all 32.
+- **Protocol and fault validation:** stale epochs (e.g. old epoch 7000 vs
+  current, dead-epoch completion after reclamation, and old epochs on handoff
+  cycles) and old-worker stale completions are classified stale without
+  changing ledger/resource state; duplicate completions are rejected each
+  cycle (and explicitly after quarantine reclamation); malformed messages and
+  unexpected descriptors are rejected (`descriptor_rejected_and_closed=yes`).
+  The `fence` task exercises bounded unsignaled `SYNCOBJ_WAIT` timeout
+  (20 ms), unsignaled syncobj export expected `EINVAL` with state intact until
+  explicit signal, and signal recovery; the coordinator rejects a completion
+  whose fences are `not_signaled` (`expected_error=fence_not_signaled`,
+  ledger unchanged) and tests a bounded 20 ms fence-wait timeout path.
+  Resource-exhaustion fixtures cover coordinator dma-buf pool cap 16 (all 16
+  outstanding, 17th refused without allocation, saturated oracle intact,
+  release/reacquire exact), worker FB pool cap 16 (`refused=1
+  reason=pool_exhausted`, existing FBs intact, retired to baseline) and
+  syncobj pool cap 16 (refused beyond cap, all destroyed). The court reports
+  any `FAIL` key or invariant breach (stale release, quarantined reuse,
+  quarantine over cap/refusal, deferral, accounting mismatch, frame
+  accounting mismatch) as a non-zero verdict.
 - **Nine items (synthetic virtual-kernel evidence):**
   1. VKMS atomic modesetting: driver discovery (`card0=vkms`, master) and
      modeset plan `connector=53 crtc=45 plane=35 mode=640x480`; `TEST_ONLY`
@@ -971,41 +1010,65 @@ advertised as a supported session or recovery mode.
   3. Pending flip/out-fence/master close: out-fence signaled and ordered after
      event; second nonblock commit `EBUSY` (flags=0x601); stale token rejected
      and duplicate event absent; legacy page-flip OK; master-close pending-flip
-     close 32 ms in `drm-court-1798206652` (19–35 ms across dev receipts),
+     close 23 ms in `drm-court-1798207958` (19–35 ms across dev receipts),
      old pending event unobservable after close, reopen master and commit OK.
-  4. Worker ownership: coordinator master=no/no DRM fds; 33 worker spawns/32
-     replacements; all masters reacquired; 8 live-old-worker handoffs reaped.
+  4. Worker ownership: coordinator master=no/no DRM fds; default 33 worker
+     spawns/32 replacements and 6 live-old-worker handoff cycles reaped;
+     sustained 501 spawns/500 replacements and 100 handoffs reaped; all masters
+     reacquired.
   5. DMA-BUF lifetime with independent oracle: coordinator-created
      `udmabuf` + `dma_heap_system` sources and writeback target passed via
      `SCM_RIGHTS`; PRIME import to VKMS framebuffer and scanout; writeback
-     full-frame XRGB8888 oracle exactly matches source; 32 reimports; overwrite
-     after proven release verified exact (frame 14700); quarantine never
-     reused; worker fds closed on kill; coordinator dma-buf survives;
-     `virtio_gpu_prime_import=ENODEV` reported as a qualification gap.
+     full-frame XRGB8888 oracle exactly matches source; 32 reimports in the
+     default run (500 in the campaign); overwrite after proven release verified
+     exact (frame 14700); quarantine never reused; worker fds closed on kill;
+     coordinator dma-buf survives; `virtio_gpu_prime_import=ENODEV` reported as
+     a qualification gap.
   6. Syncobj and explicit sync: virtio-gpu binary + timeline syncobj
-     (create/signal/query/wait/export/import/transfer, all listed above) and
-     cross-device out-fence→syncobj handoff; VKMS `IN_FENCE` acquire-before-
-     sample against an unsignaled pending out-fence
-     (`pre_signal_flip_event=none`, `fence_acquisitions=1`, fence signals after
-     acquire, post-signal `FLIP_COMPLETE`); exact capability gaps (VKMS
-     syncobj `EOPNOTSUPP`, future timeline-point export `EINVAL`, vgem absent)
-     are reported `UNSUPPORTED`, not hidden.
-  7. Validation: stale epoch, bounded/oversized message (4096 B), unexpected
-     descriptor, duplicate and malformed completions rejected with unchanged
-     state; `release_by_evidence=96 release_stale=0 reused_quarantined=0`.
-  8. Recovery: seeded cycles across boundaries idle/submit/after_flip/retiring/
-     handoff; restored frame A verified exact by writeback oracle plus flip/
-     vblank/sequence/out-fence evidence, then distinct frame B verified exact
-     over the same coordinator/worker epoch; 32 recoveries / 96 verified frames
-     in `drm-court-1798206652`; oracle `exact_RGB_XRGB8888`;
-     `separate_metrics=guest_synthetic_fixture_not_authority` (this is a
-     coordinator fixture, not a Wayland client or authority; `not-R3`).
-  9. Stress/resource bounds: seed `20261225`, 32 requested/completed, wall
-     13,914 ms; 16-entry pools each for dmabuf/framebuffer/syncobj saturated/
-     reclaimed; deadline/max-seconds respected; coordinator post-warmup FD
-     growth 30 (bound 48), RSS growth 92 KiB (bound 131,072 KiB); worker FD max
-     8, RSS max 2,992 KiB; 32 quarantined buffers at cap = 39,321,600 B dropped
-     at teardown with zero active reuse.
+     (create/signal/query/wait/export/import/transfer with 16-entry pool cap
+     refusal, all listed above) and cross-device out-fence→syncobj handoff;
+     VKMS `IN_FENCE` acquire-before-sample against an unsignaled pending
+     out-fence (`pre_signal_flip_event=none`, fence signals after acquire,
+     post-signal `FLIP_COMPLETE`); exact capability gaps (VKMS syncobj
+     `EOPNOTSUPP`, future timeline-point export `EINVAL`, vgem absent) are
+     reported `UNSUPPORTED`, not hidden.
+  7. Validation and faults: stale epoch, bounded/oversized message (4096 B),
+     unexpected descriptor, duplicate and malformed completions rejected with
+     unchanged state; post-reclamation stale-epoch and duplicate completions
+     rejected; unsignaled-fence wait timeout/export error/signal recovery,
+     coordinator unsignaled-fence rejection, bounded fence-wait timeout,
+     pool exhaustion (dmabuf/FB/syncobj) and quarantine saturation (32-buffer
+     cap, 33rd refused, reuse rejected, reclaimed) all verified; default
+     `release_by_evidence=96 release_stale=0 reused_quarantined=0`; campaign
+     `release_by_evidence=1500 release_stale=0 reused_quarantined=0`.
+  8. Recovery and sustained campaign: seeded cycles across boundaries
+     idle/submit/after_flip/retiring/handoff; restored frame A verified exact
+     by writeback oracle plus flip/vblank/sequence/out-fence evidence, then
+     distinct frame B verified exact over the same coordinator/worker epoch.
+     Default `drm-court-1798207958`: 32 recoveries / 96 verified frames
+     (boundaries idle=7, submit=7, after_flip=6, retiring=6, handoff=6) wall
+     16,991 ms. Sustained `drm-court-1798207983` (`--court --count 500
+     --max-seconds 280`, one long-lived coordinator): 500 recoveries / 1500
+     verified frames (A=500, restored A=500, B=500; boundaries 100 each),
+     oracle `exact_RGB_XRGB8888`, `client_connections=not_applicable_fixture`,
+     `unexpected_reconnections=0`, `duplicate_rejected=500`,
+     `stale_rejected=102`, wall 194,356 ms;
+     `separate_metrics=guest_synthetic_fixture_not_authority` (coordinator
+     fixture, not a Wayland client or authority; `not-R3`).
+  9. Stress/resource bounds: seed `20261225`; default 32 requested/completed,
+     court wall 16,991 ms (guest 21 s, container 23 s, serial 50,185 B, peak
+     428,367,872 B, `oom_kill=0`, pids peak 29); 16-entry pools each for
+     dmabuf/FB/syncobj saturated/refused-beyond-cap/reclaimed; quarantine
+     `quarantine_ops=38`, peak 2 buffers/2,457,600 B, `reclaimed_by_fence=38`,
+     pending 0, deferred 0; coordinator post-warmup FD growth 0 (bound 48),
+     RSS growth 136 KiB (bound 131,072 KiB); worker FD max 8, RSS max 3,132
+     KiB. Sustained: 500/500, court wall 194,356 ms (guest 197 s, container
+     198 s, serial 442,131 B, peak 374,378,496 B, `oom_kill=0`, pids peak 9);
+     `quarantine_ops=600`, peak 2 buffers/2,457,600 B,
+     `reclaimed_by_fence=600`, pending 0, deferred 0; post-warmup FD growth 0,
+     RSS growth 188 KiB; worker FD max 8, RSS max 3,044 KiB; latency
+     distributions (TCG) in `item8_latency_stats`. Bounds: count 1..=4096,
+     max_seconds 1..=300, guest timeout 300 s, container timeout 360 s.
 - **Capability split (synthetic):** VKMS card0: atomic, page-flip, vblank,
   sequence, in/out fence, writeback exact (AR24,XR24,AB24,XR48,AR48,RG16),
   PRIME import/export of udmabuf and `dma_heap/system`; gaps: syncobj
@@ -1015,20 +1078,31 @@ advertised as a supported session or recovery mode.
   no CRC. Cross-driver `virtio_gpu→vkms` PRIME OK, `vkms→virtio_gpu` `ENODEV`;
   `dma_heap` only `system`; vgem absent; future timeline-point `HANDLE_TO_FD`
   `EINVAL` (alternative pending-out-fence path verified).
-- **Test counts (final verification for `c18a0aa`/`846f1fe`):** default
+- **Test counts (final verification for this drm-court increment):** default
   `./lab/run test` PASS **80 passed + 1 ignored** = 36 lib + 6
-  `authority_boundary` + 8 bench + 1 faults + 8 hostile + 21 integration;
-  `faults_extended` stays ignored and separately invoked. `./lab/run faults`
-  PASS 101/101 copy+arena; `./lab/run bench` PASS 8/8; `./lab/run seam` PASS 1
-  probe + 6 boundary; `./lab/run gl-seam` PASS 5/5; `./lab/run drm-court` PASS
-  (`drm-court-1798206652`, `drm-court-1798205229`, `drm-court-1798206467`). The
-  100k extended court was `NOT RUN` in this batch (prior `d56f290` re-run
-  unchanged).
+  `authority_boundary` + 8 bench + 1 faults + 8 hostile + 21 integration
+  (`test-1798208193`); `faults_extended` stays ignored and separately invoked.
+  Feature lib tests `./lab/run shell -- cargo test --locked --offline
+  --features drm-court --lib` PASS **39 passed** (36 + 3 new reclamation/ledger
+  tests, `shell-1798207954`). `./lab/run faults` PASS 101/101 copy+arena
+  (`faults-1798208224`); `./lab/run seam` PASS 1 probe + 6 boundary
+  (`seam-1798208231`); `./lab/run gl-seam` PASS 5/5 (`gl-seam-1798208231`);
+  focused `cargo test --test authority_boundary` PASS 6/6
+  (`shell-1798208191`); `./lab/run drm-court` PASS default
+  (`drm-court-1798207958`) and sustained 500 (`drm-court-1798207983`).
+  `./lab/run bench` and the 100k extended court were `NOT RUN` in this batch
+  (feature-gated court only; prior bench/`d56f290` unchanged).
 - **Honest limits:** all court results are **SYNTHETIC VIRTUAL-KERNEL** evidence
   from VKMS and virtio-gpu in QEMU TCG. There is no physical GPU, real scanout,
   seat/logind/libseat, lock, production DRM worker, Wayland client in the guest,
   or R2/R3 claim. VKMS lacks syncobj and CRC; virtio-gpu cannot PRIME-import
-  udmabuf/dma_heap; no vgem; future timeline-point export returns EINVAL;
-  kill-during-B can defer at the 32-buffer quarantine cap; TCG timings are not
-  native performance. The guest lab exists only to qualify kernel-facing DRM
-  semantics inside the bounded Docker lab and never touches the host.
+  udmabuf/dma_heap; no vgem; future timeline-point export returns EINVAL. Dead-
+  epoch reclamation uses fence evidence when both forwarded fences signal; the
+  owner-death-no-reuse fallback (drop-only, never reuse) was not exercised in
+  these runs (`reclaimed_by_owner_death=0`); the old cap-deferral path remains
+  only as a fallback if reap/master reacquisition fails and is asserted zero.
+  The sustained campaign is one seed/count (`500`, single coordinator) under
+  TCG; the count bound 4096 is not exercised, and the 4 MiB serial cap bounds
+  per-cycle receipt volume. TCG timings are not native performance. The guest
+  lab exists only to qualify kernel-facing DRM semantics inside the bounded
+  Docker lab and never touches the host.

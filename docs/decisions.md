@@ -1561,3 +1561,112 @@ integration or model is implemented.
   changes the observed behaviors; or real production DRM worker/seat/lock work
   begins (requires separate ownership/handoff evidence and cannot reuse this
   synthetic court as R2/R3).
+
+## D30 — Dead-epoch quarantine reclamation on reap + evidence, exhaustion/fault coverage and sustained seeded campaign (drm-court)
+
+- **Decision (builds on D29):**
+  1. **Reclamation-on-reap-plus-evidence replaces unconditional cap deferral.**
+     The present worker forwards its CRTC out-fence and writeback out-fence fds
+     to the coordinator with `AT` stage messages (`SCM_RIGHTS`). A dead-epoch
+     quarantined buffer (kill-during-B old `src_b`/writeback) becomes
+     reclaimable only after (a) the worker was killed and conclusively reaped
+     (`waitpid` SIGKILL) and (b) a replacement worker acquired DRM master
+     (`SET_MASTER` success proves the old DRM fd/master references closed).
+     The coordinator polls both forwarded fences with a 500 ms bound. Both
+     present and signaled => `ReclaimByFenceEvidence`; any pending/absent fence
+     => owner death makes proof-of-use impossible =>
+     `ReclaimByOwnerDeathNoReuse`. Both decisions drop only the coordinator's
+     mapping and fd (the kernel dma-buf reference keeps any pending use alive;
+     reclaimed storage is never rewritten or reused; each entry is removed and
+     dropped once). Entries stay pending if reap/master reacquisition is not
+     established. Receipt asserts `deferred_quarantine_boundaries=0`,
+     main-loop `quarantine_refused=0`, and `reclaimed_by_fence +
+     reclaimed_by_owner_death + pending == quarantine_ops`. Evidence gating is
+     unchanged (`release_stale=0`, `reused_quarantined=0`; releases still need
+     flip+vblank+signaled fences).
+  2. **Bounded sustained campaign without a new flag mode.** Extend
+     `--count`/staged-config bound from `1..=256` to `1..=4096` (existing flags
+     and defaults seed `20261225`, count 32, max-seconds 60 unchanged); raise
+     harness caps to `PIKES_GUEST_TIMEOUT=300` s and
+     `PIKES_DRM_COURT_TIMEOUT=360` s so a ~500–1000 recovery campaign fits the
+     bounded guest/container cap. One long-lived coordinator runs the whole
+     campaign (workers replaced per cycle).
+  3. **Deterministic exhaustion/fault coverage (guest).** Coordinator dma-buf
+     pool cap 16 (all outstanding, 17th refused without allocation, saturated
+     oracle intact, release/reacquire exact), worker FB pool cap 16
+     (`refused=1 reason=pool_exhausted`, existing FBs intact, retired to
+     baseline), syncobj pool cap 16 (refused beyond cap), quarantine saturation
+     fixture (32 buffers / 39,321,600 B, 33rd refused, over_cap=0, all patterns
+     intact, reuse rejected, all reclaimed), bounded 20 ms fence-wait timeout,
+     worker `fence` task for unsignaled syncobj wait timeout and unsignaled
+     export `EINVAL` with state intact until signal, coordinator rejection of
+     `not_signaled` completions, and post-reclamation stale-epoch/duplicate
+     completion rejection. Three feature-gated lib tests cover the pure
+     reclamation decision and ledger quarantine/stale/duplicate behavior.
+  4. **Results (`drm-court-1798207958` default; `drm-court-1798207983`
+     sustained, all synthetic virtual-kernel/TGC).** Default 32 recoveries / 96
+     verified frames, boundaries idle7/submit7/after_flip6/retiring6/handoff6,
+     court wall 16,991 ms, guest 21 s/container 23 s, serial 50,185 B, peak
+     428,367,872 B, `oom_kill=0`; `release_by_evidence=96`, `release_stale=0`,
+     `reused_quarantined=0`, `quarantine_ops=38`, peak 2 buffers/2,457,600 B,
+     `reclaimed_by_fence=38`, pending 0, deferred 0; FD growth 0 (bound 48),
+     RSS growth 136 KiB (bound 131,072 KiB); worker FD max 8, RSS max 3,132
+     KiB. Sustained `--court --seed 20261225 --count 500 --max-seconds 280`:
+     500/500 recoveries, 1500 verified frames (A=500, restored A=500, B=500;
+     boundaries 100 each), oracle exact, `duplicate_rejected=500`,
+     `stale_rejected=102`, `release_by_evidence=1500`, `release_stale=0`,
+     `reused_quarantined=0`, `quarantine_ops=600`, peak 2 buffers/2,457,600 B,
+     `reclaimed_by_fence=600`, pending 0, deferred 0; FD growth 0, RSS growth
+     188 KiB (worker FD max 8, RSS max 3,044 KiB); court wall 194,356 ms, guest
+     197 s, container 198 s, serial 442,131 B, peak 374,378,496 B,
+     `oom_kill=0`, pids peak 9. Variance checked across new receipts: default
+     wall 16,756 vs 16,991 ms, RSS 132 vs 136 KiB, FD growth 0 both; sustained
+     wall 190,453 vs 194,356 ms, detect avg 20.06 vs 19.70 ms, RSS 216 vs 188
+     KiB, FD growth 0 both. Detailed distributions and fault receipts are in
+     `docs/evidence.md`.
+  5. **Honest limits.** All results are **SYNTHETIC VIRTUAL-KERNEL** evidence
+     (VKMS + virtio-gpu inside QEMU TCG); no physical GPU, real scanout,
+     seat/logind/libseat, lock, production DRM worker, Wayland client in the
+     guest, or R2/R3. Observed runs used fence evidence for every reclamation
+     (`reclaimed_by_owner_death=0`); the drop-only owner-death fallback and the
+     cap-deferral fallback remain bounded code paths. The sustained campaign is
+     one seed/count under TCG; count bound 4096 is not exercised and the 4 MiB
+     serial cap bounds per-cycle receipt volume. TCG timings are not native
+     performance. No production authority/worker/core path changed.
+- **Alternatives:** keep unconditional cap deferral for kill-during-B
+  (rejected: bounded liveness gap; reviewer-approved increment); reuse a
+  quarantined buffer after reap or owner death (rejected: no reuse regardless
+  of evidence; `reused_quarantined=0`); reclaim before reap + DRM master
+  reacquisition (rejected: old fd/master could still hold kernel references);
+  require signaled fences for every reclamation (rejected: owner may die before
+  forwarding/acquiring a fence; fallback drops without reuse); refuse/force
+  over cap without accounting (rejected: bounded refused fixture and accounting
+  assert); add a new `--sustained`/shard mode or daemon (rejected: smallest
+  change is extending existing `--count` bound); mock syncobj/out-fence in
+  userspace (rejected: would not qualify kernel semantics).
+- **Risk:** the owner-death-no-reuse fallback drops coordinator references
+  while a pending kernel use may still exist; safe because dropped storage is
+  never rewritten/reused and the kernel dma-buf refcount preserves it, but
+  post-drop pixel contents are not observed (not needed since never reused);
+  virtual-driver behavior and TCG timing jitter; single sustained seed/count;
+  serial cap limits maximum per-cycle receipt volume; feature-gated only.
+- **Acceptance (all inside the bounded lab):** `./lab/run drm-court` PASS
+  (`drm-court-1798207958`); sustained `./lab/run drm-court --court --seed
+  20261225 --count 500 --max-seconds 280` PASS (`drm-court-1798207983`);
+  `fmt-fix`/`fmt` PASS (`fmt-fix-1798208190`, `fmt-1798208190`); default
+  `clippy` PASS (`clippy-1798208190`); feature
+  `clippy --all-targets --features drm-court -- -D warnings` PASS
+  (`shell-1798208190`); feature lib tests PASS 39 (`shell-1798207954`);
+  authority-boundary focused PASS 6/6 (`shell-1798208191`); default `test`
+  PASS **80 passed + 1 ignored** (`test-1798208193`); `faults` PASS 101/101
+  (`faults-1798208224`); `seam` PASS 1 probe + 6 boundary
+  (`seam-1798208231`); `gl-seam` PASS 5/5 (`gl-seam-1798208231`); `doctor`
+  PASS (`doctor-1798207351`). `bench` and the 100k extended court were
+  `NOT RUN` in this batch.
+- **Reverse if:** any buffer is ever observed reused after reclamation or the
+  quarantine accounting/deferral assertion fails (keep a minimal reproducer,
+  block promotion); a physical GPU/DRM/seat environment is authorized (new
+  decision; execute `docs/m2-hardware-plan.md`; keep VKMS/virtio-gpu
+  synthetic); a pinned kernel/QEMU 11.1.4/guest update changes observed
+  behavior; or real production DRM worker/seat/lock work begins (cannot reuse
+  this synthetic court as R2/R3).

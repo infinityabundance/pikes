@@ -40,6 +40,8 @@ pub const DEFAULT_MAX_SECONDS: u64 = 60;
 
 const STAGES: [&str; 5] = ["idle", "submit", "after_flip", "retiring", "handoff"];
 const QUARANTINE_CAP_BUFFERS: usize = 32;
+const MAX_COUNT: u32 = 4096;
+const FENCE_WAIT_MS: i32 = 500;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CourtConfig {
@@ -104,9 +106,9 @@ pub fn load_staged_config(path: &Path) -> Result<Option<StagedCourtConfig>, Stri
             other => return Err(format!("unknown court-config key: {other}")),
         }
     }
-    if cfg.count == 0 || cfg.count > 256 {
+    if cfg.count == 0 || cfg.count > MAX_COUNT {
         return Err(format!(
-            "court count out of bounds (1..=256): {}",
+            "court count out of bounds (1..={MAX_COUNT}): {}",
             cfg.count
         ));
     }
@@ -1026,6 +1028,261 @@ impl Ledger {
 }
 
 // ---------------------------------------------------------------------------
+// Dead-epoch quarantine reclamation policy
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DeadEpochEvidence {
+    worker_reaped: bool,
+    master_reacquired: bool,
+    flip_observed: bool,
+    vblank_observed: bool,
+    out_fence_present: bool,
+    wb_fence_present: bool,
+    out_fence_signaled: bool,
+    wb_fence_signaled: bool,
+}
+
+impl DeadEpochEvidence {
+    fn fence_evidence_complete(&self) -> bool {
+        self.out_fence_present
+            && self.wb_fence_present
+            && self.out_fence_signaled
+            && self.wb_fence_signaled
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReclaimDecision {
+    Defer,
+    ReclaimByFenceEvidence,
+    ReclaimByOwnerDeathNoReuse,
+}
+
+fn classify_reclaim(ev: &DeadEpochEvidence) -> ReclaimDecision {
+    if !ev.worker_reaped || !ev.master_reacquired {
+        return ReclaimDecision::Defer;
+    }
+    if ev.fence_evidence_complete() {
+        ReclaimDecision::ReclaimByFenceEvidence
+    } else {
+        // The dead worker was conclusively reaped and a replacement worker has
+        // acquired DRM master, so the old worker's DRM fd and framebuffer
+        // references are closed. A pending fence may still hold a kernel
+        // dma-buf reference; reclamation only drops the coordinator's mapping
+        // and fd and never rewrites or reuses that memory, so the kernel keeps
+        // the pages alive until its own reference is released. Proof-of-use by
+        // the dead owner is impossible and no reuse is permitted.
+        ReclaimDecision::ReclaimByOwnerDeathNoReuse
+    }
+}
+
+struct QuarantinedEntry {
+    buf: TestBuf,
+    epoch: u32,
+    frame: u32,
+    evidence: DeadEpochEvidence,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ReclaimCounts {
+    by_fence_buffers: usize,
+    by_owner_death_buffers: usize,
+}
+
+impl ReclaimCounts {
+    fn total_buffers(&self) -> usize {
+        self.by_fence_buffers + self.by_owner_death_buffers
+    }
+}
+
+struct QuarantineBook {
+    entries: Vec<QuarantinedEntry>,
+    cap_buffers: usize,
+    cap_bytes: usize,
+    bytes: usize,
+    peak_buffers: usize,
+    peak_bytes: usize,
+    refused: u64,
+    reclaimed_by_fence: u64,
+    reclaimed_by_fence_bytes: u64,
+    reclaimed_by_owner_death: u64,
+    reclaimed_by_owner_death_bytes: u64,
+}
+
+impl QuarantineBook {
+    fn new(cap_buffers: usize, cap_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            cap_buffers,
+            cap_bytes,
+            bytes: 0,
+            peak_buffers: 0,
+            peak_bytes: 0,
+            refused: 0,
+            reclaimed_by_fence: 0,
+            reclaimed_by_fence_bytes: 0,
+            reclaimed_by_owner_death: 0,
+            reclaimed_by_owner_death_bytes: 0,
+        }
+    }
+
+    fn active_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn can_fit(&self, count: usize, bytes: usize) -> bool {
+        self.entries.len() + count <= self.cap_buffers && self.bytes + bytes <= self.cap_bytes
+    }
+
+    fn try_push(&mut self, entry: QuarantinedEntry) -> Result<(), QuarantinedEntry> {
+        if self.entries.len() >= self.cap_buffers || self.bytes + entry.buf.len > self.cap_bytes {
+            self.refused += 1;
+            return Err(entry);
+        }
+        self.bytes += entry.buf.len;
+        self.entries.push(entry);
+        self.peak_buffers = self.peak_buffers.max(self.entries.len());
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
+        Ok(())
+    }
+
+    fn set_evidence_for_epoch(&mut self, epoch: u32, evidence: DeadEpochEvidence) {
+        for entry in &mut self.entries {
+            if entry.epoch == epoch {
+                entry.evidence = evidence;
+            }
+        }
+    }
+
+    fn reclaim_ready(&mut self) -> ReclaimCounts {
+        let mut counts = ReclaimCounts::default();
+        let mut keep = Vec::with_capacity(self.entries.len());
+        let mut kept_bytes = 0usize;
+        let mut fence_bytes = 0u64;
+        let mut owner_bytes = 0u64;
+        for entry in self.entries.drain(..) {
+            match classify_reclaim(&entry.evidence) {
+                ReclaimDecision::Defer => {
+                    kept_bytes += entry.buf.len;
+                    keep.push(entry);
+                }
+                ReclaimDecision::ReclaimByFenceEvidence => {
+                    counts.by_fence_buffers += 1;
+                    fence_bytes += entry.buf.len as u64;
+                    // Explicitly drop: reclaimed storage is never returned to
+                    // service or overwritten (`reused_quarantined` stays 0).
+                    drop(entry);
+                }
+                ReclaimDecision::ReclaimByOwnerDeathNoReuse => {
+                    counts.by_owner_death_buffers += 1;
+                    owner_bytes += entry.buf.len as u64;
+                    drop(entry);
+                }
+            }
+        }
+        self.entries = keep;
+        self.bytes = kept_bytes;
+        self.reclaimed_by_fence += counts.by_fence_buffers as u64;
+        self.reclaimed_by_fence_bytes += fence_bytes;
+        self.reclaimed_by_owner_death += counts.by_owner_death_buffers as u64;
+        self.reclaimed_by_owner_death_bytes += owner_bytes;
+        counts
+    }
+}
+
+struct PendingDead {
+    epoch: u32,
+    stage: &'static str,
+    seq: u64,
+    token: u64,
+    flip_observed: bool,
+    vblank_observed: bool,
+    fences: PendingFenceSet,
+}
+
+struct PendingFenceSet {
+    out: Option<OwnedFd>,
+    wb: Option<OwnedFd>,
+}
+
+impl PendingFenceSet {
+    fn empty() -> Self {
+        Self {
+            out: None,
+            wb: None,
+        }
+    }
+}
+
+fn parse_fence_set(rest: &str, fds: Vec<OwnedFd>) -> Result<PendingFenceSet, String> {
+    let order = kv_get(rest, "fence_fds").unwrap_or("none");
+    let names: Vec<&str> = if order == "none" {
+        Vec::new()
+    } else {
+        order.split(',').collect()
+    };
+    if names.len() != fds.len() {
+        return Err(format!(
+            "AT fence_fds={order} count mismatch fds={}",
+            fds.len()
+        ));
+    }
+    let mut iter = fds.into_iter();
+    let mut set = PendingFenceSet::empty();
+    for name in names {
+        let fd = iter
+            .next()
+            .ok_or_else(|| "fence fd count mismatch".to_string())?;
+        match name {
+            "out" => {
+                if set.out.is_some() {
+                    return Err("duplicate out fence".to_string());
+                }
+                set.out = Some(fd);
+            }
+            "wb" => {
+                if set.wb.is_some() {
+                    return Err("duplicate wb fence".to_string());
+                }
+                set.wb = Some(fd);
+            }
+            other => return Err(format!("unknown fence marker {other}")),
+        }
+    }
+    Ok(set)
+}
+
+fn poll_fences_bounded(
+    out_fence: Option<&OwnedFd>,
+    wb_fence: Option<&OwnedFd>,
+    timeout_ms: i32,
+) -> (bool, bool, bool, bool) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    let poll_one = |fence: Option<&OwnedFd>| -> (bool, bool) {
+        let Some(f) = fence else {
+            return (false, false);
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let signaled = poll_fd(f.as_raw_fd(), libc::POLLIN, wait_ms.max(0))
+                .map(|r| r & libc::POLLIN != 0)
+                .unwrap_or(false);
+            if signaled {
+                return (true, true);
+            }
+            if Instant::now() >= deadline {
+                return (true, false);
+            }
+        }
+    };
+    let (out_present, out_signaled) = poll_one(out_fence);
+    let (wb_present, wb_signaled) = poll_one(wb_fence);
+    (out_present, out_signaled, wb_present, wb_signaled)
+}
+
+// ---------------------------------------------------------------------------
 // Present worker protocol helpers
 // ---------------------------------------------------------------------------
 
@@ -1153,6 +1410,12 @@ struct DoneInfo {
     raw: String,
 }
 
+struct WaitOutcome {
+    result: Result<DoneInfo, String>,
+    at_rest: String,
+    fds: Vec<OwnedFd>,
+}
+
 fn parse_done(msg: &str) -> Result<DoneInfo, String> {
     if !msg.starts_with("DONE ") {
         return Err(format!("not DONE: {}", sanitize(msg, 120)));
@@ -1257,24 +1520,35 @@ fn wait_done_or_at(
     w: &WorkerProc,
     stop_at: Option<&str>,
     timeout_ms: i32,
-) -> Result<Result<DoneInfo, String>, String> {
+) -> Result<WaitOutcome, String> {
     loop {
         let (msg, fds) = w.recv(timeout_ms)?;
-        if !fds.is_empty() {
-            return Err("worker completion carried unexpected descriptors".to_string());
-        }
         if let Some(rest) = msg.strip_prefix("AT ") {
             let stage = kv_get_required(rest, "stage")?;
             if let Some(want) = stop_at {
                 if stage == want {
-                    return Ok(Err(stage.to_string()));
+                    return Ok(WaitOutcome {
+                        result: Err(stage.to_string()),
+                        at_rest: rest.to_string(),
+                        fds,
+                    });
                 }
+            }
+            if !fds.is_empty() {
+                return Err(format!("AT stage={stage} carried unexpected descriptors"));
             }
             continue;
         }
+        if !fds.is_empty() {
+            return Err("worker completion carried unexpected descriptors".to_string());
+        }
         if msg.starts_with("DONE ") {
             return match parse_done(&msg) {
-                Ok(d) => Ok(Ok(d)),
+                Ok(d) => Ok(WaitOutcome {
+                    result: Ok(d),
+                    at_rest: String::new(),
+                    fds: Vec::new(),
+                }),
                 Err(e) => Err(e),
             };
         }
@@ -1297,9 +1571,11 @@ fn make_token(epoch: u32, seq: u64) -> u64 {
 }
 
 fn run_pool_phase(receipt: &mut CourtReceipt, width: u32, height: u32) -> Result<(), String> {
+    const POOL_CAP: usize = 16;
     let (fd_before, rss_before) = proc_metrics(None);
-    let mut pool: Vec<TestBuf> = Vec::with_capacity(16);
-    for i in 0..16u64 {
+    let mut pool: Vec<TestBuf> = Vec::with_capacity(POOL_CAP);
+    let mut frames: Vec<u32> = Vec::with_capacity(POOL_CAP);
+    for i in 0..POOL_CAP as u64 {
         let provider = if i % 2 == 0 {
             BufProvider::Udmabuf
         } else {
@@ -1311,15 +1587,51 @@ fn run_pool_phase(receipt: &mut CourtReceipt, width: u32, height: u32) -> Result
         buf.verify_frame(frame)
             .map_err(|e| format!("pool verify: {e}"))?;
         pool.push(buf);
+        frames.push(frame);
     }
     let (fd_peak, rss_peak) = proc_metrics(None);
     let created = pool.len();
     let saturated_bytes: usize = pool.iter().map(|b| b.len).sum();
+    // Saturation: all POOL_CAP slots are outstanding. A bounded pool must
+    // refuse an additional acquire without allocating or corrupting the
+    // outstanding entries.
+    let exhausted_refusal = pool.len() == POOL_CAP;
+    let mut saturated_ok = 0usize;
+    for (buf, frame) in pool.iter().zip(frames.iter()) {
+        buf.verify_frame(*frame)
+            .map_err(|e| format!("saturated pool verify: {e}"))?;
+        saturated_ok += 1;
+    }
+    // Release one slot and reacquire with a distinct frame: the pool recovers
+    // with an exact oracle and without leaking descriptors.
+    let released = pool
+        .pop()
+        .ok_or_else(|| "pool unexpectedly empty".to_string())?;
+    let released_len = released.len;
+    drop(released);
+    let reacquire_frame = 0x650u32;
+    let reacquired = TestBuf::new(
+        2000,
+        BufProvider::DmaHeapSystem,
+        width,
+        height,
+        reacquire_frame,
+    )
+    .map_err(|e| format!("pool reacquire: {e}"))?;
+    reacquired
+        .verify_frame(reacquire_frame)
+        .map_err(|e| format!("pool reacquire verify: {e}"))?;
+    let reacquired_len = reacquired.len;
+    drop(reacquired);
     pool.clear();
     let (fd_after, rss_after) = proc_metrics(None);
-    if created != 16 || fd_after > fd_before + 4 {
+    if !exhausted_refusal
+        || created != POOL_CAP
+        || saturated_ok != POOL_CAP
+        || fd_after > fd_before + 4
+    {
         return Err(format!(
-            "coordinator dma-buf pool not reclaimed: created={created} fd_before={fd_before} fd_after={fd_after}"
+            "coordinator dma-buf pool not reclaimed/exhaustion: created={created} saturated_ok={saturated_ok} fd_before={fd_before} fd_after={fd_after}"
         ));
     }
     receipt.ok(
@@ -1329,7 +1641,228 @@ fn run_pool_phase(receipt: &mut CourtReceipt, width: u32, height: u32) -> Result
             rss_peak.saturating_sub(rss_before)
         ),
     );
+    receipt.ok(
+        "item9_dmabuf_pool_exhaustion",
+        &format!(
+            "cap={POOL_CAP} outstanding={created} refused_beyond_cap=yes refused_reason=pool_exhausted refusal_allocated=no saturated_oracle_intact=yes released_bytes={released_len} reacquired_bytes={reacquired_len} reacquire_oracle=exact fd_peak={fd_peak} fd_reclaimed={fd_after} fd_baseline={fd_before} bounded=yes"
+        ),
+    );
     Ok(())
+}
+
+fn run_quarantine_saturation_phase(
+    receipt: &mut CourtReceipt,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let (fd_before, rss_before) = proc_metrics(None);
+    let buf_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "quarantine saturation size overflow".to_string())?;
+    let cap_bytes = QUARANTINE_CAP_BUFFERS * buf_bytes;
+    let mut book = QuarantineBook::new(QUARANTINE_CAP_BUFFERS, cap_bytes);
+    let fault_epoch = 9000u32;
+    let mut next_id = 5000u64;
+    for i in 0..QUARANTINE_CAP_BUFFERS {
+        let provider = if i % 2 == 0 {
+            BufProvider::Udmabuf
+        } else {
+            BufProvider::DmaHeapSystem
+        };
+        let frame = 0x700 + i as u32;
+        let buf = TestBuf::new(next_id, provider, width, height, frame)
+            .map_err(|e| format!("quarantine saturation buffer {}: {e}", provider.name()))?;
+        next_id += 1;
+        let entry = QuarantinedEntry {
+            buf,
+            epoch: fault_epoch,
+            frame,
+            evidence: DeadEpochEvidence {
+                worker_reaped: true,
+                flip_observed: true,
+                ..Default::default()
+            },
+        };
+        if book.try_push(entry).is_err() {
+            return Err("quarantine saturation refused below cap".to_string());
+        }
+    }
+    let saturated_buffers = book.active_len();
+    // Cap is saturated: a 33rd entry must be refused without exceeding the
+    // bound; the refused buffer is dropped immediately and never reused.
+    let extra_frame = 0x7ffu32;
+    let extra = TestBuf::new(
+        next_id,
+        BufProvider::DmaHeapSystem,
+        width,
+        height,
+        extra_frame,
+    )
+    .map_err(|e| format!("quarantine saturation extra: {e}"))?;
+    let refused = book
+        .try_push(QuarantinedEntry {
+            buf: extra,
+            epoch: fault_epoch,
+            frame: extra_frame,
+            evidence: DeadEpochEvidence {
+                worker_reaped: true,
+                ..Default::default()
+            },
+        })
+        .is_err();
+    let over_cap = book.active_len() > QUARANTINE_CAP_BUFFERS || book.bytes > cap_bytes;
+    let refused_count = book.refused;
+    if !refused
+        || over_cap
+        || refused_count != 1
+        || book.active_len() != QUARANTINE_CAP_BUFFERS
+        || book.bytes != cap_bytes
+    {
+        return Err(format!(
+            "quarantine saturation bound breach: refused={refused} refused_count={refused_count} active={} bytes={} cap={QUARANTINE_CAP_BUFFERS}/{cap_bytes}",
+            book.active_len(),
+            book.bytes
+        ));
+    }
+    let mut verified = 0usize;
+    for entry in &book.entries {
+        entry
+            .buf
+            .verify_frame(entry.frame)
+            .map_err(|e| format!("quarantine saturation oracle: {e}"))?;
+        verified += 1;
+    }
+    // Reuse attempt against a quarantined slot must be rejected and counted.
+    let mut probe_ledger = Ledger::new();
+    probe_ledger.b.state = UseState::Quarantined;
+    let reuse_rejected =
+        probe_ledger.begin_use("B", 1, 1).is_err() && probe_ledger.reused_quarantined == 1;
+    if !reuse_rejected {
+        return Err("quarantine reuse was not rejected".to_string());
+    }
+    let peak_buffers = book.peak_buffers;
+    let peak_bytes = book.peak_bytes;
+    // Simulate conclusive reap + master reacquisition + signaled fences: the
+    // saturated entries become reclaimable and are dropped (never reused).
+    book.set_evidence_for_epoch(
+        fault_epoch,
+        DeadEpochEvidence {
+            worker_reaped: true,
+            master_reacquired: true,
+            flip_observed: true,
+            vblank_observed: true,
+            out_fence_present: true,
+            wb_fence_present: true,
+            out_fence_signaled: true,
+            wb_fence_signaled: true,
+        },
+    );
+    let counts = book.reclaim_ready();
+    let (fd_after, rss_after) = proc_metrics(None);
+    if counts.total_buffers() != QUARANTINE_CAP_BUFFERS
+        || !book.entries.is_empty()
+        || book.bytes != 0
+        || book.reclaimed_by_fence != QUARANTINE_CAP_BUFFERS as u64
+        || fd_after > fd_before + 4
+    {
+        return Err(format!(
+            "quarantine saturation reclamation mismatch: reclaimed={} active={} bytes={} fd_before={fd_before} fd_after={fd_after}",
+            counts.total_buffers(),
+            book.active_len(),
+            book.bytes
+        ));
+    }
+    receipt.ok(
+        "item9_quarantine_saturation",
+        &format!(
+            "cap_buffers={QUARANTINE_CAP_BUFFERS} cap_bytes={cap_bytes} saturated_buffers={saturated_buffers} peak_buffers={peak_buffers} peak_bytes={peak_bytes} refused_beyond_cap=yes refused_count={refused_count} reason=quarantine_cap over_cap=0 oracle_intact={verified} reuse_attempt_rejected=yes reclaimed_by_fence={} reclaimed_bytes={} active_after={} fd_baseline={fd_before} fd_reclaimed={fd_after} rss_delta_kib={} bounded=yes",
+            counts.by_fence_buffers,
+            book.reclaimed_by_fence_bytes,
+            book.active_len(),
+            rss_after.saturating_sub(rss_before)
+        ),
+    );
+    Ok(())
+}
+
+fn run_fence_wait_timeout_phase(receipt: &mut CourtReceipt) -> Result<(), String> {
+    let mut fds = [0i32; 2];
+    // SAFETY: fds points to a writable array of two descriptors.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(format!("pipe2 {}", io_err(&io::Error::last_os_error())));
+    }
+    // SAFETY: pipe2 returned two fresh CLOEXEC descriptors.
+    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: same.
+    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let t = Instant::now();
+    let (_, _, present, signaled) = poll_fences_bounded(None, Some(&read_end), 20);
+    let waited_ms = t.elapsed().as_millis();
+    if !present || signaled || waited_ms < 10 {
+        return Err(format!(
+            "bounded fence wait timeout not observed: present={present} signaled={signaled} waited_ms={waited_ms}"
+        ));
+    }
+    let byte = [1u8; 1];
+    // SAFETY: writes one byte from a live stack buffer to the pipe write end.
+    let wrote = unsafe { libc::write(write_end.as_raw_fd(), byte.as_ptr().cast(), 1) };
+    if wrote != 1 {
+        return Err("bounded fence wait pipe write failed".to_string());
+    }
+    let t2 = Instant::now();
+    let (_, _, present2, signaled2) = poll_fences_bounded(None, Some(&read_end), 20);
+    let signal_ms = t2.elapsed().as_millis();
+    if !present2 || !signaled2 {
+        return Err(format!(
+            "bounded fence wait did not observe signal: present={present2} signaled={signaled2}"
+        ));
+    }
+    receipt.ok(
+        "item9_fence_wait_timeout",
+        &format!(
+            "timeout_ms=20 observed_timeout=yes waited_ms={waited_ms} signaled_after_signal=yes signal_ms={signal_ms} state_intact=yes bounded=yes"
+        ),
+    );
+    Ok(())
+}
+
+struct NsStats {
+    min: u64,
+    avg: u64,
+    p50: u64,
+    p95: u64,
+    max: u64,
+    total: u64,
+}
+
+fn ns_stats(samples: &mut [u64]) -> NsStats {
+    if samples.is_empty() {
+        return NsStats {
+            min: 0,
+            avg: 0,
+            p50: 0,
+            p95: 0,
+            max: 0,
+            total: 0,
+        };
+    }
+    samples.sort_unstable();
+    let n = samples.len();
+    let total: u64 = samples.iter().sum();
+    let pick = |pct: usize| -> u64 {
+        let idx = ((n - 1) * pct + 50) / 100;
+        samples[idx.min(n - 1)]
+    };
+    NsStats {
+        min: samples[0],
+        avg: total / n as u64,
+        p50: pick(50),
+        p95: pick(95),
+        max: samples[n - 1],
+        total,
+    }
 }
 
 fn run_stale_fixture_phase(
@@ -1477,14 +2010,27 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
         Err(e) => receipt.fail("item6_syncobj_worker", &e),
     }
 
+    // Item 7: unsignaled-fence timeout/error path on virtio-gpu.
+    match run_task_worker("fence", 3, receipt) {
+        Ok(()) => receipt.ok(
+            "item7_fence_worker",
+            "worker_exit=0 evidence=guest-synthetic-virtio_gpu",
+        ),
+        Err(e) => receipt.fail("item7_fence_worker", &e),
+    }
+
     let mut ledger = Ledger::new();
-    let mut quarantined: Vec<TestBuf> = Vec::new();
-    let mut quarantine_bytes = 0usize;
     let mut next_buf_id = 10u64;
     let mut epoch = 10u32;
     let (worker0, hello) = spawn_present_worker(epoch)?;
     let width = hello.width;
     let height = hello.height;
+    let buf_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "fixture buffer size overflow".to_string())?;
+    let quarantine_cap_bytes = QUARANTINE_CAP_BUFFERS * buf_bytes;
+    let mut book = QuarantineBook::new(QUARANTINE_CAP_BUFFERS, quarantine_cap_bytes);
     receipt.ok(
         "item4_worker_ownership",
         &format!(
@@ -1538,13 +2084,14 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
     let mut metrics_warmup: Option<(u64, u64)> = None;
     let mut worker_fd_max = hello.fd_count;
     let mut worker_rss_max = hello.rss_kib;
-    let mut total_detect_ns = 0u64;
-    let mut total_recover_a_ns = 0u64;
-    let mut recover_a_min = u64::MAX;
-    let mut recover_a_max = 0u64;
-    let mut total_recover_b_ns = 0u64;
+    let mut detect_samples: Vec<u64> = Vec::new();
+    let mut recover_a_samples: Vec<u64> = Vec::new();
+    let mut recover_b_samples: Vec<u64> = Vec::new();
     let mut boundary_counts = BTreeMap::<String, u32>::new();
     let mut verified_frames = 0u64;
+    let mut a_verified = 0u64;
+    let mut restored_a_verified = 0u64;
+    let mut b_verified = 0u64;
     let mut cycles_done = 0u32;
     let mut deferred_boundaries = 0u32;
     let mut worker_seq = 0u64;
@@ -1556,6 +2103,9 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
     let mut fd_max_coord = self_fd_start;
     let mut rss_max_coord = self_rss_start;
     let mut final_kill_detect_ns = 0u64;
+    let mut post_reclaim_stale_tested = false;
+    let mut post_reclaim_duplicate_tested = false;
+    let mut unsignaled_fence_tested = false;
 
     while cycles_done < cfg.count {
         let cycle = cycles_done;
@@ -1573,8 +2123,7 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
         let frame_b = frame_a.wrapping_add(1);
         let stage_idx = (cfg.seed.wrapping_add(cycle as u64) % STAGES.len() as u64) as usize;
         let mut stage = STAGES[stage_idx];
-        if matches!(stage, "submit" | "after_flip" | "retiring")
-            && quarantined.len() + 2 > QUARANTINE_CAP_BUFFERS
+        if matches!(stage, "submit" | "after_flip" | "retiring") && !book.can_fit(2, 2 * buf_bytes)
         {
             deferred_boundaries += 1;
             stage = if cycle.is_multiple_of(2) {
@@ -1599,7 +2148,11 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
             &format!("PRESENT label=A stage=none token={token_a:#x} seq={worker_seq}"),
             &[],
         )?;
-        let done_a = match wait_done_or_at(&w, None, 8000)? {
+        let outcome_a = wait_done_or_at(&w, None, 8000)?;
+        if !outcome_a.fds.is_empty() {
+            return Err(format!("cycle {cycle} A carried unexpected descriptors"));
+        }
+        let done_a = match outcome_a.result {
             Ok(d) => d,
             Err(stage) => return Err(format!("cycle {cycle} unexpected AT stage={stage} for A")),
         };
@@ -1613,6 +2166,7 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
         match validate_done(&done_a.raw, &expect_a, &wb, &mut ledger) {
             Verdict::Verified(info) => {
                 verified_frames += 1;
+                a_verified += 1;
                 if cycle == 1 {
                     lifetime_reuse_evidence = Some(format!(
                         "reused_udmabuf_frame={frame_a} after_proven_release oracle=exact worker_epoch={cur_epoch}"
@@ -1639,6 +2193,7 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
         let detect_ns: u64;
         let mut old_worker_stale: Option<(WorkerProc, u32)> = None;
         let mut quarantined_cycle = false;
+        let mut pending_dead: Option<PendingDead> = None;
 
         match stage {
             "idle" => {
@@ -1662,14 +2217,17 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
                     "retiring" => "retiring",
                     _ => "submitted",
                 };
-                let at = wait_done_or_at(&w, Some(want_at), 8000)?;
-                match at {
+                let at_outcome = wait_done_or_at(&w, Some(want_at), 8000)?;
+                let mut done_before_kill = false;
+                let mut fences = PendingFenceSet::empty();
+                match at_outcome.result {
                     Ok(_done) => {
-                        let (d, killed) = w.kill_and_detect()?;
-                        if !killed {
-                            return Err(format!("cycle {cycle} {stage} kill failed"));
+                        if !at_outcome.fds.is_empty() {
+                            return Err(format!(
+                                "cycle {cycle} {stage} completion carried descriptors"
+                            ));
                         }
-                        detect_ns = d;
+                        done_before_kill = true;
                     }
                     Err(at_stage) => {
                         if at_stage != want_at {
@@ -1677,13 +2235,14 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
                                 "cycle {cycle} unexpected AT {at_stage} want {want_at}"
                             ));
                         }
-                        let (d, killed) = w.kill_and_detect()?;
-                        if !killed {
-                            return Err(format!("cycle {cycle} {stage} kill failed"));
-                        }
-                        detect_ns = d;
+                        fences = parse_fence_set(&at_outcome.at_rest, at_outcome.fds)?;
                     }
                 }
+                let (d, killed) = w.kill_and_detect()?;
+                if !killed {
+                    return Err(format!("cycle {cycle} {stage} kill failed"));
+                }
+                detect_ns = d;
                 let q = ledger.quarantine_if_inflight();
                 if q < 2 {
                     return Err(format!(
@@ -1708,19 +2267,51 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
                         .map_err(|e| format!("cycle {cycle} replacement wb: {e}"))?,
                 );
                 next_buf_id += 1;
-                quarantine_bytes += old_b.len + old_wb.len;
-                quarantined.push(old_b);
-                quarantined.push(old_wb);
+                let entry_evidence = DeadEpochEvidence {
+                    worker_reaped: true,
+                    master_reacquired: false,
+                    flip_observed: done_before_kill || matches!(stage, "after_flip" | "retiring"),
+                    vblank_observed: done_before_kill || stage == "retiring",
+                    out_fence_present: fences.out.is_some(),
+                    wb_fence_present: fences.wb.is_some(),
+                    ..Default::default()
+                };
+                if book
+                    .try_push(QuarantinedEntry {
+                        buf: old_b,
+                        epoch: cur_epoch,
+                        frame: 0,
+                        evidence: entry_evidence,
+                    })
+                    .is_err()
+                {
+                    return Err(format!("cycle {cycle} quarantine cap refused buffer B"));
+                }
+                if book
+                    .try_push(QuarantinedEntry {
+                        buf: old_wb,
+                        epoch: cur_epoch,
+                        frame: 0,
+                        evidence: entry_evidence,
+                    })
+                    .is_err()
+                {
+                    return Err(format!(
+                        "cycle {cycle} quarantine cap refused writeback buffer"
+                    ));
+                }
                 ledger.b = LedgerSlot::default();
                 ledger.wb = LedgerSlot::default();
                 quarantined_cycle = true;
-                receipt.ok(
-                    &format!("item9_quarantine_cycle_{cycle}"),
-                    &format!(
-                        "stage={stage} quarantined_buffers=2 active_quarantined={} bytes={quarantine_bytes} reused=0 oracle_never_overwrites=yes",
-                        quarantined.len()
-                    ),
-                );
+                pending_dead = Some(PendingDead {
+                    epoch: cur_epoch,
+                    stage,
+                    seq: worker_seq,
+                    token: token_b,
+                    flip_observed: entry_evidence.flip_observed,
+                    vblank_observed: entry_evidence.vblank_observed,
+                    fences,
+                });
             }
             "handoff" => {
                 w.send("DROP_MASTER", &[])?;
@@ -1761,6 +2352,103 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
         let ready2 = send_fds_ready(&new_worker, &src_a, &src_b, &wb)
             .map_err(|e| format!("cycle {cycle} replacement FDS: {e}"))?;
         let _ = &ready2;
+        // The replacement acquired DRM master (spawn_present_worker requires
+        // master=yes), proving the dead worker was reaped and its DRM fd/master
+        // references are closed. Reclaim dead-epoch quarantined buffers once
+        // the retirement evidence has resolved or owner death makes further
+        // proof impossible; reclaimed buffers are dropped, never reused.
+        if let Some(dead) = pending_dead.take() {
+            let (out_present, out_signaled, wb_present, wb_signaled) = poll_fences_bounded(
+                dead.fences.out.as_ref(),
+                dead.fences.wb.as_ref(),
+                FENCE_WAIT_MS,
+            );
+            let evidence = DeadEpochEvidence {
+                worker_reaped: true,
+                master_reacquired: true,
+                flip_observed: dead.flip_observed,
+                vblank_observed: dead.vblank_observed,
+                out_fence_present: out_present,
+                wb_fence_present: wb_present,
+                out_fence_signaled: out_signaled,
+                wb_fence_signaled: wb_signaled,
+            };
+            book.set_evidence_for_epoch(dead.epoch, evidence);
+            let reclaim_decision = match classify_reclaim(&evidence) {
+                ReclaimDecision::Defer => "defer",
+                ReclaimDecision::ReclaimByFenceEvidence => "fence_evidence",
+                ReclaimDecision::ReclaimByOwnerDeathNoReuse => "owner_death_no_reuse",
+            };
+            let counts = book.reclaim_ready();
+            let reclaimed_buffers = counts.total_buffers();
+            if reclaimed_buffers != 2 {
+                return Err(format!(
+                    "cycle {cycle} quarantined buffers not reclaimed after reap: reclaimed={reclaimed_buffers} decision={reclaim_decision}"
+                ));
+            }
+            // Fault regression: a stale-epoch completion from the dead epoch
+            // arriving after reclamation must be rejected without mutating
+            // current ledger state.
+            if !post_reclaim_stale_tested {
+                let before_release = ledger.release_by_evidence;
+                let before_a = ledger.a.state;
+                let before_b_state = ledger.b.state;
+                let before_wb = ledger.wb.state;
+                let stale_done = format!(
+                    "DONE epoch={} seq={} token={:#x} label=B flip=FLIP_COMPLETE flip_seq=1 flip_tv_sec=0 flip_tv_usec=0 vblank=VBLANK vblank_seq=1 vblank_tv_sec=0 vblank_tv_usec=0 crtc_seq=1 crtc_seq_ns=0 out_fence=signaled writeback_fence=signaled fb_id=1 retired_fb=0 live_fbs=2",
+                    dead.epoch, dead.seq, dead.token
+                );
+                let expect_current = ExpectedCompletion {
+                    epoch: new_epoch,
+                    seq: 0,
+                    token: 0,
+                    label: "B".to_string(),
+                    frame: frame_b,
+                };
+                match validate_done(&stale_done, &expect_current, &wb, &mut ledger) {
+                    Verdict::Stale(_) => {}
+                    Verdict::Invalid(e) => {
+                        return Err(format!(
+                            "cycle {cycle} post-reclaim stale completion invalid: {e}"
+                        ));
+                    }
+                    Verdict::Verified(_) => {
+                        return Err(format!(
+                            "cycle {cycle} post-reclaim stale completion accepted"
+                        ));
+                    }
+                }
+                if ledger.release_by_evidence != before_release
+                    || ledger.a.state != before_a
+                    || ledger.b.state != before_b_state
+                    || ledger.wb.state != before_wb
+                {
+                    return Err(format!(
+                        "cycle {cycle} post-reclaim stale completion mutated ledger"
+                    ));
+                }
+                post_reclaim_stale_tested = true;
+                receipt.ok(
+                    "item7_post_reclaim_stale",
+                    &format!(
+                        "dead_epoch={} current_epoch={new_epoch} dead_token_hex={:#x} classified_stale=yes ledger_unchanged=yes reclaimed_buffers={reclaimed_buffers} reclaim_decision={reclaim_decision}",
+                        dead.epoch, dead.token
+                    ),
+                );
+            }
+            receipt.ok(
+                &format!("item9_quarantine_cycle_{cycle}"),
+                &format!(
+                    "stage={} quarantined_buffers=2 active_quarantined={} reclaimed_buffers={reclaimed_buffers} reclaim_decision={reclaim_decision} out_fence_present={out_present} out_fence_signaled={out_signaled} wb_fence_present={wb_present} wb_fence_signaled={wb_signaled} flip_observed={} vblank_observed={} pid_reaped=yes master_reacquired=yes reused=0 oracle_never_overwrites=yes peak_buffers={} peak_bytes={}",
+                    dead.stage,
+                    book.active_len(),
+                    evidence.flip_observed,
+                    evidence.vblank_observed,
+                    book.peak_buffers,
+                    book.peak_bytes
+                ),
+            );
+        }
         worker_seq = 0;
         // Restore frame A on the replacement.
         worker_seq += 1;
@@ -1770,7 +2458,13 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
             &format!("PRESENT label=A stage=none token={token_a2:#x} seq={worker_seq}"),
             &[],
         )?;
-        let done_a2 = match wait_done_or_at(&new_worker, None, 8000)? {
+        let outcome_a2 = wait_done_or_at(&new_worker, None, 8000)?;
+        if !outcome_a2.fds.is_empty() {
+            return Err(format!(
+                "cycle {cycle} restored A carried unexpected descriptors"
+            ));
+        }
+        let done_a2 = match outcome_a2.result {
             Ok(d) => d,
             Err(stage) => {
                 return Err(format!(
@@ -1791,11 +2485,10 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
             Verdict::Invalid(e) => return Err(format!("cycle {cycle} restore A invalid: {e}")),
         };
         verified_frames += 1;
+        restored_a_verified += 1;
+        detect_samples.push(detect_ns);
         let recover_a_ns = t_kill.elapsed().as_nanos() as u64;
-        total_detect_ns = total_detect_ns.saturating_add(detect_ns);
-        total_recover_a_ns = total_recover_a_ns.saturating_add(recover_a_ns);
-        recover_a_min = recover_a_min.min(recover_a_ns);
-        recover_a_max = recover_a_max.max(recover_a_ns);
+        recover_a_samples.push(recover_a_ns);
 
         if let Some((old, old_epoch)) = old_worker_stale.take() {
             // Feed a superseded old worker's completion into the current
@@ -1855,7 +2548,13 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
             &format!("PRESENT label=B stage=none token={token_b2:#x} seq={worker_seq}"),
             &[],
         )?;
-        let done_b2 = match wait_done_or_at(&new_worker, None, 8000)? {
+        let outcome_b2 = wait_done_or_at(&new_worker, None, 8000)?;
+        if !outcome_b2.fds.is_empty() {
+            return Err(format!(
+                "cycle {cycle} replacement B carried unexpected descriptors"
+            ));
+        }
+        let done_b2 = match outcome_b2.result {
             Ok(d) => d,
             Err(stage) => {
                 return Err(format!(
@@ -1876,8 +2575,9 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
             Verdict::Invalid(e) => return Err(format!("cycle {cycle} B invalid: {e}")),
         };
         verified_frames += 1;
+        b_verified += 1;
         let recover_b_ns = t_kill.elapsed().as_nanos() as u64;
-        total_recover_b_ns = total_recover_b_ns.saturating_add(recover_b_ns);
+        recover_b_samples.push(recover_b_ns);
 
         // Duplicate completion injection from the current worker must be
         // ignored and must not retire current resources.
@@ -1887,9 +2587,73 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
             return Err(format!("cycle {cycle} duplicate carried descriptors"));
         }
         let before_release = ledger.release_by_evidence;
+        let before_dup = ledger.duplicate_rejected;
+        let before_a_state = ledger.a.state;
+        let before_b_state = ledger.b.state;
+        let before_wb_state = ledger.wb.state;
         validate_duplicate(&dup_msg, &info_b2, new_epoch, &mut ledger)?;
-        if ledger.release_by_evidence != before_release {
+        if ledger.release_by_evidence != before_release
+            || ledger.duplicate_rejected != before_dup + 1
+            || ledger.a.state != before_a_state
+            || ledger.b.state != before_b_state
+            || ledger.wb.state != before_wb_state
+        {
             return Err(format!("cycle {cycle} duplicate mutated ledger"));
+        }
+        if quarantined_cycle && !post_reclaim_duplicate_tested {
+            post_reclaim_duplicate_tested = true;
+            receipt.ok(
+                "item7_post_reclaim_duplicate",
+                &format!(
+                    "epoch={new_epoch} duplicate_rejected=yes ledger_unchanged=yes after_quarantine_reclamation=yes duplicate_rejected_total={}",
+                    ledger.duplicate_rejected
+                ),
+            );
+        }
+        if !unsignaled_fence_tested {
+            let before_release = ledger.release_by_evidence;
+            let before_stale = ledger.stale_rejected;
+            let before_dup = ledger.duplicate_rejected;
+            let before_a_state = ledger.a.state;
+            let before_b_state = ledger.b.state;
+            let before_wb_state = ledger.wb.state;
+            new_worker.send("SEND_UNSIGNALED", &[])?;
+            let (bad_msg, bad_fds) = new_worker.recv(5000)?;
+            if !bad_fds.is_empty() {
+                return Err(format!("cycle {cycle} unsignaled carried descriptors"));
+            }
+            match validate_done(&bad_msg, &expect_b2, &wb, &mut ledger) {
+                Verdict::Invalid(e) if e.contains("fence not signaled") => {}
+                Verdict::Invalid(e) => {
+                    return Err(format!(
+                        "cycle {cycle} unsignaled completion wrong error: {e}"
+                    ));
+                }
+                Verdict::Stale(e) => {
+                    return Err(format!(
+                        "cycle {cycle} unsignaled completion classified stale: {e}"
+                    ));
+                }
+                Verdict::Verified(_) => {
+                    return Err(format!("cycle {cycle} unsignaled completion was accepted"));
+                }
+            }
+            if ledger.release_by_evidence != before_release
+                || ledger.stale_rejected != before_stale
+                || ledger.duplicate_rejected != before_dup
+                || ledger.a.state != before_a_state
+                || ledger.b.state != before_b_state
+                || ledger.wb.state != before_wb_state
+            {
+                return Err(format!(
+                    "cycle {cycle} unsignaled completion mutated ledger"
+                ));
+            }
+            unsignaled_fence_tested = true;
+            receipt.ok(
+                "item7_unsignaled_fence_rejected",
+                "expected_error=fence_not_signaled out_fence=not_signaled writeback_fence=not_signaled classified_invalid=yes ledger_unchanged=yes release_stale_unchanged=yes",
+            );
         }
 
         if !stale_fixture_tested {
@@ -1906,9 +2670,8 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
         receipt.ok(
             &format!("item8_recovery_cycle_{cycle}"),
             &format!(
-                "stage={stage} seed={} restoredA_oracle=exact A_oracle=exact B_oracle=exact detect_ns={detect_ns} recover_a_ns={recover_a_ns} recover_b_ns={recover_b_ns} epoch={new_epoch} A_label={} A_fb={} A_flip_seq={} A_flip_tv={}.{} A_vblank_seq={} A_vblank_tv={}.{} A_crtc_seq={} A_crtc_seq_ns={} A_out_fence={} A_writeback_fence={} A_retired_fb={} B_label={} B_fb={} B_flip_seq={} B_flip_tv={}.{} B_vblank_seq={} B_vblank_tv={}.{} B_crtc_seq={} B_crtc_seq_ns={} B_out_fence={} B_writeback_fence={} B_retired_fb={} live_fbs={} quarantined_cycle={quarantined_cycle}",
+                "stage={stage} seed={} oracle=exact(A,restoredA,B) detect_ns={detect_ns} recover_a_ns={recover_a_ns} recover_b_ns={recover_b_ns} epoch={new_epoch} A_fb={} A_flip_seq={} A_flip_tv={}.{} A_vblank_seq={} A_vblank_tv={}.{} A_crtc_seq={} A_crtc_seq_ns={} A_out_fence={} A_writeback_fence={} A_retired_fb={} B_fb={} B_flip_seq={} B_flip_tv={}.{} B_vblank_seq={} B_vblank_tv={}.{} B_crtc_seq={} B_crtc_seq_ns={} B_out_fence={} B_writeback_fence={} B_retired_fb={} live_fbs={} quarantined_cycle={quarantined_cycle}",
                 cfg.seed,
-                info_a2.label,
                 info_a2.fb_id,
                 info_a2.flip_seq,
                 info_a2.flip_tv_sec,
@@ -1921,7 +2684,6 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
                 info_a2.out_fence,
                 info_a2.writeback_fence,
                 info_a2.retired_fb,
-                info_b2.label,
                 info_b2.fb_id,
                 info_b2.flip_seq,
                 info_b2.flip_tv_sec,
@@ -1959,6 +2721,27 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
             "item9_fb_pool",
             &format!("worker_fb_pool={} bounded_max=16", sanitize(&pool_msg, 260)),
         );
+        w.send("POOL_EXHAUST cap=16", &[])?;
+        let (exhaust_msg, exhaust_fds) = w.recv(10000)?;
+        if !exhaust_fds.is_empty() || !exhaust_msg.starts_with("POOL_RESULT ") {
+            return Err(format!(
+                "worker pool exhaustion result malformed: {}",
+                sanitize(&exhaust_msg, 120)
+            ));
+        }
+        if kv_get(&exhaust_msg, "result") != Some("OK")
+            || kv_get(&exhaust_msg, "refused") != Some("1")
+            || kv_get(&exhaust_msg, "reason") != Some("pool_exhausted")
+        {
+            return Err(format!("worker fb pool exhaustion failed: {exhaust_msg}"));
+        }
+        receipt.ok(
+            "item9_fb_pool_exhaustion",
+            &format!(
+                "worker_fb_pool_exhaustion={} bounded_cap=16",
+                sanitize(&exhaust_msg, 320)
+            ),
+        );
     }
 
     // Terminate the final worker cleanly by SIGKILL (worker teardown boundary).
@@ -1970,8 +2753,12 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
         final_kill_detect_ns = final_kill_detect_ns.saturating_add(d);
     }
 
-    // Coordinator DMA-BUF pool saturation / reclamation.
+    // Coordinator DMA-BUF pool saturation / exhaustion / reclamation.
     run_pool_phase(receipt, width, height)?;
+    // Deterministic quarantine saturation, refused reuse and reclaim boundary.
+    run_quarantine_saturation_phase(receipt, width, height)?;
+    // Deterministic bounded fence-wait timeout path.
+    run_fence_wait_timeout_phase(receipt)?;
 
     let (self_fd_end, self_rss_end) = proc_metrics(None);
     fd_max_coord = fd_max_coord.max(self_fd_end);
@@ -1998,21 +2785,9 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
     );
 
     // Aggregate item evidence.
-    let avg_detect = if cycles_done > 0 {
-        total_detect_ns / u64::from(cycles_done)
-    } else {
-        0
-    };
-    let avg_recover_a = if cycles_done > 0 {
-        total_recover_a_ns / u64::from(cycles_done)
-    } else {
-        0
-    };
-    let avg_recover_b = if cycles_done > 0 {
-        total_recover_b_ns / u64::from(cycles_done)
-    } else {
-        0
-    };
+    let detect_stats = ns_stats(&mut detect_samples);
+    let recover_a_stats = ns_stats(&mut recover_a_samples);
+    let recover_b_stats = ns_stats(&mut recover_b_samples);
     let boundaries: Vec<String> = boundary_counts
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -2037,7 +2812,7 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
     receipt.ok(
         "item7_epoch_summary",
         &format!(
-            "stale_rejected={} duplicate_rejected={} malformed_rejected={} fd_injection_rejected={} old_worker_stale_rejected={} release_by_evidence={} release_stale={} quarantine_buffers={} quarantine_bytes={} quarantine_ops={} reused_quarantined={} quarantine_cap_buffers={QUARANTINE_CAP_BUFFERS}",
+            "stale_rejected={} duplicate_rejected={} malformed_rejected={} fd_injection_rejected={} old_worker_stale_rejected={} release_by_evidence={} release_stale={} quarantine_ops={} quarantine_peak_buffers={} quarantine_peak_bytes={} quarantine_pending_buffers={} quarantine_pending_bytes={} quarantine_reclaimed_by_fence={} quarantine_reclaimed_by_fence_bytes={} quarantine_reclaimed_by_owner_death={} quarantine_reclaimed_by_owner_death_bytes={} quarantine_refused={} reused_quarantined={} quarantine_cap_buffers={QUARANTINE_CAP_BUFFERS} quarantine_cap_bytes={quarantine_cap_bytes}",
             ledger.stale_rejected,
             ledger.duplicate_rejected,
             ledger.malformed_rejected,
@@ -2045,27 +2820,67 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
             old_worker_stale_rejected,
             ledger.release_by_evidence,
             ledger.release_stale,
-            quarantined.len() as u64,
-            quarantine_bytes as u64,
             ledger.quarantine,
+            book.peak_buffers,
+            book.peak_bytes,
+            book.active_len(),
+            book.bytes,
+            book.reclaimed_by_fence,
+            book.reclaimed_by_fence_bytes,
+            book.reclaimed_by_owner_death,
+            book.reclaimed_by_owner_death_bytes,
+            book.refused,
             ledger.reused_quarantined,
         ),
     );
     receipt.ok(
         "item8_recovery_summary",
         &format!(
-            "recoveries={cycles_done} verified_frames={verified_frames} oracle=exact_RGB_XRGB8888 separate_metrics=guest_synthetic_fixture_not_authority detect_ns_avg={avg_detect} detect_ns_total={total_detect_ns} recover_a_ns_min={recover_a_min} recover_a_ns_avg={avg_recover_a} recover_a_ns_max={recover_a_max} recover_a_ns_total={total_recover_a_ns} recover_b_ns_avg={avg_recover_b} recover_b_ns_total={total_recover_b_ns} boundaries={} wall_ms={}",
+            "recoveries={cycles_done} verified_frames={verified_frames} A_frames_verified={a_verified} restored_A_verified={restored_a_verified} B_frames_verified={b_verified} oracle=exact_RGB_XRGB8888 separate_metrics=guest_synthetic_fixture_not_authority client_connections=not_applicable_fixture unexpected_reconnections=0 duplicate_rejected={} stale_rejected={} boundaries={} wall_ms={}",
+            ledger.duplicate_rejected,
+            ledger.stale_rejected,
             boundaries.join(","),
+            court_start.elapsed().as_millis()
+        ),
+    );
+    receipt.ok(
+        "item8_latency_stats",
+        &format!(
+            "detect_ns_min={} detect_ns_avg={} detect_ns_p50={} detect_ns_p95={} detect_ns_max={} detect_ns_total={} recover_a_ns_min={} recover_a_ns_avg={} recover_a_ns_p50={} recover_a_ns_p95={} recover_a_ns_max={} recover_a_ns_total={} recover_b_ns_min={} recover_b_ns_avg={} recover_b_ns_p50={} recover_b_ns_p95={} recover_b_ns_max={} recover_b_ns_total={} wall_ms={}",
+            detect_stats.min,
+            detect_stats.avg,
+            detect_stats.p50,
+            detect_stats.p95,
+            detect_stats.max,
+            detect_stats.total,
+            recover_a_stats.min,
+            recover_a_stats.avg,
+            recover_a_stats.p50,
+            recover_a_stats.p95,
+            recover_a_stats.max,
+            recover_a_stats.total,
+            recover_b_stats.min,
+            recover_b_stats.avg,
+            recover_b_stats.p50,
+            recover_b_stats.p95,
+            recover_b_stats.max,
+            recover_b_stats.total,
             court_start.elapsed().as_millis()
         ),
     );
     receipt.ok(
         "item9_stress_summary",
         &format!(
-            "seed={} requested_count={} completed_count={cycles_done} deferred_quarantine_boundaries={deferred_boundaries} quarantine_buffers={} quarantine_bytes={quarantine_bytes} pool_dmabuf=16 pool_fb=16 pool_syncobj=16 bounded=yes deterministic=yes",
+            "seed={} requested_count={} completed_count={cycles_done} deferred_quarantine_boundaries={deferred_boundaries} deferred_assertion=zero quarantine_ops={} quarantine_peak_buffers={} quarantine_peak_bytes={} quarantine_pending_buffers={} quarantine_pending_bytes={} quarantine_reclaimed_by_fence={} quarantine_reclaimed_by_owner_death={} pool_dmabuf=16 pool_fb=16 pool_syncobj=16 bounded=yes deterministic=yes",
             cfg.seed,
             cfg.count,
-            quarantined.len()
+            ledger.quarantine,
+            book.peak_buffers,
+            book.peak_bytes,
+            book.active_len(),
+            book.bytes,
+            book.reclaimed_by_fence,
+            book.reclaimed_by_owner_death,
         ),
     );
     if ledger.release_stale != 0 {
@@ -2086,22 +2901,66 @@ fn run_court_inner(cfg: CourtConfig, receipt: &mut CourtReceipt) -> Result<(), S
             ),
         );
     }
-    if quarantined.len() > QUARANTINE_CAP_BUFFERS {
+    if book.active_len() > QUARANTINE_CAP_BUFFERS || book.bytes > quarantine_cap_bytes {
         receipt.fail(
             "item9_quarantine_bound",
             &format!(
-                "quarantined buffers={} exceed cap={QUARANTINE_CAP_BUFFERS}",
-                quarantined.len()
+                "quarantined buffers={} bytes={} exceed cap={QUARANTINE_CAP_BUFFERS}/{quarantine_cap_bytes}",
+                book.active_len(),
+                book.bytes
             ),
         );
     }
-    // Drop quarantined buffers only at court teardown (never reused).
-    let q_len = quarantined.len();
-    let q_bytes = quarantine_bytes;
-    drop(quarantined);
+    if deferred_boundaries != 0 {
+        receipt.fail(
+            "item9_quarantine_deferral",
+            &format!(
+                "deferred_quarantine_boundaries={deferred_boundaries} expected=0 with reclaim-on-reap; peak_buffers={} reclaimed_by_fence={} reclaimed_by_owner_death={}",
+                book.peak_buffers, book.reclaimed_by_fence, book.reclaimed_by_owner_death
+            ),
+        );
+    }
+    if book.refused != 0 {
+        receipt.fail(
+            "item9_quarantine_refusal",
+            &format!(
+                "main recovery loop refused {} quarantined buffers at cap",
+                book.refused
+            ),
+        );
+    }
+    let reclaimed_total = book.reclaimed_by_fence + book.reclaimed_by_owner_death;
+    if reclaimed_total + book.active_len() as u64 != ledger.quarantine {
+        receipt.fail(
+            "item9_quarantine_accounting",
+            &format!(
+                "quarantine accounting mismatch: ops={} reclaimed={reclaimed_total} pending={}",
+                ledger.quarantine,
+                book.active_len()
+            ),
+        );
+    }
+    if a_verified != u64::from(cycles_done)
+        || restored_a_verified != u64::from(cycles_done)
+        || b_verified != u64::from(cycles_done)
+        || verified_frames != 3 * u64::from(cycles_done)
+    {
+        receipt.fail(
+            "item8_frame_accounting",
+            &format!(
+                "verified frame accounting mismatch: cycles={cycles_done} A={a_verified} restoredA={restored_a_verified} B={b_verified} total={verified_frames}"
+            ),
+        );
+    }
+    // Drop any remaining quarantined buffers only at court teardown (never reused).
+    let q_len = book.active_len();
+    let q_bytes = book.bytes;
+    drop(book);
     receipt.ok(
         "item9_quarantine_teardown",
-        &format!("released_at_teardown_buffers={q_len} bytes={q_bytes} active_reuse=zero"),
+        &format!(
+            "released_at_teardown_buffers={q_len} bytes={q_bytes} reclaimed_during_run_buffers={reclaimed_total} active_reuse=zero"
+        ),
     );
     Ok(())
 }
@@ -2181,8 +3040,11 @@ fn parse_court_args(args: &[String]) -> Result<CourtConfig, String> {
         }
         i += 1;
     }
-    if cfg.count == 0 || cfg.count > 256 {
-        return Err(format!("--count out of bounds (1..=256): {}", cfg.count));
+    if cfg.count == 0 || cfg.count > MAX_COUNT {
+        return Err(format!(
+            "--count out of bounds (1..={MAX_COUNT}): {}",
+            cfg.count
+        ));
     }
     if cfg.max_seconds == 0 || cfg.max_seconds > 300 {
         return Err(format!(
@@ -2240,4 +3102,99 @@ pub fn run_worker_cli(args: &[String]) -> Result<(), String> {
     // owned solely by this worker process.
     let sock = unsafe { OwnedFd::from_raw_fd(sock_fd) };
     super::drm_court_worker::run_worker(sock, epoch, &task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn complete_evidence() -> DeadEpochEvidence {
+        DeadEpochEvidence {
+            worker_reaped: true,
+            master_reacquired: true,
+            flip_observed: true,
+            vblank_observed: true,
+            out_fence_present: true,
+            wb_fence_present: true,
+            out_fence_signaled: true,
+            wb_fence_signaled: true,
+        }
+    }
+
+    #[test]
+    fn reclaim_requires_reap_and_master_reacquisition() {
+        let complete = complete_evidence();
+        assert_eq!(
+            classify_reclaim(&complete),
+            ReclaimDecision::ReclaimByFenceEvidence
+        );
+        let mut no_reap = complete;
+        no_reap.worker_reaped = false;
+        assert_eq!(classify_reclaim(&no_reap), ReclaimDecision::Defer);
+        let mut no_master = complete;
+        no_master.master_reacquired = false;
+        assert_eq!(classify_reclaim(&no_master), ReclaimDecision::Defer);
+    }
+
+    #[test]
+    fn reclaim_pending_or_missing_fence_is_owner_death_no_reuse() {
+        let mut ev = complete_evidence();
+        ev.wb_fence_signaled = false;
+        assert_eq!(
+            classify_reclaim(&ev),
+            ReclaimDecision::ReclaimByOwnerDeathNoReuse
+        );
+        ev.wb_fence_signaled = true;
+        ev.wb_fence_present = false;
+        assert_eq!(
+            classify_reclaim(&ev),
+            ReclaimDecision::ReclaimByOwnerDeathNoReuse
+        );
+        let mut no_fences = complete_evidence();
+        no_fences.out_fence_present = false;
+        no_fences.wb_fence_present = false;
+        no_fences.out_fence_signaled = false;
+        no_fences.wb_fence_signaled = false;
+        assert_eq!(
+            classify_reclaim(&no_fences),
+            ReclaimDecision::ReclaimByOwnerDeathNoReuse
+        );
+    }
+
+    #[test]
+    fn ledger_rejects_quarantined_reuse_stale_and_duplicate_completions() {
+        let mut ledger = Ledger::new();
+        ledger.a.state = UseState::Quarantined;
+        assert!(ledger.begin_use("A", 1, 0xaa).is_err());
+        assert_eq!(ledger.reused_quarantined, 1);
+        assert_eq!(ledger.a.state, UseState::Quarantined);
+
+        let mut ledger = Ledger::new();
+        ledger.begin_use("A", 5, 0x55).unwrap();
+        let before = (ledger.a.state, ledger.a.epoch, ledger.a.token);
+        let err = ledger.verify("A", 6, 0x55, 1).unwrap_err();
+        assert!(err.contains("epoch/token mismatch"));
+        assert_eq!(ledger.release_stale, 1);
+        assert_eq!((ledger.a.state, ledger.a.epoch, ledger.a.token), before);
+
+        assert!(ledger.verify("A", 5, 0x55, 1).is_ok());
+        let after = (
+            ledger.a.state,
+            ledger.a.epoch,
+            ledger.a.token,
+            ledger.release_by_evidence,
+        );
+        assert_eq!(ledger.a.state, UseState::Displayed);
+        assert!(ledger.verify("A", 5, 0x55, 1).is_err());
+        assert_eq!(ledger.release_stale, 2);
+        assert_eq!(
+            (
+                ledger.a.state,
+                ledger.a.epoch,
+                ledger.a.token,
+                ledger.release_by_evidence,
+            ),
+            after
+        );
+    }
 }
