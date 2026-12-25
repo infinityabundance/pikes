@@ -114,6 +114,7 @@ docs/
   contracts.md           # executed M0 contracts and limits
   evidence.md            # commands, results, artifacts, known losses
   compatibility.md       # audited Omarchy v4.6.3 integration matrix
+  smithay-seam.md        # source audit: DRM/exporter/seat seam for accelerated worker
 ```
 
 ## License

@@ -33,10 +33,14 @@ integration or model is implemented.
 - **Decision:** Depend on `smithay 0.7.1` with `default-features = false` and
   only `wayland_frontend` for `wl_compositor`/`wl_surface`, `wl_shm`,
   `wl_output`. Implement a minimal `xdg_wm_base` v1 / `xdg_surface` /
-  `xdg_toplevel` handler directly with `wayland-protocols` because Smithay's
-  `XdgShellState` requires a full `SeatHandler` (`docs/upstreams.md` §2).
-- **Alternatives:** Pull in Smithay's XDG shell plus a stub seat just to
-  satisfy bounds (rejected: promising input state we do not implement);
+  `xdg_toplevel` handler directly with `wayland-protocols`. The seam audit
+  (`docs/smithay-seam.md`) shows `XdgShellState::new` itself needs only
+  `GlobalDispatch<XdgWmBase, ()>`; only `Dispatch<XdgPopup>` requires
+  `XdgShellHandler + SeatHandler`. The direct subset is therefore a scope
+  choice: popups/seat behavior are not implemented, and we reject popups
+  explicitly instead of pulling in an input stack we cannot honor.
+- **Alternatives:** Pull in Smithay's XDG shell with a minimal seat stub now
+  (deferred: would advertise XDG behavior/popups tied to unimplemented input);
   implement all core protocol by hand (rejected: unnecessary risk).
 - **Risk:** Our subset does not advertise features it cannot honor (no
   popups, no resize configure, no states); clients needing more will see
@@ -46,9 +50,10 @@ integration or model is implemented.
   `wayland-client` SHM clients through configure/ack, commit, callback,
   release, disconnect and surface destroy/recreate. Popups are explicitly
   rejected (not silently accepted).
-- **Reverse if:** Seat/input arrival makes Smithay's XDG shell integration
-  usable, or the audited Omarchy shell needs xdg-shell behavior this subset
-  cannot express safely.
+- **Reverse if:** When input/seat work begins, switch to Smithay's
+  `XdgShellState` (with `XdgShellHandler` and a real `SeatHandler`) unless an
+  audited client need justifies keeping a narrower handler; do so with tests
+  for popups/configure semantics.
 
 ## D3 — Persistent authority owns connections; replaceable worker over bounded IPC
 
@@ -349,3 +354,44 @@ integration or model is implemented.
 - **Reverse if:** M3 begins with a strictly typed proposal schema, closed
   action enum, authority-side deterministic validation/rollback, and held-out
   fault evaluation.
+
+## D15 — Accelerated presentation seam: worker owns renderer/DRM/seat; authority owns resources
+
+- **Decision (provisional, from the source audit in `docs/smithay-seam.md`):**
+  For a future accelerated worker, the persistent authority should continue
+  to own protocol objects, committed scene/resource identities and leases;
+  the replaceable worker should own the process-local Smithay pieces
+  (`GlesRenderer` is `!Send`, `LibSeatSession`/DRM master state are
+  process-local, `DrmCompositor` consumes renderer/allocator/exporter and
+  vblank events). The authority sends typed resource descriptors/fds and
+  scene metadata; the worker returns epoch-tagged completion and scanout
+  evidence (page-flip/vblank). The pure core never holds renderer or hardware
+  handles.
+- **Observed blockers (not hypotheses):** public `UnderlyingStorage` and
+  `ExportBuffer` only accept Wayland or allocator buffers and `DrmCompositor`
+  rejects memory-backed elements, so authority-owned dmabufs have no public
+  zero-copy direct-scanout path without a `WlBuffer` or allocator shim; that
+  is an upstream seam gap to narrow or upstream rather than fork. There is no
+  Smithay API to hand a live DRM master/libseat session from a dead worker to
+  a replacement; reacquisition behavior under libseat/logind/seatd is
+  unverified. `DrmEvent` exposes vblank crtc/metadata, not out-fence results.
+- **Alternatives:** Keep DRM device/master in the authority (rejected for the
+  first experiment: it reintroduces driver/seat interaction into the
+  persistent authority and does not solve renderer process-locality); fork
+  Smithay (rejected: prefer narrowing the contract or a small upstream seam
+  once a public-API experiment shows the gap concretely).
+- **Risk:** A worker crash may lose DRM master/seat access or leave scanout
+  execution unverified; without proven scanout retirement, the R3 recovery
+  tier must stay unadvertised. GL composition of authority dmabufs would still
+  rely on contents remaining valid; a client dmabuf fd is not a recoverable
+  committed image after release.
+- **Acceptance (all currently NOT RUN):** enable only the needed Smithay
+  features in a disposable build, implement the smallest nested/software-GL
+  experiment, then an atomic `TEST_ONLY`/scanout experiment in a disposable VM
+  or approved host; prove outstanding use tracking until page-flip completion,
+  safe retirement/quarantine when proof is missing, seat/master reacquisition
+  after worker death, and no extra full-frame copy on the healthy path. Only
+  then advertise R2/R3 for the tested backend.
+- **Reverse if:** A public-API experiment shows scanout/reacquisition cannot be
+  made safe in the tested tier; retain the software R1 tier and document the
+  narrower recovery contract instead of over-claiming.

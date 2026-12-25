@@ -72,14 +72,15 @@ Paths are relative to `smithay-0.7.1/src/` in the locked crate source.
 | SHM error handling / SIGBUS | `BufferAccessError::BadMap` (`wayland/shm/mod.rs:191`, `:255-262`); the pool installs a process-wide SIGBUS guard, maps with `memmap2`, and catches access faults (`wayland/shm/pool.rs:130,166`). | A truncated backing memfd yields an error, not an authority crash; verified by `tests/hostile.rs::truncated_shm_pool_does_not_kill_authority_or_other_client`. |
 | SHM pool/buffer validation | `ShmPool::create_buffer` validates offset, positive width/height, stride/bpp, `i32` height bound and pool bounds; unsupported or unknown formats post `wl_shm` protocol errors (`wayland/shm/handlers.rs:119-194`). | Malformed stride/unknown format kills only the offending connection (verified by `tests/hostile.rs`). Formats are limited to the mandatory `ARGB8888`/`XRGB8888` because Pikes calls `ShmState::new(&dh, [])` (`wayland/shm/mod.rs:142-160`). |
 | SHM pool size/resize | `create_pool` rejects `size <= 0` and mmap failure; `resize` rejects shrinking and mremap failure (`wayland/shm/handlers.rs:68-89,190-207`). `Pool` defers unmapping/fd close to a dedicated drop thread (`wayland/shm/pool.rs`). | A dropped pool may close later on Smithay's drop thread; Pikes owns snapshots separately in sealed memfds. |
-| XDG shell needs a seat | Smithay's XDG popup handlers require `SeatHandler` (`wayland/shell/xdg/handlers/surface/popup.rs:4,22`); `XdgShellState::new` expects a state implementing the full keyboard/pointer/seat traits (doc example `wayland/shell/xdg/mod.rs:35-81`). | At M0 Pikes implements a minimal xdg-shell v1 subset directly (`src/session/wayland.rs`) instead of pulling in an input stack it cannot honor; popups are explicitly rejected with `xdg_wm_base` error `Role`. |
-| DRM composer seam | `DrmCompositor<A, F, U, G>` (`backend/drm/compositor/mod.rs:1046`) is generic over an `Allocator` and an `ExportFramebuffer`; frame state holds allocator buffers and exported framebuffers (`:826-839,942-963`). | **Observed API shape only.** Whether a small authority-owned resource element/exporter can reconstruct frames across processes, and how scanout in-flight uses are retired, has **not** been prototyped. Treat as an open seam (decision D8; hypothesis H3). |
+| XDG shell needs a seat **only for popups** | `XdgShellState::new` requires only `D: GlobalDispatch<XdgWmBase, ()> + 'static` (`wayland/shell/xdg/mod.rs:1229-1232`). `Dispatch<XdgPopup>` requires `XdgShellHandler + SeatHandler` (`wayland/shell/xdg/handlers/surface/popup.rs:18-24`), while `Dispatch<XdgToplevel>` does not (`handlers/surface/toplevel.rs:22-27`). | Correction to an earlier assumption: Pikes' direct xdg-shell v1 subset at M0 is a scope choice (popups/seat behavior are not implemented and must be explicitly rejected with `xdg_wm_base` error `Role`), not because `XdgShellState` itself is impossible without a seat. Revisit once input exists. |
+| DRM composer / exporter seam | `DrmCompositor<A: Allocator, F: ExportFramebuffer<A::Buffer>, U, G: AsFd + Clone>` (`backend/drm/compositor/mod.rs:1046-1095`); `render_frame` requires `R: Renderer + Bind<Dmabuf>` and `E: RenderElement<R>` (`:1684-1695`); `queue_frame`/`commit_frame`/`frame_submitted` (`:2433,2479,2604`); `GlesRenderer` is `!Send` (`backend/renderer/gles/mod.rs:313-314`); `LibSeatSession` is process-local (`backend/session/libseat.rs:30-58`). `UnderlyingStorage` and `ExportBuffer` accept only Wayland or allocator buffers, and `DrmCompositor` rejects memory-backed elements (`backend/renderer/element/mod.rs:101-109`; `backend/drm/exporter/mod.rs:23-40`; `backend/drm/compositor/mod.rs:334-347`). | **Full audit is in `docs/smithay-seam.md`.** Key observed constraints: the renderer/DRM/seat state is worker-owned (not `Send`/handoff-able), scanout evidence comes from vblank/page-flip events consumed by the worker, and authority-owned dmabufs have no public zero-copy direct-scanout path without a `WlBuffer` or allocator shim. This is an open M2 experiment (decision D15; hypothesis H3); nothing is prototyped. |
 
 ### Not yet inspected deeply (explicit gaps)
 
 - `DrmCompositor` plane allocation, exporter limitations, rendering/scanout
   completion evidence, leasing/retiring scanout on worker death, and whether a
-  native resource-backed render element can be built with public APIs.
+  native resource-backed render element can be built with public APIs: source
+  audit recorded in `docs/smithay-seam.md`; **no executable prototype** yet.
 - `wl-restart` source details beyond the README/socket handover model (see
   §3); Qt6 reconnect internals were not inspected from source.
 - Smithay input/seats, xdg activation/decorations, layer-shell, session-lock,
@@ -141,8 +142,13 @@ observed facts that constrain later gates:
   contains `wayland 1.26.0-1` as a system package regardless.
 - **H3 (worker seam):** A replaceable worker can keep using public Smithay
   primitives for DRM/nested presentation without a fork, while the authority
-  retains protocol objects and scene state. Only the SHM software worker path
-  is currently exercised; this seam remains to be prototyped.
+  retains protocol objects and scene state. `docs/smithay-seam.md` observes
+  that `GlesRenderer`, `LibSeatSession` and DRM master state are process-local
+  and that `UnderlyingStorage`/`ExportBuffer` lack an authority-dmabuf direct
+  scanout variant. A worker can plausibly own DRM/renderer/seat and compose
+  imported dmabufs into its own swapchain, but no code exists and live seat /
+  DRM-master reacquisition after worker death is unproven. Treat as an open
+  M2 experiment (D15).
 - **H4 (Omarchy adapter):** A small stable Pikes control API can satisfy the
   audited Quickshell/Hyprland integration points without impersonating
   unsupported Hyprland operations. Not designed or tested yet.
