@@ -57,7 +57,13 @@ a production protocol client, or physical scanout. A synthetic VKMS limitation
 was found: killing a client with a pending VKMS writeback composer job can
 fault `vkms_composer_worker` and wedge writeback out-fences; the worker splits
 scanout (kill point) from writeback capture and keeps a bounded retry
-(`docs/decisions.md` D36). Stages below are updated with **[OBS-GUEST]**
+(`docs/decisions.md` D36). D39's deterministic guest-only boundary fixture
+(`./lab/run drm-wb-crash`, `drm-wb-crash-1798222698`) shows the scheduled kill
+boundary is avoidance, not arbitrary-crash recovery: killing/closing a client
+with a pending VKMS writeback capture job wedges writeback out-fences for that
+boot while scanout stays healthy (no oops in the 13 single-shot cases); a
+keeper owning the source fb or draining completion avoids it, and no kernel
+fix was built/verified (candidate lifecycle fix documented; D39). Stages below are updated with **[OBS-GUEST]**
 markers; M2(b)/C-work that requires EGL export, `linux-dmabuf`/
 `linux-drm-syncobj-v1` protocols, Smithay production integration, seat/logind,
 physical hardware, or production out-fence support remains **BLOCKED**.
@@ -366,7 +372,11 @@ no physical scanout and no R2/R3; the guest worker is a raw-ioctl fixture with
 CPU dumb-buffer composition and a synthetic VKMS composer-fault limitation
 (mitigated by splitting scanout from writeback capture, D36; the D38 fault
 matrix does not solve that kernel limitation and only drains its injected
-writeback-fence case). Remaining
+writeback-fence case; D39 deterministically reproduces the pending-job
+writeback wedge in 13 fresh guests (`drm-wb-crash-1798222698`, 0 oops, 5
+writeback-healthy/8 wedged, all scanout-healthy) and records that arbitrary
+SIGKILL/close inside the pending window is not recovered; oracle verification
+depends on VKMS writeback health for that boot). Remaining
 C1/C2/C3 blockers are the production seat path
 (`LibSeatSession`/logind with pause/activate and VT), a Smithay-independent
 out-fence capture/report/validation wiring (Smithay 0.7.1 `DrmEvent` returns no
@@ -608,8 +618,10 @@ worked around on the live session.
   PRIME-import udmabuf/dma_heap; render-node GBM allocation `EACCES`; vgem
   absent; future timeline-point export `EINVAL`; the synthetic VKMS composer
   fault under a pending writeback job at client kill is documented and
-  mitigated only in the guest fixture (D38 does not solve it); production
-  DRM worker is not promoted. Procedure to unblock: §7 authorization
+  mitigated only in the guest fixture (D38 does not solve it; D39
+  deterministically reproduces the pending-job writeback wedge and explicitly
+  separates scheduled-kill avoidance from arbitrary-crash recovery; no kernel
+  fix claimed); production DRM worker is not promoted. Procedure to unblock: §7 authorization
   of a disposable VKMS-enabled VM and a production path that uses Smithay/seat.
 - **Hardware court status:** **BLOCKED / NOT RUN** — no authorized hardware
   environment, no physical output observation fixture, no approved reset/

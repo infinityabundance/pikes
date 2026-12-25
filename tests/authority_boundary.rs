@@ -169,6 +169,7 @@ fn drm_probe_is_cfg_gated_and_only_under_backend() {
             || rel == Path::new("src/backend/drm_session_worker.rs")
             || rel == Path::new("src/backend/drm_session_oracle.rs")
             || rel == Path::new("src/backend/drm_session_client.rs")
+            || rel == Path::new("src/backend/drm_wb_crash.rs")
             || rel == Path::new("src/main.rs")
         {
             continue;
@@ -216,6 +217,7 @@ fn drm_court_modules_are_cfg_gated_and_only_under_backend() {
             || rel == Path::new("src/backend/drm_session_worker.rs")
             || rel == Path::new("src/backend/drm_session_oracle.rs")
             || rel == Path::new("src/backend/drm_session_client.rs")
+            || rel == Path::new("src/backend/drm_wb_crash.rs")
             || rel == Path::new("src/main.rs")
         {
             continue;
@@ -309,6 +311,7 @@ fn drm_session_court_modules_are_cfg_gated_and_only_under_backend() {
         "drm_session_worker",
         "drm_session_oracle",
         "drm_session_client",
+        "drm_wb_crash",
     ] {
         assert!(
             backend_mod.contains(&format!(
@@ -335,6 +338,7 @@ fn drm_session_court_modules_are_cfg_gated_and_only_under_backend() {
             || rel == Path::new("src/backend/drm_session_worker.rs")
             || rel == Path::new("src/backend/drm_session_oracle.rs")
             || rel == Path::new("src/backend/drm_session_client.rs")
+            || rel == Path::new("src/backend/drm_wb_crash.rs")
             || rel == Path::new("src/main.rs")
         {
             continue;
@@ -345,6 +349,7 @@ fn drm_session_court_modules_are_cfg_gated_and_only_under_backend() {
             "drm_session_worker",
             "drm_session_oracle",
             "drm_session_client",
+            "drm_wb_crash",
         ] {
             assert!(
                 !source.contains(module),

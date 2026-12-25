@@ -2405,3 +2405,109 @@ integration or model is implemented.
   tests-only scalar oracle can be revisited. Keep strict exact-`ENOENT`
   retirement proof, no-reuse on submission uncertainty, and default campaign
   receipt stability.
+
+## D39 — Guest-only deterministic VKMS writeback pending-job failure-boundary investigation
+
+- **Decision:** keep the normal session court's two-phase scanout-then-capture
+  commit and scheduled kill boundaries unchanged, and make the limitation
+  explicit and experimentally bounded instead of conflating it with recovery.
+  Add a small guest-only, non-default feature-gated experiment
+  (`src/backend/drm_wb_crash.rs` under `drm-session-court`, staged
+  `mode=wb-crash`, `./lab/run drm-wb-crash`) that boots one fresh QEMU TCG
+  guest per fixed case and deterministically exercises VKMS writeback capture
+  with selectable points (`immediate`, `after_flip`, `at_vblank`) and failure
+  actions (`sigkill`, `close_fd`, `drop_master_close`, `disable_wb_sigkill`,
+  `drain_close`) plus owner/target variations (actor vs independent keeper for
+  source/wb framebuffers, target dma-buf holder fd, dma_heap vs dumb target).
+  The fixture records raw kernel/serial/klog evidence (oops/WARN/taint delta,
+  `oops_excerpt`) and replacement-probe scanout and writeback results, and
+  treats observed kernel faults as evidence rather than hiding or retrying
+  them. No production core/authority/worker/court logic was changed.
+- **Why:** the reviewer distinction is correct: placing scheduled `submit`
+  kills on the scanout-only commit phase avoids the known faulty VKMS
+  writeback window, but it is not recovery from an arbitrary SIGKILL inside
+  that window. The previous evidence recorded a `vkms_composer_worker` oops and
+  permanent `wb=false` epochs in pre-split stress (`drm-session-court-
+  1798215852`) without a deterministic isolated reproduction. This
+  investigation characterizes the boundary directly and honestly.
+- **Observed outcome (13/13 fresh TCG guests, 0 oops, 0 panic, 0 WARN delta,
+  0 taint, all guests stable):** killing or closing the client that owns the
+  *source* framebuffer while a writeback capture job is pending leaves
+  scanout healthy (replacement probe commit/flip/vblank/CRTC out-fence all
+  succeed) but permanently wedges writeback out-fences for that boot; the
+  probe's two capture attempts both time out their writeback out-fence after
+  1500 ms (`capture1_ok=no capture2_ok=no writeback_recovered_later=no`).
+  Cases that wedge: `capture_immediate_sigkill`,
+  `capture_after_flip_sigkill`, `capture_immediate_close_fd`,
+  `capture_immediate_drop_master_close`, `capture_disable_wb_sigkill`,
+  `keeper_owns_wb_fb_sigkill`, `holder_device_dmabuf_sigkill`,
+  `capture_dumb_target_sigkill`. Cases that remain healthy: control
+  scanout-only, `capture_at_vblank_sigkill` (completion before kill),
+  `capture_drain_wb_close` (drain before close), `keeper_owns_source_fb_
+  sigkill` and `keeper_owns_both_sigkill` (source fb lifetime not tied to the
+  dying client). Thus the trigger is removal/replacement of the client-owned
+  source framebuffer's CRTC state while the VKMS writeback job is pending, not
+  master drop, target fd lifetime, dma_heap vs dumb, writeback-fb ownership or
+  the connector-disable commit itself; a separate keeper holding the source fb
+  or draining the pending completion before teardown avoids it in the guest
+  fixture. The recorded `vkms_composer_worker` oops was **not** reproduced in
+  these single-shot cases; the original artifact oops remains an observed
+  pre-split stress/secondary fault, while the deterministic single-shot
+  consequence is the permanent one-job-lag writeback wedge.
+- **Mechanism status (observed vs hypothesis):** the observed wedge is a
+  guest fact. The source-based hypothesis (upstream `v7.3` VKMS/DRM writeback
+  review; no offline kernel source exists in the guest image) is that
+  `drm_file_free` -> `drm_fb_release` -> `drm_framebuffer_remove` ->
+  `atomic_remove_fb` replaces `output->composer_state` while the queued
+  `drm_writeback_job` has no `vkms_composer_worker` completion for its state;
+  the job stays at the FIFO head, so each later writeback completion signals
+  the previous job's out-fence and every new out-fence is one job behind.
+  `vkms_atomic_crtc_destroy_state` warning on pending `composer_work` then
+  freeing the state is a plausible path for the older composer-worker oops,
+  unverified here. No production or physical-GPU VKMS claim is made.
+- **Mitigation/kernel-fix decision:** tested and verified only in the synthetic
+  guest fixture: source-fb ownership by an independent keeper process or
+  draining writeback completion before close prevents the wedge; disabling
+  the writeback connector by commit, holding the target dmabuf fd, dropping
+  master, or owning the wb fb alone does not. These are avoidances, not
+  arbitrary-SIGKILL recovery; the court keeps its scheduled scanout-phase kill
+  boundary and does not claim arbitrary-crash recovery inside the writeback
+  window. A kernel fix is **NOT RUN / unverified**: the bounded 4 GiB/2 CPU
+  lab has no pinned kernel source/headers/build tree, the guest image and
+  `lab/guest.lock` are immutable pins, and a full matching kernel/module build
+  is outside the lab. Candidate upstream-scope fix: tie pending
+  `vkms_writeback_job` lifetime/completion to state replacement, complete or
+  fail/signal queued jobs when the CRTC/connector state is replaced or the
+  source fb is removed, and cancel/flush composer work before freeing a
+  `vkms_crtc_state`. No patch was written, built or loaded; any future GPL
+  kernel patch would remain clearly separated from first-party Apache code
+  and would require independent guest verification before any claim.
+- **Honest court limitation:** normal `./lab/run drm-session-court` scheduled
+  kills avoid the writeback-pending window by landing on the scanout-only
+  commit; an arbitrary worker SIGKILL/close inside the VKMS writeback pending
+  window is currently not recoverable in the guest without addressing the
+  kernel/KMS writeback-job lifetime limitation, and the court's independent
+  writeback-oracle verification depends on VKMS writeback health for that
+  boot. If writeback wedges, scanout-only evidence remains possible but
+  writeback-oracle verification cannot be claimed for that boot. The fixture's
+  probe reports this distinction explicitly; no walled-off recovery or hidden
+  failure is added to the normal court.
+- **Acceptance:** fresh bounded-lab artifacts in `docs/evidence.md`: full
+  `./lab/run drm-wb-crash` **13/13 executed** (`drm-wb-crash-1798222698`:
+  13 fresh guests, 0 oops/vkms_composer_worker/kernel_panic, 13 scanout ok,
+  5 writeback ok / 8 wedged, 0 probe unresponsive, guest wall 74 s, serial
+  55,108 B); default `drm-session-court` PASS (`drm-session-court-
+  1798222660`: 16 recoveries, 39 verified frames, `present_attempts_gt1=0`,
+  FD growth 0, RSS +164 KiB); `--fault-matrix` PASS 13/13
+  (`drm-session-court-1798222676`); `test` **109 passed + 1 ignored**;
+  `faults` 101/101 copy+arena; authority boundary 8/8; `drm-court` PASS
+  (`ok=105 unsupported=4`); `drm-smithay-seam` PASS; fmt/clippy/feature+
+  combined clippy PASS; feature lib tests 60 passed. TCG timings labelled
+  `guest_qemu_tcg_not_native`.
+- **Reverse if:** a verified kernel/VKMS fix or a production-safe keeper/
+  drain ownership design eliminates the wedge under the same deterministic
+  guest matrix (including arbitrary SIGKILL/close inside the pending window)
+  and normal writeback/scanout still pass; then the court may claim wider
+  crash recovery and this limitation note can be tightened. Until then keep
+  the distinction between scheduled-kill avoidance and arbitrary-crash
+  recovery explicit and keep observed kernel faults as evidence.

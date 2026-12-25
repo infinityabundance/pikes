@@ -39,3 +39,6 @@ pub mod drm_session_court;
 pub mod drm_session_oracle;
 #[cfg(feature = "drm-session-court")]
 pub mod drm_session_worker;
+// Guest-only deterministic VKMS writeback pending-job failure-boundary fixture.
+#[cfg(feature = "drm-session-court")]
+pub mod drm_wb_crash;

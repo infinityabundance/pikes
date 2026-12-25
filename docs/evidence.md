@@ -2746,3 +2746,158 @@ storage are now implemented).
   tests-only scalar oracle and docs. No full 256-cycle guest stress rerun was
   performed for the same reason; the default campaign and two fault-matrix
   seeds cover the changed paths.
+
+## Record: working tree (D39: guest-only deterministic VKMS writeback pending-job failure-boundary reproduction)
+
+- **Scope and fixture:** feature-gated guest-only experiment
+  `src/backend/drm_wb_crash.rs` (compiled only with non-default
+  `drm-session-court`, no new crate, `Cargo.lock` unchanged), selected by the
+  staged immutable initramfs entry `pikes drm-probe` via `mode=wb-crash`
+  (`./lab/run drm-wb-crash`). The host script `lab/drm_wb_crash.sh` re-verifies
+  `lab/guest.lock` pins, builds the feature binary offline, stages it with its
+  libc closure on a read-only virtio-9p share and boots one fresh bounded QEMU
+  TCG guest per fixed case (`-accel tcg`, 512 MiB/2 vCPU, no `/dev/kvm`, no
+  host devices, no network, serial cap 2 MiB, case timeout 55 s, case max 45 s,
+  total 600 s). Coordinator (`pikes drm-wb-crash`) holds no DRM descriptor;
+  owning actor (`pikes drm-wb-actor`) takes DRM master and creates the VKMS
+  writeback capture commit; optional independent keeper (`pikes drm-wb-keeper`)
+  owns a source writeback-client framebuffer (`keeper`) or target dma-buf
+  holder fd; fresh replacement probe (`pikes drm-wb-probe`) verifies scanout and
+  up to two writeback captures on a new DRM fd/master. Kernel evidence is read
+  from `/proc/sys/kernel/tainted` and `SYS_syslog` READ_ALL (with bounded
+  `/dev/kmsg` fallback) plus raw serial scanning; console loglevel is set to 7
+  only for the case. Coordinator emits `oops_evidence` / `oops_excerpt` and
+  `case_result`; observed kernel faults are recorded as evidence, not hidden.
+  **Synthetic guest VKMS only; no physical GPU, no R2/R3, no production DRM
+  promotion, no seat/logind/VT/lock.**
+- **Fixed 13-case reproduction matrix (fresh guest per case, 0 oops, 0 panic,
+  0 WARN delta, 0 taint, all 13 guests stable/poweroff, all 13 scanout ok):**
+
+| Case | Point / action / ownership | Observed oops / stack | Replacement probe outcome |
+|---|---|---|---|
+| `control_scanout_sigkill` | immediate SIGKILL, scanout-only (no writeback job) | no oops; tainted 0 | scanout yes, writeback yes (first capture) |
+| `capture_immediate_sigkill` | commit accepted then SIGKILL, actor owns source+wb fb, dma_heap target | no oops; no WARN/taint | scanout yes; capture1/capture2 flip+vblank+CRTC fence yes, **wb fence no after 1500 ms each**, `recovered_later=no`; **writeback wedged for boot** |
+| `capture_after_flip_sigkill` | flip/vblank event seen (`flip_ok=yes`), wb fence unsignaled, then SIGKILL | no oops; no WARN/taint | same permanent writeback wedge (`capture1/2 wb_fence=no`) |
+| `capture_at_vblank_sigkill` | after flip plus one more VBLANK, then SIGKILL | no oops | scanout yes, writeback yes (first capture) |
+| `capture_immediate_close_fd` | immediate explicit DRM fd close/exit | no oops | wedged (`capture1/2 wb_fence=no`) |
+| `capture_immediate_drop_master_close` | DROP_MASTER then close | no oops | wedged (master drop is not required) |
+| `capture_disable_wb_sigkill` | after flip, blocking commit disabling writeback connector (`CRTC_ID=0`,`WRITEBACK_FB_ID=0`), then SIGKILL | no oops | wedged (disabling connector alone does not drain/complete the in-flight job) |
+| `capture_drain_wb_close` | at VBLANK, wait for wb out-fence (`drained=yes drain_ms=21`), then close | no oops | scanout yes, writeback yes (drain avoids wedge) |
+| `keeper_owns_source_fb_sigkill` | immediate SIGKILL; separate keeper process owns source fb | no oops | scanout yes, writeback yes (no client source-fb removal commit) |
+| `keeper_owns_wb_fb_sigkill` | immediate SIGKILL; keeper owns wb fb only, actor owns source fb | no oops | wedged |
+| `keeper_owns_both_sigkill` | immediate SIGKILL; keeper owns source+wb fb | no oops | scanout yes, writeback yes |
+| `holder_device_dmabuf_sigkill` | immediate SIGKILL; keeper keeps target dma-buf fd alive, actor imports/owns wb fb | no oops | wedged (target buffer lifetime is not the trigger) |
+| `capture_dumb_target_sigkill` | immediate SIGKILL with dumb writeback target instead of dma_heap/PRIME | no oops | wedged (dma_heap/PRIME target is not required) |
+
+- **Observed guest facts (not hypotheses):** a SIGKILL or clean close of
+  the DRM client that owns the *source* framebuffer while a writeback capture
+  commit is pending leaves scanout healthy (fresh probe scanout commit, flip,
+  vblank, CRTC out-fence all succeed) but permanently prevents writeback
+  out-fences from signaling for that boot: both probe capture attempts commit,
+  flip, vblank and signal the CRTC fence, then time out their writeback
+  out-fence after 1500 ms (`capture1_ok=no capture2_ok=no
+  writeback_recovered_later=no cleanup=skipped`). Keeping the source
+  framebuffer owned by a separate keeper process prevents the wedge; draining
+  the pending writeback fence before close prevents it; keeping the target
+  dma-buf fd alive, using a dumb target, dropping master before close, owning
+  only the writeback framebuffer, or issuing a blocking writeback-disable
+  commit do not. No case in this matrix produced a kernel oops, `WARNING:`
+  line, panic or taint (`fault_markers_delta=0 warnings_delta=0
+  tainted_after=0`), and every guest remained stable enough to run the probe
+  and power off normally. The previously recorded pre-split stress artifact
+  `drm-session-court-1798215852` (ring log `Oops` in
+  `vkms_composer_worker+0x168/0x250 [vkms ...]`, CR2 `0000561e129b5000`, then
+  `crtc=true wb=false` for subsequent epochs) is **not** reproduced by any
+  single-shot deterministic point here; the deterministic consequence observed
+  instead is the permanent writeback-fence wedge, which is the same
+  `wb=false` symptom and is itself an unrecovered boot-level failure. The
+  recorded oops remains a previously observed stress/secondary kernel fault,
+  not something this fixture claims to have eliminated or reproduced.
+- **Mechanism (source/upstream hypothesis, separately labelled):** reviewed
+  pinned-version-aligned upstream `v7.3` `vkms_writeback.c`, `vkms_composer.c`,
+  `vkms_crtc.c`, `vkms_drv.h`, `drm_writeback.c`, `drm_file.c`,
+  `drm_framebuffer.c` and `drivers/gpu/drm/drm_vblank_helper.c` (bounded
+  research fetch only; no kernel source/headers exist in the immutable guest
+  image and no kernel build was attempted). In that source, closing the fd
+  triggers `drm_file_free` -> `drm_fb_release` -> `drm_framebuffer_remove` ->
+  `atomic_remove_fb` for the client-owned source fb, which commits a new CRTC
+  state disabling the plane and replaces `output->composer_state`;
+  `vkms_wb_atomic_commit` stores pending job state
+  (`crtc_state->active_writeback`, `wb_pending=true`) and queues the job on
+  `wb_connector.job_queue`; only `vkms_composer_worker` signals completion via
+  `drm_writeback_signal_completion` FIFO pop when composing the state whose
+  `wb_pending` is set. If the state carrying the pending job is replaced/freed
+  before the vblank timer schedules and runs its composer work, the job stays
+  at the head of `job_queue`; each later writeback job's completion pops the
+  *previous* job's out-fence, so every new out-fence is permanently one job
+  behind (matching the observed capture1/capture2 `wb_fence=no` while flip/
+  vblank/CRTC fence work), and scanout remains independent. `vkms_atomic_crtc_
+  destroy_state` only warns on pending `composer_work` then frees the state,
+  a plausible source of the older `vkms_composer_worker` oops when the work
+  runs on a destroyed/replaced state; that UAF path is a hypothesis here, not
+  directly observed in these single-shot runs. These are source-based
+  hypotheses and synthetic guest observations, not a production VKMS claim.
+- **Mitigation/kernel-fix feasibility:** verified guest-level avoidance paths
+  are (1) an independent keeper process holding the source framebuffer (or
+  framebuffer ownership not tied to the dying worker) and (2) draining the
+  pending writeback completion before close/teardown where teardown is not an
+  arbitrary SIGKILL. Neither is applied to the normal court worker (no
+  production/core change; the court's scheduled `submit` kill deliberately
+  lands on the scanout-only commit phase, which has no pending writeback job).
+  A kernel fix was **NOT RUN / unverified**: the bounded 4 GiB/2 CPU lab has
+  no kernel source/headers/build tree, the guest image and `lab/guest.lock` are
+  immutable pins, and building a full matching 7.3.9 kernel/module is outside
+  the bounded lab. Candidate upstream-scope fix (lifecycle, to be built and
+  verified only in a separately authorized lab/guest image): ensure a pending
+  `vkms_writeback_job` is completed/failed/signaled when its CRTC/connector
+  state is replaced or the source framebuffer is removed (for example anchor
+  the composer state/job lifetime to the work item, cancel/flush pending
+  composer work before freeing `vkms_crtc_state`, and avoid leaving a queued
+  job stranded when `composer_state` switches). No kernel patch was written or
+  loaded; no fix claim is made.
+- **Commands, results and fresh artifacts:**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | Bounded memory/cpu/pids/net/uid/toolchain/image/guest checks. | `doctor-1798222320` |
+| `./lab/run fmt-fix`, `fmt` | **PASS** | Formatting applied/checked. | `fmt-fix-1798222575`, `fmt-1798222576` |
+| `./lab/run clippy` | **PASS** | Default `--all-targets -- -D warnings`. | `clippy-1798222580` |
+| `./lab/run shell -- sh -c 'cargo clippy --locked --offline --all-targets --features drm-session-court -- -D warnings && cargo clippy ... --features drm-session-court,drm-smithay-seam,accelerated-gl -- -D warnings'` | **PASS** | Feature and combined-feature clippy exit 0 (also `shell-1798222366`). | `shell-1798222582` |
+| `./lab/run shell -- sh -c 'cargo test --locked --offline --lib --features drm-session-court'` | **PASS** | Feature lib tests **60 passed** (includes 2 new wb-crash parse/klog unit tests). | `shell-1798222371` |
+| `./lab/run drm-wb-crash` | **PASS** | 13/13 fixed cases executed (one fresh TCG guest each): 0 oops/vkms_composer_worker/kernel_panic, 13 scanout ok, **5 writeback ok / 8 wedged**, 0 probe unresponsive; guest total wall 74 s, 55,108 serial bytes, binary `7c62d67d...`, kernel 7.3.9-arch1-1. | `drm-wb-crash-1798222698` |
+| `./lab/run drm-wb-crash --case control_scanout_sigkill` (smoke) | **PASS** | 1/1, scanout+writeback yes. | `drm-wb-crash-1798222377` |
+| `./lab/run drm-wb-crash --case capture_immediate_sigkill --case capture_after_flip_sigkill --case capture_at_vblank_sigkill` | **PASS** | 3/3: immediate and after_flip wedge (`wb=false`), at_vblank healthy; 0 oops. | `drm-wb-crash-1798222388` |
+| `./lab/run test` | **PASS** | **109 passed + 1 ignored** (52 lib, 8 authority_boundary, 8 bench, 1 faults, 8 hostile, 7 input, 21 integration, 4 journal; ignored `faults_extended`); 25 s, peak 611,119,104 B, `oom_kill=0`. | `test-1798222588` |
+| `./lab/run faults` | **PASS** | 101/101 copy and 101/101 arena. | `faults-1798222616` |
+| `./lab/run shell -- sh -c 'cargo test --locked --offline --test authority_boundary'` | **PASS** | Authority boundary **8/8** (new gated-module wiring included). | `shell-1798222618` |
+| `./lab/run drm-court` | **PASS** | Unchanged guest probe+court `ok=105 unsupported=4 failed=0`. | `drm-court-1798222621` |
+| `./lab/run drm-smithay-seam` | **PASS** | Unchanged seam fixture `seam result=PASS` (guest wall 10 s). | `drm-smithay-seam-1798222646` |
+| `./lab/run drm-session-court` | **PASS** | Default seed `20261225`, 16 recoveries, 39 verified frames, boundaries `after_flip:3,handoff:3,idle:4,retiring:3,submit:3`, `present_attempts_gt1=0`, FD growth 0, RSS +164 KiB, accepted 2, journal 75 lines. | `drm-session-court-1798222660` |
+| `./lab/run drm-session-court --fault-matrix` | **PASS** | 13/13 cases, `before_commit_retries=5 after_commit_uncertain=8 before_commit_exhausted=1 retire_rejected=2 fatal_epochs=11 authority_replacements=11 reused_pending=0 fake_retirement_evidence=0 oracle=exact...`, FD growth 0, RSS +96 KiB. | `drm-session-court-1798222676` |
+
+- **TCG timings (label=guest_qemu_tcg_not_native, not native):** full matrix
+  `drm-wb-crash-1798222698`: 13 fresh guests, total wall 74 s, build 0 s
+  (cached), per-case QEMU wall 3–8 s (healthy/control/drain/keeper cases 3–4 s;
+  wedged cases 6–8 s due to two 1500 ms writeback-fence probe waits); worst
+  `capture_dumb_target_sigkill` 7 s; serial total 55,108 B. All guest timings
+  are QEMU TCG only and not native performance.
+- **What this record proves / non-claims:** in the synthetic VKMS guest, a
+  writeback-capture client killed/closed while its writeback job is pending
+  deterministically leaves scanout working but permanently wedges writeback
+  out-fences for that boot (one-job-lag); keeping the source framebuffer alive
+  in an independent keeper or draining completion before close avoids it;
+  target-fd lifetime, master drop, dumb vs dma_heap, writeback-fb ownership and
+  writeback-connector-disable commits are not the trigger. The normal court's
+  scheduled `submit` kill lands on the scanout-only phase and avoids this
+  faulty window; that is **not** arbitrary-crash recovery inside the window,
+  and the court's writeback-oracle verification depends on VKMS writeback
+  health for the boot. No kernel oops was observed in these 13 single-shot
+  cases; the older recorded `vkms_composer_worker` oops remains unverified as a
+  single-shot deterministic point, and no kernel fix was built or claimed.
+  Synthetic virtual-kernel evidence only; no physical GPU, R2/R3, seat/logind/
+  VT/lock, production DRM backend promotion, or protocol dmabuf/syncobj.
+- **NOT RUN:** `./lab/run faults-extended` (100,000-recovery extended court) —
+  production authority/core/worker state machines were not changed; changes
+  are feature-gated guest test fixture, lab launcher/script and docs. Kernel
+  build/patch verification — infeasible in the bounded 4 GiB/2 CPU immutable-
+  guest lab as explained above; candidate fix documented, not claimed.

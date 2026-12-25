@@ -1651,7 +1651,29 @@ advertised as a supported session or recovery mode.
   later capture commit means a killed epoch never has an in-flight writeback
   job, while every displayed frame still carries real kernel writeback and
   writeback out-fence evidence. This is a synthetic VKMS constraint, not a
-  production DRM behavior claim.
+  production DRM behavior claim. **Writeback-health limitation (D39):** the
+  scheduled `submit` kill boundary avoids the faulty writeback-pending window;
+  it is **not** recovery from an arbitrary worker SIGKILL/close inside that
+  window. The deterministic guest reproduction
+  (`./lab/run drm-wb-crash`, staged `mode=wb-crash`, 13 fixed fresh-guest
+  cases) observed: a client SIGKILL/close while a VKMS writeback capture job
+  is pending (immediate or after flip) leaves scanout healthy but permanently
+  wedges writeback out-fences for that boot (`capture1/2 wb_fence=no` after
+  1500 ms, `writeback_recovered_later=no`), with no kernel oops/WARN/taint in
+  those single-shot runs; killing after a vblank (`at_vblank`), draining the
+  writeback fence before close, or keeping the source framebuffer owned by a
+  separate keeper process avoids the wedge; master drop, target dma-buf fd
+  lifetime, dumb vs dma_heap target, keeper owning only the writeback fb, and
+  a blocking writeback-connector-disable commit do not. The older recorded
+  `vkms_composer_worker` oops is not reproduced by these single-shot points and
+  remains an unverified stress/secondary fault; a kernel fix was NOT RUN
+  (immutable guest pins, no kernel source/build tree in the 4 GiB/2 CPU lab).
+  Therefore the court's writeback-oracle verification depends on VKMS
+  writeback health for that boot: if writeback wedges, scanout-only evidence
+  may remain possible but writeback-oracle verification cannot be claimed.
+  The court does not hide or retry around a wedged kernel; it changes no
+  production state machine and makes no arbitrary-crash-recovery or kernel-fix
+  claim.
 - **Oracle independence boundary:** the oracle's verification logic and
   expected pixels are independent of the worker/authority; it owns the writeback
   buffer pages/mapping and clears them on every worker handshake, so restored

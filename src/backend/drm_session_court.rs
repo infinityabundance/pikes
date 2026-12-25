@@ -308,6 +308,10 @@ pub fn run_staged_if_selected(path: &Path) -> Result<bool, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("read {}: {}", path.display(), io_err(&e))),
     };
+    if let Some(wb_cfg) = super::drm_wb_crash::parse_staged_config(&text)? {
+        super::drm_wb_crash::run_case(wb_cfg)?;
+        return Ok(true);
+    }
     let Some(cfg) = parse_staged_config(&text)? else {
         return Ok(false);
     };

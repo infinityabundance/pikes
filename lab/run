@@ -1136,6 +1136,129 @@ cmd_drm_smithay_seam() {
     return 1
 }
 
+cmd_drm_wb_crash() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    _case_args=""
+    _case_timeout="${PIKES_GUEST_WB_CASE_TIMEOUT:-55}"
+    _case_max_seconds="${PIKES_GUEST_WB_MAX_SECONDS:-45}"
+    _total_timeout="${PIKES_GUEST_WB_TOTAL_TIMEOUT:-600}"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --case)
+                [ $# -ge 2 ] || die "--case requires a value"
+                case "$2" in ''|*[!A-Za-z0-9_]*) die "invalid --case id: $2" ;; esac
+                _case_args="$_case_args --case $2"; shift 2 ;;
+            --case-timeout) [ $# -ge 2 ] || die "--case-timeout requires a value"; _case_timeout="$2"; shift 2 ;;
+            --case-max-seconds) [ $# -ge 2 ] || die "--case-max-seconds requires a value"; _case_max_seconds="$2"; shift 2 ;;
+            --total-timeout) [ $# -ge 2 ] || die "--total-timeout requires a value"; _total_timeout="$2"; shift 2 ;;
+            *) die "unknown drm-wb-crash option: $1" ;;
+        esac
+    done
+    for _v in "$_case_timeout" "$_case_max_seconds" "$_total_timeout"; do
+        case "$_v" in ''|*[!0-9]*) die "drm-wb-crash numeric argument expected: $_v" ;; esac
+    done
+    require_image; compute_budget; refuse_budget; check_disk
+    _rc=0
+    verify_guest_artifacts || _rc=$?
+    case "$_rc" in
+        0) ;;
+        3) log "drm-wb-crash: SKIP: lab/guest.lock missing; run ./lab/run drm-image (explicit network phase)"; return 3 ;;
+        2) log "drm-wb-crash: SKIP: cached guest artifacts missing under $STATE/guest; run ./lab/run drm-image"; return 3 ;;
+        4) log "drm-wb-crash: FAIL: lab/guest.lock pins do not match manifest (snapshot=$PIKES_ARCH_SNAPSHOT); run ./lab/run drm-image --force"; return 1 ;;
+        1) log "drm-wb-crash: FAIL: cached guest artifact hash/config mismatch against lab/guest.lock; run ./lab/run drm-image --force"; return 1 ;;
+        *) log "drm-wb-crash: FAIL: guest artifact verification error rc=$_rc"; return 1 ;;
+    esac
+    _out="$(artifact_dir drm-wb-crash)"
+    _status=0
+    run_bounded "drm-wb-crash" "$PIKES_IMAGE_TAG" "1000:1000" "none" "${PIKES_DRM_WB_CRASH_TIMEOUT:-660}" "$_out" "drm" -- \
+        sh /pikes/lab/drm_wb_crash.sh $_case_args \
+        --case-timeout "$_case_timeout" --case-max-seconds "$_case_max_seconds" \
+        --total-timeout "$_total_timeout" || _status=$?
+    _receipt="$_out/receipt.txt"
+    _gm() { awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_out/guest-metrics.txt" 2>/dev/null || true; }
+    _hs() { awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_out/host-summary.txt" 2>/dev/null || true; }
+    _host_result="$(_hs result)"
+    _host_reason="$(_hs reason)"
+    _cases_total="$(_hs cases_total)"
+    _cases_passed="$(_hs cases_passed)"
+    _cases_failed="$(_hs cases_failed)"
+    _cases_skipped="$(_hs cases_skipped)"
+    _oops_cases="$(_hs observed_oops_cases)"
+    _vkms_cases="$(_hs observed_vkms_composer_oops_cases)"
+    _panic_cases="$(_hs observed_kernel_panic_cases)"
+    _wedge_cases="$(_hs observed_wedge_cases)"
+    _scanout_cases="$(_hs observed_scanout_ok_cases)"
+    _wb_ok_cases="$(_hs observed_writeback_ok_cases)"
+    _unresponsive_cases="$(_hs observed_probe_unresponsive_cases)"
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_out/metrics.txt" 2>/dev/null || true)"
+    _verdict=""
+    _reason=""
+    if [ "$_status" = "124" ] || [ "$_timed" = "yes" ]; then
+        _verdict="FAIL"; _reason="container timed out after ${PIKES_DRM_WB_CRASH_TIMEOUT:-660}s"
+    elif [ "$_status" = "2" ]; then
+        _verdict="FAIL"; _reason="harness error (build/staging/qemu launch); see console.log"
+    elif [ "$_status" != "0" ]; then
+        _verdict="FAIL"; _reason="host experiment result=${_host_result:-missing} reason=${_host_reason:-unknown} exit=$_status"
+    elif [ "$_host_result" != "PASS" ]; then
+        _verdict="FAIL"; _reason="host result=${_host_result:-missing} reason=${_host_reason:-unknown}"
+    elif [ "${_cases_total:-0}" = "0" ]; then
+        _verdict="FAIL"; _reason="no cases selected"
+    else
+        _verdict="PASS"
+        _reason="experiment completed (${_cases_passed}/${_cases_total} cases; observed kernel oops cases=${_oops_cases}; scope=synthetic/virtual-kernel VKMS writeback crash boundary; observed oopses recorded, not hidden; not physical GPU/R2/R3)"
+    fi
+    {
+        printf 'verdict=%s\n' "$_verdict"
+        printf 'reason=%s\n' "$_reason"
+        printf 'host_result=%s\n' "${_host_result:-}"
+        printf 'host_reason=%s\n' "${_host_reason:-}"
+        printf 'cases_total=%s\n' "${_cases_total:-}"
+        printf 'cases_passed=%s\n' "${_cases_passed:-}"
+        printf 'cases_failed=%s\n' "${_cases_failed:-}"
+        printf 'cases_skipped=%s\n' "${_cases_skipped:-}"
+        printf 'observed_oops_cases=%s\n' "${_oops_cases:-}"
+        printf 'observed_vkms_composer_oops_cases=%s\n' "${_vkms_cases:-}"
+        printf 'observed_kernel_panic_cases=%s\n' "${_panic_cases:-}"
+        printf 'observed_wedge_cases=%s\n' "${_wedge_cases:-}"
+        printf 'observed_scanout_ok_cases=%s\n' "${_scanout_cases:-}"
+        printf 'observed_writeback_ok_cases=%s\n' "${_wb_ok_cases:-}"
+        printf 'observed_probe_unresponsive_cases=%s\n' "${_unresponsive_cases:-}"
+        printf 'container_exit=%s\n' "$_status"
+        printf 'case_timeout_s=%s\n' "$_case_timeout"
+        printf 'case_max_seconds=%s\n' "$_case_max_seconds"
+        printf 'total_timeout_s=%s\n' "$_total_timeout"
+        printf 'total_wall_s=%s\n' "$(_gm total_wall_s)"
+        printf 'build_s=%s\n' "$(_gm build_s)"
+        printf 'serial_total_bytes=%s\n' "$(_gm serial_total_bytes)"
+        printf 'qemu_version=%s\n' "$(_gm qemu_version)"
+        printf 'accel=%s\n' "$(_gm accel)"
+        printf 'binary_sha256=%s\n' "$(_gm binary_sha256)"
+        printf 'kernel_release=%s\n' "$(guest_lock_get kernel_release)"
+        printf 'kernel_image_sha256=%s\n' "$(guest_lock_get kernel_image_sha256)"
+        printf 'initramfs_sha256=%s\n' "$(guest_lock_get initramfs_sha256)"
+        printf 'kernel_config_sha256=%s\n' "$(guest_lock_get kernel_config_sha256)"
+        printf 'receipt=%s\n' "$_receipt"
+    } > "$_out/summary.txt"
+    _wall="$(_gm total_wall_s)"
+    _build="$(_gm build_s)"
+    log "drm-wb-crash: result=$_verdict ($_reason)"
+    log "drm-wb-crash: qemu_version=$(_gm qemu_version); guest_total_wall=${_wall:-?}s build=${_build:-?}s accel=$(_gm accel)"
+    log "drm-wb-crash: guest kernel=$(guest_lock_get kernel_release) binary_sha256=$(_gm binary_sha256)"
+    if [ -f "$_out/cases.txt" ]; then
+        log "drm-wb-crash: per-case results:"
+        grep -a '^PIKES-DRM-WB-CRASH-HOST: case=' "$_out/cases.txt" || true
+    fi
+    if [ -f "$_receipt" ]; then
+        log "drm-wb-crash: case_result/oops_evidence lines (bounded):"
+        grep -aE '^PIKES-DRM-WB-CRASH: (case_result|oops_evidence)=' "$_receipt" | head -n 80 || true
+    fi
+    log "drm-wb-crash: artifacts: $_out"
+    if [ "$_verdict" = "PASS" ]; then
+        return 0
+    fi
+    return 1
+}
+
 cmd_drm_session_court() {
     need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
     _seed="${PIKES_GUEST_SESSION_SEED:-${PIKES_GUEST_COURT_SEED:-20261225}}"
@@ -1358,6 +1481,7 @@ case "$cmd" in
     drm-court) cmd_drm_court "$@" ;;
     drm-smithay-seam) cmd_drm_smithay_seam "$@" ;;
     drm-session-court) cmd_drm_session_court "$@" ;;
+    drm-wb-crash) cmd_drm_wb_crash "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
     clean)   cmd_clean "$@" ;;
     shell)   cmd_shell "$@" ;;
@@ -1393,6 +1517,11 @@ commands:
               Wayland client -> persistent authority -> replaceable DRM worker ->
               VKMS -> independent writeback oracle; --fault-matrix runs the
               deterministic worker fault-injection matrix
+  drm-wb-crash [--case ID] [--case-timeout N] [--case-max-seconds N] [--total-timeout N]
+              offline bounded QEMU TCG guest deterministic VKMS writeback
+              pending-job failure-boundary reproduction (13 fixed cases, one
+              fresh guest boot per case; observed kernel oopses are recorded
+              as evidence and are not hidden; guest-only, not physical GPU)
   omarchy     pinned Omarchy shell fixture court (unavailable at M0)
   shell -- .. run a command inside the bounded container (source read-only)
   clean [--image] [--target] [--cargo]   remove only pikes-lab resources

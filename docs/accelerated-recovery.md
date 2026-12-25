@@ -673,7 +673,18 @@ the kernel and can race the replacement's commits, so the worker splits scanout
 (kill point) from writeback capture and keeps a bounded retry; and (b) killing
 a client with a pending VKMS writeback composer job can fault
 `vkms_composer_worker` and wedge writeback out-fences for that boot (kernel log
-captured in artifact `drm-session-court-1798215852`). These remain synthetic
+captured in artifact `drm-session-court-1798215852`). D39 adds a deterministic
+guest-only reproduction (`./lab/run drm-wb-crash`, `drm-wb-crash-1798222698`,
+13 fresh TCG guests): killing/closing a client while a VKMS writeback capture
+job is pending leaves scanout healthy but permanently wedges writeback
+out-fences for that boot (no oops in these single-shot runs); a separate keeper
+owning the source framebuffer or draining the writeback fence before close
+avoids it, while target-fd lifetime, master drop, dumb vs dma_heap and a
+writeback-connector-disable commit do not. Splitting scanout from writeback
+capture therefore only places scheduled kills outside the faulty window; it
+is **not** arbitrary-crash recovery inside that window, and the writeback
+oracle depends on VKMS writeback health for that boot. No kernel fix was built
+or verified (candidate lifecycle fix documented in D39). These remain synthetic
 VKMS/kernel observations: no libseat/logind/VT, no physical master-close/blank
 behavior, no device loss and no R2/R3 are proven.
 

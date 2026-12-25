@@ -43,10 +43,16 @@ during paused recovery; D38 adds strict BeforeCommit/AfterCommit ownership
 (fatal/quarantined epoch on submission uncertainty, no blind retry or fake
 retirement), exact `ENOENT` `GETFB2` retirement proof, a deterministic
 13-case `--fault-matrix` (`./lab/run drm-session-court --fault-matrix`) and a
-tests-only scalar software-compositor oracle. All guest results are
+tests-only scalar software-compositor oracle. D39 adds a deterministic
+guest-only VKMS writeback pending-job failure-boundary fixture
+(`./lab/run drm-wb-crash`, 13 fixed one-guest-per-case points): killing/closing
+a client while its writeback capture is pending permanently wedges writeback
+out-fences for that boot while scanout stays healthy (no kernel oops in the
+13 single-shot cases); source-fb keeper ownership or draining before close
+avoids it, and no kernel fix is claimed. All guest results are
 **synthetic virtual-kernel evidence**, not physical GPU/R2/R3, and the
 production DRM worker is not promoted; the VKMS writeback-window limitation
-remains distinct and is not solved by D38. There is still no hardware GPU/DRM/EGL presentation,
+remains distinct and is not solved by D38/D39. There is still no hardware GPU/DRM/EGL presentation,
 seat/input, session-lock, Xwayland, Omarchy shell integration or diagnostic/
 model process. The Omarchy integration matrix in `docs/compatibility.md` is
 almost entirely `NOT IMPLEMENTED`; gate G4 is open. This is not a daily-driver
@@ -243,10 +249,18 @@ compositor yet.
   (`1798216274`,`1798216419`,`1798216559`,`1798216703`, 204 submit kills).
   A synthetic VKMS kernel limitation was found (killing a client with a pending
   writeback composer job can fault `vkms_composer_worker` and wedge writeback
-  out-fences) and mitigated by splitting scanout from writeback capture; the
-  worker keeps a bounded retry for transient cleanup races. **Guest-only,
-  synthetic virtual-kernel, not a production DRM backend, no seat/logind/VT/
-  lock, no physical scanout, not R2/R3; TCG timings are not native.**
+  out-fences) and mitigated by splitting scanout from writeback capture, so
+  scheduled `submit` kills avoid the writeback-pending window; the worker
+  keeps a bounded retry for transient cleanup races. D39's deterministic
+  `./lab/run drm-wb-crash` matrix (`drm-wb-crash-1798222698`, 13 fresh TCG
+  guests) confirms the distinction: an arbitrary kill/close while a writeback
+  job is pending wedges writeback out-fences for that boot without a kernel
+  oops in these single-shot runs (scanout still works; a source-fb keeper or
+  draining completion avoids it), so the court's writeback-oracle
+  verification depends on VKMS writeback health and does not claim
+  arbitrary-crash recovery inside that window. **Guest-only, synthetic
+  virtual-kernel, not a production DRM backend, no seat/logind/VT/lock, no
+  physical scanout, not R2/R3; TCG timings are not native.**
 - QEMU TCG guest lab and synthetic DRM court (`c18a0aa`, `846f1fe`,
   **non-default feature `drm-court`**, behind `libc 0.2.192`):
   `./lab/run drm-image` is the explicit bounded network phase that caches pinned
@@ -534,6 +548,7 @@ host. There is no Python anywhere.
 ./lab/run egl-caps   # feature-gated read-only EGL/software capability probe (no devices, network none)
 ./lab/run drm-smithay-seam  # guest-only offline Smithay DRM stack seam experiment (feature drm-smithay-seam)
 ./lab/run drm-session-court [--seed N] [--count N] [--max-seconds N]  # integrated guest session court (feature drm-session-court)
+./lab/run drm-wb-crash [--case ID]  # deterministic VKMS writeback pending-job boundary guest fixture (13 fixed cases; feature drm-session-court)
 ./lab/run omarchy    # SKIP: no pinned shell fixture court at M0
 ./lab/run shell -- sh -c '...'   # read-only command inside the bounded container
 ./lab/run clean [--image] [--target] [--cargo]
@@ -556,6 +571,9 @@ guest session court (synthetic virtual-kernel QEMU TCG: real Wayland client →
 persistent authority → replaceable guest DRM worker → VKMS → independent
 writeback oracle; defaults seed `20261225`, count `16`, max-seconds `180`, bounds
 `1..=256`/`1..=300`; immutable guest image/`guest.lock` unchanged);
+`./lab/run drm-wb-crash` runs the D39 deterministic guest-only VKMS writeback
+pending-job failure-boundary matrix (one fresh TCG guest per fixed case, 13
+cases, observed oopses recorded rather than hidden; not physical GPU/R2/R3);
 `./lab/run bench` runs all five paths
 including `wayland_split_arena`, and `./lab/run faults` runs the seeded court on
 copy and arena. `./lab/run faults-extended` runs deterministic contiguous
@@ -587,6 +605,7 @@ src/
   backend/accelerated_probe.rs # M2 Step 0 compile-only seam probe (non-default feature)
   backend/gles_worker.rs # M2 step (a) software-GL worker (non-default accelerated-gl)
   backend/drm_session_*.rs # integrated guest session court: coordinator/worker/oracle/real client (non-default drm-session-court)
+  backend/drm_wb_crash.rs # guest-only deterministic VKMS writeback pending-job boundary fixture (non-default drm-session-court)
   backend/egl_probe.rs   # read-only EGL/software capability probe (non-default accelerated-gl)
   backend/drm_probe.rs   # guest VKMS/virtio-gpu capability probe (non-default drm-court)
   backend/drm_court.rs   # guest DRM recovery court coordinator (non-default drm-court)
