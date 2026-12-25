@@ -9,10 +9,133 @@ use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
 
+fn launch_transport(transport: &str) -> SessionProc {
+    if transport == "arena" {
+        SessionProc::launch_with_snapshot_transport("arena")
+    } else {
+        SessionProc::launch(1000, 3000, None)
+    }
+}
+
 fn release_from_marker(marker: &std::path::Path) {
     let mut s = marker.as_os_str().to_os_string();
     s.push(".release");
     fs::write(std::path::PathBuf::from(s), b"go\n").expect("write release");
+}
+
+#[test]
+fn occluded_update_preserves_output_and_completion_then_removal_reveals() {
+    for transport in ["copy", "arena"] {
+        let mut sess = launch_transport(transport);
+        sess.wait_epoch_running(1, T);
+        let mut bottom = FixtureClient::connect(&sess.socket_path).expect("bottom connect");
+        let mut top = FixtureClient::connect(&sess.socket_path).expect("top connect");
+
+        bottom.commit_frame(1, T).expect("bottom frame 1");
+        sess.wait_output(1, 1, T);
+        top.commit_frame(2, T).expect("top frame 2");
+        sess.wait_output(1, 2, T);
+        let (hdr_before, _) = sess.read_output().expect("published top frame");
+
+        // Bottom changes under the fully covering opaque top layer: the
+        // callback completes, but output composition/publication is skipped.
+        let seq = bottom.begin_frame(3).expect("begin hidden frame 3");
+        bottom
+            .wait_callback(seq, T)
+            .expect("callback for occluded update");
+        bottom
+            .wait_released(seq + 1, T)
+            .expect("release for occluded update");
+        bottom.pump(Duration::from_millis(50)).expect("pump");
+        assert_eq!(
+            bottom.callback_count(seq),
+            1,
+            "occluded update callback count ({transport})"
+        );
+        sess.wait_status(
+            |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+            T,
+            "occluded update acknowledged",
+        );
+        let (hdr_after, pixels_after) = sess.read_output().expect("output after occluded update");
+        assert_eq!(
+            pixels_after,
+            expected_output(2),
+            "occluded update must preserve published pixels ({transport})"
+        );
+        assert_eq!(
+            hdr_after.seq, hdr_before.seq,
+            "occluded update must not publish a frame ({transport})"
+        );
+
+        // Removing the occluder reveals the updated bottom layer.
+        top.destroy_surface().expect("destroy top surface");
+        sess.wait_output(1, 3, T);
+        let st = sess.wait_status(
+            |s| s["pending_removes"] == "0",
+            T,
+            "removal acknowledged after reveal",
+        );
+        assert_eq!(st["duplicates_ignored"], "0");
+        assert_eq!(st["stale_rejected"], "0");
+        assert_eq!(st["accepted_connections"], "2");
+        sess.quit();
+    }
+}
+
+#[test]
+fn worker_recovery_full_recomposes_occluded_scene_then_incremental_damage() {
+    for transport in ["copy", "arena"] {
+        let mut sess = launch_transport(transport);
+        sess.wait_epoch_running(1, T);
+        let mut bottom = FixtureClient::connect(&sess.socket_path).expect("bottom connect");
+        let mut top = FixtureClient::connect(&sess.socket_path).expect("top connect");
+        bottom.commit_frame(1, T).expect("bottom frame 1");
+        sess.wait_output(1, 1, T);
+        top.commit_frame(2, T).expect("top frame 2");
+        sess.wait_output(1, 2, T);
+
+        // Replacement worker must restore the full scene via Hello and then
+        // apply subsequent damage/occlusion incrementally.
+        let epoch0 = sess.epoch();
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(epoch0 + 1, T);
+        sess.wait_output(epoch0 + 1, 2, T);
+
+        let seq = bottom.begin_frame(3).expect("begin hidden frame 3");
+        bottom
+            .wait_callback(seq, T)
+            .expect("callback for occluded update after recovery");
+        bottom
+            .wait_released(seq + 1, T)
+            .expect("release for occluded update after recovery");
+        bottom.pump(Duration::from_millis(50)).expect("pump");
+        assert_eq!(bottom.callback_count(seq), 1);
+        sess.wait_status(
+            |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+            T,
+            "occluded update acknowledged after recovery",
+        );
+        let (_, pixels) = sess.read_output().expect("output after hidden update");
+        assert_eq!(
+            pixels,
+            expected_output(2),
+            "restored occluded scene must stay unchanged ({transport})"
+        );
+
+        top.destroy_surface().expect("destroy top surface");
+        sess.wait_output(epoch0 + 1, 3, T);
+        let st = sess.wait_status(
+            |s| s["pending_removes"] == "0",
+            T,
+            "removal acknowledged after recovery",
+        );
+        assert_eq!(st["accepted_connections"], "2");
+        assert_eq!(st["active_connections"], "2");
+        assert_eq!(st["stale_rejected"], "0");
+        assert_eq!(st["duplicates_ignored"], "0");
+        sess.quit();
+    }
 }
 
 #[test]

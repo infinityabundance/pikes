@@ -34,7 +34,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use common::{fixture_pixels, FixtureClient, SessionProc, FIXTURE_HEIGHT, FIXTURE_WIDTH};
-use pikes::backend::software::{compose_views_into, ensure_frame_buffer, LayerView};
+use pikes::backend::software::{compose_views_into, layer_rect, FrameComposer, LayerView};
 use pikes::core::{ConnectionId, PixelFormat, SurfaceKey, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use pikes::ipc::LayerMeta;
 use pikes::output::{
@@ -248,23 +248,24 @@ fn run_direct() -> DirectResult {
     let path = dir.join("direct.frame");
     let file = create_output_file(&path, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("direct output");
     let meta = layer_meta();
+    let damage = layer_rect(&meta);
     let pid = std::process::id();
     let mut seq = 0u64;
-    let mut out = Vec::new();
-    ensure_frame_buffer(&mut out, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+    let mut composer = FrameComposer::new();
 
     for i in 0..WARMUP {
         seq += 1;
         let pixels = fixture_pixels(frame_for(i), FIXTURE_WIDTH, FIXTURE_HEIGHT);
-        assert!(compose_views_into(
-            &mut out,
-            OUTPUT_WIDTH,
-            OUTPUT_HEIGHT,
-            &[LayerView {
-                meta,
-                pixels: &pixels,
-            }],
-        ));
+        let view = LayerView {
+            meta,
+            pixels: &pixels,
+        };
+        let ok = if i == 0 {
+            composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &[view])
+        } else {
+            composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &[view], damage)
+        };
+        assert!(ok);
         let header = OutputHeader {
             version: OUTPUT_VERSION,
             format: OUTPUT_FORMAT_XRGB8888,
@@ -274,7 +275,7 @@ fn run_direct() -> DirectResult {
             seq,
             pid,
         };
-        write_frame(&file, &header, &out).expect("direct warmup write");
+        write_frame(&file, &header, &composer.buffer).expect("direct warmup write");
     }
 
     let cpu0 = process_cpu_ns();
@@ -283,14 +284,14 @@ fn run_direct() -> DirectResult {
         let start = Instant::now();
         seq += 1;
         let pixels = fixture_pixels(frame_for(WARMUP + i), FIXTURE_WIDTH, FIXTURE_HEIGHT);
-        assert!(compose_views_into(
-            &mut out,
+        assert!(composer.damage(
             OUTPUT_WIDTH,
             OUTPUT_HEIGHT,
             &[LayerView {
                 meta,
                 pixels: &pixels,
             }],
+            damage,
         ));
         let header = OutputHeader {
             version: OUTPUT_VERSION,
@@ -301,16 +302,134 @@ fn run_direct() -> DirectResult {
             seq,
             pid,
         };
-        write_frame(&file, &header, &out).expect("direct measured write");
+        write_frame(&file, &header, &composer.buffer).expect("direct measured write");
         latencies_ns.push(start.elapsed().as_nanos() as u64);
     }
     let cpu_ns = process_cpu_ns().saturating_sub(cpu0);
+    // Verify the incremental direct output equals the full-frame reference.
+    let last_pixels = fixture_pixels(
+        frame_for(WARMUP + FRAMES - 1),
+        FIXTURE_WIDTH,
+        FIXTURE_HEIGHT,
+    );
+    let mut oracle = vec![0u8; OUTPUT_FRAME_BYTES - 64];
+    assert!(compose_views_into(
+        &mut oracle,
+        OUTPUT_WIDTH,
+        OUTPUT_HEIGHT,
+        &[LayerView {
+            meta,
+            pixels: &last_pixels,
+        }],
+    ));
+    assert_eq!(
+        composer.buffer, oracle,
+        "direct incremental output must match full-frame oracle"
+    );
     drop(file);
     let _ = fs::remove_dir_all(&dir);
     DirectResult {
         latencies_ns,
         cpu_ns,
     }
+}
+
+fn run_microbenchmarks() {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let iters: usize = if cfg!(debug_assertions) { 500 } else { 20_000 };
+    let meta = layer_meta();
+    let damage = layer_rect(&meta);
+    let pixels = fixture_pixels(1, FIXTURE_WIDTH, FIXTURE_HEIGHT);
+    let view = LayerView {
+        meta,
+        pixels: &pixels,
+    };
+
+    let mut full_composer = FrameComposer::new();
+    let t0 = process_cpu_ns();
+    for _ in 0..iters {
+        assert!(full_composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &[view]));
+    }
+    let full_ns = process_cpu_ns().saturating_sub(t0);
+
+    let mut damage_composer = FrameComposer::new();
+    assert!(damage_composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &[view]));
+    let t0 = process_cpu_ns();
+    for _ in 0..iters {
+        assert!(damage_composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &[view], damage));
+    }
+    let damage_ns = process_cpu_ns().saturating_sub(t0);
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("pikes-bench-micro-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("micro temp dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("micro temp perms");
+    let path = dir.join("micro.frame");
+    let file = create_output_file(&path, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("micro output");
+    let pid = std::process::id();
+    let mut seq = 0u64;
+    let mut header = OutputHeader {
+        version: OUTPUT_VERSION,
+        format: OUTPUT_FORMAT_XRGB8888,
+        width: OUTPUT_WIDTH,
+        height: OUTPUT_HEIGHT,
+        epoch: 1,
+        seq: 0,
+        pid,
+    };
+
+    let t0 = process_cpu_ns();
+    for _ in 0..iters {
+        seq += 1;
+        header.seq = seq;
+        write_frame(&file, &header, &damage_composer.buffer).expect("micro write");
+    }
+    let write_ns = process_cpu_ns().saturating_sub(t0);
+
+    let mut combined_composer = FrameComposer::new();
+    assert!(combined_composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &[view]));
+    let t0 = process_cpu_ns();
+    for _ in 0..iters {
+        assert!(combined_composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &[view], damage));
+        seq += 1;
+        header.seq = seq;
+        write_frame(&file, &header, &combined_composer.buffer).expect("micro combined write");
+    }
+    let combined_ns = process_cpu_ns().saturating_sub(t0);
+    drop(file);
+    let _ = fs::remove_dir_all(&dir);
+
+    let per_op = |ns: u64| ns as f64 / iters as f64;
+    let full = per_op(full_ns);
+    let damage = per_op(damage_ns);
+    let write = per_op(write_ns);
+    let combined = per_op(combined_ns);
+    println!(
+        "bench: micro_profile={profile} iterations={iters} fixture=160x120_xrgb_over_320x240_headless lab_software=1 (process CPU time per op)"
+    );
+    println!(
+        "bench: micro_full_compose ns_per_op={full:.0} us_per_op={:.2}",
+        full / 1000.0
+    );
+    println!(
+        "bench: micro_damage_compose ns_per_op={damage:.0} us_per_op={:.2}",
+        damage / 1000.0
+    );
+    println!(
+        "bench: micro_write_frame ns_per_op={write:.0} us_per_op={:.2}",
+        write / 1000.0
+    );
+    println!(
+        "bench: micro_damage_plus_write ns_per_op={combined:.0} us_per_op={:.2}",
+        combined / 1000.0
+    );
 }
 
 struct PipelineResult {
@@ -487,6 +606,7 @@ fn monolithic_vs_split_worker_same_backend() {
     println!(
         "bench: profile={profile} workload=1x160x120_xrgb_over_320x240_headless frames={FRAMES} warmup={WARMUP} seed=fixture"
     );
+    run_microbenchmarks();
     let direct = run_direct();
     let mono = run_wayland_pipeline(true, "memory");
     let split_copy = run_wayland_pipeline(false, "copy");

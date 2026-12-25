@@ -14,7 +14,9 @@ use rustix::fs::{fcntl_get_seals, SealFlags};
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 
 use crate::arena::WorkerArenaMap;
-use crate::backend::software::{compose_views_into, ensure_frame_buffer, LayerView};
+use crate::backend::software::{
+    covered_by_opaque_layer, layer_rect, FrameComposer, LayerView, Rect,
+};
 use crate::core::{SurfaceKey, MAX_LAYERS};
 use crate::ipc::{recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message};
 use crate::output::{write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
@@ -262,7 +264,7 @@ struct Worker {
     layers: BTreeMap<SurfaceKey, ImportedLayer>,
     import_mapped: bool,
     arena: Option<WorkerArenaMap>,
-    frame_buffer: Vec<u8>,
+    composer: FrameComposer,
     recv_buf: Vec<u8>,
     send_buf: Vec<u8>,
     frame_seq: u64,
@@ -299,35 +301,25 @@ impl Worker {
         self.send(&msg, &[])
     }
 
-    fn render(&mut self) -> WorkerResult<()> {
-        let views: Vec<LayerView<'_>> = {
-            let arena = self.arena.as_ref();
-            let mut views = Vec::with_capacity(self.layers.len());
-            for layer in self.layers.values() {
-                let pixels = layer
-                    .pixels
-                    .as_slice(arena)
-                    .ok_or_else(|| "arena slice unavailable".to_string())?;
-                views.push(LayerView {
-                    meta: layer.meta,
-                    pixels,
-                });
-            }
-            views
-        };
-        ensure_frame_buffer(
-            &mut self.frame_buffer,
-            crate::core::OUTPUT_WIDTH,
-            crate::core::OUTPUT_HEIGHT,
-        );
-        if !compose_views_into(
-            &mut self.frame_buffer,
-            crate::core::OUTPUT_WIDTH,
-            crate::core::OUTPUT_HEIGHT,
-            &views,
-        ) {
-            return Err("composition buffer size mismatch".to_string());
+    fn build_views<'a>(
+        layers: &'a BTreeMap<SurfaceKey, ImportedLayer>,
+        arena: Option<&'a WorkerArenaMap>,
+    ) -> WorkerResult<Vec<LayerView<'a>>> {
+        let mut views = Vec::with_capacity(layers.len());
+        for layer in layers.values() {
+            let pixels = layer
+                .pixels
+                .as_slice(arena)
+                .ok_or_else(|| "arena slice unavailable".to_string())?;
+            views.push(LayerView {
+                meta: layer.meta,
+                pixels,
+            });
         }
+        Ok(views)
+    }
+
+    fn write_output_frame(&mut self) -> WorkerResult<()> {
         let next = self
             .frame_seq
             .checked_add(1)
@@ -341,10 +333,70 @@ impl Worker {
             seq: next,
             pid: std::process::id(),
         };
-        write_frame(&self.output, &header, &self.frame_buffer)
+        write_frame(&self.output, &header, &self.composer.buffer)
             .map_err(|e| format!("output write failed: {e}"))?;
         self.frame_seq = next;
         Ok(())
+    }
+
+    fn render_full(&mut self) -> WorkerResult<()> {
+        let ok = {
+            let views = Self::build_views(&self.layers, self.arena.as_ref())?;
+            self.composer.full(
+                crate::core::OUTPUT_WIDTH,
+                crate::core::OUTPUT_HEIGHT,
+                &views,
+            )
+        };
+        if !ok {
+            return Err("composition buffer size mismatch".to_string());
+        }
+        self.write_output_frame()
+    }
+
+    /// Compose and publish an incremental update for `surface` when it is
+    /// visible, skipping both composition and output write when the damage is
+    /// empty or fully covered by a higher valid opaque XRGB layer. Falls back
+    /// to a full recomposition if composition history was invalidated.
+    fn render_present(&mut self, surface: SurfaceKey, damage: Rect) -> WorkerResult<()> {
+        let initialized = self.composer.initialized;
+        let visible = if !initialized {
+            true
+        } else if damage.is_empty() {
+            false
+        } else {
+            let views = Self::build_views(&self.layers, self.arena.as_ref())?;
+            let occluded = self
+                .layers
+                .keys()
+                .position(|key| *key == surface)
+                .is_some_and(|index| covered_by_opaque_layer(&views[index + 1..], damage));
+            !occluded
+        };
+        if !visible {
+            return Ok(());
+        }
+        let ok = {
+            let views = Self::build_views(&self.layers, self.arena.as_ref())?;
+            if initialized {
+                self.composer.damage(
+                    crate::core::OUTPUT_WIDTH,
+                    crate::core::OUTPUT_HEIGHT,
+                    &views,
+                    damage,
+                )
+            } else {
+                self.composer.full(
+                    crate::core::OUTPUT_WIDTH,
+                    crate::core::OUTPUT_HEIGHT,
+                    &views,
+                )
+            }
+        };
+        if !ok {
+            return Err("composition buffer size mismatch".to_string());
+        }
+        self.write_output_frame()
     }
 
     fn load_pixels(
@@ -391,7 +443,8 @@ impl Worker {
             next.insert(meta.surface, ImportedLayer { meta, pixels });
         }
         self.layers = next;
-        self.render()?;
+        self.composer.invalidate();
+        self.render_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
         self.send_completion(seq)?;
         Ok(())
@@ -433,7 +486,8 @@ impl Worker {
             }
         }
         self.layers = next;
-        self.render()?;
+        self.composer.invalidate();
+        self.render_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
         self.send_completion(seq)?;
         Ok(())
@@ -499,6 +553,7 @@ impl Worker {
         if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
             return Err("layer limit exceeded in worker".to_string());
         }
+        let old_rect = self.layers.get(&meta.surface).map(|l| layer_rect(&l.meta));
         // In copy-import mode reuse the surface's previous buffer to avoid a
         // per-frame allocation; mapped imports own their mapping instead.
         let reuse = match self.layers.remove(&meta.surface) {
@@ -513,10 +568,15 @@ impl Worker {
             None => None,
         };
         let pixels = Self::load_pixels(&meta, fd, self.import_mapped, reuse)?;
+        let new_rect = layer_rect(&meta);
         self.layers
             .insert(meta.surface, ImportedLayer { meta, pixels });
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        self.render()?;
+        let damage = old_rect
+            .unwrap_or(Rect::EMPTY)
+            .union(new_rect)
+            .clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
+        self.render_present(meta.surface, damage)?;
         self.report_presentation(seq)
     }
 
@@ -532,6 +592,7 @@ impl Worker {
         if !fds.is_empty() {
             return Err("present arena fd count mismatch".to_string());
         }
+        let old_rect = self.layers.get(&meta.surface).map(|l| layer_rect(&l.meta));
         {
             let Some(arena) = self.arena.as_ref() else {
                 return Err("arena message without arena mapping".to_string());
@@ -560,13 +621,52 @@ impl Worker {
             );
         }
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        self.render()?;
+        let new_rect = layer_rect(&meta);
+        let damage = old_rect
+            .unwrap_or(Rect::EMPTY)
+            .union(new_rect)
+            .clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
+        self.render_present(meta.surface, damage)?;
         self.report_presentation(seq)
     }
 
     fn handle_remove(&mut self, seq: u64, surface: SurfaceKey) -> WorkerResult<()> {
-        self.layers.remove(&surface);
-        self.render()?;
+        let old = self.layers.remove(&surface);
+        if !self.composer.initialized {
+            self.render_full()?;
+            self.send_completion(seq)?;
+            return Ok(());
+        }
+        if let Some(old) = old {
+            let damage = layer_rect(&old.meta)
+                .clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
+            if !damage.is_empty() {
+                let visible = {
+                    let views = Self::build_views(&self.layers, self.arena.as_ref())?;
+                    let higher_start = self
+                        .layers
+                        .keys()
+                        .position(|key| *key > surface)
+                        .unwrap_or(self.layers.len());
+                    !covered_by_opaque_layer(&views[higher_start..], damage)
+                };
+                if visible {
+                    let ok = {
+                        let views = Self::build_views(&self.layers, self.arena.as_ref())?;
+                        self.composer.damage(
+                            crate::core::OUTPUT_WIDTH,
+                            crate::core::OUTPUT_HEIGHT,
+                            &views,
+                            damage,
+                        )
+                    };
+                    if !ok {
+                        return Err("composition buffer size mismatch".to_string());
+                    }
+                    self.write_output_frame()?;
+                }
+            }
+        }
         self.send_completion(seq)?;
         Ok(())
     }
@@ -668,7 +768,7 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
         layers: BTreeMap::new(),
         import_mapped: opts.import_mapped,
         arena,
-        frame_buffer: Vec::new(),
+        composer: FrameComposer::new(),
         recv_buf: Vec::new(),
         send_buf: Vec::new(),
         frame_seq: 0,

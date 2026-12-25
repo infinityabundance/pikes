@@ -37,7 +37,9 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 
 use crate::arena::{arena_capacity, AuthorityArena};
-use crate::backend::software::{compose_views_into, ensure_frame_buffer, LayerView};
+use crate::backend::software::{
+    covered_by_opaque_layer, layer_rect, FrameComposer, LayerView, Rect,
+};
 use crate::backend::worker::FAULT_NAMES;
 use crate::core::{
     ConnectionId, Effect, Event, FailureReason, Layer, PixelFormat, SessionCore, SnapshotId,
@@ -183,6 +185,25 @@ impl SnapshotEntry {
             } => Some((*offset, *alloc_len, *len)),
             SnapshotStorage::Sealed(_) | SnapshotStorage::Memory(_) => None,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InProcessRenderOp {
+    Hello,
+    Present(Layer),
+    Remove(SurfaceKey),
+}
+
+fn layer_meta_of(layer: &Layer) -> LayerMeta {
+    LayerMeta {
+        surface: layer.surface,
+        generation: layer.generation,
+        width: layer.width,
+        height: layer.height,
+        x: layer.x,
+        y: layer.y,
+        format: layer.format,
     }
 }
 
@@ -449,7 +470,8 @@ pub struct SessionState {
     snapshots: BTreeMap<SnapshotId, SnapshotEntry>,
     next_snapshot_id: u64,
     in_process_frame_seq: u64,
-    in_process_frame_buffer: Vec<u8>,
+    in_process_composer: FrameComposer,
+    in_process_metas: BTreeMap<SurfaceKey, LayerMeta>,
     pub(crate) surfaces: BTreeMap<SurfaceKey, wl_surface::WlSurface>,
     pub(crate) surface_keys: std::collections::HashMap<ObjectId, SurfaceKey>,
     pub(crate) generations: BTreeMap<SurfaceKey, u64>,
@@ -525,7 +547,7 @@ impl SessionState {
                 Effect::SendPresent { seq, layer } => {
                     let epoch = self.core.epoch;
                     if self.config.in_process_presenter {
-                        if self.render_scene_in_process(epoch) {
+                        if self.render_scene_in_process(epoch, InProcessRenderOp::Present(layer)) {
                             self.dispatch_event(Event::WorkerPresented { epoch, seq }, depth + 1);
                         } else {
                             deferred.push((epoch, FailureReason::Protocol));
@@ -537,7 +559,8 @@ impl SessionState {
                 Effect::SendRemove { seq, surface } => {
                     let epoch = self.core.epoch;
                     if self.config.in_process_presenter {
-                        if !self.render_scene_in_process(epoch) {
+                        if !self.render_scene_in_process(epoch, InProcessRenderOp::Remove(surface))
+                        {
                             deferred.push((epoch, FailureReason::Protocol));
                         }
                     } else if !self.send_remove(seq, surface) {
@@ -551,7 +574,7 @@ impl SessionState {
                 Effect::SendHello { epoch, seq, layers } => {
                     if self.config.in_process_presenter {
                         if epoch == self.core.epoch {
-                            if self.render_scene_in_process(epoch) {
+                            if self.render_scene_in_process(epoch, InProcessRenderOp::Hello) {
                                 self.dispatch_event(
                                     Event::WorkerPresented { epoch, seq },
                                     depth + 1,
@@ -1654,12 +1677,36 @@ impl SessionState {
     }
 
     /// Benchmark-only in-process composition from authority memory snapshots.
-    /// Uses the same scene, snapshot, callback and output code as the worker
-    /// path, without memfd creation, descriptor transfer or worker IPC.
-    fn render_scene_in_process(&mut self, epoch: WorkerEpoch) -> bool {
+    /// Uses the same scene, snapshot, callback, damage/occlusion rules and
+    /// output code as the worker path, without memfd creation, descriptor
+    /// transfer or worker IPC.
+    fn render_scene_in_process(&mut self, epoch: WorkerEpoch, op: InProcessRenderOp) -> bool {
+        let mut composer = std::mem::take(&mut self.in_process_composer);
+        if matches!(op, InProcessRenderOp::Hello) {
+            composer.invalidate();
+        }
+        let damage = match op {
+            InProcessRenderOp::Hello => Rect::EMPTY,
+            InProcessRenderOp::Present(layer) => {
+                let old_rect = self
+                    .in_process_metas
+                    .get(&layer.surface)
+                    .map(layer_rect)
+                    .unwrap_or(Rect::EMPTY);
+                old_rect
+                    .union(layer_rect(&layer_meta_of(&layer)))
+                    .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT)
+            }
+            InProcessRenderOp::Remove(surface) => self
+                .in_process_metas
+                .get(&surface)
+                .map(layer_rect)
+                .unwrap_or(Rect::EMPTY)
+                .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT),
+        };
         let mut missing: Option<SnapshotId> = None;
-        let mut buffer = std::mem::take(&mut self.in_process_frame_buffer);
-        let ok = {
+        let mut ok = false;
+        {
             let mut views: Vec<LayerView<'_>> = Vec::with_capacity(self.core.scene.len());
             for layer in self.core.scene.values() {
                 let Some(entry) = self.snapshots.get(&layer.snapshot) else {
@@ -1671,27 +1718,59 @@ impl SessionState {
                     break;
                 };
                 views.push(LayerView {
-                    meta: LayerMeta {
-                        surface: layer.surface,
-                        generation: layer.generation,
-                        width: layer.width,
-                        height: layer.height,
-                        x: layer.x,
-                        y: layer.y,
-                        format: layer.format,
-                    },
+                    meta: layer_meta_of(layer),
                     pixels: px,
                 });
             }
-            if missing.is_some() {
-                false
-            } else {
-                ensure_frame_buffer(&mut buffer, OUTPUT_WIDTH, OUTPUT_HEIGHT);
-                compose_views_into(&mut buffer, OUTPUT_WIDTH, OUTPUT_HEIGHT, &views)
+            if missing.is_none() {
+                match op {
+                    InProcessRenderOp::Hello => {
+                        ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
+                    }
+                    InProcessRenderOp::Present(layer) => {
+                        if composer.initialized {
+                            let visible = !damage.is_empty() && {
+                                match self.core.scene.keys().position(|key| *key == layer.surface) {
+                                    Some(index) => {
+                                        !covered_by_opaque_layer(&views[index + 1..], damage)
+                                    }
+                                    None => true,
+                                }
+                            };
+                            ok = if visible {
+                                composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views, damage)
+                            } else {
+                                true
+                            };
+                        } else {
+                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
+                        }
+                    }
+                    InProcessRenderOp::Remove(surface) => {
+                        if composer.initialized {
+                            let higher_start = self
+                                .core
+                                .scene
+                                .keys()
+                                .position(|key| *key > surface)
+                                .unwrap_or(self.core.scene.len());
+                            let visible = !damage.is_empty()
+                                && !covered_by_opaque_layer(&views[higher_start..], damage);
+                            ok = if visible {
+                                composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views, damage)
+                            } else {
+                                true
+                            };
+                        } else {
+                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
+                        }
+                    }
+                }
             }
-        };
-        self.in_process_frame_buffer = buffer;
+        }
+        self.in_process_composer = composer;
         if !ok {
+            self.in_process_composer.invalidate();
             self.set_last_error(format!(
                 "in-process snapshot missing or not memory-backed: {missing:?}"
             ));
@@ -1710,9 +1789,26 @@ impl SessionState {
             seq: frame_seq,
             pid: std::process::id(),
         };
-        if let Err(e) = write_frame(&self.output_file, &header, &self.in_process_frame_buffer) {
+        if let Err(e) = write_frame(&self.output_file, &header, &self.in_process_composer.buffer) {
+            self.in_process_composer.invalidate();
             self.set_last_error(format!("in-process write_frame: {e}"));
             return false;
+        }
+        match op {
+            InProcessRenderOp::Hello => {
+                self.in_process_metas.clear();
+                for layer in self.core.scene.values() {
+                    self.in_process_metas
+                        .insert(layer.surface, layer_meta_of(layer));
+                }
+            }
+            InProcessRenderOp::Present(layer) => {
+                self.in_process_metas
+                    .insert(layer.surface, layer_meta_of(&layer));
+            }
+            InProcessRenderOp::Remove(surface) => {
+                self.in_process_metas.remove(&surface);
+            }
         }
         self.in_process_frame_seq = frame_seq;
         true
@@ -2227,7 +2323,8 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         snapshots: BTreeMap::new(),
         next_snapshot_id: 1,
         in_process_frame_seq: 0,
-        in_process_frame_buffer: Vec::new(),
+        in_process_composer: FrameComposer::new(),
+        in_process_metas: BTreeMap::new(),
         surfaces: BTreeMap::new(),
         surface_keys: std::collections::HashMap::new(),
         generations: BTreeMap::new(),
