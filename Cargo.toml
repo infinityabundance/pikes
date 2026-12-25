@@ -24,6 +24,10 @@ accelerated-seam = [
     "smithay/backend_udev",
     "smithay/renderer_gl",
 ]
+# Feature-gated software-GL (llvmpipe/surfaceless EGL) worker experiment.
+# Non-default: validates the process split, restoration plumbing, texture
+# import/compose/readback and recovery contract without claiming acceleration.
+accelerated-gl = ["accelerated-seam"]
 
 [dev-dependencies]
 wayland-client = "=0.31.14"

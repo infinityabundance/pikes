@@ -62,7 +62,7 @@ pub struct WorkerOptions {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FaultPoint {
+pub(crate) enum FaultPoint {
     BeforeReady,
     Recv,
     AfterImport,
@@ -71,14 +71,14 @@ enum FaultPoint {
     AfterCompletion,
 }
 
-struct FaultState {
+pub(crate) struct FaultState {
     name: Option<String>,
     marker: Option<PathBuf>,
     fired: bool,
 }
 
 impl FaultState {
-    fn new(name: Option<String>, marker: Option<PathBuf>) -> Result<Self, String> {
+    pub(crate) fn new(name: Option<String>, marker: Option<PathBuf>) -> Result<Self, String> {
         if let Some(name) = &name {
             if !FAULT_NAMES.contains(&name.as_str()) {
                 return Err(format!("unknown fault name: {name}"));
@@ -113,7 +113,7 @@ impl FaultState {
 
     /// Called at each boundary. On the armed boundary, writes the marker and
     /// waits for the test harness to create `<marker>.release`.
-    fn hit(&mut self, point: FaultPoint, epoch: u64) -> Result<(), String> {
+    pub(crate) fn hit(&mut self, point: FaultPoint, epoch: u64) -> Result<(), String> {
         if self.fired {
             return Ok(());
         }
@@ -157,7 +157,7 @@ impl FaultState {
 
     /// Consume the name of a fired one-shot fault. A later frame from the same
     /// worker must not replay duplicate/stale completion injection.
-    fn take_triggered_name(&mut self) -> Option<String> {
+    pub(crate) fn take_triggered_name(&mut self) -> Option<String> {
         if self.fired {
             self.name.take()
         } else {
@@ -174,13 +174,13 @@ fn release_path(marker: &Path) -> PathBuf {
 
 /// Read-only mapping of an authority-sealed snapshot. The mapping owns no copy
 /// of the pixels and is unmapped on drop.
-struct MappedPixels {
+pub(crate) struct MappedPixels {
     ptr: *mut u8,
     len: usize,
 }
 
 impl MappedPixels {
-    fn from_fd(fd: OwnedFd, need: usize) -> WorkerResult<Self> {
+    pub(crate) fn from_fd(fd: OwnedFd, need: usize) -> WorkerResult<Self> {
         if need == 0 {
             return Err("zero snapshot length".to_string());
         }
@@ -217,7 +217,7 @@ impl MappedPixels {
         Ok(Self { ptr, len: need })
     }
 
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         // SAFETY: `ptr` is valid for `len` bytes for the lifetime of `self`;
         // the underlying file is sealed and mapped read-only, so it cannot be
         // mutated while this reference exists.
@@ -232,7 +232,7 @@ impl Drop for MappedPixels {
     }
 }
 
-enum ImportedPixels {
+pub(crate) enum ImportedPixels {
     Mapped(MappedPixels),
     Owned(Vec<u8>),
     /// Borrowed slice of the worker's read-only arena mapping.
@@ -243,7 +243,7 @@ enum ImportedPixels {
 }
 
 impl ImportedPixels {
-    fn as_slice<'a>(&'a self, arena: Option<&'a WorkerArenaMap>) -> Option<&'a [u8]> {
+    pub(crate) fn as_slice<'a>(&'a self, arena: Option<&'a WorkerArenaMap>) -> Option<&'a [u8]> {
         match self {
             ImportedPixels::Mapped(mapped) => Some(mapped.as_slice()),
             ImportedPixels::Owned(buf) => Some(buf.as_slice()),
@@ -254,9 +254,137 @@ impl ImportedPixels {
     }
 }
 
-struct ImportedLayer {
-    meta: LayerMeta,
-    pixels: ImportedPixels,
+pub(crate) struct ImportedLayer {
+    pub(crate) meta: LayerMeta,
+    pub(crate) pixels: ImportedPixels,
+}
+
+type WorkerResult<T> = Result<T, String>;
+
+/// Send one authority/worker IPC message with a bounded short retry on
+/// backpressure. Shared by the software and feature-gated accelerated workers.
+pub(crate) fn worker_send(
+    ipc: BorrowedFd<'_>,
+    msg: &Message,
+    fds: &[BorrowedFd<'_>],
+    send_buf: &mut Vec<u8>,
+) -> WorkerResult<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match send_message_into(ipc, msg, fds, send_buf) {
+            Ok(()) => return Ok(()),
+            Err(IpcError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err("ipc send timeout".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(format!("ipc send failed: {e}")),
+        }
+    }
+}
+
+/// Send a `Presented` completion for the current frame. Shared fault-reporting
+/// paths use the same message construction and bounded send timeout.
+pub(crate) fn send_completion_message(
+    ipc: BorrowedFd<'_>,
+    send_buf: &mut Vec<u8>,
+    epoch: u64,
+    seq: u64,
+    frame_seq: u64,
+    started: Instant,
+) -> WorkerResult<()> {
+    let msg = Message::Presented {
+        epoch,
+        seq,
+        frame_seq,
+        timestamp_ns: started.elapsed().as_nanos() as u64,
+    };
+    worker_send(ipc, &msg, &[], send_buf)
+}
+
+/// Report completion of a presentation already rendered to the output.
+/// Shared by the software and accelerated workers (both descriptor and arena
+/// transports) so fault injection semantics, including one-shot duplicate and
+/// stale-completion injection, stay identical.
+pub(crate) fn report_presentation_with_fault(
+    ipc: BorrowedFd<'_>,
+    send_buf: &mut Vec<u8>,
+    fault: &mut FaultState,
+    epoch: u64,
+    seq: u64,
+    frame_seq: u64,
+    started: Instant,
+) -> WorkerResult<Option<String>> {
+    fault.hit(FaultPoint::BeforeCompletion, epoch)?;
+    let name = fault.take_triggered_name();
+    match name.as_deref() {
+        Some(FAULT_STALE_EXIT) => {
+            // Represents a superseded worker reporting completion after
+            // the authority moved on to a newer epoch.
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+            return Ok(Some("stale_exit".to_string()));
+        }
+        Some(FAULT_DUPLICATE_COMPLETION) => {
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+        }
+        Some(FAULT_STALE_EPOCH) => {
+            let stale = Message::Presented {
+                epoch: epoch.wrapping_add(100),
+                seq,
+                frame_seq,
+                timestamp_ns: started.elapsed().as_nanos() as u64,
+            };
+            worker_send(ipc, &stale, &[], send_buf)?;
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+        }
+        Some(FAULT_STALE_SEQ) => {
+            let stale = Message::Presented {
+                epoch,
+                seq: seq.wrapping_add(1000),
+                frame_seq,
+                timestamp_ns: started.elapsed().as_nanos() as u64,
+            };
+            worker_send(ipc, &stale, &[], send_buf)?;
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+        }
+        _ => {
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+        }
+    }
+    fault.hit(FaultPoint::AfterCompletion, epoch)?;
+    Ok(None)
+}
+
+/// Load snapshot pixels according to the negotiated import transport.
+pub(crate) fn load_pixels(
+    meta: &LayerMeta,
+    fd: OwnedFd,
+    import_mapped: bool,
+    reuse: Option<Vec<u8>>,
+) -> WorkerResult<ImportedPixels> {
+    let need = meta
+        .pixel_len()
+        .ok_or_else(|| "invalid snapshot length".to_string())?;
+    if import_mapped {
+        return Ok(ImportedPixels::Mapped(MappedPixels::from_fd(fd, need)?));
+    }
+    let file = File::from(fd);
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("snapshot metadata: {e}"))?
+        .len();
+    if file_len < need as u64 {
+        return Err(format!(
+            "snapshot shorter than geometry: have {file_len} need {need}"
+        ));
+    }
+    let mut buf = reuse.unwrap_or_default();
+    buf.resize(need, 0);
+    file.read_exact_at(&mut buf, 0)
+        .map_err(|e| format!("snapshot read: {e}"))?;
+    Ok(ImportedPixels::Owned(buf))
 }
 
 struct Worker {
@@ -274,33 +402,20 @@ struct Worker {
     fault: FaultState,
 }
 
-type WorkerResult<T> = Result<T, String>;
-
 impl Worker {
     fn send(&mut self, msg: &Message, fds: &[BorrowedFd<'_>]) -> WorkerResult<()> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match send_message_into(self.ipc.as_fd(), msg, fds, &mut self.send_buf) {
-                Ok(()) => return Ok(()),
-                Err(IpcError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        return Err("ipc send timeout".to_string());
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(e) => return Err(format!("ipc send failed: {e}")),
-            }
-        }
+        worker_send(self.ipc.as_fd(), msg, fds, &mut self.send_buf)
     }
 
     fn send_completion(&mut self, seq: u64) -> WorkerResult<()> {
-        let msg = Message::Presented {
-            epoch: self.epoch,
+        send_completion_message(
+            self.ipc.as_fd(),
+            &mut self.send_buf,
+            self.epoch,
             seq,
-            frame_seq: self.frame_seq,
-            timestamp_ns: self.started.elapsed().as_nanos() as u64,
-        };
-        self.send(&msg, &[])
+            self.frame_seq,
+            self.started,
+        )
     }
 
     fn build_views<'a>(
@@ -401,35 +516,6 @@ impl Worker {
         self.write_output_frame()
     }
 
-    fn load_pixels(
-        meta: &LayerMeta,
-        fd: OwnedFd,
-        import_mapped: bool,
-        reuse: Option<Vec<u8>>,
-    ) -> WorkerResult<ImportedPixels> {
-        let need = meta
-            .pixel_len()
-            .ok_or_else(|| "invalid snapshot length".to_string())?;
-        if import_mapped {
-            return Ok(ImportedPixels::Mapped(MappedPixels::from_fd(fd, need)?));
-        }
-        let file = File::from(fd);
-        let file_len = file
-            .metadata()
-            .map_err(|e| format!("snapshot metadata: {e}"))?
-            .len();
-        if file_len < need as u64 {
-            return Err(format!(
-                "snapshot shorter than geometry: have {file_len} need {need}"
-            ));
-        }
-        let mut buf = reuse.unwrap_or_default();
-        buf.resize(need, 0);
-        file.read_exact_at(&mut buf, 0)
-            .map_err(|e| format!("snapshot read: {e}"))?;
-        Ok(ImportedPixels::Owned(buf))
-    }
-
     fn handle_hello(
         &mut self,
         seq: u64,
@@ -441,7 +527,7 @@ impl Worker {
         }
         let mut next = BTreeMap::new();
         for (meta, fd) in metas.into_iter().zip(fds) {
-            let pixels = Self::load_pixels(&meta, fd, self.import_mapped, None)?;
+            let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
             next.insert(meta.surface, ImportedLayer { meta, pixels });
         }
         self.layers = next;
@@ -498,45 +584,15 @@ impl Worker {
     /// Report completion of a presentation already rendered to the output.
     /// Shared by descriptor and arena transports so fault behaviour is equal.
     fn report_presentation(&mut self, seq: u64) -> WorkerResult<Option<String>> {
-        self.fault.hit(FaultPoint::BeforeCompletion, self.epoch)?;
-        let name = self.fault.take_triggered_name();
-        match name.as_deref() {
-            Some(FAULT_STALE_EXIT) => {
-                // Represents a superseded worker reporting completion after
-                // the authority moved on to a newer epoch.
-                self.send_completion(seq)?;
-                return Ok(Some("stale_exit".to_string()));
-            }
-            Some(FAULT_DUPLICATE_COMPLETION) => {
-                self.send_completion(seq)?;
-                self.send_completion(seq)?;
-            }
-            Some(FAULT_STALE_EPOCH) => {
-                let stale = Message::Presented {
-                    epoch: self.epoch.wrapping_add(100),
-                    seq,
-                    frame_seq: self.frame_seq,
-                    timestamp_ns: self.started.elapsed().as_nanos() as u64,
-                };
-                self.send(&stale, &[])?;
-                self.send_completion(seq)?;
-            }
-            Some(FAULT_STALE_SEQ) => {
-                let stale = Message::Presented {
-                    epoch: self.epoch,
-                    seq: seq.wrapping_add(1000),
-                    frame_seq: self.frame_seq,
-                    timestamp_ns: self.started.elapsed().as_nanos() as u64,
-                };
-                self.send(&stale, &[])?;
-                self.send_completion(seq)?;
-            }
-            _ => {
-                self.send_completion(seq)?;
-            }
-        }
-        self.fault.hit(FaultPoint::AfterCompletion, self.epoch)?;
-        Ok(None)
+        report_presentation_with_fault(
+            self.ipc.as_fd(),
+            &mut self.send_buf,
+            &mut self.fault,
+            self.epoch,
+            seq,
+            self.frame_seq,
+            self.started,
+        )
     }
 
     fn handle_present(
@@ -569,7 +625,7 @@ impl Worker {
             }
             None => None,
         };
-        let pixels = Self::load_pixels(&meta, fd, self.import_mapped, reuse)?;
+        let pixels = load_pixels(&meta, fd, self.import_mapped, reuse)?;
         let new_rect = layer_rect(&meta);
         self.layers
             .insert(meta.surface, ImportedLayer { meta, pixels });

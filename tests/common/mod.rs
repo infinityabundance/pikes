@@ -117,25 +117,58 @@ pub struct SessionProc {
     pub pid: u32,
 }
 
+struct LaunchSpec<'a> {
+    stall_ms: u64,
+    retire_ms: u64,
+    worker_fault: Option<&'a str>,
+    snapshot_budget_bytes: Option<u64>,
+    snapshot_transport: Option<&'a str>,
+    in_process_presenter: bool,
+    output_fault: Option<&'a str>,
+    presenter: Option<&'a str>,
+}
+
+impl<'a> LaunchSpec<'a> {
+    fn new(stall_ms: u64, retire_ms: u64) -> Self {
+        Self {
+            stall_ms,
+            retire_ms,
+            worker_fault: None,
+            snapshot_budget_bytes: None,
+            snapshot_transport: None,
+            in_process_presenter: false,
+            output_fault: None,
+            presenter: None,
+        }
+    }
+}
+
 impl SessionProc {
     pub fn launch(stall_ms: u64, retire_ms: u64, worker_fault: Option<&str>) -> Self {
-        Self::launch_internal(stall_ms, retire_ms, worker_fault, None, None, false, None)
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.worker_fault = worker_fault;
+        Self::launch_internal(spec)
+    }
+
+    /// Feature-gated accelerated/software-GL presenter worker. The caller must
+    /// build the binary with `--features accelerated-gl`.
+    pub fn launch_gl(stall_ms: u64, retire_ms: u64, worker_fault: Option<&str>) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.worker_fault = worker_fault;
+        spec.presenter = Some("accelerated");
+        Self::launch_internal(spec)
     }
 
     pub fn launch_with_output_fault(stall_ms: u64, retire_ms: u64, output_fault: &str) -> Self {
-        Self::launch_internal(
-            stall_ms,
-            retire_ms,
-            None,
-            None,
-            None,
-            false,
-            Some(output_fault),
-        )
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.output_fault = Some(output_fault);
+        Self::launch_internal(spec)
     }
 
     pub fn launch_with_snapshot_transport(transport: &str) -> Self {
-        Self::launch_internal(1000, 3000, None, None, Some(transport), false, None)
+        let mut spec = LaunchSpec::new(1000, 3000);
+        spec.snapshot_transport = Some(transport);
+        Self::launch_internal(spec)
     }
 
     pub fn launch_with_transport_and_worker_fault(
@@ -144,39 +177,23 @@ impl SessionProc {
         transport: &str,
         worker_fault: &str,
     ) -> Self {
-        Self::launch_internal(
-            stall_ms,
-            retire_ms,
-            Some(worker_fault),
-            None,
-            Some(transport),
-            false,
-            None,
-        )
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.worker_fault = Some(worker_fault);
+        spec.snapshot_transport = Some(transport);
+        Self::launch_internal(spec)
     }
 
     pub fn launch_with_transport_timing(stall_ms: u64, retire_ms: u64, transport: &str) -> Self {
-        Self::launch_internal(
-            stall_ms,
-            retire_ms,
-            None,
-            None,
-            Some(transport),
-            false,
-            None,
-        )
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.snapshot_transport = Some(transport);
+        Self::launch_internal(spec)
     }
 
     pub fn launch_arena_with_budget(stall_ms: u64, retire_ms: u64, budget: u64) -> Self {
-        Self::launch_internal(
-            stall_ms,
-            retire_ms,
-            None,
-            Some(budget),
-            Some("arena"),
-            false,
-            None,
-        )
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.snapshot_budget_bytes = Some(budget);
+        spec.snapshot_transport = Some("arena");
+        Self::launch_internal(spec)
     }
 
     pub fn launch_with_snapshot_budget(
@@ -185,32 +202,31 @@ impl SessionProc {
         worker_fault: Option<&str>,
         snapshot_budget_bytes: Option<u64>,
     ) -> Self {
-        Self::launch_internal(
-            stall_ms,
-            retire_ms,
-            worker_fault,
-            snapshot_budget_bytes,
-            None,
-            false,
-            None,
-        )
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.worker_fault = worker_fault;
+        spec.snapshot_budget_bytes = snapshot_budget_bytes;
+        Self::launch_internal(spec)
     }
 
     /// Benchmark-only monolith: same authority/protocol/snapshot/compose path
     /// with presentation in-process (no worker process, memfd or IPC).
     pub fn launch_bench_in_process() -> Self {
-        Self::launch_internal(1000, 3000, None, None, None, true, None)
+        let mut spec = LaunchSpec::new(1000, 3000);
+        spec.in_process_presenter = true;
+        Self::launch_internal(spec)
     }
 
-    fn launch_internal(
-        stall_ms: u64,
-        retire_ms: u64,
-        worker_fault: Option<&str>,
-        snapshot_budget_bytes: Option<u64>,
-        snapshot_transport: Option<&str>,
-        in_process_presenter: bool,
-        output_fault: Option<&str>,
-    ) -> Self {
+    fn launch_internal(spec: LaunchSpec<'_>) -> Self {
+        let LaunchSpec {
+            stall_ms,
+            retire_ms,
+            worker_fault,
+            snapshot_budget_bytes,
+            snapshot_transport,
+            in_process_presenter,
+            output_fault,
+            presenter,
+        } = spec;
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -247,6 +263,9 @@ impl SessionProc {
         }
         if let Some(fault) = output_fault {
             cmd.arg("--fault-output-rotate").arg(fault);
+        }
+        if let Some(presenter) = presenter {
+            cmd.arg("--presenter").arg(presenter);
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())

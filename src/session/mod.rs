@@ -70,6 +70,15 @@ pub enum SnapshotTransport {
     Arena,
 }
 
+/// Presentation worker mode. `Accelerated` selects the feature-gated seam
+/// presenter (a software-GL nested contract experiment); the authority still
+/// owns all protocol, scene, snapshot and epoch state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresenterMode {
+    Software,
+    Accelerated,
+}
+
 /// Deterministic output-establishment failure injection for tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFaultStage {
@@ -98,6 +107,8 @@ pub struct SessionConfig {
     /// commit copies or allocates snapshot storage.
     pub snapshot_budget_bytes: u64,
     pub snapshot_transport: SnapshotTransport,
+    /// Worker presentation mode passed as a neutral command-line flag.
+    pub presenter_mode: PresenterMode,
     /// Benchmark-only in-process presentation path (same protocol/snapshot
     /// code, composition in the authority, no worker process/IPC/memfd). Not a
     /// supported recovery/session mode; used only for the lab baseline.
@@ -117,6 +128,7 @@ impl SessionConfig {
             worker_retire_grace_ms: DEFAULT_RETIRE_GRACE_MS,
             snapshot_budget_bytes: MAX_AGGREGATE_SNAPSHOT_BYTES,
             snapshot_transport: SnapshotTransport::Copy,
+            presenter_mode: PresenterMode::Software,
             in_process_presenter: false,
             worker_fault: None,
             output_fault: None,
@@ -1386,6 +1398,11 @@ impl SessionState {
                 SnapshotTransport::Copy => "copy",
                 SnapshotTransport::Mapped => "mapped",
                 SnapshotTransport::Arena => "arena",
+            })
+            .arg("--presenter")
+            .arg(match self.config.presenter_mode {
+                PresenterMode::Software => "software",
+                PresenterMode::Accelerated => "accelerated",
             });
         if let Some(raw) = child_arena_raw {
             cmd.arg("--arena-fd").arg(raw.to_string());
@@ -2289,6 +2306,13 @@ impl SessionState {
                 "in-process"
             } else {
                 "worker"
+            }
+        ));
+        out.push_str(&format!(
+            "worker_presenter={}\n",
+            match self.config.presenter_mode {
+                PresenterMode::Software => "software",
+                PresenterMode::Accelerated => "accelerated",
             }
         ));
         out.push_str(&format!("epoch={}\n", self.core.epoch.0));

@@ -5,3 +5,6 @@ pub mod worker;
 
 #[cfg(feature = "accelerated-seam")]
 pub mod accelerated_probe;
+
+#[cfg(feature = "accelerated-gl")]
+pub mod gles_worker;

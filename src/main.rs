@@ -4,12 +4,12 @@ use std::process::ExitCode;
 use pikes::backend::worker::{run_worker, WorkerOptions};
 use pikes::ctl;
 use pikes::session::{
-    run_session, OutputFault, OutputFaultStage, SessionConfig, SnapshotTransport,
+    run_session, OutputFault, OutputFaultStage, PresenterMode, SessionConfig, SnapshotTransport,
 };
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated] [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -72,6 +72,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut worker_fault: Option<String> = None;
     let mut snapshot_budget_bytes: Option<u64> = None;
     let mut snapshot_transport = SnapshotTransport::Copy;
+    let mut presenter_mode = PresenterMode::Software;
     let mut in_process_presenter = false;
     let mut output_fault: Option<OutputFault> = None;
     let mut i = 0;
@@ -107,6 +108,13 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                         other => return Err(format!("unknown --snapshot-transport: {other}")),
                     }
             }
+            "--presenter" => {
+                presenter_mode = match take_value(args, &mut i, "--presenter")?.as_str() {
+                    "software" => PresenterMode::Software,
+                    "accelerated" => PresenterMode::Accelerated,
+                    other => return Err(format!("unknown --presenter: {other}")),
+                }
+            }
             "--worker-fault" => worker_fault = Some(take_value(args, &mut i, "--worker-fault")?),
             "--fault-output-rotate" => {
                 output_fault = Some(parse_output_fault(&take_value(
@@ -129,6 +137,13 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
         config.snapshot_budget_bytes = budget;
     }
     config.snapshot_transport = snapshot_transport;
+    config.presenter_mode = presenter_mode;
+    if presenter_mode == PresenterMode::Accelerated && !cfg!(feature = "accelerated-gl") {
+        return Err(
+            "accelerated presenter requested but this binary was built without the accelerated-gl feature"
+                .to_string(),
+        );
+    }
     config.in_process_presenter = in_process_presenter;
     config.worker_fault = worker_fault;
     config.output_fault = output_fault;
@@ -165,6 +180,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     let mut output_fd: Option<i32> = None;
     let mut import_mapped = false;
     let mut arena_fd: Option<i32> = None;
+    let mut presenter = "software".to_string();
     let mut fault: Option<String> = None;
     let mut fault_marker: Option<PathBuf> = None;
     let mut i = 0;
@@ -205,6 +221,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --arena-fd".to_string())?,
                 )
             }
+            "--presenter" => presenter = take_value(args, &mut i, "--presenter")?,
             "--fault" => fault = Some(take_value(args, &mut i, "--fault")?),
             "--fault-marker" => {
                 fault_marker = Some(PathBuf::from(take_value(args, &mut i, "--fault-marker")?))
@@ -222,7 +239,22 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
         fault,
         fault_marker,
     };
-    run_worker(options)
+    match presenter.as_str() {
+        "software" => run_worker(options),
+        "accelerated" => run_accelerated_worker(options),
+        other => Err(format!("unknown --presenter: {other}")),
+    }
+}
+
+#[cfg(feature = "accelerated-gl")]
+fn run_accelerated_worker(options: WorkerOptions) -> Result<(), String> {
+    pikes::backend::gles_worker::run_gles_worker(options)
+}
+
+#[cfg(not(feature = "accelerated-gl"))]
+fn run_accelerated_worker(_options: WorkerOptions) -> Result<(), String> {
+    Err("accelerated presenter requested but this binary was built without the accelerated-gl feature"
+        .to_string())
 }
 
 fn run_ctl_command(args: &[String]) -> Result<String, String> {
