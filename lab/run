@@ -583,6 +583,54 @@ cmd_bench() {
         cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --release --test bench -- --test-threads=1 --nocapture
 }
 
+cmd_faults_extended() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _shard="${PIKES_COURT_SHARD:-0}"
+    _shards="${PIKES_COURT_SHARDS:-1}"
+    _max_seconds="${PIKES_COURT_MAX_SECONDS:-0}"
+    _timeout="${PIKES_EXTENDED_TIMEOUT:-7200}"
+    _profile="release"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --shard)
+                [ $# -ge 2 ] || die "--shard requires a value"
+                _shard="$2"; shift 2 ;;
+            --shards)
+                [ $# -ge 2 ] || die "--shards requires a value"
+                _shards="$2"; shift 2 ;;
+            --max-seconds)
+                [ $# -ge 2 ] || die "--max-seconds requires a value"
+                _max_seconds="$2"; shift 2 ;;
+            --timeout)
+                [ $# -ge 2 ] || die "--timeout requires a value"
+                _timeout="$2"; shift 2 ;;
+            --debug) _profile="debug"; shift ;;
+            *) die "unknown faults-extended option: $1" ;;
+        esac
+    done
+    for _v in "$_shard" "$_shards" "$_max_seconds" "$_timeout"; do
+        case "$_v" in ''|*[!0-9]*) die "faults-extended numeric argument expected: $_v" ;; esac
+    done
+    [ "$_shards" -ge 1 ] || die "--shards must be >= 1"
+    [ "$_shard" -lt "$_shards" ] || die "--shard must be in [0, --shards)"
+    _out="$(artifact_dir faults-extended)"
+    log "faults-extended: shard=$_shard/$_shards max_seconds=$_max_seconds profile=$_profile timeout=${_timeout}s"
+    if [ "$_profile" = "release" ]; then
+        run_bounded "faults-extended-s${_shard}of${_shards}" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "ro" -- \
+            env PIKES_COURT_SHARD="$_shard" PIKES_COURT_SHARDS="$_shards" \
+                PIKES_COURT_MAX_SECONDS="$_max_seconds" \
+                cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --release --test faults_extended -- \
+                --ignored --test-threads=1 --nocapture
+    else
+        run_bounded "faults-extended-s${_shard}of${_shards}" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "ro" -- \
+            env PIKES_COURT_SHARD="$_shard" PIKES_COURT_SHARDS="$_shards" \
+                PIKES_COURT_MAX_SECONDS="$_max_seconds" \
+                cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test faults_extended -- \
+                --ignored --test-threads=1 --nocapture
+    fi
+}
+
 cmd_fmt() {
     require_image; compute_budget; refuse_budget; check_disk
     _out="$(artifact_dir fmt)"
@@ -705,6 +753,7 @@ case "$cmd" in
     build)   cmd_build "$@" ;;
     test)    cmd_test "$@" ;;
     faults)  cmd_faults "$@" ;;
+    faults-extended) cmd_faults_extended "$@" ;;
     oom-court) cmd_oom_court "$@" ;;
     reserve-selftest) cmd_reserve_selftest "$@" ;;
     bench)   cmd_bench "$@" ;;
@@ -725,6 +774,9 @@ commands:
   build       cargo build --locked --offline inside the bounded container
   test        cargo test --locked --offline inside the bounded container
   faults      run the fault-injection court inside the bounded container
+  faults-extended [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
+              run a deterministic resumable shard of the 100,000-recovery court
+              (release build by default; receipts under lab/artifacts)
   oom-court   run a disposable tiny-budget cgroup OOM classification court
   reserve-selftest  test the budget/headroom formula with mocked small hosts
   bench       run the same-backend benchmark suite inside the bounded container

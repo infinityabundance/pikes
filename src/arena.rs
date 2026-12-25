@@ -38,6 +38,11 @@ pub const MAX_ARENA_BYTES: usize = crate::core::MAX_ARENA_BYTES;
 pub struct SlotAllocator {
     capacity: usize,
     free: BTreeMap<usize, usize>,
+    /// Bounded page bitmap recording whether a page was ever allocated. Used
+    /// only for the `reuses` diagnostic counter; allocation order and lifetime
+    /// are unchanged.
+    ever_used: Vec<bool>,
+    reuses: u64,
 }
 
 impl SlotAllocator {
@@ -46,7 +51,12 @@ impl SlotAllocator {
         if capacity > 0 {
             free.insert(0, capacity);
         }
-        Self { capacity, free }
+        Self {
+            capacity,
+            free,
+            ever_used: vec![false; capacity.div_ceil(ARENA_PAGE)],
+            reuses: 0,
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -59,6 +69,11 @@ impl SlotAllocator {
 
     pub fn free_blocks(&self) -> usize {
         self.free.len()
+    }
+
+    /// Allocations that recycled at least one previously used page.
+    pub fn reuses(&self) -> u64 {
+        self.reuses
     }
 
     /// Allocate a page-aligned slot of at least `len` bytes. Returns
@@ -79,6 +94,17 @@ impl SlotAllocator {
         self.free.remove(&offset);
         if avail > need {
             self.free.insert(offset + need, avail - need);
+        }
+        let start_page = offset / ARENA_PAGE;
+        let pages = need / ARENA_PAGE;
+        if let Some(slice) = self
+            .ever_used
+            .get_mut(start_page..start_page.saturating_add(pages))
+        {
+            if slice.iter().any(|used| *used) {
+                self.reuses = self.reuses.saturating_add(1);
+            }
+            slice.fill(true);
         }
         Some((offset, need))
     }
@@ -194,6 +220,10 @@ impl AuthorityArena {
 
     pub fn allocations(&self) -> u64 {
         self.allocations
+    }
+
+    pub fn reuses(&self) -> u64 {
+        self.allocator.reuses()
     }
 
     /// Copy `height` rows of `row` bytes from an untrusted client SHM source

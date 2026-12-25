@@ -525,6 +525,8 @@ pub struct SessionState {
     output_fault: Option<OutputFault>,
     arena: Option<AuthorityArena>,
     arena_retire: Vec<ArenaRetire>,
+    arena_quarantine_reclaims: u64,
+    arena_direct_reclaims: u64,
     /// True when a core epoch or live retired/queued epoch set changed and
     /// reader-epoch metadata may contain conclusively reaped epochs.
     reader_epochs_dirty: bool,
@@ -557,6 +559,7 @@ pub struct SessionState {
     worker_recv_buf: Vec<u8>,
     retired_recv_buf: Vec<u8>,
     worker_outbound: VecDeque<QueuedSend>,
+    outbound_peak: usize,
     snapshot_bytes_copied: u64,
     snapshots_created: u64,
     output_failures: u64,
@@ -708,6 +711,7 @@ impl SessionState {
         {
             let reader_epochs = entry.sent_epochs;
             if reader_epochs.is_empty() {
+                self.arena_direct_reclaims = self.arena_direct_reclaims.saturating_add(1);
                 self.free_arena_slot(offset, alloc_len);
             } else {
                 self.arena_retire.push(ArenaRetire {
@@ -783,6 +787,9 @@ impl SessionState {
             }
         }
         self.arena_retire = keep;
+        self.arena_quarantine_reclaims = self
+            .arena_quarantine_reclaims
+            .saturating_add(free.len() as u64);
         if let Some(arena) = self.arena.as_mut() {
             for (offset, alloc_len) in free {
                 arena.free_slot(offset, alloc_len);
@@ -893,6 +900,7 @@ impl SessionState {
         let epoch = message.epoch();
         self.apply_worker_state_effect(epoch, &effect);
         self.worker_outbound.push_back(QueuedSend { message, fds });
+        self.outbound_peak = self.outbound_peak.max(self.worker_outbound.len());
         true
     }
 
@@ -2326,12 +2334,23 @@ impl SessionState {
             out.push_str(&format!("arena_bytes={}\n", arena.len()));
             out.push_str(&format!("arena_free_bytes={}\n", arena.free_bytes()));
             out.push_str(&format!("arena_allocations={}\n", arena.allocations()));
+            out.push_str(&format!("arena_reuses={}\n", arena.reuses()));
         } else {
-            out.push_str("arena_bytes=0\narena_free_bytes=0\narena_allocations=0\n");
+            out.push_str(
+                "arena_bytes=0\narena_free_bytes=0\narena_allocations=0\narena_reuses=0\n",
+            );
         }
         out.push_str(&format!(
             "arena_retiring_slots={}\n",
             self.arena_retire.len()
+        ));
+        out.push_str(&format!(
+            "arena_quarantine_reclaims={}\n",
+            self.arena_quarantine_reclaims
+        ));
+        out.push_str(&format!(
+            "arena_direct_reclaims={}\n",
+            self.arena_direct_reclaims
         ));
         // Total historical reader-epoch entries retained across live snapshots
         // and retiring arena slots. Pruning keeps this bounded by the current
@@ -2391,6 +2410,8 @@ impl SessionState {
             }
         ));
         out.push_str(&format!("retired_workers={}\n", self.worker.retired.len()));
+        out.push_str(&format!("outbound_queued={}\n", self.worker_outbound.len()));
+        out.push_str(&format!("outbound_peak={}\n", self.outbound_peak));
         out.push_str(&format!("ipc_messages={}\n", self.ipc_messages));
         out.push_str(&format!("ipc_fds_passed={}\n", self.ipc_fds_passed));
         out.push_str(&format!(
@@ -2416,6 +2437,16 @@ impl SessionState {
                 }
                 self.worker.pending_fault = Some(name.to_string());
                 format!("ok armed {name}\n")
+            }
+            Some("arm-output-fault") => {
+                let spec = parts.next().unwrap_or("");
+                match parse_output_fault_spec(spec) {
+                    Ok(fault) => {
+                        self.output_fault = Some(fault);
+                        format!("ok armed output fault {spec}\n")
+                    }
+                    Err(e) => format!("err {e}\n"),
+                }
             }
             Some("release-fault") => match &self.worker.current_fault_marker {
                 Some(marker) => {
@@ -2527,6 +2558,32 @@ fn build_sealed_snapshot(
     )
     .map_err(|_| "snapshot seal failed")?;
     Ok(file)
+}
+
+/// Parse a control-socket output-fault specification. Test-only hook used to
+/// arm one deterministic output-establishment failure before a recovery.
+fn parse_output_fault_spec(spec: &str) -> Result<OutputFault, String> {
+    let mut parts = spec.splitn(2, ':');
+    let stage = match parts.next() {
+        Some("create") => OutputFaultStage::Create,
+        Some("invalidate") => OutputFaultStage::Invalidate,
+        Some("publish") => OutputFaultStage::Publish,
+        _ => return Err(format!("unknown output fault stage: {spec}")),
+    };
+    let remaining = match parts.next() {
+        None => 1,
+        Some("always") => 0,
+        Some(raw) => {
+            let count: u32 = raw
+                .parse()
+                .map_err(|_| format!("invalid output fault count: {raw}"))?;
+            if count == 0 {
+                return Err("output fault count must be positive (use 'always')".to_string());
+            }
+            count
+        }
+    };
+    Ok(OutputFault { stage, remaining })
 }
 
 fn epoch_output_path(runtime_dir: &Path, epoch: u64) -> PathBuf {
@@ -2657,6 +2714,8 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         output_fault: config.output_fault,
         arena,
         arena_retire: Vec::new(),
+        arena_quarantine_reclaims: 0,
+        arena_direct_reclaims: 0,
         reader_epochs_dirty: false,
         config: config.clone(),
         snapshots: BTreeMap::new(),
@@ -2687,6 +2746,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         worker_recv_buf: Vec::new(),
         retired_recv_buf: Vec::new(),
         worker_outbound: VecDeque::new(),
+        outbound_peak: 0,
         snapshot_bytes_copied: 0,
         snapshots_created: 0,
         output_failures: 0,
@@ -2988,6 +3048,8 @@ mod tests {
             output_fault: None,
             arena,
             arena_retire: Vec::new(),
+            arena_quarantine_reclaims: 0,
+            arena_direct_reclaims: 0,
             reader_epochs_dirty: false,
             config,
             snapshots: BTreeMap::new(),
@@ -3018,6 +3080,7 @@ mod tests {
             worker_recv_buf: Vec::new(),
             retired_recv_buf: Vec::new(),
             worker_outbound: VecDeque::new(),
+            outbound_peak: 0,
             snapshot_bytes_copied: 0,
             snapshots_created: 0,
             output_failures: 0,

@@ -155,9 +155,11 @@ impl FaultState {
         Ok(())
     }
 
-    fn triggered_name(&self) -> Option<&str> {
+    /// Consume the name of a fired one-shot fault. A later frame from the same
+    /// worker must not replay duplicate/stale completion injection.
+    fn take_triggered_name(&mut self) -> Option<String> {
         if self.fired {
-            self.name.as_deref()
+            self.name.take()
         } else {
             None
         }
@@ -497,7 +499,7 @@ impl Worker {
     /// Shared by descriptor and arena transports so fault behaviour is equal.
     fn report_presentation(&mut self, seq: u64) -> WorkerResult<Option<String>> {
         self.fault.hit(FaultPoint::BeforeCompletion, self.epoch)?;
-        let name = self.fault.triggered_name().map(|s| s.to_string());
+        let name = self.fault.take_triggered_name();
         match name.as_deref() {
             Some(FAULT_STALE_EXIT) => {
                 // Represents a superseded worker reporting completion after

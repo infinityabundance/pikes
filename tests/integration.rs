@@ -421,6 +421,58 @@ fn duplicate_and_stale_completions_are_rejected() {
 }
 
 #[test]
+fn one_shot_completion_fault_does_not_repeat_on_later_frames() {
+    let mut sess = SessionProc::launch(1500, 2000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client");
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+
+    let e0 = sess.epoch();
+    sess.arm_fault("before_completion_duplicate");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(e0 + 1, T);
+    let seq2 = client.begin_frame(2).expect("begin 2");
+    let marker = sess.wait_fault_marker(T);
+    release_from_marker(&marker);
+    client.wait_callback(seq2, T).expect("callback 2");
+    client.wait_released(seq2 + 1, T).expect("release 2");
+    sess.wait_output(e0 + 1, 2, T);
+    let st = sess.wait_status(
+        |s| s["duplicates_ignored"].parse::<u64>().unwrap_or(0) >= 1,
+        T,
+        "one-shot duplicate observed",
+    );
+    let dup_before = st["duplicates_ignored"].parse::<u64>().expect("dup count");
+    assert_eq!(dup_before, 1);
+
+    // Later frames from the same worker must be clean: the armed fault is
+    // one-shot and must not inject duplicate completions again.
+    let seq3 = client.begin_frame(3).expect("begin 3");
+    client.wait_callback(seq3, T).expect("callback 3");
+    client.wait_released(seq3 + 1, T).expect("release 3");
+    sess.wait_output(e0 + 1, 3, T);
+    let seq4 = client.begin_frame(4).expect("begin 4");
+    client.wait_callback(seq4, T).expect("callback 4");
+    client.wait_released(seq4 + 1, T).expect("release 4");
+    sess.wait_output(e0 + 1, 4, T);
+
+    let st = sess.status();
+    assert_eq!(
+        st["duplicates_ignored"],
+        dup_before.to_string(),
+        "one-shot completion fault repeated on later frames: {st:?}"
+    );
+    assert_eq!(st["stale_rejected"], "0");
+    assert_eq!(st["in_flight"], "0");
+    assert_eq!(st["pending_callbacks"], "0");
+    assert_eq!(client.callback_count(seq2), 1);
+    assert_eq!(client.callback_count(seq3), 1);
+    assert_eq!(client.callback_count(seq4), 1);
+    sess.quit();
+}
+
+#[test]
 fn repeated_worker_crashes_degrade_and_stop_spawning() {
     let mut sess = SessionProc::launch(500, 1000, Some("exit_start"));
     let status = sess.wait_status(

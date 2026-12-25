@@ -138,6 +138,23 @@ impl SessionProc {
         Self::launch_internal(1000, 3000, None, None, Some(transport), false, None)
     }
 
+    pub fn launch_with_transport_and_worker_fault(
+        stall_ms: u64,
+        retire_ms: u64,
+        transport: &str,
+        worker_fault: &str,
+    ) -> Self {
+        Self::launch_internal(
+            stall_ms,
+            retire_ms,
+            Some(worker_fault),
+            None,
+            Some(transport),
+            false,
+            None,
+        )
+    }
+
     pub fn launch_with_transport_timing(stall_ms: u64, retire_ms: u64, transport: &str) -> Self {
         Self::launch_internal(
             stall_ms,
