@@ -38,14 +38,17 @@ integration or model is implemented.
   `GlobalDispatch<XdgWmBase, ()>`; only `Dispatch<XdgPopup>` requires
   `XdgShellHandler + SeatHandler`. The direct subset is therefore a scope
   choice: popups/seat behavior are not implemented, and we reject popups
-  explicitly instead of pulling in an input stack we cannot honor.
+  explicitly (`xdg_wm_base.invalid_surface_state`) instead of pulling in an
+  input stack we cannot honor.
 - **Alternatives:** Pull in Smithay's XDG shell with a minimal seat stub now
   (deferred: would advertise XDG behavior/popups tied to unimplemented input);
   implement all core protocol by hand (rejected: unnecessary risk).
 - **Risk:** Our subset does not advertise features it cannot honor (no
   popups, no resize configure, no states); clients needing more will see
   incomplete behavior. XDG global version is 1, not Smithay's latest. A
-  protocol error on `GetPopup` correctly terminates only that client.
+  protocol error on `GetPopup` (or `xdg_surface.destroy` before its role
+  object, which posts `xdg_surface.defunct_role_object`) terminates only that
+  client.
 - **Acceptance:** `tests/integration.rs` and `tests/hostile.rs` drive real
   `wayland-client` SHM clients through configure/ack, commit, callback,
   release, disconnect and surface destroy/recreate. Popups are explicitly

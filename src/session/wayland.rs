@@ -163,8 +163,8 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
         match request {
             xdg_surface::Request::Destroy => {
                 if state.xdg_records.remove(&data.wl_surface.id()).is_some() {
-                    data.wm_base.post_error(
-                        xdg_wm_base::Error::Role,
+                    xdg_surface.post_error(
+                        xdg_surface::Error::DefunctRoleObject,
                         "xdg_surface destroyed before its toplevel role",
                     );
                 }
@@ -195,8 +195,10 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
             xdg_surface::Request::GetPopup { .. } => {
                 // Popups are outside the M0 slice; reject explicitly rather
                 // than pretending to configure an unsupported surface.
-                data.wm_base
-                    .post_error(xdg_wm_base::Error::Role, "popups unsupported in M0");
+                data.wm_base.post_error(
+                    xdg_wm_base::Error::InvalidSurfaceState,
+                    "popups unsupported in M0",
+                );
             }
             xdg_surface::Request::SetWindowGeometry { .. } => {}
             xdg_surface::Request::AckConfigure { serial } => {

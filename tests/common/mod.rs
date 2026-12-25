@@ -23,7 +23,9 @@ use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 
 pub const FIXTURE_WIDTH: u32 = 160;
 pub const FIXTURE_HEIGHT: u32 = 120;
@@ -488,6 +490,8 @@ delegate_noop!(ClientState: ignore wl_surface::WlSurface);
 delegate_noop!(ClientState: ignore wl_shm::WlShm);
 delegate_noop!(ClientState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(ClientState: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(ClientState: ignore xdg_popup::XdgPopup);
+delegate_noop!(ClientState: ignore xdg_positioner::XdgPositioner);
 
 pub struct FixtureClient {
     conn: Connection,
@@ -650,6 +654,22 @@ impl FixtureClient {
             Duration::from_secs(5),
             "recreated surface configure",
         )
+    }
+
+    /// Destroy the xdg_surface while its xdg_toplevel role object is still
+    /// alive (protocol error defunct_role_object).
+    pub fn destroy_xdg_surface_before_role(&mut self) -> Result<(), String> {
+        self._xdg_surface.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    /// Request an xdg popup, which the M0 authority explicitly rejects.
+    pub fn request_unsupported_popup(&mut self) -> Result<(), String> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg_surface = self.wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let positioner = self.wm_base.create_positioner(&self.qh, ());
+        let _popup = xdg_surface.get_popup(None, &positioner, &self.qh, ());
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
     }
 
     /// Wait until the server reports a protocol error on this connection or

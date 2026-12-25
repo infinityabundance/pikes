@@ -260,6 +260,51 @@ fn malformed_buffer_requests_kill_only_the_offending_connection() {
 }
 
 #[test]
+fn xdg_role_errors_are_reported_only_to_offender() {
+    let (mut sess, mut good, good_ids) = launch();
+
+    // 1. Destroying an xdg_surface before its role object is a
+    // defunct_role_object error on that client only.
+    let mut bad_destroy = FixtureClient::connect(&sess.socket_path).expect("bad destroy connect");
+    bad_destroy
+        .destroy_xdg_surface_before_role()
+        .expect("destroy xdg_surface early");
+    assert!(
+        bad_destroy.wait_protocol_error(T),
+        "server did not reject xdg_surface destroyed before its role"
+    );
+    sess.wait_status(
+        |s| s["active_connections"] == "1" && s["accepted_connections"] == "2",
+        T,
+        "early-destroy client disconnected, good client kept",
+    );
+    assert_eq!(sess.status()["active_connection_ids"], good_ids);
+    good.commit_frame(2, T).expect("good client continues");
+    sess.wait_output(1, 2, T);
+
+    // 2. Unsupported popups are rejected explicitly, not silently accepted.
+    let mut bad_popup = FixtureClient::connect(&sess.socket_path).expect("bad popup connect");
+    bad_popup
+        .request_unsupported_popup()
+        .expect("request popup");
+    assert!(
+        bad_popup.wait_protocol_error(T),
+        "server did not reject unsupported popup"
+    );
+    sess.wait_status(
+        |s| s["active_connections"] == "1" && s["accepted_connections"] == "3",
+        T,
+        "popup client disconnected, good client kept",
+    );
+    let st = sess.status();
+    assert_eq!(st["active_connection_ids"], good_ids);
+    good.commit_frame(3, T)
+        .expect("good client continues again");
+    sess.wait_output(1, 3, T);
+    sess.quit();
+}
+
+#[test]
 fn client_commit_while_worker_unavailable_is_restored() {
     let mut sess = SessionProc::launch(1000, 3000, None);
     sess.wait_epoch_running(1, T);

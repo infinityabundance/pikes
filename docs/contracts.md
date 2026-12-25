@@ -35,11 +35,15 @@ claim is made.
   - `xdg_surface.ack_configure(serial)` is accepted; only a matching current
     serial is recorded as acked. The authority does not change behavior on
     missing/mismatched acks in M0.
-  - `xdg_surface.get_popup` is rejected with `xdg_wm_base` error `Role`
-    ("popups unsupported in M0"). No popup success is ever reported.
+  - `xdg_surface.get_popup` is rejected with `xdg_wm_base` error
+    `invalid_surface_state` ("popups unsupported in M0"). No popup success is
+    ever reported.
   - `xdg_toplevel` title/app_id/move/resize/state requests are accepted and
-    ignored; destruction removes the role record. Surface destruction removes
-    the scene layer and retires its snapshot once unreferenced.
+    ignored; destruction removes the role record. Destroying an `xdg_surface`
+    while its toplevel role record still exists posts the `xdg_surface`
+    `defunct_role_object` error on that xdg_surface (a tested client destroys
+    the toplevel first). Surface destruction removes the scene layer and
+    retires its snapshot once unreferenced.
 - **Commit path:** at `CompositorHandler::commit`, the authority takes the
   committed buffer assignment and frame callbacks from the surface's current
   state:
@@ -249,7 +253,7 @@ be revisited with stress measurements before increasing protocol scope.
 |---|---|---|
 | `src` unit tests (15) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; IPC framing/fd-count rejection; output torn-frame roundtrip; software compose determinism/blend | Real protocol connections |
 | `tests/integration.rs` (6) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
-| `tests/hostile.rs` (6) | Oversized dims & 64 MiB over-budget buffer rejected without copy; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
+| `tests/hostile.rs` (7) | Oversized dims & 64 MiB over-budget buffer rejected without copy; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings | All interleavings, physical presentation, GPU fences |
 | `tests/bench.rs` (1) | Same-backend release benchmark + accounting assertions (1 snapshot copy/fd per frame, oracle) | Production SLO, GPU path, multi-run uncertainty |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
