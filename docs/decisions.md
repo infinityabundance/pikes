@@ -1031,3 +1031,96 @@ integration or model is implemented.
   contiguous sharding, independently runnable receipts, honest `INCOMPLETE`
   exit semantics, long-lived-session accounting, test-only fault hooks and
   one-shot fault consumption in any replacement.
+
+## D25 — M2 Step 0: pinned accelerated lab image and non-default compile-only Smithay seam probe
+
+- **Decision (builds on D15 and the Step 0 sequence in
+  `docs/accelerated-recovery.md` §8):** Pin a second lab image
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2` (id
+  `sha256:20019923c17bb29e4c5e81312464ab11b9bdaff4c3659698e9ff1cff205dddf6`,
+  unchanged base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  snapshot `2026/12/20`, `packages_sha256`
+  `a1b3ff37cfae18c812b1fea39a90e7a6562a476a8e293d1f2cfa46a635b959de`, 190
+  packages, no python/`llvm-lit`). `PIKES_PACKAGES` adds `mesa libdrm seatd
+  systemd-libs libglvnd libinput`; `lab/image.lock` records Mesa/GBM
+  `1:26.3.2-1`/`gbm.pc 26.3.2-arch1.1`, libdrm `2.4.134-1`,
+  seatd/libseat `0.9.3-1`, libglvnd `1.7.1-1` (`egl.pc 1.5`,
+  `glesv2.pc 3.2`), systemd-libs/libudev `262.2-1` and libinput
+  `1.33.1-1`. Add the **non-default** `accelerated-seam` Cargo feature
+  enabling Smithay 0.7.1 features `backend_drm`, `backend_gbm`, `backend_egl`,
+  `backend_session_libseat`, `backend_udev`, `renderer_gl`; `default = []`
+  stays offline and unchanged, no direct dependency is added, and local
+  `assert_impl!`/`assert_not_impl!` macros avoid `static_assertions`.
+  `src/backend/accelerated_probe.rs` is cfg-gated from `src/backend/mod.rs`
+  and compile-only: a custom `ProbeElement: Element + RenderElement<GlesRenderer>`
+  carrying authority metadata (`SurfaceKey`/`SnapshotId`/generation/`WorkerEpoch`),
+  a custom `ProbeExporter: ExportFramebuffer<GbmBuffer>`, the worker
+  allocator/exporter/compositor aliases (`GbmAllocator<DrmDeviceFd>`,
+  `GbmFramebufferExporter<DrmDeviceFd>`, `DrmCompositor<..., DrmDeviceFd>`),
+  and typecheck functions for composition/frame submission/imports/DRM/
+  libseat/udev. Always-on `tests/authority_boundary.rs` scans `src/core`,
+  `src/session`, `src/ipc.rs`, `src/output.rs` and `src/ctl.rs` for forbidden
+  renderer/DRM/EGL/GBM/seat tokens, verifies the probe cfg gate and path, and
+  verifies no other source references `accelerated_probe`. The new
+  `./lab/run seam` command runs feature clippy plus the probe and boundary
+  tests offline with `--network=none` and lab bounds.
+- **Observed `Send`/`!Send` facts (compile assertions against pinned Smithay
+  0.7.1; paths relative to `smithay-0.7.1/src/`):** `GlesRenderer` is `!Send`
+  and `!Sync` (`_not_send: PhantomData<*mut ()>`,
+  `backend/renderer/gles/mod.rs:313-314`); `LibSeatSession` is `!Send` and
+  `!Sync` (`Weak<LibSeatSessionImpl>` with `RefCell<Seat>`/`RefCell<HashMap<...>>`,
+  `backend/session/libseat.rs:30-58`); `DrmDeviceFd` is `Send + Sync`
+  (`Arc<InternalDrmDeviceFd>`, `backend/drm/device/fd.rs:41-43`); `DrmDevice`
+  is `Send + Sync` **as an empirical compile-time observation in pinned
+  0.7.1, not a documented upstream guarantee** (no explicit `unsafe impl`/
+  upstream send test in `backend/drm/device/mod.rs:112-120`); `ProbeElement`
+  and `ProbeFrameToken` are `Send + Sync`; `WorkerAllocator`, `WorkerExporter`
+  and `WorkerCompositor` are `Send`.
+- **Alternatives:** Make the renderer/DRM features default (rejected: pulls
+  GL/DRM/EGL/libseat/udev dependencies into the authority/default build and
+  violates the software-slice default boundary); add `static_assertions` or
+  other direct crates (rejected: Smithay feature propagation plus local
+  compile-time macros suffice); implement a runtime nested/software-GL worker
+  or GPU probe in Step 0 (deferred: Step 0 deliberately proves only package/
+  feature/type seam, keeping runtime and hardware claims to later gates); keep
+  the old 168-package image (rejected: lacks pkg-config/link/runtime libraries
+  for the probe); fork Smithay (rejected per D15: prefer a public seam or an
+  upstream narrowing).
+- **Risk:** Arch's `libseat` is provided by the `seatd` package (a separate
+  `libseat` package target does not exist; `image-1798190588` failed with
+  `target not found: libseat`), so package/manifest mapping must keep
+  `seatd`; `DrmDevice: Send + Sync` is empirical and may change on a Smithay/
+  dependency update (the probe would fail to compile and require re-audit, not
+  an assertion weakening); python/`llvm-lit` are transiently installed as
+  `rust`/`llvm` dependencies and then removed by `pacman -Rdd` with a presence
+  check, so every image rebuild must re-verify their absence; the image build
+  transaction recorded no `memory.peak`; the probe is compile-only and does
+  not prove runtime EGL/DRM/seat initialization, nested/software-GL
+  composition, scanout, bounds or recovery; `authority_boundary.rs` is a
+  source-token check, not a complete type-system proof (the feature gate and
+  default-off build are the compile boundary); feature test binaries link only
+  `libc`/`libgcc_s`/`ld-linux` with EGL `dlopen`ed at runtime. No GPU/DRM/VKMS,
+  input/seat runtime, lock, shell or R2/R3 claim is made.
+- **Acceptance:** `./lab/run doctor` PASS incl. pkg-config presence/versions
+  for `gbm egl glesv2 libdrm libseat libudev libinput`
+  (`doctor-1798190698`); `./lab/run fmt-fix`, `fmt`, `clippy` and `build` PASS
+  with default features; `./lab/run seam` PASS (feature clippy + 1 probe unit
+  test + 2 `authority_boundary` tests, 13 s, peak 937,889,792 bytes,
+  `seam-1798190720`); `./lab/run test` PASS 76 passed + 1 ignored (36 lib, 2
+  authority_boundary, 8 bench, 1 faults, 8 hostile, 21 integration; 34 s,
+  peak 438,398,976 bytes, `test-1798190736`); `./lab/run faults` PASS 101/101
+  copy+arena (copy FD 12→12/RSS +0 KiB; arena FD 12→12/RSS +4 KiB,
+  `faults-1798190772`); `./lab/run bench` PASS 8/8 with direct 19.63,
+  monolithic 43.60, split copy 63.85 (+46.5%), mapped 78.28 (+79.5%), arena
+  50.44 (+15.7%, p50 44.1 vs 42.4) and the existing budget FAIL label
+  (`bench-1798190775`). Details in `docs/contracts.md` §12 and
+  `docs/evidence.md`.
+- **Reverse if:** A runtime accelerated worker needs a different feature,
+  dependency or image package set; a pinned Smithay/dependency update flips a
+  `Send`/`Sync` assertion (re-audit ownership/thread placement rather than
+  weakening the assertion); the image rebuild changes the seatd/libseat
+  mapping or reintroduces python; or the compile probe shows the seam requires
+  a fork/new upstream API (fall back to D15's alternative). Keep the
+  non-default feature boundary, cfg gating, boundary test and compile-time
+  assertions in any replacement, and do not infer runtime/GPU/DRM/R2/R3
+  capability from this compile-only step.

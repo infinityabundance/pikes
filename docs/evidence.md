@@ -26,17 +26,26 @@ commands actually run and observed results. Statuses:
   microbenchmarks), `aa95d77` (pipelined multi-client workload court,
   bounded outbound backpressure queue, saturation and primitive benchmarks),
   `de5b589` (arena historical reader-epoch pruning and enqueue-time arena
-  pinning), and `667438e` (extended 100,000-recovery court with deterministic
+  pinning), `667438e` (extended 100,000-recovery court with deterministic
   shards, duration cap, long-lived sessions, one-shot completion-fault
-  consumption fix and test-only `arm-output-fault` hook).
+  consumption fix and test-only `arm-output-fault` hook), and `c8b68d2`
+  (M2 Step 0: pinned accelerated lab image adding Mesa/GBM, libdrm,
+  seatd/libseat, libglvnd, systemd-libs/libudev and libinput, plus a
+  non-default compile-only Smithay seam probe and authority-boundary test).
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1
   (3acc79c0c 2026-11-05)` (Arch `rust 1:1.100.1-2`), clippy/rustfmt present,
   no Python, no Node.
-- **Image:** `pikes-lab-omarchy:4.6.3-arch2026-12-20`, id
-  `sha256:4326102d33bd93cff3452c8692d4c0e15bc91d7b9e279d308b6406fe220fbf9f`,
+- **Image:** current M2 Step 0 image
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2`, id
+  `sha256:20019923c17bb29e4c5e81312464ab11b9bdaff4c3659698e9ff1cff205dddf6`,
   base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
   Arch snapshot `2026/12/20`, package manifest sha256
-  `7bd97da8792c34ad666a76e0097cbcc2e89fdf8a5d33a9efe6e94d2f12f68c4c`.
+  `a1b3ff37cfae18c812b1fea39a90e7a6562a476a8e293d1f2cfa46a635b959de` (190
+  packages, no python/`llvm-lit`). Records through `667438e` used the
+  superseded 168-package image `pikes-lab-omarchy:4.6.3-arch2026-12-20` (id
+  `sha256:4326102d33bd93cff3452c8692d4c0e15bc91d7b9e279d308b6406fe220fbf9f`,
+  manifest sha256
+  `7bd97da8792c34ad666a76e0097cbcc2e89fdf8a5d33a9efe6e94d2f12f68c4c`).
 - **Upstream refs:** Omarchy `v4.6.3` commit
   `470ba00c2fc246eaa5903863d9a81c48225687e1` (sparse fixture at
   `/usr/share/omarchy`); Smithay `0.7.1`; wayland-server/client `0.31.14`;
@@ -46,11 +55,153 @@ commands actually run and observed results. Statuses:
   (copy transport default; mapped and arena transports selectable for
   ablation/evaluation) or benchmark-only in-process presenter; double-buffered
   checksummed 320×240 output; per-epoch output descriptor with atomically
-  published symlink and epoch-establishment guard. No GPU/DRM/VKMS/seat/lock.
+  published symlink and epoch-establishment guard. M2 Step 0 adds only a
+  compile-only seam probe behind the non-default `accelerated-seam` feature;
+  there is still no runtime GL/DRM/EGL/seat path. No GPU/DRM/VKMS/seat/lock.
 - **Environment topology:** Docker 29.1.5, cgroup v2; `doctor` verifies 4 GiB
   RAM, zero swap, 2 CPUs, 256 PIDs, user 1000:1000, no-new-privileges,
   seccomp 2, caps 0, `--network=none`, host display/session env unset,
   private `XDG_RUNTIME_DIR=/lab/run`.
+
+## Record: c8b68d2 (M2 Step 0: pinned accelerated lab image + feature-gated compile-only Smithay seam probe)
+
+- **Scope:** commit `c8b68d2` pins `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2`
+  (id `sha256:20019923c17bb29e4c5e81312464ab11b9bdaff4c3659698e9ff1cff205dddf6`,
+  base unchanged
+  `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  snapshot `2026/12/20`, 190 packages, `packages_sha256`
+  `a1b3ff37cfae18c812b1fea39a90e7a6562a476a8e293d1f2cfa46a635b959de`), adds
+  `mesa libdrm seatd systemd-libs libglvnd libinput` to `PIKES_PACKAGES`,
+  adds the non-default `accelerated-seam` Cargo feature enabling Smithay 0.7.1
+  `backend_drm`/`backend_gbm`/`backend_egl`/`backend_session_libseat`/
+  `backend_udev`/`renderer_gl`, updates `Cargo.lock` via `./lab/run fetch`
+  (new resolved crates `drm 0.14.1`, `drm-ffi 0.9.1`, `gbm 0.18.0`, `libseat
+  0.2.4`, `udev 0.9.3`, `input 0.9.1`, `gl_generator 0.14.0`, `libloading
+  0.8.9`; no new direct dependencies or `static_assertions`), adds the
+  compile-only `src/backend/accelerated_probe.rs` (custom
+  `Element + RenderElement<GlesRenderer>` with external authority metadata,
+  custom `ExportFramebuffer<GbmBuffer>`, worker allocator/exporter/compositor
+  aliases, frame/import/DRM/libseat/udev typechecks, local compile-time
+  `Send`/`!Send` assertions), adds always-on `tests/authority_boundary.rs`,
+  and adds `./lab/run seam` (offline bounded feature clippy + probe unit test
+  + boundary feature test). **Step 0 only — compile-only seam and pinned
+  image; no runtime GL/DRM/EGL initialization, no nested/software-GL worker,
+  no GPU/DRM/VKMS evidence, no R2/R3 claim, no default feature change.**
+- **Artifact verification note:** the task-guide values were checked against
+  `lab/image.lock`, `lab/image-packages.lock`, `Cargo.toml`, `Cargo.lock`,
+  `lab/manifest.env`, `lab/run`, `src/backend/accelerated_probe.rs`,
+  `tests/authority_boundary.rs`, and the named artifacts. **No numerical
+  mismatches were found.** Two provenance clarifications: (1) the top-level
+  `doctor-1798190698/console.log` is the isolation probe; the pkg-config
+  presence/version checks are in `doctor-1798190698/rustc/console.log`;
+  (2) the actual feature-binary linkage check is `shell-1798190796`
+  (`shell-1798190788`/`-1798190791` were earlier path probes that produced
+  empty/wrong-path output). The previous image (`4.6.3-arch2026-12-20`, id
+  `4326102d…`, 168 packages, `7bd97da8…`) is superseded/historical and is
+  retained only for older records. The image builder failed once before
+  succeeding because `libseat` is not an Arch package name
+  (`image-1798190588`: `target not found: libseat`); `seatd` provides
+  `libseat.pc`/libseat. The image transaction metrics
+  (`image-1798190599/metrics.txt`) record `exit_status=0` and `duration_s=92`
+  only; no `memory.peak` was captured for the image build.
+- **Package versions observed (`lab/image.lock`,
+  `image-1798190599/pkgconfig-versions.txt`):** Mesa `1:26.3.2-1`
+  (`gbm.pc 26.3.2-arch1.1`), libdrm `2.4.134-1` (`libdrm.pc 2.4.134`),
+  seatd `0.9.3-1` (`libseat.pc 0.9.3`), libglvnd `1.7.1-1` (`egl.pc 1.5`,
+  `glesv2.pc 3.2`), systemd-libs `262.2-1` (`libudev.pc 262`), libinput
+  `1.33.1-1` (`libinput.pc 1.33.1`). Python `3.14.10-1` and `llvm-lit
+  23.1.7-3` were transiently installed as `rust`/`llvm` dependencies in the
+  image transaction and removed by `pacman -Rdd` with a presence check;
+  neither appears in `lab/image-packages.lock` (190 entries) or
+  `image-1798190599/packages.txt`.
+
+### Commands and results
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run image` | **PASS** (earlier `libseat` attempt FAIL) | New image id `sha256:20019923…`, 92 s, 190 packages, manifest sha256 `a1b3ff37…`; package install added Mesa/libdrm/seatd/libglvnd/libinput packages and recorded all seven pkg-config versions; transient python/`llvm-lit` removed and verified absent. Earlier attempt exited 1 in 2 s with `target not found: libseat`. No `memory.peak` in image metrics. | `lab/artifacts/image-1798190599`, `lab/artifacts/image-1798190588` |
+| `./lab/run doctor` | **PASS** | Isolation probe: uid/gid 1000, `memory.max=4294967296`, `memory.swap.max=0`, `cpu.max=200000 100000`, `pids.max=256`, no-new-privileges, seccomp 2, caps 0, host display/session env unset, `--network=none`/no non-loopback interfaces, state writable. Toolchain and pkg-config: `pkgconf=/usr/sbin/pkg-config`; `pc_gbm=26.3.2-arch1.1`, `pc_egl=1.5`, `pc_glesv2=3.2`, `pc_libdrm=2.4.134`, `pc_libseat=0.9.3`, `pc_libudev=262`, `pc_libinput=1.33.1`; image pin matched `lab/image.lock`; no python. | `lab/artifacts/doctor-1798190698` (incl. `rustc/console.log`) |
+| `./lab/run fetch` | **PASS** | Network-host fetch phase updated `Cargo.lock` with the new Smithay feature crates (`libudev-sys`, `io-lifetimes`, `linux-raw-sys 0.4.15`/`0.9.4`, etc.). This fetch ran against the prior image tag before the `-m2` image was committed. | `lab/artifacts/fetch-1798190435` |
+| `./lab/run fmt-fix` / `fmt` / `clippy` | **PASS** | Formatting applied, default-feature `cargo fmt --check` and `cargo clippy --locked --offline --all-targets -- -D warnings` exit 0. | `lab/artifacts/fmt-fix-1798190720`, `fmt-1798190803`, `clippy-1798190803` |
+| `./lab/run build` | **PASS** | Default-feature `cargo build --locked --offline` exit 0; default build unchanged (no renderer/DRM feature). | `lab/artifacts/build-1798190803` |
+| `./lab/run seam` | **PASS** | Offline bounded feature clippy `--all-targets --features accelerated-seam -- -D warnings` exit 0; probe unit test 1 passed (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`, 36 filtered out); `authority_boundary` 2 passed. Duration 13 s, memory peak 937,889,792 B, `oom_kill=0`, `pids.peak=51`. | `lab/artifacts/seam-1798190720` |
+| `./lab/run test` | **PASS** | 76 passed + 1 ignored: 36 lib unit, 2 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 21 integration; ignored `faults_extended` (`invoke via ./lab/run faults-extended`). Duration 34 s, memory peak 438,398,976 B, `oom_kill=0`. | `lab/artifacts/test-1798190736` |
+| `./lab/run faults` | **PASS** | 101/101 seeded recoveries on both transports, seed `0x50696b6573210001`; all kinds covered (`after_completion_pause` 10, `after_import_pause` 10, `arm_replace` 38, `before_completion_pause` 7, `before_ready_pause` 14, `idle_kill` 11, `recv_pause` 11). Copy: FD 12→12, RSS 5108→5108 KiB (+0). Arena: FD 12→12, RSS 5336→5340 KiB (+4). Test wall 1.79 s. | `lab/artifacts/faults-1798190772` |
+| `./lab/run bench` | **PASS (8 bench tests); split CPU budget FAIL** | Release, 8/8, 10 s, peak 398,315,520 B. Five-path CPU/frame: direct 19.63, monolithic 43.60 (client 15.32 + server 28.28, p50 42.4), split copy 63.85 (+46.5%, p50 54.5), split mapped 78.28 (+79.5%, p50 71.5, `minflt=105000`), split arena 50.44 (+15.7%, p50 44.1, `minflt=0`, `ipc_fds=0`, `arena_allocations=5200`, `arena_retiring_slots=0`). Budget line `split_cpu_budget_5pct=FAIL overhead_pct=15.7 (copy=46.5, mapped=79.5, arena=15.7)`. Workloads: workload2 split 66,744.4 vs mono 41,108.7 fps (1.62×); workload3 66,327.4 vs 33,707.6 fps (1.97×); workload4 occluded 62,288.8 vs 67,832.3 fps (0.92×); idle server/worker CPU 0; workload6 recovery epoch 1→2, detect 15 µs, detect→running 580 µs, kill→verified 0.7 ms, accepted 2 (IDs 1,2), stale/duplicates 0; 100,000-iteration primitives 22.3–60.0 ns/op. | `lab/artifacts/bench-1798190775` |
+| `ldd` via `./lab/run shell` | **PASS** | Seam feature test binary and authority feature binary resolve only `libgcc_s.so.1`, `libc.so.6` and `/lib64/ld-linux-x86-64.so.2`; no EGL/GBM/DRM/libseat/libudev/libinput `NEEDED` (EGL is `dlopen`ed at runtime by Smithay). Earlier path probes `shell-1798190788`/`-1798190791` produced empty/wrong-path output. | `lab/artifacts/shell-1798190796` |
+
+### Observed `Send`/`!Send` facts (compile assertions, Smithay 0.7.1)
+
+| Type | Observation | Pinned source / note |
+|---|---|---|
+| `GlesRenderer` | `!Send`, `!Sync` | `_not_send: PhantomData<*mut ()>` (`backend/renderer/gles/mod.rs:313-314`) |
+| `LibSeatSession` | `!Send`, `!Sync` | `Weak<LibSeatSessionImpl>` with `RefCell<Seat>`/`RefCell<HashMap<...>>`; notifier holds `Rc` (`backend/session/libseat.rs:30-58`) |
+| `DrmDeviceFd` | `Send + Sync` | `Arc<InternalDrmDeviceFd>` (`backend/drm/device/fd.rs:41-43`); asserted by probe |
+| `DrmDevice` | `Send + Sync` — **empirical** | Compile assertion in pinned 0.7.1; no explicit `unsafe impl`/upstream send test in `backend/drm/device/mod.rs:112-120`, so not a documented upstream guarantee |
+| `ProbeElement`, `ProbeFrameToken` | `Send + Sync` | Local probe types |
+| `WorkerAllocator`, `WorkerExporter`, `WorkerCompositor` | `Send` | Concrete aliases over `DrmDeviceFd`; upstream asserts one concrete `DrmCompositor` is `Send` (`backend/drm/compositor/mod.rs:4432-4444`), custom aliases asserted here |
+
+### What Step 0 proves
+
+- The pinned `-m2` image is buildable from the pinned Arch snapshot, carries the
+  six added packages and all seven pkg-config modules, and remains Python-free
+  and `llvm-lit`-free; `doctor` verifies pins, limits, isolation and pkg-config.
+- The non-default `accelerated-seam` feature resolves offline against the
+  updated lockfile without adding a direct dependency or changing the default
+  build; default fmt/clippy/build/test/faults/bench remain PASS.
+- The concrete Smithay 0.7.1 seam shapes used by a future worker (custom
+  element/exporter/aliases, composition/frame/import/DRM/seat/udev calls)
+  typecheck under the pinned versions, and the observed `Send`/`!Send` facts
+  above are enforced at compile time.
+- The authority/pure-core sources contain no forbidden renderer/DRM/EGL/GBM/
+  seat tokens, the probe stays cfg-gated under `src/backend`, and feature test
+  binaries link only libc/libgcc_s/ld-linux.
+- Software SHM recovery and performance are unchanged: 76 tests + 1 ignored,
+  faults 101/101 copy+arena with constant FDs and bounded RSS, bench 8/8 with
+  the same budget FAIL result.
+
+### What Step 0 does not prove
+
+- No runtime EGL/GBM/DRM/libseat/udev initialization; the probe has no runtime
+  caller and the default build never enables the feature.
+- No nested/software-GL worker, no GPU/DRM/KMS/VKMS output, no DMA-BUF import/
+  scanout/fence behavior, no device hotplug/seat-master acquisition or
+  reacquisition, no physical presentation, and no R2/R3 recovery claim.
+- No performance claim for an accelerated path (bench numbers are the software
+  SHM headless path only); the probe is compile/type/boundary evidence only.
+- `tests/authority_boundary.rs` is a source-token check, not a full
+  type-system proof; `DrmDevice: Send + Sync` is empirical for pinned 0.7.1.
+
+### Risks and remaining blockers
+
+- **Seatd/libseat package mapping:** Arch has no `libseat` package; `seatd`
+  0.9.3-1 provides `libseat.pc`/libseat. The first image attempt failed with
+  `target not found: libseat` (`image-1798190588`); keep the mapping in
+  `PIKES_PACKAGES`/`lab/image.lock` and re-check on any image rebuild.
+- **Empirical `DrmDevice: Send + Sync`:** asserted only for the pinned
+  combination; a Smithay/dependency update could change it and must be
+  re-audited (do not weaken the assertion silently).
+- **Transient python/`llvm-lit`:** the Arch `rust`/`llvm` transaction
+  downloaded/installed them; the builder removes both with `pacman -Rdd` and
+  fails if `python`/`python3` remains. Current manifest has neither; every
+  rebuild must re-verify.
+- **Image build telemetry:** the image transaction captured `duration_s=92`
+  and exit status but no `memory.peak`; the build container is memory-limited
+  (`--memory`), but no peak value is recorded.
+- **Remaining blocker (a) nested/software-GL worker:** implement a feature- or
+  mode-gated runtime worker that initializes EGL/GBM (Mesa llvmpipe for
+  nested/software GL or a headless EGL surface), imports authority snapshots/
+  DMA-BUFs, owns the compositor/allocator/exporter aliases, and demonstrates
+  worker recovery on the accelerated path with a same-backend control and
+  bounded resource evidence. Requires runtime EGL/GBM validation, not just
+  compile probing.
+- **Remaining blocker (b) GPU/DRM/VKMS:** only in a disposable VM or separately
+  approved test machine — DRM device/surface creation, atomic `TEST_ONLY`/
+  scanout, vblank/page-flip/out-fence evidence, outstanding-use tracking and
+  safe slot/buffer retirement, libseat/logind/seatd and DRM-master
+  reacquisition after worker death, device loss, and VKMS/fake-vblank/CRC
+  evidence clearly labelled synthetic. R2/R3 remain unadvertised until these
+  are proven; no live-desktop fallback.
 
 ## Record: 667438e (extended 100,000-recovery court with deterministic shards, duration cap and long-lived sessions)
 
@@ -783,7 +934,8 @@ storage are now implemented).
   occlusion and full-recomposition rules and skips output publication for
   fully occluded updates, but has no recovery; it exists only to isolate split
   overhead fairly and must not be advertised as a session/recovery mode.
-- **Not implemented:** GPU/DRM/KMS/VKMS, DMA-BUF import/leases/fences/direct
+- **Not implemented:** runtime GPU/DRM/KMS/VKMS (M2 Step 0 is image pins plus
+  a compile-only seam probe only), DMA-BUF import/leases/fences/direct
   scanout, presentation-time, fractional scale, multi-output/hotplug,
   seat/input, popups/subsurfaces semantics, layer-shell, session-lock, idle,
   portals, capture, Xwayland, IME/accessibility, shell adapter, diagnostic/
@@ -814,8 +966,9 @@ storage are now implemented).
 2. Extend the fault court toward 100,000 seeded recoveries and add deliberate
    retired-worker resume at every ownership transition; broaden
    backpressure/concurrent recovery stress within bounded runtime.
-3. Execute M2 Step 0 from `docs/accelerated-recovery.md` (pinned accelerated
-   image + compile-only seam probe, then feature-gated nested/software-GL
-   worker) before any R2/R3 claim.
+3. M2 Step 0 is complete at `c8b68d2` (pinned accelerated image + compile-only
+   seam probe). Next execute the feature-gated nested/software-GL worker from
+   `docs/accelerated-recovery.md` §8, then GPU/DRM/VKMS courts in a disposable
+   VM or approved host, before any R2/R3 claim.
 4. Implement the bounded structured diagnostic journal and M1 seat/input /
    broader xdg-shell semantics with executable courts.

@@ -3,7 +3,8 @@
 These are the contracts the current checkout implements and tests. Anything
 not listed here is `NOT IMPLEMENTED` (see `docs/compatibility.md`). Statuses
 refer to the bounded Docker lab only; no hardware/GPU, lock, input or shell
-claim is made.
+claim is made. M2 Step 0 adds only the compile-only probe contract in §12;
+no runtime accelerated behavior is implemented.
 
 ## 1. Process and ownership model
 
@@ -566,12 +567,13 @@ advertised as a supported session or recovery mode.
 | Suite | Proves | Does not prove |
 |---|---|---|
 | `src` unit tests (36) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect` | Coverage-guided fuzzing, real protocol connections |
+| `tests/authority_boundary.rs` (2, always-on) | `authority_modules_reference_no_renderer_or_drm_types` scans `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs` and `src/ctl.rs` for forbidden renderer/DRM/EGL/GBM/seat tokens; `accelerated_probe_is_cfg_gated_and_only_under_backend` verifies the exact `#[cfg(feature = "accelerated-seam")]`/`pub mod accelerated_probe;` gate in `src/backend/mod.rs`, the probe file location, and that no other `src` file references `accelerated_probe` | Full type-system isolation (token scan is a heuristic; the non-default feature gate is the compile boundary) |
 | `tests/integration.rs` (21) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap); occluded update preserves output and completion then removal reveals (copy and arena); worker recovery full-recomposes occluded scene then incremental damage (copy and arena); persistent arena snapshot reader epochs stay bounded across 24 recoveries (`reader_epoch_entries <= 2`); one-shot completion fault (`before_completion_duplicate`) does not repeat on later frames | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds, `arena_retiring_slots=0`, and bounded `reader_epoch_entries <= 2` after verified recovery | All interleavings, physical presentation, GPU fences |
 | `tests/faults_extended.rs` (1 ignored extended target; 100,000 recoveries across 7 courts when invoked via `./lab/run faults-extended`) | Deterministic contiguous shard partition, long-lived sessions, seven courts (static/continuous/multi/retired-arena/backpressure/output/mixed) with exact per-court expected counters and deltas; verified pixels/PID/epoch, callbacks/releases once and legal, bounded FD/RSS, arena slot/reader-epoch invariants, bounded outbound queue and worker stability, output-establishment refusals and retries, duration-cap INCOMPLETE receipt/non-zero exit; full run at `667438e` PASS 100,000/100,000 across shards 0–3 of 4 | All interleavings, GPU/DRM/accelerated path, physical presentation, production-SLO latency |
 | `tests/bench.rs` (8) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty, end-to-end latency from isolated primitives |
-| **Total `./lab/run test`** | **74 tests** = 36 unit + 8 bench + 1 faults + 8 hostile + 21 integration; plus 1 ignored extended target (`faults_extended`) skipped by the routine suite | — |
+| **Total `./lab/run test`** | **76 tests** = 36 unit + 2 authority_boundary + 8 bench + 1 faults + 8 hostile + 21 integration; plus 1 ignored extended target (`faults_extended`) skipped by the routine suite. With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). | — |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
 
@@ -611,3 +613,106 @@ advertised as a supported session or recovery mode.
   `faults-extended-1798183895`, `-1798184020`, `-1798184146`, `-1798184271`).
   A 1 s cap run produced `INCOMPLETE` with completed=638 expected=1000
   remaining=362 and exit 101.
+
+## 12. M2 Step 0 accelerated-seam compile-probe contract (`c8b68d2`)
+
+- **Feature boundary:** `Cargo.toml` defines `default = []` and a non-default
+  `accelerated-seam` feature enabling Smithay 0.7.1 features `backend_drm`,
+  `backend_gbm`, `backend_egl`, `backend_session_libseat`, `backend_udev` and
+  `renderer_gl`. The default authority/worker build remains offline and pulls
+  only Smithay's `wayland_frontend`. No new direct dependencies were added;
+  `Cargo.lock` was updated by `./lab/run fetch` (new resolved crates `drm
+  0.14.1`, `drm-ffi 0.9.1`, `gbm 0.18.0`, `libseat 0.2.4`, `udev 0.9.3`,
+  `input 0.9.1`, `gl_generator 0.14.0`, `libloading 0.8.9`). Compile-time
+  assertions use local `assert_impl!`/`assert_not_impl!` macros, not
+  `static_assertions`.
+- **Probe module (`src/backend/accelerated_probe.rs`):** gated by
+  `#[cfg(feature = "accelerated-seam")] pub mod accelerated_probe;` in
+  `src/backend/mod.rs`; compile-only with `#![deny(unsafe_code)]`; no runtime
+  caller, no GPU/EGL/DRM/seat initialization, no worker-spawn change and no
+  authority-visible API. It defines:
+  - `ProbeElementMetadata` (`SurfaceKey`, `SnapshotId`, generation,
+    `WorkerEpoch`) and `ProbeElement: Element + RenderElement<GlesRenderer>`
+    with `Id::new()`, `CommitCounter`, damage/opaque geometry, `GlesTexture`,
+    draw via `Frame::render_texture_from_to`, and
+    `UnderlyingStorage::None` (no `WlSurface`/`WlBuffer`);
+  - `ProbeExporter: ExportFramebuffer<GbmBuffer>` with `Framebuffer =
+    GbmFramebuffer`, `Error = ProbeExportError`;
+  - aliases `WorkerAllocator = GbmAllocator<DrmDeviceFd>`, `WorkerExporter =
+    GbmFramebufferExporter<DrmDeviceFd>` and `WorkerCompositor =
+    DrmCompositor<WorkerAllocator, WorkerExporter, ProbeFrameToken,
+    DrmDeviceFd>`;
+  - typecheck functions covering `render_frame`, `queue_frame`,
+    `frame_submitted`, `commit_frame`, `RenderFrameResult::needs_sync/is_empty`,
+    `import_dmabuf`, `import_memory`, `DrmDevice::new`, `DrmDeviceFd`,
+    `DrmSurface`, `DrmEvent::VBlank/Error`, `LibSeatSession::new`,
+    `Session::is_active`, `UdevBackend::new/device_list` and `UdevEvent`.
+- **Observed `Send`/`Sync` contract (asserted against pinned Smithay 0.7.1;
+  paths relative to `smithay-0.7.1/src/`):** `GlesRenderer` is `!Send` and
+  `!Sync` (`PhantomData<*mut ()>`, `backend/renderer/gles/mod.rs:313-314`);
+  `LibSeatSession` is `!Send` and `!Sync` (`Weak<LibSeatSessionImpl>` with
+  `RefCell<Seat>`/`RefCell<HashMap<...>>`, `backend/session/libseat.rs:30-58`);
+  `DrmDeviceFd` is `Send + Sync` (`Arc<InternalDrmDeviceFd>`,
+  `backend/drm/device/fd.rs:41-43`); **`DrmDevice` is `Send + Sync` only as an
+  empirical compile-time observation in pinned 0.7.1, not a documented
+  upstream guarantee** (no explicit `unsafe impl`/upstream send test in
+  `backend/drm/device/mod.rs:112-120`); `ProbeElement` and `ProbeFrameToken`
+  are `Send + Sync`; `WorkerAllocator`, `WorkerExporter` and
+  `WorkerCompositor` are `Send`. A pinned dependency update that changes any
+  assertion is a compile failure for re-audit, not a reason to weaken it.
+- **Authority boundary test (`tests/authority_boundary.rs`, always-on):**
+  scans every `.rs` under `src/core` and `src/session`, plus `src/ipc.rs`,
+  `src/output.rs` and `src/ctl.rs`, rejecting forbidden tokens
+  (`glesrenderer`, `glestexture`, `drmdevice`, `drmsurface`, `drmcompositor`,
+  `exportframebuffer`, `render_frame`, `libseat`, `backend_drm`, `backend_gbm`,
+  `backend_egl`, `renderer_gl`, `gbmdevice`, `gbmallocator`, `gbmbuffer`,
+  `egl`, `gbm`, `drm::`, `gbm::`). It also asserts `src/backend/mod.rs`
+  contains the exact cfg+module pair, `src/backend/accelerated_probe.rs`
+  exists, and no other `src` file references `accelerated_probe`. This is a
+  source-token boundary check; compile-time isolation comes from the
+  non-default feature gate.
+- **Lab invocation (`./lab/run seam`):** bounded offline (`--network=none`)
+  lab container running, in order, `cargo clippy --locked --offline -j
+  "$CARGO_BUILD_JOBS" --all-targets --features accelerated-seam -- -D
+  warnings`, `cargo test --locked --offline --features accelerated-seam --lib
+  accelerated_probe::tests`, and `cargo test --locked --offline --features
+  accelerated-seam --test authority_boundary`. Verified PASS at `c8b68d2`:
+  1 probe test + 2 boundary tests, 13 s container wall, peak 937,889,792
+  bytes, `oom_kill=0` (`seam-1798190720`).
+- **Image pin/packages/paths:** `lab/image.lock` pins
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2` (id
+  `sha256:20019923c17bb29e4c5e81312464ab11b9bdaff4c3659698e9ff1cff205dddf6`),
+  base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  snapshot `2026/12/20`, 190 packages, `packages_sha256`
+  `a1b3ff37cfae18c812b1fea39a90e7a6562a476a8e293d1f2cfa46a635b959de`,
+  no python/`llvm-lit`. `lab/manifest.env` adds `mesa libdrm seatd
+  systemd-libs libglvnd libinput`; versions: Mesa `1:26.3.2-1` (`gbm.pc
+  26.3.2-arch1.1`), libdrm `2.4.134-1` (`libdrm.pc 2.4.134`), Arch `seatd
+  0.9.3-1` providing `libseat.pc 0.9.3`, libglvnd `1.7.1-1` (`egl.pc 1.5`,
+  `glesv2.pc 3.2`), systemd-libs `262.2-1` (`libudev.pc 262`), libinput
+  `1.33.1-1`. `lab/image-packages.lock` is the 190-package manifest.
+  `./lab/run doctor` requires `pkg-config` and all seven modules and prints
+  their versions (`doctor-1798190698`).
+- **Default build and linkage:** `./lab/run build`, default `fmt` and `clippy`
+  pass unchanged and offline. Feature test binaries resolve only `libc`,
+  `libgcc_s` and `ld-linux` (`shell-1798190796`); EGL is `dlopen`ed at runtime
+  by Smithay, and no host EGL/GBM/DRM/libseat/libudev/libinput library is
+  linked.
+- **Test-suite counts at `c8b68d2`:** `./lab/run test` PASS **76 passed + 1
+  ignored** = 36 lib unit + 2 `authority_boundary` + 8 bench + 1 faults + 8
+  hostile + 21 integration; `faults_extended` remains ignored and separately
+  invoked. `./lab/run seam` additionally runs the 1 feature-gated probe unit
+  test plus the 2 boundary tests. `./lab/run faults` PASS 101/101 on copy and
+  arena (copy FD 12→12/RSS +0 KiB; arena FD 12→12/RSS +4 KiB); `./lab/run
+  bench` PASS 8/8 with direct 19.63, monolithic 43.60, copy 63.85 (+46.5%),
+  mapped 78.28 (+79.5%), arena 50.44 (+15.7%, p50 44.1 vs 42.4) and the
+  existing budget **FAIL** label. These are software SHM headless numbers,
+  not accelerated/GPU evidence.
+- **What this contract proves / does not prove:** it proves the pinned image
+  supplies the pkg-config/headers/libraries, the non-default feature and
+  lockfile resolve, the concrete Smithay seam shapes and observed `Send`/`!Send`
+  bounds typecheck, and the authority/pure-core source boundary stays free of
+  renderer/DRM/EGL/GBM/seat tokens. It does **not** prove runtime EGL/GBM/DRM/
+  libseat/udev initialization, a nested/software-GL or accelerated worker,
+  DMA-BUF/scanout/fence behavior, GPU/DRM/VKMS output, seat/master
+  reacquisition, performance, or R2/R3 recovery; no such claim is made.
