@@ -221,7 +221,7 @@ _wait_finish() {
         sleep "$_W_TIMEOUT"
         : > "$_timeout_file"
         docker kill "$_W_CID" >/dev/null 2>&1 || true
-    ) &
+    ) >/dev/null 2>&1 </dev/null &
     _watcher=$!
 
     printf '0\n' > "$_W_DIR/exit"
@@ -470,6 +470,9 @@ cmd_image() {
     mkdir -p "$STATE" "$LAB" "$LAB/artifacts"
     _out="$(artifact_dir image)"
     mkdir -p "$_out"
+    # The image builder runs as root with CAP_DAC_OVERRIDE dropped, so its
+    # artifact mount must be explicitly writable by it.
+    chmod 0777 "$_out"
     _cname="pikes-lab-image-$(date +%s)-$$"
     _conf="$STATE/pacman.conf"
     sed "s|@SNAPSHOT@|$PIKES_ARCH_SNAPSHOT|g" "$LAB/pacman.conf.in" > "$_conf"
@@ -489,6 +492,14 @@ cmd_image() {
         sh -c "set -e
             pacman -Syu --noconfirm --disable-download-timeout
             pacman -S --noconfirm --needed --disable-download-timeout $PIKES_PACKAGES
+            # No Python anywhere: llvm-lit is the only package that pulls it
+            # and is not needed by rustc/cargo. Remove both and verify.
+            pacman -Rdd --noconfirm python llvm-lit >/dev/null 2>&1 || true
+            if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then
+                echo 'python still present in image' >&2; exit 1
+            fi
+            rustc --version >/dev/null
+            cargo --version >/dev/null
             mkdir -p /usr/share/omarchy
             echo 'fetching pinned Omarchy $PIKES_OMARCHY_TAG ($PIKES_OMARCHY_COMMIT) sparse checkout'
             git -C /usr/share/omarchy init -q
@@ -522,7 +533,7 @@ cmd_image() {
         sleep 1800
         : > "$_out/timed-out"
         docker kill "$_cid" >/dev/null 2>&1 || true
-    ) &
+    ) >/dev/null 2>&1 </dev/null &
     _watcher=$!
     _status=0
     docker wait "$_cid" > "$_out/exit" 2>/dev/null || true
@@ -587,6 +598,7 @@ cmd_fetch() {
 
 cmd_shell() {
     require_image; compute_budget; refuse_budget; check_disk
+    [ "${1:-}" = "--" ] && shift
     _out="$(artifact_dir shell)"
     run_bounded "shell" "$PIKES_IMAGE_TAG" "1000:1000" "none" 600 "$_out" "ro" -- "$@"
 }

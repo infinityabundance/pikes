@@ -1,0 +1,4 @@
+omarchy_tag=v4.6.3
+omarchy_commit=470ba00c2fc246eaa5903863d9a81c48225687e1
+omarchy_repo=https://github.com/omacom/omarchy.git
+omarchy_sparse=/bin/ /default/ /config/ /shell/ /test/ /docs/ /agents/ /migrations/ /manual/ /themes/*/colors.toml

@@ -1,0 +1,9 @@
+image_tag=pikes-lab-omarchy:4.6.3-arch2026-12-20
+image_id=sha256:4326102d33bd93cff3452c8692d4c0e15bc91d7b9e279d308b6406fe220fbf9f
+base_image=archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+arch_snapshot=2026/12/20
+rust_version=1.100.1
+omarchy_tag=v4.6.3
+omarchy_commit=470ba00c2fc246eaa5903863d9a81c48225687e1
+packages_sha256=7bd97da8792c34ad666a76e0097cbcc2e89fdf8a5d33a9efe6e94d2f12f68c4c
+built_at=2026-12-25T04:19:13Z
