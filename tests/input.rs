@@ -8,21 +8,36 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{FixtureClient, SessionProc};
-use rustix::process::Signal;
+use pikes::ctl::parse_status;
+use rustix::process::{kill_process, Pid, Signal};
 
 const T: Duration = Duration::from_secs(10);
 /// Deterministic bound for a synthetic control-socket injection response while
 /// the presentation worker is stalled or dead. The control client itself uses a
 /// 5 s read timeout; a blocked authority path would exceed this bound.
 const INJECT_BOUND: Duration = Duration::from_secs(2);
+/// Conservative but meaningful bounds for the control-plane churn court: a
+/// healthy authority serves frames/recovery in milliseconds; a monopolized
+/// event loop would exceed seconds.
+const CHURN_PRESENT_BOUND: Duration = Duration::from_secs(3);
+const CHURN_RECOVERY_BOUND: Duration = Duration::from_secs(4);
 const KEY_A: u32 = 30;
 const KEY_S: u32 = 31;
+const KEY_DISTINCT: u32 = 917;
 const BTN_LEFT: u32 = 272;
+const BTN_DISTINCT: u32 = 60013;
 
 fn ctl_ok(sess: &SessionProc, command: &str) -> String {
     let response = sess.ctl(command);
@@ -56,6 +71,85 @@ fn connect_seat(sess: &SessionProc) -> FixtureClient {
     client.wait_seat_capabilities(T).expect("seat capabilities");
     client.wait_keymap_count(1, T).expect("keymap event");
     client
+}
+
+fn ctl_exchange(runtime_dir: &Path, payload: &[u8], timeout: Duration) -> io::Result<String> {
+    let mut stream = UnixStream::connect(runtime_dir.join("ctl.sock"))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(payload)?;
+    stream.flush()?;
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut out = String::new();
+    stream.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+/// Retry a legitimate control request through transient slot-full drops during
+/// hostile churn; the overall elapsed bound is asserted by the caller.
+fn ctl_retry_ok(sess: &SessionProc, command: &str, bound: Duration) -> Duration {
+    let started = Instant::now();
+    let deadline = started + bound;
+    let payload = format!("{command}\n");
+    loop {
+        let last = match ctl_exchange(
+            &sess.runtime_dir,
+            payload.as_bytes(),
+            Duration::from_millis(1000),
+        ) {
+            Ok(resp) if resp.starts_with("ok") => return started.elapsed(),
+            Ok(resp) => format!("unexpected response {resp:?}"),
+            Err(e) => format!("io error {e}"),
+        };
+        if Instant::now() >= deadline {
+            panic!("ctl {command:?} failed within {bound:?}: {last}");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn status_with_retry(sess: &SessionProc, timeout: Duration) -> Option<BTreeMap<String, String>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(resp) = ctl_exchange(&sess.runtime_dir, b"status\n", Duration::from_millis(250)) {
+            if resp.starts_with("ok\n") {
+                return Some(parse_status(&resp));
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn sample_metrics(sess: &SessionProc, fd_max: &mut usize, rss_min: &mut u64, rss_max: &mut u64) {
+    *fd_max = (*fd_max).max(sess.fd_count());
+    let rss = sess.rss_kib();
+    *rss_min = (*rss_min).min(rss);
+    *rss_max = (*rss_max).max(rss);
+}
+
+struct ChurnGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<(u64, u64, u64, u64)>>,
+}
+
+impl ChurnGuard {
+    fn finish(mut self) -> (u64, u64, u64, u64) {
+        self.stop.store(true, Ordering::Relaxed);
+        let handle = self.handle.take().expect("churn thread handle");
+        handle.join().expect("join churn thread")
+    }
+}
+
+impl Drop for ChurnGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[test]
@@ -583,5 +677,622 @@ fn input_dispatch_is_bounded_while_worker_stalled_or_killed() {
     assert_eq!(status["stale_rejected"], "0");
     assert_eq!(status["duplicates_ignored"], "0");
     assert_eq!(status["pending_callbacks"], "0");
+    sess.quit();
+}
+
+/// Regression for held-input state stale on focus loss: releases injected
+/// while no client has focus must clear the authority's physical held state so
+/// a later focused client never inherits phantom keys/buttons.
+#[test]
+fn unfocused_releases_clear_physical_input_before_next_client_focus() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = connect_seat(&sess);
+    a.commit_frame(1, T).expect("a frame");
+    sess.wait_output(1, 1, T);
+    a.wait_keyboard_enter_count(1, T).expect("a enter");
+    a.wait_modifier_count(1, T).expect("a modifiers");
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    a.wait_pointer_enter_count(1, T).expect("a pointer enter");
+
+    ctl_ok(&sess, &format!("synthetic-key {KEY_DISTINCT} pressed"));
+    a.wait_key_count(1, T).expect("a key press");
+    assert_eq!(
+        (a.key_events()[0].key, a.key_events()[0].state),
+        (KEY_DISTINCT, 1)
+    );
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_DISTINCT} pressed"),
+    );
+    a.wait_pointer_button_count(1, T).expect("a button press");
+    assert_eq!(
+        (a.pointer_buttons()[0].button, a.pointer_buttons()[0].state),
+        (BTN_DISTINCT, 1)
+    );
+    let held = sess.status();
+    assert_eq!(held["keys_down"], "1");
+    assert_eq!(held["pointer_buttons"], "1");
+
+    // Client A disconnects while the key and button are still physically held.
+    drop(a);
+    let gone = sess.wait_status(
+        |s| {
+            s["active_connections"] == "0"
+                && s["keyboard_focus"] == "-"
+                && s["pointer_focus"] == "-"
+        },
+        T,
+        "client A disconnect clears focus",
+    );
+    assert_eq!(gone["seat_objects"], "0");
+    assert_eq!(gone["keys_down"], "1");
+    assert_eq!(gone["pointer_buttons"], "1");
+
+    // Releases injected while no client has focus still update physical state
+    // and emit no protocol events.
+    let released_key = ctl_ok(&sess, &format!("synthetic-key {KEY_DISTINCT} released"));
+    assert!(
+        released_key.contains("no-focus"),
+        "unexpected release response: {released_key}"
+    );
+    let released_button = ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_DISTINCT} released"),
+    );
+    assert!(
+        released_button.contains("no-focus"),
+        "unexpected button release response: {released_button}"
+    );
+    let cleared = sess.status();
+    assert_eq!(cleared["keys_down"], "0");
+    assert_eq!(cleared["pointer_buttons"], "0");
+    // Duplicate/no-prior-press semantics remain accurate without focus.
+    assert!(ctl_ok(&sess, &format!("synthetic-key {KEY_DISTINCT} released")).contains("ignored"));
+    assert!(ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_DISTINCT} released")
+    )
+    .contains("ignored"));
+
+    // Client B connects and becomes focused: no phantom key/button state.
+    let mut b = connect_seat(&sess);
+    b.commit_frame(2, T).expect("b frame");
+    sess.wait_output(1, 2, T);
+    b.wait_keyboard_enter_count(1, T).expect("b enter");
+    b.wait_modifier_count(1, T).expect("b modifiers");
+    let enter = b.keyboard_enters()[0].clone();
+    assert!(
+        enter.keys.is_empty(),
+        "B inherited phantom held keys: {:?}",
+        enter.keys
+    );
+    ctl_ok(&sess, "synthetic-pointer-move 20 30");
+    b.wait_pointer_enter_count(1, T).expect("b pointer enter");
+    b.pump(Duration::from_millis(30)).expect("b settle");
+    assert!(b.key_events().is_empty(), "B received stale key events");
+    assert!(
+        b.pointer_buttons().is_empty(),
+        "B received stale pointer button events"
+    );
+
+    // A second release on B is ignored: the physical set is clear.
+    assert!(ctl_ok(&sess, &format!("synthetic-key {KEY_DISTINCT} released")).contains("ignored"));
+    assert!(ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_DISTINCT} released")
+    )
+    .contains("ignored"));
+    b.pump(Duration::from_millis(20)).expect("b settle 2");
+    assert!(b.key_events().is_empty());
+    assert!(b.pointer_buttons().is_empty());
+
+    // Later press/release of the same keycode/button works correctly on B.
+    ctl_ok(&sess, &format!("synthetic-key {KEY_DISTINCT} pressed"));
+    b.wait_key_count(1, T).expect("b key press");
+    assert_eq!(
+        (b.key_events()[0].key, b.key_events()[0].state),
+        (KEY_DISTINCT, 1)
+    );
+    ctl_ok(&sess, &format!("synthetic-key {KEY_DISTINCT} released"));
+    b.wait_key_count(2, T).expect("b key release");
+    assert_eq!(b.key_events()[1].state, 0);
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_DISTINCT} pressed"),
+    );
+    b.wait_pointer_button_count(1, T).expect("b button press");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_DISTINCT} released"),
+    );
+    b.wait_pointer_button_count(2, T).expect("b button release");
+    assert_eq!(b.pointer_buttons()[1].state, 0);
+
+    // Status/journal stay consistent and redacted (no keycodes/buttons).
+    let status = sess.status();
+    assert_eq!(status["keys_down"], "0");
+    assert_eq!(status["pointer_buttons"], "0");
+    assert_eq!(status["synthetic_input_rejected"], "0");
+    let journal = sess.ctl("journal");
+    assert!(journal.starts_with("ok"));
+    assert!(journal.contains("kind=input_injection"));
+    assert!(
+        !journal.contains(&KEY_DISTINCT.to_string()),
+        "journal leaked keycode: {journal}"
+    );
+    assert!(
+        !journal.contains(&BTN_DISTINCT.to_string()),
+        "journal leaked button: {journal}"
+    );
+    sess.quit();
+}
+
+/// Focus moves carry accurate physically held keys; a client that disconnects
+/// with keys held is cleaned by a later unfocused release so a reconnect works.
+#[test]
+fn focus_move_reports_physical_keys_and_disconnect_release_clears() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = connect_seat(&sess);
+    a.commit_frame(1, T).expect("a frame");
+    sess.wait_output(1, 1, T);
+    a.wait_keyboard_enter_count(1, T).expect("a enter");
+    ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+    a.wait_key_count(1, T).expect("a key press");
+
+    // Focus moves to B while KEY_A is still physically held: B's enter keys
+    // array reflects physical state (accurate, not per-client phantom state).
+    let mut b = connect_seat(&sess);
+    b.commit_frame(2, T).expect("b frame");
+    sess.wait_output(1, 2, T);
+    b.wait_keyboard_enter_count(1, T).expect("b enter");
+    a.wait_keyboard_leave_count(1, T).expect("a leave");
+    assert_eq!(b.keyboard_enters()[0].keys, vec![KEY_A]);
+    ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+    b.wait_key_count(1, T).expect("b release");
+    assert_eq!((b.key_events()[0].key, b.key_events()[0].state), (KEY_A, 0));
+    assert_eq!(sess.status()["keys_down"], "0");
+
+    // Client B disconnects with KEY_S held; focus falls back to A while the
+    // key is still physically held, so A's enter carries it accurately.
+    ctl_ok(&sess, &format!("synthetic-key {KEY_S} pressed"));
+    b.wait_key_count(2, T).expect("b key S press");
+    drop(b);
+    let fallback = sess.wait_status(
+        |s| s["active_connections"] == "1" && s["keyboard_focus"] != "-" && s["keys_down"] == "1",
+        T,
+        "b disconnect fallback with held key",
+    );
+    assert_ne!(fallback["keyboard_focus"], "-");
+    a.wait_keyboard_enter_count(2, T).expect("a fallback enter");
+    assert_eq!(a.keyboard_enters()[1].keys, vec![KEY_S]);
+
+    // Drop the last mapped client, inject the release while unfocused, then
+    // reconnect and verify the same key works without phantom state.
+    drop(a);
+    let none = sess.wait_status(
+        |s| s["active_connections"] == "0" && s["keyboard_focus"] == "-",
+        T,
+        "all clients disconnected with key still physically held",
+    );
+    assert_eq!(none["keys_down"], "1");
+    let released = ctl_ok(&sess, &format!("synthetic-key {KEY_S} released"));
+    assert!(released.contains("no-focus"), "unexpected: {released}");
+    assert_eq!(sess.status()["keys_down"], "0");
+    assert!(ctl_ok(&sess, &format!("synthetic-key {KEY_S} released")).contains("ignored"));
+
+    let mut c = connect_seat(&sess);
+    c.commit_frame(3, T).expect("c frame");
+    sess.wait_output(1, 3, T);
+    c.wait_keyboard_enter_count(1, T).expect("c enter");
+    assert!(c.keyboard_enters()[0].keys.is_empty());
+    assert!(ctl_ok(&sess, &format!("synthetic-key {KEY_S} released")).contains("ignored"));
+    ctl_ok(&sess, &format!("synthetic-key {KEY_S} pressed"));
+    c.wait_key_count(1, T).expect("c key S press");
+    assert_eq!((c.key_events()[0].key, c.key_events()[0].state), (KEY_S, 1));
+    ctl_ok(&sess, &format!("synthetic-key {KEY_S} released"));
+    c.wait_key_count(2, T).expect("c key S release");
+    assert_eq!(c.key_events()[1].state, 0);
+    assert_eq!(sess.status()["keys_down"], "0");
+    sess.quit();
+}
+
+/// Regression for control-plane fairness/execution time: idle connections are
+/// reaped by monotonic deadlines, sustained hostile connection churn is served
+/// within per-iteration budgets, and real client presentation, worker recovery
+/// and synthetic input dispatch remain bounded concurrently.
+#[test]
+fn control_plane_churn_is_bounded_and_idle_slots_are_reaped() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = connect_seat(&sess);
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+    client.wait_keyboard_enter_count(1, T).expect("enter");
+    client.wait_modifier_count(1, T).expect("modifiers");
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    client
+        .wait_pointer_enter_count(1, T)
+        .expect("pointer enter");
+    let connection_ids = sess.status()["active_connection_ids"].clone();
+    let baseline_fd = sess.fd_count();
+    let mut fd_max = baseline_fd;
+    let mut rss_min = sess.rss_kib();
+    let mut rss_max = rss_min;
+
+    let ctl_path = sess.runtime_dir.join("ctl.sock");
+    // Phase A: fill all 8 control slots with idle/partial-line connections.
+    let mut idle = Vec::new();
+    for i in 0..8u32 {
+        let mut stream = UnixStream::connect(&ctl_path).expect("connect idle ctl");
+        if i % 2 == 1 {
+            stream.write_all(b"jour").expect("write partial ctl line");
+            stream.flush().expect("flush partial");
+        }
+        idle.push(stream);
+    }
+    let probe_deadline = Instant::now() + T;
+    loop {
+        match ctl_exchange(&sess.runtime_dir, b"status\n", Duration::from_millis(200)) {
+            Ok(resp) if resp.is_empty() => break, // slot-full drop (EOF)
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!("authority neither answered nor dropped probe: {e}");
+            }
+            Err(_) => break, // dropped while writing
+        }
+        assert!(
+            Instant::now() < probe_deadline,
+            "control slots were never filled by idle connections"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    sample_metrics(&sess, &mut fd_max, &mut rss_min, &mut rss_max);
+
+    // Idle and partial-line connections are reaped by their monotonic deadline
+    // and their slots are freed.
+    for stream in &mut idle {
+        stream.set_nonblocking(true).expect("idle ctl nonblocking");
+    }
+    let mut closed = vec![false; idle.len()];
+    let reap_deadline = Instant::now() + T;
+    loop {
+        for (i, stream) in idle.iter_mut().enumerate() {
+            if closed[i] {
+                continue;
+            }
+            let mut buf = [0u8; 64];
+            match stream.read(&mut buf) {
+                Ok(0) => closed[i] = true,
+                Ok(n) => panic!("idle ctl got unexpected data: {:?}", &buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => closed[i] = true,
+            }
+        }
+        if closed.iter().all(|&c| c) {
+            break;
+        }
+        assert!(
+            Instant::now() < reap_deadline,
+            "idle control connections were not reaped: {closed:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    sample_metrics(&sess, &mut fd_max, &mut rss_min, &mut rss_max);
+    let reaped = sess.status();
+    assert!(
+        reaped["control_reaped"].parse::<u64>().unwrap_or(0) >= 8,
+        "expected >=8 reaped control connections, status={reaped:?}"
+    );
+    assert_eq!(reaped["control_pending"], "0");
+
+    // A legitimate control connection and input dispatch succeed after reaping.
+    let mut expected_keys = 0usize;
+    let elapsed = timed_ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+    assert!(elapsed < INJECT_BOUND);
+    expected_keys += 1;
+    client
+        .wait_key_count(expected_keys, T)
+        .expect("key after reaping");
+    timed_ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+    expected_keys += 1;
+    client
+        .wait_key_count(expected_keys, T)
+        .expect("key release after reaping");
+
+    // Phase B: sustained hostile churn concurrently with presentation, synthetic
+    // input dispatch and one worker kill/recovery.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let churn_path = ctl_path.clone();
+    let handle = thread::spawn(move || {
+        let mut connections = 0u64;
+        let mut oversized = 0u64;
+        let mut garbage = 0u64;
+        let mut partial = 0u64;
+        let mut short_held: Vec<UnixStream> = Vec::new();
+        let mut short_at = Instant::now();
+        let mut long_held: Vec<UnixStream> = Vec::new();
+        let mut long_at = Instant::now();
+        let mut i = 0u64;
+        while !stop_thread.load(Ordering::Relaxed) {
+            if long_held.len() < 2 && long_at.elapsed() < Duration::from_millis(1200) {
+                for slot in long_held.len()..2 {
+                    if let Ok(mut stream) = UnixStream::connect(&churn_path) {
+                        let _ = stream.set_nonblocking(true);
+                        if slot == 0 {
+                            let _ = stream.write_all(b"jour");
+                            partial += 1;
+                        }
+                        long_held.push(stream);
+                        connections += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if long_at.elapsed() >= Duration::from_millis(1200) {
+                long_held.clear();
+                long_at = Instant::now();
+            }
+            if short_at.elapsed() >= Duration::from_millis(300) {
+                short_held.clear();
+                short_at = Instant::now();
+            }
+            while short_held.len() < 3 {
+                if let Ok(mut stream) = UnixStream::connect(&churn_path) {
+                    let _ = stream.set_nonblocking(true);
+                    if short_held.len() == 1 {
+                        let _ = stream.write_all(b"st");
+                        partial += 1;
+                    }
+                    short_held.push(stream);
+                    connections += 1;
+                } else {
+                    break;
+                }
+            }
+            match i % 4 {
+                0 => {
+                    if let Ok(mut stream) = UnixStream::connect(&churn_path) {
+                        let _ = stream.write_all(&[b'A'; 640]);
+                        let _ = stream.shutdown(Shutdown::Write);
+                        oversized += 1;
+                        connections += 1;
+                    }
+                }
+                1 => {
+                    if let Ok(mut stream) = UnixStream::connect(&churn_path) {
+                        let _ = stream.write_all(b"\xff\xfe garbage-title\n");
+                        let _ = stream.shutdown(Shutdown::Write);
+                        garbage += 1;
+                        connections += 1;
+                    }
+                }
+                2 => {
+                    if let Ok(mut stream) = UnixStream::connect(&churn_path) {
+                        let _ = stream.write_all(b"journal\n");
+                        connections += 1;
+                    }
+                }
+                _ => {
+                    if let Ok(mut stream) = UnixStream::connect(&churn_path) {
+                        let _ = stream.write_all(b"no-such-command\n");
+                        let _ = stream.shutdown(Shutdown::Write);
+                        connections += 1;
+                    }
+                }
+            }
+            i += 1;
+            thread::sleep(Duration::from_millis(1));
+        }
+        (connections, oversized, garbage, partial)
+    });
+    let churn = ChurnGuard {
+        stop,
+        handle: Some(handle),
+    };
+
+    let mut expected_buttons = 0usize;
+    let mut expected_motions = 0usize;
+    let mut max_inject = Duration::ZERO;
+    let mut max_present = Duration::ZERO;
+    let mut max_recover = Duration::ZERO;
+    let mut frame = 2u32;
+    let mut epoch = 1u64;
+    let churn_started = Instant::now();
+    let mut round = 0u32;
+    while round < 4 || churn_started.elapsed() < Duration::from_millis(1200) {
+        let elapsed = ctl_retry_ok(
+            &sess,
+            &format!("synthetic-key {KEY_S} pressed"),
+            INJECT_BOUND,
+        );
+        assert!(elapsed < INJECT_BOUND);
+        max_inject = max_inject.max(elapsed);
+        expected_keys += 1;
+        client
+            .wait_key_count(expected_keys, T)
+            .expect("key during churn");
+        let elapsed = ctl_retry_ok(
+            &sess,
+            &format!("synthetic-key {KEY_S} released"),
+            INJECT_BOUND,
+        );
+        assert!(elapsed < INJECT_BOUND);
+        max_inject = max_inject.max(elapsed);
+        expected_keys += 1;
+        client
+            .wait_key_count(expected_keys, T)
+            .expect("key release during churn");
+
+        let elapsed = ctl_retry_ok(
+            &sess,
+            &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+            INJECT_BOUND,
+        );
+        assert!(elapsed < INJECT_BOUND);
+        max_inject = max_inject.max(elapsed);
+        expected_buttons += 1;
+        client
+            .wait_pointer_button_count(expected_buttons, T)
+            .expect("button during churn");
+        let elapsed = ctl_retry_ok(
+            &sess,
+            &format!("synthetic-pointer-button {BTN_LEFT} released"),
+            INJECT_BOUND,
+        );
+        assert!(elapsed < INJECT_BOUND);
+        max_inject = max_inject.max(elapsed);
+        expected_buttons += 1;
+        client
+            .wait_pointer_button_count(expected_buttons, T)
+            .expect("button release during churn");
+
+        let pointer_x = if round.is_multiple_of(2) { 20 } else { 30 };
+        let elapsed = ctl_retry_ok(
+            &sess,
+            &format!("synthetic-pointer-move {pointer_x} 30"),
+            INJECT_BOUND,
+        );
+        assert!(elapsed < INJECT_BOUND);
+        max_inject = max_inject.max(elapsed);
+        expected_motions += 1;
+        client
+            .wait_pointer_motion_count(expected_motions, T)
+            .expect("pointer motion during churn");
+
+        let started = Instant::now();
+        client.commit_frame(frame, T).expect("frame during churn");
+        sess.wait_output(epoch, frame, T);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < CHURN_PRESENT_BOUND,
+            "presentation frame {frame} took {elapsed:?} under churn (bound {CHURN_PRESENT_BOUND:?})"
+        );
+        max_present = max_present.max(elapsed);
+        sample_metrics(&sess, &mut fd_max, &mut rss_min, &mut rss_max);
+        frame += 1;
+
+        if round == 1 {
+            let last_frame = frame - 1;
+            let kill_started = Instant::now();
+            let elapsed = ctl_retry_ok(&sess, "arm-fault none", INJECT_BOUND);
+            max_inject = max_inject.max(elapsed);
+            let before =
+                status_with_retry(&sess, INJECT_BOUND).expect("status before kill under churn");
+            let pid: u32 = before["worker_pid"].parse().expect("worker pid");
+            assert!(pid > 0);
+            let pid = Pid::from_raw(pid as i32).expect("valid pid");
+            kill_process(pid, Signal::KILL).expect("kill worker during churn");
+            epoch += 1;
+            let deadline = Instant::now() + T;
+            loop {
+                if let Some(st) = status_with_retry(&sess, Duration::from_millis(300)) {
+                    let pending: usize = st["control_pending"].parse().unwrap_or(0);
+                    assert!(
+                        pending <= 8,
+                        "control_pending exceeded bound under churn: {pending}"
+                    );
+                    if st["phase"] == "running" && st["epoch"].parse::<u64>().unwrap_or(0) >= epoch
+                    {
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "worker recovery under churn did not reach running"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            sess.wait_output(epoch, last_frame, T);
+            let elapsed = kill_started.elapsed();
+            assert!(
+                elapsed < CHURN_RECOVERY_BOUND,
+                "recovery under churn took {elapsed:?} (bound {CHURN_RECOVERY_BOUND:?})"
+            );
+            max_recover = max_recover.max(elapsed);
+            let after =
+                status_with_retry(&sess, INJECT_BOUND).expect("status after recovery under churn");
+            assert_eq!(after["accepted_connections"], "1");
+            assert_eq!(after["active_connections"], "1");
+            assert_eq!(after["active_connection_ids"], connection_ids);
+            sample_metrics(&sess, &mut fd_max, &mut rss_min, &mut rss_max);
+        }
+        round += 1;
+    }
+
+    let (connections, oversized, garbage, partial) = churn.finish();
+    assert!(
+        connections > 50,
+        "churn too weak: {connections} connections"
+    );
+    assert!(oversized > 0 && garbage > 0 && partial > 0);
+
+    let drain_deadline = Instant::now() + T;
+    let final_status = loop {
+        if let Some(st) = status_with_retry(&sess, Duration::from_millis(500)) {
+            if st["control_pending"] == "0" {
+                break st;
+            }
+        }
+        assert!(
+            Instant::now() < drain_deadline,
+            "control pending did not drain after churn"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(final_status["phase"], "running");
+    assert_eq!(final_status["accepted_connections"], "1");
+    assert_eq!(final_status["active_connections"], "1");
+    assert_eq!(final_status["active_connection_ids"], connection_ids);
+    assert_eq!(final_status["stale_rejected"], "0");
+    assert_eq!(final_status["duplicates_ignored"], "0");
+    assert_eq!(final_status["synthetic_input_rejected"], "0");
+    assert!(
+        final_status["control_reaped"].parse::<u64>().unwrap_or(0) >= 8,
+        "status={final_status:?}"
+    );
+
+    // Legitimate control connections and input still work after churn/reaping.
+    let elapsed = timed_ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+    assert!(elapsed < INJECT_BOUND);
+    max_inject = max_inject.max(elapsed);
+    expected_keys += 1;
+    client
+        .wait_key_count(expected_keys, T)
+        .expect("key after churn");
+    let elapsed = timed_ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+    assert!(elapsed < INJECT_BOUND);
+    max_inject = max_inject.max(elapsed);
+    expected_keys += 1;
+    client
+        .wait_key_count(expected_keys, T)
+        .expect("key release after churn");
+    sample_metrics(&sess, &mut fd_max, &mut rss_min, &mut rss_max);
+
+    assert!(
+        fd_max <= baseline_fd + 16,
+        "authority FD count exceeded bound: baseline={baseline_fd} max={fd_max}"
+    );
+    let rss_span = rss_max.saturating_sub(rss_min);
+    assert!(
+        rss_span <= 32 * 1024,
+        "authority RSS span exceeded bound: min={rss_min} max={rss_max} span={rss_span}"
+    );
+    println!(
+        "control-churn: connections={connections} oversized={oversized} garbage={garbage} partial={partial} control_accepted={} control_reaped={} fd_baseline={baseline_fd} fd_max={fd_max} rss_min_kib={rss_min} rss_max_kib={rss_max} max_inject_ms={:.2} max_present_ms={:.2} max_recover_ms={:.2}",
+        final_status["control_accepted"],
+        final_status["control_reaped"],
+        max_inject.as_secs_f64() * 1000.0,
+        max_present.as_secs_f64() * 1000.0,
+        max_recover.as_secs_f64() * 1000.0
+    );
     sess.quit();
 }

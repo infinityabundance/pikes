@@ -701,7 +701,7 @@ impl SessionState {
             self.input.release_key(keycode)
         }
         .map_err(|err| err.to_string())?;
-        if result == InputResult::Applied {
+        if matches!(result, InputResult::Applied | InputResult::NoFocus) {
             self.bump_state_generation();
             if let Some(focus) = self.input.keyboard_focus() {
                 let time = self.now_ms();
@@ -764,7 +764,7 @@ impl SessionState {
             self.input.release_button(button)
         }
         .map_err(|err| err.to_string())?;
-        if result == InputResult::Applied {
+        if matches!(result, InputResult::Applied | InputResult::NoFocus) {
             self.bump_state_generation();
             if let Some(focus) = self.input.pointer_focus() {
                 let time = self.now_ms();

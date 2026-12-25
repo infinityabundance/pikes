@@ -1948,3 +1948,112 @@ integration or model is implemented.
   with bounded-memory evidence and keep overwrite accounting). Keep the closed
   event enum, structural redaction, allocation-free record path, bounded
   snapshot/response and nonblocking control service in any replacement.
+
+## D34 — Physical held input state separated from focus-gated protocol delivery
+
+- **Decision:** `InputState` keys, pointer buttons and modifiers are physical,
+  seat-wide authority state. Every press/release/modifier transition updates
+  that state regardless of focus; focus only gates whether a protocol event is
+  delivered. Releases injected with no focused client clear the physical held
+  set (duplicate presses remain `duplicate`, releases with no prior press remain
+  `ignored`, bounds ≤32 keys down and ≤16 pointer buttons down are unchanged).
+  `InputResult::NoFocus` now means the physical state changed but no focused
+  client exists to receive a protocol event; `Applied` means the state changed
+  and the focused client receives the event. `synthetic_key` and
+  `synthetic_pointer_button` bump the authority state generation for both
+  `Applied` and `NoFocus`, and emit key/button protocol events only to matching
+  focus. `wl_keyboard.leave` carries only serial+surface; `wl_keyboard.enter`
+  carries the current physical keys-down set (native-endian `u32` bytes)
+  followed by current modifiers; there is no per-client held state to leak.
+  Pointer buttons follow the same rule (`wl_pointer.enter` has no button array;
+  unfocused releases leave the physical set clear so a later focused client
+  starts clear). Touch is not advertised; axis/wheel events are stateless (no
+  held axis state) and delivered only to pointer focus. Focus policy is
+  unchanged.
+- **Why:** the previous early return on `keyboard_focus.is_none()` /
+  `pointer_focus.is_none()` ran before mutating the held sets, so a release
+  injected while unfocused left phantom held keys/buttons that a later focused
+  client inherited in `wl_keyboard.enter.keys` or stale release/button state
+  (reviewer finding 1). Separating physical state from delivery fixes the root
+  cause for keys, buttons and modifiers and keeps bounds deterministic.
+- **Alternatives:** keep the focus check before state mutation (rejected:
+  phantom held state survives focus loss/disconnect); keep per-client held
+  maps (rejected: diverges from physical truth, adds per-client state and
+  unbounded bookkeeping); clear all held state on focus loss (rejected:
+  misreports a physically held key on the next focus enter and invents a
+  release the device did not send).
+- **Risk:** physical held state can outlive a client by design (a key pressed
+  before disconnect stays physically down until its release); `wl_keyboard.enter`
+  accurately reports it. No physical device/hotplug or per-client grab
+  semantics are claimed. Journal records remain redacted closed codes;
+  keycodes/buttons/coordinates never enter the journal.
+- **Acceptance:** pure unit tests in `src/core/input.rs`
+  (`keys_buttons_modifiers_are_bounded_and_separate_physical_from_focus`,
+  `held_state_is_physical_across_focus_loss_and_clears_on_release`); real-client
+  regressions in `tests/input.rs`
+  (`unfocused_releases_clear_physical_input_before_next_client_focus`,
+  `focus_move_reports_physical_keys_and_disconnect_release_clears`) plus all
+  existing input tests and worker-recovery focus preservation; fresh evidence in
+  `docs/evidence.md`.
+- **Reverse if:** physical input devices/hotplug or per-client grabs/input
+  ownership require per-client held state; replace with an explicit owner/seat
+  lease model and separate tests, keeping focus policy and bounds explicit.
+
+## D35 — Bounded control-plane per-iteration execution budget and connection deadlines
+
+- **Decision:** keep the existing nonblocking bounded `ctl.sock` pending list
+  (`MAX_CONTROL_CONNECTIONS = 8`), 512-byte line cap, 32 KiB response cap and
+  incremental response handling, and add: per event-loop iteration accept at
+  most `MAX_CONTROL_ACCEPTS_PER_ITERATION = 4` connections; service at most
+  `MAX_CONTROL_SERVICE_CONNECTIONS_PER_ITERATION = 4` pending connections in
+  round-robin order (unserviced work goes first next iteration); at most
+  `MAX_CONTROL_READ_CALLS_PER_CONNECTION = 4` read calls per serviced connection
+  (line buffer still 512 B); at most
+  `MAX_CONTROL_WRITE_BYTES_PER_ITERATION = 16 KiB` of response writes in
+  aggregate; and reap at most `MAX_CONTROL_REAPS_PER_ITERATION = 2` expired
+  connections per iteration in `process_timers`. Every accepted connection has
+  a monotonic authority deadline `min(last_progress + CONTROL_IDLE_TIMEOUT
+  (1000 ms), accepted_at + CONTROL_MAX_LIFETIME (5000 ms))`, extended on
+  successful read/write progress; `next_timeout` includes the earliest control
+  deadline so `poll` wakes to reap without blocking. Expired connections are
+  skipped by `service_control` and closed by the bounded reaper, freeing their
+  slots. Status exposes `control_pending`, `control_accepted` and
+  `control_reaped`. Existing command semantics (synthetic input, journal,
+  status, arm-fault/arm-output-fault hooks), oversized/hostile rejection
+  without execution and response caps are unchanged.
+- **Why:** draining accepts until `WouldBlock` and scanning all control
+  connections every iteration tied event-loop execution time to hostile
+  connection churn, and 8 idle/partial connections could occupy all slots
+  forever (reviewer finding 2). The chosen numbers pair 8 slots with 4
+  accepts/service per iteration so the full set drains in ≤2 iterations, write
+  the largest 32 KiB response in ≤2 iterations, cap reads by the 512 B line
+  bound, and reap 8 expired slots in ≤4 zero-timeout iterations; 1 s idle is
+  ample for a trusted-local control round-trip while making slot recovery
+  bounded, and the 5 s absolute lifetime stops a byte-trickling partial line
+  from holding a slot indefinitely.
+- **Alternatives:** keep unbounded accept-until-WouldBlock and full-queue
+  service each iteration (rejected: unbounded execution time, reviewer finding);
+  add more static slots without deadlines (rejected: idle connections still
+  occupy all slots indefinitely); blocking deadlines/timeouts (rejected: stalls
+  input/presentation/recovery); a dedicated timer/reaper thread (rejected:
+  unnecessary complexity; the existing `Instant`/`poll` timer pattern already
+  handles worker deadlines); close all expired connections at once (rejected:
+  bounded per-iteration deadline work keeps the loop responsive).
+- **Risk:** same-UID local processes can still temporarily hold up to 8 slots
+  until the 1 s idle/5 s lifetime deadline, so a legitimate control client may
+  need to retry during hostile churn; after reaping slots free. Responses may
+  span multiple iterations (32 KiB cap / 16 KiB budget), and a slow reader can
+  hold a response slot until a deadline. This socket remains trusted-local
+  harness control, not a public API or sandbox boundary; no network/LLM path.
+- **Acceptance:** adversarial real-client regression
+  `tests/input.rs::control_plane_churn_is_bounded_and_idle_slots_are_reaped`
+  (8 idle/partial slots reaped, sustained connect/oversize/garbage/partial
+  churn concurrently with frames, synthetic input and one worker
+  kill/recovery, bounded latency/FD/RSS, post-reap/recovery legitimate control
+  success) and the existing hostile-ctl test in `tests/journal.rs`;
+  faults/bench/boundary unchanged; fresh measurements in `docs/evidence.md`.
+- **Reverse if:** a real control consumer needs more than 8 concurrent
+  connections, streaming/multi-command connections or responses beyond 32 KiB;
+  raise limits explicitly with new bounded-fairness tests and consider a
+  separately authorized authenticated control channel rather than weakening
+  the budget/deadline guarantees.

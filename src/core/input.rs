@@ -13,6 +13,11 @@
 //!   geometry in the same stacking order as the software compositor (higher
 //!   `SurfaceKey` is on top). The pointer starts at `(-1, -1)` outside the
 //!   output so no surface has pointer focus until a synthetic motion event.
+//! - Held input state (keys, buttons, modifiers) is physical, seat-wide state:
+//!   press/release/update handlers always mutate it regardless of focus. Focus
+//!   only gates protocol delivery. Releases while unfocused clear the physical
+//!   set, and `wl_keyboard.enter` reports the current physically held keys, so
+//!   later focused clients never inherit phantom held state.
 //! - Keys, buttons, pointers, modifiers, focus and serial counters are bounded
 //!   and survive presentation-worker replacement because they live here in the
 //!   session authority.
@@ -82,15 +87,17 @@ pub struct Modifiers {
 /// Result of applying a synthetic key/button transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputResult {
-    /// State changed and a protocol event should be sent to the focused client.
+    /// Physical state changed and a protocol event should be sent to the
+    /// focused client.
     Applied,
-    /// There is no keyboard/pointer focus, so no protocol event may be sent.
+    /// Physical state changed, but there is no keyboard/pointer focus, so no
+    /// protocol event may be sent.
     NoFocus,
     /// The requested key/button transition is already in that state.
     Duplicate,
-    /// A bounded key/button/object/state limit was reached; no event is sent.
+    /// A bounded key/button/object/state limit was reached; no change is made.
     Limit,
-    /// A release for a key/button that was not logically down; no event is sent.
+    /// A release for a key/button that was not logically down; no change is made.
     Ignored,
 }
 
@@ -145,8 +152,11 @@ pub struct InputState {
     pointer_focus: Option<SurfaceKey>,
     pointer_x: i32,
     pointer_y: i32,
+    /// Physically held keys, independent of keyboard focus.
     keys_down: BTreeSet<u32>,
+    /// Physically held modifiers, independent of keyboard focus.
     modifiers: Modifiers,
+    /// Physically held pointer buttons, independent of pointer focus.
     buttons_down: BTreeSet<u32>,
     /// Mapped xdg_toplevel geometry. The `BTreeMap` key order matches the
     /// software compositor's bottom-to-top layer order.
@@ -361,12 +371,12 @@ impl InputState {
         self.modifiers = modifiers;
     }
 
+    /// Record a physically pressed key. The physical set is updated even when
+    /// no client has keyboard focus; `NoFocus` reports that no protocol event
+    /// may be delivered for the change.
     pub fn press_key(&mut self, keycode: u32) -> Result<InputResult, InputError> {
         if keycode > MAX_KEYCODE {
             return Err(InputError::KeycodeOutOfRange);
-        }
-        if self.keyboard_focus.is_none() {
-            return Ok(InputResult::NoFocus);
         }
         if self.keys_down.contains(&keycode) {
             return Ok(InputResult::Duplicate);
@@ -375,28 +385,25 @@ impl InputState {
             return Ok(InputResult::Limit);
         }
         self.keys_down.insert(keycode);
-        Ok(InputResult::Applied)
+        Ok(self.focused_keyboard_result())
     }
 
+    /// Release a physically held key even when no client has keyboard focus,
+    /// so a later focused client cannot inherit phantom held state.
     pub fn release_key(&mut self, keycode: u32) -> Result<InputResult, InputError> {
         if keycode > MAX_KEYCODE {
             return Err(InputError::KeycodeOutOfRange);
         }
-        if self.keyboard_focus.is_none() {
-            return Ok(InputResult::NoFocus);
-        }
         if !self.keys_down.remove(&keycode) {
             return Ok(InputResult::Ignored);
         }
-        Ok(InputResult::Applied)
+        Ok(self.focused_keyboard_result())
     }
 
+    /// Record a physically pressed pointer button independent of pointer focus.
     pub fn press_button(&mut self, button: u32) -> Result<InputResult, InputError> {
         if button > MAX_BUTTON_CODE {
             return Err(InputError::ButtonOutOfRange);
-        }
-        if self.pointer_focus.is_none() {
-            return Ok(InputResult::NoFocus);
         }
         if self.buttons_down.contains(&button) {
             return Ok(InputResult::Duplicate);
@@ -405,20 +412,35 @@ impl InputState {
             return Ok(InputResult::Limit);
         }
         self.buttons_down.insert(button);
-        Ok(InputResult::Applied)
+        Ok(self.focused_pointer_result())
     }
 
+    /// Release a physically held pointer button even when no client has
+    /// pointer focus, so a later focused client starts with clear button state.
     pub fn release_button(&mut self, button: u32) -> Result<InputResult, InputError> {
         if button > MAX_BUTTON_CODE {
             return Err(InputError::ButtonOutOfRange);
         }
-        if self.pointer_focus.is_none() {
-            return Ok(InputResult::NoFocus);
-        }
         if !self.buttons_down.remove(&button) {
             return Ok(InputResult::Ignored);
         }
-        Ok(InputResult::Applied)
+        Ok(self.focused_pointer_result())
+    }
+
+    fn focused_keyboard_result(&self) -> InputResult {
+        if self.keyboard_focus.is_some() {
+            InputResult::Applied
+        } else {
+            InputResult::NoFocus
+        }
+    }
+
+    fn focused_pointer_result(&self) -> InputResult {
+        if self.pointer_focus.is_some() {
+            InputResult::Applied
+        } else {
+            InputResult::NoFocus
+        }
     }
 
     /// Validate a synthetic axis value; the caller sends the `wl_pointer.axis`
@@ -535,14 +557,28 @@ mod tests {
     }
 
     #[test]
-    fn keys_buttons_modifiers_are_bounded_and_require_focus() {
+    fn keys_buttons_modifiers_are_bounded_and_separate_physical_from_focus() {
         let mut input = InputState::new();
+        // No focus: physical transitions still update held state and report
+        // NoFocus because no protocol event may be delivered.
         assert_eq!(input.press_key(30), Ok(InputResult::NoFocus));
+        assert!(input.keys_down().contains(&30));
+        assert_eq!(input.press_key(30), Ok(InputResult::Duplicate));
+        assert_eq!(input.release_key(30), Ok(InputResult::NoFocus));
+        assert!(input.keys_down().is_empty());
+        assert_eq!(input.release_key(30), Ok(InputResult::Ignored));
         assert_eq!(input.press_button(272), Ok(InputResult::NoFocus));
+        assert!(input.buttons_down().contains(&272));
+        assert_eq!(input.release_button(272), Ok(InputResult::NoFocus));
+        assert!(input.buttons_down().is_empty());
+        assert_eq!(input.release_button(272), Ok(InputResult::Ignored));
+
         let a = skey(1, 1);
         input.map_toplevel(a, rect(160, 120)).unwrap();
         // Keyboard focus exists, pointer focus still requires motion.
         assert_eq!(input.press_button(272), Ok(InputResult::NoFocus));
+        assert!(input.buttons_down().contains(&272));
+        assert_eq!(input.release_button(272), Ok(InputResult::NoFocus));
         assert_eq!(input.press_key(30), Ok(InputResult::Applied));
         assert_eq!(input.press_key(30), Ok(InputResult::Duplicate));
         assert_eq!(input.release_key(30), Ok(InputResult::Applied));
@@ -556,10 +592,14 @@ mod tests {
             let _ = input.release_key(key);
             assert_eq!(input.press_key(key), Ok(InputResult::Applied));
         }
+        assert_eq!(input.keys_down().len(), MAX_KEYS_DOWN);
         assert_eq!(
             input.press_key(MAX_KEYS_DOWN as u32 + 1),
             Ok(InputResult::Limit)
         );
+        for key in 0..MAX_KEYS_DOWN as u32 {
+            assert_eq!(input.release_key(key), Ok(InputResult::Applied));
+        }
 
         input.move_pointer(10, 10).unwrap();
         assert_eq!(input.press_button(272), Ok(InputResult::Applied));
@@ -570,10 +610,14 @@ mod tests {
             let _ = input.release_button(button);
             assert_eq!(input.press_button(button), Ok(InputResult::Applied));
         }
+        assert_eq!(input.buttons_down().len(), MAX_POINTER_BUTTONS);
         assert_eq!(
             input.press_button(MAX_POINTER_BUTTONS as u32 + 1),
             Ok(InputResult::Limit)
         );
+        for button in 0..MAX_POINTER_BUTTONS as u32 {
+            assert_eq!(input.release_button(button), Ok(InputResult::Applied));
+        }
         assert_eq!(
             input.press_button(MAX_BUTTON_CODE + 1),
             Err(InputError::ButtonOutOfRange)
@@ -599,6 +643,52 @@ mod tests {
             Err(InputError::AxisOutOfRange)
         );
         assert_eq!(InputState::validate_axis(1, -2.5), Ok(()));
+    }
+
+    #[test]
+    fn held_state_is_physical_across_focus_loss_and_clears_on_release() {
+        let mut input = InputState::new();
+        let a = skey(1, 1);
+        let b = skey(2, 1);
+        input.map_toplevel(a, rect(160, 120)).unwrap();
+        input.move_pointer(10, 10).unwrap();
+        assert_eq!(input.press_key(30), Ok(InputResult::Applied));
+        assert_eq!(input.press_button(272), Ok(InputResult::Applied));
+
+        // Focus moves to B while the key is still physically held: the held
+        // set stays seat-wide physical state, not per-client phantom state.
+        let delta = input.map_toplevel(b, rect(160, 120)).unwrap();
+        assert_eq!(delta.keyboard_leave, Some(a));
+        assert_eq!(delta.keyboard_enter, Some(b));
+        assert_eq!(input.keys_down().iter().copied().collect::<Vec<_>>(), [30]);
+        assert_eq!(
+            input.buttons_down().iter().copied().collect::<Vec<_>>(),
+            [272]
+        );
+
+        // Remove both toplevels: no focus remains, but releases still clear
+        // physical state instead of being dropped behind the focus check.
+        let delta = input.remove_toplevel(b);
+        assert_eq!(delta.keyboard_leave, Some(b));
+        assert_eq!(delta.keyboard_enter, Some(a));
+        let delta = input.remove_toplevel(a);
+        assert_eq!(delta.keyboard_leave, Some(a));
+        assert_eq!(delta.keyboard_enter, None);
+        assert_eq!(input.keyboard_focus(), None);
+        assert_eq!(delta.pointer_leave, Some(a));
+        assert_eq!(input.pointer_focus(), None);
+        assert_eq!(input.release_key(30), Ok(InputResult::NoFocus));
+        assert_eq!(input.release_button(272), Ok(InputResult::NoFocus));
+        assert!(input.keys_down().is_empty());
+        assert!(input.buttons_down().is_empty());
+
+        // A later focused client starts with empty physical held state.
+        let c = skey(3, 1);
+        let delta = input.map_toplevel(c, rect(160, 120)).unwrap();
+        assert_eq!(delta.keyboard_enter, Some(c));
+        assert_eq!(delta.pointer_enter, Some(c));
+        assert!(input.keys_down().is_empty());
+        assert!(input.buttons_down().is_empty());
     }
 
     #[test]

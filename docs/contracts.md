@@ -370,6 +370,22 @@ invariant is claimed yet).
   rejected with `err control line too long` without execution and excess
   pending connections are dropped. Responses larger than the cap become
   `err response too large`.
+- **Control-plane per-iteration budget and deadlines:** each event-loop
+  iteration accepts at most `MAX_CONTROL_ACCEPTS_PER_ITERATION = 4` new control
+  connections, services at most
+  `MAX_CONTROL_SERVICE_CONNECTIONS_PER_ITERATION = 4` connections round-robin
+  (unserviced connections get priority next iteration), performs at most
+  `MAX_CONTROL_READ_CALLS_PER_CONNECTION = 4` read calls per service and writes
+  at most `MAX_CONTROL_WRITE_BYTES_PER_ITERATION = 16 KiB` of response bytes in
+  aggregate; excess work resumes on the next iteration and `poll` wakes on
+  pending connection readability/writability or the earliest deadline. Every
+  accepted connection has a monotonic authority deadline
+  `min(last_progress + CONTROL_IDLE_TIMEOUT (1000 ms), accepted_at +
+  CONTROL_MAX_LIFETIME (5000 ms))`; `process_timers` closes at most
+  `MAX_CONTROL_REAPS_PER_ITERATION = 2` expired connections per iteration,
+  freeing their slots (idle accepted sockets and partial-line readers cannot
+  permanently occupy all 8 slots). Status exposes `control_pending`,
+  `control_accepted` and `control_reaped`.
 - `arm-fault` accepts only the compiled fault-name list (including
   `restore_pause`); it applies to the next spawned worker and is consumed on
   spawn. A fired one-shot worker fault consumes its name (`take_triggered_name`)
@@ -515,6 +531,7 @@ invariant is claimed yet).
 | Synthetic seat keyboard/pointer objects | ≤ 16 keyboard + pointer objects per connection (combined per kind); excess returns a `wl_seat` protocol error | `src/session/wayland.rs` seat dispatch |
 | Synthetic input state | ≤ 32 keys down, ≤ 16 pointer buttons down, keycode ≤ `0x3ff`, button ≤ `0xffff`, pointer coordinates within `[-4096, 4096]`, axis value finite and `|value| ≤ 4096`, mapped input toplevels ≤ 16 (matches `MAX_LAYERS`) | `src/core/input.rs` |
 | Synthetic injection arguments | control line bounded to 512 bytes (`ctl.sock` handler); malformed/out-of-range commands rejected and counted | `src/session/mod.rs` control + §17 |
+| Control-plane execution bounds | ≤ 8 pending connections, ≤ 512-byte line, ≤ 32 KiB response; per iteration ≤ 4 accepts, ≤ 4 serviced connections (round-robin), ≤ 4 read calls/connection, ≤ 16 KiB response writes, ≤ 2 deadline reaps; connection deadline 1000 ms idle / 5000 ms lifetime | `src/session/mod.rs` `handle_control` / `service_control` / `reap_expired_control` |
 
 Remaining gap: the aggregate snapshot byte budget is enforced conservatively
 at commit time, and there is still no shared-memory IPC ring or IPC ring byte
@@ -1299,7 +1316,22 @@ advertised as a supported session or recovery mode.
   - All seat/keyboard/pointer serials are allocated by the authority
     (`InputState::next_serial`), nonzero and monotonically increasing (wrapping
     with 0 skipped). `keys` in `wl_keyboard.enter` is the current authority
-    keys-down set encoded as native-endian `u32` bytes.
+    physical keys-down set encoded as native-endian `u32` bytes.
+  - **Physical held state vs protocol delivery:** keys, pointer buttons and
+    modifiers are physical, seat-wide authority state and every
+    press/release/modifier transition updates it even while no surface/client
+    has focus; focus only gates protocol event delivery. Releases injected
+    while unfocused therefore clear `keys_down`/`pointer_buttons` (duplicate
+    presses remain `duplicate`, releases with no prior press remain `ignored`,
+    bounds ≤ 32 keys / ≤ 16 buttons unchanged). `wl_keyboard.leave` carries
+    only serial+surface; `wl_keyboard.enter` reports the current physically
+    held keys (accurate: empty after an unfocused release, or the actually held
+    keys when focus moves during a physical hold) followed by current
+    modifiers. No per-client held state exists to leak. Pointer buttons follow
+    the same rule (`wl_pointer.enter` has no button array; unfocused releases
+    leave the physical set clear so the next focused client starts clear).
+    Touch is not advertised; axis/wheel events are stateless (no held axis
+    state) and delivered only to pointer focus. Focus policy is unchanged.
 - **Synthetic injection (test-only control hook, no host devices):** commands
   `synthetic-key`, `synthetic-modifiers`, `synthetic-pointer-move`,
   `synthetic-pointer-button`, `synthetic-pointer-axis` on the private
@@ -1311,13 +1343,18 @@ advertised as a supported session or recovery mode.
   coordinates `[-4096,4096]`, axis value finite with `|v| ≤ 4096`, at most 32
   keys and 16 buttons down, at most 16 keyboard and 16 pointer objects per
   connection, and mapped input toplevels capped at 16. Commands are applied
-  synchronously in the authority loop; responses report `applied`, `no-focus`,
-  `duplicate`, `limit`, `ignored`, or `err`, counted in
+  synchronously in the authority loop; responses report `applied` (physical
+  state changed and the focused client receives the protocol event),
+  `no-focus` (physical state changed, but no matching focus so no protocol
+  event may be sent), `duplicate`, `limit`, `ignored`, or `err`, counted in
   `synthetic_input_events` / `synthetic_input_ignored` /
-  `synthetic_input_rejected`. Key/button events are emitted only with the
-  matching focus; no-focus/duplicate/limit transitions emit nothing.
-  `synthetic_input_events` counts applied commands (some produce only state
-  changes without a protocol event when no client object exists).
+  `synthetic_input_rejected`. Physical press/release/modifier updates apply
+  even when unfocused (an unfocused release clears the held key/button), so a
+  later focused client cannot inherit phantom held state; key/button protocol
+  events are emitted only with the matching focus and duplicate/limit/ignored
+  transitions change nothing and emit nothing. `synthetic_input_events` counts
+  applied commands; `no-focus` state changes increment the authority state
+  generation and count in the ignored/no-focus counter.
 - **Worker independence:** focus, keys/modifiers/buttons, pointer position,
   serials and seat protocol objects are authority state and are not reset or
   forwarded to the presentation worker. Worker failure/replacement does not
@@ -1405,9 +1442,13 @@ advertised as a supported session or recovery mode.
   large`. Status also exposes `journal_capacity`, `journal_total`,
   `journal_stored`, `journal_dropped`.
 - **Nonblocking guarantee:** control connections are nonblocking, incrementally
-  read/written from the event loop and bounded to 8 pending connections; a
-  partial command line, stalled reader or oversized line cannot stall Wayland
-  dispatch, input injection or presentation. Tested by `tests/journal.rs`.
+  read/written from the event loop and bounded to 8 pending connections;
+  per-iteration accept/service/write budgets, round-robin slot service and
+  monotonic idle/lifetime deadlines with bounded deadline reaping (contract §6)
+  keep sustained connection churn from monopolizing an event-loop iteration, so
+  a partial command line, stalled reader, idle connection or oversized line
+  cannot stall Wayland dispatch, input injection or presentation. Tested by
+  `tests/journal.rs` and `tests/input.rs`.
 - **In-memory only decision:** this increment implements no disk sink. The
   journal is intentionally the smallest correct step: an in-memory bounded ring
   with no file paths, no blocking writes, no writer thread and no on-disk

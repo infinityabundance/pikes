@@ -1998,3 +1998,134 @@ storage are now implemented).
 
 - **Passing 101 seeded recoveries and 4 input-court tests is not proof of all
   interleavings or physical input behavior.**
+
+## Record: Physical-vs-protocol input state and bounded control-plane fairness (working tree on `main` at `3d34daa`)
+
+- **Code state:** working tree adds D34 physical held-input separation in
+  `src/core/input.rs` + `src/session/wayland.rs`, D35 bounded control-plane
+  per-iteration work budgets, monotonic idle/lifetime deadlines and bounded
+  deadline reaping in `src/session/mod.rs`, adversarial regressions in
+  `tests/input.rs`, contract updates in `docs/contracts.md` §6/§8/§17/§18 and
+  decision records D34/D35. No new crates, no protocol version/capability
+  change, focus policy unchanged, transport/IPC/worker/GL/DRM paths untouched.
+- **Increment facts (D34):** keys, pointer buttons and modifiers are physical,
+  seat-wide authority state; every press/release/modifier transition updates
+  it even with no focused client. Releases injected while unfocused clear
+  `keys_down`/`pointer_buttons`; `duplicate`/`ignored`/bounds (≤32 keys down,
+  ≤16 buttons down) unchanged. `InputResult::NoFocus` reports a physical state
+  change with no protocol delivery; `Applied` reports state change with
+  focused delivery. `synthetic_key`/`synthetic_pointer_button` bump authority
+  state generation for both `Applied` and `NoFocus` and emit to matching focus
+  only. `wl_keyboard.enter.keys` is the physical keys-down set (accurate:
+  empty after unfocused release; actually held key when focus moves during a
+  hold), followed by modifiers; `leave` carries serial+surface only; pointer
+  buttons have no enter array and start clear after unfocused release. Touch is
+  not advertised; axis events are stateless and focus-gated. No per-client
+  held state exists; journal remains closed/redacted (no keycodes/buttons).
+- **Increment facts (D35):** control plane keeps `MAX_CONTROL_CONNECTIONS = 8`,
+  512-byte line cap, 32 KiB response cap and incremental nonblocking I/O, and
+  adds per event-loop iteration: ≤4 accepts, ≤4 serviced connections
+  round-robin (unserviced first next iteration), ≤4 read calls per connection,
+  ≤16 KiB response writes aggregate, ≤2 deadline reaps. Each connection has a
+  monotonic deadline `min(last_progress + 1000 ms, accepted_at + 5000 ms)`
+  (progress extends it); `next_timeout` includes the earliest control deadline
+  and `process_timers` closes expired connections freeing slots. Status adds
+  `control_pending`, `control_accepted`, `control_reaped`. Existing synthetic
+  input/journal/status/fault hooks, oversized/hostile rejection without
+  execution and response caps are unchanged.
+- **Commands and results (fresh artifacts under `lab/artifacts/`):**
+  - `./lab/run doctor` **PASS** (`doctor-1798212126`): 4 GiB/0 swap/2 CPU/256
+    PID limits, pinned image `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-drm`
+    matches lock, rustc 1.100.1, Omarchy lock, no Python, network/host-env
+    isolation PASS.
+  - `./lab/run fmt-fix` **PASS** (`fmt-fix-1798212253`); `./lab/run fmt`
+    **PASS** (`fmt-1798212254`); `./lab/run clippy` **PASS**
+    (`clippy-1798212255`, `--all-targets -D warnings`).
+  - `./lab/run test` **PASS 102 passed + 1 ignored** (`test-1798212256`):
+    lib unit tests **46** (1 new physical/focus-loss test; updated bounded
+    physical/focus test), `authority_boundary` **7/7**, `bench` **8/8**,
+    `faults` **1/1**, `hostile` **8/8**, `input` **7/7** (3 new regressions:
+    unfocused releases clear physical input before next focus; focus move
+    physical keys + disconnect-held release/reconnect; control-plane churn),
+    `integration` **21/21**, `journal` **4/4**; `faults_extended` remains the
+    expected **1 ignored** target.
+  - `./lab/run faults` **PASS 101/101 copy + 101/101 arena**
+    (`faults-1798212293`); trend copy `fd_min=12 fd_max=12 RSS 5344->5344 KiB`,
+    arena `fd_min=12 fd_max=12 RSS 5616->5620 KiB`; both printed
+    `faults: PASS transport=... recoveries=101`, seed `0x50696b6573210001`.
+  - `./lab/run shell -- sh -c 'cargo test --locked --offline --test
+    authority_boundary'` **PASS 7/7** (`shell-1798212295`).
+  - Focused churn measurement (`./lab/run shell -- sh -c 'cargo test --locked
+    --offline -j 2 --test input
+    control_plane_churn_is_bounded_and_idle_slots_are_reaped -- --test-threads=1
+    --nocapture'`) **PASS**
+    (`shell-1798212311`, debug profile, 2 CPUs, 10 s test bound):
+    `connections=1153 oversized=285 garbage=285 partial=5
+    control_accepted=4063 control_reaped=10 fd_baseline=12 fd_max=20
+    rss_min_kib=5420 rss_max_kib=5444 max_inject_ms=0.10 max_present_ms=2.46
+    max_recover_ms=11.06`. Phase A filled all 8 slots with idle/partial-line
+    connections, observed a slot-full probe drop, reaped all 8 after the 1 s
+    deadline (held sockets read EOF), then served legitimate control/input.
+    Phase B held 2 long-lived + 3 short-lived partial/idle connections and
+    continuously opened oversized/garbage/journal/unknown connections for
+    ≥1200 ms while 4+ presentation rounds, synthetic key/button/pointer
+    injection and one worker SIGKILL/recovery ran; `control_reaped` rose to 10
+    (2 long-held reaped during churn), presentation max 2.46 ms, injection max
+    0.10 ms, recovery max 11.06 ms, FD peak baseline+8 ≤ baseline+16 and RSS
+    span 24 KiB ≤ 32 MiB; final phase running, connection id unchanged,
+    accepted=active=1, stale/duplicates/rejected=0, pending drained to 0.
+  - `./lab/run bench` **PASS 8/8** (`bench-1798212295`, release, 2 CPUs):
+    isolated `journal_ring_record` mean **20.1 ns/op**, p50 20, p99 21
+    (`iterations=100000`, labeled
+    `isolated_in_process_primitive_not_end_to_end_frame_latency`); journal,
+    session core, IPC encode/decode, arena allocator, damage union primitives
+    unchanged (e.g. core commit 59.5, presented 49.6, IPC encode 22.5 ns/op).
+    The informational split-vs-monolithic CPU budget still prints
+    `split_cpu_budget_5pct=FAIL` (arena 18.2%, copy 44.1%, mapped 80.7%); no
+    performance claim is made by this increment and no steady-state copy was
+    added.
+- **New tests:** `tests/input.rs` 3 real-Wayland-client regressions:
+  (1) `unfocused_releases_clear_physical_input_before_next_client_focus` —
+  distinct key/button pressed on A, A disconnects, releases while unfocused
+  clear `keys_down`/`pointer_buttons` with `no-focus`, duplicate/ignored
+  semantics, B enters with empty keys and no stale key/button events, same
+  code works on B, journal contains input events but no keycode/button digits;
+  (2) `focus_move_reports_physical_keys_and_disconnect_release_clears` — B's
+  enter carries a physically held key, disconnect with key held falls back
+  with accurate held-key enter, final unfocused release clears, reconnect's
+  enter is empty and release ignored then same-key press/release works;
+  (3) `control_plane_churn_is_bounded_and_idle_slots_are_reaped` — idle/partial
+  slot reaping, legitimate post-reap control, prolonged hostile churn with
+  real frames, synthetic input, worker recovery, FD/RSS and pending bounds.
+  `src/core/input.rs` adds
+  `held_state_is_physical_across_focus_loss_and_clears_on_release` and updates
+  the bounded-state unit test for physical-vs-focus separation.
+- **What this record proves:** in the bounded headless software lab, physical
+  held input state is authority-owned and cleared by unfocused releases so
+  focused clients do not inherit phantom keys/buttons, focus moves/enter keys
+  report the accurate physical set, duplicate/ignored/bounds and existing
+  recovery focus preservation still hold; and sustained hostile local control
+  connection churn cannot monopolize an event-loop iteration or permanently
+  occupy control slots, while presentation/input/recovery latency, FD/RSS and
+  pending counts remain bounded and legitimate control succeeds after reaping.
+- **What this record does not prove / non-claims:** synthetic input only; no
+  physical input devices, `/dev/input`, evdev/libinput/udev/logind/seatd,
+  hotplug, real key repeat or grabs; `ctl.sock` remains trusted-local test
+  control, not a public API or sandbox against same-UID processes (hostile
+  clients can still temporarily fill 8 slots until deadline); no touch, no
+  cursor rendering, no lock/login/shell integration; no physical GPU/DRM/EGL
+  presentation, no R2/R3; no diagnostic process/model/LLM/HTTP/network. Timing
+  bounds are debug-lab latency checks, not a performance claim; `/proc` FD/RSS
+  sampling is observational.
+- **NOT RUN in this batch:** `./lab/run seam` and `./lab/run gl-seam` (no
+  accelerated-seam/GL worker or feature code touched; `authority_boundary`
+  ran directly PASS 7/7 as above), `./lab/run faults-extended` (100,000-
+  recovery extended court unchanged and locally invoked), `./lab/run drm-court`
+  / `drm-smithay-seam` / `egl-caps` / `omarchy` (unchanged guest/GPU/shell
+  courts; no GPU/guest/live-session run performed).
+- **Remaining unverified behavior:** no independent real-device or physical
+  presentation test; no test of control-plane behavior under multi-process
+  scheduler starvation beyond the bounded 2-CPU lab; no test of a legitimate
+  long-lived/streaming control client (not a supported contract); no physical
+  seat/lock recovery claim. Passing 102 tests + 1 ignored and the bounded
+  churn run is not proof of all interleavings.

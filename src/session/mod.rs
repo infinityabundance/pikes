@@ -67,6 +67,21 @@ const DEFAULT_RETIRE_GRACE_MS: u64 = 3000;
 const MAX_CONTROL_CONNECTIONS: usize = 8;
 const MAX_CONTROL_LINE_BYTES: usize = 512;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 32 * 1024;
+/// Per-iteration work budgets for the control plane. Sustained connection
+/// churn is accepted and serviced incrementally across event-loop iterations
+/// so Wayland dispatch, input injection, presentation and recovery stay
+/// responsive; leftover work resumes on the next iteration.
+const MAX_CONTROL_ACCEPTS_PER_ITERATION: usize = 4;
+const MAX_CONTROL_SERVICE_CONNECTIONS_PER_ITERATION: usize = 4;
+const MAX_CONTROL_READ_CALLS_PER_CONNECTION: usize = 4;
+const MAX_CONTROL_WRITE_BYTES_PER_ITERATION: usize = 16 * 1024;
+const MAX_CONTROL_REAPS_PER_ITERATION: usize = 2;
+/// A control connection that makes no progress within the monotonic idle
+/// window, or exceeds the absolute lifetime cap, is closed and its slot freed.
+/// This prevents idle accepted sockets or partial-line readers from holding
+/// all control slots indefinitely without blocking the event loop.
+const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_millis(1000);
+const CONTROL_MAX_LIFETIME: Duration = Duration::from_secs(5);
 
 struct ControlConnection {
     stream: UnixStream,
@@ -75,10 +90,12 @@ struct ControlConnection {
     response: Vec<u8>,
     response_offset: usize,
     responded: bool,
+    accepted_at: Instant,
+    deadline: Instant,
 }
 
 impl ControlConnection {
-    fn new(stream: UnixStream) -> Self {
+    fn new(stream: UnixStream, now: Instant) -> Self {
         Self {
             stream,
             read_buf: [0u8; MAX_CONTROL_LINE_BYTES],
@@ -86,7 +103,17 @@ impl ControlConnection {
             response: Vec::new(),
             response_offset: 0,
             responded: false,
+            accepted_at: now,
+            deadline: Self::deadline_after(now, now),
         }
+    }
+
+    fn deadline_after(accepted_at: Instant, last_progress: Instant) -> Instant {
+        (last_progress + CONTROL_IDLE_TIMEOUT).min(accepted_at + CONTROL_MAX_LIFETIME)
+    }
+
+    fn note_progress(&mut self, now: Instant) {
+        self.deadline = Self::deadline_after(self.accepted_at, now);
     }
 }
 
@@ -602,6 +629,12 @@ pub struct SessionState {
     worker: WorkerRuntime,
     ctl_listener: UnixListener,
     control_pending: Vec<ControlConnection>,
+    /// Other pending control connections while `service_control` holds the
+    /// pending list locally (excludes the connection being serviced) so status
+    /// reports an accurate pending count during command execution.
+    control_in_service: usize,
+    control_accepted: u64,
+    control_reaped: u64,
     journal: Journal,
     state_generation: u64,
     quitting: bool,
@@ -2531,10 +2564,35 @@ impl SessionState {
         for retired in &self.worker.retired {
             consider(retired.deadline);
         }
+        for conn in &self.control_pending {
+            consider(conn.deadline);
+        }
         best.map(|b| b.saturating_duration_since(now))
     }
 
+    /// Close up to `MAX_CONTROL_REAPS_PER_ITERATION` control connections whose
+    /// monotonic idle/lifetime deadline has elapsed, freeing their slots without
+    /// blocking the event loop. Remaining expired connections are handled on
+    /// subsequent zero-timeout iterations.
+    fn reap_expired_control(&mut self, now: Instant) {
+        if !self.control_pending.iter().any(|conn| now >= conn.deadline) {
+            return;
+        }
+        let mut reaped = 0usize;
+        let mut keep = Vec::with_capacity(self.control_pending.len());
+        for conn in self.control_pending.drain(..) {
+            if reaped < MAX_CONTROL_REAPS_PER_ITERATION && now >= conn.deadline {
+                reaped += 1;
+            } else {
+                keep.push(conn);
+            }
+        }
+        self.control_reaped = self.control_reaped.saturating_add(reaped as u64);
+        self.control_pending = keep;
+    }
+
     fn process_timers(&mut self, now: Instant) {
+        self.reap_expired_control(now);
         if let Some((epoch, deadline)) = self.worker.pending_spawn {
             if now >= deadline {
                 self.worker.pending_spawn = None;
@@ -2588,10 +2646,13 @@ impl SessionState {
         self.flush_arena_retire();
     }
 
-    /// Accept pending control connections without blocking; commands are read
-    /// and answered incrementally by `service_control` from the event loop.
-    fn handle_control(&mut self) {
-        loop {
+    /// Accept pending control connections without blocking, bounded to
+    /// `MAX_CONTROL_ACCEPTS_PER_ITERATION` per event-loop iteration so sustained
+    /// connection churn cannot monopolize an iteration. Excess connections
+    /// beyond the bounded pending list are accepted and dropped (EOF) so the
+    /// listener backlog cannot spin the loop.
+    fn handle_control(&mut self, now: Instant) {
+        for _ in 0..MAX_CONTROL_ACCEPTS_PER_ITERATION {
             match self.ctl_listener.accept() {
                 Ok((stream, _addr)) => {
                     if let Err(e) = stream.set_nonblocking(true) {
@@ -2602,7 +2663,9 @@ impl SessionState {
                         // Bounded queue: drop excess connections; they see EOF.
                         continue;
                     }
-                    self.control_pending.push(ControlConnection::new(stream));
+                    self.control_accepted = self.control_accepted.saturating_add(1);
+                    self.control_pending
+                        .push(ControlConnection::new(stream, now));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => {
@@ -2611,25 +2674,47 @@ impl SessionState {
                 }
             }
         }
-        self.service_control();
     }
 
     /// Incrementally read one bounded command line per control connection and
-    /// write its bounded response. Nonblocking reads/writes and the bounded
-    /// pending list guarantee a slow/stalled reader cannot stall the authority
-    /// input, presentation or protocol paths.
-    fn service_control(&mut self) {
+    /// write its bounded response. Each event-loop iteration services at most
+    /// `MAX_CONTROL_SERVICE_CONNECTIONS_PER_ITERATION` connections (round-robin,
+    /// so no slot starves), at most `MAX_CONTROL_READ_CALLS_PER_CONNECTION` read
+    /// calls per connection and at most `MAX_CONTROL_WRITE_BYTES_PER_ITERATION`
+    /// response bytes in aggregate; leftover work resumes on the next iteration.
+    /// Nonblocking reads/writes, the bounded pending list and per-connection
+    /// monotonic deadlines guarantee a slow/stalled reader or connection churn
+    /// cannot stall the authority input, presentation or protocol paths.
+    fn service_control(&mut self, now: Instant) {
         if self.control_pending.is_empty() {
             return;
         }
         let pending = std::mem::take(&mut self.control_pending);
-        let mut keep = Vec::with_capacity(pending.len());
-        for mut conn in pending {
+        let total = pending.len();
+        let mut keep = Vec::with_capacity(total);
+        let mut deferred = Vec::new();
+        let mut serviced = 0usize;
+        let mut write_budget = MAX_CONTROL_WRITE_BYTES_PER_ITERATION;
+        for (index, mut conn) in pending.into_iter().enumerate() {
+            self.control_in_service = keep.len() + deferred.len() + (total - index - 1);
+            if now >= conn.deadline {
+                // Reaping is budgeted in `reap_expired_control`; leave expired
+                // connections for `process_timers` without doing work here.
+                deferred.push(conn);
+                continue;
+            }
+            if serviced >= MAX_CONTROL_SERVICE_CONNECTIONS_PER_ITERATION
+                || (conn.responded && write_budget == 0)
+            {
+                deferred.push(conn);
+                continue;
+            }
+            serviced += 1;
             let mut done = false;
             if !conn.responded {
                 let mut command: Option<String> = None;
                 let mut too_long = false;
-                loop {
+                for _ in 0..MAX_CONTROL_READ_CALLS_PER_CONNECTION {
                     match conn.stream.read(&mut conn.read_buf[conn.read_len..]) {
                         Ok(0) => {
                             if conn.read_len > 0 {
@@ -2642,6 +2727,7 @@ impl SessionState {
                         }
                         Ok(n) => {
                             conn.read_len += n;
+                            conn.note_progress(now);
                             let has_newline = conn.read_buf[..conn.read_len].contains(&b'\n');
                             if has_newline || conn.read_len == conn.read_buf.len() {
                                 if has_newline {
@@ -2674,18 +2760,26 @@ impl SessionState {
                     conn.responded = true;
                 }
             }
-            if !done && conn.responded {
+            if !done && conn.responded && write_budget > 0 {
                 loop {
                     if conn.response_offset >= conn.response.len() {
                         done = true;
                         break;
                     }
-                    match conn.stream.write(&conn.response[conn.response_offset..]) {
+                    if write_budget == 0 {
+                        break;
+                    }
+                    let end = (conn.response_offset + write_budget).min(conn.response.len());
+                    match conn.stream.write(&conn.response[conn.response_offset..end]) {
                         Ok(0) => {
                             done = true;
                             break;
                         }
-                        Ok(n) => conn.response_offset += n,
+                        Ok(n) => {
+                            conn.response_offset += n;
+                            write_budget -= n;
+                            conn.note_progress(now);
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(_) => {
                             done = true;
@@ -2698,7 +2792,11 @@ impl SessionState {
                 keep.push(conn);
             }
         }
-        self.control_pending = keep;
+        self.control_in_service = 0;
+        // Connections not serviced this iteration go first on the next one so
+        // one busy or idle slot cannot starve the others.
+        deferred.extend(keep);
+        self.control_pending = deferred;
     }
 
     fn status_text(&self) -> String {
@@ -2896,6 +2994,12 @@ impl SessionState {
             "synthetic_input_rejected={}\n",
             self.synthetic_input_rejected
         ));
+        out.push_str(&format!(
+            "control_pending={}\n",
+            self.control_pending.len() + self.control_in_service
+        ));
+        out.push_str(&format!("control_accepted={}\n", self.control_accepted));
+        out.push_str(&format!("control_reaped={}\n", self.control_reaped));
         out.push_str(&format!("journal_capacity={}\n", self.journal.capacity()));
         out.push_str(&format!(
             "journal_total={}\n",
@@ -3451,6 +3555,9 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         worker: WorkerRuntime::new(now),
         ctl_listener,
         control_pending: Vec::new(),
+        control_in_service: 0,
+        control_accepted: 0,
+        control_reaped: 0,
         journal: Journal::new(),
         state_generation: 0,
         quitting: false,
@@ -3562,7 +3669,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
                         state.accepted_connection(&listener, &mut display);
                     }
                     PollTarget::Control => {
-                        state.handle_control();
+                        state.handle_control(Instant::now());
                     }
                     PollTarget::ControlPending => {}
                     PollTarget::WorkerIpc => {
@@ -3580,7 +3687,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
             }
             state.drain_disconnects();
             state.drain_worker_outbound();
-            state.service_control();
+            state.service_control(Instant::now());
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
             }
@@ -3815,6 +3922,9 @@ mod tests {
             worker: WorkerRuntime::new(now),
             ctl_listener,
             control_pending: Vec::new(),
+            control_in_service: 0,
+            control_accepted: 0,
+            control_reaped: 0,
             journal: Journal::new(),
             state_generation: 0,
             quitting: false,

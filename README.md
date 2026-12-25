@@ -68,11 +68,17 @@ compositor yet.
   is only through private `ctl.sock` test hooks (`synthetic-key`,
   `synthetic-modifiers`, `synthetic-pointer-move`, `synthetic-pointer-button`,
   `synthetic-pointer-axis`) with bounded arguments/state, no `/dev/input`,
-  evdev/libinput/udev/seat manager, and no host device reads.
-  `tests/input.rs` (4 real-client tests) proves the event/order/serial court,
-  disconnect cleanup, focus/input preservation across held worker recovery,
-  and bounded input dispatch while a worker is stalled or killed; the static
-  keymap is validated once with `xkbcli compile-keymap` (rc=0).
+  evdev/libinput/udev/seat manager, and no host device reads. Keys/buttons/
+  modifiers are physical seat-wide authority state: press/release/modifier
+  transitions update it even without focus (an unfocused release clears held
+  state), while focus only gates protocol delivery; `wl_keyboard.enter` reports
+  the accurate physical held-key set and no per-client phantom held state
+  exists (D34). `tests/input.rs` (7 real-client tests) proves the event/order/
+  serial court, disconnect cleanup, focus/input preservation across held
+  worker recovery, bounded input dispatch while a worker is stalled or killed,
+  unfocused-release/focus-move physical-state accuracy, and bounded control-
+  plane churn with idle-slot reaping; the static keymap is validated once with
+  `xkbcli compile-keymap` (rc=0).
 - Bounded structured diagnostic journal (`src/core/journal.rs`, contract
   `docs/contracts.md` §18, decision D33): a closed typed event enum records
   redacted recovery/fault/supervision lifecycle metadata (client connect/
@@ -87,9 +93,12 @@ compositor yet.
   `journal_dropped`/`journal_total` accounting). A private `ctl.sock` test/control
   hook `journal` returns a bounded ASCII snapshot (32 KiB response cap); control
   connections are nonblocking/incremental with bounded pending count and line
-  length, so stalled readers or hostile/oversized lines cannot block input or
-  presentation. Release isolated `journal_ring_record` primitive measured
-  mean 20.1 ns/op (`bench-1798211051`). It is **observational metadata only,
+  length, per-iteration accept/service/write budgets, round-robin slot service
+  and monotonic idle/lifetime deadlines with bounded reaping, so stalled
+  readers, idle sockets or sustained hostile churn cannot monopolize an event-
+  loop iteration or block input/presentation (D35). Release isolated
+  `journal_ring_record` primitive measured mean 20.1 ns/op p50 20 p99 21
+  (`bench-1798212295`). It is **observational metadata only,
   in-memory only (no disk sink)**; there is still no diagnostic process/model/
   proposal path.
 - Replaceable software worker (`pikes worker`) over bounded `SOCK_SEQPACKET` +
