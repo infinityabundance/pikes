@@ -62,6 +62,24 @@ pub enum SnapshotTransport {
     Mapped,
 }
 
+/// Deterministic output-establishment failure injection for tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFaultStage {
+    /// Fail before creating the new epoch output file.
+    Create,
+    /// Fail after creating, before initializing (invalidating) its header.
+    Invalidate,
+    /// Fail after initializing, before publishing the output symlink.
+    Publish,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputFault {
+    pub stage: OutputFaultStage,
+    /// Rotation attempts to fail; `0` fails every attempt.
+    pub remaining: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     pub runtime_dir: PathBuf,
@@ -78,6 +96,8 @@ pub struct SessionConfig {
     pub in_process_presenter: bool,
     /// Persistent fault injected into every spawned worker (crash-loop tests).
     pub worker_fault: Option<String>,
+    /// Deterministic output-establishment failure injection (tests only).
+    pub output_fault: Option<OutputFault>,
 }
 
 impl SessionConfig {
@@ -91,6 +111,7 @@ impl SessionConfig {
             snapshot_transport: SnapshotTransport::Copy,
             in_process_presenter: false,
             worker_fault: None,
+            output_fault: None,
         }
     }
 }
@@ -250,6 +271,7 @@ pub struct SessionState {
     epoch_output_path: PathBuf,
     output_epoch: u64,
     output_file: File,
+    output_fault: Option<OutputFault>,
     config: SessionConfig,
     snapshots: BTreeMap<SnapshotId, SnapshotEntry>,
     next_snapshot_id: u64,
@@ -276,6 +298,9 @@ pub struct SessionState {
     ipc_fds_passed: u64,
     snapshot_bytes_copied: u64,
     snapshots_created: u64,
+    output_failures: u64,
+    workers_spawned: u64,
+    spawn_refusals: u64,
 }
 
 impl SessionState {
@@ -379,14 +404,21 @@ impl SessionState {
                     }
                 }
                 Effect::InvalidateOutput { epoch } => {
-                    if self.output_epoch != epoch.0 {
-                        if let Err(e) = self.rotate_epoch_output(epoch.0) {
-                            self.set_last_error(format!("output rotate: {e}"));
-                        }
-                    } else if let Err(e) =
+                    let result = if self.output_epoch != epoch.0 {
+                        self.rotate_epoch_output(epoch.0)
+                    } else {
                         invalidate_output(&self.output_file, epoch.0, OUTPUT_WIDTH, OUTPUT_HEIGHT)
-                    {
-                        self.set_last_error(format!("output invalidate: {e}"));
+                            .map_err(|e| format!("output invalidate: {e}"))
+                    };
+                    if let Err(e) = result {
+                        // No output generation is established for any worker
+                        // epoch. `spawn_worker` must refuse until a later
+                        // rotation succeeds; the previously published file (if
+                        // any) remains last-known-good but is never handed to a
+                        // new epoch.
+                        self.output_epoch = 0;
+                        self.output_failures = self.output_failures.saturating_add(1);
+                        self.set_last_error(format!("output establish failed: {e}"));
                     }
                 }
             }
@@ -535,13 +567,64 @@ impl SessionState {
         }
     }
 
+    /// Consume one injected output-establishment failure for `stage`, if armed.
+    fn take_output_fault(&mut self, stage: OutputFaultStage) -> bool {
+        let Some(fault) = self.output_fault else {
+            return false;
+        };
+        if fault.stage != stage {
+            return false;
+        }
+        if fault.remaining > 0 {
+            let left = fault.remaining - 1;
+            self.output_fault = if left == 0 {
+                None
+            } else {
+                Some(OutputFault {
+                    stage,
+                    remaining: left,
+                })
+            };
+        }
+        true
+    }
+
+    /// Establish and publish the output generation for `epoch`. On any failure
+    /// the previous output file, symlink and `output_epoch` remain unchanged
+    /// (or `output_epoch` is cleared by the caller), so no worker can inherit a
+    /// generation belonging to a different epoch.
     fn rotate_epoch_output(&mut self, epoch: u64) -> Result<(), String> {
         let new_path = epoch_output_path(&self.runtime_dir, epoch);
-        let file = create_output_file(&new_path, OUTPUT_WIDTH, OUTPUT_HEIGHT)
-            .map_err(|e| format!("create epoch output: {e}"))?;
-        invalidate_output(&file, epoch, OUTPUT_WIDTH, OUTPUT_HEIGHT)
-            .map_err(|e| format!("invalidate epoch output: {e}"))?;
-        publish_output_symlink(&self.runtime_dir, &self.output_path, &new_path, epoch)?;
+        if self.take_output_fault(OutputFaultStage::Create) {
+            return Err(format!("injected output create failure for epoch {epoch}"));
+        }
+        let file = match create_output_file(&new_path, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
+            Ok(file) => file,
+            Err(e) => return Err(format!("create epoch output: {e}")),
+        };
+        if self.take_output_fault(OutputFaultStage::Invalidate) {
+            let _ = fs::remove_file(&new_path);
+            return Err(format!(
+                "injected output invalidate failure for epoch {epoch}"
+            ));
+        }
+        if let Err(e) = invalidate_output(&file, epoch, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
+            drop(file);
+            let _ = fs::remove_file(&new_path);
+            return Err(format!("invalidate epoch output: {e}"));
+        }
+        if self.take_output_fault(OutputFaultStage::Publish) {
+            drop(file);
+            let _ = fs::remove_file(&new_path);
+            return Err(format!("injected output publish failure for epoch {epoch}"));
+        }
+        if let Err(e) =
+            publish_output_symlink(&self.runtime_dir, &self.output_path, &new_path, epoch)
+        {
+            drop(file);
+            let _ = fs::remove_file(&new_path);
+            return Err(e);
+        }
         let old_path = std::mem::replace(&mut self.epoch_output_path, new_path);
         self.output_file = file;
         self.output_epoch = epoch;
@@ -554,6 +637,17 @@ impl SessionState {
     fn spawn_worker(&mut self, epoch: WorkerEpoch) -> Result<(), String> {
         if epoch != self.core.epoch {
             return Ok(());
+        }
+        if self.output_epoch != epoch.0
+            || self.epoch_output_path != epoch_output_path(&self.runtime_dir, epoch.0)
+        {
+            self.spawn_refusals = self.spawn_refusals.saturating_add(1);
+            let msg = format!(
+                "refusing to spawn worker epoch {}: no output established for that epoch (output_epoch={})",
+                epoch.0, self.output_epoch
+            );
+            self.set_last_error(msg.clone());
+            return Err(msg);
         }
         if self.worker.ipc.is_some() || self.worker.child.is_some() {
             self.set_last_error("refusing to spawn while a worker is attached");
@@ -628,6 +722,7 @@ impl SessionState {
         let now = Instant::now();
         self.worker.outstanding_since = None;
         self.worker.last_progress = now;
+        self.workers_spawned = self.workers_spawned.saturating_add(1);
         Ok(())
     }
 
@@ -1397,6 +1492,25 @@ impl SessionState {
         ));
         out.push_str(&format!("output_path={}\n", self.output_path.display()));
         out.push_str(&format!("output_epoch={}\n", self.output_epoch));
+        out.push_str(&format!("output_failures={}\n", self.output_failures));
+        out.push_str(&format!("workers_spawned={}\n", self.workers_spawned));
+        out.push_str(&format!("spawn_refusals={}\n", self.spawn_refusals));
+        out.push_str(&format!(
+            "restoring={}\n",
+            u8::from(self.core.restore_in_progress())
+        ));
+        out.push_str(&format!(
+            "restore_watermark={}\n",
+            self.core.restore_watermark().unwrap_or(0)
+        ));
+        out.push_str(&format!(
+            "pending_restore_commits={}\n",
+            self.core.pending_restore_commits()
+        ));
+        out.push_str(&format!(
+            "pending_removes={}\n",
+            self.core.pending_removes()
+        ));
         out.push_str(&format!(
             "fault_armed={}\n",
             self.worker.pending_fault.as_deref().unwrap_or("-")
@@ -1676,6 +1790,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         epoch_output_path: epoch_path,
         output_epoch: initial_output_epoch,
         output_file,
+        output_fault: config.output_fault,
         config: config.clone(),
         snapshots: BTreeMap::new(),
         next_snapshot_id: 1,
@@ -1702,6 +1817,9 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         ipc_fds_passed: 0,
         snapshot_bytes_copied: 0,
         snapshots_created: 0,
+        output_failures: 0,
+        workers_spawned: 0,
+        spawn_refusals: 0,
     };
 
     // Initial worker attempt or benchmark-only in-process presenter.

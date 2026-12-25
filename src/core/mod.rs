@@ -205,6 +205,23 @@ pub struct InFlight {
     pub generation: u64,
 }
 
+/// In-progress restoration of a restarted worker. `watermark` is the highest
+/// sequence allocated before the restoration `Hello` snapshot was captured;
+/// only those pending callbacks are satisfied by the restored frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Restoration {
+    pub seq: u64,
+    pub watermark: u64,
+}
+
+/// A commit accepted while restoration was in flight, after the `Hello`
+/// snapshot was sent. It is presented once the restored frame completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingPresent {
+    pub seq: u64,
+    pub layer: Layer,
+}
+
 /// Deterministic, single-writer session core.
 #[derive(Debug)]
 pub struct SessionCore {
@@ -213,7 +230,10 @@ pub struct SessionCore {
     pub scene: BTreeMap<SurfaceKey, Layer>,
     in_flight: BTreeMap<u64, InFlight>,
     uncompleted: BTreeSet<u64>,
-    restore_seq: Option<u64>,
+    pending_removes: BTreeSet<u64>,
+    restore: Option<Restoration>,
+    restore_commits: Vec<PendingPresent>,
+    restore_removes: Vec<SurfaceKey>,
     next_seq: u64,
     pub accepted_total: u64,
     pub active: BTreeSet<ConnectionId>,
@@ -234,7 +254,10 @@ impl SessionCore {
             scene: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             uncompleted: BTreeSet::new(),
-            restore_seq: None,
+            pending_removes: BTreeSet::new(),
+            restore: None,
+            restore_commits: Vec::new(),
+            restore_removes: Vec::new(),
             next_seq: 1,
             accepted_total: 0,
             active: BTreeSet::new(),
@@ -263,19 +286,38 @@ impl SessionCore {
     }
 
     pub fn restore_in_progress(&self) -> bool {
-        self.restore_seq.is_some()
+        self.restore.is_some()
     }
 
-    /// Snapshots still referenced by the scene or by an in-flight use.
+    /// Highest sequence covered by the in-progress restoration `Hello`, if any.
+    pub fn restore_watermark(&self) -> Option<u64> {
+        self.restore.map(|r| r.watermark)
+    }
+
+    pub fn pending_removes(&self) -> usize {
+        self.pending_removes.len()
+    }
+
+    pub fn pending_restore_commits(&self) -> usize {
+        self.restore_commits.len()
+    }
+
+    /// Snapshots still referenced by the scene, an in-flight use or an
+    /// intervening commit waiting to be presented after restoration.
     pub fn live_snapshots(&self) -> BTreeSet<SnapshotId> {
         let mut live: BTreeSet<SnapshotId> = self.scene.values().map(|l| l.snapshot).collect();
         live.extend(self.in_flight.values().map(|u| u.snapshot));
+        live.extend(self.restore_commits.iter().map(|p| p.layer.snapshot));
         live
     }
 
     fn snapshot_referenced(&self, snapshot: SnapshotId) -> bool {
         self.scene.values().any(|l| l.snapshot == snapshot)
             || self.in_flight.values().any(|u| u.snapshot == snapshot)
+            || self
+                .restore_commits
+                .iter()
+                .any(|p| p.layer.snapshot == snapshot)
     }
 
     /// Deterministic, bounded backoff for replacement workers.
@@ -307,7 +349,10 @@ impl SessionCore {
                 if !self.scene.contains_key(&layer.surface) && self.scene.len() >= MAX_LAYERS {
                     return Err(StateError::LayerLimit);
                 }
-                if self.phase == WorkerPhase::Running && self.in_flight.len() >= MAX_IN_FLIGHT {
+                let restoring = self.restore.is_some();
+                if (self.phase == WorkerPhase::Running || restoring)
+                    && self.in_flight.len() + self.restore_commits.len() >= MAX_IN_FLIGHT
+                {
                     return Err(StateError::InFlightFull);
                 }
                 if self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
@@ -328,6 +373,12 @@ impl SessionCore {
                         },
                     );
                     effects.push(Effect::SendPresent { seq, layer });
+                } else if restoring {
+                    // The restoration Hello already captured an earlier scene
+                    // and watermark. This commit is not in that frame; keep it
+                    // queued and present it only after restoration completes.
+                    self.restore_commits.push(PendingPresent { seq, layer });
+                    self.restore_removes.retain(|s| *s != layer.surface);
                 }
                 if let Some(old) = old {
                     if old.snapshot != layer.snapshot && !self.snapshot_referenced(old.snapshot) {
@@ -337,14 +388,13 @@ impl SessionCore {
             }
             Event::RemoveSurface { surface } => {
                 if let Some(old) = self.scene.remove(&surface) {
-                    let seq = if self.phase == WorkerPhase::Running {
+                    if self.phase == WorkerPhase::Running {
                         let seq = self.alloc_seq()?;
+                        self.pending_removes.insert(seq);
                         effects.push(Effect::SendRemove { seq, surface });
-                        seq
-                    } else {
-                        0
-                    };
-                    let _ = seq;
+                    } else if self.restore.is_some() && !self.restore_removes.contains(&surface) {
+                        self.restore_removes.push(surface);
+                    }
                     if !self.snapshot_referenced(old.snapshot) {
                         effects.push(Effect::ReleaseSnapshot(old.snapshot));
                     }
@@ -356,14 +406,30 @@ impl SessionCore {
                     return Ok(effects);
                 }
                 if matches!(self.phase, WorkerPhase::Starting | WorkerPhase::Recovering) {
+                    // A fresh Hello supersedes any earlier restoration capture;
+                    // queued intervening commits are now part of the scene.
+                    let superseded: BTreeSet<SnapshotId> = self
+                        .restore_commits
+                        .iter()
+                        .map(|p| p.layer.snapshot)
+                        .collect();
+                    self.restore_commits.clear();
+                    self.restore_removes.clear();
+                    self.pending_removes.clear();
+                    let watermark = self.next_seq.saturating_sub(1);
                     let seq = self.alloc_seq()?;
-                    self.restore_seq = Some(seq);
+                    self.restore = Some(Restoration { seq, watermark });
                     self.phase = WorkerPhase::Recovering;
                     effects.push(Effect::SendHello {
                         epoch,
                         seq,
                         layers: self.scene.values().copied().collect(),
                     });
+                    for snapshot in superseded {
+                        if !self.snapshot_referenced(snapshot) {
+                            effects.push(Effect::ReleaseSnapshot(snapshot));
+                        }
+                    }
                 }
             }
             Event::WorkerPresented { epoch, seq } => {
@@ -371,15 +437,48 @@ impl SessionCore {
                     self.stale_rejected += 1;
                     return Ok(effects);
                 }
-                if self.restore_seq == Some(seq) && self.phase == WorkerPhase::Recovering {
-                    self.restore_seq = None;
+                let active_restore = self
+                    .restore
+                    .filter(|r| r.seq == seq && self.phase == WorkerPhase::Recovering);
+                if let Some(restoration) = active_restore {
+                    self.restore = None;
                     self.phase = WorkerPhase::Running;
                     self.consecutive_failures = 0;
                     self.presented_seq = seq;
-                    let pending: Vec<u64> = self.uncompleted.iter().copied().collect();
-                    self.uncompleted.clear();
-                    for pending_seq in pending {
+                    // Only commits covered by the restoration Hello's watermark
+                    // are satisfied by the restored frame.
+                    let covered: Vec<u64> = self
+                        .uncompleted
+                        .range(..=restoration.watermark)
+                        .copied()
+                        .collect();
+                    for pending_seq in covered {
+                        self.uncompleted.remove(&pending_seq);
                         effects.push(Effect::CompleteCallbacks { seq: pending_seq });
+                    }
+                    // Intervening commits are presented after the restored
+                    // frame, keeping their callbacks pending until then.
+                    let pending = std::mem::take(&mut self.restore_commits);
+                    for PendingPresent { seq: pseq, layer } in pending {
+                        self.in_flight.insert(
+                            pseq,
+                            InFlight {
+                                snapshot: layer.snapshot,
+                                surface: layer.surface,
+                                generation: layer.generation,
+                            },
+                        );
+                        effects.push(Effect::SendPresent { seq: pseq, layer });
+                    }
+                    // Removals observed during restoration are reconciled
+                    // against the current scene after pending presents.
+                    let removes = std::mem::take(&mut self.restore_removes);
+                    for surface in removes {
+                        if !self.scene.contains_key(&surface) {
+                            let rseq = self.alloc_seq()?;
+                            self.pending_removes.insert(rseq);
+                            effects.push(Effect::SendRemove { seq: rseq, surface });
+                        }
                     }
                 } else if let Some(use_) = self.in_flight.remove(&seq) {
                     self.uncompleted.remove(&seq);
@@ -388,6 +487,8 @@ impl SessionCore {
                     if !self.snapshot_referenced(use_.snapshot) {
                         effects.push(Effect::ReleaseSnapshot(use_.snapshot));
                     }
+                } else if self.pending_removes.remove(&seq) {
+                    // Removal acknowledgement; no callback is associated with it.
                 } else {
                     // Duplicate, unknown or out-of-order completion: idempotent.
                     self.duplicates_ignored += 1;
@@ -399,15 +500,22 @@ impl SessionCore {
                     return Ok(effects);
                 }
                 self.last_failure = Some(reason);
-                self.restore_seq = None;
+                self.restore = None;
                 let old_in_flight: Vec<InFlight> = self.in_flight.values().copied().collect();
+                let old_pending: Vec<PendingPresent> = std::mem::take(&mut self.restore_commits);
+                self.restore_removes.clear();
+                self.pending_removes.clear();
                 self.in_flight.clear();
                 // Scene snapshots stay alive for restoration; retired uses are
                 // released once nothing else references them.
                 let mut releasable = BTreeSet::new();
-                for use_ in old_in_flight {
-                    if !self.snapshot_referenced(use_.snapshot) {
-                        releasable.insert(use_.snapshot);
+                for snapshot in old_in_flight
+                    .iter()
+                    .map(|u| u.snapshot)
+                    .chain(old_pending.iter().map(|p| p.layer.snapshot))
+                {
+                    if !self.snapshot_referenced(snapshot) {
+                        releasable.insert(snapshot);
                     }
                 }
                 let new_epoch = match self.epoch.0.checked_add(1) {
@@ -619,6 +727,187 @@ mod tests {
         let effects = ready_and_restore(&mut core);
         assert!(effects.contains(&Effect::CompleteCallbacks { seq }));
         assert_eq!(core.phase, WorkerPhase::Running);
+    }
+
+    #[test]
+    fn commit_during_restore_is_presented_only_after_watermark_callbacks() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        let epoch = core.epoch;
+        // Frame A commits while the first worker is starting; the Hello captures
+        // A and its callback at watermark = seq(A).
+        let effects = core
+            .reduce(Event::Commit {
+                layer: layer(1, 10, 1),
+            })
+            .unwrap();
+        let seq_a = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Committed { seq } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        let effects = core.reduce(Event::WorkerReady { epoch }).unwrap();
+        let hello_seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendHello { seq, layers, .. } => {
+                    assert_eq!(layers, &vec![layer(1, 10, 1)]);
+                    Some(*seq)
+                }
+                _ => None,
+            })
+            .expect("hello");
+        assert_eq!(core.restore_watermark(), Some(seq_a));
+
+        // Frame B arrives after the Hello was sent, while restoration is in flight.
+        let effects = core
+            .reduce(Event::Commit {
+                layer: layer(1, 11, 2),
+            })
+            .unwrap();
+        let seq_b = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Committed { seq } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SendPresent { .. })),
+            "intervening commit must wait for restoration"
+        );
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::CompleteCallbacks { .. })));
+        assert_eq!(core.pending_restore_commits(), 1);
+
+        // The restored frame (A) satisfies only the watermark callback. B is
+        // queued for presentation and its callback stays pending.
+        let effects = core
+            .reduce(Event::WorkerPresented {
+                epoch,
+                seq: hello_seq,
+            })
+            .unwrap();
+        assert!(effects.contains(&Effect::CompleteCallbacks { seq: seq_a }));
+        assert!(!effects.contains(&Effect::CompleteCallbacks { seq: seq_b }));
+        assert!(effects.contains(&Effect::SendPresent {
+            seq: seq_b,
+            layer: layer(1, 11, 2),
+        }));
+        assert_eq!(core.phase, WorkerPhase::Running);
+        assert_eq!(core.in_flight_len(), 1);
+        assert_eq!(core.pending_callbacks(), 1);
+
+        // B completes once its own presentation is reported, not before.
+        let effects = core
+            .reduce(Event::WorkerPresented { epoch, seq: seq_b })
+            .unwrap();
+        assert_eq!(effects, vec![Effect::CompleteCallbacks { seq: seq_b }]);
+        assert_eq!(core.in_flight_len(), 0);
+        assert_eq!(core.pending_callbacks(), 0);
+    }
+
+    #[test]
+    fn remove_during_restore_is_reconciled_after_restore() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        let epoch = core.epoch;
+        let surface = SurfaceKey {
+            connection: conn(1),
+            surface: 1,
+        };
+        core.reduce(Event::Commit {
+            layer: layer(1, 10, 1),
+        })
+        .unwrap();
+        let effects = core.reduce(Event::WorkerReady { epoch }).unwrap();
+        let hello_seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendHello { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("hello");
+
+        // Surface disappears while the Hello restore is in flight.
+        let effects = core.reduce(Event::RemoveSurface { surface }).unwrap();
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SendRemove { .. })),
+            "remove waits for restoration"
+        );
+
+        // Restore completion reconciles the removal against the current scene.
+        let effects = core
+            .reduce(Event::WorkerPresented {
+                epoch,
+                seq: hello_seq,
+            })
+            .unwrap();
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::CompleteCallbacks { .. })));
+        let remove_seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendRemove { seq, surface: s } => {
+                    assert_eq!(*s, surface);
+                    Some(*seq)
+                }
+                _ => None,
+            })
+            .expect("send remove");
+        assert_eq!(core.pending_removes(), 1);
+
+        let effects = core
+            .reduce(Event::WorkerPresented {
+                epoch,
+                seq: remove_seq,
+            })
+            .unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(
+            core.duplicates_ignored, 0,
+            "removal acknowledgement is not a duplicate"
+        );
+        assert_eq!(core.pending_removes(), 0);
+    }
+
+    #[test]
+    fn fresh_hello_supersedes_queued_restore_commits() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        let epoch = core.epoch;
+        core.reduce(Event::Commit {
+            layer: layer(1, 10, 1),
+        })
+        .unwrap();
+        core.reduce(Event::WorkerReady { epoch }).unwrap();
+        let effects = core
+            .reduce(Event::Commit {
+                layer: layer(1, 11, 2),
+            })
+            .unwrap();
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReleaseSnapshot(SnapshotId(10)))));
+        // A second Ready supersedes the earlier capture with the current scene.
+        let effects = core.reduce(Event::WorkerReady { epoch }).unwrap();
+        let hello_layers = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendHello { layers, .. } => Some(layers.clone()),
+                _ => None,
+            })
+            .expect("hello");
+        assert_eq!(hello_layers, vec![layer(1, 11, 2)]);
+        assert_eq!(core.pending_restore_commits(), 0);
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReleaseSnapshot(SnapshotId(11)))));
     }
 
     #[test]
@@ -907,7 +1196,7 @@ mod tests {
                     "callback model mismatch: seed={seed} step={step}"
                 );
                 if core.phase == WorkerPhase::Running {
-                    assert!(core.restore_seq.is_none());
+                    assert!(!core.restore_in_progress());
                 }
                 if core.phase == WorkerPhase::Degraded {
                     assert_eq!(core.consecutive_failures, MAX_RESTART_ATTEMPTS + 1);

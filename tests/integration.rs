@@ -1,9 +1,10 @@
 mod common;
 
 use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use common::{expected_output, FixtureClient, SessionProc};
+use common::{expected_empty_output, expected_output, FixtureClient, SessionProc};
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
@@ -409,5 +410,265 @@ fn mapped_snapshot_transport_recovers_after_worker_kill() {
     assert_eq!(st["accepted_connections"], "1");
     assert_eq!(st["active_connection_ids"], ids);
     assert_eq!(st["snapshots"], "1");
+    sess.quit();
+}
+
+/// A failed output rotation must never let `spawn_worker` proceed with the
+/// previous epoch's output resource. One-shot failure at each establishment
+/// stage is refused for that epoch and recovered on the next rotation.
+#[test]
+fn output_rotation_failure_blocks_worker_spawn_until_output_is_established() {
+    for stage in ["create", "invalidate", "publish"] {
+        let mut sess = SessionProc::launch_with_output_fault(1500, 2000, stage);
+        sess.wait_epoch_running(1, T);
+        let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+        client.commit_frame(1, T).expect("frame A");
+        sess.wait_output(1, 1, T);
+        let ids = sess.status()["active_connection_ids"].clone();
+
+        let epoch0 = sess.epoch();
+        let pid0 = sess.worker_pid();
+        sess.kill_worker(Signal::KILL);
+
+        // Epoch epoch0+1 fails rotation and must be refused; the following
+        // epoch establishes a fresh output file and spawns a worker.
+        let st = sess.wait_epoch_running(epoch0 + 2, T);
+        assert_eq!(
+            st["output_epoch"],
+            (epoch0 + 2).to_string(),
+            "stage {stage}"
+        );
+        assert_eq!(st["output_failures"], "1", "stage {stage}");
+        assert_eq!(st["spawn_refusals"], "1", "stage {stage}");
+        assert_eq!(st["workers_spawned"], "2", "stage {stage}");
+        assert_eq!(st["accepted_connections"], "1", "stage {stage}");
+        assert_eq!(st["active_connection_ids"], ids, "stage {stage}");
+        assert_ne!(sess.worker_pid(), pid0);
+
+        // Restored scene is still A, published by the replacement worker.
+        let (hdr, pixels) = sess.wait_output(epoch0 + 2, 1, T);
+        assert_eq!(hdr.epoch, epoch0 + 2, "stage {stage}");
+        assert_eq!(hdr.pid, sess.worker_pid(), "stage {stage}");
+        assert_eq!(pixels, expected_output(1), "stage {stage}");
+        let link = fs::read_link(&sess.output_path).expect("read published output link");
+        assert_eq!(
+            link,
+            PathBuf::from(format!("headless-0.epoch-{}.frame", epoch0 + 2)),
+            "stage {stage}"
+        );
+
+        // Same connection continues on the established generation.
+        client.commit_frame(2, T).expect("frame B");
+        sess.wait_output(epoch0 + 2, 2, T);
+        let st = sess.status();
+        assert_eq!(st["duplicates_ignored"], "0", "stage {stage}");
+        assert_eq!(st["in_flight"], "0", "stage {stage}");
+        assert_eq!(st["pending_callbacks"], "0", "stage {stage}");
+        sess.quit();
+    }
+}
+
+/// Persistent rotation failure degrades the session instead of spawning a
+/// worker on a stale output generation. The last published frame stays the
+/// last established one and the authority remains responsive.
+#[test]
+fn persistent_output_rotation_failure_degrades_without_spawning_on_stale_output() {
+    let mut sess = SessionProc::launch_with_output_fault(1500, 1000, "publish:always");
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame A");
+    let (hdr_a, _) = sess.wait_output(1, 1, T);
+    let worker1 = hdr_a.pid;
+    assert_eq!(worker1, sess.worker_pid());
+
+    sess.kill_worker(Signal::KILL);
+    let st = sess.wait_status(
+        |s| s.get("phase").map(|p| p == "degraded").unwrap_or(false),
+        T,
+        "degraded after persistent output rotation failure",
+    );
+    assert_eq!(st["workers_spawned"], "1");
+    assert_eq!(st["worker_pid"], "0");
+    assert_eq!(st["output_epoch"], "0");
+    assert!(st["output_failures"].parse::<u64>().unwrap() >= 1);
+    assert!(st["spawn_refusals"].parse::<u64>().unwrap() >= 1);
+    assert_eq!(st["restarts"], "4");
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connections"], "1");
+
+    // The published output still resolves to the last established generation.
+    let link = fs::read_link(&sess.output_path).expect("published output link");
+    assert_eq!(link, PathBuf::from("headless-0.epoch-1.frame"));
+    let (hdr, pixels) = sess.read_output().expect("published output readable");
+    assert_eq!(hdr.epoch, 1);
+    assert_eq!(hdr.pid, worker1);
+    assert_eq!(pixels, expected_output(1));
+
+    // No worker was ever spawned on the stale generation.
+    std::thread::sleep(Duration::from_millis(100));
+    let st2 = sess.status();
+    assert_eq!(st2["workers_spawned"], "1");
+    assert_eq!(st2["phase"], "degraded");
+    assert_eq!(st2["active_connections"], "1");
+    assert_eq!(st2["pending_callbacks"], "0");
+    assert_eq!(st2["in_flight"], "0");
+    sess.quit();
+}
+
+/// A commit accepted after the restoration Hello snapshot must not have its
+/// callback completed by the restored frame, and must still be presented.
+#[test]
+fn commit_during_scene_restoration_is_presented_after_restore() {
+    let mut sess = SessionProc::launch(1500, 2000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame A");
+    sess.wait_output(1, 1, T);
+    let ids = sess.status()["active_connection_ids"].clone();
+
+    let epoch0 = sess.epoch();
+    // The replacement worker pauses after importing/rendering the restoration
+    // Hello and before reporting the restored frame complete.
+    sess.arm_fault("restore_pause");
+    sess.kill_worker(Signal::KILL);
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists());
+    let st = sess.wait_status(
+        |s| s.get("restoring") == Some(&"1".to_string()),
+        T,
+        "restoration in progress",
+    );
+    assert_eq!(st["phase"], "recovering");
+    assert_eq!(st["epoch"], (epoch0 + 1).to_string());
+    assert!(st["restore_watermark"].parse::<u64>().unwrap() >= 1);
+
+    // Commit frame B after the Hello was sent, while restoration is pending.
+    let commits_before = sess.val_u64("commits");
+    let seq_b = client
+        .begin_frame(2)
+        .expect("commit frame B during restore");
+    sess.wait_status(
+        |s| s["commits"].parse::<u64>().unwrap_or(0) == commits_before + 1,
+        T,
+        "commit accepted during restoration",
+    );
+    client
+        .wait_released(seq_b + 1, T)
+        .expect("buffer release B");
+    client
+        .overwrite_backing_without_commit(66)
+        .expect("overwrite released backing");
+    assert_eq!(
+        client.callback_count(seq_b),
+        0,
+        "callback must not complete before B is presented"
+    );
+    let st = sess.status();
+    assert_eq!(st["pending_callbacks"], "1");
+    assert_eq!(st["pending_restore_commits"], "1");
+    assert_eq!(st["in_flight"], "0");
+    assert_eq!(st["snapshots"], "1");
+
+    // While the worker is paused after rendering the restored scene, the new
+    // generation shows restored frame A, never the intervening frame B.
+    let (hdr, pixels) = sess.read_output().expect("restored frame rendered");
+    assert_eq!(hdr.epoch, epoch0 + 1);
+    assert_eq!(hdr.pid, sess.worker_pid());
+    assert_eq!(pixels, expected_output(1));
+    let link = fs::read_link(&sess.output_path).expect("published output link");
+    assert_eq!(
+        link,
+        PathBuf::from(format!("headless-0.epoch-{}.frame", epoch0 + 1))
+    );
+
+    release_from_marker(&marker);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output(epoch0 + 1, 2, T);
+    client
+        .wait_callback(seq_b, T)
+        .expect("callback for B after presentation");
+    client.pump(Duration::from_millis(50)).expect("pump");
+    assert_eq!(client.callback_count(seq_b), 1);
+    let st = sess.status();
+    assert_eq!(st["pending_callbacks"], "0");
+    assert_eq!(st["pending_restore_commits"], "0");
+    assert_eq!(st["in_flight"], "0");
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["duplicates_ignored"], "0");
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connection_ids"], ids);
+
+    // Same connection continues with frame C.
+    client.commit_frame(3, T).expect("frame C");
+    sess.wait_output(epoch0 + 1, 3, T);
+    sess.quit();
+}
+
+/// A surface removed while restoration is in flight is reconciled after the
+/// restored frame completes: the worker is told to remove the layer.
+#[test]
+fn surface_destroy_during_restore_is_reconciled() {
+    let mut sess = SessionProc::launch(1500, 2000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame A");
+    sess.wait_output(1, 1, T);
+    let ids = sess.status()["active_connection_ids"].clone();
+
+    let epoch0 = sess.epoch();
+    sess.arm_fault("restore_pause");
+    sess.kill_worker(Signal::KILL);
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists());
+    sess.wait_status(
+        |s| s.get("restoring") == Some(&"1".to_string()),
+        T,
+        "restoration in progress",
+    );
+
+    // Destroy the surface while the worker holds an uncompleted restoration
+    // of it. Authority state retires the snapshot immediately.
+    client
+        .destroy_surface()
+        .expect("destroy surface during restore");
+    sess.wait_status(
+        |s| s["snapshots"] == "0" && s["active_connections"] == "1",
+        T,
+        "snapshot released after destroy during restore",
+    );
+
+    release_from_marker(&marker);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    // Restoration completes, then the reconciled removal clears the layer.
+    sess.wait_output_raw(
+        epoch0 + 1,
+        &expected_empty_output(),
+        T,
+        "empty scene after destroy during restore",
+    );
+    sess.wait_status(
+        |s| s["pending_removes"] == "0",
+        T,
+        "removal reconciled and acknowledged",
+    );
+    let st = sess.status();
+    assert_eq!(st["snapshots"], "0");
+    assert_eq!(st["pending_callbacks"], "0");
+    assert_eq!(st["in_flight"], "0");
+    assert_eq!(st["duplicates_ignored"], "0");
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connection_ids"], ids);
+
+    // A recreated surface over the same connection presents normally.
+    client.create_role_surface().expect("recreate surface");
+    client
+        .commit_frame(2, T)
+        .expect("frame B on recreated surface");
+    sess.wait_output(epoch0 + 1, 2, T);
+    let st = sess.status();
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["pending_callbacks"], "0");
+    assert_eq!(st["in_flight"], "0");
+    assert_eq!(st["active_connection_ids"], ids);
     sess.quit();
 }

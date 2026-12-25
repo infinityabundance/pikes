@@ -23,6 +23,7 @@ pub const FAULT_BEFORE_READY_PAUSE: &str = "before_ready_pause";
 pub const FAULT_RECV_PAUSE: &str = "recv_pause";
 pub const FAULT_AFTER_IMPORT_PAUSE: &str = "after_import_pause";
 pub const FAULT_BEFORE_COMPLETION_PAUSE: &str = "before_completion_pause";
+pub const FAULT_RESTORE_PAUSE: &str = "restore_pause";
 pub const FAULT_AFTER_COMPLETION_PAUSE: &str = "after_completion_pause";
 pub const FAULT_DUPLICATE_COMPLETION: &str = "before_completion_duplicate";
 pub const FAULT_STALE_EPOCH: &str = "before_completion_stale_epoch";
@@ -35,6 +36,7 @@ pub const FAULT_NAMES: &[&str] = &[
     FAULT_RECV_PAUSE,
     FAULT_AFTER_IMPORT_PAUSE,
     FAULT_BEFORE_COMPLETION_PAUSE,
+    FAULT_RESTORE_PAUSE,
     FAULT_AFTER_COMPLETION_PAUSE,
     FAULT_DUPLICATE_COMPLETION,
     FAULT_STALE_EPOCH,
@@ -60,6 +62,7 @@ enum FaultPoint {
     Recv,
     AfterImport,
     BeforeCompletion,
+    RestoreCompletion,
     AfterCompletion,
 }
 
@@ -96,6 +99,7 @@ impl FaultState {
             | FAULT_STALE_EPOCH
             | FAULT_STALE_SEQ
             | FAULT_STALE_EXIT => FaultPoint::BeforeCompletion,
+            FAULT_RESTORE_PAUSE => FaultPoint::RestoreCompletion,
             FAULT_AFTER_COMPLETION_PAUSE => FaultPoint::AfterCompletion,
             _ => return None,
         };
@@ -367,6 +371,7 @@ impl Worker {
         }
         self.layers = next;
         self.render()?;
+        self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
         self.send_completion(seq)?;
         Ok(())
     }

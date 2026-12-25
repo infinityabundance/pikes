@@ -3,11 +3,13 @@ use std::process::ExitCode;
 
 use pikes::backend::worker::{run_worker, WorkerOptions};
 use pikes::ctl;
-use pikes::session::{run_session, SessionConfig, SnapshotTransport};
+use pikes::session::{
+    run_session, OutputFault, OutputFaultStage, SessionConfig, SnapshotTransport,
+};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped] [--worker-fault NAME] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped] [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped] [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -71,6 +73,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut snapshot_budget_bytes: Option<u64> = None;
     let mut snapshot_transport = SnapshotTransport::Copy;
     let mut in_process_presenter = false;
+    let mut output_fault: Option<OutputFault> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -104,6 +107,13 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                     }
             }
             "--worker-fault" => worker_fault = Some(take_value(args, &mut i, "--worker-fault")?),
+            "--fault-output-rotate" => {
+                output_fault = Some(parse_output_fault(&take_value(
+                    args,
+                    &mut i,
+                    "--fault-output-rotate",
+                )?)?)
+            }
             "--bench-in-process-presenter" => in_process_presenter = true,
             other => return Err(format!("unknown session argument: {other}")),
         }
@@ -120,7 +130,32 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     config.snapshot_transport = snapshot_transport;
     config.in_process_presenter = in_process_presenter;
     config.worker_fault = worker_fault;
+    config.output_fault = output_fault;
     run_session(config)
+}
+
+fn parse_output_fault(spec: &str) -> Result<OutputFault, String> {
+    let mut parts = spec.splitn(2, ':');
+    let stage = match parts.next() {
+        Some("create") => OutputFaultStage::Create,
+        Some("invalidate") => OutputFaultStage::Invalidate,
+        Some("publish") => OutputFaultStage::Publish,
+        _ => return Err(format!("unknown output fault stage: {spec}")),
+    };
+    let remaining = match parts.next() {
+        None => 1,
+        Some("always") => 0,
+        Some(raw) => {
+            let count: u32 = raw
+                .parse()
+                .map_err(|_| format!("invalid output fault count: {raw}"))?;
+            if count == 0 {
+                return Err("output fault count must be positive (use 'always')".to_string());
+            }
+            count
+        }
+    };
+    Ok(OutputFault { stage, remaining })
 }
 
 fn run_worker_command(args: &[String]) -> Result<(), String> {
