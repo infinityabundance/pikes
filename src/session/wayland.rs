@@ -35,6 +35,7 @@ use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 use super::{PikesClientData, SessionState, XdgSurfaceRecord};
 use crate::core::input::{InputDelta, InputRect, InputResult, InputState, Modifiers};
 use crate::core::journal::{JournalEvent, SeatEventKind};
+use crate::core::wm::match_keybinding;
 use crate::core::{ConnectionId, Layer, SurfaceKey};
 
 /// Advertised `wl_seat` version. Version 5 covers `wl_seat.name` (v2),
@@ -664,6 +665,11 @@ impl SessionState {
     fn keys_array(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.input.keys_down().len() * 4);
         for key in self.input.keys_down() {
+            // WM-consumed shortcut keys never leak to clients, including via
+            // the physical keys-down array carried by wl_keyboard.enter.
+            if self.config.wm_enabled && self.wm.consumed_keys().contains(key) {
+                continue;
+            }
             bytes.extend_from_slice(&key.to_ne_bytes());
         }
         bytes
@@ -893,6 +899,11 @@ impl SessionState {
             .retain(|record| record.connection != connection);
         self.pointers
             .retain(|record| record.connection != connection);
+        if self.config.wm_enabled {
+            // WM mode reconciles visible geometry/focus per removed surface in
+            // remove_surface_key; hidden windows are not in the interactive set.
+            return;
+        }
         let keys: Vec<SurfaceKey> = self
             .input
             .toplevel_surfaces()
@@ -911,6 +922,41 @@ impl SessionState {
         keycode: u32,
         pressed: bool,
     ) -> Result<InputResult, String> {
+        if self.config.wm_enabled {
+            let result = if pressed {
+                self.input.press_key(keycode)
+            } else {
+                self.input.release_key(keycode)
+            }
+            .map_err(|err| err.to_string())?;
+            if !matches!(result, InputResult::Applied | InputResult::NoFocus) {
+                return Ok(result);
+            }
+            self.bump_state_generation();
+            if pressed {
+                if let Some(command) = match_keybinding(keycode, self.input.modifiers().depressed) {
+                    self.wm.consume_key(keycode);
+                    self.wm_handle_command(command);
+                    return Ok(InputResult::Consumed);
+                }
+            } else if self.wm.release_consumed(keycode) {
+                return Ok(InputResult::Consumed);
+            }
+            if let Some(focus) = self.input.keyboard_focus() {
+                let time = self.now_ms();
+                let targets = self.keyboard_targets(focus.connection);
+                for keyboard in targets {
+                    let serial = self.input.next_serial();
+                    let state = if pressed {
+                        wl_keyboard::KeyState::Pressed
+                    } else {
+                        wl_keyboard::KeyState::Released
+                    };
+                    keyboard.key(serial, time, keycode, state);
+                }
+            }
+            return Ok(result);
+        }
         let result = if pressed {
             self.input.press_key(keycode)
         } else {
@@ -1163,6 +1209,8 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                         initial_configure_sent: false,
                         serial: 0,
                         acked_serial: None,
+                        configured_size: None,
+                        configured_active: false,
                     },
                 );
             }
@@ -1215,7 +1263,7 @@ impl Dispatch<XdgToplevel, XdgToplevelData, SessionState> for SessionState {
         ) {
             state.xdg_records.remove(&data.wl_surface.id());
             if let Some(key) = state.surface_keys.get(&data.wl_surface.id()).copied() {
-                state.input_remove_toplevel(key);
+                state.on_xdg_toplevel_destroy(key);
             }
         }
     }

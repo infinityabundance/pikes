@@ -287,7 +287,7 @@ fn journal_ring_bounds_redaction_and_snapshot_shape() {
     }
     for record in view.of_kind("input_injection") {
         assert!(record.a >= 1 && record.a <= 5, "closed command kind code");
-        assert!(record.b >= 1 && record.b <= 6, "closed outcome code");
+        assert!(record.b >= 1 && record.b <= 7, "closed outcome code");
         assert_eq!((record.c, record.d), (0, 0));
     }
     for record in view.of_kind("seat_lifecycle") {

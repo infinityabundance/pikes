@@ -70,6 +70,125 @@ pub fn expected_output(frame: u32) -> Vec<u8> {
     out
 }
 
+/// Deterministic solid XRGB8888 pixel buffer in little-endian B,G,R,A bytes.
+pub fn solid_pixels(color: [u8; 4], width: u32, height: u32) -> Vec<u8> {
+    let pixel = [color[0], color[1], color[2], 0xFF];
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for _ in 0..(width as usize) * (height as usize) {
+        out.extend_from_slice(&pixel);
+    }
+    out
+}
+
+/// One solid layer for the independent tiled-scene oracle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolidLayer {
+    pub x: i32,
+    pub y: i32,
+    pub tile_w: u32,
+    pub tile_h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub color: [u8; 4],
+}
+
+/// Independent prediction of a solid-color tiled scene. Each layer is drawn in
+/// order clipped to the output and to its destination tile rect; the effective
+/// drawn size is `min(source, tile)` at the tile origin, matching the software
+/// composer and GL worker contract.
+pub fn expected_solid_scene(layers: &[SolidLayer]) -> Vec<u8> {
+    let mut out = expected_empty_output();
+    for layer in layers {
+        let w = layer.tile_w.min(layer.src_w) as i32;
+        let h = layer.tile_h.min(layer.src_h) as i32;
+        for oy in layer.y..layer.y.saturating_add(h) {
+            if oy < 0 || oy >= OUTPUT_HEIGHT as i32 {
+                continue;
+            }
+            for ox in layer.x..layer.x.saturating_add(w) {
+                if ox < 0 || ox >= OUTPUT_WIDTH as i32 {
+                    continue;
+                }
+                let i = ((oy as usize) * OUTPUT_WIDTH as usize + ox as usize) * 4;
+                out[i] = layer.color[0];
+                out[i + 1] = layer.color[1];
+                out[i + 2] = layer.color[2];
+                out[i + 3] = 0xFF;
+            }
+        }
+    }
+    out
+}
+
+/// Parsed `wm_layout` status entry (see docs/contracts.md §21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WmLayoutEntry {
+    pub connection: u64,
+    pub surface: u64,
+    pub workspace: usize,
+    pub x: i32,
+    pub y: i32,
+    pub tile_w: u32,
+    pub tile_h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub configured_w: u32,
+    pub configured_h: u32,
+    pub configured_active: bool,
+    pub focused: bool,
+    pub visible: bool,
+}
+
+impl WmLayoutEntry {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.connection, self.surface)
+    }
+}
+
+pub fn parse_wm_layout(status: &BTreeMap<String, String>) -> Result<Vec<WmLayoutEntry>, String> {
+    let raw = status
+        .get("wm_layout")
+        .ok_or_else(|| "missing wm_layout status".to_string())?;
+    if raw == "-" || raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in raw.split(';') {
+        let fields: Vec<&str> = entry.split(':').collect();
+        if fields.len() != 14 {
+            return Err(format!("malformed wm_layout entry {entry:?}"));
+        }
+        let parse_u = |idx: usize| -> Result<u64, String> {
+            fields[idx]
+                .parse::<u64>()
+                .map_err(|_| format!("bad wm_layout field {idx} in {entry:?}"))
+        };
+        let parse_i = |idx: usize| -> Result<i32, String> {
+            fields[idx]
+                .parse::<i32>()
+                .map_err(|_| format!("bad wm_layout field {idx} in {entry:?}"))
+        };
+        let flag = |idx: usize| -> Result<bool, String> { Ok(parse_u(idx)? != 0) };
+        out.push(WmLayoutEntry {
+            connection: parse_u(0)?,
+            surface: parse_u(1)?,
+            workspace: parse_u(2)? as usize,
+            x: parse_i(3)?,
+            y: parse_i(4)?,
+            tile_w: parse_u(5)? as u32,
+            tile_h: parse_u(6)? as u32,
+            src_w: parse_u(7)? as u32,
+            src_h: parse_u(8)? as u32,
+            configured_w: parse_u(9)? as u32,
+            configured_h: parse_u(10)? as u32,
+            configured_active: flag(11)?,
+            focused: flag(12)?,
+            visible: flag(13)?,
+        });
+    }
+    Ok(out)
+}
+
 /// wl_shm pool/buffer geometry supplied by hostile-input tests.
 #[derive(Clone, Copy, Debug)]
 pub struct BufferSpec {
@@ -128,6 +247,7 @@ struct LaunchSpec<'a> {
     in_process_presenter: bool,
     output_fault: Option<&'a str>,
     presenter: Option<&'a str>,
+    wm: bool,
 }
 
 impl<'a> LaunchSpec<'a> {
@@ -141,6 +261,7 @@ impl<'a> LaunchSpec<'a> {
             in_process_presenter: false,
             output_fault: None,
             presenter: None,
+            wm: false,
         }
     }
 }
@@ -158,6 +279,21 @@ impl SessionProc {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
         spec.worker_fault = worker_fault;
         spec.presenter = Some("accelerated");
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with the M1.2 authority-owned minimal tiling/focus/workspace WM.
+    pub fn launch_wm(stall_ms: u64, retire_ms: u64, worker_fault: Option<&str>) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.worker_fault = worker_fault;
+        spec.wm = true;
+        Self::launch_internal(spec)
+    }
+
+    pub fn launch_wm_with_transport(transport: &str) -> Self {
+        let mut spec = LaunchSpec::new(1000, 3000);
+        spec.snapshot_transport = Some(transport);
+        spec.wm = true;
         Self::launch_internal(spec)
     }
 
@@ -228,6 +364,7 @@ impl SessionProc {
             in_process_presenter,
             output_fault,
             presenter,
+            wm,
         } = spec;
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -268,6 +405,9 @@ impl SessionProc {
         }
         if let Some(presenter) = presenter {
             cmd.arg("--presenter").arg(presenter);
+        }
+        if wm {
+            cmd.arg("--wm");
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -602,10 +742,18 @@ pub struct PointerAxisRecord {
     pub value: f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToplevelConfigureRecord {
+    pub width: i32,
+    pub height: i32,
+    pub states: Vec<u8>,
+}
+
 #[derive(Default)]
 struct ClientState {
     configured: bool,
     configure_count: u32,
+    toplevel_configures: Vec<ToplevelConfigureRecord>,
     released: u64,
     released_buffers: Vec<usize>,
     callbacks_done: Vec<u64>,
@@ -718,7 +866,31 @@ delegate_noop!(ClientState: ignore wl_compositor::WlCompositor);
 delegate_noop!(ClientState: ignore wl_surface::WlSurface);
 delegate_noop!(ClientState: ignore wl_shm::WlShm);
 delegate_noop!(ClientState: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(ClientState: ignore xdg_toplevel::XdgToplevel);
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _toplevel: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            state.toplevel_configures.push(ToplevelConfigureRecord {
+                width,
+                height,
+                states,
+            });
+        }
+    }
+}
+
 delegate_noop!(ClientState: ignore xdg_popup::XdgPopup);
 delegate_noop!(ClientState: ignore xdg_positioner::XdgPositioner);
 
@@ -1445,6 +1617,389 @@ impl FixtureClient {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic WM fixture client (resizeable solid buffers, configures, seat).
+// ---------------------------------------------------------------------------
+
+/// Real Wayland SHM client used by the M1.2 WM tests/court. It creates one
+/// xdg_toplevel, records every xdg_toplevel configure (size + states), auto-acks
+/// xdg_surface configures, and can commit arbitrary-sized deterministic solid
+/// buffers over a single large SHM pool. It never reconnects.
+pub struct WmFixtureClient {
+    conn: Connection,
+    event_queue: EventQueue<ClientState>,
+    state: ClientState,
+    qh: QueueHandle<ClientState>,
+    compositor: wl_compositor::WlCompositor,
+    wm_base: xdg_wm_base::XdgWmBase,
+    shm: wl_shm::WlShm,
+    file: File,
+    pool: wl_shm_pool::WlShmPool,
+    surface: wl_surface::WlSurface,
+    _xdg_surface: xdg_surface::XdgSurface,
+    _toplevel: xdg_toplevel::XdgToplevel,
+    buffers: Vec<wl_buffer::WlBuffer>,
+    next_frame: u64,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+}
+
+impl WmFixtureClient {
+    pub fn connect(socket_path: &Path, with_seat: bool) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, mut event_queue) =
+            registry_queue_init::<ClientState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let mut state = ClientState::default();
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 4..=4, ())
+            .map_err(|e| format!("bind compositor: {e:?}"))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind shm: {e:?}"))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
+        let (seat, keyboard, pointer) = if with_seat {
+            let seat: wl_seat::WlSeat = globals
+                .bind(&qh, 5..=5, ())
+                .map_err(|e| format!("bind wl_seat: {e:?}"))?;
+            let keyboard = seat.get_keyboard(&qh, ());
+            let pointer = seat.get_pointer(&qh, ());
+            (Some(seat), Some(keyboard), Some(pointer))
+        } else {
+            (None, None, None)
+        };
+        let file = make_memfd(
+            "pikes-wm-client-shm",
+            u64::from(OUTPUT_WIDTH) * u64::from(OUTPUT_HEIGHT) * 4,
+        );
+        let pool_size = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as i32;
+        let pool = shm.create_pool(file.as_fd(), pool_size, &qh, ());
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_title("pikes-wm-fixture".to_string());
+        toplevel.set_app_id("pikes.wm.fixture".to_string());
+        surface.commit();
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        pump_until(
+            &conn,
+            &mut event_queue,
+            &mut state,
+            |s| s.configure_count > 0,
+            Duration::from_secs(5),
+            "initial xdg configure",
+        )?;
+        Ok(Self {
+            conn,
+            event_queue,
+            state,
+            qh,
+            compositor,
+            wm_base,
+            shm,
+            file,
+            pool,
+            surface,
+            _xdg_surface: xdg_surface,
+            _toplevel: toplevel,
+            buffers: Vec::new(),
+            next_frame: 0,
+            seat,
+            keyboard,
+            pointer,
+        })
+    }
+
+    pub fn surface_id(&self) -> u32 {
+        self.surface.id().protocol_id()
+    }
+
+    pub fn toplevel_configures(&self) -> &[ToplevelConfigureRecord] {
+        &self.state.toplevel_configures
+    }
+
+    pub fn configure_count(&self) -> u32 {
+        self.state.configure_count
+    }
+
+    pub fn keyboard_enters(&self) -> &[KeyboardEnterRecord] {
+        &self.state.keyboard_enters
+    }
+
+    pub fn keyboard_leaves(&self) -> &[KeyboardLeaveRecord] {
+        &self.state.keyboard_leaves
+    }
+
+    pub fn key_events(&self) -> &[KeyRecord] {
+        &self.state.key_events
+    }
+
+    pub fn modifier_events(&self) -> &[ModifierRecord] {
+        &self.state.modifier_events
+    }
+
+    pub fn pointer_enters(&self) -> &[PointerEnterRecord] {
+        &self.state.pointer_enters
+    }
+
+    pub fn pointer_leaves(&self) -> &[PointerLeaveRecord] {
+        &self.state.pointer_leaves
+    }
+
+    pub fn pointer_motions(&self) -> &[PointerMotionRecord] {
+        &self.state.pointer_motions
+    }
+
+    pub fn pointer_buttons(&self) -> &[PointerButtonRecord] {
+        &self.state.pointer_buttons
+    }
+
+    pub fn pump(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let ms = remaining.as_millis().min(10) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms.max(1) * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn wait_toplevel_configure_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.toplevel_configures.len() >= count,
+            timeout,
+            &format!("xdg_toplevel configure count {count}"),
+        )
+    }
+
+    /// Wait until the most recent xdg_toplevel configure matches `width` x
+    /// `height` and the activated state (state wire value 4).
+    pub fn wait_toplevel_configure(
+        &mut self,
+        width: i32,
+        height: i32,
+        active: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| {
+                s.toplevel_configures.last().is_some_and(|configure| {
+                    configure.width == width
+                        && configure.height == height
+                        && configure.states.contains(&4) == active
+                })
+            },
+            timeout,
+            &format!("xdg_toplevel configure {width}x{height} active={active}"),
+        )
+    }
+
+    fn write_solid(&self, color: [u8; 4], width: u32, height: u32) -> Result<(), String> {
+        let need = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "solid size overflow".to_string())?;
+        let max = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize;
+        if width == 0 || height == 0 || need > max {
+            return Err(format!("invalid solid geometry {width}x{height}"));
+        }
+        let pixels = solid_pixels(color, width, height);
+        self.file
+            .write_all_at(&pixels, 0)
+            .map_err(|e| format!("write solid: {e}"))
+    }
+
+    pub fn overwrite_backing(&self, color: [u8; 4], width: u32, height: u32) -> Result<(), String> {
+        self.write_solid(color, width, height)
+    }
+
+    pub fn commit_solid(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        self.write_solid(color, width, height)?;
+        let buffer = self.pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Xrgb8888,
+            &self.qh,
+            (),
+        );
+        self.buffers.push(buffer.clone());
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let released_before = self.state.released;
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage(0, 0, width as i32, height as i32);
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        self.wait_callback(seq, timeout)?;
+        self.wait_released(released_before + 1, timeout)?;
+        Ok(seq)
+    }
+
+    pub fn wait_callback(&mut self, seq: u64, timeout: Duration) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.callbacks_done.contains(&seq),
+            timeout,
+            &format!("frame callback {seq}"),
+        )
+    }
+
+    pub fn wait_released(&mut self, count: u64, timeout: Duration) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.released >= count,
+            timeout,
+            &format!("buffer release count {count}"),
+        )
+    }
+
+    pub fn wait_keyboard_enter_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.keyboard_enters.len() >= count,
+            timeout,
+            &format!("keyboard enter count {count}"),
+        )
+    }
+
+    pub fn wait_keyboard_leave_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.keyboard_leaves.len() >= count,
+            timeout,
+            &format!("keyboard leave count {count}"),
+        )
+    }
+
+    pub fn wait_key_count(&mut self, count: usize, timeout: Duration) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.key_events.len() >= count,
+            timeout,
+            &format!("key event count {count}"),
+        )
+    }
+
+    pub fn wait_pointer_enter_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.pointer_enters.len() >= count,
+            timeout,
+            &format!("pointer enter count {count}"),
+        )
+    }
+
+    pub fn wait_pointer_leave_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.pointer_leaves.len() >= count,
+            timeout,
+            &format!("pointer leave count {count}"),
+        )
+    }
+
+    pub fn wait_pointer_button_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.pointer_buttons.len() >= count,
+            timeout,
+            &format!("pointer button count {count}"),
+        )
+    }
+
+    pub fn destroy_surface(&mut self) -> Result<(), String> {
+        self._toplevel.destroy();
+        self._xdg_surface.destroy();
+        self.surface.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
     }
 }
 

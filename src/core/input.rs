@@ -99,6 +99,10 @@ pub enum InputResult {
     Limit,
     /// A release for a key/button that was not logically down; no change is made.
     Ignored,
+    /// The key belongs to a bound authority WM shortcut: physical state
+    /// changed, the action was evaluated by the WM, and no protocol key event
+    /// is delivered to a client.
+    Consumed,
 }
 
 /// Validation error for synthetic input values or capacity.
@@ -349,6 +353,50 @@ impl InputState {
 
     pub fn remove_toplevel(&mut self, surface: SurfaceKey) -> InputDelta {
         self.remove_toplevels([surface])
+    }
+
+    /// Replace the interactive toplevel set and keyboard focus from the
+    /// authority's WM state in one deterministic transition. Only windows in
+    /// `visible` (the current workspace) participate in pointer hit-testing and
+    /// can be keyboard focus; hidden workspace windows are removed from the
+    /// interactive set and receive leave events. `keyboard_focus` is used only
+    /// when it is present in `visible`, otherwise focus is `None`.
+    pub fn sync_wm_toplevels(
+        &mut self,
+        visible: &[(SurfaceKey, InputRect)],
+        keyboard_focus: Option<SurfaceKey>,
+    ) -> InputDelta {
+        let old_keyboard = self.keyboard_focus;
+        let old_pointer = self.pointer_focus;
+        let old_pointer_rect =
+            old_pointer.and_then(|surface| self.toplevels.get(&surface).copied());
+        self.toplevels.clear();
+        self.focus_order.clear();
+        for (surface, rect) in visible {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            self.toplevels.insert(*surface, *rect);
+            self.focus_order.push(*surface);
+        }
+        let new_focus = keyboard_focus.filter(|surface| self.toplevels.contains_key(surface));
+        self.keyboard_focus = new_focus;
+        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        self.pointer_focus = new_pointer;
+        let mut delta = InputDelta::default();
+        if old_keyboard != new_focus {
+            delta.keyboard_leave = old_keyboard;
+            delta.keyboard_enter = new_focus;
+        }
+        if old_pointer != new_pointer {
+            delta.pointer_leave = old_pointer;
+            delta.pointer_enter = new_pointer;
+        } else if let Some(focus) = new_pointer {
+            if old_pointer_rect != self.toplevels.get(&focus).copied() {
+                delta.pointer_motion = true;
+            }
+        }
+        delta
     }
 
     /// Move the synthetic pointer in output space and recompute pointer focus.
@@ -689,6 +737,80 @@ mod tests {
         assert_eq!(delta.pointer_enter, Some(c));
         assert!(input.keys_down().is_empty());
         assert!(input.buttons_down().is_empty());
+    }
+
+    #[test]
+    fn wm_sync_tracks_only_visible_tiles_and_moves_focus_atomically() {
+        let mut input = InputState::new();
+        let a = skey(1, 1);
+        let b = skey(1, 2);
+        let c = skey(1, 3);
+        let left = InputRect::new(0, 0, 160, 240);
+        let right = InputRect::new(160, 0, 160, 240);
+        let full = rect(320, 240);
+
+        let delta = input.sync_wm_toplevels(&[(a, left), (b, right)], Some(b));
+        assert_eq!(delta.keyboard_enter, Some(b));
+        assert_eq!(input.keyboard_focus(), Some(b));
+        assert_eq!(input.toplevel_surfaces(), vec![a, b]);
+        assert_eq!(input.toplevel_rect(b), Some(right));
+
+        // Pointer hit-testing uses tile rects, with surface-local coordinates.
+        let delta = input.move_pointer(200, 10).unwrap();
+        assert_eq!(delta.pointer_enter, Some(b));
+        assert_eq!(input.pointer_focus(), Some(b));
+        assert_eq!(input.pointer_local(b), Some((40, 10)));
+        let delta = input.move_pointer(20, 10).unwrap();
+        assert_eq!(delta.pointer_leave, Some(b));
+        assert_eq!(delta.pointer_enter, Some(a));
+        assert_eq!(input.pointer_local(a), Some((20, 10)));
+
+        // Focus cycle to a and hide b (workspace switch): keyboard and pointer
+        // leave b; hidden b is no longer hit-testable or focusable.
+        let delta = input.sync_wm_toplevels(&[(a, full)], Some(a));
+        assert_eq!(delta.keyboard_leave, Some(b));
+        assert_eq!(delta.keyboard_enter, Some(a));
+        assert_eq!(delta.pointer_leave, None);
+        assert_eq!(delta.pointer_enter, None);
+        assert!(
+            delta.pointer_motion,
+            "tile geometry change moves pointer local"
+        );
+        assert_eq!(input.keyboard_focus(), Some(a));
+        assert_eq!(input.toplevel_surfaces(), vec![a]);
+        let delta = input.sync_wm_toplevels(&[(a, full)], None);
+        assert_eq!(delta.keyboard_leave, Some(a));
+        assert_eq!(delta.keyboard_enter, None);
+        assert_eq!(input.keyboard_focus(), None);
+        assert_eq!(input.pointer_focus(), Some(a));
+
+        // Geometry change for the focused pointer surface emits motion; focus
+        // passed for a hidden/unknown surface is rejected to None.
+        let delta = input.sync_wm_toplevels(&[(c, full)], Some(a));
+        assert_eq!(delta.keyboard_enter, None);
+        assert_eq!(delta.keyboard_leave, None);
+        assert_eq!(delta.pointer_leave, Some(a));
+        assert_eq!(delta.pointer_enter, Some(c));
+        assert_eq!(input.keyboard_focus(), None);
+        assert_eq!(input.pointer_focus(), Some(c));
+        let moved = InputRect::new(0, 0, 200, 240);
+        assert!(input.sync_wm_toplevels(&[], None).pointer_leave == Some(c));
+        let delta = input.sync_wm_toplevels(&[(c, moved)], Some(c));
+        assert_eq!(delta.keyboard_enter, Some(c));
+        assert_eq!(delta.pointer_enter, Some(c));
+        assert!(!delta.pointer_motion);
+        let delta = input.sync_wm_toplevels(&[(c, full)], Some(c));
+        assert!(delta.pointer_motion);
+
+        // Physical held-input rules are unchanged by WM sync.
+        input.set_modifiers(Modifiers {
+            depressed: 8,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+        assert_eq!(input.press_key(38), Ok(InputResult::Applied));
+        assert_eq!(input.release_key(38), Ok(InputResult::Applied));
     }
 
     #[test]

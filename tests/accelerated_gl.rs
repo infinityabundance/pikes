@@ -196,6 +196,8 @@ fn gl_worker_real_client_pixel_oracle_and_two_processes() {
             height: FIXTURE_HEIGHT,
             x: 0,
             y: 0,
+            tile_width: FIXTURE_WIDTH,
+            tile_height: FIXTURE_HEIGHT,
             format: PixelFormat::Xrgb8888,
         };
         let mut reference = vec![0u8; (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize];
@@ -1141,6 +1143,8 @@ fn gl_monolithic_control_and_split_worker_timing() {
         height: FIXTURE_HEIGHT,
         x: 0,
         y: 0,
+        tile_width: FIXTURE_WIDTH,
+        tile_height: FIXTURE_HEIGHT,
         format: PixelFormat::Xrgb8888,
     };
     let mut pixels = Vec::new();

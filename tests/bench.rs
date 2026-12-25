@@ -239,6 +239,8 @@ fn layer_meta() -> LayerMeta {
         height: FIXTURE_HEIGHT,
         x: 0,
         y: 0,
+        tile_width: FIXTURE_WIDTH,
+        tile_height: FIXTURE_HEIGHT,
         format: PixelFormat::Xrgb8888,
     }
 }
@@ -2263,6 +2265,8 @@ fn primitive_layer(n: u64) -> Layer {
         height: FIXTURE_HEIGHT,
         x: 0,
         y: 0,
+        tile_width: FIXTURE_WIDTH,
+        tile_height: FIXTURE_HEIGHT,
         format: PixelFormat::Xrgb8888,
     }
 }

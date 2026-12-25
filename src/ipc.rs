@@ -22,12 +22,12 @@ use crate::core::{
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 1;
+pub const IPC_VERSION: u16 = 2;
 pub const IPC_HEADER_LEN: usize = 64;
-const LAYER_RECORD_LEN: usize = 48;
-const ARENA_LAYER_RECORD_LEN: usize = 64;
-const PRESENT_PAYLOAD_LEN: usize = 24;
-const PRESENT_ARENA_PAYLOAD_LEN: usize = 40;
+const LAYER_RECORD_LEN: usize = 56;
+const ARENA_LAYER_RECORD_LEN: usize = 72;
+const PRESENT_PAYLOAD_LEN: usize = 32;
+const PRESENT_ARENA_PAYLOAD_LEN: usize = 48;
 const MAX_ERROR_TEXT: usize = 512;
 
 pub const KIND_HELLO: u16 = 1;
@@ -48,6 +48,10 @@ pub struct LayerMeta {
     pub height: u32,
     pub x: i32,
     pub y: i32,
+    /// Destination tile clip size at `(x, y)`. Equals source size for the
+    /// unmanaged mode; bounded by `MAX_SURFACE_DIM`.
+    pub tile_width: u32,
+    pub tile_height: u32,
     pub format: PixelFormat,
 }
 
@@ -248,6 +252,13 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     if meta.pixel_len().is_none() {
         return Err(IpcError::Protocol("snapshot over limit"));
     }
+    if meta.tile_width == 0
+        || meta.tile_height == 0
+        || meta.tile_width > MAX_SURFACE_DIM
+        || meta.tile_height > MAX_SURFACE_DIM
+    {
+        return Err(IpcError::Protocol("invalid tile dimension"));
+    }
     Ok(())
 }
 
@@ -279,6 +290,8 @@ fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_u64(out, meta.generation);
     put_u32(out, meta.width);
     put_u32(out, meta.height);
+    put_u32(out, meta.tile_width);
+    put_u32(out, meta.tile_height);
     put_i32(out, meta.x);
     put_i32(out, meta.y);
     put_u32(out, meta.format.to_wl());
@@ -291,6 +304,8 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
     let generation = cur.u64()?;
     let width = cur.u32()?;
     let height = cur.u32()?;
+    let tile_width = cur.u32()?;
+    let tile_height = cur.u32()?;
     let x = cur.i32()?;
     let y = cur.i32()?;
     let format_raw = cur.u32()?;
@@ -310,6 +325,8 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
         height,
         x,
         y,
+        tile_width,
+        tile_height,
         format,
     };
     validate_layer_meta(&meta)?;
@@ -346,6 +363,8 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.height);
             put_i32(out, layer.x);
             put_i32(out, layer.y);
+            put_u32(out, layer.tile_width);
+            put_u32(out, layer.tile_height);
             put_u32(out, layer.format.to_wl());
             put_u32(out, 0);
             (
@@ -382,6 +401,8 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.height);
             put_i32(out, layer.x);
             put_i32(out, layer.y);
+            put_u32(out, layer.tile_width);
+            put_u32(out, layer.tile_height);
             put_u32(out, layer.format.to_wl());
             put_u32(out, 0);
             put_u64(out, *offset);
@@ -525,6 +546,8 @@ pub fn decode_message(
             let height = payload.u32()?;
             let x = payload.i32()?;
             let y = payload.i32()?;
+            let tile_width = payload.u32()?;
+            let tile_height = payload.u32()?;
             let format_raw = payload.u32()?;
             let reserved = payload.u32()?;
             if reserved != 0 {
@@ -542,6 +565,8 @@ pub fn decode_message(
                 height,
                 x,
                 y,
+                tile_width,
+                tile_height,
                 format,
             };
             validate_layer_meta(&layer)?;
@@ -582,6 +607,8 @@ pub fn decode_message(
             let height = payload.u32()?;
             let x = payload.i32()?;
             let y = payload.i32()?;
+            let tile_width = payload.u32()?;
+            let tile_height = payload.u32()?;
             let format_raw = payload.u32()?;
             let reserved = payload.u32()?;
             if reserved != 0 {
@@ -601,6 +628,8 @@ pub fn decode_message(
                 height,
                 x,
                 y,
+                tile_width,
+                tile_height,
                 format,
             };
             validate_arena_slice(&layer, offset, len)?;
@@ -796,6 +825,8 @@ mod tests {
             height: 8,
             x: 4,
             y: -2,
+            tile_width: 12,
+            tile_height: 6,
             format: PixelFormat::Xrgb8888,
         }
     }

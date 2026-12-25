@@ -700,6 +700,14 @@ cmd_app_court() {
         cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test app_terminal -- --ignored --test-threads=1 --nocapture
 }
 
+cmd_wm_court() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir wm-court)"
+    run_bounded "wm-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_WM_COURT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test wm_court -- --ignored --test-threads=1 --nocapture
+}
+
 cmd_bench() {
     require_image; compute_budget; refuse_budget; check_disk
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
@@ -1499,6 +1507,7 @@ case "$cmd" in
     test)    cmd_test "$@" ;;
     faults)  cmd_faults "$@" ;;
     app-court) cmd_app_court "$@" ;;
+    wm-court) cmd_wm_court "$@" ;;
     faults-extended) cmd_faults_extended "$@" ;;
     oom-court) cmd_oom_court "$@" ;;
     reserve-selftest) cmd_reserve_selftest "$@" ;;
@@ -1530,6 +1539,9 @@ commands:
   faults      run the fault-injection court inside the bounded container
   app-court   run the M1.1 real unmodified terminal (foot) app court with
               worker-kill state preservation inside the bounded container
+  wm-court    run the M1.2 real unmodified terminal (foot) minimal WM court:
+              tiling, focus shortcuts, workspaces, pointer, destroy/re-tile and
+              worker-kill preservation inside the bounded container
   faults-extended [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
               run a deterministic resumable shard of the 100,000-recovery court
               (release build by default; receipts under lab/artifacts)

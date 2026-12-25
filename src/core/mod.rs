@@ -7,6 +7,7 @@
 
 pub mod input;
 pub mod journal;
+pub mod wm;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,6 +93,12 @@ pub struct Layer {
     pub height: u32,
     pub x: i32,
     pub y: i32,
+    /// Destination tile clip size at `(x, y)` for the minimal WM. For the
+    /// unmanaged mode this equals `(width, height)`. The drawn region is the
+    /// intersection of the source `(width, height)` and `(tile_width,
+    /// tile_height)` at the layer origin, clipped to the output.
+    pub tile_width: u32,
+    pub tile_height: u32,
     pub format: PixelFormat,
 }
 
@@ -101,6 +108,13 @@ impl Layer {
             return Err(StateError::InvalidGeometry);
         }
         if self.width > MAX_SURFACE_DIM || self.height > MAX_SURFACE_DIM {
+            return Err(StateError::InvalidGeometry);
+        }
+        if self.tile_width == 0
+            || self.tile_height == 0
+            || self.tile_width > MAX_SURFACE_DIM
+            || self.tile_height > MAX_SURFACE_DIM
+        {
             return Err(StateError::InvalidGeometry);
         }
         let bytes = (self.width as u64)
@@ -156,6 +170,19 @@ pub enum Event {
     },
     RemoveSurface {
         surface: SurfaceKey,
+    },
+    /// WM-mode commit: update the retained scene layer and the full desired
+    /// visible layer set (ordered) in one deterministic transition. When
+    /// `callback_pending` is true the committed surface is visible and its
+    /// frame callback completes with the presentation of this commit.
+    WmCommit {
+        layer: Layer,
+        visible: Vec<Layer>,
+        callback_pending: bool,
+    },
+    /// WM-mode layout/visibility/workspace transition without a client commit.
+    WmSync {
+        visible: Vec<Layer>,
     },
     WorkerReady {
         epoch: WorkerEpoch,
@@ -234,6 +261,11 @@ pub struct SessionCore {
     pub epoch: WorkerEpoch,
     pub phase: WorkerPhase,
     pub scene: BTreeMap<SurfaceKey, Layer>,
+    /// Subset of `scene` currently presented to the worker (all scene entries
+    /// in unmanaged mode; only the current workspace's windows in WM mode).
+    pub visible: BTreeSet<SurfaceKey>,
+    /// Geometry-only visible layer updates deferred until restoration completes.
+    restore_synth: BTreeMap<SurfaceKey, Layer>,
     in_flight: BTreeMap<u64, InFlight>,
     uncompleted: BTreeSet<u64>,
     pending_removes: BTreeSet<u64>,
@@ -258,6 +290,8 @@ impl SessionCore {
             epoch: initial_epoch,
             phase: WorkerPhase::Starting,
             scene: BTreeMap::new(),
+            visible: BTreeSet::new(),
+            restore_synth: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             uncompleted: BTreeSet::new(),
             pending_removes: BTreeSet::new(),
@@ -323,6 +357,7 @@ impl SessionCore {
         let mut live: BTreeSet<SnapshotId> = self.scene.values().map(|l| l.snapshot).collect();
         live.extend(self.in_flight.values().map(|u| u.snapshot));
         live.extend(self.restore_commits.iter().map(|p| p.layer.snapshot));
+        live.extend(self.restore_synth.values().map(|l| l.snapshot));
         live
     }
 
@@ -333,6 +368,7 @@ impl SessionCore {
                 .restore_commits
                 .iter()
                 .any(|p| p.layer.snapshot == snapshot)
+            || self.restore_synth.values().any(|l| l.snapshot == snapshot)
     }
 
     /// Deterministic, bounded backoff for replacement workers.
@@ -375,6 +411,7 @@ impl SessionCore {
                 }
                 let seq = self.alloc_seq()?;
                 let old = self.scene.insert(layer.surface, layer);
+                self.visible.insert(layer.surface);
                 self.commits += 1;
                 self.uncompleted.insert(seq);
                 effects.push(Effect::Committed { seq });
@@ -402,18 +439,39 @@ impl SessionCore {
                 }
             }
             Event::RemoveSurface { surface } => {
+                let was_visible = self.visible.remove(&surface);
+                self.restore_synth.remove(&surface);
                 if let Some(old) = self.scene.remove(&surface) {
-                    if self.phase == WorkerPhase::Running {
-                        let seq = self.alloc_seq()?;
-                        self.pending_removes.insert(seq);
-                        effects.push(Effect::SendRemove { seq, surface });
-                    } else if self.restore.is_some() && !self.restore_removes.contains(&surface) {
-                        self.restore_removes.push(surface);
+                    if was_visible {
+                        if self.phase == WorkerPhase::Running {
+                            let seq = self.alloc_seq()?;
+                            self.pending_removes.insert(seq);
+                            effects.push(Effect::SendRemove { seq, surface });
+                        } else if self.restore.is_some() && !self.restore_removes.contains(&surface)
+                        {
+                            self.restore_removes.push(surface);
+                        }
                     }
                     if !self.snapshot_referenced(old.snapshot) {
                         effects.push(Effect::ReleaseSnapshot(old.snapshot));
                     }
                 }
+            }
+            Event::WmCommit {
+                layer,
+                visible,
+                callback_pending,
+            } => {
+                layer.validate()?;
+                if !self.scene.contains_key(&layer.surface) && self.scene.len() >= MAX_LAYERS {
+                    return Err(StateError::LayerLimit);
+                }
+                let effects = self.apply_wm_visible(visible, Some((layer, callback_pending)))?;
+                return Ok(effects);
+            }
+            Event::WmSync { visible } => {
+                let effects = self.apply_wm_visible(visible, None)?;
+                return Ok(effects);
             }
             Event::WorkerReady { epoch } => {
                 if epoch != self.epoch {
@@ -430,16 +488,19 @@ impl SessionCore {
                         .collect();
                     self.restore_commits.clear();
                     self.restore_removes.clear();
+                    self.restore_synth.clear();
                     self.pending_removes.clear();
                     let watermark = self.next_seq.saturating_sub(1);
                     let seq = self.alloc_seq()?;
                     self.restore = Some(Restoration { seq, watermark });
                     self.phase = WorkerPhase::Recovering;
-                    effects.push(Effect::SendHello {
-                        epoch,
-                        seq,
-                        layers: self.scene.values().copied().collect(),
-                    });
+                    let layers: Vec<Layer> = self
+                        .scene
+                        .iter()
+                        .filter(|(surface, _)| self.visible.contains(surface))
+                        .map(|(_, layer)| *layer)
+                        .collect();
+                    effects.push(Effect::SendHello { epoch, seq, layers });
                     for snapshot in superseded {
                         if !self.snapshot_referenced(snapshot) {
                             effects.push(Effect::ReleaseSnapshot(snapshot));
@@ -485,11 +546,30 @@ impl SessionCore {
                         );
                         effects.push(Effect::SendPresent { seq: pseq, layer });
                     }
+                    // WM geometry-only updates deferred during restoration are
+                    // sent after queued commit presents and before removals.
+                    let synth = std::mem::take(&mut self.restore_synth);
+                    for (surface, layer) in synth {
+                        if self.visible.contains(&surface)
+                            && self.scene.get(&surface) == Some(&layer)
+                        {
+                            let sseq = self.alloc_seq()?;
+                            self.in_flight.insert(
+                                sseq,
+                                InFlight {
+                                    snapshot: layer.snapshot,
+                                    surface: layer.surface,
+                                    generation: layer.generation,
+                                },
+                            );
+                            effects.push(Effect::SendPresent { seq: sseq, layer });
+                        }
+                    }
                     // Removals observed during restoration are reconciled
-                    // against the current scene after pending presents.
+                    // against the current visible set after pending presents.
                     let removes = std::mem::take(&mut self.restore_removes);
                     for surface in removes {
-                        if !self.scene.contains_key(&surface) {
+                        if !self.visible.contains(&surface) {
                             let rseq = self.alloc_seq()?;
                             self.pending_removes.insert(rseq);
                             effects.push(Effect::SendRemove { seq: rseq, surface });
@@ -520,6 +600,9 @@ impl SessionCore {
                 self.restore = None;
                 let old_in_flight: Vec<InFlight> = self.in_flight.values().copied().collect();
                 let old_pending: Vec<PendingPresent> = std::mem::take(&mut self.restore_commits);
+                let old_synth: Vec<Layer> = std::mem::take(&mut self.restore_synth)
+                    .into_values()
+                    .collect();
                 self.restore_removes.clear();
                 self.pending_removes.clear();
                 self.in_flight.clear();
@@ -530,6 +613,7 @@ impl SessionCore {
                     .iter()
                     .map(|u| u.snapshot)
                     .chain(old_pending.iter().map(|p| p.layer.snapshot))
+                    .chain(old_synth.iter().map(|l| l.snapshot))
                 {
                     if !self.snapshot_referenced(snapshot) {
                         releasable.insert(snapshot);
@@ -564,6 +648,184 @@ impl SessionCore {
         }
         Ok(effects)
     }
+
+    /// Shared WM visibility/geometry transition. `desired` is the complete
+    /// ordered visible layer set for the current workspace; `commit` is an
+    /// optional client commit to insert into the retained scene (with whether
+    /// its frame callback is pending). Scene entries not in `desired` remain
+    /// retained (hidden workspace) until an explicit `RemoveSurface`.
+    fn apply_wm_visible(
+        &mut self,
+        desired: Vec<Layer>,
+        commit: Option<(Layer, bool)>,
+    ) -> Result<Vec<Effect>, StateError> {
+        let mut effects = Vec::new();
+        if desired.len() > MAX_LAYERS {
+            return Err(StateError::LayerLimit);
+        }
+        let commit_layer = commit.as_ref().map(|(layer, _)| *layer);
+        let callback_pending = commit.as_ref().is_some_and(|(_, pending)| *pending);
+        if let Some(layer) = commit_layer {
+            layer.validate()?;
+            if !self.scene.contains_key(&layer.surface) && self.scene.len() >= MAX_LAYERS {
+                return Err(StateError::LayerLimit);
+            }
+            if callback_pending && !desired.iter().any(|l| l.surface == layer.surface) {
+                return Err(StateError::InvalidGeometry);
+            }
+        }
+        let mut desired_keys = BTreeSet::new();
+        for layer in &desired {
+            layer.validate()?;
+            if !desired_keys.insert(layer.surface) {
+                return Err(StateError::InvalidGeometry);
+            }
+            let reference = match commit_layer {
+                Some(commit_layer) if commit_layer.surface == layer.surface => commit_layer,
+                _ => self
+                    .scene
+                    .get(&layer.surface)
+                    .copied()
+                    .ok_or(StateError::InvalidGeometry)?,
+            };
+            if reference.snapshot != layer.snapshot
+                || reference.width != layer.width
+                || reference.height != layer.height
+                || reference.generation != layer.generation
+                || reference.format != layer.format
+            {
+                return Err(StateError::InvalidGeometry);
+            }
+        }
+        let old_layers: BTreeMap<SurfaceKey, Layer> = self
+            .visible
+            .iter()
+            .filter_map(|key| self.scene.get(key).map(|layer| (*key, *layer)))
+            .collect();
+        let removed: Vec<SurfaceKey> = old_layers
+            .keys()
+            .filter(|key| !desired_keys.contains(key))
+            .copied()
+            .collect();
+        let commit_surface = commit_layer.map(|layer| layer.surface);
+        let need_present: Vec<Layer> = desired
+            .iter()
+            .filter(|layer| {
+                if Some(layer.surface) == commit_surface {
+                    return true;
+                }
+                old_layers.get(&layer.surface) != Some(*layer)
+            })
+            .copied()
+            .collect();
+        let commit_visible =
+            commit_layer.is_some_and(|layer| desired_keys.contains(&layer.surface));
+        if callback_pending && self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
+            return Err(StateError::PendingCallbacksFull);
+        }
+        match self.phase {
+            WorkerPhase::Running => {
+                if self.in_flight.len() + need_present.len() > MAX_IN_FLIGHT {
+                    return Err(StateError::InFlightFull);
+                }
+            }
+            WorkerPhase::Recovering => {
+                if self.restore.is_some()
+                    && commit_visible
+                    && self.in_flight.len() + self.restore_commits.len() >= MAX_IN_FLIGHT
+                {
+                    return Err(StateError::InFlightFull);
+                }
+            }
+            WorkerPhase::Starting | WorkerPhase::Degraded => {}
+        }
+        let mut release_snapshot = None;
+        if let Some(layer) = commit_layer {
+            let old = self.scene.insert(layer.surface, layer);
+            self.commits = self.commits.saturating_add(1);
+            self.restore_synth.remove(&layer.surface);
+            if let Some(old) = old {
+                if old.snapshot != layer.snapshot && !self.snapshot_referenced(old.snapshot) {
+                    release_snapshot = Some(old.snapshot);
+                }
+            }
+        }
+        for layer in &desired {
+            self.scene.insert(layer.surface, *layer);
+        }
+        self.visible = desired_keys;
+        let restoring = self.restore.is_some();
+        match self.phase {
+            WorkerPhase::Running => {
+                for layer in &need_present {
+                    let seq = self.alloc_seq()?;
+                    if callback_pending && Some(layer.surface) == commit_surface {
+                        self.uncompleted.insert(seq);
+                        effects.push(Effect::Committed { seq });
+                    }
+                    self.in_flight.insert(
+                        seq,
+                        InFlight {
+                            snapshot: layer.snapshot,
+                            surface: layer.surface,
+                            generation: layer.generation,
+                        },
+                    );
+                    effects.push(Effect::SendPresent { seq, layer: *layer });
+                }
+                for surface in &removed {
+                    let seq = self.alloc_seq()?;
+                    self.pending_removes.insert(seq);
+                    effects.push(Effect::SendRemove {
+                        seq,
+                        surface: *surface,
+                    });
+                }
+            }
+            WorkerPhase::Starting | WorkerPhase::Degraded => {
+                if callback_pending && commit_visible {
+                    let seq = self.alloc_seq()?;
+                    self.uncompleted.insert(seq);
+                    effects.push(Effect::Committed { seq });
+                }
+            }
+            WorkerPhase::Recovering => {
+                if restoring {
+                    if let Some(layer) = commit_layer.filter(|_| commit_visible) {
+                        let seq = self.alloc_seq()?;
+                        if callback_pending {
+                            self.uncompleted.insert(seq);
+                            effects.push(Effect::Committed { seq });
+                        }
+                        self.restore_commits.push(PendingPresent { seq, layer });
+                        self.restore_synth.remove(&layer.surface);
+                        self.restore_removes.retain(|s| *s != layer.surface);
+                    }
+                    for layer in &need_present {
+                        if commit_visible && Some(layer.surface) == commit_surface {
+                            continue;
+                        }
+                        self.restore_synth.insert(layer.surface, *layer);
+                        self.restore_removes.retain(|s| *s != layer.surface);
+                    }
+                    for surface in &removed {
+                        self.restore_synth.remove(surface);
+                        if !self.restore_removes.contains(surface) {
+                            self.restore_removes.push(*surface);
+                        }
+                    }
+                } else if callback_pending && commit_visible {
+                    let seq = self.alloc_seq()?;
+                    self.uncompleted.insert(seq);
+                    effects.push(Effect::Committed { seq });
+                }
+            }
+        }
+        if let Some(snapshot) = release_snapshot {
+            effects.push(Effect::ReleaseSnapshot(snapshot));
+        }
+        Ok(effects)
+    }
 }
 
 #[cfg(test)]
@@ -586,6 +848,8 @@ mod tests {
             height: 16,
             x: 0,
             y: 0,
+            tile_width: 16,
+            tile_height: 16,
             format: PixelFormat::Xrgb8888,
         }
     }
@@ -996,6 +1260,76 @@ mod tests {
     }
 
     #[test]
+    fn wm_visibility_retains_hidden_layers_and_sends_only_visible_on_restore() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        ready_and_restore(&mut core);
+        let a = layer(1, 10, 1);
+        let b = layer(2, 20, 1);
+
+        // Commit a visible, then b hidden on another workspace: only a is sent.
+        let effects = core
+            .reduce(Event::WmCommit {
+                layer: a,
+                visible: vec![a],
+                callback_pending: false,
+            })
+            .unwrap();
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::SendPresent { layer, .. } if layer.surface == a.surface)));
+        let effects = core
+            .reduce(Event::WmCommit {
+                layer: b,
+                visible: vec![a],
+                callback_pending: false,
+            })
+            .unwrap();
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::SendPresent { .. } | Effect::SendRemove { .. })));
+        assert_eq!(core.scene.len(), 2);
+        assert!(!core.visible.contains(&b.surface));
+
+        // Workspace switch: a removed from the worker scene while retained in
+        // the authority scene; b presented from its retained snapshot.
+        let effects = core.reduce(Event::WmSync { visible: vec![b] }).unwrap();
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::SendRemove { surface, .. } if *surface == a.surface)));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::SendPresent { layer, .. } if layer.surface == b.surface)));
+        assert!(core.scene.contains_key(&a.surface));
+
+        // Recovery Hello sends only the currently visible workspace layer.
+        let effects = core
+            .reduce(Event::WorkerFailed {
+                epoch: WorkerEpoch(1),
+                reason: FailureReason::Exit,
+            })
+            .unwrap();
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::SpawnWorker { epoch, .. } if *epoch == WorkerEpoch(2))));
+        let effects = core
+            .reduce(Event::WorkerReady {
+                epoch: WorkerEpoch(2),
+            })
+            .unwrap();
+        let hello = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendHello { layers, .. } => Some(layers.clone()),
+                _ => None,
+            })
+            .expect("hello");
+        assert_eq!(hello, vec![b]);
+        // Hidden a's snapshot remains retained in the authority scene.
+        assert!(core.scene.contains_key(&a.surface));
+        assert_eq!(core.scene.get(&a.surface).copied(), Some(a));
+    }
+
+    #[test]
     fn seeded_event_streams_preserve_reducer_invariants() {
         for seed in 1u64..=32 {
             let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
@@ -1048,6 +1382,8 @@ mod tests {
                                 height,
                                 x: (rng.below(21) as i32) - 10,
                                 y: (rng.below(21) as i32) - 10,
+                                tile_width: width,
+                                tile_height: height,
                                 format: if rng.below(2) == 0 {
                                     PixelFormat::Xrgb8888
                                 } else {

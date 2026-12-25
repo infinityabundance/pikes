@@ -41,16 +41,17 @@ use crate::backend::software::{
     covered_by_opaque_layer, layer_rect, FrameComposer, LayerView, Rect,
 };
 use crate::backend::worker::FAULT_NAMES;
-use crate::core::input::{InputResult, InputState};
+use crate::core::input::{InputRect, InputResult, InputState};
 use crate::core::journal::{
     failure_code, state_error_code, FaultKind, InputCommandKind, InputOutcome, IpcRejectReason,
     Journal, JournalEvent, OutputFailureStage, SnapshotRejectReason, SpawnRefuseReason,
     MAX_SNAPSHOT_RECORDS,
 };
+use crate::core::wm::{TileRect, Wm, WmCommand, WORKSPACE_COUNT};
 use crate::core::{
     ConnectionId, Effect, Event, FailureReason, Layer, PixelFormat, SessionCore, SnapshotId,
-    SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_SURFACE_DIM,
-    OUTPUT_HEIGHT, OUTPUT_WIDTH,
+    StateError, SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES,
+    MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
 use crate::ipc::{recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message};
 use crate::output::{
@@ -60,6 +61,10 @@ use crate::output::{
 
 const DEFAULT_WORKER_STALL_MS: u64 = 500;
 const DEFAULT_RETIRE_GRACE_MS: u64 = 3000;
+/// xdg_toplevel `state` wire value for `activated` (xdg-shell v1/v5).
+const XDG_TOPLEVEL_STATE_ACTIVATED: u8 = 4;
+/// Upper bound for the one-line status layout description.
+const MAX_WM_STATUS_BYTES: usize = 4096;
 
 /// Bounds for the nonblocking private control socket. Accepted connections are
 /// served incrementally from the event loop; a slow or stalled control reader
@@ -181,6 +186,9 @@ pub struct SessionConfig {
     pub worker_fault: Option<String>,
     /// Deterministic output-establishment failure injection (tests only).
     pub output_fault: Option<OutputFault>,
+    /// Enable the M1.2 authority-owned minimal tiling/focus/workspace WM.
+    /// Default off preserves the M0/M1 unmanaged stacked-toplevel contract.
+    pub wm_enabled: bool,
 }
 
 impl SessionConfig {
@@ -196,6 +204,7 @@ impl SessionConfig {
             in_process_presenter: false,
             worker_fault: None,
             output_fault: None,
+            wm_enabled: false,
         }
     }
 }
@@ -282,6 +291,8 @@ fn layer_meta_of(layer: &Layer) -> LayerMeta {
         height: layer.height,
         x: layer.x,
         y: layer.y,
+        tile_width: layer.tile_width,
+        tile_height: layer.tile_height,
         format: layer.format,
     }
 }
@@ -292,6 +303,10 @@ pub(crate) struct XdgSurfaceRecord {
     pub initial_configure_sent: bool,
     pub serial: u32,
     pub acked_serial: Option<u32>,
+    /// Last tile size sent by the minimal WM configure path.
+    pub configured_size: Option<(u32, u32)>,
+    /// Last configured activated state sent by the minimal WM path.
+    pub configured_active: bool,
 }
 
 pub struct PikesClientData {
@@ -619,6 +634,9 @@ pub struct SessionState {
     pub(crate) xdg_records: std::collections::HashMap<ObjectId, XdgSurfaceRecord>,
     /// Authority-owned seat/input state (headless synthetic M1 milestone).
     pub(crate) input: InputState,
+    /// Authority-owned pure minimal WM state (M1.2, enabled by `--wm`).
+    pub(crate) wm: Wm,
+    wm_commands: u64,
     pub(crate) keyboards: Vec<wayland::KeyboardRecord>,
     pub(crate) pointers: Vec<wayland::PointerRecord>,
     seat_objects: u32,
@@ -692,6 +710,209 @@ impl SessionState {
     fn note_input_rejected(&mut self, kind: InputCommandKind) {
         self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
         self.record_journal(JournalEvent::InputRejected { kind });
+    }
+
+    fn wm_tile(&self, key: SurfaceKey) -> Option<TileRect> {
+        self.wm.tile_for(key, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    }
+
+    fn wm_layer_for(&self, key: SurfaceKey, base: Layer) -> Option<Layer> {
+        let tile = self.wm_tile(key)?;
+        if tile.is_empty() {
+            return None;
+        }
+        let mut layer = base;
+        layer.x = tile.x;
+        layer.y = tile.y;
+        layer.tile_width = tile.width;
+        layer.tile_height = tile.height;
+        Some(layer)
+    }
+
+    /// Full ordered visible layer set for the current workspace. `commit`
+    /// supplies a just-snapshotted layer that is not in `core.scene` yet.
+    fn wm_desired_visible_layers(&self, commit: Option<Layer>) -> Vec<Layer> {
+        let mut layers = Vec::new();
+        for key in self.wm.visible_windows() {
+            let base = match commit {
+                Some(layer) if layer.surface == key => layer,
+                _ => match self.core.scene.get(&key) {
+                    Some(layer) => *layer,
+                    None => continue,
+                },
+            };
+            if let Some(layer) = self.wm_layer_for(key, base) {
+                layers.push(layer);
+            }
+        }
+        layers
+    }
+
+    fn wm_sync_scene(&mut self) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        let visible = self.wm_desired_visible_layers(None);
+        match self.core.reduce(Event::WmSync { visible }) {
+            Ok(effects) => {
+                self.bump_state_generation();
+                self.apply_effects(effects, 0);
+            }
+            Err(err) => self.set_last_error(format!("wm sync rejected: {err:?}")),
+        }
+    }
+
+    fn wm_sync_input(&mut self) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        let mut visible = Vec::new();
+        for key in self.wm.visible_windows() {
+            if let Some(tile) = self.wm_tile(key) {
+                if !tile.is_empty() {
+                    visible.push((key, InputRect::new(tile.x, tile.y, tile.width, tile.height)));
+                }
+            }
+        }
+        let delta = self.input.sync_wm_toplevels(&visible, self.wm.focused());
+        self.apply_input_delta(delta);
+    }
+
+    fn wm_sync_configures(&mut self) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        let focus = self.wm.focused();
+        let mut desired = Vec::new();
+        for key in self.wm.visible_windows() {
+            if let Some(tile) = self.wm_tile(key) {
+                if !tile.is_empty() {
+                    desired.push((key, tile.width, tile.height, focus == Some(key)));
+                }
+            }
+        }
+        for (key, width, height, active) in desired {
+            let Some(surface) = self.surfaces.get(&key) else {
+                continue;
+            };
+            let id = surface.id();
+            let Some(record) = self.xdg_records.get_mut(&id) else {
+                continue;
+            };
+            if record.configured_size == Some((width, height)) && record.configured_active == active
+            {
+                continue;
+            }
+            let states: Vec<u8> = if active {
+                vec![XDG_TOPLEVEL_STATE_ACTIVATED]
+            } else {
+                Vec::new()
+            };
+            record
+                .toplevel
+                .configure(width as i32, height as i32, states);
+            record.serial = record.serial.wrapping_add(1);
+            if record.serial == 0 {
+                record.serial = 1;
+            }
+            record.xdg_surface.configure(record.serial);
+            record.configured_size = Some((width, height));
+            record.configured_active = active;
+        }
+    }
+
+    fn wm_refresh(&mut self) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        self.wm_sync_scene();
+        self.wm_sync_input();
+        self.wm_sync_configures();
+    }
+
+    /// Remove a tracked WM window: update pure state, emit input leave/enter
+    /// while the surface proxy is live, retire the retained scene entry, then
+    /// re-tile/configures the remaining visible windows.
+    fn wm_drop_window(&mut self, key: SurfaceKey) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        self.wm.remove_window(key);
+        self.wm_sync_input();
+        self.dispatch_event(Event::RemoveSurface { surface: key }, 0);
+        self.wm_sync_scene();
+        self.wm_sync_configures();
+    }
+
+    fn wm_handle_command(&mut self, command: WmCommand) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        self.wm_commands = self.wm_commands.saturating_add(1);
+        self.wm.apply_command(command);
+        self.wm_refresh();
+    }
+
+    /// One-line deterministic status description of every tracked window:
+    /// `conn:surface:ws:x:y:tile_w:tile_h:src_w:src_h:cfg_w:cfg_h:cfg_active:focus:visible`
+    /// separated by `;`, ordered by workspace then stable window order.
+    fn wm_layout_status(&self) -> String {
+        let current = self.wm.current_workspace();
+        let mut entries = Vec::new();
+        for workspace in 0..WORKSPACE_COUNT {
+            let order = self.wm.workspace_windows(workspace);
+            let layout = self.wm.layout(workspace, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+            for (index, key) in order.iter().enumerate() {
+                let tile = layout.get(index).map(|(_, tile)| *tile).unwrap_or_default();
+                let scene = self.core.scene.get(key);
+                let src_w = scene.map(|layer| layer.width).unwrap_or(0);
+                let src_h = scene.map(|layer| layer.height).unwrap_or(0);
+                let record = self
+                    .surfaces
+                    .get(key)
+                    .and_then(|surface| self.xdg_records.get(&surface.id()));
+                let (cfg_w, cfg_h, cfg_active) = match record {
+                    Some(record) => {
+                        let (w, h) = record.configured_size.unwrap_or((0, 0));
+                        (w, h, record.configured_active)
+                    }
+                    None => (0, 0, false),
+                };
+                let focused = self.wm.focused_in(workspace) == Some(*key);
+                let visible = workspace == current && !tile.is_empty();
+                entries.push(format!(
+                    "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                    key.connection.0,
+                    key.surface,
+                    workspace + 1,
+                    tile.x,
+                    tile.y,
+                    tile.width,
+                    tile.height,
+                    src_w,
+                    src_h,
+                    cfg_w,
+                    cfg_h,
+                    u8::from(cfg_active),
+                    u8::from(focused),
+                    u8::from(visible),
+                ));
+            }
+        }
+        let mut text = entries.join(";");
+        if text.len() > MAX_WM_STATUS_BYTES {
+            // All fields are ASCII digits/separators; find a safe ASCII cut.
+            let mut cut = MAX_WM_STATUS_BYTES;
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+        }
+        if text.is_empty() {
+            "-".to_string()
+        } else {
+            text
+        }
     }
 
     fn journal_text(&self) -> String {
@@ -1195,15 +1416,7 @@ impl SessionState {
             self.set_last_error("present references missing snapshot");
             return false;
         }
-        let meta = LayerMeta {
-            surface: layer.surface,
-            generation: layer.generation,
-            width: layer.width,
-            height: layer.height,
-            x: layer.x,
-            y: layer.y,
-            format: layer.format,
-        };
+        let meta = layer_meta_of(&layer);
         let arena_slice = self.snapshots.get(&layer.snapshot).and_then(|e| e.arena());
         if self.worker.ipc.is_none() {
             self.set_last_error("present without worker ipc");
@@ -1345,15 +1558,7 @@ impl SessionState {
                 self.set_last_error("hello references missing snapshot");
                 return false;
             }
-            metas.push(LayerMeta {
-                surface: layer.surface,
-                generation: layer.generation,
-                width: layer.width,
-                height: layer.height,
-                x: layer.x,
-                y: layer.y,
-                format: layer.format,
-            });
+            metas.push(layer_meta_of(layer));
         }
         if self.worker.ipc.is_none() {
             self.set_last_error("hello without worker ipc");
@@ -1432,15 +1637,7 @@ impl SessionState {
                 return false;
             };
             metas.push(ArenaLayer {
-                meta: LayerMeta {
-                    surface: layer.surface,
-                    generation: layer.generation,
-                    width: layer.width,
-                    height: layer.height,
-                    x: layer.x,
-                    y: layer.y,
-                    format: layer.format,
-                },
+                meta: layer_meta_of(layer),
                 offset: offset as u64,
                 len: len as u64,
             });
@@ -2047,6 +2244,19 @@ impl SessionState {
     }
 
     pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
+        if self.config.wm_enabled {
+            // WM removal emits input leave/enter while the surface proxy is
+            // still live, retires the retained scene entry and re-tiles the
+            // remaining visible workspace windows.
+            self.wm_drop_window(key);
+            if let Some(surface) = self.surfaces.remove(&key) {
+                let id = surface.id();
+                self.surface_keys.remove(&id);
+                self.xdg_records.remove(&id);
+            }
+            self.generations.remove(&key);
+            return;
+        }
         // Remove input focus/geometry while the surface proxy map still has
         // any live surface (so a legal leave can reference it), then retire the
         // surface and scene entry.
@@ -2058,6 +2268,17 @@ impl SessionState {
         }
         self.generations.remove(&key);
         self.dispatch_event(Event::RemoveSurface { surface: key }, 0);
+    }
+
+    /// Handle explicit xdg_toplevel destruction. In WM mode the window is
+    /// removed from its workspace immediately (re-tile/focus fallback); in the
+    /// unmanaged mode only input focus/geometry is retired as before.
+    pub(super) fn on_xdg_toplevel_destroy(&mut self, key: SurfaceKey) {
+        if self.config.wm_enabled {
+            self.wm_drop_window(key);
+        } else {
+            self.input_remove_toplevel(key);
+        }
     }
 
     fn ensure_initial_configure(&mut self, surface: &wl_surface::WlSurface) {
@@ -2138,18 +2359,87 @@ impl SessionState {
                             .and_modify(|g| *g = g.saturating_add(1))
                             .or_insert(1);
                         let generation = *generation;
-                        let layer = Layer {
+                        let width = entry.width;
+                        let height = entry.height;
+                        let format = entry.format;
+                        let mut layer = Layer {
                             surface: key,
                             snapshot: snapshot_id,
                             generation,
-                            width: entry.width,
-                            height: entry.height,
+                            width,
+                            height,
                             x: 0,
                             y: 0,
-                            format: entry.format,
+                            tile_width: width,
+                            tile_height: height,
+                            format,
                         };
                         self.snapshots.insert(snapshot_id, entry);
-                        let effects_result = self.core.reduce(Event::Commit { layer });
+                        let mut wm_new_window = false;
+                        let effects_result = if self.config.wm_enabled {
+                            let was_new = !self.wm.contains(key);
+                            wm_new_window = was_new;
+                            if was_new && !self.wm.map_window(key, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
+                                self.rejected_commits = self.rejected_commits.saturating_add(1);
+                                self.record_journal(JournalEvent::CommitRejected {
+                                    reason: state_error_code(&StateError::LayerLimit),
+                                });
+                                self.set_last_error("commit rejected: LayerLimit");
+                                self.complete_callbacks_now(callbacks);
+                                self.release_snapshot(snapshot_id);
+                                return;
+                            }
+                            let tile = self.wm.tile_for(key, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+                            match tile {
+                                Some(tile) if !tile.is_empty() => {
+                                    layer.x = tile.x;
+                                    layer.y = tile.y;
+                                    layer.tile_width = tile.width;
+                                    layer.tile_height = tile.height;
+                                }
+                                _ => {
+                                    layer.tile_width = width.max(1);
+                                    layer.tile_height = height.max(1);
+                                }
+                            }
+                            let visible = self.wm.is_visible(key)
+                                && tile.is_some_and(|tile| !tile.is_empty());
+                            let desired = self.wm_desired_visible_layers(Some(layer));
+                            let result = self.core.reduce(Event::WmCommit {
+                                layer,
+                                visible: desired,
+                                callback_pending: visible,
+                            });
+                            match result {
+                                Ok(effects) => {
+                                    self.bump_state_generation();
+                                    if visible {
+                                        if let Some(seq) = effects.iter().find_map(|e| match e {
+                                            Effect::Committed { seq } => Some(*seq),
+                                            _ => None,
+                                        }) {
+                                            if !callbacks.is_empty() {
+                                                self.callbacks.insert(seq, (connection, callbacks));
+                                            }
+                                        } else if !callbacks.is_empty() {
+                                            self.complete_callbacks_now(callbacks);
+                                        }
+                                    } else {
+                                        // Hidden-workspace commits retain their
+                                        // snapshot but are not presented; permit
+                                        // client progress without blocking.
+                                        self.complete_callbacks_now(callbacks);
+                                    }
+                                    self.apply_effects(effects, 0);
+                                    self.wm_sync_input();
+                                    self.wm_sync_configures();
+                                    return;
+                                }
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            self.core.reduce(Event::Commit { layer })
+                        };
                         match effects_result {
                             Ok(effects) => {
                                 self.bump_state_generation();
@@ -2187,6 +2477,10 @@ impl SessionState {
                                 self.set_last_error(format!("commit rejected: {err:?}"));
                                 self.complete_callbacks_now(callbacks);
                                 self.release_snapshot(snapshot_id);
+                                if wm_new_window {
+                                    self.wm.remove_window(key);
+                                    self.wm_refresh();
+                                }
                             }
                         }
                     }
@@ -3028,6 +3322,17 @@ impl SessionState {
         out.push_str(&format!("seat_keyboard_objects={}\n", self.keyboards.len()));
         out.push_str(&format!("seat_pointer_objects={}\n", self.pointers.len()));
         out.push_str(&format!(
+            "wm_enabled={}\n",
+            u8::from(self.config.wm_enabled)
+        ));
+        out.push_str(&format!("workspace={}\n", self.wm.current_workspace() + 1));
+        out.push_str(&format!("workspace_count={WORKSPACE_COUNT}\n"));
+        out.push_str(&format!("wm_windows={}\n", self.wm.window_count()));
+        out.push_str(&format!("wm_visible={}\n", self.wm.visible_windows().len()));
+        out.push_str(&format!("wm_focus={}\n", focus_label(self.wm.focused())));
+        out.push_str(&format!("wm_commands={}\n", self.wm_commands));
+        out.push_str(&format!("wm_layout={}\n", self.wm_layout_status()));
+        out.push_str(&format!(
             "synthetic_input_events={}\n",
             self.synthetic_input_events
         ));
@@ -3104,6 +3409,11 @@ impl SessionState {
                         self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
                         self.note_input_injection(InputCommandKind::Key, InputOutcome::Applied);
                         "ok synthetic-key applied\n".to_string()
+                    }
+                    Ok(InputResult::Consumed) => {
+                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                        self.note_input_injection(InputCommandKind::Key, InputOutcome::Consumed);
+                        "ok synthetic-key consumed\n".to_string()
                     }
                     Ok(result) => {
                         self.synthetic_input_ignored =
@@ -3355,6 +3665,7 @@ fn input_result_label(result: InputResult) -> &'static str {
         InputResult::Duplicate => "duplicate",
         InputResult::Limit => "limit",
         InputResult::Ignored => "ignored",
+        InputResult::Consumed => "consumed",
     }
 }
 
@@ -3365,6 +3676,7 @@ fn input_outcome(result: InputResult) -> InputOutcome {
         InputResult::Duplicate => InputOutcome::Duplicate,
         InputResult::Limit => InputOutcome::Limit,
         InputResult::Ignored => InputOutcome::Ignored,
+        InputResult::Consumed => InputOutcome::Consumed,
     }
 }
 
@@ -3585,6 +3897,8 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         generations: BTreeMap::new(),
         xdg_records: std::collections::HashMap::new(),
         input: InputState::new(),
+        wm: Wm::new(),
+        wm_commands: 0,
         keyboards: Vec::new(),
         pointers: Vec::new(),
         seat_objects: 0,
@@ -3955,6 +4269,8 @@ mod tests {
             generations: BTreeMap::new(),
             xdg_records: std::collections::HashMap::new(),
             input: InputState::new(),
+            wm: Wm::new(),
+            wm_commands: 0,
             keyboards: Vec::new(),
             pointers: Vec::new(),
             seat_objects: 0,
@@ -4016,6 +4332,8 @@ mod tests {
             height: 4,
             x: 0,
             y: 0,
+            tile_width: 4,
+            tile_height: 4,
             format: PixelFormat::Xrgb8888,
         }
     }

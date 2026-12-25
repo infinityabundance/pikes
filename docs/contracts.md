@@ -1,4 +1,4 @@
-# Pikes contracts (M0 executed subset + M1 synthetic headless seat/input + M1.1 real terminal app court)
+# Pikes contracts (M0 executed subset + M1 synthetic headless seat/input + M1.1 real terminal app court + M1.2 minimal WM)
 
 These are the contracts the current checkout implements and tests. Anything
 not listed here is `NOT IMPLEMENTED` (see `docs/compatibility.md`). Statuses
@@ -7,9 +7,13 @@ shell claim is made. M1 adds only the synthetic headless `wl_seat`/keyboard/
 pointer contract in §17 (authority-owned focus/serials, control-socket test
 injection; no physical devices). M1.1 adds only the real unmodified terminal
 application court in §20 plus the minimal protocol additions in §2/§17 (one
-unmodified `foot` terminal; no broad application compatibility claim). M2 Step
-0 adds only the compile-only probe contract in §12; no runtime accelerated
-behavior is implemented.
+unmodified `foot` terminal; no broad application compatibility claim). M1.2
+adds only the opt-in `--wm` authority-owned minimal tiling/focus/workspace
+mode and its real-`foot` + deterministic-client court in §21 (the default
+session mode remains the M0/M1 unmanaged stacked-toplevel contract; no broad
+Hyprland/Quickshell compatibility claim). M2 Step 0 adds only the
+compile-only probe contract in §12; no runtime accelerated behavior is
+implemented.
 
 ## 1. Process and ownership model
 
@@ -43,7 +47,10 @@ behavior is implemented.
 - **Minimal xdg-shell v1 toplevel subset:**
   - On the first `wl_surface.commit` for an xdg toplevel, the authority sends
     `xdg_toplevel.configure(0, 0, [])` and `xdg_surface.configure(serial)`
-    with a monotonically increasing nonzero serial.
+    with a monotonically increasing nonzero serial. In the opt-in `--wm` mode,
+    after a toplevel maps and whenever its tile or activation changes the
+    authority additionally sends tile-size/activated configures per §21; the
+    initial 0×0 configure and ack serial handling above are unchanged.
   - `xdg_surface.ack_configure(serial)` is accepted; only a matching current
     serial is recorded as acked. The authority does not change behavior on
     missing/mismatched acks in M0.
@@ -322,8 +329,11 @@ invariant is claimed yet).
   - Geometry/dimension/format fields are validated against checked bounds on
     encode/decode; malformed fields are rejected before state use.
 - **Arena message bounds:** `HelloArena` carries at most `MAX_LAYERS = 16`
-  layers (64-byte arena records; payload stays ≤ 64 KiB); `PresentArena` has a
-  fixed 40-byte payload. For each arena slice, `len` must equal the layer's
+  layers (M1.2 IPC version 2: 56-byte HELLO layer records and 72-byte arena
+  records; payload stays ≤ 64 KiB); `PresentArena` has a fixed 48-byte payload
+  (Present payload 32 bytes). Layer metadata carries source `width`/`height`
+  plus destination `tile_width`/`tile_height` (both >0 and ≤ 4096; unmanaged
+  mode sets tile = source). For each arena slice, `len` must equal the layer's
   exact pixel length (`width*height*4`, ≤ 8 MiB), `offset` must be a multiple
   of `ARENA_PAGE = 4096`, `offset + len` must not overflow and must be ≤
   `MAX_ARENA_BYTES` (64 MiB). Arena messages must carry exactly zero
@@ -1348,7 +1358,10 @@ advertised as a supported session or recovery mode.
     toplevel is unmapped/destroyed/role-destroyed/disconnected, focus falls
     back to the next most recent still-mapped toplevel, else none. Focus
     transitions emit `wl_keyboard.leave` (old surface, when still alive)
-    before `enter` (new surface) and a `modifiers` event after `enter`.
+    before `enter` (new surface) and a `modifiers` event after `enter`. (This
+    is the default unmanaged mode. With `--wm` enabled, keyboard/pointer
+    focus and interactive geometry are owned by the minimal WM in §21; the
+    same leave-before-enter/modifiers/serial rules apply.)
   - Pointer focus is output-space hit-testing over mapped xdg_toplevel
     geometry in the same stacking order as the software compositor (higher
     `SurfaceKey` = top). Output bounds are `[0,320) × [0,240)`; the pointer
@@ -1782,7 +1795,9 @@ advertised as a supported session or recovery mode.
   Omarchy shell/Quickshell compatibility, no broad application compatibility
   claim, no clipboard/primary selection transfer, no popups/subsurfaces/CSD,
   no tiling/workspaces/layer-shell, and the terminal is the only real app
-  tested. Timings are bounded debug-lab observations, not performance claims.
+  tested. (M1.2 later adds an opt-in `--wm` minimal tiling/focus/workspace
+  mode in §21; the M1.1 court itself runs the default unmanaged mode.) Timings
+  are bounded debug-lab observations, not performance claims.
 - **Image and pins (explicit network phase `./lab/run image`):** image
   `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app`, id
   `sha256:05d39d50f63fc21fb35ba9cf4e63b6f3259ec482776db999ad61e8ebf743e254`,
@@ -1888,3 +1903,156 @@ advertised as a supported session or recovery mode.
   `wl_data_device_manager` v3 object graph/compositor/seat minimum versions,
   expanded keymap text + `xkbcli compile-keymap` validation, and the
   non-toplevel surface commit guard.
+
+## 21. M1.2 minimal keyboard-driven tiling, focus and workspace management (`--wm` / `wm-court`)
+
+- **Scope and non-claims:** M1.2 adds an authority-owned, deterministic,
+  minimal window-management mode selected by `--wm` on `pikes session` (default
+  off: the M0/M1 unmanaged stacked-toplevel contract above remains the default
+  and is what all existing M0–M1.1 courts exercise). With `--wm`, the authority
+  owns three workspaces, a fixed non-overlapping column tiling policy, focus,
+  window order, tile geometry/configures and hidden-workspace snapshot
+  retention. Evidence is headless software 320×240 with synthetic keyboard/
+  pointer input through the existing private `ctl.sock` hooks; the only real
+  app is unmodified `foot 1.29.0-2` plus deterministic SHM test clients. There
+  is **no floating layout, no gaps setting, no user keybinding config, no
+  full WM/compositor config protocol, no layer-shell/panel, no lock/seat/login
+  integration, no physical GPU/input, no popups/subsurfaces/CSD, and no broad
+  Hyprland/Quickshell compatibility claim**. This is a minimal lab WM, not a
+  production window manager.
+- **Pure WM state (`src/core/wm.rs`, `#![deny(unsafe_code)]`, renderer-free):**
+  - `WORKSPACE_COUNT = 3` (`workspace` status is 1-based), total tracked
+    windows bounded by `MAX_LAYERS = 16` across all workspaces. Each workspace
+    has a stable bottom-to-top window order and a remembered focused window;
+    hidden windows remain tracked with their order/focus/layout membership.
+  - **Tiling policy:** for N≥1 windows in a workspace on output `W×H`, a
+    single window gets `(0,0,W,H)`. For N≥2, `base = W / N`; window i (stable
+    order, 0-based) gets `x = base*i`, `y = 0`, `height = H`, `width = base`
+    for i<N-1 and `width = W - base*(N-1)` for the last window (the last window
+    absorbs the integer remainder). Tiles are non-overlapping, gapless,
+    bounded by the output, and cover the full output width; if `W < N` then
+    `base=0`, earlier columns have zero width (empty, never presented) and the
+    last column gets `W`. No floating, gaps, overlap or per-window sizing.
+  - **Map/focus/remove:** a newly mapped xdg_toplevel is appended to the
+    current workspace, becomes its remembered focus, and is visible. Repeated
+    commits to an existing window do not change focus. Removing/destroying/
+    disconnecting a window removes it from its workspace; focus falls back
+    deterministically to the window now at `min(old_index, new_len-1)`, else
+    none. `focus_next`/`focus_prev` cycle with wrap; `swap_next`/`swap_prev`
+    swap the focused window with its neighbor in stable order (focus follows
+    the surface); `switch_workspace(i)` selects workspace `i` and restores its
+    remembered focus; `move_focused_to_workspace(i)` removes the focused window
+    from the current workspace (adjusting source focus), appends it to target
+    workspace `i` as target focus, and makes it hidden when `i != current`.
+  - **Visibility:** only the current workspace's windows are in the authority's
+    presented/visible scene and interactive input set. Other workspaces' windows
+    stay connected with retained authority snapshots/layers, are absent from
+    the worker scene (and its `Hello` restoration set), receive `leave` events
+    when hidden, and receive no keyboard/pointer input; switching back presents
+    their last committed retained contents even if the client overwrote
+    released SHM. Commits while hidden update the retained authority layer and
+    complete frame callbacks immediately without a worker Present, so hidden
+    clients are never blocked. All state is bounded; hostile duplicate/unknown
+    surfaces, out-of-range workspace indices and full-window-limit maps are
+    ignored/rejected without panics.
+- **Keyboard shortcuts (authority before client dispatch):** matched from the
+  authority-owned physical evdev keycode and `wl_keyboard.modifiers` depressed
+  mask (`Shift=1`, `Control=4`, `Mod1/Alt=8`; other latched/locked bits ignored;
+  Control suppresses Alt shortcuts). Only keys present in the static basic-US
+  keymap are bound: `Alt+h`/`Alt+l` focus previous/next tile; `Alt+Shift+h`/
+  `Alt+Shift+l` swap with previous/next; `Alt+1/2/3` switch workspace 1/2/3;
+  `Alt+Shift+1/2/3` move the focused window to workspace 1/2/3. Bound presses
+  execute the WM action and are consumed (`synthetic-key` returns
+  `ok synthetic-key consumed`; journal outcome code `Consumed=7`, a closed
+  schema extension); the matching release is also consumed and neither key
+  event nor held-key entry leaks to clients (`wl_keyboard.enter` keys exclude
+  consumed keys). Unbound keys (including when no client is focused, and
+  shortcuts when no window is focused) preserve the existing physical
+  press/release/modifier semantics, serials and focused-client delivery.
+  Missing/unknown/out-of-range keys are ignored/rejected safely. Shortcuts work
+  with no client focused and while a worker is stalled/killed because they are
+  handled on the authority input path.
+- **Protocol geometry and configures:** the initial `xdg_toplevel.configure(0,
+  0, [])` / `xdg_surface.configure(serial)` path above is unchanged. In `--wm`
+  mode, after a window maps (first buffer commit) and whenever its tile size or
+  activation changes (map/destroy/re-tile/move/workspace switch/focus change),
+  the authority sends, per visible window whose last configured state differs,
+  `xdg_toplevel.configure(tile_w, tile_h, states)` with state wire value `4`
+  (`activated`) for the focused window and `[]` otherwise, followed by
+  `xdg_surface.configure(serial)` using a monotonically increasing nonzero
+  serial; existing ack matching is unchanged. Popups/subsurfaces remain
+  unsupported. Clients that commit a buffer of a different size are composited
+  deterministically at the tile origin clipped to `min(source, tile)` (source
+  larger than tile is top-left cropped; smaller leaves the rest of the tile
+  background/transparent per format), and output bounds clip as before.
+- **Scene/composer and IPC metadata:** every `Layer`/`LayerMeta` carries source
+  `width`/`height` (snapshot pixel dimensions) and destination
+  `tile_width`/`tile_height` at `(x,y)` (unmanaged mode sets tile=source).
+  IPC version is 2 (`LAYER_RECORD_LEN=56`, `ARENA_LAYER_RECORD_LEN=72`,
+  `PRESENT_PAYLOAD_LEN=32`, `PRESENT_ARENA_PAYLOAD_LEN=48`); tile dimensions are
+  validated nonzero and ≤4096 on encode/decode. `layer_rect` is the effective
+  drawn rect `(x,y,min(width,tile_width),min(height,tile_height))`; software
+  full/damage composition and the GL worker clip to it, preserving opaque XRGB
+  and ARGB semantics, damage unions and the full-frame oracle. The core tracks
+  `visible: BTreeSet<SurfaceKey>` plus retained hidden scene layers: `WmCommit`
+  atomically inserts one commit and applies the ordered visible layer set
+  (emitting synthetic geometry-only `Present`/`Remove` effects with no client
+  callback); `WmSync` applies layout/visibility changes; `Hello`/restoration
+  include only visible layers; layout presents deferred during restoration are
+  reconciled after restoration acknowledgement; `RemoveSurface`/hidden removal
+  retain hidden snapshots until explicit destroy and release reference-counted
+  snapshots under the existing sealed-fd/arena ownership rules.
+- **Recovery preservation:** layout, workspace membership, per-workspace and
+  global focus, stable order, tile geometry and retained hidden contents are
+  authority state. Worker kill/replacement (idle and active `restore_pause`
+  before restore ack) restores the exact visible workspace pixels/layout with
+  unchanged accepted connection identities, client PIDs, workspace/focus/
+  order; hidden workspaces stay hidden; post-recovery typing reaches the same
+  focused client over the same connection; workspace switching after recovery
+  shows exact retained contents. No reconnect or stale/duplicate completion is
+  accepted.
+- **Status/control additions:** status exposes `wm_enabled`, `workspace`,
+  `workspace_count`, `wm_windows`, `wm_visible`, `wm_focus`, `wm_commands` and
+  `wm_layout` (one line of `;`-separated entries ordered by workspace then
+  window order; each entry is
+  `conn:surface:ws:x:y:tile_w:tile_h:src_w:src_h:cfg_w:cfg_h:cfg_active:focus:visible`,
+  `-` when empty, bounded ≤4096 bytes). `synthetic-key` may return
+  `ok synthetic-key consumed`. No new ctl commands or crates.
+- **Courts, bounds and artifacts:** default `./lab/run test` runs pure reducer
+  unit tests (`src/core/wm.rs` layout/remainder/focus/swap/workspace/move/
+  bounds/keybindings; `src/core/input.rs` WM input sync; `src/core/mod.rs`
+  hidden-retention/visible-only Hello; `src/backend/software.rs` tile clipping),
+  plus `tests/wm.rs` 3 real-Wayland-SHM integration tests (two-column and
+  three-column exact solid-scene oracles, configure sizes/active states, focus
+  shortcuts with leave/enter and non-leaking bound keys, workspace hide/show
+  with hidden commit + released-SHM overwrite retention, move/swap/destroy/
+  focus fallback, pointer tile hit-testing, idle + active recovery on copy and
+  arena transports with byte-exact restored pixels and FD/RSS bounds).
+  `./lab/run wm-court` runs `tests/wm_court.rs` (2 ignored tests, bounded
+  `PIKES_WM_COURT_TIMEOUT=300`, artifacts under `lab/artifacts/wm-court-*`):
+  two real unmodified `foot` terminals (`csd.preferred=none`, DejaVu Sans Mono
+  size 8, 320×240 initial) tiled as 160×240 columns with authority configure
+  sizes verified in status and foot source buffers resizing (observed
+  156×234 after tile configure; foot rounds to its cell grid), exact output
+  pixels for deterministic solid clients, focus shortcut typing to each
+  terminal's real PTY proof file (`ab`/`cd`), empty workspace + deterministic
+  solid full-output oracle, move to workspace with re-tile and exact solid+
+  foot-content tile, pointer hit-testing over tile rects, destroy re-tile with
+  deterministic focus fallback and real foot close/disconnect re-tile; and a
+  second recovery court with two real foot windows tiled on workspace 1 plus a
+  deterministic solid client on workspace 2: idle and active (`restore_pause`
+  before restore ack) worker kills restore byte-exact pre-kill pixels with new
+  epoch/worker PID, unchanged accepted connection IDs/client PIDs/focus/
+  workspace/order, no reconnect/stale/duplicate/rejected completions, hidden
+  solid client stays hidden and its overwritten released backing still restores
+  its retained snapshot color, typed input after idle and active recovery
+  reaches the focused foot's real PTY proof file (`ef`, `g`) over the same
+  connection, workspace switching after recovery works, and FD/RSS stay bounded
+  (observed FD 15→18, RSS +328 KiB in the recorded run); teardown verifies
+  terminal/shell/worker/authority PIDs gone. Exact pixel verification uses
+  independent expected background/solid-scene oracles byte-compared against the
+  output plus foot tile non-background counts and FNV-1a hashes; it is not OCR
+  or a glyph oracle. Warm debug-lab timings are reported separately and are not
+  performance claims. The default suite remains bounded and green; the
+  foot-based court is ignored by default and invoked only via `./lab/run
+  wm-court`.

@@ -3054,3 +3054,151 @@ storage are now implemented).
   paths. Guest DRM courts (`drm-court`, `drm-smithay-seam`, `drm-session-court`,
   `drm-wb-crash`, `drm-image`) — feature-gated guest modules and pinned guest
   artifacts were not changed; no guest/GPU/hardware run was performed.
+
+## Record: working tree (M1.2 minimal authority tiling/focus/workspaces with real-app WM court)
+
+- **Code state:** checkout `4a2e270` plus the M1.2 working tree: new pure
+  `src/core/wm.rs`; `src/core/{mod,input,journal}.rs`, `src/ipc.rs` (version 2
+  tile destination metadata), `src/backend/{software,gles_worker}.rs` tile
+  clipping, `src/session/{mod,wayland}.rs` opt-in `--wm` mode/configures/focus/
+  hidden retention, `src/main.rs` `--wm` flag, `tests/common/mod.rs` WM fixture
+  client + parse/oracle helpers, new `tests/wm.rs` (3 default tests) and
+  `tests/wm_court.rs` (2 ignored real-foot tests), `lab/manifest.env`
+  `PIKES_WM_COURT_TIMEOUT=300`, `lab/run` `wm-court` command. No new crates;
+  `Cargo.lock` unchanged; image unchanged (`pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app`,
+  id `sha256:05d39d50f63fc21fb35ba9cf4e63b6f3259ec482776db999ad61e8ebf743e254`).
+  Toolchain `rustc/cargo 1.100.1`; Omarchy fixture `v4.6.3` commit unchanged.
+- **Scope and non-claims:** M1.2 adds an **opt-in** `--wm` production
+  authority mode (default remains M0/M1 unmanaged stacked toplevels) with a
+  pure deterministic 3-workspace column tiling/focus policy, authority-owned
+  `Alt+h/l`, `Alt+Shift+h/l`, `Alt+1/2/3`, `Alt+Shift+1/2/3` shortcuts, tile
+  size/`activated` xdg configures, destination tile clipping metadata, hidden
+  workspace snapshot retention and worker-recovery preservation. Evidence is
+  headless software 320×240 with synthetic keyboard/pointer input through the
+  private `ctl.sock` hooks; real apps are unmodified `foot 1.29.0-2` terminals
+  plus deterministic SHM clients. **No floating layout, gaps setting,
+  keybinding config, full WM config, layer-shell/panel, lock/seat/login,
+  physical GPU/input, clipboard transfer, popups/subsurfaces/CSD or broad
+  Hyprland/Quickshell compatibility** is implemented or claimed; this is not a
+  production WM and `--wm` is not the default session mode.
+- **Pure reducer/court scenarios (default suite `tests/wm.rs` + unit tests):**
+  - `src/core/wm.rs`: deterministic layout for 1, 2, 3 and 1..=16 windows
+    (single full 320×240; two 160/160; three 106/106/108 with last absorbing
+    remainder; full coverage; narrow-output zero-width columns), focus
+    cycle/wrap, swap, deterministic removal fallback, workspace hide/restore
+    order/focus memory, move-to-workspace re-tile, `MAX_LAYERS=16` bound, and
+    all shortcut/modifier matching (including Control suppression and unknown
+    keys) with bounded consumed-key tracking.
+  - `src/core/input.rs` WM visibility sync (only visible tiles hit-testable,
+    atomic focus/pointer leave/enter, pointer motion on tile geometry change,
+    hidden/unknown focus rejected); `src/core/mod.rs` hidden-layer retention
+    and visible-only `Hello`; `src/backend/software.rs` tile clipping of large
+    and small sources plus full/damage parity.
+  - `tests/wm.rs` (3 real-Wayland-SHM tests): two-column/three-column exact
+    solid-scene oracles, configure sizes `160×240`/`106×240`/`108×240` and
+    `activated` state, focus shortcuts leave/enter + bound keys not delivered
+    and unbound keys routed only to focused client, workspace hide/show with
+    hidden commit callback completion and overwritten released-SHM retention,
+    move/swap/destroy/focus fallback, pointer tile hit-testing/local coords and
+    button routing, idle + active `restore_pause` worker kill on copy and arena
+    transports with byte-exact restored pixels, unchanged connection IDs/focus/
+    workspace/order and FD/RSS bounds. All 3 pass in `./lab/run test`.
+- **Real-foot WM court (`tests/wm_court.rs`, `./lab/run wm-court`):**
+  - *Tiling/focus/workspaces/pointer*
+    (`wm_court_real_terminals_tiling_focus_workspaces_and_pointer`, PASS):
+    two unmodified foot terminals mapped sequentially; window 1 single
+    320×240 (configured `320×240`, source `318×234`), window 2 maps -> tiled
+    `160×240` columns (`x=0`/`x=160`), both configured `160×240` (A inactive,
+    B active) and both source `156×234` (foot cell-grid rounding); output
+    left/right tiles have 36,504 non-background pixels each; FNV hashes
+    initial `0x8a57ea40379fb055`, after `ab` `0xd6685822e2cf167a`, after `cd`
+    `0x2348867a34b3277d`; Alt+h focuses A and Alt+l B, typing `ab`/`cd` reaches
+    the corresponding real PTY proof files (`proof_a=["ab"]`,
+    `proof_b=["cd"]`) over real `wl_keyboard` events; Alt+2 shows empty
+    workspace 2 (exact background), deterministic solid client C fills it with
+    exact full-output solid color `[0x70,0x80,0x90,0xFF]` (`COL_C`), compared
+    byte-exact against the independent `expected_solid_scene` oracle; Alt+1
+    restores workspace 1
+    byte-equal to pre-switch (`restored_matches_pre_switch=true`, hash
+    `0x2348867a34b3277d`); Alt+Shift+2 moves foot B to workspace 2, workspace 1
+    re-tiles foot A full 320×240 (configured `320×240`, source resized to
+    `318×234`, hash `0x57eb1b1b8ee4aff9`); Alt+2 shows solid C left tile exact
+    and foot B right tile (36,504 non-background pixels); pointer moves hit C
+    then B tile rects with surface-local coords `(20,10)`/`(40,10)` and button
+    events delivered to C; Alt+h focuses C then destroying C re-tiles foot B
+    full 320×240 with focus fallback to B; closing foot B (real disconnect)
+    empties workspace 2, clears focus, and workspace 1's foot A remains alive
+    and restores. Total elapsed 304 ms (debug-lab).
+  - *Worker-kill recovery across tiled multi-window + hidden workspace*
+    (`wm_court_worker_kill_preserves_tiled_multi_window_and_workspace_state`,
+    PASS): workspace 1 has real foot A+B tiled `160×240`; workspace 2 has
+    deterministic solid client C full `320×240` (original layout includes C
+    hidden, `connection=3`). Captured `pre_kill_hash=0x8a57ea40379fb055`,
+    `connection_ids=1,2,3`, focus `2:5`. Overwrote C's released backing with
+    another color without commit. Idle `SIGKILL` of worker: epoch 1→2,
+    worker PID 64→110, restored output byte-equal to pre-kill
+    (`restored_idle_equal=true`), accepted/active connections 3 and IDs
+    unchanged, terminal PIDs 65/87 unchanged/alive, workspace 1, `wm_windows=3`,
+    `wm_visible=2`, focus unchanged, stale/duplicate/rejected=0,
+    in_flight/pending_callbacks/restoring=0. Typing `ef Return` after recovery
+    reaches focused foot B's real PTY proof `["ef"]` over the same connection
+    (`hash_after_type=0x0148f1a99985228a`), foot A proof stays empty. Hidden C
+    remains hidden; workspace 2 switch shows exact retained solid C (not the
+    overwritten backing) and switching back restores tiled A+B. Active
+    recovery: armed `restore_pause`, killed current worker, replacement epoch
+    3 paused in `recovering` after writing its restored frame (PID 111,
+    pixel-equal pre-kill); killed paused replacement; epoch 4 (PID 112)
+    restored byte-equal (`restored_active_equal=true`, hash
+    `0x0148f1a99985228a`), all connection IDs/PIDs/focus/workspace invariants
+    held, and typing `g Return` after active recovery reaches foot B's proof
+    `["ef","g"]` again. Idle detect/recover 0/2005 µs, active
+    2216/27149 µs (debug-lab; not performance); authority FD baseline 15 max
+    18, RSS 5472→5800 KiB (+328 KiB); bounded journal contains `worker_failed`
+    and `restoration_completed`; total 221 ms; teardown verified foot A/B,
+    shell children, worker and authority PIDs gone.
+  - Pixel verification: independent exact solid/background oracles are
+    byte-compared for deterministic clients (including hidden retained solid
+    and empty workspace); foot tiles are checked by exact configure sizes in
+    status, resized foot source dims, non-background pixel counts and FNV
+    hashes, not OCR/glyph comparison.
+- **Commands, results and fresh artifacts:**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | 4 GiB/0 swap/2 CPU/256 PID limits, image id matches lock, rustc 1.100.1, Omarchy lock, no Python, foot banner + DejaVu monospace, isolation PASS. | `doctor-1798225991` |
+| `./lab/run fmt-fix`, `./lab/run fmt` | **PASS** | Formatting applied/checked (final). | `fmt-fix-1798226169`, `fmt-1798226170` |
+| `./lab/run clippy` | **PASS** | Default `--all-targets -- -D warnings` (final). | `clippy-1798226171` |
+| `./lab/run test` | **PASS** | **123 passed + 5 ignored**: 60 lib, 3 `app_protocol`, 8 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 7 input, 21 integration, 4 journal, 3 `wm`; ignored 2 `app_terminal`, 1 `faults_extended`, 2 `wm_court`; 21 s, peak 185,659,392 B, `oom_kill=0`. | `test-1798226172` |
+| `./lab/run faults` | **PASS** | **101/101 copy** and **101/101 arena**; copy FD 12/12 RSS 4940→4944 KiB (+4), arena FD 12/12 RSS 5072→5072 KiB; seed `0x50696b6573210001`. | `faults-1798226193` |
+| `./lab/run shell -- sh -c 'cargo test --locked --offline --test authority_boundary'` | **PASS** | Authority boundary **8/8** (no forbidden renderer/DRM tokens in production authority/core). | `shell-1798226043` |
+| `./lab/run app-court` | **PASS** | Existing M1.1 court 2/2: idle/active foot hashes/proofs `abc`,`d`,`A` unchanged; idle recover 2141 µs, active detect/recover 2844/27031 µs, FD 12/12, RSS delta 0 KiB, teardown clean. | `app-court-1798226195` |
+| `./lab/run wm-court` | **PASS** | New M1.2 court 2/2 real-foot tests: tiling/configures/focus proof `ab`/`cd`, exact solid workspace/hidden retention/pointer/move/swap/destroy/close; idle+active worker kill byte-exact, connection IDs `1,2,3`/PIDs/focus unchanged, post-recovery proof `ef`/`g`, hidden overwritten backing retained; FD 15→18, RSS +328 KiB, clean teardown. | `wm-court-1798226196` (summaries `wm-court-tiling-focus-workspaces.txt`, `wm-court-worker-kill-recovery.txt`) |
+| `./lab/run seam` | **PASS** | accelerated-seam clippy, probe 1/1, `authority_boundary` 8/8. | `seam-1798226043` |
+| `./lab/run gl-seam` | **PASS** | accelerated-gl clippy, `gles_worker` 1/1 (updated tile clip draw matches software reference), `egl_probe` 1/1, boundary 8/8, release `accelerated_gl` 5/5 (software llvmpipe only). | `gl-seam-1798226063` |
+| `./lab/run bench` | **PASS** | Release 8/8 (3.28 s tests, peak 315,211,776 B, `oom_kill=0`): direct 14.04, monolithic 33.91, split copy 51.44, split mapped 68.24, split arena 39.66 µs/frame; informational `split_cpu_budget_5pct=FAIL` 17.0%; no new performance claim. | `bench-1798226103` |
+| `./lab/run faults-extended --shard 0 --shards 100 --max-seconds 120 --debug` | **PASS** | Bounded extended shard smoke (not full 100k): **1000/1000** across all 7 courts (static 200, continuous 200, multi 200, retired 100, backpressure 100, output 100, mixed 100), wall 9548 ms, peak 30,748,672 B; receipts `faults-extended-shard-0-of-100.json`. | `faults-extended-1798226120` |
+
+- **What this record proves:** the opt-in `--wm` authority mode deterministically
+  tiles mapped xdg_toplevel windows into non-overlapping columns, sends tile
+  size/activation configures, changes focus/workspace via authority-consumed
+  Alt shortcuts, clips mismatched client buffers into tiles, hides non-current
+  workspaces from output/input while retaining their committed snapshots, and
+  preserves layout/workspace/focus/order and exact restored pixels across idle
+  and active worker kills with real unmodified `foot` terminals and deterministic
+  SHM clients. The default unmanaged M0–M1.1 contracts, faults, extended shard
+  smoke, app court, boundary, seam/gl-seam and bench remain green.
+- **What this record does not prove / non-claims:** `--wm` is opt-in and not
+  the default session mode; no floating/gaps/config/keybinding-config, no
+  layer-shell/panel/lock/seat/login, no physical GPU/DRM/EGL or physical input,
+  no clipboard/DnD transfer, no popups/subsurfaces/CSD, no multi-output/hotplug,
+  no broad application compatibility (only foot is real), and no Hyprland/
+  Quickshell integration. Foot's cell-grid rounding means exact pixel oracles
+  cover deterministic solid clients while foot tiles are verified by configure
+  sizes, source resize, non-background counts and hashes. Timings are warm
+  debug-lab observations, not performance claims.
+- **NOT RUN:** full `./lab/run faults-extended` 100,000-recovery campaign (a
+  bounded 1000/1000 shard smoke covers the changed visibility/restoration path;
+  the full campaign is heavyweight and locally invoked); guest DRM courts
+  (`drm-court`, `drm-smithay-seam`, `drm-session-court`, `drm-wb-crash`,
+  `drm-image`) — feature-gated guest modules and pinned guest artifacts were
+  unchanged and no guest/GPU/hardware run was performed.

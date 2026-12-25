@@ -10,7 +10,8 @@ and presents frames. Clients keep their Wayland connection and do not
 reconnect when the worker fails and is replaced.
 
 **Current milestone: M0 vertical slice plus M1 headless synthetic seat/input,
-M2 Steps 0/(a), a bounded M2(c) guest seam experiment, and M2 pre-work.**
+M1.1 real terminal app court, M1.2 minimal opt-in keyboard WM court, M2
+Steps 0/(a), a bounded M2(c) guest seam experiment, and M2 pre-work.**
 M2 Step 0 added the pinned accelerated lab image and a non-default,
 compile-only Smithay seam probe (`c8b68d2`). M2 step (a) (`333e6d4`) adds a
 non-default, feature-gated **software-GL worker contract experiment**
@@ -64,11 +65,23 @@ presentation-worker kills. Minimal protocol additions are a
 static basic-US keymap subset and toplevel-only scene role handling. This is
 one terminal only: **no broad application compatibility, GPU/DRM/EGL, physical
 seat/input/lock, Omarchy/Quickshell shell compatibility or diagnostic/model
-process**. There is still no hardware GPU/DRM/EGL presentation, physical
-seat/input, session-lock, Xwayland, Omarchy shell integration or diagnostic/
-model process. The Omarchy integration matrix in `docs/compatibility.md` is
-almost entirely `NOT IMPLEMENTED`; gate G4 is open. This is not a daily-driver
-compositor yet.
+process**. The working tree also adds **M1.2 minimal authority-owned keyboard
+tiling, focus and workspace management** (`./lab/run wm-court`,
+`tests/wm_court.rs`, opt-in `--wm` session flag, D41): three fixed workspaces,
+deterministic gapless non-overlapping column tiling, authority-owned `Alt+h/l`
+focus, `Alt+Shift+h/l` swap, `Alt+1/2/3` workspace-switch and
+`Alt+Shift+1/2/3` move-to-workspace shortcuts consumed before client dispatch,
+xdg_toplevel tile-size/`activated` configures, destination tile clipping
+metadata (IPC v2), and hidden-workspace snapshot retention that survives idle
+and active presentation-worker kills with unmodified `foot` terminals plus
+deterministic SHM clients. This is **minimal keyboard tiling/focus/workspaces
+only and opt-in**: no floating layout, gaps setting, user keybinding config,
+full WM config, layer-shell/panel, lock/seat/login, physical GPU/input,
+multi-output or broad WM/Hyprland/Quickshell compatibility. There is still no
+hardware GPU/DRM/EGL presentation, physical seat/input, session-lock, Xwayland,
+Omarchy shell integration or diagnostic/model process. The Omarchy integration
+matrix in `docs/compatibility.md` is almost entirely `NOT IMPLEMENTED`; gate
+G4 is open. This is not a daily-driver compositor yet.
 
 ## What works now (executed in the bounded Docker lab)
 
@@ -129,6 +142,29 @@ compositor yet.
   passed + 3 ignored in total; `app-court-1798223855` 2/2, FD 12/12, RSS delta
   ≤4 KiB. One terminal only — no broad app compatibility, no clipboard
   transfer, no popups/subsurface composition/CSD, no GPU/seat/lock.
+- **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
+  `tests/wm.rs`, `tests/wm_court.rs`, opt-in `--wm`, `docs/contracts.md` §21,
+  D41): pure renderer-free `src/core/wm.rs` (`#![deny(unsafe_code)]`) owns
+  three workspaces and up to 16 windows with stable per-workspace order and
+  remembered focus. Tiling is deterministic and gapless: a single window fills
+  `320×240`; N≥2 windows split into equal columns `base=W/N` at `x=base*i`
+  with the last window absorbing the remainder (no floating, gaps or overlap).
+  The authority sends tile-size + `activated` xdg_toplevel configures on the
+  existing serial/ack path, tags layers with destination tile metadata so the
+  software/GL worker clips `min(source,tile)` without snapshot copies, and
+  keeps non-current workspaces' layers/snapshots retained in core while
+  excluding them from the worker scene, `Hello` restoration and input
+  hit-testing (hidden commits complete callbacks immediately). Bound shortcuts
+  (`Alt+h/l`, `Alt+Shift+h/l`, `Alt+1/2/3`, `Alt+Shift+1/2/3`) are consumed on
+  the authority input path before client dispatch; unbound keys keep the M1
+  physical/focus-gated semantics. `./lab/run test` includes 3 focused `wm`
+  tests (123 passed + 5 ignored total); `./lab/run wm-court` passes 2/2 with
+  two real unmodified `foot` terminals tiled `160×240` (foot rounds its source
+  to its cell grid, observed `156×234`), PTY proofs `ab`/`cd`, exact solid
+  workspace/hidden-retention oracles, pointer tile hit-testing,
+  move/swap/destroy/close re-tiling and idle+active worker-kill recovery with
+  byte-exact restored pixels, unchanged connection IDs/PIDs/focus/order and
+  post-recovery proofs `ef`/`g`. Opt-in minimal WM only — not a production WM.
 - Bounded structured diagnostic journal (`src/core/journal.rs`, contract
   `docs/contracts.md` §18, decision D33): a closed typed event enum records
   redacted recovery/fault/supervision lifecycle metadata (client connect/
@@ -442,6 +478,12 @@ compositor yet.
   only, with a minimal deterministic focus policy and private-control-socket
   test injection; it does not claim evdev/libinput/udev/logind/seatd,
   login/session integration, lock state, or nested/physical presentation.
+- **No broad window management**: M1.2 `--wm` is an opt-in minimal keyboard
+  tiling/focus/workspace layer (fixed 3 workspaces, equal columns, fixed Alt
+  shortcuts). There is no floating layout, gaps setting, user keybinding or WM
+  configuration protocol, multi-output/hotplug, layer-shell/panel, window
+  rules, focus/urgency stacks or Hyprland/Quickshell compatibility. The default
+  session mode remains unmanaged stacked toplevels.
 - No session-lock, idle, portals/capture/screen-sharing or Xwayland.
 - No Omarchy Quickshell/Hyprland IPC adapter (`./lab/run omarchy` reports SKIP;
   the fixture is sparse and upstream tests rely on Python/Node).
@@ -568,8 +610,9 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol tests (112 passed + 3 ignored; foot app court and extended court ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm tests (123 passed + 5 ignored; foot app court, WM court and extended court ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
+./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery court (release default; receipts)
@@ -590,7 +633,8 @@ host. There is no Python anywhere.
 ./lab/run clean [--image] [--target] [--cargo]
 ```
 
-Session/worker options include `--snapshot-transport copy|mapped|arena`
+Session/worker options include `--wm` (opt-in minimal keyboard tiling/focus/
+workspace mode; default unmanaged), `--snapshot-transport copy|mapped|arena`
 (default `copy`), `--presenter software|accelerated|guest` (default `software`;
 `accelerated` requires the non-default `accelerated-gl` feature and `guest`
 the non-default `drm-session-court` feature with `--snapshot-transport copy`),
@@ -614,7 +658,13 @@ cases, observed oopses recorded rather than hidden; not physical GPU/R2/R3);
 including `wayland_split_arena`, `./lab/run app-court` runs the bounded offline
 unmodified `foot` terminal app court (idle and active `restore_pause`
 worker-kill state-preservation scenarios; artifacts under
-`lab/artifacts/app-court-*`, timeout `PIKES_APP_COURT_TIMEOUT=300`), and
+`lab/artifacts/app-court-*`, timeout `PIKES_APP_COURT_TIMEOUT=300`),
+`./lab/run wm-court` runs the bounded offline M1.2 minimal WM court (two real
+unmodified `foot` terminals tiled/focused/workspace-switched, deterministic
+solid clients for exact pixel oracles, pointer tile hit-testing, destroy/close
+re-tiling and idle+active worker-kill layout/workspace/focus preservation;
+artifacts under `lab/artifacts/wm-court-*`, timeout
+`PIKES_WM_COURT_TIMEOUT=300`), and
 `./lab/run faults` runs the seeded court on copy and arena. `./lab/run faults-extended` runs deterministic contiguous
 shards (`--shard S --shards N`) and writes
 `faults-extended-shard-<S>-of-<N>.json` receipts under the artifact directory;
@@ -636,6 +686,7 @@ src/
   lib.rs, main.rs        # session / worker / ctl process modes
   core/mod.rs            # pure deterministic reducer (deny unsafe)
   core/input.rs          # pure authority-owned synthetic seat/input focus/serials (deny unsafe)
+  core/wm.rs             # pure deterministic M1.2 tiling/focus/workspace/keybinding state (deny unsafe)
   arena.rs               # authority-owned persistent snapshot arena
   ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing (reused buffers)
   output.rs              # headless frame file with torn-frame detection
@@ -661,6 +712,8 @@ tests/
   input.rs               # M1 synthetic seat/keyboard/pointer court + recovery/stall dispatch
   app_protocol.rs        # M1.1 focused protocol tests (data-device graph, keymap, toplevel role guard)
   app_terminal.rs        # ignored M1.1 unmodified foot terminal court (run via ./lab/run app-court)
+  wm.rs                  # M1.2 minimal WM tiling/focus/workspace/configures/recovery integration tests
+  wm_court.rs            # ignored M1.2 real-foot WM + worker-kill recovery court (run via ./lab/run wm-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery court (shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing

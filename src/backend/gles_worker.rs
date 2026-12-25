@@ -248,17 +248,27 @@ impl GlesCompositor {
                 )
                 .map_err(|e| format!("GL background draw: {e}"))?;
             for layer in layers {
-                let layer_w = layer.meta.width as i32;
-                let layer_h = layer.meta.height as i32;
-                if layer_w <= 0 || layer_h <= 0 {
+                // Destination tile clip: the drawn region is the intersection of
+                // the source buffer and the destination tile at the layer origin.
+                let drawn_w = layer
+                    .meta
+                    .width
+                    .min(layer.meta.tile_width)
+                    .min(i32::MAX as u32) as i32;
+                let drawn_h = layer
+                    .meta
+                    .height
+                    .min(layer.meta.tile_height)
+                    .min(i32::MAX as u32) as i32;
+                if drawn_w <= 0 || drawn_h <= 0 {
                     continue;
                 }
                 let dest = Rectangle::new(
                     (layer.meta.x, layer.meta.y).into(),
-                    (layer_w, layer_h).into(),
+                    (drawn_w, drawn_h).into(),
                 );
-                let src = Rectangle::from_size(Size::from((layer_w, layer_h))).to_f64();
-                let local = Rectangle::from_size(Size::from((layer_w, layer_h)));
+                let src = Rectangle::from_size(Size::from((drawn_w, drawn_h))).to_f64();
+                let local = Rectangle::from_size(Size::from((drawn_w, drawn_h)));
                 let opaque: &[Rectangle<i32, Physical>] =
                     if layer.meta.format == PixelFormat::Xrgb8888 {
                         std::slice::from_ref(&local)
@@ -756,6 +766,8 @@ mod tests {
             height: 120,
             x: 0,
             y: 0,
+            tile_width: 160,
+            tile_height: 120,
             format: PixelFormat::Xrgb8888,
         };
         let meta2 = LayerMeta {
@@ -768,6 +780,8 @@ mod tests {
             height: 30,
             x: 27,
             y: 19,
+            tile_width: 40,
+            tile_height: 30,
             format: PixelFormat::Xrgb8888,
         };
         let px1 = xrgb_pattern(160, 120, 1);

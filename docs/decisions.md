@@ -2628,3 +2628,86 @@ integration or model is implemented.
   a corresponding real-app court and fresh evidence before broadening any
   compatibility claim. Keep the role guard, static-keymap honesty, private
   synthetic input gating and boundary checks.
+
+## D41 — M1.2 minimal authority-owned keyboard tiling/focus/workspaces (`--wm`), real-app WM court
+
+- **Decision:** Add an opt-in `--wm` session mode implementing the smallest
+  deterministic WM owned by the session authority (AGENTS.md ownership:
+  committed scene state, input focus, worker epochs). Pure state lives in
+  `src/core/wm.rs` (`#![deny(unsafe_code)]`, no protocol/renderer/FD/clock
+  handles): 3 workspaces, `MAX_LAYERS=16` total windows, stable per-workspace
+  order, per-workspace remembered focus, gapless non-overlapping column tiling
+  (`single fills; base = W/N; x = base*i; last window absorbs W - base*(N-1)`,
+  zero-width earlier columns if `W<N`), deterministic focus fallback
+  `min(old_index,new_len-1)`, swap/move/workspace transitions and bounded
+  consumed-key tracking. Shortcuts matched from authority evdev keycodes +
+  depressed modifiers: `Alt+h/l` focus prev/next, `Alt+Shift+h/l` swap,
+  `Alt+1/2/3` switch workspace, `Alt+Shift+1/2/3` move focused window; bound
+  press/release are consumed (no client leak, including `enter` keys) while
+  unbound keys/modifiers keep the M1 physical/focus-gated semantics. The
+  authority sends tile-size + `activated` xdg_toplevel configures using the
+  existing serial/ack path; `Layer`/`LayerMeta` gain destination
+  `tile_width`/`tile_height` (IPC version 2) so software/GL composition clips
+  `min(source,tile)` at the tile origin without copying snapshots. Core tracks
+  a `visible` subset and retained hidden layers: hidden workspaces' layers and
+  snapshots stay in `core.scene` (not sent to the worker or included in
+  `Hello`), hidden commits update retained contents and complete callbacks
+  immediately, switching/re-tiling emits synthetic Present/Remove with no
+  client callback, and restoration reconciles deferred layout presents after
+  the restored frame with existing snapshot/arena release rules. Status adds
+  `wm_*` fields/`wm_layout`; `synthetic-key` may report `consumed` (journal
+  closed outcome `Consumed=7`). The default session mode remains unmanaged so
+  all M0–M1.1 stacked/occluding-vs-arena/damage contracts and benches remain
+  directly comparable; `--wm` is a concrete production-authority mode exercised
+  by `tests/wm.rs` (3 default tests) and `./lab/run wm-court`
+  (`tests/wm_court.rs`, 2 ignored real-`foot` tests).
+- **Alternatives:** enabling tiling unconditionally by default (rejected for
+  this increment: it changes M0–M1.1 overlapping/occlusion and arena slot-reuse
+  contracts and every multi-client benchmark/fault court, losing direct
+  comparability; keep the opt-in flag and label it honestly); master/stack
+  layout (deferred: equal columns have simpler deterministic remainder math
+  and no floating); tile-sized snapshot cropping at commit (rejected: loses
+  source pixels on later wider tiles and adds copies; geometry metadata clips
+  at draw time); a separate WM daemon or client-side WM protocol (rejected:
+  authority owns committed scene/input focus/epochs and must preserve state
+  across worker replacement); full keybinding config file/protocol, Hyprland
+  IPC, layer-shell/panel, gaps/floating (rejected: out of this minimal
+  milestone and no observed shell caller yet); new crate or XKB library
+  (rejected: static keymap subset and evdev codes suffice for the bound
+  shortcuts).
+- **Risk / honest limits:** `--wm` is opt-in, so the default `pikes session`
+  still stacks toplevels and does not tile. No floating, gaps configuration,
+  user keybinding configuration, full WM config, layer-shell/panel, focus
+  stacks/Urgency, lock/seat/login, clipboard/DnD transfer, popups/subsurfaces/
+  CSD, physical GPU/input, multi-output or hotplug. Only unmodified `foot`
+  1.29.0-2 and deterministic 320×240 SHM clients are tested; foot rounds its
+  configured tile to its cell grid (observed 156×234 for a 160×240 tile), so
+  exact pixel oracles are for solid deterministic clients while foot tiles are
+  verified by configure sizes, source resize, non-background counts and
+  hashes. Hidden windows keep snapshots within the existing 16-layer/64 MiB
+  aggregate budget; rapid layout changes while a worker is stalled are bounded
+  by the existing in-flight cap/outbox queue and fail safely rather than
+  growing state. `wm_layout` status is bounded to 4096 bytes. No broad
+  Hyprland/Quickshell compatibility is claimed; `./lab/run omarchy` remains
+  SKIP and the Omarchy shell needs many unimplemented protocols.
+- **Acceptance (fresh bounded-lab artifacts in `docs/evidence.md`):** pure WM
+  reducer/input/software/core unit tests plus `tests/wm.rs` 3 integration
+  tests in `./lab/run test` PASS (123 passed + 5 ignored); `./lab/run wm-court`
+  PASS 2/2 with two real unmodified `foot` terminals tiled 160×240 columns
+  (single window 320×240 before the second maps), focus-cycled typing to PTY
+  proof files `ab`/`cd`, exact
+  solid workspace/hidden-retention oracles, pointer tile hit-testing,
+  move/swap/destroy/close re-tile + focus fallback, and idle + active
+  `restore_pause` worker-kill recovery byte-exact with unchanged connection
+  IDs/PIDs/focus/order, post-recovery PTY proof `ef`/`g`, hidden overwritten
+  SHM retention, workspace switching, FD/RSS bounds and clean teardown;
+  existing M1.1 `app-court` PASS 2/2; faults 101/101 copy+arena; bounded
+  extended shard smoke PASS 1000/1000 across all 7 courts; boundary 8/8,
+  seam/gl-seam, clippy/fmt and bench 8/8 remain green (no new performance
+  claim).
+- **Reverse if:** the Omarchy shell or a real app court needs tiling by
+  default, floating/gaps or configurable bindings; then promote the WM mode
+  (or a richer policy) with a new decision, preserve the existing court
+  evidence/labels, and extend the pure reducer + real-app court with fresh
+  artifacts before claiming broader compatibility. Keep layout/focus/state
+  authority-owned and worker-independent.

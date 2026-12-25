@@ -149,13 +149,15 @@ impl Rect {
     }
 }
 
-/// Layer rectangle `(x, y, width, height)` from layer metadata.
+/// Effective drawn layer rectangle: source `(width, height)` clipped to the
+/// destination tile `(tile_width, tile_height)` at the layer origin `(x, y)`.
+/// In the unmanaged mode the tile size equals the source size.
 pub fn layer_rect(meta: &LayerMeta) -> Rect {
     Rect::from_xywh(
         meta.x as i64,
         meta.y as i64,
-        meta.width as i64,
-        meta.height as i64,
+        meta.width.min(meta.tile_width) as i64,
+        meta.height.min(meta.tile_height) as i64,
     )
 }
 
@@ -426,10 +428,12 @@ pub fn compose_views_into(
         }
         let start_x = layer.meta.x as i64;
         let start_y = layer.meta.y as i64;
+        let drawn_w = lw.min(layer.meta.tile_width as i64);
+        let drawn_h = lh.min(layer.meta.tile_height as i64);
         let clip_x0 = start_x.max(0);
         let clip_y0 = start_y.max(0);
-        let clip_x1 = (start_x + lw).min(out_w);
-        let clip_y1 = (start_y + lh).min(out_h);
+        let clip_x1 = (start_x + drawn_w).min(out_w);
+        let clip_y1 = (start_y + drawn_h).min(out_h);
         if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
             continue;
         }
@@ -500,6 +504,8 @@ mod tests {
             height: h,
             x,
             y,
+            tile_width: w,
+            tile_height: h,
             format,
         }
     }
@@ -537,6 +543,84 @@ mod tests {
         assert_eq!(&out[0..4], &BACKGROUND);
     }
 
+    fn unique_pixels(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.extend_from_slice(&[x as u8, y as u8, 0x5A, 0xFF]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tile_rect_clips_large_source_and_positions_small_source() {
+        // Source 6x4 into a 4x3 tile at (2,1): only the source top-left 4x3 is
+        // drawn inside the tile; the rest of the output stays background.
+        let mut large = meta(2, 1, 6, 4, PixelFormat::Xrgb8888);
+        large.tile_width = 4;
+        large.tile_height = 3;
+        let layer = LayerPixels {
+            meta: large,
+            pixels: unique_pixels(6, 4),
+        };
+        let out = compose(8, 6, std::slice::from_ref(&layer));
+        assert_eq!(layer_rect(&layer.meta), Rect::from_xywh(2, 1, 4, 3));
+        for oy in 0..6i64 {
+            for ox in 0..8i64 {
+                let i = ((oy * 8 + ox) * 4) as usize;
+                let expected = if (2..6).contains(&ox) && (1..4).contains(&oy) {
+                    let sx = (ox - 2) as u8;
+                    let sy = (oy - 1) as u8;
+                    [sx, sy, 0x5A, 0xFF]
+                } else {
+                    BACKGROUND
+                };
+                assert_eq!(&out[i..i + 4], &expected, "pixel ({ox},{oy})");
+            }
+        }
+        // Damage composition must match the full-frame oracle for the same tile.
+        let mut damage_buf = vec![0u8; out.len()];
+        let views = [LayerView {
+            meta: layer.meta,
+            pixels: &layer.pixels,
+        }];
+        assert!(compose_damage_into(
+            &mut damage_buf,
+            8,
+            6,
+            &views,
+            Rect::from_xywh(0, 0, 8, 6)
+        ));
+        assert_eq!(damage_buf, out);
+
+        // Source 2x2 smaller than the 4x4 tile: positioned at tile origin,
+        // remaining tile/output pixels stay background (opaque XRGB only
+        // covers its effective min(source, tile) rect).
+        let mut small = meta(1, 1, 2, 2, PixelFormat::Xrgb8888);
+        small.tile_width = 4;
+        small.tile_height = 4;
+        let small_layer = LayerPixels {
+            meta: small,
+            pixels: unique_pixels(2, 2),
+        };
+        let out = compose(6, 6, std::slice::from_ref(&small_layer));
+        assert_eq!(layer_rect(&small_layer.meta), Rect::from_xywh(1, 1, 2, 2));
+        for oy in 0..6i64 {
+            for ox in 0..6i64 {
+                let i = ((oy * 6 + ox) * 4) as usize;
+                let expected = if (1..3).contains(&ox) && (1..3).contains(&oy) {
+                    let sx = (ox - 1) as u8;
+                    let sy = (oy - 1) as u8;
+                    [sx, sy, 0x5A, 0xFF]
+                } else {
+                    BACKGROUND
+                };
+                assert_eq!(&out[i..i + 4], &expected, "small pixel ({ox},{oy})");
+            }
+        }
+    }
+
     fn meta_id(id: u64, x: i32, y: i32, w: u32, h: u32, format: PixelFormat) -> LayerMeta {
         LayerMeta {
             surface: SurfaceKey {
@@ -548,6 +632,8 @@ mod tests {
             height: h,
             x,
             y,
+            tile_width: w,
+            tile_height: h,
             format,
         }
     }

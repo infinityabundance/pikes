@@ -171,6 +171,7 @@ pub enum InputOutcome {
     Limit = 4,
     Ignored = 5,
     Rejected = 6,
+    Consumed = 7,
 }
 
 /// Closed seat lifecycle event codes with counts only.
