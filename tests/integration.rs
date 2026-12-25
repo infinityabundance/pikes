@@ -851,3 +851,274 @@ fn arena_commit_during_restore_retires_only_after_ack() {
     sess.wait_output(epoch0 + 1, 3, T);
     sess.quit();
 }
+
+/// Adversarial multi-client arena slot reuse: acknowledging a publication does
+/// not prove the worker stopped reading that slot. The worker retains top
+/// layer A (frame 2) while composing c1's frame 3; replacing A with B releases
+/// A's snapshot, but its slot must stay quarantined until the worker
+/// acknowledges the superseding Present B, not merely because Hello/A was
+/// acked.
+///
+/// Deterministic interleaving (5-slot arena, A is c2's frame 2 at offset 0):
+/// 1. c2 (top layer) commits frame 2 -> offset 0 = A, then c1 commits frame 1
+///    -> offset 1. Both Present acks finish; output is frame 2.
+/// 2. Replace the worker with one armed with `after_import_pause`; its
+///    restoration Hello restores {c2: A(0), c1: frame1(1)} and is acknowledged.
+/// 3. c1 commits frame 3 -> offset 2, releasing and quarantining frame 1's
+///    slot. The worker imports c1's frame 3 (retaining A at offset 0) and
+///    pauses at `after_import_pause` BEFORE composing with the retained A.
+/// 4. While paused: c2 commits replacement B frame 4 -> offset 3 (releases and
+///    quarantines A) and c1 commits frame 5 -> offset 4 (frame 3's snapshot
+///    stays live because its Present is unacknowledged; all five slots stay
+///    occupied, retiring_slots=2, free=8192). Under the old publication-ack
+///    rule A would be freed immediately on B's commit and reused by frame 5,
+///    corrupting the retained layer (retiring_slots=0, free=163840). The
+///    published output is still frame 2 (Hello's render).
+/// 5. Release the pause: the worker composes frame 3 from the intact A slot
+///    (top pixels frame 2), then applies B and frame 5. Final output is frame 4
+///    (B top); destroying c2 leaves c1's frame 5 intact.
+#[test]
+fn arena_adversarial_multi_client_slot_reuse_waits_for_superseding_ack() {
+    let budget = 395_000u64; // page-rounded 397,312 = 5 fixture slots (77,824 each)
+    let slot_bytes = 77_824u64;
+    let mut sess = SessionProc::launch_arena_with_budget(3000, 2000, budget);
+    sess.wait_epoch_running(1, T);
+    let mut c1 = FixtureClient::connect(&sess.socket_path).expect("client 1");
+    let mut c2 = FixtureClient::connect(&sess.socket_path).expect("client 2");
+    let st = sess.status();
+    assert_eq!(st["arena_bytes"], "397312");
+    assert_eq!(st["arena_free_bytes"], "397312");
+    assert_eq!(st["accepted_connections"], "2");
+    let ids = st["active_connection_ids"].clone();
+
+    // c2 is the top layer (higher connection id). Commit it first so A uses
+    // offset 0, then commit c1's lower layer.
+    c2.commit_frame(2, T).expect("c2 frame 2");
+    sess.wait_output(1, 2, T);
+    c1.commit_frame(1, T).expect("c1 frame 1");
+    sess.wait_output(1, 2, T);
+    let st = sess.status();
+    assert_eq!(st["arena_retiring_slots"], "0");
+    assert_eq!(
+        st["arena_free_bytes"],
+        (397_312u64 - 2 * slot_bytes).to_string()
+    );
+
+    // Replace the worker with one that pauses after importing the next
+    // Present, before composing.
+    let epoch0 = sess.epoch();
+    sess.arm_fault("after_import_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output(epoch0 + 1, 2, T);
+
+    // c1 commits frame 3: authority allocates slot 2, sends Present(c1, f3),
+    // and quarantines frame 1's slot because the current worker scene still
+    // references it.
+    let seq_c1_3 = c1.begin_frame(3).expect("c1 begin frame 3");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "after_import_pause marker missing");
+    c1.wait_released(seq_c1_3 + 1, T)
+        .expect("release c1 frame 3");
+    let st = sess.status();
+    assert_eq!(st["arena_retiring_slots"], "1");
+
+    // While the worker is paused (holding A in its imported layer map),
+    // replace top A with B and commit another bottom frame.
+    let seq_c2_4 = c2.begin_frame(4).expect("c2 begin B frame 4");
+    c2.wait_released(seq_c2_4 + 1, T)
+        .expect("release c2 frame 4");
+    let seq_c1_5 = c1.begin_frame(5).expect("c1 begin frame 5");
+    c1.wait_released(seq_c1_5 + 1, T)
+        .expect("release c1 frame 5");
+
+    // Published output is still the restored frame 2 (the worker paused before
+    // composing frame 3), and no slot may have been recycled while paused.
+    let (hdr, pixels) = sess.read_output().expect("paused output readable");
+    assert_eq!(hdr.epoch, epoch0 + 1);
+    assert_eq!(pixels, expected_output(2), "paused output corrupted");
+    let st = sess.status();
+    assert_eq!(
+        st["arena_retiring_slots"], "2",
+        "released slots must stay quarantined until superseding ack: {st:?}"
+    );
+    assert_eq!(
+        st["arena_free_bytes"], "8192",
+        "all five slots must stay occupied (no reuse of retained slot): {st:?}"
+    );
+    // Frame 3's snapshot is still held by its unacknowledged in-flight Present.
+    assert_eq!(st["snapshots"], "3");
+    assert_eq!(st["ipc_fds_passed"], "0");
+
+    // Let the worker finish frame 3 with the intact A slot, then apply B and
+    // frame 5.
+    release_from_marker(&marker);
+    c1.wait_callback(seq_c1_3, T).expect("c1 frame 3 callback");
+    c2.wait_callback(seq_c2_4, T).expect("c2 frame 4 callback");
+    c1.wait_callback(seq_c1_5, T).expect("c1 frame 5 callback");
+    sess.wait_output(epoch0 + 1, 4, T);
+    let st = sess.status();
+    assert_eq!(st["arena_retiring_slots"], "0");
+    assert_eq!(
+        st["arena_free_bytes"],
+        (397_312u64 - 2 * slot_bytes).to_string()
+    );
+    assert_eq!(st["snapshots"], "2");
+    assert_eq!(st["in_flight"], "0");
+    assert_eq!(st["pending_callbacks"], "0");
+
+    // Destroy top client c2's surface: the remaining c1 frame 5 must still be
+    // intact in its arena slot.
+    c2.destroy_surface().expect("destroy c2 surface");
+    sess.wait_output(epoch0 + 1, 5, T);
+    sess.wait_status(
+        |s| {
+            s["snapshots"] == "1" && s["arena_retiring_slots"] == "0" && s["pending_removes"] == "0"
+        },
+        T,
+        "removal acknowledged and arena slot reclaimed",
+    );
+    let st = sess.status();
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["arena_retiring_slots"], "0");
+    assert_eq!(
+        st["arena_free_bytes"],
+        (397_312u64 - slot_bytes).to_string()
+    );
+    assert_eq!(st["accepted_connections"], "2");
+    assert_eq!(st["active_connections"], "2");
+    assert_eq!(st["active_connection_ids"], ids);
+    assert_eq!(st["duplicates_ignored"], "0");
+    assert_eq!(st["stale_rejected"], "0");
+    assert_eq!(st["in_flight"], "0");
+    assert_eq!(st["pending_callbacks"], "0");
+    sess.quit();
+}
+
+/// Resumed retired worker after slots would otherwise be recycled / cross-epoch
+/// reader test: a superseded worker that is still alive (stalled, retired alive
+/// by the progress deadline) continues to pin every slot that was published to
+/// its epoch, even after the new epoch overwrote `sent` with its own Hello ack
+/// and even after the new epoch acknowledged a replacement Present.
+#[test]
+fn arena_retired_worker_pins_slots_across_epochs_until_reaped() {
+    let budget = 320_000u64; // page-rounded 323,584 = 4 fixture slots (77,824 each)
+    let slot_bytes = 77_824u64;
+    let arena_bytes = 323_584u64;
+    // Small stall deadline retires the paused restore worker alive; a modest
+    // retire grace keeps it alive across the pressure commits below.
+    let mut sess = SessionProc::launch_arena_with_budget(150, 1500, budget);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+    let st = sess.status();
+    let ids = st["active_connection_ids"].clone();
+    assert_eq!(st["arena_bytes"], arena_bytes.to_string());
+
+    // Epoch 2 restores S1 but pauses in Hello completion while holding S1 in
+    // its layer map.
+    let epoch0 = sess.epoch();
+    sess.arm_fault("restore_pause");
+    sess.kill_worker(Signal::KILL);
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "restore_pause marker missing");
+
+    // The stall deadline retires epoch 2 alive and starts epoch 3, which
+    // restores and acknowledges S1 and becomes Running while epoch 2 lives.
+    let epoch3 = epoch0 + 2;
+    sess.wait_epoch_running(epoch3, T);
+    sess.wait_output(epoch3, 1, T);
+    let st = sess.status();
+    assert_eq!(st["retired_workers"], "1", "epoch 2 must be retired alive");
+    assert_eq!(st["epoch"], epoch3.to_string());
+
+    // Commit frame 2, replacing S1. Epoch 3 no longer references S1 after the
+    // Present ack, but retired epoch 2 still holds S1's slot, so it stays
+    // quarantined. The old rule overwrote `sent` with epoch 3's Hello ack and
+    // freed S1 immediately.
+    client.commit_frame(2, T).expect("frame 2");
+    sess.wait_output(epoch3, 2, T);
+    let st = sess.status();
+    assert_eq!(
+        st["retired_workers"], "1",
+        "retired worker reaped too early"
+    );
+    assert!(
+        st["arena_retiring_slots"].parse::<u64>().unwrap() >= 1,
+        "S1 slot must remain quarantined while retired epoch 2 lives: {st:?}"
+    );
+
+    // Pressure slot reuse while the retired worker is alive; only S1's slot
+    // stays pinned (newer snapshots were never published to epoch 2).
+    for frame in 3..=4u32 {
+        client.commit_frame(frame, T).expect("pressure frame");
+        sess.wait_output(epoch3, frame, T);
+        let st = sess.status();
+        assert_eq!(
+            st["retired_workers"], "1",
+            "retired worker reaped too early"
+        );
+        assert_eq!(st["arena_retiring_slots"], "1");
+        assert_eq!(st["snapshots"], "1");
+    }
+    let st = sess.status();
+    assert!(st["arena_allocations"].parse::<u64>().unwrap() >= 4);
+    assert_eq!(st["arena_retiring_slots"], "1");
+    let free_quarantined = st["arena_free_bytes"].parse::<u64>().expect("free bytes");
+    assert_eq!(
+        free_quarantined,
+        arena_bytes - 2 * slot_bytes,
+        "one live + one quarantined slot must be occupied"
+    );
+
+    // Let retired epoch 2 resume: it reports a stale completion that must be
+    // rejected without affecting the current epoch's output or connection.
+    let stale_before = sess.val_u64("stale_rejected");
+    release_from_marker(&marker);
+    sess.wait_status(
+        |s| s["stale_rejected"].parse::<u64>().unwrap_or(0) > stale_before,
+        T,
+        "stale completion from retired epoch 2 rejected",
+    );
+    let epoch3_pid = sess.worker_pid();
+    assert!(epoch3_pid > 0);
+    let expected4 = expected_output(4);
+    for _ in 0..50 {
+        let (hdr, pixels) = sess.read_output().expect("published output readable");
+        assert_eq!(hdr.epoch, epoch3);
+        assert_eq!(hdr.pid, epoch3_pid);
+        assert_eq!(pixels, expected4);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let st = sess.status();
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connection_ids"], ids);
+    assert_eq!(st["worker_pid"], epoch3_pid.to_string());
+
+    // Retired worker grace expires: S1's slot is reclaimed and free space
+    // recovers with no quarantined slots left.
+    let st = sess.wait_status(
+        |s| s["retired_workers"] == "0" && s["arena_retiring_slots"] == "0",
+        T,
+        "retired worker reaped and S1 slot reclaimed",
+    );
+    assert_eq!(st["snapshots"], "1");
+    let free_reclaimed = st["arena_free_bytes"].parse::<u64>().expect("free bytes");
+    assert_eq!(free_reclaimed, arena_bytes - slot_bytes);
+    assert!(free_reclaimed >= free_quarantined + slot_bytes);
+
+    // Subsequent commits work over the same connection and stay bounded.
+    client.commit_frame(5, T).expect("frame 5 after reaping");
+    sess.wait_output(epoch3, 5, T);
+    let st = sess.status();
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connection_ids"], ids);
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["arena_retiring_slots"], "0");
+    assert_eq!(st["in_flight"], "0");
+    assert_eq!(st["pending_callbacks"], "0");
+    assert_eq!(st["duplicates_ignored"], "0");
+    assert!(st["stale_rejected"].parse::<u64>().unwrap() >= 1);
+    sess.quit();
+}

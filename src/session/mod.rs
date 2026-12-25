@@ -3,7 +3,7 @@
 
 mod wayland;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -142,10 +142,14 @@ pub struct SnapshotEntry {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
-    /// For arena slots: the last `(epoch, seq)` message that referenced this
-    /// slot. Its retirement waits for that epoch to acknowledge `seq` or for
-    /// the epoch's worker process to be gone.
-    pub sent: Option<(u64, u64)>,
+    /// For arena slots: every worker epoch to which a message referencing
+    /// this slot was successfully sent. Retirement requires each such epoch
+    /// either to have acknowledged a superseding operation that no longer
+    /// references the slot (current epoch) or to have been conclusively reaped
+    /// (superseded epoch). Acknowledging the original publication alone is
+    /// not sufficient: the worker may still retain the slot in a composed
+    /// layer map.
+    pub sent_epochs: BTreeSet<u64>,
 }
 
 impl SnapshotEntry {
@@ -257,15 +261,137 @@ struct RetiredWorker {
     epoch: u64,
 }
 
-/// An arena slot awaiting retirement. `epoch`/`seq` identify the last message
-/// that published the slot's contents; the slot is reusable only after the
-/// worker acknowledgement watermark covers `seq` (current epoch) or after no
-/// retired worker of `epoch` remains (superseded epoch).
+/// An arena slot awaiting retirement. `reader_epochs` lists every worker epoch
+/// that was sent a reference to the slot; it is reusable only when each epoch
+/// has acknowledged a superseding operation that no longer references the
+/// slot (current epoch) or has no live retired worker process (superseded).
 struct ArenaRetire {
     offset: usize,
     alloc_len: usize,
-    epoch: u64,
+    reader_epochs: BTreeSet<u64>,
+}
+
+/// One successfully sent authority-to-worker message that changes the worker's
+/// layer map, tagged with the session sequence that acknowledges it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorkerOpKind {
+    /// Full layer map replacement: `(surface, arena offset)` in send order.
+    Hello(Vec<(SurfaceKey, u64)>),
+    Present {
+        surface: SurfaceKey,
+        offset: u64,
+    },
+    Remove {
+        surface: SurfaceKey,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkerOp {
     seq: u64,
+    kind: WorkerOpKind,
+}
+
+/// Authority-side shadow of the current worker epoch's applied layer map.
+///
+/// The authority pushes every successfully sent layer-affecting arena message
+/// in monotonically increasing `seq` order and applies it only when the worker
+/// acknowledges that `seq` (or a later one). Until a send is acknowledged it
+/// still counts as a possible reader of the arena offsets it references.
+///
+/// The shadow is cleared whenever the current worker ends; old epochs are
+/// tracked conservatively through the retired-worker process list instead.
+#[derive(Debug, Default)]
+struct WorkerSceneShadow {
+    pending: VecDeque<WorkerOp>,
+    scene: BTreeMap<SurfaceKey, u64>,
+}
+
+impl WorkerSceneShadow {
+    fn push(&mut self, seq: u64, kind: WorkerOpKind) {
+        // In Running, seq allocation order equals send order. On restoration
+        // completion, queued PendingPresents were allocated after the Hello seq
+        // and before the removal seqs allocated at completion, so sends remain
+        // monotonic; `apply_ack(seq)` may therefore drain a FIFO prefix.
+        debug_assert!(
+            self.pending.back().is_none_or(|back| back.seq < seq),
+            "worker layer ops must be sent in increasing seq order"
+        );
+        self.pending.push_back(WorkerOp { seq, kind });
+    }
+
+    fn push_hello(&mut self, seq: u64, layers: Vec<(SurfaceKey, u64)>) {
+        self.push(seq, WorkerOpKind::Hello(layers));
+    }
+
+    fn push_present(&mut self, seq: u64, surface: SurfaceKey, offset: u64) {
+        self.push(seq, WorkerOpKind::Present { surface, offset });
+    }
+
+    fn push_remove(&mut self, seq: u64, surface: SurfaceKey) {
+        self.push(seq, WorkerOpKind::Remove { surface });
+    }
+
+    /// Apply all pending ops acknowledged by `seq` (inclusive) in FIFO order.
+    /// Duplicate or lower sequence acknowledgements are idempotent.
+    fn apply_ack(&mut self, seq: u64) {
+        while let Some(front) = self.pending.front() {
+            if front.seq > seq {
+                break;
+            }
+            let op = self.pending.pop_front().expect("front exists");
+            match op.kind {
+                WorkerOpKind::Hello(layers) => {
+                    self.scene = layers.into_iter().collect();
+                }
+                WorkerOpKind::Present { surface, offset } => {
+                    self.scene.insert(surface, offset);
+                }
+                WorkerOpKind::Remove { surface } => {
+                    self.scene.remove(&surface);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.scene.clear();
+    }
+
+    /// True if the current worker may read `offset`: it is present in the
+    /// applied layer map or referenced by any pending unacknowledged send.
+    fn references_offset(&self, offset: u64) -> bool {
+        self.scene.values().any(|&o| o == offset)
+            || self.pending.iter().any(|op| match &op.kind {
+                WorkerOpKind::Hello(layers) => layers.iter().any(|(_, o)| *o == offset),
+                WorkerOpKind::Present { offset: o, .. } => *o == offset,
+                WorkerOpKind::Remove { .. } => false,
+            })
+    }
+}
+
+/// True if an arena slot may be recycled. Every reader epoch must either have
+/// no live retired worker (superseded epochs) or, for the current epoch, no
+/// remaining reference in the shadow (applied scene or pending sends). A
+/// retired worker of any epoch blocks conservatively, including the current
+/// epoch. An empty reader set (never sent to any worker) is immediately safe.
+fn arena_slot_reusable(
+    offset: u64,
+    reader_epochs: &BTreeSet<u64>,
+    current_epoch: u64,
+    shadow: &WorkerSceneShadow,
+    retired_epochs: &BTreeSet<u64>,
+) -> bool {
+    reader_epochs.iter().all(|&epoch| {
+        if retired_epochs.contains(&epoch) {
+            false
+        } else if epoch == current_epoch {
+            !shadow.references_offset(offset)
+        } else {
+            true
+        }
+    })
 }
 
 struct WorkerRuntime {
@@ -280,6 +406,7 @@ struct WorkerRuntime {
     fault_counter: u64,
     outstanding_since: Option<Instant>,
     last_progress: Instant,
+    shadow: WorkerSceneShadow,
 }
 
 impl WorkerRuntime {
@@ -296,6 +423,7 @@ impl WorkerRuntime {
             fault_counter: 0,
             outstanding_since: None,
             last_progress: now,
+            shadow: WorkerSceneShadow::default(),
         }
     }
 }
@@ -477,8 +605,9 @@ impl SessionState {
         self.flush_arena_retire();
     }
 
-    /// Remove a snapshot and retire its arena slot (if any) according to the
-    /// worker acknowledgement watermark / retired-worker quarantine.
+    /// Remove a snapshot and retire its arena slot (if any). A slot that was
+    /// never sent to a worker is immediately reusable; a published slot waits
+    /// until every reader epoch relinquishes it or is conclusively reaped.
     fn release_snapshot(&mut self, id: SnapshotId) {
         let Some(entry) = self.snapshots.remove(&id) else {
             return;
@@ -487,17 +616,16 @@ impl SessionState {
             offset, alloc_len, ..
         } = entry.storage
         {
-            match entry.sent {
-                Some((epoch, seq)) if seq > 0 => {
-                    self.arena_retire.push(ArenaRetire {
-                        offset,
-                        alloc_len,
-                        epoch,
-                        seq,
-                    });
-                    self.flush_arena_retire();
-                }
-                _ => self.free_arena_slot(offset, alloc_len),
+            let reader_epochs = entry.sent_epochs;
+            if reader_epochs.is_empty() {
+                self.free_arena_slot(offset, alloc_len);
+            } else {
+                self.arena_retire.push(ArenaRetire {
+                    offset,
+                    alloc_len,
+                    reader_epochs,
+                });
+                self.flush_arena_retire();
             }
         }
     }
@@ -508,26 +636,26 @@ impl SessionState {
         }
     }
 
-    /// Return retired arena slots whose publication can no longer be read by
-    /// any live worker process. Slots released for a superseded epoch wait for
-    /// all retired workers of that epoch to be reaped; slots released for the
-    /// current epoch wait for its presentation acknowledgement watermark.
+    /// Return retired arena slots that no worker epoch can still read: either
+    /// the current epoch's shadow no longer references the offset, or the
+    /// superseded reader epoch has been conclusively reaped.
     fn flush_arena_retire(&mut self) {
         if self.arena.is_none() || self.arena_retire.is_empty() {
             return;
         }
         let current_epoch = self.core.epoch.0;
-        let presented = self.core.presented_seq;
-        let retired_epochs: Vec<u64> = self.worker.retired.iter().map(|r| r.epoch).collect();
+        let retired_epochs: BTreeSet<u64> = self.worker.retired.iter().map(|r| r.epoch).collect();
+        let shadow = &self.worker.shadow;
         let mut keep = Vec::new();
         let mut free = Vec::new();
         for record in self.arena_retire.drain(..) {
-            let safe = if record.epoch == current_epoch {
-                presented >= record.seq
-            } else {
-                !retired_epochs.contains(&record.epoch)
-            };
-            if safe {
+            if arena_slot_reusable(
+                record.offset as u64,
+                &record.reader_epochs,
+                current_epoch,
+                shadow,
+                &retired_epochs,
+            ) {
                 free.push((record.offset, record.alloc_len));
             } else {
                 keep.push(record);
@@ -603,10 +731,13 @@ impl SessionState {
                 if passes_fd {
                     self.ipc_fds_passed = self.ipc_fds_passed.saturating_add(1);
                 }
-                if arena_slice.is_some() {
+                if let Some((offset, _alloc_len, _len)) = arena_slice {
                     if let Some(entry) = self.snapshots.get_mut(&layer.snapshot) {
-                        entry.sent = Some((epoch, seq));
+                        entry.sent_epochs.insert(epoch);
                     }
+                    self.worker
+                        .shadow
+                        .push_present(seq, layer.surface, offset as u64);
                 }
                 true
             }
@@ -636,6 +767,9 @@ impl SessionState {
         ) {
             Ok(()) => {
                 self.ipc_messages = self.ipc_messages.saturating_add(1);
+                if self.config.snapshot_transport == SnapshotTransport::Arena {
+                    self.worker.shadow.push_remove(seq, surface);
+                }
                 true
             }
             Err(e) => {
@@ -734,6 +868,10 @@ impl SessionState {
                 len: len as u64,
             });
         }
+        let hello_layers: Vec<(SurfaceKey, u64)> = metas
+            .iter()
+            .map(|layer| (layer.meta.surface, layer.offset))
+            .collect();
         let Some(ipc) = self.worker.ipc.as_ref() else {
             self.set_last_error("hello without worker ipc");
             return false;
@@ -748,9 +886,10 @@ impl SessionState {
                 self.ipc_messages = self.ipc_messages.saturating_add(1);
                 for layer in layers {
                     if let Some(entry) = self.snapshots.get_mut(&layer.snapshot) {
-                        entry.sent = Some((epoch.0, seq));
+                        entry.sent_epochs.insert(epoch.0);
                     }
                 }
+                self.worker.shadow.push_hello(seq, hello_layers);
                 true
             }
             Err(e) => {
@@ -941,6 +1080,9 @@ impl SessionState {
 
     fn retire_or_kill_current(&mut self, reason: FailureReason) {
         let now = Instant::now();
+        // The current epoch can no longer apply pending layer operations.
+        // Older epochs remain quarantined via `retired` until reaped.
+        self.worker.shadow.clear();
         self.worker.worker_pid = None;
         self.worker.started_at = None;
         self.worker.current_fault_marker = None;
@@ -1011,6 +1153,14 @@ impl SessionState {
             } => {
                 if e == epoch.0 {
                     self.worker.last_progress = now;
+                    // Apply the acknowledged layer operations BEFORE the core
+                    // dispatches so ReleaseSnapshot effects observe the new
+                    // worker state. Unknown/duplicate/stale acks have no
+                    // shadow effect.
+                    if self.core.awaits_completion(seq) {
+                        self.worker.shadow.apply_ack(seq);
+                        self.flush_arena_retire();
+                    }
                 }
                 self.dispatch_event(
                     Event::WorkerPresented {
@@ -1494,7 +1644,7 @@ impl SessionState {
             width,
             height,
             format,
-            sent: None,
+            sent_epochs: BTreeSet::new(),
         })
     }
 
@@ -2211,6 +2361,14 @@ enum PollTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{ConnectionId, SurfaceKey};
+
+    fn skey(connection: u64, surface: u64) -> SurfaceKey {
+        SurfaceKey {
+            connection: ConnectionId(connection),
+            surface,
+        }
+    }
 
     #[test]
     fn client_registry_allocates_and_tracks_disconnect() {
@@ -2220,5 +2378,94 @@ mod tests {
         assert_ne!(a, b);
         reg.disconnect(a);
         assert_eq!(reg.drain_disconnects(), vec![a]);
+    }
+
+    #[test]
+    fn arena_slot_retirement_requires_superseding_ack_or_reaped_worker() {
+        let s1 = skey(1, 1);
+        let s2 = skey(2, 2);
+        let mut shadow = WorkerSceneShadow::default();
+        let no_readers = BTreeSet::new();
+        let no_retired = BTreeSet::new();
+        let mut readers = BTreeSet::new();
+        readers.insert(1u64);
+
+        // A slot never sent to any worker is immediately reusable.
+        assert!(arena_slot_reusable(0, &no_readers, 1, &shadow, &no_retired));
+
+        // A pending Hello (not acknowledged) still references its offsets.
+        shadow.push_hello(1, vec![(s1, 0), (s2, 100)]);
+        assert!(!arena_slot_reusable(0, &readers, 1, &shadow, &no_retired));
+        // Even a never-sent reader set frees immediately regardless of shadow.
+        assert!(arena_slot_reusable(0, &no_readers, 1, &shadow, &no_retired));
+        // After the Hello ack the applied scene still references the offset.
+        shadow.apply_ack(1);
+        assert!(!arena_slot_reusable(0, &readers, 1, &shadow, &no_retired));
+
+        // Superseding Present sent but not acknowledged: old slot stays blocked,
+        // and the new offset is already referenced by the pending send.
+        shadow.push_present(2, s1, 200);
+        assert!(!arena_slot_reusable(0, &readers, 1, &shadow, &no_retired));
+        assert!(!arena_slot_reusable(200, &readers, 1, &shadow, &no_retired));
+        // Lower/duplicate acknowledgements are idempotent and do not apply the
+        // still-pending superseding Present.
+        shadow.apply_ack(1);
+        assert!(!arena_slot_reusable(0, &readers, 1, &shadow, &no_retired));
+        // Superseding acknowledgement releases the old slot and references the new.
+        shadow.apply_ack(2);
+        assert!(arena_slot_reusable(0, &readers, 1, &shadow, &no_retired));
+        assert!(!arena_slot_reusable(200, &readers, 1, &shadow, &no_retired));
+        // Out-of-order/low ack is idempotent after the superseding ack.
+        shadow.apply_ack(2);
+        assert!(arena_slot_reusable(0, &readers, 1, &shadow, &no_retired));
+
+        // A replacement Hello swaps the whole map; old offsets drop only once
+        // the Hello is acknowledged.
+        shadow.push_hello(3, vec![(s1, 300)]);
+        assert!(!arena_slot_reusable(300, &readers, 1, &shadow, &no_retired));
+        assert!(!arena_slot_reusable(200, &readers, 1, &shadow, &no_retired));
+        shadow.apply_ack(3);
+        assert!(!arena_slot_reusable(300, &readers, 1, &shadow, &no_retired));
+        assert!(arena_slot_reusable(200, &readers, 1, &shadow, &no_retired));
+
+        // Removal acknowledgement drops the surface's offset.
+        shadow.push_present(4, s2, 400);
+        shadow.apply_ack(4);
+        shadow.push_remove(5, s2);
+        assert!(!arena_slot_reusable(400, &readers, 1, &shadow, &no_retired));
+        shadow.apply_ack(5);
+        assert!(arena_slot_reusable(400, &readers, 1, &shadow, &no_retired));
+
+        // A superseded epoch reader blocks while a retired worker of that
+        // epoch is still alive, and unblocks once conclusively reaped. The
+        // current epoch no longer references offset 5.
+        let mut old_readers = BTreeSet::new();
+        old_readers.insert(7u64);
+        old_readers.insert(1u64);
+        let mut retired = BTreeSet::new();
+        retired.insert(7u64);
+        assert!(!arena_slot_reusable(5, &old_readers, 1, &shadow, &retired));
+        assert!(arena_slot_reusable(
+            5,
+            &old_readers,
+            1,
+            &shadow,
+            &no_retired
+        ));
+        // A retired worker of the current epoch also blocks conservatively.
+        let mut retired_current = BTreeSet::new();
+        retired_current.insert(1u64);
+        let mut current_readers = BTreeSet::new();
+        current_readers.insert(1u64);
+        assert!(!arena_slot_reusable(
+            5,
+            &current_readers,
+            1,
+            &shadow,
+            &retired_current
+        ));
+
+        shadow.clear();
+        assert!(shadow.pending.is_empty() && shadow.scene.is_empty());
     }
 }

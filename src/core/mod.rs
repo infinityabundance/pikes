@@ -292,6 +292,15 @@ impl SessionCore {
         self.restore.is_some()
     }
 
+    /// True if `seq` is a currently pending completion for the current epoch:
+    /// the active restoration `Hello`, an in-flight presentation, or a removal
+    /// acknowledgement. Unknown, duplicate or stale sequences are not pending.
+    pub fn awaits_completion(&self, seq: u64) -> bool {
+        (self.phase == WorkerPhase::Recovering && self.restore.map(|r| r.seq) == Some(seq))
+            || self.in_flight.contains_key(&seq)
+            || self.pending_removes.contains(&seq)
+    }
+
     /// Highest sequence covered by the in-progress restoration `Hello`, if any.
     pub fn restore_watermark(&self) -> Option<u64> {
         self.restore.map(|r| r.watermark)

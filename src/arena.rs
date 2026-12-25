@@ -11,10 +11,13 @@
 //! Ownership invariants:
 //! - The authority is the only writer.
 //! - A slot is immutable from publication until the authority retires it.
-//! - Retirement waits for the presentation acknowledgement watermark, or for
-//!   the receiving worker epoch to have no live process (retired workers of
-//!   that epoch are quarantined until reaped). The session layer implements
-//!   this state machine; this module only allocates and copies.
+//! - Retirement requires every worker epoch that was sent a reference to the
+//!   slot either to acknowledge a superseding operation that no longer
+//!   references it (current epoch) or to have no live process (superseded
+//!   epochs; retired workers of that epoch are quarantined until reaped).
+//!   Acknowledging the original publication alone is not sufficient. The
+//!   session layer implements this state machine; this module only allocates
+//!   and copies.
 //! - The arena never grows; allocations are bounded by its capacity and the
 //!   free list is deterministic and coalescing.
 
@@ -298,10 +301,10 @@ impl WorkerArenaMap {
     ///
     /// The returned reference is valid while the mapping exists (worker
     /// lifetime). The authority slot-ownership contract guarantees that a
-    /// published slot is not written until this worker epoch has acknowledged
-    /// a later message that no longer references it, or until this worker
-    /// process has been retired and reaped, so no concurrent mutation of the
-    /// returned bytes can occur.
+    /// published slot is not written until every worker epoch that could read
+    /// it has acknowledged a superseding operation that no longer references
+    /// the slot, or that epoch's worker process has been retired and reaped,
+    /// so no concurrent mutation of the returned bytes can occur.
     pub fn slice(&self, offset: usize, len: usize) -> Option<&[u8]> {
         let end = offset.checked_add(len)?;
         if len == 0 || end > self.len {
