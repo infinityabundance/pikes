@@ -32,6 +32,14 @@ pub fn compose(width: u32, height: u32, layers: &[LayerPixels]) -> Vec<u8> {
     compose_views(width, height, &views)
 }
 
+/// Ensure a reusable frame buffer has exactly `width*height*4` bytes.
+pub fn ensure_frame_buffer(buf: &mut Vec<u8>, width: u32, height: u32) {
+    let out_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    buf.resize(out_len, 0);
+}
+
 /// Compose layers in the given order (bottom to top) into an XRGB8888 frame.
 /// Layers are clipped to the output; malformed layer buffers are ignored.
 pub fn compose_views(width: u32, height: u32, layers: &[LayerView<'_>]) -> Vec<u8> {
@@ -39,6 +47,25 @@ pub fn compose_views(width: u32, height: u32, layers: &[LayerView<'_>]) -> Vec<u
         .saturating_mul(height as usize)
         .saturating_mul(4);
     let mut out = vec![0u8; out_len];
+    let ok = compose_views_into(&mut out, width, height, layers);
+    debug_assert!(ok);
+    out
+}
+
+/// Compose into a caller-owned reusable frame buffer. Returns false if `out`
+/// does not have exactly `width*height*4` bytes.
+pub fn compose_views_into(
+    out: &mut [u8],
+    width: u32,
+    height: u32,
+    layers: &[LayerView<'_>],
+) -> bool {
+    let out_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if out.len() != out_len {
+        return false;
+    }
     for chunk in out.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&BACKGROUND);
     }
@@ -102,7 +129,7 @@ pub fn compose_views(width: u32, height: u32, layers: &[LayerView<'_>]) -> Vec<u
             }
         }
     }
-    out
+    true
 }
 
 #[cfg(test)]

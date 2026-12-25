@@ -119,7 +119,11 @@ pub struct SessionProc {
 
 impl SessionProc {
     pub fn launch(stall_ms: u64, retire_ms: u64, worker_fault: Option<&str>) -> Self {
-        Self::launch_internal(stall_ms, retire_ms, worker_fault, None, false)
+        Self::launch_internal(stall_ms, retire_ms, worker_fault, None, None, false)
+    }
+
+    pub fn launch_with_snapshot_transport(transport: &str) -> Self {
+        Self::launch_internal(1000, 3000, None, None, Some(transport), false)
     }
 
     pub fn launch_with_snapshot_budget(
@@ -133,6 +137,7 @@ impl SessionProc {
             retire_ms,
             worker_fault,
             snapshot_budget_bytes,
+            None,
             false,
         )
     }
@@ -140,7 +145,7 @@ impl SessionProc {
     /// Benchmark-only monolith: same authority/protocol/snapshot/compose path
     /// with presentation in-process (no worker process, memfd or IPC).
     pub fn launch_bench_in_process() -> Self {
-        Self::launch_internal(1000, 3000, None, None, true)
+        Self::launch_internal(1000, 3000, None, None, None, true)
     }
 
     fn launch_internal(
@@ -148,6 +153,7 @@ impl SessionProc {
         retire_ms: u64,
         worker_fault: Option<&str>,
         snapshot_budget_bytes: Option<u64>,
+        snapshot_transport: Option<&str>,
         in_process_presenter: bool,
     ) -> Self {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -174,6 +180,9 @@ impl SessionProc {
             .arg(retire_ms.to_string());
         if let Some(budget) = snapshot_budget_bytes {
             cmd.arg("--snapshot-budget-bytes").arg(budget.to_string());
+        }
+        if let Some(transport) = snapshot_transport {
+            cmd.arg("--snapshot-transport").arg(transport);
         }
         if let Some(fault) = worker_fault {
             cmd.arg("--worker-fault").arg(fault);

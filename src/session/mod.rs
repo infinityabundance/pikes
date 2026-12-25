@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
 use rustix::io::{fcntl_setfd, FdFlags};
+use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::backend::{
@@ -35,7 +36,7 @@ use wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 
-use crate::backend::software::{compose_views, LayerView};
+use crate::backend::software::{compose_views_into, ensure_frame_buffer, LayerView};
 use crate::backend::worker::FAULT_NAMES;
 use crate::core::{
     ConnectionId, Effect, Event, FailureReason, Layer, PixelFormat, SessionCore, SnapshotId,
@@ -51,6 +52,16 @@ use crate::output::{
 const DEFAULT_WORKER_STALL_MS: u64 = 500;
 const DEFAULT_RETIRE_GRACE_MS: u64 = 3000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotTransport {
+    /// Copy client rows into a scratch buffer, write the memfd, seal it
+    /// (measured faster for small frames).
+    Copy,
+    /// Copy client rows directly into a writable mapping of the memfd, unmap,
+    /// seal it (fewer copies; measured slower for the 76.8 KiB lab fixture).
+    Mapped,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     pub runtime_dir: PathBuf,
@@ -60,6 +71,7 @@ pub struct SessionConfig {
     /// Aggregate live snapshot memory budget in bytes, enforced before a
     /// commit copies or allocates snapshot storage.
     pub snapshot_budget_bytes: u64,
+    pub snapshot_transport: SnapshotTransport,
     /// Benchmark-only in-process presentation path (same protocol/snapshot
     /// code, composition in the authority, no worker process/IPC/memfd). Not a
     /// supported recovery/session mode; used only for the lab baseline.
@@ -76,6 +88,7 @@ impl SessionConfig {
             worker_stall_ms: DEFAULT_WORKER_STALL_MS,
             worker_retire_grace_ms: DEFAULT_RETIRE_GRACE_MS,
             snapshot_budget_bytes: MAX_AGGREGATE_SNAPSHOT_BYTES,
+            snapshot_transport: SnapshotTransport::Copy,
             in_process_presenter: false,
             worker_fault: None,
         }
@@ -241,6 +254,7 @@ pub struct SessionState {
     snapshots: BTreeMap<SnapshotId, SnapshotEntry>,
     next_snapshot_id: u64,
     in_process_frame_seq: u64,
+    in_process_frame_buffer: Vec<u8>,
     pub(crate) surfaces: BTreeMap<SurfaceKey, wl_surface::WlSurface>,
     pub(crate) surface_keys: std::collections::HashMap<ObjectId, SurfaceKey>,
     pub(crate) generations: BTreeMap<SurfaceKey, u64>,
@@ -586,7 +600,12 @@ impl SessionState {
             .arg("--epoch")
             .arg(epoch.0.to_string())
             .arg("--output-fd")
-            .arg(child_output_raw.to_string());
+            .arg(child_output_raw.to_string())
+            .arg("--import-transport")
+            .arg(match self.config.snapshot_transport {
+                SnapshotTransport::Copy => "copy",
+                SnapshotTransport::Mapped => "mapped",
+            });
         if let Some(name) = &fault {
             cmd.arg("--fault").arg(name);
             if let Some(marker) = &marker {
@@ -990,9 +1009,16 @@ impl SessionState {
         live_bytes: u64,
         budget_bytes: u64,
     ) -> Result<SnapshotEntry, String> {
+        enum CopiedSnapshot {
+            Memory(Vec<u8>),
+            Mapped(File),
+            Copy(Vec<u8>),
+        }
+        let snapshots_in_memory = self.config.in_process_presenter;
+        let transport = self.config.snapshot_transport;
         let copied = with_buffer_contents(
             buffer,
-            |ptr, len, data| -> Result<(Vec<u8>, u32, u32, PixelFormat), &'static str> {
+            |ptr, len, data| -> Result<(CopiedSnapshot, u32, u32, PixelFormat), &'static str> {
                 let format = match data.format {
                     wl_shm::Format::Argb8888 => PixelFormat::Argb8888,
                     wl_shm::Format::Xrgb8888 => PixelFormat::Xrgb8888,
@@ -1031,57 +1057,84 @@ impl SessionState {
                 if live_bytes.saturating_add(snap_len as u64) > budget_bytes {
                     return Err("aggregate snapshot budget exceeded");
                 }
-                let mut snap = vec![0u8; snap_len];
-                // SAFETY: `ptr` is valid for `len` bytes for the duration of this
-                // closure (Smithay contract). Bounds were checked above. The client
-                // may mutate shared memory concurrently, so we perform volatile
-                // reads and never create references or slices into client memory.
-                unsafe {
-                    let src = ptr.add(offset);
-                    for y in 0..height as usize {
-                        let srow = src.add(y * stride as usize);
-                        let drow = y * row as usize;
-                        for x in 0..row as usize {
-                            snap[drow + x] = srow.add(x).read_volatile();
-                        }
+                let copied = if snapshots_in_memory {
+                    let mut snap = vec![0u8; snap_len];
+                    // SAFETY: `ptr` is valid for `len` bytes for the duration of
+                    // this closure (Smithay contract) and the source bounds were
+                    // checked above; `snap` is a distinct allocation of snap_len
+                    // bytes; volatile accesses allow concurrent client mutation.
+                    unsafe {
+                        copy_rows_volatile(
+                            ptr,
+                            snap.as_mut_ptr(),
+                            offset,
+                            stride as usize,
+                            row as usize,
+                            height as usize,
+                        );
                     }
-                }
-                Ok((snap, width, height, format))
+                    CopiedSnapshot::Memory(snap)
+                } else if transport == SnapshotTransport::Mapped {
+                    CopiedSnapshot::Mapped(build_sealed_snapshot(
+                        ptr,
+                        offset,
+                        stride as usize,
+                        row as usize,
+                        height as usize,
+                        snap_len,
+                    )?)
+                } else {
+                    let mut snap = vec![0u8; snap_len];
+                    // SAFETY: same validated bounds as above; distinct Vec.
+                    unsafe {
+                        copy_rows_volatile(
+                            ptr,
+                            snap.as_mut_ptr(),
+                            offset,
+                            stride as usize,
+                            row as usize,
+                            height as usize,
+                        );
+                    }
+                    CopiedSnapshot::Copy(snap)
+                };
+                Ok((copied, width, height, format))
             },
         );
-        let (pixels, width, height, format) = match copied {
+        let (copied, width, height, format) = match copied {
             Ok(Ok(v)) => v,
             Ok(Err(reason)) => return Err(reason.to_string()),
             Err(e) => return Err(format!("shm access: {e}")),
         };
-        self.snapshot_bytes_copied = self
-            .snapshot_bytes_copied
-            .saturating_add(pixels.len() as u64);
+        let storage = match copied {
+            CopiedSnapshot::Memory(pixels) => SnapshotStorage::Memory(pixels),
+            CopiedSnapshot::Mapped(file) => SnapshotStorage::Sealed(file),
+            CopiedSnapshot::Copy(pixels) => {
+                let fd = memfd_create(
+                    "pikes-snapshot",
+                    MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+                )
+                .map_err(|e| format!("snapshot memfd: {e}"))?;
+                ftruncate(&fd, pixels.len() as u64)
+                    .map_err(|e| format!("snapshot truncate: {e}"))?;
+                let file = File::from(fd);
+                file.write_all_at(&pixels, 0)
+                    .map_err(|e| format!("snapshot write: {e}"))?;
+                fcntl_add_seals(
+                    &file,
+                    SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+                )
+                .map_err(|e| format!("snapshot seal: {e}"))?;
+                SnapshotStorage::Sealed(file)
+            }
+        };
+        let byte_len = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(4);
+        self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(byte_len);
         self.snapshots_created = self.snapshots_created.saturating_add(1);
-        if self.config.in_process_presenter {
-            return Ok(SnapshotEntry {
-                storage: SnapshotStorage::Memory(pixels),
-                width,
-                height,
-                format,
-            });
-        }
-        let fd = memfd_create(
-            "pikes-snapshot",
-            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-        )
-        .map_err(|e| format!("memfd: {e}"))?;
-        ftruncate(&fd, pixels.len() as u64).map_err(|e| format!("ftruncate: {e}"))?;
-        let file = File::from(fd);
-        file.write_all_at(&pixels, 0)
-            .map_err(|e| format!("snapshot write: {e}"))?;
-        fcntl_add_seals(
-            &file,
-            SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
-        )
-        .map_err(|e| format!("snapshot seal: {e}"))?;
         Ok(SnapshotEntry {
-            storage: SnapshotStorage::Sealed(file),
+            storage,
             width,
             height,
             format,
@@ -1098,7 +1151,8 @@ impl SessionState {
     /// path, without memfd creation, descriptor transfer or worker IPC.
     fn render_scene_in_process(&mut self, epoch: WorkerEpoch) -> bool {
         let mut missing: Option<SnapshotId> = None;
-        let pixels = {
+        let mut buffer = std::mem::take(&mut self.in_process_frame_buffer);
+        let ok = {
             let mut views: Vec<LayerView<'_>> = Vec::with_capacity(self.core.scene.len());
             for layer in self.core.scene.values() {
                 let Some(entry) = self.snapshots.get(&layer.snapshot) else {
@@ -1123,17 +1177,19 @@ impl SessionState {
                 });
             }
             if missing.is_some() {
-                None
+                false
             } else {
-                Some(compose_views(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views))
+                ensure_frame_buffer(&mut buffer, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+                compose_views_into(&mut buffer, OUTPUT_WIDTH, OUTPUT_HEIGHT, &views)
             }
         };
-        let Some(pixels) = pixels else {
+        self.in_process_frame_buffer = buffer;
+        if !ok {
             self.set_last_error(format!(
                 "in-process snapshot missing or not memory-backed: {missing:?}"
             ));
             return false;
-        };
+        }
         let Some(frame_seq) = self.in_process_frame_seq.checked_add(1) else {
             self.set_last_error("in-process frame sequence exhausted");
             return false;
@@ -1147,7 +1203,7 @@ impl SessionState {
             seq: frame_seq,
             pid: std::process::id(),
         };
-        if let Err(e) = write_frame(&self.output_file, &header, &pixels) {
+        if let Err(e) = write_frame(&self.output_file, &header, &self.in_process_frame_buffer) {
             self.set_last_error(format!("in-process write_frame: {e}"));
             return false;
         }
@@ -1429,6 +1485,78 @@ impl SessionState {
     }
 }
 
+/// Copy `height` rows of `row` bytes from client shared memory into a private
+/// destination using volatile accesses, because the client may mutate its SHM
+/// concurrently and no Rust reference into client memory is permitted.
+///
+/// # Safety
+/// `src` must be valid for reads up to `offset + stride * height` bytes for the
+/// duration of the call; `dst` must be valid for writes of `row * height`
+/// bytes; the two regions must not overlap and must not contain references that
+/// promise immutability.
+unsafe fn copy_rows_volatile(
+    src: *const u8,
+    dst: *mut u8,
+    offset: usize,
+    stride: usize,
+    row: usize,
+    height: usize,
+) {
+    for y in 0..height {
+        let s = src.add(offset + y * stride);
+        let d = dst.add(y * row);
+        for x in 0..row {
+            d.add(x).write_volatile(s.add(x).read_volatile());
+        }
+    }
+}
+
+/// Build an immutable authority snapshot directly in a sealed memfd: map the
+/// fresh memfd writable, copy client rows into it, unmap, then apply seals.
+/// This avoids an intermediate authority `Vec` and a file write.
+fn build_sealed_snapshot(
+    src: *const u8,
+    offset: usize,
+    stride: usize,
+    row: usize,
+    height: usize,
+    snap_len: usize,
+) -> Result<File, &'static str> {
+    let fd = memfd_create(
+        "pikes-snapshot",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )
+    .map_err(|_| "snapshot memfd failed")?;
+    ftruncate(&fd, snap_len as u64).map_err(|_| "snapshot truncate failed")?;
+    // SAFETY: fresh memfd has snap_len bytes; mapping is owned by this call.
+    let map = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            snap_len,
+            ProtFlags::READ | ProtFlags::WRITE,
+            MapFlags::SHARED,
+            &fd,
+            0,
+        )
+    }
+    .map_err(|_| "snapshot mmap failed")?;
+    // SAFETY: validated source bounds; mapping is snap_len bytes; distinct
+    // regions; volatile row copy handles concurrent client mutation.
+    unsafe {
+        copy_rows_volatile(src, map.cast::<u8>(), offset, stride, row, height);
+    }
+    // F_SEAL_WRITE requires that no writable mapping exists.
+    // SAFETY: map is the pointer returned above for snap_len bytes.
+    unsafe { munmap(map, snap_len) }.map_err(|_| "snapshot munmap failed")?;
+    let file = File::from(fd);
+    fcntl_add_seals(
+        &file,
+        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+    )
+    .map_err(|_| "snapshot seal failed")?;
+    Ok(file)
+}
+
 fn epoch_output_path(runtime_dir: &Path, epoch: u64) -> PathBuf {
     runtime_dir.join(format!("headless-0.epoch-{epoch}.frame"))
 }
@@ -1552,6 +1680,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         snapshots: BTreeMap::new(),
         next_snapshot_id: 1,
         in_process_frame_seq: 0,
+        in_process_frame_buffer: Vec::new(),
         surfaces: BTreeMap::new(),
         surface_keys: std::collections::HashMap::new(),
         generations: BTreeMap::new(),

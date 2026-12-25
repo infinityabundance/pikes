@@ -999,23 +999,35 @@ minimal vertical slice, executable courts, and measured data before the next.
   the authority withholds `wl_buffer.release`/explicit release point for the
   current committed buffer until a *replacement* commit's presentation is
   proven retired on all relevant outputs. The client is then protocol-required
-  not to overwrite until released. Test this against: single-buffered client
-  stalls (document), buffer reuse, multiple surfaces sharing a buffer, explicit
-  per-buffer release timelines, and a protocol-violating client that mutates
-  before release (must not be trusted). If liveness/robustness is unacceptable,
-  the alternative is authority-owned GPU copy/storage, which must be counted
-  against the no-extra-copy invariant and measured against the same-backend
-  control.
+  not to overwrite until released. **Liveness warning (review refinement):** a
+  single-buffered client waiting for `wl_buffer.release` before it can produce
+  its next frame will deadlock if release is withheld until a replacement frame
+  arrives; withholding is therefore not universally viable and must be
+  evaluated against single-buffered clients, buffer pools, multiple surfaces
+  sharing a buffer, explicit per-buffer release timelines, and a
+  protocol-violating client that mutates before release (must not be trusted).
+  If liveness/robustness is unacceptable, the alternative is authority-owned
+  GPU copy/storage, which must be counted against the no-extra-copy invariant
+  and measured against the same-backend control.
+- **Presentation vs retirement (review refinement):** a frame being
+  successfully scanned out does not mean its own backing buffer is available
+  for reuse. Track the successor commit, outstanding readers/uses and kernel
+  completion evidence separately: page-flip/out-fence proves completion of a
+  particular commit's framebuffers, not that no later read (for example an
+  off-screen capture, another output, or the client's own reads) still uses the
+  buffer.
 - **Hypothesis H-B3 (explicit sync correctness):** Use a real native client
   (Rust) that renders with a delayed GPU write and sets acquire/release points;
   kill the worker before/after acquire wait, before/after release, during
   pending presentation. Replacement must still wait the same acquire point and
   must not signal release before proof. Reject worker self-report as evidence;
   use a test-owned nested output capture plus client-observed timeline order.
-- **Acceptance:** acquire never satisfied before sample; release never before
-  retirement; no buffer reuse before legal release/release-point; out-of-order
-  and per-buffer timelines handled; malformed/duplicate/fake prototype fds
-  rejected without harming authority; implicit-sync delayed write respected;
+- **Acceptance:** sampling/scanout never occurs before the acquire point is
+  satisfied (equivalently, acquire must be satisfied before sample); release
+  point / `wl_buffer.release` is never signaled before retirement proof; no
+  buffer reuse before legal release/release-point; out-of-order and per-buffer
+  timelines handled; malformed/duplicate/fake prototype fds rejected without
+  harming authority; implicit-sync delayed write respected;
   multi-output shared dmabuf use tracked; ≥100 seeded recoveries; no authority
   CPU copy/readback of client pixels on healthy path; copy/draw counts measured
   (composited GPU draw is expected; authority copy must be zero unless the

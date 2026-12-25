@@ -10,7 +10,10 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::backend::software::{compose_views, LayerPixels, LayerView};
+use rustix::fs::{fcntl_get_seals, SealFlags};
+use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
+
+use crate::backend::software::{compose_views_into, ensure_frame_buffer, LayerView};
 use crate::core::{SurfaceKey, MAX_LAYERS};
 use crate::ipc::{recv_message, send_message, IpcError, LayerMeta, Message};
 use crate::output::{write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
@@ -45,6 +48,8 @@ pub struct WorkerOptions {
     pub epoch: u64,
     /// Authority-created, epoch-specific output file descriptor (inherited).
     pub output_fd: RawFd,
+    /// Use read-only mmap for snapshot import (false = read into reusable Vec).
+    pub import_mapped: bool,
     pub fault: Option<String>,
     pub fault_marker: Option<PathBuf>,
 }
@@ -156,11 +161,92 @@ fn release_path(marker: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Read-only mapping of an authority-sealed snapshot. The mapping owns no copy
+/// of the pixels and is unmapped on drop.
+struct MappedPixels {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl MappedPixels {
+    fn from_fd(fd: OwnedFd, need: usize) -> WorkerResult<Self> {
+        if need == 0 {
+            return Err("zero snapshot length".to_string());
+        }
+        let file = File::from(fd);
+        let required = SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL;
+        let seals = fcntl_get_seals(&file).map_err(|e| format!("snapshot seals: {e}"))?;
+        if !seals.contains(required) {
+            return Err("snapshot is not sealed immutable".to_string());
+        }
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("snapshot metadata: {e}"))?
+            .len();
+        if file_len < need as u64 {
+            return Err(format!(
+                "snapshot shorter than geometry: have {file_len} need {need}"
+            ));
+        }
+        // SAFETY: the file is sealed against writes/resizes and is mapped
+        // read-only; `need` was checked against the file length; the mapping
+        // is unmapped once in Drop and lives for `self`.
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                need,
+                ProtFlags::READ,
+                MapFlags::SHARED,
+                &file,
+                0,
+            )
+        }
+        .map_err(|e| format!("snapshot mmap: {e}"))?
+        .cast::<u8>();
+        Ok(Self { ptr, len: need })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` is valid for `len` bytes for the lifetime of `self`;
+        // the underlying file is sealed and mapped read-only, so it cannot be
+        // mutated while this reference exists.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MappedPixels {
+    fn drop(&mut self) {
+        // SAFETY: `ptr`/`len` came from mmap in from_fd and are unmapped once.
+        let _ = unsafe { munmap(self.ptr.cast(), self.len) };
+    }
+}
+
+enum ImportedPixels {
+    Mapped(MappedPixels),
+    Owned(Vec<u8>),
+}
+
+impl ImportedPixels {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            ImportedPixels::Mapped(mapped) => mapped.as_slice(),
+            ImportedPixels::Owned(buf) => buf.as_slice(),
+        }
+    }
+}
+
+struct ImportedLayer {
+    meta: LayerMeta,
+    pixels: ImportedPixels,
+}
+
 struct Worker {
     epoch: u64,
     ipc: OwnedFd,
     output: File,
-    layers: BTreeMap<SurfaceKey, LayerPixels>,
+    layers: BTreeMap<SurfaceKey, ImportedLayer>,
+    import_mapped: bool,
+    frame_buffer: Vec<u8>,
     frame_seq: u64,
     started: Instant,
     fault: FaultState,
@@ -201,14 +287,22 @@ impl Worker {
             .values()
             .map(|layer| LayerView {
                 meta: layer.meta,
-                pixels: &layer.pixels,
+                pixels: layer.pixels.as_slice(),
             })
             .collect();
-        let pixels = compose_views(
+        ensure_frame_buffer(
+            &mut self.frame_buffer,
+            crate::core::OUTPUT_WIDTH,
+            crate::core::OUTPUT_HEIGHT,
+        );
+        if !compose_views_into(
+            &mut self.frame_buffer,
             crate::core::OUTPUT_WIDTH,
             crate::core::OUTPUT_HEIGHT,
             &views,
-        );
+        ) {
+            return Err("composition buffer size mismatch".to_string());
+        }
         let next = self
             .frame_seq
             .checked_add(1)
@@ -222,30 +316,39 @@ impl Worker {
             seq: next,
             pid: std::process::id(),
         };
-        write_frame(&self.output, &header, &pixels)
+        write_frame(&self.output, &header, &self.frame_buffer)
             .map_err(|e| format!("output write failed: {e}"))?;
         self.frame_seq = next;
         Ok(())
     }
 
-    fn import(meta: &LayerMeta, fd: OwnedFd) -> WorkerResult<Vec<u8>> {
+    fn load_pixels(
+        meta: &LayerMeta,
+        fd: OwnedFd,
+        import_mapped: bool,
+        reuse: Option<Vec<u8>>,
+    ) -> WorkerResult<ImportedPixels> {
         let need = meta
             .pixel_len()
             .ok_or_else(|| "invalid snapshot length".to_string())?;
+        if import_mapped {
+            return Ok(ImportedPixels::Mapped(MappedPixels::from_fd(fd, need)?));
+        }
         let file = File::from(fd);
-        let len = file
+        let file_len = file
             .metadata()
             .map_err(|e| format!("snapshot metadata: {e}"))?
             .len();
-        if len < need as u64 {
+        if file_len < need as u64 {
             return Err(format!(
-                "snapshot shorter than geometry: have {len} need {need}"
+                "snapshot shorter than geometry: have {file_len} need {need}"
             ));
         }
-        let mut buf = vec![0u8; need];
+        let mut buf = reuse.unwrap_or_default();
+        buf.resize(need, 0);
         file.read_exact_at(&mut buf, 0)
             .map_err(|e| format!("snapshot read: {e}"))?;
-        Ok(buf)
+        Ok(ImportedPixels::Owned(buf))
     }
 
     fn handle_hello(
@@ -259,8 +362,8 @@ impl Worker {
         }
         let mut next = BTreeMap::new();
         for (meta, fd) in metas.into_iter().zip(fds) {
-            let pixels = Self::import(&meta, fd)?;
-            next.insert(meta.surface, LayerPixels { meta, pixels });
+            let pixels = Self::load_pixels(&meta, fd, self.import_mapped, None)?;
+            next.insert(meta.surface, ImportedLayer { meta, pixels });
         }
         self.layers = next;
         self.render()?;
@@ -284,9 +387,22 @@ impl Worker {
         if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
             return Err("layer limit exceeded in worker".to_string());
         }
-        let pixels = Self::import(&meta, fd)?;
+        // In copy-import mode reuse the surface's previous buffer to avoid a
+        // per-frame allocation; mapped imports own their mapping instead.
+        let reuse = match self.layers.remove(&meta.surface) {
+            Some(ImportedLayer {
+                pixels: ImportedPixels::Owned(buf),
+                ..
+            }) => Some(buf),
+            Some(other) => {
+                self.layers.insert(meta.surface, other);
+                None
+            }
+            None => None,
+        };
+        let pixels = Self::load_pixels(&meta, fd, self.import_mapped, reuse)?;
         self.layers
-            .insert(meta.surface, LayerPixels { meta, pixels });
+            .insert(meta.surface, ImportedLayer { meta, pixels });
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
         self.render()?;
         self.fault.hit(FaultPoint::BeforeCompletion, self.epoch)?;
@@ -402,6 +518,8 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
         ipc,
         output,
         layers: BTreeMap::new(),
+        import_mapped: opts.import_mapped,
+        frame_buffer: Vec::new(),
         frame_seq: 0,
         started: Instant::now(),
         fault,

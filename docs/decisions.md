@@ -309,13 +309,19 @@ integration or model is implemented.
   client + the same session authority/protocol/snapshot/callback/composition/
   output code with the benchmark-only in-process presenter
   (`--bench-in-process-presenter`, memory snapshots, no worker process/memfd/
-  IPC). Two recorded runs observed: direct 34.9–35.0 µs CPU/frame; equivalent
-  monolithic Wayland 63.0–63.1 µs/frame (15.0 client + 48.0 server); split
-  Wayland 84.2–85.7 µs/frame (17.7–18.2 client + 66.0–68.0 authority+worker)
-  → **1.33–1.36×, +33.5% to +36.2%** vs the equivalent Wayland monolithic
-  baseline; p50 latency 74.1–76.9 vs 61.3–61.7 µs. Both Wayland paths copy
-  76,800 snapshot bytes per frame; only the split path passes 1 fd and sends
-  Present/Presented per frame.
+  IPC). The null hypothesis baseline is kept under equivalent optimizations
+  (reusable composition buffer, borrowed layer composition). Three recorded
+  runs after the composition/import buffer work: direct 33.9–34.1 µs
+  CPU/frame; equivalent monolithic Wayland 57.0–59.1 µs/frame (15.0–15.7
+  client + 42.0 server); split Wayland copy transport 79.7–80.2 µs/frame
+  (18.0–18.2 client + 62.0 authority+worker) → **1.35–1.40×, +34.8% to
+  +40.4%** vs the equivalent Wayland monolithic baseline; p50 latency
+  70.1–72.5 vs 56.2–57.7 µs. Split mapped transport (direct mapped memfd copy
+  + read-only worker mappings, `--snapshot-transport mapped`) measured
+  95.9–101.5 µs/frame (+62% to +76% vs monolithic): a negative result at this
+  76.8 KiB frame size from per-frame mmap/munmap/page-fault overhead. Default
+  is copy transport; both paths copy 76,800 snapshot bytes per frame and pass
+  1 fd / Present+Presented per frame on the split side.
 - **Alternatives:** Hide the copy in the baseline (rejected: dishonest; both
   Wayland paths copy); compare only against a loop with no client protocol
   (rejected after review: it confounded protocol/snapshot cost with process
@@ -337,8 +343,10 @@ integration or model is implemented.
   passing and import counts against the monolithic control and require no
   extra full-frame pixel copies; if framing/CPU overhead still misses the
   budget, narrow IPC deltas (coalesce legal updates, avoid per-frame metadata
-  serialization) or revisit the ownership boundary. Do not lower the reported
-  measurement.
+  serialization, retire per-frame memfd/mapping overhead via retained resource
+  generations/pools) or revisit the ownership boundary. Do not lower the
+  reported measurement. Re-test mapped transport at larger frames before
+  selecting it by size.
 
 ## D13 — Initial hard bounds are configurable-in-code hypotheses
 
@@ -382,6 +390,39 @@ integration or model is implemented.
 - **Reverse if:** M3 begins with a strictly typed proposal schema, closed
   action enum, authority-side deterministic validation/rollback, and held-out
   fault evaluation.
+
+## D16 — Per-epoch output ownership: authority-created fds and published generation
+
+- **Decision:** The authority owns output publication. For every worker epoch
+  it creates `headless-0.epoch-<N>.frame`, atomically republishes the
+  `headless-0.frame` symlink to it, and passes the epoch's output file
+  **descriptor** to the worker via `--output-fd` (inherited, CLOEXEC cleared
+  for that spawn only). On epoch failure it creates the next generation file,
+  republishes the symlink, and unlinks the old path; a retired old worker
+  holds only its own fd (writing an unlinked inode) and cannot modify the
+  published generation. Status reports `output_epoch`; `output_path` remains
+  the published symlink.
+- **Alternatives:** Share one output path among worker generations (rejected
+  after review: stale completion rejection did not prevent a retired worker
+  from overwriting the shared file); pass only a unique path without fd
+  (weaker: authority-created fd fixes descriptor ownership and removes path
+  races).
+- **Risk:** The current published path is a symlink, so observers must open it
+  per read (all tests already do); an observer holding an old fd will keep
+  reading the old generation. Old epoch files are unlinked on rotation; a
+  worker that never opened/used its inherited fd does not persist. During the
+  brief create-before-republish window the previous generation remains
+  published; output is never torn between generations.
+- **Acceptance:** `tests/integration.rs::retired_worker_cannot_corrupt_published_output`
+  pauses a worker (recv_pause), lets the stall deadline retire it alive and
+  start a replacement, then releases the old worker so it renders/writes
+  frame 2 for its old epoch and sends a stale completion; the published
+  output must remain the replacement epoch/PID/pixels and the same client
+  connection continues with frame 3. All recovery/fault tests pass with
+  per-epoch files and fds.
+- **Reverse if:** A real DRM/nested backend replaces the file output path;
+  keep the same principle (authority-owned per-epoch output/lease identity,
+  never a shared mutable target reachable by retired workers).
 
 ## D15 — Accelerated presentation seam: worker owns renderer/DRM/seat; authority owns resources
 

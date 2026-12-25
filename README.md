@@ -56,14 +56,17 @@ compositor yet.
   render, recover or shut down).
 - Against an **equivalent monolithic Wayland baseline** (real client + same
   authority/protocol/snapshot copy/composition/output, in-process presentation
-  with memory snapshots), the split authority+worker pipeline measured
-  **+33.5% to +36.2% CPU per frame** across two release runs (84.2–85.7 vs
-  63.0–63.1 µs; client CPU 17.7–18.2 vs 15.0 µs included on both sides) and
-  p50 latency 74.1–76.9 vs 61.3–61.7 µs. The remaining gap is the memfd
-  seal/write/import, descriptor pass, worker process and IPC round trip. The
-  provisional 5% split CPU budget is recorded as **FAIL** for this software
-  SHM path; accelerated-path measurement is future work. See `docs/evidence.md`
-  and D12 in `docs/decisions.md`.
+  with memory snapshots), the split authority+worker pipeline (default copy
+  transport) measured **79.7–80.2 µs CPU/frame vs 57.0–59.1 µs monolithic**
+  across three release runs (**+34.8% to +40.4%**; p50 latency 70.1–72.5 vs
+  56.2–57.7 µs). Reusable composition buffers and worker import-buffer reuse
+  lowered both absolute costs (split was 84.2–85.7 µs, monolithic 63.0–63.1 µs
+  before). The mapped-memfd/read-only-mapping transport is slower at this
+  76.8 KiB fixture (95.9–101.5 µs, +62% to +76%) and remains selectable for
+  ablation only. The remaining gap is memfd create/write/seal, descriptor
+  pass, worker process and IPC round trip. The provisional 5% split CPU budget
+  is recorded as **FAIL**; accelerated-path measurement is future work. See
+  `docs/evidence.md` and D12/D16 in `docs/decisions.md`.
 
 ## Lab usage
 

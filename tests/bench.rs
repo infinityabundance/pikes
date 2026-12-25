@@ -30,7 +30,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use common::{fixture_pixels, FixtureClient, SessionProc, FIXTURE_HEIGHT, FIXTURE_WIDTH};
-use pikes::backend::software::{compose_views, LayerView};
+use pikes::backend::software::{compose_views_into, ensure_frame_buffer, LayerView};
 use pikes::core::{ConnectionId, PixelFormat, SurfaceKey, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use pikes::ipc::LayerMeta;
 use pikes::output::{
@@ -167,18 +167,21 @@ fn run_direct() -> DirectResult {
     let meta = layer_meta();
     let pid = std::process::id();
     let mut seq = 0u64;
+    let mut out = Vec::new();
+    ensure_frame_buffer(&mut out, OUTPUT_WIDTH, OUTPUT_HEIGHT);
 
     for i in 0..WARMUP {
         seq += 1;
         let pixels = fixture_pixels(frame_for(i), FIXTURE_WIDTH, FIXTURE_HEIGHT);
-        let out = compose_views(
+        assert!(compose_views_into(
+            &mut out,
             OUTPUT_WIDTH,
             OUTPUT_HEIGHT,
             &[LayerView {
                 meta,
                 pixels: &pixels,
             }],
-        );
+        ));
         let header = OutputHeader {
             version: OUTPUT_VERSION,
             format: OUTPUT_FORMAT_XRGB8888,
@@ -197,14 +200,15 @@ fn run_direct() -> DirectResult {
         let start = Instant::now();
         seq += 1;
         let pixels = fixture_pixels(frame_for(WARMUP + i), FIXTURE_WIDTH, FIXTURE_HEIGHT);
-        let out = compose_views(
+        assert!(compose_views_into(
+            &mut out,
             OUTPUT_WIDTH,
             OUTPUT_HEIGHT,
             &[LayerView {
                 meta,
                 pixels: &pixels,
             }],
-        );
+        ));
         let header = OutputHeader {
             version: OUTPUT_VERSION,
             format: OUTPUT_FORMAT_XRGB8888,
@@ -246,9 +250,11 @@ struct PipelineResult {
     in_process: bool,
 }
 
-fn run_wayland_pipeline(in_process: bool) -> PipelineResult {
+fn run_wayland_pipeline(in_process: bool, transport: &str) -> PipelineResult {
     let mut sess = if in_process {
         SessionProc::launch_bench_in_process()
+    } else if transport == "mapped" {
+        SessionProc::launch_with_snapshot_transport("mapped")
     } else {
         SessionProc::launch(1000, 3000, None)
     };
@@ -364,21 +370,24 @@ fn monolithic_vs_split_worker_same_backend() {
         "bench: profile={profile} workload=1x160x120_xrgb_over_320x240_headless frames={FRAMES} warmup={WARMUP} seed=fixture"
     );
     let direct = run_direct();
-    let mono = run_wayland_pipeline(true);
-    let split = run_wayland_pipeline(false);
+    let mono = run_wayland_pipeline(true, "memory");
+    let split_copy = run_wayland_pipeline(false, "copy");
+    let split_mapped = run_wayland_pipeline(false, "mapped");
 
     let direct_lat = stats_us(&direct.latencies_ns);
     let mono_lat = stats_us(&mono.latencies_ns);
-    let split_lat = stats_us(&split.latencies_ns);
+    let split_copy_lat = stats_us(&split_copy.latencies_ns);
+    let split_mapped_lat = stats_us(&split_mapped.latencies_ns);
     let direct_cpu = direct.cpu_ns as f64 / FRAMES as f64 / 1000.0;
     let mono_cpu = mono.total_cpu_ns as f64 / FRAMES as f64 / 1000.0;
-    let split_cpu = split.total_cpu_ns as f64 / FRAMES as f64 / 1000.0;
-    let split_vs_mono_ratio = if mono_cpu > 0.0 {
-        split_cpu / mono_cpu
-    } else {
-        0.0
+    let split_copy_cpu = split_copy.total_cpu_ns as f64 / FRAMES as f64 / 1000.0;
+    let split_mapped_cpu = split_mapped.total_cpu_ns as f64 / FRAMES as f64 / 1000.0;
+    let overhead = |cpu: f64| -> (f64, f64) {
+        let ratio = if mono_cpu > 0.0 { cpu / mono_cpu } else { 0.0 };
+        (ratio, (ratio - 1.0) * 100.0)
     };
-    let split_vs_mono_pct = (split_vs_mono_ratio - 1.0) * 100.0;
+    let (copy_ratio, copy_pct) = overhead(split_copy_cpu);
+    let (mapped_ratio, mapped_pct) = overhead(split_mapped_cpu);
     let mono_vs_direct_ratio = if direct_cpu > 0.0 {
         mono_cpu / direct_cpu
     } else {
@@ -387,7 +396,8 @@ fn monolithic_vs_split_worker_same_backend() {
 
     print_latencies("direct", &direct_lat);
     print_latencies("wayland_monolithic", &mono_lat);
-    print_latencies("wayland_split", &split_lat);
+    print_latencies("wayland_split_copy", &split_copy_lat);
+    print_latencies("wayland_split_mapped", &split_mapped_lat);
 
     println!(
         "bench: direct cpu_us_per_frame={:.2} (no protocol/snapshot/recovery)",
@@ -404,44 +414,60 @@ fn monolithic_vs_split_worker_same_backend() {
         mono.end_server_rss_kib,
         mono.end_server_fds
     );
+    let print_split = |label: &str, r: &PipelineResult, cpu: f64| {
+        println!(
+            "bench: {label} cpu_us_per_frame={:.2} client={:.2} authority_plus_worker={:.2} server_ticks_10ms={} memory_kib idle_authority={} idle_worker={} end_authority={} end_worker={} end_authority_fds={} end_worker_fds={} end_worker_threads={}",
+            cpu,
+            r.bench_cpu_ns as f64 / FRAMES as f64 / 1000.0,
+            r.server_cpu_ns as f64 / FRAMES as f64 / 1000.0,
+            r.server_cpu_ticks,
+            r.idle_server_rss_kib,
+            r.idle_worker_rss_kib,
+            r.end_server_rss_kib,
+            r.end_worker_rss_kib,
+            r.end_server_fds,
+            r.end_worker_fds,
+            r.end_worker_threads
+        );
+    };
+    print_split("wayland_split_copy", &split_copy, split_copy_cpu);
+    print_split("wayland_split_mapped", &split_mapped, split_mapped_cpu);
     println!(
-        "bench: wayland_split cpu_us_per_frame={:.2} client={:.2} authority_plus_worker={:.2} server_ticks_10ms={} memory_kib idle_authority={} idle_worker={} end_authority={} end_worker={} end_authority_fds={} end_worker_fds={} end_worker_threads={}",
-        split_cpu,
-        split.bench_cpu_ns as f64 / FRAMES as f64 / 1000.0,
-        split.server_cpu_ns as f64 / FRAMES as f64 / 1000.0,
-        split.server_cpu_ticks,
-        split.idle_server_rss_kib,
-        split.idle_worker_rss_kib,
-        split.end_server_rss_kib,
-        split.end_worker_rss_kib,
-        split.end_server_fds,
-        split.end_worker_fds,
-        split.end_worker_threads
+        "bench: split_copy_vs_wayland_monolithic cpu_ratio={:.2}x overhead_pct={:.1} p50_us_split={:.1} p50_us_mono={:.1}",
+        copy_ratio, copy_pct, split_copy_lat.p50_us, mono_lat.p50_us
     );
     println!(
-        "bench: split_vs_wayland_monolithic cpu_ratio={:.2}x overhead_pct={:.1} p50_us_split={:.1} p50_us_mono={:.1}",
-        split_vs_mono_ratio, split_vs_mono_pct, split_lat.p50_us, mono_lat.p50_us
+        "bench: split_mapped_vs_wayland_monolithic cpu_ratio={:.2}x overhead_pct={:.1} p50_us_split={:.1} p50_us_mono={:.1}",
+        mapped_ratio, mapped_pct, split_mapped_lat.p50_us, mono_lat.p50_us
     );
     println!(
-        "bench: ipc_per_frame split: authority_sends={:.2} (Present; +1 Presented reply by protocol) authority_fds_passed={:.2}; monolithic: ipc_messages={:.2} ipc_fds={:.2}",
-        split.ipc_messages as f64 / FRAMES as f64,
-        split.ipc_fds as f64 / FRAMES as f64,
+        "bench: ipc_per_frame split_copy: authority_sends={:.2} (Present; +1 Presented reply by protocol) authority_fds_passed={:.2}; split_mapped: authority_sends={:.2} authority_fds_passed={:.2}; monolithic: ipc_messages={:.2} ipc_fds={:.2}",
+        split_copy.ipc_messages as f64 / FRAMES as f64,
+        split_copy.ipc_fds as f64 / FRAMES as f64,
+        split_mapped.ipc_messages as f64 / FRAMES as f64,
+        split_mapped.ipc_fds as f64 / FRAMES as f64,
         mono.ipc_messages as f64 / FRAMES as f64,
         mono.ipc_fds as f64 / FRAMES as f64
     );
     println!(
-        "bench: snapshots_per_frame snapshot_bytes_copied: monolithic={:.0} split={:.0} (both {SNAPSHOT_BYTES}/frame); worker_output_bytes_written={OUTPUT_FRAME_BYTES} (header 64 + pixels)",
+        "bench: snapshots_per_frame snapshot_bytes_copied: monolithic={:.0} split_copy={:.0} split_mapped={:.0} (all {SNAPSHOT_BYTES}/frame); worker_output_bytes_written={OUTPUT_FRAME_BYTES} (header 64 + pixels)",
         mono.snapshot_bytes as f64 / FRAMES as f64,
-        split.snapshot_bytes as f64 / FRAMES as f64
+        split_copy.snapshot_bytes as f64 / FRAMES as f64,
+        split_mapped.snapshot_bytes as f64 / FRAMES as f64
     );
     println!(
-        "bench: scope: direct = no Wayland/snapshot; wayland_monolithic = real client + same authority/protocol/snapshot/callback/composition/output, in-process memory snapshots, no worker/IPC/memfd/fd-pass; wayland_split = same plus worker process, sealed memfd, fd pass, IPC round trip."
+        "bench: scope: direct = no Wayland/snapshot; wayland_monolithic = real client + same authority/protocol/snapshot/callback/composition/output, in-process memory snapshots, no worker/IPC/memfd/fd-pass; split_copy = copy-to-Vec + memfd write + worker read into reused buffer; split_mapped = direct mapped memfd copy + read-only worker mapping. All include the same real client/protocol/snapshot copy/composition/output."
     );
 
     assert_eq!(direct_lat.n, FRAMES);
     assert_eq!(mono_lat.n, FRAMES);
-    assert_eq!(split_lat.n, FRAMES);
-    for (name, r) in [("monolithic", &mono), ("split", &split)] {
+    assert_eq!(split_copy_lat.n, FRAMES);
+    assert_eq!(split_mapped_lat.n, FRAMES);
+    for (name, r) in [
+        ("monolithic", &mono),
+        ("split_copy", &split_copy),
+        ("split_mapped", &split_mapped),
+    ] {
         assert_eq!(
             r.snapshots_created, FRAMES as u64,
             "{name}: expected one snapshot per frame"
@@ -455,21 +481,25 @@ fn monolithic_vs_split_worker_same_backend() {
     assert!(mono.in_process);
     assert_eq!(mono.ipc_messages, 0, "in-process must not use worker IPC");
     assert_eq!(mono.ipc_fds, 0, "in-process must not pass descriptors");
-    assert_eq!(
-        split.ipc_messages, FRAMES as u64,
-        "expected one authority Present per frame"
-    );
-    assert_eq!(
-        split.ipc_fds, FRAMES as u64,
-        "expected one descriptor transfer per frame"
-    );
-    if split_vs_mono_ratio <= 1.05 {
+    for (name, r) in [("split_copy", &split_copy), ("split_mapped", &split_mapped)] {
+        assert_eq!(
+            r.ipc_messages, FRAMES as u64,
+            "{name}: expected one authority Present per frame"
+        );
+        assert_eq!(
+            r.ipc_fds, FRAMES as u64,
+            "{name}: expected one descriptor transfer per frame"
+        );
+    }
+    let best_ratio = copy_ratio.min(mapped_ratio);
+    let best_pct = copy_pct.min(mapped_pct);
+    if best_ratio <= 1.05 {
         println!(
-            "bench: split_cpu_budget_5pct=PASS overhead_pct={split_vs_mono_pct:.1} (vs equivalent Wayland monolithic baseline)"
+            "bench: split_cpu_budget_5pct=PASS overhead_pct={best_pct:.1} (best transport vs equivalent Wayland monolithic baseline)"
         );
     } else {
         println!(
-            "bench: split_cpu_budget_5pct=FAIL overhead_pct={split_vs_mono_pct:.1} (vs equivalent Wayland monolithic baseline; software SHM path)"
+            "bench: split_cpu_budget_5pct=FAIL overhead_pct={best_pct:.1} (copy={copy_pct:.1}, mapped={mapped_pct:.1}; vs equivalent Wayland monolithic baseline; software SHM path)"
         );
     }
 }

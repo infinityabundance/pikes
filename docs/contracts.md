@@ -9,8 +9,8 @@ claim is made.
 
 | Process | Owns | Does not own |
 |---|---|---|
-| Session authority (`pikes session`) | Wayland display + listener, accepted connections and protocol objects, xdg configure serials and acks, committed scene metadata, sealed snapshot resources, outstanding presentation uses, frame callback objects, worker epochs/supervision, headless output invalidation, private `ctl.sock` | Pixel composition, output frame writes |
-| Presentation worker (`pikes worker`) | Imported snapshot descriptors (read-only after import), composition, the single-writer headless output file, completion reports for its epoch | Client connections, protocol objects, resource release decisions, epochs |
+| Session authority (`pikes session`) | Wayland display + listener, accepted connections and protocol objects, xdg configure serials and acks, committed scene metadata, sealed snapshot resources, outstanding presentation uses, frame callback objects, worker epochs/supervision, per-epoch output file creation and published-generation symlink (`headless-0.frame` → current epoch file), private `ctl.sock` | Pixel composition, worker output writes (each worker writes only its inherited per-epoch fd) |
+| Presentation worker (`pikes worker`) | Imported snapshot descriptors (sealed read-only; mapped or read into reusable buffer), composition into a reusable frame buffer, writes only its authority-created epoch output descriptor, completion reports for its epoch | Client connections, protocol objects, resource release decisions, epochs, output publication |
 | Test/client process | Its own Wayland connection, SHM pool/buffers, callbacks, connection lifetime | Session state |
 
 - The authority is the single writer of session state. The core reducer
@@ -201,7 +201,14 @@ invariant is claimed yet).
 
 ## 7. Headless output contract (`src/output.rs`)
 
-- Path: `<private runtime dir>/headless-0.frame`, 0600.
+- Published path: `<private runtime dir>/headless-0.frame` is an atomically
+  replaced symlink to `<private runtime dir>/headless-0.epoch-<N>.frame` (0600).
+  The authority creates each epoch's file (invalid `seq=0` header with that
+  epoch) before spawning its worker, rotates the symlink on epoch change and
+  unlinks the previous epoch path; the worker receives its epoch file as an
+  inherited descriptor via `--output-fd` and cannot write any other
+  generation. Observers open `headless-0.frame` per read. `output_epoch` in
+  status reports the published generation.
 - Version 2 layout: a 64-byte checksummed header followed by **two** fixed
   pixel slots (`width*height*4` bytes each). Header fields: magic `PIKO`,
   version 2, format 1 (XRGB8888), width/height, epoch, seq, writer pid, active
@@ -224,7 +231,9 @@ invariant is claimed yet).
   concurrent reader still sees the whole previous frame; a reader hook lets a
   writer publish mid-read and asserts retry returns the new whole frame;
   corrupted checksum/out-of-range slot are rejected; geometry/pixel-length/
-  reserved `seq=0` writes and geometry mismatches are rejected.
+  reserved `seq=0` writes and geometry mismatches are rejected. Cross-epoch
+  ownership is covered by
+  `tests/integration.rs::retired_worker_cannot_corrupt_published_output`.
 - Composition (software worker, `src/backend/software.rs`): fill background
   `[0x20,0x18,0x10,0xFF]`; draw scene layers in `SurfaceKey` order (connection,
   then surface), clipping to output; XRGB copies RGB and sets alpha 255; ARGB
@@ -264,7 +273,13 @@ protocol scope.
 keeps the same authority protocol handlers, snapshot validation/copy,
 aggregate budget, scene/reducer, callbacks and output writer, but stores
 snapshots in memory (`SnapshotStorage::Memory`), composes from them directly
-(`compose_views`) and never spawns a worker, creates memfds or passes fds.
+into a reusable frame buffer (`compose_views_into`) and never spawns a worker,
+creates memfds or passes fds. The split benchmark also runs both snapshot
+transports for ablation: `--snapshot-transport copy` (default; copy rows to a
+Vec, write the memfd, worker reads into a reusable Vec) and
+`--snapshot-transport mapped` (direct mapped memfd copy plus read-only worker
+mappings). Mapped is measured slower at the 76.8 KiB fixture and is not the
+default.
 Status reports `presenter=in-process` (normal sessions report
 `presenter=worker`). It performs no recovery and must not be described or
 advertised as a supported session or recovery mode.
@@ -273,16 +288,26 @@ advertised as a supported session or recovery mode.
 
 - `src/core/mod.rs` and `src/backend/software.rs` deny unsafe.
 - The only production `unsafe` blocks in M0:
-  1. **SHM snapshot copy** (`src/session/mod.rs::create_snapshot`): pointer and
-     length come from Smithay's `with_buffer_contents` closure contract and
-     are valid only inside the closure; bounds are checked first; reads are
-     byte-wise `read_volatile` from client-shared memory into a private `Vec`;
-     no slice/reference into client memory is created; no pointer is stored.
-  2. **Worker IPC fd takeover** (`src/backend/worker.rs::run_worker` /
-     `inherited_fd_from_raw`): the descriptor is inherited from the authority
-     at exec, is open, and ownership is transferred exactly once into an
-     `OwnedFd`. The authority clears CLOEXEC on only the child end for that
-     spawn and drops its copy immediately.
+  1. **SHM snapshot copy** (`src/session/mod.rs::copy_rows_volatile`, called
+     from `create_snapshot`): pointer and length come from Smithay's
+     `with_buffer_contents` closure contract and are valid only inside the
+     closure; bounds are checked first; byte-wise `read_volatile`/`write_volatile`
+     copies client rows into a private `Vec` or a fresh writable memfd mapping;
+     no slice/reference into client memory is created and no pointer is
+     stored. `build_sealed_snapshot` maps a fresh memfd RW, copies, unmaps,
+     then applies SHRINK|GROW|WRITE|SEAL; no writable mapping remains when
+     sealing.
+  2. **Worker snapshot mapping** (`src/backend/worker.rs::MappedPixels`): in
+     mapped transport only, the worker verifies the inherited snapshot has all
+     four seals and length ≥ geometry, maps it `PROT_READ`/`MAP_SHARED`,
+     exposes a slice for the mapping's lifetime, and unmaps once in `Drop`; an
+     `mmap` error is rejected before use.
+  3. **Worker IPC/output fd takeover** (`src/backend/worker.rs::run_worker`):
+     both descriptors are inherited from the authority at exec, are open, and
+     ownership is transferred exactly once into `OwnedFd`/`File`. The
+     authority clears CLOEXEC on only the child ends for that spawn and drops
+     its copies immediately. The output fd is the epoch-specific file created
+     by the authority.
 - Descriptors are `OwnedFd`/closed at drop; path/runtime directories are 0700
   and files 0600. No manual unsafe is used for speculative performance.
 
@@ -291,9 +316,9 @@ advertised as a supported session or recovery mode.
 | Suite | Proves | Does not prove |
 |---|---|---|
 | `src` unit tests (20) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection; 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose determinism/blend | Coverage-guided fuzzing, real protocol connections |
-| `tests/integration.rs` (6) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
+| `tests/integration.rs` (8) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings | All interleavings, physical presentation, GPU fences |
-| `tests/bench.rs` (1) | Three-path release benchmark: direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), and split authority+worker pipeline; pixel oracle + accounting assertions (monolithic 0 IPC/fds, split 1 Present/1 fd per frame; both 1 snapshot copy/frame) | Production SLO, GPU path, multi-run uncertainty |
+| `tests/bench.rs` (1) | Four-path release benchmark: direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy transport and split mapped transport (ablation); pixel oracle + accounting assertions (monolithic 0 IPC/fds, both split paths 1 Present/1 fd per frame; all 1 snapshot copy/frame) | Production SLO, GPU path, multi-run uncertainty |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |

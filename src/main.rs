@@ -3,11 +3,11 @@ use std::process::ExitCode;
 
 use pikes::backend::worker::{run_worker, WorkerOptions};
 use pikes::ctl;
-use pikes::session::{run_session, SessionConfig};
+use pikes::session::{run_session, SessionConfig, SnapshotTransport};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--worker-fault NAME] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped] [--worker-fault NAME] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped] [--fault NAME --fault-marker PATH]\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -69,6 +69,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut retire_ms = 3000u64;
     let mut worker_fault: Option<String> = None;
     let mut snapshot_budget_bytes: Option<u64> = None;
+    let mut snapshot_transport = SnapshotTransport::Copy;
     let mut in_process_presenter = false;
     let mut i = 0;
     while i < args.len() {
@@ -94,6 +95,14 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --snapshot-budget-bytes".to_string())?,
                 )
             }
+            "--snapshot-transport" => {
+                snapshot_transport =
+                    match take_value(args, &mut i, "--snapshot-transport")?.as_str() {
+                        "copy" => SnapshotTransport::Copy,
+                        "mapped" => SnapshotTransport::Mapped,
+                        other => return Err(format!("unknown --snapshot-transport: {other}")),
+                    }
+            }
             "--worker-fault" => worker_fault = Some(take_value(args, &mut i, "--worker-fault")?),
             "--bench-in-process-presenter" => in_process_presenter = true,
             other => return Err(format!("unknown session argument: {other}")),
@@ -108,6 +117,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     if let Some(budget) = snapshot_budget_bytes {
         config.snapshot_budget_bytes = budget;
     }
+    config.snapshot_transport = snapshot_transport;
     config.in_process_presenter = in_process_presenter;
     config.worker_fault = worker_fault;
     run_session(config)
@@ -117,6 +127,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     let mut ipc_fd: Option<i32> = None;
     let mut epoch: Option<u64> = None;
     let mut output_fd: Option<i32> = None;
+    let mut import_mapped = false;
     let mut fault: Option<String> = None;
     let mut fault_marker: Option<PathBuf> = None;
     let mut i = 0;
@@ -143,6 +154,13 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --output-fd".to_string())?,
                 )
             }
+            "--import-transport" => {
+                import_mapped = match take_value(args, &mut i, "--import-transport")?.as_str() {
+                    "copy" => false,
+                    "mapped" => true,
+                    other => return Err(format!("unknown --import-transport: {other}")),
+                }
+            }
             "--fault" => fault = Some(take_value(args, &mut i, "--fault")?),
             "--fault-marker" => {
                 fault_marker = Some(PathBuf::from(take_value(args, &mut i, "--fault-marker")?))
@@ -155,6 +173,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
         ipc_fd: ipc_fd.ok_or_else(|| "--ipc-fd required".to_string())?,
         epoch: epoch.ok_or_else(|| "--epoch required".to_string())?,
         output_fd: output_fd.ok_or_else(|| "--output-fd required".to_string())?,
+        import_mapped,
         fault,
         fault_marker,
     };

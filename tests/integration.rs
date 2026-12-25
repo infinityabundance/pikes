@@ -384,3 +384,30 @@ fn retired_worker_cannot_corrupt_published_output() {
     assert!(st["stale_rejected"].parse::<u64>().unwrap() >= 1);
     sess.quit();
 }
+
+#[test]
+fn mapped_snapshot_transport_recovers_after_worker_kill() {
+    let mut sess = SessionProc::launch_with_snapshot_transport("mapped");
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+    let ids = sess.status()["active_connection_ids"].clone();
+
+    let epoch0 = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output(epoch0 + 1, 1, T);
+    client
+        .overwrite_backing_without_commit(88)
+        .expect("overwrite released backing");
+    client
+        .commit_frame(2, T)
+        .expect("frame 2 over same connection");
+    sess.wait_output(epoch0 + 1, 2, T);
+    let st = sess.status();
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connection_ids"], ids);
+    assert_eq!(st["snapshots"], "1");
+    sess.quit();
+}
