@@ -159,6 +159,14 @@ fn assert_recovery_invariants(sess: &SessionProc, conn_ids: &str, epoch: u64) {
             st["arena_retiring_slots"], "0",
             "arena slot still quarantined after verified recovery"
         );
+        assert!(
+            st["reader_epoch_entries"]
+                .parse::<u64>()
+                .unwrap_or(u64::MAX)
+                <= 2,
+            "reader epoch metadata unbounded after verified recovery: {}",
+            st["reader_epoch_entries"]
+        );
     }
 }
 

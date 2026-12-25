@@ -145,12 +145,15 @@ pub struct SnapshotEntry {
     pub height: u32,
     pub format: PixelFormat,
     /// For arena slots: every worker epoch to which a message referencing
-    /// this slot was successfully sent. Retirement requires each such epoch
-    /// either to have acknowledged a superseding operation that no longer
-    /// references the slot (current epoch) or to have been conclusively reaped
-    /// (superseded epoch). Acknowledging the original publication alone is
-    /// not sufficient: the worker may still retain the slot in a composed
-    /// layer map.
+    /// this slot was enqueued for sending (pinned before the socket send
+    /// succeeds so backpressure cannot release the slot underneath a queued
+    /// message). Retirement requires each such epoch either to have
+    /// acknowledged a superseding operation that no longer references the slot
+    /// (current epoch) or to have been conclusively reaped (superseded epoch).
+    /// Conclusively reaped epochs are pruned so persistent snapshots stay
+    /// bounded across worker recovery. Acknowledging the original publication
+    /// alone is not sufficient: the worker may still retain the slot in a
+    /// composed layer map.
     pub sent_epochs: BTreeSet<u64>,
 }
 
@@ -283,18 +286,22 @@ struct RetiredWorker {
 }
 
 /// An arena slot awaiting retirement. `reader_epochs` lists every worker epoch
-/// that was sent a reference to the slot; it is reusable only when each epoch
-/// has acknowledged a superseding operation that no longer references the
-/// slot (current epoch) or has no live retired worker process (superseded).
+/// that holds a reference to the slot; it is reusable only when each epoch has
+/// acknowledged a superseding operation that no longer references the slot
+/// (current epoch) or has no live retired worker process (superseded).
+/// Conclusively reaped epochs are pruned here as well.
 struct ArenaRetire {
     offset: usize,
     alloc_len: usize,
     reader_epochs: BTreeSet<u64>,
 }
 
-/// Post-send bookkeeping that must only run after a message actually reaches
-/// the worker socket, never while it is still queued for backpressure.
-enum SendBookkeeping {
+/// Worker-visible arena ownership and shadow-order effects for a message.
+/// Applied when the message is enqueued (or directly sent), before socket
+/// transmission succeeds, so a queued arena reference pins its slot and
+/// shadow order matches queue/send order. Actual transmission counters are
+/// accounted separately only when the socket write succeeds.
+enum WorkerStateEffect {
     None,
     PresentArena {
         snapshot: SnapshotId,
@@ -315,12 +322,11 @@ enum SendBookkeeping {
 
 /// One authority-to-worker message awaiting a writable socket. The queue is
 /// FIFO and bounded by `MAX_OUTBOUND_WORKER_MESSAGES`; owned descriptors keep
-/// snapshot resources alive until the message is actually sent or the epoch
-/// ends (at which point the queue is cleared).
+/// non-arena snapshot resources alive until the message is sent or the epoch
+/// ends (arena slots are pinned at enqueue time).
 struct QueuedSend {
     message: Message,
     fds: Vec<OwnedFd>,
-    bookkeeping: SendBookkeeping,
 }
 
 /// Hard cap on queued authority-to-worker messages. SessionCore bounds in-flight
@@ -440,6 +446,11 @@ impl WorkerSceneShadow {
     }
 }
 
+/// Retain only reader epochs that are still live.
+fn retain_live_reader_epochs(epochs: &mut BTreeSet<u64>, live: &BTreeSet<u64>) {
+    epochs.retain(|epoch| live.contains(epoch));
+}
+
 /// True if an arena slot may be recycled. Every reader epoch must either have
 /// no live retired worker (superseded epochs) or, for the current epoch, no
 /// remaining reference in the shadow (applied scene or pending sends). A
@@ -514,6 +525,9 @@ pub struct SessionState {
     output_fault: Option<OutputFault>,
     arena: Option<AuthorityArena>,
     arena_retire: Vec<ArenaRetire>,
+    /// True when a core epoch or live retired/queued epoch set changed and
+    /// reader-epoch metadata may contain conclusively reaped epochs.
+    reader_epochs_dirty: bool,
     config: SessionConfig,
     snapshots: BTreeMap<SnapshotId, SnapshotEntry>,
     next_snapshot_id: u64,
@@ -565,6 +579,7 @@ impl SessionState {
             return;
         }
         let old_phase = self.core.phase;
+        let old_epoch = self.core.epoch;
         let effects = match self.core.reduce(event) {
             Ok(effects) => effects,
             Err(err) => {
@@ -572,6 +587,9 @@ impl SessionState {
                 return;
             }
         };
+        if self.core.epoch != old_epoch {
+            self.reader_epochs_dirty = true;
+        }
         let now = Instant::now();
         if old_phase != WorkerPhase::Running && self.core.phase == WorkerPhase::Running {
             if self.recovering_from_failure {
@@ -708,10 +726,41 @@ impl SessionState {
         }
     }
 
+    /// Epochs that may still read an arena slot: the current core epoch, every
+    /// live retired worker epoch, and every epoch referenced by a queued
+    /// outbound message. Any other epoch is conclusively reaped: epochs only
+    /// increase on worker failure and retired entries are removed once killed
+    /// and reaped.
+    fn live_reader_epochs(&self) -> BTreeSet<u64> {
+        let mut live = BTreeSet::new();
+        live.insert(self.core.epoch.0);
+        live.extend(self.worker.retired.iter().map(|r| r.epoch));
+        live.extend(self.worker_outbound.iter().map(|q| q.message.epoch()));
+        live
+    }
+
+    /// Prune conclusively reaped reader epochs from live snapshots and
+    /// retiring arena slots so a persistent snapshot retains at most the
+    /// current epoch plus live retired/queued epochs across recoveries.
+    fn prune_reader_epochs(&mut self) {
+        if !self.reader_epochs_dirty {
+            return;
+        }
+        let live = self.live_reader_epochs();
+        for entry in self.snapshots.values_mut() {
+            retain_live_reader_epochs(&mut entry.sent_epochs, &live);
+        }
+        for record in &mut self.arena_retire {
+            retain_live_reader_epochs(&mut record.reader_epochs, &live);
+        }
+        self.reader_epochs_dirty = false;
+    }
+
     /// Return retired arena slots that no worker epoch can still read: either
     /// the current epoch's shadow no longer references the offset, or the
     /// superseded reader epoch has been conclusively reaped.
     fn flush_arena_retire(&mut self) {
+        self.prune_reader_epochs();
         if self.arena.is_none() || self.arena_retire.is_empty() {
             return;
         }
@@ -750,16 +799,31 @@ impl SessionState {
         }
     }
 
-    fn note_worker_send(&mut self, message: &Message, bookkeeping: &SendBookkeeping) {
+    /// Account for a message that actually reached the worker socket. Arena
+    /// ownership and shadow-order effects were applied at enqueue time, so
+    /// this only records transmission counters and cannot duplicate those
+    /// effects when a queued message is drained.
+    fn note_worker_send(&mut self, message: &Message) {
         self.ipc_messages = self.ipc_messages.saturating_add(1);
         let fds = message.expected_fds() as u64;
         if fds > 0 {
             self.ipc_fds_passed = self.ipc_fds_passed.saturating_add(fds);
         }
-        let epoch = message.epoch();
-        match bookkeeping {
-            SendBookkeeping::None => {}
-            SendBookkeeping::PresentArena {
+    }
+
+    /// Apply arena ownership and shadow-order effects for a message at enqueue
+    /// (or direct-send completion) time so queued arena references pin their
+    /// slots before the socket write succeeds.
+    fn apply_worker_state_effect(&mut self, epoch: u64, effect: &WorkerStateEffect) {
+        match effect {
+            WorkerStateEffect::None => return,
+            WorkerStateEffect::Remove { arena: false, .. } => return,
+            _ => {}
+        }
+        self.prune_reader_epochs();
+        match effect {
+            WorkerStateEffect::None => {}
+            WorkerStateEffect::PresentArena {
                 snapshot,
                 seq,
                 surface,
@@ -770,7 +834,7 @@ impl SessionState {
                 }
                 self.worker.shadow.push_present(*seq, *surface, *offset);
             }
-            SendBookkeeping::HelloArena { seq, layers } => {
+            WorkerStateEffect::HelloArena { seq, layers } => {
                 for (snapshot, _, _) in layers {
                     if let Some(entry) = self.snapshots.get_mut(snapshot) {
                         entry.sent_epochs.insert(epoch);
@@ -782,7 +846,7 @@ impl SessionState {
                     .collect();
                 self.worker.shadow.push_hello(*seq, pairs);
             }
-            SendBookkeeping::Remove {
+            WorkerStateEffect::Remove {
                 seq,
                 surface,
                 arena,
@@ -794,11 +858,27 @@ impl SessionState {
         }
     }
 
+    /// Complete a direct (non-queued) send: pin arena state for the message
+    /// and account for actual transmission.
+    fn complete_direct_send(&mut self, message: &Message, effect: &WorkerStateEffect) {
+        self.apply_worker_state_effect(message.epoch(), effect);
+        self.note_worker_send(message);
+    }
+
+    /// Drop all queued authority-to-worker messages. Clearing may make a
+    /// queued epoch unreferenced, so mark reader-epoch metadata for pruning.
+    fn clear_worker_outbound(&mut self) {
+        if !self.worker_outbound.is_empty() {
+            self.worker_outbound.clear();
+            self.reader_epochs_dirty = true;
+        }
+    }
+
     fn enqueue_worker_message(
         &mut self,
         message: Message,
         fds: Vec<OwnedFd>,
-        bookkeeping: SendBookkeeping,
+        effect: WorkerStateEffect,
     ) -> bool {
         if self.worker.ipc.is_none() {
             self.set_last_error("send without worker ipc");
@@ -808,11 +888,11 @@ impl SessionState {
             self.set_last_error("worker outbound queue capacity exhausted");
             return false;
         }
-        self.worker_outbound.push_back(QueuedSend {
-            message,
-            fds,
-            bookkeeping,
-        });
+        // Pin arena references and shadow order when the message enters the
+        // queue; only transmission counters wait for the actual socket send.
+        let epoch = message.epoch();
+        self.apply_worker_state_effect(epoch, &effect);
+        self.worker_outbound.push_back(QueuedSend { message, fds });
         true
     }
 
@@ -825,7 +905,7 @@ impl SessionState {
                 return;
             }
             if self.worker.ipc.is_none() {
-                self.worker_outbound.clear();
+                self.clear_worker_outbound();
                 return;
             }
             let result = {
@@ -841,11 +921,14 @@ impl SessionState {
             match result {
                 Ok(()) => {
                     let q = self.worker_outbound.pop_front().expect("front exists");
-                    self.note_worker_send(&q.message, &q.bookkeeping);
+                    if q.message.epoch() != self.core.epoch.0 {
+                        self.reader_epochs_dirty = true;
+                    }
+                    self.note_worker_send(&q.message);
                 }
                 Err(IpcError::WouldBlock) => return,
                 Err(e) => {
-                    self.worker_outbound.clear();
+                    self.clear_worker_outbound();
                     self.set_last_error(format!("send queued worker message: {e}"));
                     let epoch = self.core.epoch;
                     self.handle_worker_failure(epoch, FailureReason::Protocol, 0);
@@ -883,14 +966,14 @@ impl SessionState {
                 offset: offset as u64,
                 len: len as u64,
             };
-            let bookkeeping = SendBookkeeping::PresentArena {
+            let effect = WorkerStateEffect::PresentArena {
                 snapshot: layer.snapshot,
                 seq,
                 surface: layer.surface,
                 offset: offset as u64,
             };
             if !self.worker_outbound.is_empty() {
-                return self.enqueue_worker_message(message, Vec::new(), bookkeeping);
+                return self.enqueue_worker_message(message, Vec::new(), effect);
             }
             let result = send_borrowed(
                 self.worker.ipc.as_ref(),
@@ -900,11 +983,11 @@ impl SessionState {
             );
             return match result {
                 Ok(()) => {
-                    self.note_worker_send(&message, &bookkeeping);
+                    self.complete_direct_send(&message, &effect);
                     true
                 }
                 Err(IpcError::WouldBlock) => {
-                    self.enqueue_worker_message(message, Vec::new(), bookkeeping)
+                    self.enqueue_worker_message(message, Vec::new(), effect)
                 }
                 Err(e) => {
                     self.set_last_error(format!("send present: {e}"));
@@ -929,7 +1012,7 @@ impl SessionState {
                     return false;
                 }
             };
-            return self.enqueue_worker_message(message, vec![owned], SendBookkeeping::None);
+            return self.enqueue_worker_message(message, vec![owned], WorkerStateEffect::None);
         }
         let result = send_borrowed(
             self.worker.ipc.as_ref(),
@@ -939,7 +1022,7 @@ impl SessionState {
         );
         match result {
             Ok(()) => {
-                self.note_worker_send(&message, &SendBookkeeping::None);
+                self.note_worker_send(&message);
                 true
             }
             Err(IpcError::WouldBlock) => {
@@ -950,7 +1033,7 @@ impl SessionState {
                         return false;
                     }
                 };
-                self.enqueue_worker_message(message, vec![owned], SendBookkeeping::None)
+                self.enqueue_worker_message(message, vec![owned], WorkerStateEffect::None)
             }
             Err(e) => {
                 self.set_last_error(format!("send present: {e}"));
@@ -971,13 +1054,13 @@ impl SessionState {
             surface,
             generation: 0,
         };
-        let bookkeeping = SendBookkeeping::Remove {
+        let effect = WorkerStateEffect::Remove {
             seq,
             surface,
             arena: self.config.snapshot_transport == SnapshotTransport::Arena,
         };
         if !self.worker_outbound.is_empty() {
-            return self.enqueue_worker_message(message, Vec::new(), bookkeeping);
+            return self.enqueue_worker_message(message, Vec::new(), effect);
         }
         let result = send_borrowed(
             self.worker.ipc.as_ref(),
@@ -987,12 +1070,10 @@ impl SessionState {
         );
         match result {
             Ok(()) => {
-                self.note_worker_send(&message, &bookkeeping);
+                self.complete_direct_send(&message, &effect);
                 true
             }
-            Err(IpcError::WouldBlock) => {
-                self.enqueue_worker_message(message, Vec::new(), bookkeeping)
-            }
+            Err(IpcError::WouldBlock) => self.enqueue_worker_message(message, Vec::new(), effect),
             Err(e) => {
                 self.set_last_error(format!("send remove: {e}"));
                 false
@@ -1051,7 +1132,7 @@ impl SessionState {
                     }
                 }
             }
-            return self.enqueue_worker_message(message, owned, SendBookkeeping::None);
+            return self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
         }
         let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
         let result = send_borrowed(
@@ -1062,7 +1143,7 @@ impl SessionState {
         );
         match result {
             Ok(()) => {
-                self.note_worker_send(&message, &SendBookkeeping::None);
+                self.note_worker_send(&message);
                 true
             }
             Err(IpcError::WouldBlock) => {
@@ -1076,7 +1157,7 @@ impl SessionState {
                         }
                     }
                 }
-                self.enqueue_worker_message(message, owned, SendBookkeeping::None)
+                self.enqueue_worker_message(message, owned, WorkerStateEffect::None)
             }
             Err(e) => {
                 self.set_last_error(format!("send hello: {e}"));
@@ -1123,12 +1204,12 @@ impl SessionState {
             seq,
             layers: metas,
         };
-        let bookkeeping = SendBookkeeping::HelloArena {
+        let effect = WorkerStateEffect::HelloArena {
             seq,
             layers: arena_bookkeeping,
         };
         if !self.worker_outbound.is_empty() {
-            return self.enqueue_worker_message(message, Vec::new(), bookkeeping);
+            return self.enqueue_worker_message(message, Vec::new(), effect);
         }
         let result = send_borrowed(
             self.worker.ipc.as_ref(),
@@ -1138,12 +1219,10 @@ impl SessionState {
         );
         match result {
             Ok(()) => {
-                self.note_worker_send(&message, &bookkeeping);
+                self.complete_direct_send(&message, &effect);
                 true
             }
-            Err(IpcError::WouldBlock) => {
-                self.enqueue_worker_message(message, Vec::new(), bookkeeping)
-            }
+            Err(IpcError::WouldBlock) => self.enqueue_worker_message(message, Vec::new(), effect),
             Err(e) => {
                 self.set_last_error(format!("send hello arena: {e}"));
                 false
@@ -1334,8 +1413,9 @@ impl SessionState {
         let now = Instant::now();
         // The current epoch can no longer apply pending layer operations.
         // Older epochs remain quarantined via `retired` until reaped.
-        self.worker_outbound.clear();
+        self.clear_worker_outbound();
         self.worker.shadow.clear();
+        self.reader_epochs_dirty = true;
         self.worker.worker_pid = None;
         self.worker.started_at = None;
         self.worker.current_fault_marker = None;
@@ -1380,6 +1460,7 @@ impl SessionState {
         self.worker.pending_spawn = None;
         self.retire_or_kill_current(reason);
         self.dispatch_event(Event::WorkerFailed { epoch, reason }, depth);
+        self.prune_reader_epochs();
     }
 
     fn handle_current_message(&mut self, msg: Message, fds: Vec<OwnedFd>) -> bool {
@@ -1527,6 +1608,8 @@ impl SessionState {
         }
         if keep {
             self.worker.retired.push(entry);
+        } else {
+            self.reader_epochs_dirty = true;
         }
         self.retired_recv_buf = recv_buf;
         self.flush_arena_retire();
@@ -2140,6 +2223,9 @@ impl SessionState {
                 kill_indices.push(i);
             }
         }
+        if !kill_indices.is_empty() {
+            self.reader_epochs_dirty = true;
+        }
         for i in kill_indices.into_iter().rev() {
             self.worker.retired.remove(i);
         }
@@ -2247,6 +2333,20 @@ impl SessionState {
             "arena_retiring_slots={}\n",
             self.arena_retire.len()
         ));
+        // Total historical reader-epoch entries retained across live snapshots
+        // and retiring arena slots. Pruning keeps this bounded by the current
+        // epoch plus live retired/queued epochs across repeated recovery.
+        let reader_epoch_entries: usize = self
+            .snapshots
+            .values()
+            .map(|entry| entry.sent_epochs.len())
+            .sum::<usize>()
+            + self
+                .arena_retire
+                .iter()
+                .map(|record| record.reader_epochs.len())
+                .sum::<usize>();
+        out.push_str(&format!("reader_epoch_entries={reader_epoch_entries}\n"));
         out.push_str(&format!("output_path={}\n", self.output_path.display()));
         out.push_str(&format!("output_epoch={}\n", self.output_epoch));
         out.push_str(&format!("output_failures={}\n", self.output_failures));
@@ -2337,7 +2437,7 @@ impl SessionState {
     }
 
     fn cleanup(&mut self) {
-        self.worker_outbound.clear();
+        self.clear_worker_outbound();
         if let Some(mut child) = self.worker.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -2557,6 +2657,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         output_fault: config.output_fault,
         arena,
         arena_retire: Vec::new(),
+        reader_epochs_dirty: false,
         config: config.clone(),
         snapshots: BTreeMap::new(),
         next_snapshot_id: 1,
@@ -2704,6 +2805,9 @@ enum PollTarget {
 mod tests {
     use super::*;
     use crate::core::{ConnectionId, SurfaceKey};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_UNIT_DIR: AtomicU64 = AtomicU64::new(1);
 
     fn skey(connection: u64, surface: u64) -> SurfaceKey {
         SurfaceKey {
@@ -2809,5 +2913,383 @@ mod tests {
 
         shadow.clear();
         assert!(shadow.pending.is_empty() && shadow.scene.is_empty());
+    }
+
+    #[test]
+    fn reader_epoch_pruning_keeps_current_retired_and_queued_epochs() {
+        let mut sent: BTreeSet<u64> = [1, 2, 3, 4, 5].into_iter().collect();
+        // Current epoch 5, a live retired worker at epoch 3, and a queued
+        // outbound message still referencing epoch 4 survive; older reaped
+        // epochs 1 and 2 are pruned.
+        let live: BTreeSet<u64> = [3, 4, 5].into_iter().collect();
+        retain_live_reader_epochs(&mut sent, &live);
+        assert_eq!(sent, live);
+
+        // A persistent snapshot across many recoveries retains only the live
+        // epoch rather than one entry per historical recovery.
+        let mut persistent: BTreeSet<u64> = (1..=1000).collect();
+        retain_live_reader_epochs(&mut persistent, &BTreeSet::from([1000]));
+        assert_eq!(persistent, BTreeSet::from([1000]));
+
+        // Retired/queued epochs are retained only while live in their set.
+        let mut retired_and_queued: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+        retain_live_reader_epochs(&mut retired_and_queued, &BTreeSet::from([3, 4]));
+        assert_eq!(retired_and_queued, BTreeSet::from([3]));
+    }
+
+    fn test_session_arena() -> (SessionState, Display<SessionState>, PathBuf) {
+        let runtime_dir = std::env::temp_dir().join(format!(
+            "pikes-unit-{}-{}",
+            std::process::id(),
+            NEXT_UNIT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&runtime_dir);
+        fs::create_dir_all(&runtime_dir).expect("create unit runtime dir");
+        let output_path = runtime_dir.join("headless-0.frame");
+        let epoch_path = epoch_output_path(&runtime_dir, 1);
+        let output_file = create_output_file(&epoch_path, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+            .expect("create unit output");
+        let ctl_listener = UnixListener::bind(runtime_dir.join("ctl.sock")).expect("bind unit ctl");
+        ctl_listener
+            .set_nonblocking(true)
+            .expect("unit ctl nonblocking");
+        let display = Display::<SessionState>::new().expect("unit display");
+        let dh = display.handle();
+        let mut config = SessionConfig::new(runtime_dir.clone());
+        config.snapshot_transport = SnapshotTransport::Arena;
+        config.snapshot_budget_bytes = 64 * 1024;
+        let capacity = arena_capacity(config.snapshot_budget_bytes);
+        let arena = Some(AuthorityArena::create(capacity).expect("unit arena"));
+        let compositor_state = CompositorState::new::<SessionState>(&dh);
+        let shm_state = ShmState::new::<SessionState>(&dh, []);
+        let output_manager_state = OutputManagerState::new();
+        let output = Output::new(
+            "HEADLESS-1".to_string(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Pikes".to_string(),
+                model: "Software Headless".to_string(),
+            },
+        );
+        let now = Instant::now();
+        let state = SessionState {
+            core: SessionCore::new(WorkerEpoch(1)),
+            compositor_state,
+            shm_state,
+            output_manager_state,
+            output,
+            display_handle: dh,
+            runtime_dir: runtime_dir.clone(),
+            output_path,
+            epoch_output_path: epoch_path,
+            output_epoch: 1,
+            output_file,
+            output_fault: None,
+            arena,
+            arena_retire: Vec::new(),
+            reader_epochs_dirty: false,
+            config,
+            snapshots: BTreeMap::new(),
+            next_snapshot_id: 1,
+            in_process_frame_seq: 0,
+            in_process_composer: FrameComposer::new(),
+            in_process_metas: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
+            surface_keys: std::collections::HashMap::new(),
+            generations: BTreeMap::new(),
+            xdg_records: std::collections::HashMap::new(),
+            callbacks: BTreeMap::new(),
+            clients: Arc::new(ClientRegistry::new()),
+            next_surface_id: 1,
+            started: now,
+            worker: WorkerRuntime::new(now),
+            ctl_listener,
+            quitting: false,
+            rejected_commits: 0,
+            last_worker_error: String::new(),
+            last_detect_us: 0,
+            last_recover_us: 0,
+            detect_at: None,
+            recovering_from_failure: false,
+            ipc_messages: 0,
+            ipc_fds_passed: 0,
+            worker_send_buf: Vec::new(),
+            worker_recv_buf: Vec::new(),
+            retired_recv_buf: Vec::new(),
+            worker_outbound: VecDeque::new(),
+            snapshot_bytes_copied: 0,
+            snapshots_created: 0,
+            output_failures: 0,
+            workers_spawned: 0,
+            spawn_refusals: 0,
+        };
+        (state, display, runtime_dir)
+    }
+
+    fn attach_unit_worker_socket(state: &mut SessionState) -> OwnedFd {
+        let (parent, peer) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("unit socketpair");
+        state.worker.ipc = Some(parent);
+        peer
+    }
+
+    fn unit_layer_meta(surface: SurfaceKey) -> LayerMeta {
+        LayerMeta {
+            surface,
+            generation: 1,
+            width: 4,
+            height: 4,
+            x: 0,
+            y: 0,
+            format: PixelFormat::Xrgb8888,
+        }
+    }
+
+    #[test]
+    fn queued_arena_message_pins_slot_until_drained_acked_or_reaped() {
+        let (mut state, display, runtime_dir) = test_session_arena();
+        let peer = attach_unit_worker_socket(&mut state);
+        let surface = skey(1, 1);
+        let len = 64usize;
+        let capacity = state.arena.as_ref().expect("arena").len();
+
+        // Queue a PresentArena and verify the slot is pinned before send.
+        let (offset, alloc_len) = state
+            .arena
+            .as_mut()
+            .expect("arena")
+            .alloc_slot(len)
+            .expect("slot 1");
+        let snapshot1 = SnapshotId(1);
+        state.snapshots.insert(
+            snapshot1,
+            SnapshotEntry {
+                storage: SnapshotStorage::Arena {
+                    offset,
+                    alloc_len,
+                    len,
+                },
+                width: 4,
+                height: 4,
+                format: PixelFormat::Xrgb8888,
+                sent_epochs: BTreeSet::new(),
+            },
+        );
+        let meta = unit_layer_meta(surface);
+        assert!(state.enqueue_worker_message(
+            Message::PresentArena {
+                epoch: 1,
+                seq: 1,
+                layer: meta,
+                offset: offset as u64,
+                len: len as u64,
+            },
+            Vec::new(),
+            WorkerStateEffect::PresentArena {
+                snapshot: snapshot1,
+                seq: 1,
+                surface,
+                offset: offset as u64,
+            },
+        ));
+        assert_eq!(state.worker_outbound.len(), 1);
+        assert_eq!(state.ipc_messages, 0, "queued send must not count as sent");
+        assert_eq!(state.snapshots[&snapshot1].sent_epochs.len(), 1);
+        assert!(state.worker.shadow.references_offset(offset as u64));
+
+        // Release the snapshot before the queued message is sent/acked.
+        state.release_snapshot(snapshot1);
+        assert_eq!(
+            state.arena_retire.len(),
+            1,
+            "queued reference must pin slot"
+        );
+        assert_eq!(
+            state.arena.as_ref().unwrap().free_bytes(),
+            capacity - alloc_len,
+            "slot must not be reclaimed while message is queued"
+        );
+
+        // Drain sends the message once; the pending shadow op still pins it.
+        state.drain_worker_outbound();
+        assert!(state.worker_outbound.is_empty());
+        assert_eq!(state.ipc_messages, 1, "transmission counted once");
+        assert_eq!(state.arena_retire.len(), 1);
+        assert_eq!(
+            state.arena.as_ref().unwrap().free_bytes(),
+            capacity - alloc_len
+        );
+        state.drain_worker_outbound();
+        assert_eq!(state.ipc_messages, 1, "drain must not double count");
+
+        // Acknowledge the publication; the applied worker scene still reads it.
+        state.worker.shadow.apply_ack(1);
+        state.flush_arena_retire();
+        assert_eq!(state.arena_retire.len(), 1);
+
+        // Superseding Present at a different slot releases the old slot once acked.
+        let (offset2, alloc_len2) = state
+            .arena
+            .as_mut()
+            .expect("arena")
+            .alloc_slot(len)
+            .expect("slot 2");
+        let snapshot2 = SnapshotId(2);
+        state.snapshots.insert(
+            snapshot2,
+            SnapshotEntry {
+                storage: SnapshotStorage::Arena {
+                    offset: offset2,
+                    alloc_len: alloc_len2,
+                    len,
+                },
+                width: 4,
+                height: 4,
+                format: PixelFormat::Xrgb8888,
+                sent_epochs: BTreeSet::new(),
+            },
+        );
+        assert!(state.enqueue_worker_message(
+            Message::PresentArena {
+                epoch: 1,
+                seq: 2,
+                layer: meta,
+                offset: offset2 as u64,
+                len: len as u64,
+            },
+            Vec::new(),
+            WorkerStateEffect::PresentArena {
+                snapshot: snapshot2,
+                seq: 2,
+                surface,
+                offset: offset2 as u64,
+            },
+        ));
+        state.drain_worker_outbound();
+        assert_eq!(state.ipc_messages, 2);
+        state.worker.shadow.apply_ack(2);
+        state.flush_arena_retire();
+        assert!(
+            state.arena_retire.is_empty(),
+            "superseded slot must be freed"
+        );
+        assert_eq!(
+            state.arena.as_ref().unwrap().free_bytes(),
+            capacity - alloc_len2
+        );
+
+        // Queue a HelloArena referencing a newly allocated slot, release it
+        // before send, then verify a live retired epoch keeps it pinned and
+        // reaping that epoch reclaims it without any acknowledgement.
+        let (offset3, alloc_len3) = state
+            .arena
+            .as_mut()
+            .expect("arena")
+            .alloc_slot(len)
+            .expect("slot 3");
+        let snapshot3 = SnapshotId(3);
+        state.snapshots.insert(
+            snapshot3,
+            SnapshotEntry {
+                storage: SnapshotStorage::Arena {
+                    offset: offset3,
+                    alloc_len: alloc_len3,
+                    len,
+                },
+                width: 4,
+                height: 4,
+                format: PixelFormat::Xrgb8888,
+                sent_epochs: BTreeSet::new(),
+            },
+        );
+        assert!(state.enqueue_worker_message(
+            Message::HelloArena {
+                epoch: 1,
+                seq: 3,
+                layers: vec![ArenaLayer {
+                    meta,
+                    offset: offset3 as u64,
+                    len: len as u64,
+                }],
+            },
+            Vec::new(),
+            WorkerStateEffect::HelloArena {
+                seq: 3,
+                layers: vec![(snapshot3, surface, offset3 as u64)],
+            },
+        ));
+        assert_eq!(state.snapshots[&snapshot3].sent_epochs.len(), 1);
+        state.release_snapshot(snapshot3);
+        assert_eq!(state.arena_retire.len(), 1);
+        assert_eq!(
+            state.arena.as_ref().unwrap().free_bytes(),
+            capacity - alloc_len2 - alloc_len3
+        );
+
+        // Simulate failure before the queued Hello is sent: clear the queue and
+        // shadow, move to epoch 2, and keep epoch 1 alive as a retired worker.
+        state.clear_worker_outbound();
+        state.worker.shadow.clear();
+        state.core.epoch = WorkerEpoch(2);
+        state.worker.retired.push(RetiredWorker {
+            ipc: None,
+            child: None,
+            deadline: Instant::now() + Duration::from_secs(60),
+            epoch: 1,
+        });
+        state.reader_epochs_dirty = true;
+        state.prune_reader_epochs();
+        state.flush_arena_retire();
+        assert_eq!(
+            state.arena_retire.len(),
+            1,
+            "live retired epoch must keep queued Hello slot pinned"
+        );
+        assert_eq!(
+            state.arena.as_ref().unwrap().free_bytes(),
+            capacity - alloc_len2 - alloc_len3
+        );
+
+        // Reaping the retired worker prunes its epoch and frees the slot.
+        state.worker.retired.clear();
+        state.reader_epochs_dirty = true;
+        state.prune_reader_epochs();
+        state.flush_arena_retire();
+        assert!(
+            state.arena_retire.is_empty(),
+            "reaped epoch must release queued Hello slot"
+        );
+        assert_eq!(
+            state.arena.as_ref().unwrap().free_bytes(),
+            capacity - alloc_len2
+        );
+        assert_eq!(
+            state.status_text().matches("reader_epoch_entries=").count(),
+            1
+        );
+        assert!(state.status_text().contains(&format!(
+            "reader_epoch_entries={}",
+            state
+                .snapshots
+                .values()
+                .map(|e| e.sent_epochs.len())
+                .sum::<usize>()
+                + state
+                    .arena_retire
+                    .iter()
+                    .map(|r| r.reader_epochs.len())
+                    .sum::<usize>()
+        )));
+
+        drop(state);
+        drop(peer);
+        drop(display);
+        let _ = fs::remove_dir_all(&runtime_dir);
     }
 }

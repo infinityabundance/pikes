@@ -851,6 +851,50 @@ fn arena_snapshot_transport_recovers_and_reuses_slots() {
     sess.quit();
 }
 
+/// Persistent (static-scene) arena snapshots must not accumulate historical
+/// reader epochs across repeated worker recovery: metadata stays bounded while
+/// the same slot is restored to each replacement epoch.
+#[test]
+fn arena_persistent_snapshot_reader_epochs_stay_bounded_across_recoveries() {
+    let mut sess = SessionProc::launch_with_snapshot_transport("arena");
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+    let ids = sess.status()["active_connection_ids"].clone();
+
+    let recoveries = 24u32;
+    let mut max_entries = 0u64;
+    for _ in 0..recoveries {
+        let epoch = sess.epoch();
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(epoch + 1, T);
+        sess.wait_output(epoch + 1, 1, T);
+        let st = sess.status();
+        let entries: u64 = st["reader_epoch_entries"]
+            .parse()
+            .expect("reader_epoch_entries status key");
+        max_entries = max_entries.max(entries);
+        assert!(
+            entries <= 2,
+            "reader epoch metadata grew to {entries} at epoch {}: {st:?}",
+            epoch + 1
+        );
+        assert_eq!(st["snapshots"], "1");
+        assert_eq!(st["arena_retiring_slots"], "0");
+    }
+    assert!(max_entries <= 2, "reader epochs bounded: max={max_entries}");
+    let st = sess.status();
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connections"], "1");
+    assert_eq!(st["active_connection_ids"], ids);
+    assert_eq!(st["stale_rejected"], "0");
+    assert_eq!(st["duplicates_ignored"], "0");
+    assert_eq!(st["ipc_fds_passed"], "0");
+    assert_eq!(st["epoch"], (1 + recoveries).to_string());
+    sess.quit();
+}
+
 /// Arena transport under worker kills at each submission/retirement boundary.
 #[test]
 fn arena_transport_recovers_at_submission_boundaries() {
