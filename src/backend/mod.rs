@@ -15,3 +15,10 @@ pub mod gles_worker;
 // QEMU TCG court and never used by the session authority or worker.
 #[cfg(feature = "drm-court")]
 pub mod drm_probe;
+
+// Guest-local DRM recovery court coordinator and replaceable worker fixtures.
+// Compiled only for the synthetic QEMU TCG court; never linked into default builds.
+#[cfg(feature = "drm-court")]
+pub mod drm_court;
+#[cfg(feature = "drm-court")]
+pub mod drm_court_worker;

@@ -9,7 +9,7 @@ use pikes::session::{
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|stale] (internal guest worker)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -46,6 +46,20 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("drm-probe failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "drm-court-run" => match run_drm_court_run_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("drm-court-run failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "drm-court-worker" => match run_drm_court_worker_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("drm-court-worker failed: {e}");
                 ExitCode::from(1)
             }
         },
@@ -291,11 +305,61 @@ fn run_drm_probe_command(args: &[String]) -> Result<(), String> {
     }
     #[cfg(feature = "drm-court")]
     {
-        pikes::backend::drm_probe::run_drm_probe()
+        // In the guest the staged runtime share can select qualification only
+        // (`mode=probe`), the recovery court only (`mode=court`) or both.
+        let staged = pikes::backend::drm_court::load_staged_config(std::path::Path::new(
+            "/mnt/runtime/court-config",
+        ))?;
+        match staged {
+            None => pikes::backend::drm_probe::run_drm_probe(),
+            Some(cfg) => {
+                let mut first_err: Option<String> = None;
+                if cfg.run_probe {
+                    if let Err(e) = pikes::backend::drm_probe::run_drm_probe() {
+                        first_err = Some(e);
+                    }
+                }
+                if cfg.run_court {
+                    if let Err(e) = pikes::backend::drm_court::run_court(cfg.court) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            }
+        }
     }
     #[cfg(not(feature = "drm-court"))]
     {
         Err("drm-probe requires the drm-court feature".to_string())
+    }
+}
+
+fn run_drm_court_run_command(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "drm-court")]
+    {
+        pikes::backend::drm_court::run_court_cli(args)
+    }
+    #[cfg(not(feature = "drm-court"))]
+    {
+        let _ = args;
+        Err("drm-court-run requires the drm-court feature".to_string())
+    }
+}
+
+fn run_drm_court_worker_command(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "drm-court")]
+    {
+        pikes::backend::drm_court::run_worker_cli(args)
+    }
+    #[cfg(not(feature = "drm-court"))]
+    {
+        let _ = args;
+        Err("drm-court-worker requires the drm-court feature".to_string())
     }
 }
 

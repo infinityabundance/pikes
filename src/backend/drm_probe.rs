@@ -8,7 +8,7 @@
 //! VKMS and virtio-gpu; no physical GPU or real scanout is claimed.
 //!
 //! It emits bounded one-line receipts `PIKES-DRM-PROBE: key=value` consumed
-//! by `lab/drm_court.sh` / `./lab/run drm-court`. Capabilities that a virtual
+//! by the lab guest court script. Capabilities that a virtual
 //! driver does not expose are reported as `UNSUPPORTED` with the exact errno
 //! or missing property; unexpected failures of required VKMS capabilities are
 //! reported as `FAIL` and make the overall result `FAIL`.
@@ -77,7 +77,7 @@ impl Receipt {
     }
 }
 
-fn errno_name(n: i32) -> &'static str {
+pub(crate) fn errno_name(n: i32) -> &'static str {
     match n {
         libc::ENOENT => "ENOENT",
         libc::EINVAL => "EINVAL",
@@ -94,19 +94,20 @@ fn errno_name(n: i32) -> &'static str {
         libc::EMFILE => "EMFILE",
         libc::EIO => "EIO",
         libc::ETIMEDOUT => "ETIMEDOUT",
+        libc::ETIME => "ETIME",
         libc::EAGAIN => "EAGAIN",
         _ => "errno",
     }
 }
 
-fn io_err(e: &io::Error) -> String {
+pub(crate) fn io_err(e: &io::Error) -> String {
     match e.raw_os_error() {
         Some(n) => format!("errno={n}({})", errno_name(n)),
         None => format!("error={e}"),
     }
 }
 
-fn is_unsupported_err(e: &io::Error) -> bool {
+pub(crate) fn is_unsupported_err(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
         Some(libc::EOPNOTSUPP)
@@ -150,112 +151,122 @@ const fn drm_ior<T>(nr: u8) -> u64 {
     ioc(IOC_READ, b'd', nr, std::mem::size_of::<T>())
 }
 
-const DRM_IOCTL_VERSION: u64 = drm_iowr::<DrmVersion>(0x00);
-const DRM_IOCTL_GET_MAGIC: u64 = drm_ior::<DrmAuth>(0x02);
-const DRM_IOCTL_GEM_CLOSE: u64 = drm_iow::<DrmGemClose>(0x09);
-const DRM_IOCTL_GET_CAP: u64 = drm_iowr::<DrmGetCap>(0x0c);
-const DRM_IOCTL_SET_CLIENT_CAP: u64 = drm_iow::<DrmSetClientCap>(0x0d);
-const DRM_IOCTL_PRIME_HANDLE_TO_FD: u64 = drm_iowr::<DrmPrimeHandle>(0x2d);
-const DRM_IOCTL_PRIME_FD_TO_HANDLE: u64 = drm_iowr::<DrmPrimeHandle>(0x2e);
-const DRM_IOCTL_WAIT_VBLANK: u64 = drm_iowr::<DrmWaitVblank>(0x3a);
-const DRM_IOCTL_CRTC_GET_SEQUENCE: u64 = drm_iowr::<DrmCrtcGetSequence>(0x3b);
-const DRM_IOCTL_MODE_GETRESOURCES: u64 = drm_iowr::<DrmModeCardRes>(0xa0);
-const DRM_IOCTL_MODE_GETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xa1);
-const DRM_IOCTL_MODE_GETENCODER: u64 = drm_iowr::<DrmModeGetEncoder>(0xa6);
-const DRM_IOCTL_MODE_GETCONNECTOR: u64 = drm_iowr::<DrmModeGetConnector>(0xa7);
-const DRM_IOCTL_MODE_GETPROPERTY: u64 = drm_iowr::<DrmModeGetProperty>(0xaa);
-const DRM_IOCTL_MODE_GETPROPBLOB: u64 = drm_iowr::<DrmModeGetBlob>(0xac);
-const DRM_IOCTL_MODE_ADDFB: u64 = drm_iowr::<DrmModeFbCmd>(0xae);
-const DRM_IOCTL_MODE_RMFB: u64 = drm_iowr::<u32>(0xaf);
-const DRM_IOCTL_MODE_PAGE_FLIP: u64 = drm_iowr::<DrmModeCrtcPageFlip>(0xb0);
-const DRM_IOCTL_MODE_CREATE_DUMB: u64 = drm_iowr::<DrmModeCreateDumb>(0xb2);
-const DRM_IOCTL_MODE_MAP_DUMB: u64 = drm_iowr::<DrmModeMapDumb>(0xb3);
-const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = drm_iowr::<DrmModeDestroyDumb>(0xb4);
-const DRM_IOCTL_MODE_GETPLANERESOURCES: u64 = drm_iowr::<DrmModeGetPlaneRes>(0xb5);
-const DRM_IOCTL_MODE_GETPLANE: u64 = drm_iowr::<DrmModeGetPlane>(0xb6);
-const DRM_IOCTL_MODE_ADDFB2: u64 = drm_iowr::<DrmModeFbCmd2>(0xb8);
-const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u64 = drm_iowr::<DrmModeObjGetProperties>(0xb9);
-const DRM_IOCTL_MODE_ATOMIC: u64 = drm_iowr::<DrmModeAtomic>(0xbc);
-const DRM_IOCTL_MODE_CREATEPROPBLOB: u64 = drm_iowr::<DrmModeCreateBlob>(0xbd);
-const DRM_IOCTL_MODE_DESTROYPROPBLOB: u64 = drm_iowr::<DrmModeDestroyBlob>(0xbe);
-const DRM_IOCTL_SYNCOBJ_CREATE: u64 = drm_iowr::<DrmSyncobjCreate>(0xbf);
-const DRM_IOCTL_SYNCOBJ_DESTROY: u64 = drm_iowr::<DrmSyncobjDestroy>(0xc0);
-const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u64 = drm_iowr::<DrmSyncobjHandle>(0xc1);
-const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u64 = drm_iowr::<DrmSyncobjHandle>(0xc2);
-const DRM_IOCTL_SYNCOBJ_WAIT: u64 = drm_iowr::<DrmSyncobjWait>(0xc3);
-const DRM_IOCTL_SYNCOBJ_SIGNAL: u64 = drm_iowr::<DrmSyncobjArray>(0xc5);
-const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: u64 = drm_iowr::<DrmSyncobjTimelineWait>(0xca);
-const DRM_IOCTL_SYNCOBJ_QUERY: u64 = drm_iowr::<DrmSyncobjTimelineArray>(0xcb);
-const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: u64 = drm_iowr::<DrmSyncobjTimelineArray>(0xcd);
-const DRM_IOCTL_MODE_GETFB2: u64 = drm_iowr::<DrmModeFbCmd2>(0xce);
+const fn drm_io(nr: u8) -> u64 {
+    ioc(0, b'd', nr, 0)
+}
 
-const UDMABUF_CREATE: u64 = ioc(IOC_WRITE, b'u', 0x42, std::mem::size_of::<UdmabufCreate>());
-const DMA_HEAP_IOCTL_ALLOC: u64 = ioc(
+pub(crate) const DRM_IOCTL_VERSION: u64 = drm_iowr::<DrmVersion>(0x00);
+pub(crate) const DRM_IOCTL_SET_MASTER: u64 = drm_io(0x1e);
+pub(crate) const DRM_IOCTL_DROP_MASTER: u64 = drm_io(0x1f);
+pub(crate) const DRM_IOCTL_GET_MAGIC: u64 = drm_ior::<DrmAuth>(0x02);
+pub(crate) const DRM_IOCTL_GEM_CLOSE: u64 = drm_iow::<DrmGemClose>(0x09);
+pub(crate) const DRM_IOCTL_GET_CAP: u64 = drm_iowr::<DrmGetCap>(0x0c);
+pub(crate) const DRM_IOCTL_SET_CLIENT_CAP: u64 = drm_iow::<DrmSetClientCap>(0x0d);
+pub(crate) const DRM_IOCTL_PRIME_HANDLE_TO_FD: u64 = drm_iowr::<DrmPrimeHandle>(0x2d);
+pub(crate) const DRM_IOCTL_PRIME_FD_TO_HANDLE: u64 = drm_iowr::<DrmPrimeHandle>(0x2e);
+pub(crate) const DRM_IOCTL_WAIT_VBLANK: u64 = drm_iowr::<DrmWaitVblank>(0x3a);
+pub(crate) const DRM_IOCTL_CRTC_GET_SEQUENCE: u64 = drm_iowr::<DrmCrtcGetSequence>(0x3b);
+pub(crate) const DRM_IOCTL_MODE_GETRESOURCES: u64 = drm_iowr::<DrmModeCardRes>(0xa0);
+pub(crate) const DRM_IOCTL_MODE_GETCRTC: u64 = drm_iowr::<DrmModeCrtc>(0xa1);
+pub(crate) const DRM_IOCTL_MODE_GETENCODER: u64 = drm_iowr::<DrmModeGetEncoder>(0xa6);
+pub(crate) const DRM_IOCTL_MODE_GETCONNECTOR: u64 = drm_iowr::<DrmModeGetConnector>(0xa7);
+pub(crate) const DRM_IOCTL_MODE_GETPROPERTY: u64 = drm_iowr::<DrmModeGetProperty>(0xaa);
+pub(crate) const DRM_IOCTL_MODE_GETPROPBLOB: u64 = drm_iowr::<DrmModeGetBlob>(0xac);
+pub(crate) const DRM_IOCTL_MODE_ADDFB: u64 = drm_iowr::<DrmModeFbCmd>(0xae);
+pub(crate) const DRM_IOCTL_MODE_RMFB: u64 = drm_iowr::<u32>(0xaf);
+pub(crate) const DRM_IOCTL_MODE_PAGE_FLIP: u64 = drm_iowr::<DrmModeCrtcPageFlip>(0xb0);
+pub(crate) const DRM_IOCTL_MODE_CREATE_DUMB: u64 = drm_iowr::<DrmModeCreateDumb>(0xb2);
+pub(crate) const DRM_IOCTL_MODE_MAP_DUMB: u64 = drm_iowr::<DrmModeMapDumb>(0xb3);
+pub(crate) const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = drm_iowr::<DrmModeDestroyDumb>(0xb4);
+pub(crate) const DRM_IOCTL_MODE_GETPLANERESOURCES: u64 = drm_iowr::<DrmModeGetPlaneRes>(0xb5);
+pub(crate) const DRM_IOCTL_MODE_GETPLANE: u64 = drm_iowr::<DrmModeGetPlane>(0xb6);
+pub(crate) const DRM_IOCTL_MODE_ADDFB2: u64 = drm_iowr::<DrmModeFbCmd2>(0xb8);
+pub(crate) const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u64 = drm_iowr::<DrmModeObjGetProperties>(0xb9);
+pub(crate) const DRM_IOCTL_MODE_ATOMIC: u64 = drm_iowr::<DrmModeAtomic>(0xbc);
+pub(crate) const DRM_IOCTL_MODE_CREATEPROPBLOB: u64 = drm_iowr::<DrmModeCreateBlob>(0xbd);
+pub(crate) const DRM_IOCTL_MODE_DESTROYPROPBLOB: u64 = drm_iowr::<DrmModeDestroyBlob>(0xbe);
+pub(crate) const DRM_IOCTL_SYNCOBJ_CREATE: u64 = drm_iowr::<DrmSyncobjCreate>(0xbf);
+pub(crate) const DRM_IOCTL_SYNCOBJ_DESTROY: u64 = drm_iowr::<DrmSyncobjDestroy>(0xc0);
+pub(crate) const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u64 = drm_iowr::<DrmSyncobjHandle>(0xc1);
+pub(crate) const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u64 = drm_iowr::<DrmSyncobjHandle>(0xc2);
+pub(crate) const DRM_IOCTL_SYNCOBJ_WAIT: u64 = drm_iowr::<DrmSyncobjWait>(0xc3);
+pub(crate) const DRM_IOCTL_SYNCOBJ_SIGNAL: u64 = drm_iowr::<DrmSyncobjArray>(0xc5);
+pub(crate) const DRM_IOCTL_SYNCOBJ_TRANSFER: u64 = drm_iowr::<DrmSyncobjTransfer>(0xcc);
+pub(crate) const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: u64 = drm_iowr::<DrmSyncobjTimelineWait>(0xca);
+pub(crate) const DRM_IOCTL_SYNCOBJ_QUERY: u64 = drm_iowr::<DrmSyncobjTimelineArray>(0xcb);
+pub(crate) const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: u64 = drm_iowr::<DrmSyncobjTimelineArray>(0xcd);
+pub(crate) const DRM_IOCTL_MODE_GETFB2: u64 = drm_iowr::<DrmModeFbCmd2>(0xce);
+
+pub(crate) const UDMABUF_CREATE: u64 =
+    ioc(IOC_WRITE, b'u', 0x42, std::mem::size_of::<UdmabufCreate>());
+pub(crate) const DMA_HEAP_IOCTL_ALLOC: u64 = ioc(
     IOC_READ | IOC_WRITE,
     b'H',
     0x0,
     std::mem::size_of::<DmaHeapAllocationData>(),
 );
-const DMA_BUF_IOCTL_SYNC: u64 = ioc(IOC_WRITE, b'b', 0, std::mem::size_of::<DmaBufSync>());
-const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u64 = ioc(
+pub(crate) const DMA_BUF_IOCTL_SYNC: u64 =
+    ioc(IOC_WRITE, b'b', 0, std::mem::size_of::<DmaBufSync>());
+pub(crate) const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u64 = ioc(
     IOC_READ | IOC_WRITE,
     b'b',
     2,
     std::mem::size_of::<DmaBufExportSyncFile>(),
 );
-const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u64 = ioc(
+pub(crate) const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u64 = ioc(
     IOC_WRITE,
     b'b',
     3,
     std::mem::size_of::<DmaBufImportSyncFile>(),
 );
 
-const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
-const DRM_CAP_PRIME: u64 = 0x5;
-const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
-const DRM_CAP_ASYNC_PAGE_FLIP: u64 = 0x7;
-const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10;
-const DRM_CAP_PAGE_FLIP_TARGET: u64 = 0x11;
-const DRM_CAP_CRTC_IN_VBLANK_EVENT: u64 = 0x12;
-const DRM_CAP_SYNCOBJ: u64 = 0x13;
-const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
-const DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP: u64 = 0x15;
+pub(crate) const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
+pub(crate) const DRM_CAP_PRIME: u64 = 0x5;
+pub(crate) const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
+pub(crate) const DRM_CAP_ASYNC_PAGE_FLIP: u64 = 0x7;
+pub(crate) const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10;
+pub(crate) const DRM_CAP_PAGE_FLIP_TARGET: u64 = 0x11;
+pub(crate) const DRM_CAP_CRTC_IN_VBLANK_EVENT: u64 = 0x12;
+pub(crate) const DRM_CAP_SYNCOBJ: u64 = 0x13;
+pub(crate) const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
+pub(crate) const DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP: u64 = 0x15;
 
-const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
-const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
-const DRM_CLIENT_CAP_WRITEBACK_CONNECTORS: u64 = 5;
+pub(crate) const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+pub(crate) const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+pub(crate) const DRM_CLIENT_CAP_WRITEBACK_CONNECTORS: u64 = 5;
 
-const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
-const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
+pub(crate) const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
+pub(crate) const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
 
-const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
-const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
-const DRM_MODE_ATOMIC_ALLOW_MODESET: u32 = 0x0400;
-const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+pub(crate) const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
+pub(crate) const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
+pub(crate) const DRM_MODE_ATOMIC_ALLOW_MODESET: u32 = 0x0400;
+pub(crate) const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 
-const DRM_EVENT_VBLANK: u32 = 0x01;
-const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
+pub(crate) const DRM_EVENT_VBLANK: u32 = 0x01;
+pub(crate) const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
 
-const DRM_MODE_CONNECTOR_WRITEBACK: u32 = 18;
-const DRM_MODE_ENCODER_VIRTUAL: u32 = 5;
+pub(crate) const DRM_MODE_CONNECTOR_WRITEBACK: u32 = 18;
+pub(crate) const DRM_MODE_ENCODER_VIRTUAL: u32 = 5;
 
-const DRM_PLANE_TYPE_OVERLAY: u64 = 0;
-const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
-const DRM_PLANE_TYPE_CURSOR: u64 = 2;
+pub(crate) const DRM_PLANE_TYPE_OVERLAY: u64 = 0;
+pub(crate) const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
+pub(crate) const DRM_PLANE_TYPE_CURSOR: u64 = 2;
 
-const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+pub(crate) const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 
-const DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE: u32 = 1;
-const DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE: u32 = 2;
-const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE: u32 = 1;
-const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE: u32 = 2;
-const DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED: u32 = 1;
+pub(crate) const DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE: u32 = 1;
+pub(crate) const DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE: u32 = 2;
+pub(crate) const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE: u32 = 1;
+pub(crate) const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE: u32 = 2;
+pub(crate) const DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED: u32 = 1;
+pub(crate) const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT: u32 = 2;
 
-const DMA_BUF_SYNC_READ: u64 = 1;
-const DMA_BUF_SYNC_WRITE: u64 = 2;
+pub(crate) const DMA_BUF_SYNC_READ: u64 = 1;
+pub(crate) const DMA_BUF_SYNC_WRITE: u64 = 2;
 
-const VBLANK_RELATIVE: u32 = 0x1;
-const VBLANK_EVENT: u32 = 0x0400_0000;
+pub(crate) const VBLANK_RELATIVE: u32 = 0x1;
+pub(crate) const VBLANK_EVENT: u32 = 0x0400_0000;
 
 #[repr(C)]
 struct DrmVersion {
@@ -276,9 +287,9 @@ struct DrmAuth {
 }
 
 #[repr(C)]
-struct DrmGemClose {
-    handle: u32,
-    pad: u32,
+pub(crate) struct DrmGemClose {
+    pub(crate) handle: u32,
+    pub(crate) pad: u32,
 }
 
 #[repr(C)]
@@ -294,10 +305,11 @@ struct DrmSetClientCap {
 }
 
 #[repr(C)]
-struct DrmPrimeHandle {
-    handle: u32,
-    flags: u32,
-    fd: i32,
+#[derive(Default)]
+pub(crate) struct DrmPrimeHandle {
+    pub(crate) handle: u32,
+    pub(crate) flags: u32,
+    pub(crate) fd: i32,
 }
 
 #[repr(C)]
@@ -333,7 +345,7 @@ struct DrmCrtcGetSequence {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct DrmModeModeinfo {
+pub(crate) struct DrmModeModeinfo {
     clock: u32,
     hdisplay: u16,
     hsync_start: u16,
@@ -370,26 +382,26 @@ struct DrmModeCardRes {
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmModeCrtc {
-    set_connectors_ptr: u64,
-    count_connectors: u32,
-    crtc_id: u32,
-    fb_id: u32,
-    x: u32,
-    y: u32,
-    gamma_size: u32,
-    mode_valid: u32,
-    mode: DrmModeModeinfo,
+pub(crate) struct DrmModeCrtc {
+    pub(crate) set_connectors_ptr: u64,
+    pub(crate) count_connectors: u32,
+    pub(crate) crtc_id: u32,
+    pub(crate) fb_id: u32,
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) gamma_size: u32,
+    pub(crate) mode_valid: u32,
+    pub(crate) mode: DrmModeModeinfo,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmModeGetEncoder {
-    encoder_id: u32,
-    encoder_type: u32,
-    crtc_id: u32,
-    possible_crtcs: u32,
-    possible_clones: u32,
+pub(crate) struct DrmModeGetEncoder {
+    pub(crate) encoder_id: u32,
+    pub(crate) encoder_type: u32,
+    pub(crate) crtc_id: u32,
+    pub(crate) possible_crtcs: u32,
+    pub(crate) possible_clones: u32,
 }
 
 #[repr(C)]
@@ -490,26 +502,26 @@ struct DrmModeFbCmd {
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmModeFbCmd2 {
-    fb_id: u32,
-    width: u32,
-    height: u32,
-    pixel_format: u32,
-    flags: u32,
-    handles: [u32; 4],
-    pitches: [u32; 4],
-    offsets: [u32; 4],
-    modifier: [u64; 4],
+pub(crate) struct DrmModeFbCmd2 {
+    pub(crate) fb_id: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixel_format: u32,
+    pub(crate) flags: u32,
+    pub(crate) handles: [u32; 4],
+    pub(crate) pitches: [u32; 4],
+    pub(crate) offsets: [u32; 4],
+    pub(crate) modifier: [u64; 4],
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmModeCrtcPageFlip {
-    crtc_id: u32,
-    fb_id: u32,
-    flags: u32,
-    reserved: u32,
-    user_data: u64,
+pub(crate) struct DrmModeCrtcPageFlip {
+    pub(crate) crtc_id: u32,
+    pub(crate) fb_id: u32,
+    pub(crate) flags: u32,
+    pub(crate) reserved: u32,
+    pub(crate) user_data: u64,
 }
 
 #[repr(C)]
@@ -540,126 +552,137 @@ struct DrmModeDestroyDumb {
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmModeAtomic {
-    flags: u32,
-    count_objs: u32,
-    objs_ptr: u64,
-    count_props_ptr: u64,
-    props_ptr: u64,
-    prop_values_ptr: u64,
-    reserved: u64,
-    user_data: u64,
+pub(crate) struct DrmModeAtomic {
+    pub(crate) flags: u32,
+    pub(crate) count_objs: u32,
+    pub(crate) objs_ptr: u64,
+    pub(crate) count_props_ptr: u64,
+    pub(crate) props_ptr: u64,
+    pub(crate) prop_values_ptr: u64,
+    pub(crate) reserved: u64,
+    pub(crate) user_data: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmSyncobjCreate {
-    handle: u32,
-    flags: u32,
+pub(crate) struct DrmSyncobjCreate {
+    pub(crate) handle: u32,
+    pub(crate) flags: u32,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmSyncobjDestroy {
-    handle: u32,
-    pad: u32,
+pub(crate) struct DrmSyncobjDestroy {
+    pub(crate) handle: u32,
+    pub(crate) pad: u32,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmSyncobjHandle {
-    handle: u32,
-    flags: u32,
-    fd: i32,
-    pad: u32,
-    point: u64,
+pub(crate) struct DrmSyncobjHandle {
+    pub(crate) handle: u32,
+    pub(crate) flags: u32,
+    pub(crate) fd: i32,
+    pub(crate) pad: u32,
+    pub(crate) point: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmSyncobjArray {
-    handles: u64,
-    count_handles: u32,
-    pad: u32,
+pub(crate) struct DrmSyncobjArray {
+    pub(crate) handles: u64,
+    pub(crate) count_handles: u32,
+    pub(crate) pad: u32,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmSyncobjTimelineArray {
-    handles: u64,
-    points: u64,
-    count_handles: u32,
-    flags: u32,
+pub(crate) struct DrmSyncobjTimelineArray {
+    pub(crate) handles: u64,
+    pub(crate) points: u64,
+    pub(crate) count_handles: u32,
+    pub(crate) flags: u32,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmSyncobjWait {
-    handles: u64,
-    timeout_nsec: i64,
-    count_handles: u32,
-    flags: u32,
-    first_signaled: u32,
-    pad: u32,
-    deadline_nsec: u64,
+pub(crate) struct DrmSyncobjWait {
+    pub(crate) handles: u64,
+    pub(crate) timeout_nsec: i64,
+    pub(crate) count_handles: u32,
+    pub(crate) flags: u32,
+    pub(crate) first_signaled: u32,
+    pub(crate) pad: u32,
+    pub(crate) deadline_nsec: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmSyncobjTimelineWait {
-    handles: u64,
-    points: u64,
-    timeout_nsec: i64,
-    count_handles: u32,
-    flags: u32,
-    first_signaled: u32,
-    pad: u32,
-    deadline_nsec: u64,
+pub(crate) struct DrmSyncobjTimelineWait {
+    pub(crate) handles: u64,
+    pub(crate) points: u64,
+    pub(crate) timeout_nsec: i64,
+    pub(crate) count_handles: u32,
+    pub(crate) flags: u32,
+    pub(crate) first_signaled: u32,
+    pub(crate) pad: u32,
+    pub(crate) deadline_nsec: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct UdmabufCreate {
-    memfd: u32,
-    flags: u32,
-    offset: u64,
-    size: u64,
+pub(crate) struct DrmSyncobjTransfer {
+    pub(crate) src_handle: u32,
+    pub(crate) dst_handle: u32,
+    pub(crate) src_point: u64,
+    pub(crate) dst_point: u64,
+    pub(crate) flags: u32,
+    pub(crate) pad: u32,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DmaHeapAllocationData {
-    len: u64,
-    fd: u32,
-    fd_flags: u32,
-    heap_flags: u64,
+pub(crate) struct UdmabufCreate {
+    pub(crate) memfd: u32,
+    pub(crate) flags: u32,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DmaBufSync {
-    flags: u64,
+pub(crate) struct DmaHeapAllocationData {
+    pub(crate) len: u64,
+    pub(crate) fd: u32,
+    pub(crate) fd_flags: u32,
+    pub(crate) heap_flags: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DmaBufExportSyncFile {
-    flags: u32,
-    fd: i32,
+pub(crate) struct DmaBufSync {
+    pub(crate) flags: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct DmaBufImportSyncFile {
-    flags: u32,
-    fd: i32,
+pub(crate) struct DmaBufExportSyncFile {
+    pub(crate) flags: u32,
+    pub(crate) fd: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct DmaBufImportSyncFile {
+    pub(crate) flags: u32,
+    pub(crate) fd: i32,
 }
 
 // ---------------------------------------------------------------------------
 // Safe-ish syscall helpers with documented unsafe boundaries
 // ---------------------------------------------------------------------------
 
-fn ioctl_ret<T>(fd: RawFd, request: u64, arg: &mut T) -> io::Result<i64> {
+pub(crate) fn ioctl_ret<T>(fd: RawFd, request: u64, arg: &mut T) -> io::Result<i64> {
     // SAFETY: `arg` is a live, aligned, writable pointer to the struct whose
     // size was used to encode `request`; the ioctl only accesses it during the
     // call. Pointers embedded in the struct point to buffers that outlive it.
@@ -671,11 +694,11 @@ fn ioctl_ret<T>(fd: RawFd, request: u64, arg: &mut T) -> io::Result<i64> {
     }
 }
 
-fn ioctl<T>(fd: RawFd, request: u64, arg: &mut T) -> io::Result<()> {
+pub(crate) fn ioctl<T>(fd: RawFd, request: u64, arg: &mut T) -> io::Result<()> {
     ioctl_ret(fd, request, arg).map(|_| ())
 }
 
-fn open_path(path: &Path, flags: i32) -> io::Result<OwnedFd> {
+pub(crate) fn open_path(path: &Path, flags: i32) -> io::Result<OwnedFd> {
     let c = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
     // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
@@ -688,7 +711,7 @@ fn open_path(path: &Path, flags: i32) -> io::Result<OwnedFd> {
     }
 }
 
-fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> io::Result<i16> {
+pub(crate) fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> io::Result<i16> {
     let mut pfd = libc::pollfd {
         fd,
         events,
@@ -711,14 +734,14 @@ fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> io::Result<i16> {
     }
 }
 
-fn sync_file_signaled(fd: RawFd) -> Result<bool, String> {
+pub(crate) fn sync_file_signaled(fd: RawFd) -> Result<bool, String> {
     match poll_fd(fd, libc::POLLIN, 0) {
         Ok(revents) => Ok(revents & libc::POLLIN != 0),
         Err(e) => Err(io_err(&e)),
     }
 }
 
-fn wait_event(fd: RawFd, timeout_ms: i32) -> Result<Option<EventPayload>, String> {
+pub(crate) fn wait_event(fd: RawFd, timeout_ms: i32) -> Result<Option<EventPayload>, String> {
     let revents = match poll_fd(fd, libc::POLLIN, timeout_ms) {
         Ok(r) => r,
         Err(e) => return Err(io_err(&e)),
@@ -768,17 +791,17 @@ fn wait_event(fd: RawFd, timeout_ms: i32) -> Result<Option<EventPayload>, String
     }))
 }
 
-struct EventPayload {
-    ty: u32,
-    length: u32,
-    user_data: u64,
-    tv_sec: u32,
-    tv_usec: u32,
-    sequence: u32,
-    crtc_id: u32,
+pub(crate) struct EventPayload {
+    pub(crate) ty: u32,
+    pub(crate) length: u32,
+    pub(crate) user_data: u64,
+    pub(crate) tv_sec: u32,
+    pub(crate) tv_usec: u32,
+    pub(crate) sequence: u32,
+    pub(crate) crtc_id: u32,
 }
 
-fn event_name(ty: u32) -> &'static str {
+pub(crate) fn event_name(ty: u32) -> &'static str {
     match ty {
         DRM_EVENT_VBLANK => "VBLANK",
         DRM_EVENT_FLIP_COMPLETE => "FLIP_COMPLETE",
@@ -787,12 +810,12 @@ fn event_name(ty: u32) -> &'static str {
     }
 }
 
-fn cstr_bytes(bytes: &[u8]) -> String {
+pub(crate) fn cstr_bytes(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-fn fourcc(code: u32) -> String {
+pub(crate) fn fourcc(code: u32) -> String {
     let bytes = code.to_le_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic()) {
         String::from_utf8_lossy(&bytes).into_owned()
@@ -801,7 +824,7 @@ fn fourcc(code: u32) -> String {
     }
 }
 
-fn connector_type_name(t: u32) -> &'static str {
+pub(crate) fn connector_type_name(t: u32) -> &'static str {
     match t {
         0 => "UNKNOWN",
         1 => "VGA",
@@ -828,7 +851,7 @@ fn connector_type_name(t: u32) -> &'static str {
     }
 }
 
-fn connection_name(c: u32) -> &'static str {
+pub(crate) fn connection_name(c: u32) -> &'static str {
     match c {
         0 => "unknown",
         1 => "connected",
@@ -838,7 +861,7 @@ fn connection_name(c: u32) -> &'static str {
     }
 }
 
-fn plane_type_name(t: u64) -> &'static str {
+pub(crate) fn plane_type_name(t: u64) -> &'static str {
     match t {
         DRM_PLANE_TYPE_OVERLAY => "OVERLAY",
         DRM_PLANE_TYPE_PRIMARY => "PRIMARY",
@@ -862,7 +885,7 @@ fn encoder_type_name(t: u32) -> &'static str {
 // DRM object helpers
 // ---------------------------------------------------------------------------
 
-fn get_version(fd: RawFd) -> io::Result<(String, String, String)> {
+pub(crate) fn get_version(fd: RawFd) -> io::Result<(String, String, String)> {
     let mut name = [0u8; 64];
     let mut date = [0u8; 32];
     let mut desc = [0u8; 128];
@@ -879,7 +902,7 @@ fn get_version(fd: RawFd) -> io::Result<(String, String, String)> {
     Ok((cstr_bytes(&name), cstr_bytes(&date), cstr_bytes(&desc)))
 }
 
-fn get_cap(fd: RawFd, cap: u64) -> io::Result<u64> {
+pub(crate) fn get_cap(fd: RawFd, cap: u64) -> io::Result<u64> {
     let mut g = DrmGetCap {
         capability: cap,
         value: 0,
@@ -888,7 +911,7 @@ fn get_cap(fd: RawFd, cap: u64) -> io::Result<u64> {
     Ok(g.value)
 }
 
-fn set_client_cap(fd: RawFd, cap: u64, value: u64) -> io::Result<()> {
+pub(crate) fn set_client_cap(fd: RawFd, cap: u64, value: u64) -> io::Result<()> {
     let mut g = DrmSetClientCap {
         capability: cap,
         value,
@@ -922,30 +945,30 @@ impl Default for DrmVersion {
 }
 
 #[derive(Clone)]
-struct PropVal {
-    id: u32,
-    value: u64,
-    name: String,
+pub(crate) struct PropVal {
+    pub(crate) id: u32,
+    pub(crate) value: u64,
+    pub(crate) name: String,
 }
 
 #[derive(Clone)]
-struct PropList {
-    vals: Vec<PropVal>,
+pub(crate) struct PropList {
+    pub(crate) vals: Vec<PropVal>,
 }
 
 impl PropList {
-    fn find(&self, name: &str) -> Option<&PropVal> {
+    pub(crate) fn find(&self, name: &str) -> Option<&PropVal> {
         self.vals.iter().find(|p| p.name == name)
     }
 
-    fn names(&self) -> String {
+    pub(crate) fn names(&self) -> String {
         let mut names: Vec<&str> = self.vals.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
         names.join(",")
     }
 }
 
-fn obj_props(fd: RawFd, obj_id: u32, obj_type: u32) -> io::Result<PropList> {
+pub(crate) fn obj_props(fd: RawFd, obj_id: u32, obj_type: u32) -> io::Result<PropList> {
     let mut first = DrmModeObjGetProperties {
         obj_id,
         obj_type,
@@ -1004,18 +1027,18 @@ fn get_blob(fd: RawFd, blob_id: u32) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-struct Resources {
-    fbs: Vec<u32>,
-    crtcs: Vec<u32>,
-    connectors: Vec<u32>,
-    encoders: Vec<u32>,
-    min_width: u32,
-    max_width: u32,
-    min_height: u32,
-    max_height: u32,
+pub(crate) struct Resources {
+    pub(crate) fbs: Vec<u32>,
+    pub(crate) crtcs: Vec<u32>,
+    pub(crate) connectors: Vec<u32>,
+    pub(crate) encoders: Vec<u32>,
+    pub(crate) min_width: u32,
+    pub(crate) max_width: u32,
+    pub(crate) min_height: u32,
+    pub(crate) max_height: u32,
 }
 
-fn resources(fd: RawFd) -> io::Result<Resources> {
+pub(crate) fn resources(fd: RawFd) -> io::Result<Resources> {
     let mut res = Resources {
         fbs: Vec::new(),
         crtcs: Vec::new(),
@@ -1060,17 +1083,17 @@ fn resources(fd: RawFd) -> io::Result<Resources> {
 }
 
 #[derive(Clone)]
-struct ConnectorInfo {
-    id: u32,
-    connector_type: u32,
-    connector_type_id: u32,
-    connection: u32,
-    encoder_id: u32,
-    modes: Vec<DrmModeModeinfo>,
-    props: PropList,
+pub(crate) struct ConnectorInfo {
+    pub(crate) id: u32,
+    pub(crate) connector_type: u32,
+    pub(crate) connector_type_id: u32,
+    pub(crate) connection: u32,
+    pub(crate) encoder_id: u32,
+    pub(crate) modes: Vec<DrmModeModeinfo>,
+    pub(crate) props: PropList,
 }
 
-fn get_connector(fd: RawFd, connector_id: u32) -> io::Result<ConnectorInfo> {
+pub(crate) fn get_connector(fd: RawFd, connector_id: u32) -> io::Result<ConnectorInfo> {
     let mut first = DrmModeGetConnector {
         connector_id,
         ..Default::default()
@@ -1151,7 +1174,7 @@ fn get_plane(fd: RawFd, plane_id: u32) -> io::Result<PlaneInfo> {
     })
 }
 
-fn plane_resources(fd: RawFd) -> io::Result<Vec<u32>> {
+pub(crate) fn plane_resources(fd: RawFd) -> io::Result<Vec<u32>> {
     let mut first = DrmModeGetPlaneRes::default();
     ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut first)?;
     let mut ids = vec![0u32; first.count_planes as usize];
@@ -1164,7 +1187,7 @@ fn plane_resources(fd: RawFd) -> io::Result<Vec<u32>> {
     Ok(ids)
 }
 
-fn get_encoder(fd: RawFd, encoder_id: u32) -> io::Result<DrmModeGetEncoder> {
+pub(crate) fn get_encoder(fd: RawFd, encoder_id: u32) -> io::Result<DrmModeGetEncoder> {
     let mut e = DrmModeGetEncoder {
         encoder_id,
         ..Default::default()
@@ -1173,7 +1196,7 @@ fn get_encoder(fd: RawFd, encoder_id: u32) -> io::Result<DrmModeGetEncoder> {
     Ok(e)
 }
 
-fn get_crtc(fd: RawFd, crtc_id: u32) -> io::Result<DrmModeCrtc> {
+pub(crate) fn get_crtc(fd: RawFd, crtc_id: u32) -> io::Result<DrmModeCrtc> {
     let mut c = DrmModeCrtc {
         crtc_id,
         ..Default::default()
@@ -1195,14 +1218,14 @@ fn parse_modifier_blob(blob: &[u8]) -> (u32, u32) {
 // Dumb buffers and framebuffers
 // ---------------------------------------------------------------------------
 
-struct Dumb {
-    handle: u32,
-    pitch: u32,
-    size: u64,
-    map_offset: u64,
+pub(crate) struct Dumb {
+    pub(crate) handle: u32,
+    pub(crate) pitch: u32,
+    pub(crate) size: u64,
+    pub(crate) map_offset: u64,
 }
 
-fn create_dumb(fd: RawFd, width: u32, height: u32) -> io::Result<Dumb> {
+pub(crate) fn create_dumb(fd: RawFd, width: u32, height: u32) -> io::Result<Dumb> {
     let mut c = DrmModeCreateDumb {
         height,
         width,
@@ -1224,12 +1247,17 @@ fn create_dumb(fd: RawFd, width: u32, height: u32) -> io::Result<Dumb> {
     })
 }
 
-fn destroy_dumb(fd: RawFd, handle: u32) -> io::Result<()> {
+pub(crate) fn destroy_dumb(fd: RawFd, handle: u32) -> io::Result<()> {
     let mut d = DrmModeDestroyDumb { handle };
     ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d)
 }
 
-fn add_fb(fd: RawFd, dumb: &Dumb, width: u32, height: u32) -> io::Result<(u32, &'static str)> {
+pub(crate) fn add_fb(
+    fd: RawFd,
+    dumb: &Dumb,
+    width: u32,
+    height: u32,
+) -> io::Result<(u32, &'static str)> {
     let mut f = DrmModeFbCmd2 {
         width,
         height,
@@ -1261,18 +1289,18 @@ fn add_fb(fd: RawFd, dumb: &Dumb, width: u32, height: u32) -> io::Result<(u32, &
     }
 }
 
-fn rmfb(fd: RawFd, fb_id: u32) -> io::Result<()> {
+pub(crate) fn rmfb(fd: RawFd, fb_id: u32) -> io::Result<()> {
     let mut id = fb_id;
     ioctl(fd, DRM_IOCTL_MODE_RMFB, &mut id)
 }
 
-struct Mapping {
+pub(crate) struct Mapping {
     ptr: *mut u8,
     len: usize,
 }
 
 impl Mapping {
-    fn new(fd: RawFd, offset: u64, len: u64) -> io::Result<Self> {
+    pub(crate) fn new(fd: RawFd, offset: u64, len: u64) -> io::Result<Self> {
         let len = len as usize;
         if len == 0 || len > 64 * 1024 * 1024 {
             return Err(io::Error::new(
@@ -1343,7 +1371,7 @@ impl Mapping {
         slice.fill(value);
     }
 
-    fn first_bytes(&self) -> Option<[u8; 4]> {
+    pub(crate) fn first_bytes(&self) -> Option<[u8; 4]> {
         if self.len < 4 {
             return None;
         }
@@ -1352,6 +1380,16 @@ impl Mapping {
         let slice = unsafe { std::slice::from_raw_parts(self.ptr, 4) };
         out.copy_from_slice(slice);
         Some(out)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: the mapping is owned and valid for `self.len` bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the mapping is owned and writable for `self.len` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 
@@ -1364,6 +1402,43 @@ impl Drop for Mapping {
             }
         }
     }
+}
+
+/// Deterministic XRGB8888 cloud pattern used by the court's independent pixel
+/// oracle (kept in sync with the court's expected RGB function).
+pub(crate) fn fill_pattern(buf: &mut [u8], width: u32, height: u32, frame: u32) -> bool {
+    let Some(pitch) = (width as usize).checked_mul(4) else {
+        return false;
+    };
+    let Some(span) = pitch.checked_mul(height as usize) else {
+        return false;
+    };
+    if buf.len() < span {
+        return false;
+    }
+    for y in 0..height {
+        let row = (y as usize) * pitch;
+        for x in 0..width {
+            let b = frame
+                .wrapping_mul(17)
+                .wrapping_add(x.wrapping_mul(3))
+                .wrapping_add(y.wrapping_mul(5)) as u8;
+            let g = frame
+                .wrapping_mul(29)
+                .wrapping_add(x.wrapping_mul(7))
+                .wrapping_add(y.wrapping_mul(11)) as u8;
+            let r = frame
+                .wrapping_mul(43)
+                .wrapping_add(x.wrapping_mul(13))
+                .wrapping_add(y.wrapping_mul(2)) as u8;
+            let i = row + (x as usize) * 4;
+            buf[i] = b;
+            buf[i + 1] = g;
+            buf[i + 2] = r;
+            buf[i + 3] = 0xff;
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,7 +1730,7 @@ fn syncobj_timeline(fd: RawFd) -> Result<String, String> {
     ))
 }
 
-fn syncobj_import_sync_file(fd: RawFd, sync_fd: RawFd) -> Result<(), String> {
+pub(crate) fn syncobj_import_sync_file(fd: RawFd, sync_fd: RawFd) -> Result<(), String> {
     let mut target = DrmSyncobjCreate {
         handle: 0,
         flags: 0,
@@ -1707,7 +1782,7 @@ struct Providers {
 
 const DMABUF_SIZE: u64 = 16384;
 
-fn make_memfd(name: &str, size: u64) -> io::Result<OwnedFd> {
+pub(crate) fn make_memfd(name: &str, size: u64) -> io::Result<OwnedFd> {
     let c = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name"))?;
     // SAFETY: valid NUL-terminated name; flags are standard memfd flags.
     let fd = unsafe { libc::memfd_create(c.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
@@ -1939,29 +2014,29 @@ fn prime_import_export(fd: RawFd, dmabuf_fd: RawFd, label: &str) -> (bool, Strin
 // Atomic properties and commits
 // ---------------------------------------------------------------------------
 
-struct AtomicProp {
-    obj_id: u32,
-    props: Vec<(u32, u64)>,
+pub(crate) struct AtomicProp {
+    pub(crate) obj_id: u32,
+    pub(crate) props: Vec<(u32, u64)>,
 }
 
-struct AtomicRequest {
-    objects: Vec<AtomicProp>,
-    user_data: u64,
+pub(crate) struct AtomicRequest {
+    pub(crate) objects: Vec<AtomicProp>,
+    pub(crate) user_data: u64,
 }
 
 impl AtomicRequest {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             objects: Vec::new(),
             user_data: 0,
         }
     }
 
-    fn add(&mut self, obj_id: u32, props: Vec<(u32, u64)>) {
+    pub(crate) fn add(&mut self, obj_id: u32, props: Vec<(u32, u64)>) {
         self.objects.push(AtomicProp { obj_id, props });
     }
 
-    fn commit(&self, fd: RawFd, flags: u32) -> io::Result<()> {
+    pub(crate) fn commit(&self, fd: RawFd, flags: u32) -> io::Result<()> {
         let mut objs = Vec::with_capacity(self.objects.len());
         let mut counts = Vec::with_capacity(self.objects.len());
         let mut props = Vec::new();
@@ -1988,7 +2063,7 @@ impl AtomicRequest {
     }
 }
 
-fn create_blob(fd: RawFd, data: &[u8]) -> io::Result<u32> {
+pub(crate) fn create_blob(fd: RawFd, data: &[u8]) -> io::Result<u32> {
     let mut blob = DrmModeCreateBlob {
         data: data.as_ptr() as u64,
         length: data.len() as u32,
@@ -1998,43 +2073,69 @@ fn create_blob(fd: RawFd, data: &[u8]) -> io::Result<u32> {
     Ok(blob.blob_id)
 }
 
-fn destroy_blob(fd: RawFd, blob_id: u32) -> io::Result<()> {
+pub(crate) fn destroy_blob(fd: RawFd, blob_id: u32) -> io::Result<()> {
     let mut b = DrmModeDestroyBlob { blob_id };
     ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &mut b)
 }
 
-struct WritebackPlan {
-    connector_id: u32,
-    crtc_id_prop: u32,
-    fb_prop: u32,
-    fence_prop: Option<u32>,
-    formats: String,
+pub(crate) struct WritebackPlan {
+    pub(crate) connector_id: u32,
+    pub(crate) crtc_id_prop: u32,
+    pub(crate) fb_prop: u32,
+    pub(crate) fence_prop: Option<u32>,
+    pub(crate) formats: String,
 }
 
-struct ModesetPlan {
-    connector_id: u32,
-    crtc_id: u32,
-    plane_id: u32,
-    mode: DrmModeModeinfo,
-    crtc_props: PropList,
-    plane_props: PropList,
-    writeback: Option<WritebackPlan>,
-    connector_crtc_prop: u32,
-    crtc_active_prop: u32,
-    crtc_mode_prop: u32,
-    plane_fb_prop: u32,
-    plane_crtc_prop: u32,
-    plane_src_x: u32,
-    plane_src_y: u32,
-    plane_src_w: u32,
-    plane_src_h: u32,
-    plane_crtc_x: u32,
-    plane_crtc_y: u32,
-    plane_crtc_w: u32,
-    plane_crtc_h: u32,
+pub(crate) struct ModesetPlan {
+    pub(crate) connector_id: u32,
+    pub(crate) crtc_id: u32,
+    pub(crate) plane_id: u32,
+    pub(crate) mode: DrmModeModeinfo,
+    pub(crate) crtc_props: PropList,
+    pub(crate) plane_props: PropList,
+    pub(crate) writeback: Option<WritebackPlan>,
+    pub(crate) connector_crtc_prop: u32,
+    pub(crate) crtc_active_prop: u32,
+    pub(crate) crtc_mode_prop: u32,
+    pub(crate) plane_fb_prop: u32,
+    pub(crate) plane_crtc_prop: u32,
+    pub(crate) plane_src_x: u32,
+    pub(crate) plane_src_y: u32,
+    pub(crate) plane_src_w: u32,
+    pub(crate) plane_src_h: u32,
+    pub(crate) plane_crtc_x: u32,
+    pub(crate) plane_crtc_y: u32,
+    pub(crate) plane_crtc_w: u32,
+    pub(crate) plane_crtc_h: u32,
 }
 
-fn find_plan(fd: RawFd, res: &Resources) -> Result<ModesetPlan, String> {
+impl ModesetPlan {
+    pub(crate) fn width(&self) -> u32 {
+        u32::from(self.mode.hdisplay)
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        u32::from(self.mode.vdisplay)
+    }
+
+    pub(crate) fn mode_name(&self) -> String {
+        cstr_bytes(&self.mode.name)
+    }
+
+    pub(crate) fn mode_blob(&self, fd: RawFd) -> io::Result<u32> {
+        // SAFETY: `self.mode` is a plain C struct; the slice covers exactly its
+        // bytes and is only read during CREATEPROPBLOB.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&self.mode as *const DrmModeModeinfo).cast::<u8>(),
+                std::mem::size_of::<DrmModeModeinfo>(),
+            )
+        };
+        create_blob(fd, bytes)
+    }
+}
+
+pub(crate) fn find_plan(fd: RawFd, res: &Resources) -> Result<ModesetPlan, String> {
     let mut chosen: Option<ConnectorInfo> = None;
     let mut writeback_conn: Option<ConnectorInfo> = None;
     for &cid in &res.connectors {
@@ -2192,7 +2293,7 @@ fn find_plan(fd: RawFd, res: &Resources) -> Result<ModesetPlan, String> {
     })
 }
 
-fn build_modeset_request(
+pub(crate) fn build_modeset_request(
     plan: &ModesetPlan,
     fb_id: u32,
     mode_blob: u32,
@@ -2229,7 +2330,7 @@ fn build_modeset_request(
     req
 }
 
-fn parse_event(
+pub(crate) fn parse_event(
     ret: Option<EventPayload>,
     expected_type: u32,
     expected_user: u64,
@@ -2259,6 +2360,102 @@ fn parse_event(
         ev.tv_usec,
         ev.crtc_id
     ))
+}
+
+pub(crate) fn set_master(fd: RawFd) -> io::Result<()> {
+    let mut dummy = 0u32;
+    ioctl(fd, DRM_IOCTL_SET_MASTER, &mut dummy)
+}
+
+pub(crate) fn drop_master(fd: RawFd) -> io::Result<()> {
+    let mut dummy = 0u32;
+    ioctl(fd, DRM_IOCTL_DROP_MASTER, &mut dummy)
+}
+
+pub(crate) fn request_vblank_event(fd: RawFd, user_data: u64) -> io::Result<()> {
+    // SAFETY: DrmWaitVblank is a plain C union of integer fields; zero is valid.
+    let mut wv: DrmWaitVblank = unsafe { std::mem::zeroed() };
+    wv.request = DrmWaitVblankRequest {
+        type_: VBLANK_RELATIVE | VBLANK_EVENT,
+        sequence: 1,
+        signal: user_data,
+    };
+    ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &mut wv)
+}
+
+pub(crate) fn crtc_get_sequence(fd: RawFd, crtc_id: u32) -> io::Result<(u32, u64, i64)> {
+    let mut seq = DrmCrtcGetSequence {
+        crtc_id,
+        active: 0,
+        sequence: 0,
+        sequence_ns: 0,
+    };
+    ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &mut seq)?;
+    Ok((seq.active, seq.sequence, seq.sequence_ns))
+}
+
+pub(crate) fn prime_fd_to_handle(fd: RawFd, dmabuf_fd: RawFd) -> io::Result<u32> {
+    let mut req = DrmPrimeHandle {
+        handle: 0,
+        flags: 0,
+        fd: dmabuf_fd,
+    };
+    ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut req)?;
+    Ok(req.handle)
+}
+
+pub(crate) fn prime_handle_to_fd(fd: RawFd, handle: u32) -> io::Result<OwnedFd> {
+    let mut req = DrmPrimeHandle {
+        handle,
+        flags: 0,
+        fd: -1,
+    };
+    ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut req)?;
+    if req.fd < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PRIME_HANDLE_TO_FD returned no fd",
+        ));
+    }
+    // SAFETY: kernel returned a new owned dma-buf fd.
+    Ok(unsafe { OwnedFd::from_raw_fd(req.fd) })
+}
+
+pub(crate) fn gem_close(fd: RawFd, handle: u32) -> io::Result<()> {
+    let mut req = DrmGemClose { handle, pad: 0 };
+    ioctl(fd, DRM_IOCTL_GEM_CLOSE, &mut req)
+}
+
+pub(crate) fn add_fb2_handle(
+    fd: RawFd,
+    handle: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    format: u32,
+) -> io::Result<u32> {
+    let mut req = DrmModeFbCmd2 {
+        width,
+        height,
+        pixel_format: format,
+        flags: 0,
+        handles: [handle, 0, 0, 0],
+        pitches: [pitch, 0, 0, 0],
+        offsets: [0; 4],
+        modifier: [0; 4],
+        ..Default::default()
+    };
+    ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut req)?;
+    Ok(req.fb_id)
+}
+
+pub(crate) fn get_fb2(fd: RawFd, fb_id: u32) -> io::Result<DrmModeFbCmd2> {
+    let mut req = DrmModeFbCmd2 {
+        fb_id,
+        ..Default::default()
+    };
+    ioctl(fd, DRM_IOCTL_MODE_GETFB2, &mut req)?;
+    Ok(req)
 }
 
 #[allow(clippy::too_many_arguments)]

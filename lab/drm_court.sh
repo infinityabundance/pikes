@@ -15,6 +15,29 @@ RUNTIME=/lab/run/runtime
 SERIAL="$OUT/serial.log"
 SERIAL_MAX_BYTES=4194304
 
+MODE=both
+SEED="${PIKES_GUEST_COURT_SEED:-20261225}"
+COUNT="${PIKES_GUEST_COURT_COUNT:-32}"
+MAX_SECONDS="${PIKES_GUEST_COURT_MAX_SECONDS:-60}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --mode) MODE="${2:-}"; shift 2 ;;
+        --probe) MODE=probe; shift ;;
+        --court) MODE=court; shift ;;
+        --seed) SEED="${2:-}"; shift 2 ;;
+        --count) COUNT="${2:-}"; shift 2 ;;
+        --max-seconds) MAX_SECONDS="${2:-}"; shift 2 ;;
+        *) printf 'drm-court-inner: unknown argument: %s\n' "$1" >&2; exit 2 ;;
+    esac
+done
+case "$MODE" in
+    both|probe|court) ;;
+    *) printf 'drm-court-inner: invalid mode: %s\n' "$MODE" >&2; exit 2 ;;
+esac
+for v in "$SEED" "$COUNT" "$MAX_SECONDS"; do
+    case "$v" in ''|*[!0-9]*) printf 'drm-court-inner: numeric argument expected: %s\n' "$v" >&2; exit 2 ;; esac
+done
+
 log() { printf 'drm-court-inner: %s\n' "$*"; }
 fail() {
     printf 'PIKES-DRM-CONTAINER: status=HARNESS_FAIL reason=%s\n' "$*"
@@ -85,6 +108,12 @@ done < /tmp/pikes-libs.txt
     printf 'binary_bytes=%s\n' "$(stat -c %s "$RUNTIME/pikes")"
     printf 'libs=%s\n' "$(sed 's|.*/||' /tmp/pikes-libs.txt | tr '\n' ' ')"
 } > "$OUT/runtime-manifest.txt"
+# Stage the guest court selection on the read-only 9p runtime share. The
+# immutable guest initramfs always invokes `pikes drm-probe`, which reads this
+# config to select qualification and/or the recovery court.
+printf 'mode=%s\nseed=%s\ncount=%s\nmax_seconds=%s\n' \
+    "$MODE" "$SEED" "$COUNT" "$MAX_SECONDS" > "$RUNTIME/court-config"
+chmod 644 "$RUNTIME/court-config"
 
 # Boot the disposable TCG guest. All outputs are bounded by the single boot,
 # the guest timeout and the serial size cap below.
@@ -140,6 +169,10 @@ binary_sha="$(sha256sum "$RUNTIME/pikes" | awk '{print $1}')"
     printf 'binary_sha256=%s\n' "$binary_sha"
     printf 'guest_kernel_image_sha256=%s\n' "$vmlinuz_sha"
     printf 'guest_initramfs_sha256=%s\n' "$initramfs_sha"
+    printf 'court_mode=%s\n' "$MODE"
+    printf 'court_seed=%s\n' "$SEED"
+    printf 'court_count=%s\n' "$COUNT"
+    printf 'court_max_seconds=%s\n' "$MAX_SECONDS"
 } > "$OUT/guest-metrics.txt"
 
 if [ "$oversize" = "yes" ]; then
