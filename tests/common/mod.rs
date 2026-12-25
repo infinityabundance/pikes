@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File};
+use std::io::Read;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 
@@ -20,9 +21,10 @@ use rustix::process::{kill_process, Pid, Signal};
 
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -527,6 +529,79 @@ impl Drop for SessionProc {
 // Real Wayland client fixture (never reconnects; holds one Connection).
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeymapRecord {
+    pub format: u32,
+    pub size: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyboardEnterRecord {
+    pub serial: u32,
+    pub surface_id: u32,
+    pub keys: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyboardLeaveRecord {
+    pub serial: u32,
+    pub surface_id: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRecord {
+    pub serial: u32,
+    pub time: u32,
+    pub key: u32,
+    pub state: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModifierRecord {
+    pub serial: u32,
+    pub depressed: u32,
+    pub latched: u32,
+    pub locked: u32,
+    pub group: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointerEnterRecord {
+    pub serial: u32,
+    pub surface_id: u32,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerLeaveRecord {
+    pub serial: u32,
+    pub surface_id: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointerMotionRecord {
+    pub time: u32,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerButtonRecord {
+    pub serial: u32,
+    pub time: u32,
+    pub button: u32,
+    pub state: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointerAxisRecord {
+    pub time: u32,
+    pub axis: u32,
+    pub value: f64,
+}
+
 #[derive(Default)]
 struct ClientState {
     configured: bool,
@@ -534,6 +609,20 @@ struct ClientState {
     released: u64,
     released_buffers: Vec<usize>,
     callbacks_done: Vec<u64>,
+    seat_capabilities: Option<u32>,
+    seat_name: Option<String>,
+    keymaps: Vec<KeymapRecord>,
+    repeat_info: Option<(i32, i32)>,
+    keyboard_enters: Vec<KeyboardEnterRecord>,
+    keyboard_leaves: Vec<KeyboardLeaveRecord>,
+    key_events: Vec<KeyRecord>,
+    modifier_events: Vec<ModifierRecord>,
+    pointer_enters: Vec<PointerEnterRecord>,
+    pointer_leaves: Vec<PointerLeaveRecord>,
+    pointer_motions: Vec<PointerMotionRecord>,
+    pointer_buttons: Vec<PointerButtonRecord>,
+    pointer_axes: Vec<PointerAxisRecord>,
+    pointer_frames: u32,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -633,6 +722,195 @@ delegate_noop!(ClientState: ignore xdg_toplevel::XdgToplevel);
 delegate_noop!(ClientState: ignore xdg_popup::XdgPopup);
 delegate_noop!(ClientState: ignore xdg_positioner::XdgPositioner);
 
+impl Dispatch<wl_seat::WlSeat, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_seat::Event::Capabilities { capabilities } => {
+                state.seat_capabilities = Some(match capabilities {
+                    WEnum::Value(value) => value.bits(),
+                    WEnum::Unknown(value) => value,
+                });
+            }
+            wl_seat::Event::Name { name } => state.seat_name = Some(name),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                let format = match format {
+                    WEnum::Value(value) => value as u32,
+                    WEnum::Unknown(value) => value,
+                };
+                let mut bytes = Vec::new();
+                let mut file = File::from(fd);
+                let _ = (&mut file).take(65_536).read_to_end(&mut bytes);
+                state.keymaps.push(KeymapRecord {
+                    format,
+                    size,
+                    bytes,
+                });
+            }
+            wl_keyboard::Event::Enter {
+                serial,
+                surface,
+                keys,
+            } => {
+                let keys = keys
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| u32::from_ne_bytes(*chunk))
+                    .collect();
+                state.keyboard_enters.push(KeyboardEnterRecord {
+                    serial,
+                    surface_id: surface.id().protocol_id(),
+                    keys,
+                });
+            }
+            wl_keyboard::Event::Leave { serial, surface } => {
+                state.keyboard_leaves.push(KeyboardLeaveRecord {
+                    serial,
+                    surface_id: surface.id().protocol_id(),
+                });
+            }
+            wl_keyboard::Event::Key {
+                serial,
+                time,
+                key,
+                state: key_state,
+            } => {
+                let key_state_value = match key_state {
+                    WEnum::Value(wl_keyboard::KeyState::Released) => 0,
+                    WEnum::Value(wl_keyboard::KeyState::Pressed) => 1,
+                    WEnum::Value(_) => 2,
+                    WEnum::Unknown(value) => value,
+                };
+                state.key_events.push(KeyRecord {
+                    serial,
+                    time,
+                    key,
+                    state: key_state_value,
+                });
+            }
+            wl_keyboard::Event::Modifiers {
+                serial,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
+                state.modifier_events.push(ModifierRecord {
+                    serial,
+                    depressed: mods_depressed,
+                    latched: mods_latched,
+                    locked: mods_locked,
+                    group,
+                });
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.repeat_info = Some((rate, delay));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _pointer: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                state.pointer_enters.push(PointerEnterRecord {
+                    serial,
+                    surface_id: surface.id().protocol_id(),
+                    x: surface_x,
+                    y: surface_y,
+                });
+            }
+            wl_pointer::Event::Leave { serial, surface } => {
+                state.pointer_leaves.push(PointerLeaveRecord {
+                    serial,
+                    surface_id: surface.id().protocol_id(),
+                });
+            }
+            wl_pointer::Event::Motion {
+                time,
+                surface_x,
+                surface_y,
+            } => {
+                state.pointer_motions.push(PointerMotionRecord {
+                    time,
+                    x: surface_x,
+                    y: surface_y,
+                });
+            }
+            wl_pointer::Event::Button {
+                serial,
+                time,
+                button,
+                state: button_state,
+            } => {
+                let button_state_value = match button_state {
+                    WEnum::Value(wl_pointer::ButtonState::Released) => 0,
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) => 1,
+                    WEnum::Value(_) => 2,
+                    WEnum::Unknown(value) => value,
+                };
+                state.pointer_buttons.push(PointerButtonRecord {
+                    serial,
+                    time,
+                    button,
+                    state: button_state_value,
+                });
+            }
+            wl_pointer::Event::Axis { time, axis, value } => {
+                let axis = match axis {
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => 0,
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => 1,
+                    WEnum::Value(_) => 2,
+                    WEnum::Unknown(value) => value,
+                };
+                state
+                    .pointer_axes
+                    .push(PointerAxisRecord { time, axis, value });
+            }
+            wl_pointer::Event::Frame => {
+                state.pointer_frames = state.pointer_frames.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub struct FixtureClient {
     conn: Connection,
     event_queue: EventQueue<ClientState>,
@@ -648,10 +926,23 @@ pub struct FixtureClient {
     buffer: wl_buffer::WlBuffer,
     _pool: wl_shm_pool::WlShmPool,
     next_frame: u64,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
 }
 
 impl FixtureClient {
     pub fn connect(socket_path: &Path) -> Result<Self, String> {
+        Self::connect_internal(socket_path, None)
+    }
+
+    /// Connect and bind `wl_seat` (up to `seat_version`), requesting keyboard
+    /// and pointer objects. The client never reconnects.
+    pub fn connect_with_seat(socket_path: &Path, seat_version: u32) -> Result<Self, String> {
+        Self::connect_internal(socket_path, Some(seat_version))
+    }
+
+    fn connect_internal(socket_path: &Path, seat_version: Option<u32>) -> Result<Self, String> {
         let stream = std::os::unix::net::UnixStream::connect(socket_path)
             .map_err(|e| format!("connect: {e}"))?;
         let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
@@ -669,6 +960,16 @@ impl FixtureClient {
         let wm_base: xdg_wm_base::XdgWmBase = globals
             .bind(&qh, 1..=1, ())
             .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
+        let (seat, keyboard, pointer) = if let Some(version) = seat_version {
+            let seat: wl_seat::WlSeat = globals
+                .bind(&qh, 1..=version, ())
+                .map_err(|e| format!("bind wl_seat: {e:?}"))?;
+            let keyboard = seat.get_keyboard(&qh, ());
+            let pointer = seat.get_pointer(&qh, ());
+            (Some(seat), Some(keyboard), Some(pointer))
+        } else {
+            (None, None, None)
+        };
 
         let surface = compositor.create_surface(&qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
@@ -721,6 +1022,201 @@ impl FixtureClient {
             buffer,
             _pool: pool,
             next_frame: 0,
+            seat,
+            keyboard,
+            pointer,
+        })
+    }
+
+    pub fn surface_id(&self) -> u32 {
+        self.surface.id().protocol_id()
+    }
+
+    pub fn seat(&self) -> Option<&wl_seat::WlSeat> {
+        self.seat.as_ref()
+    }
+
+    pub fn keyboard(&self) -> Option<&wl_keyboard::WlKeyboard> {
+        self.keyboard.as_ref()
+    }
+
+    pub fn pointer(&self) -> Option<&wl_pointer::WlPointer> {
+        self.pointer.as_ref()
+    }
+
+    pub fn seat_capabilities(&self) -> Option<u32> {
+        self.state.seat_capabilities
+    }
+
+    pub fn seat_name(&self) -> Option<&str> {
+        self.state.seat_name.as_deref()
+    }
+
+    pub fn keymaps(&self) -> &[KeymapRecord] {
+        &self.state.keymaps
+    }
+
+    pub fn repeat_info(&self) -> Option<(i32, i32)> {
+        self.state.repeat_info
+    }
+
+    pub fn keyboard_enters(&self) -> &[KeyboardEnterRecord] {
+        &self.state.keyboard_enters
+    }
+
+    pub fn keyboard_leaves(&self) -> &[KeyboardLeaveRecord] {
+        &self.state.keyboard_leaves
+    }
+
+    pub fn key_events(&self) -> &[KeyRecord] {
+        &self.state.key_events
+    }
+
+    pub fn modifier_events(&self) -> &[ModifierRecord] {
+        &self.state.modifier_events
+    }
+
+    pub fn pointer_enters(&self) -> &[PointerEnterRecord] {
+        &self.state.pointer_enters
+    }
+
+    pub fn pointer_leaves(&self) -> &[PointerLeaveRecord] {
+        &self.state.pointer_leaves
+    }
+
+    pub fn pointer_motions(&self) -> &[PointerMotionRecord] {
+        &self.state.pointer_motions
+    }
+
+    pub fn pointer_buttons(&self) -> &[PointerButtonRecord] {
+        &self.state.pointer_buttons
+    }
+
+    pub fn pointer_axes(&self) -> &[PointerAxisRecord] {
+        &self.state.pointer_axes
+    }
+
+    pub fn pointer_frames(&self) -> u32 {
+        self.state.pointer_frames
+    }
+
+    fn pump_state_until<F: FnMut(&ClientState) -> bool>(
+        &mut self,
+        timeout: Duration,
+        what: &str,
+        condition: F,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            condition,
+            timeout,
+            what,
+        )
+    }
+
+    pub fn wait_seat_capabilities(&mut self, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "seat capabilities", |s| {
+            s.seat_capabilities.is_some()
+        })
+    }
+
+    pub fn wait_keymap_count(&mut self, count: usize, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "keymap count", |s| s.keymaps.len() >= count)
+    }
+
+    pub fn wait_repeat_info(&mut self, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "keyboard repeat_info", |s| s.repeat_info.is_some())
+    }
+
+    pub fn wait_keyboard_enter_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "keyboard enter count", |s| {
+            s.keyboard_enters.len() >= count
+        })
+    }
+
+    pub fn wait_keyboard_leave_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "keyboard leave count", |s| {
+            s.keyboard_leaves.len() >= count
+        })
+    }
+
+    pub fn wait_key_count(&mut self, count: usize, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "key event count", |s| s.key_events.len() >= count)
+    }
+
+    pub fn wait_modifier_count(&mut self, count: usize, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "modifier event count", |s| {
+            s.modifier_events.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_enter_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "pointer enter count", |s| {
+            s.pointer_enters.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_leave_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "pointer leave count", |s| {
+            s.pointer_leaves.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_motion_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "pointer motion count", |s| {
+            s.pointer_motions.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_button_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "pointer button count", |s| {
+            s.pointer_buttons.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_axis_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "pointer axis count", |s| {
+            s.pointer_axes.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_frame_count(
+        &mut self,
+        count: u32,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "pointer frame count", |s| {
+            s.pointer_frames >= count
         })
     }
 

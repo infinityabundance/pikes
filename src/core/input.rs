@@ -1,0 +1,617 @@
+//! Pure, deterministic authority-owned seat/input state for the headless M1
+//! milestone. It contains no protocol objects, descriptors, clocks or unsafe
+//! code. The session authority translates these transitions into Wayland
+//! events and owns all serial allocation.
+//!
+//! Policies (documented in `docs/contracts.md`):
+//! - Keyboard focus follows the most recently *mapped* xdg_toplevel (the most
+//!   recent surface to commit a buffer while it holds the xdg_toplevel role).
+//!   Repeated commits to an already-mapped toplevel do not change focus. When
+//!   the focused toplevel is removed, focus falls back to the next most recent
+//!   still-mapped toplevel, or `None`.
+//! - Pointer focus is output-space hit-testing over mapped xdg_toplevel
+//!   geometry in the same stacking order as the software compositor (higher
+//!   `SurfaceKey` is on top). The pointer starts at `(-1, -1)` outside the
+//!   output so no surface has pointer focus until a synthetic motion event.
+//! - Keys, buttons, pointers, modifiers, focus and serial counters are bounded
+//!   and survive presentation-worker replacement because they live here in the
+//!   session authority.
+#![deny(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
+
+/// Maximum simultaneously pressed synthetic keys tracked for one seat.
+pub const MAX_KEYS_DOWN: usize = 32;
+/// Maximum simultaneously pressed synthetic pointer buttons tracked for one seat.
+pub const MAX_POINTER_BUTTONS: usize = 16;
+/// Synthetic input coordinates are accepted only in
+/// `[-MAX_POINTER_COORD, MAX_POINTER_COORD]` on each axis.
+pub const MAX_POINTER_COORD: i32 = 4096;
+/// Linux evdev keycode bound accepted by the synthetic keyboard fixture.
+pub const MAX_KEYCODE: u32 = 0x3ff;
+/// Linux input button code bound accepted by the synthetic pointer fixture.
+pub const MAX_BUTTON_CODE: u32 = 0xffff;
+/// Maximum absolute synthetic axis value.
+pub const MAX_AXIS_VALUE: f64 = 4096.0;
+
+/// Axis index values matching `wl_pointer.axis`.
+pub const AXIS_VERTICAL: u32 = 0;
+pub const AXIS_HORIZONTAL: u32 = 1;
+
+/// Half-open output-space rectangle of a mapped xdg_toplevel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl InputRect {
+    pub fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let x = i64::from(x);
+        let y = i64::from(y);
+        let x0 = i64::from(self.x);
+        let y0 = i64::from(self.y);
+        let x1 = x0.saturating_add(i64::from(self.width));
+        let y1 = y0.saturating_add(i64::from(self.height));
+        x >= x0 && x < x1 && y >= y0 && y < y1
+    }
+}
+
+/// Wayland `wl_keyboard.modifiers` values, owned by the authority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub depressed: u32,
+    pub latched: u32,
+    pub locked: u32,
+    pub group: u32,
+}
+
+/// Result of applying a synthetic key/button transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputResult {
+    /// State changed and a protocol event should be sent to the focused client.
+    Applied,
+    /// There is no keyboard/pointer focus, so no protocol event may be sent.
+    NoFocus,
+    /// The requested key/button transition is already in that state.
+    Duplicate,
+    /// A bounded key/button/object/state limit was reached; no event is sent.
+    Limit,
+    /// A release for a key/button that was not logically down; no event is sent.
+    Ignored,
+}
+
+/// Validation error for synthetic input values or capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputError {
+    KeycodeOutOfRange,
+    ButtonOutOfRange,
+    PointerOutOfRange,
+    AxisOutOfRange,
+    ToplevelLimit,
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::KeycodeOutOfRange => write!(f, "keycode out of range"),
+            Self::ButtonOutOfRange => write!(f, "button out of range"),
+            Self::PointerOutOfRange => write!(f, "pointer coordinate out of range"),
+            Self::AxisOutOfRange => write!(f, "axis value out of range"),
+            Self::ToplevelLimit => write!(f, "mapped toplevel input limit reached"),
+        }
+    }
+}
+
+/// Focus changes produced by one input-state transition. The session layer
+/// turns these into protocol leave/enter/motion events using authority serials.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputDelta {
+    pub keyboard_leave: Option<SurfaceKey>,
+    pub keyboard_enter: Option<SurfaceKey>,
+    pub pointer_leave: Option<SurfaceKey>,
+    pub pointer_enter: Option<SurfaceKey>,
+    pub pointer_motion: bool,
+}
+
+impl InputDelta {
+    pub fn keyboard_changed(&self) -> bool {
+        self.keyboard_leave.is_some() || self.keyboard_enter.is_some()
+    }
+
+    pub fn pointer_changed(&self) -> bool {
+        self.pointer_leave.is_some() || self.pointer_enter.is_some() || self.pointer_motion
+    }
+}
+
+/// Single-writer authority-owned seat input state.
+#[derive(Debug)]
+pub struct InputState {
+    next_serial: u32,
+    keyboard_focus: Option<SurfaceKey>,
+    pointer_focus: Option<SurfaceKey>,
+    pointer_x: i32,
+    pointer_y: i32,
+    keys_down: BTreeSet<u32>,
+    modifiers: Modifiers,
+    buttons_down: BTreeSet<u32>,
+    /// Mapped xdg_toplevel geometry. The `BTreeMap` key order matches the
+    /// software compositor's bottom-to-top layer order.
+    toplevels: BTreeMap<SurfaceKey, InputRect>,
+    /// Mapping order, least recent first; the last live entry is focused.
+    focus_order: Vec<SurfaceKey>,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputState {
+    pub fn new() -> Self {
+        Self {
+            next_serial: 1,
+            keyboard_focus: None,
+            pointer_focus: None,
+            // Outside the headless output: no pointer focus until a synthetic
+            // motion event moves the pointer inside a mapped toplevel.
+            pointer_x: -1,
+            pointer_y: -1,
+            keys_down: BTreeSet::new(),
+            modifiers: Modifiers::default(),
+            buttons_down: BTreeSet::new(),
+            toplevels: BTreeMap::new(),
+            focus_order: Vec::new(),
+        }
+    }
+
+    /// Allocate the next nonzero, monotonically increasing authority serial.
+    pub fn next_serial(&mut self) -> u32 {
+        let serial = self.next_serial;
+        self.next_serial = self.next_serial.wrapping_add(1);
+        if self.next_serial == 0 {
+            self.next_serial = 1;
+        }
+        serial
+    }
+
+    /// Next serial that will be allocated (for read-only status reporting).
+    pub fn next_serial_preview(&self) -> u32 {
+        self.next_serial
+    }
+
+    pub fn keyboard_focus(&self) -> Option<SurfaceKey> {
+        self.keyboard_focus
+    }
+
+    pub fn pointer_focus(&self) -> Option<SurfaceKey> {
+        self.pointer_focus
+    }
+
+    pub fn pointer_position(&self) -> (i32, i32) {
+        (self.pointer_x, self.pointer_y)
+    }
+
+    pub fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
+    pub fn keys_down(&self) -> &BTreeSet<u32> {
+        &self.keys_down
+    }
+
+    pub fn buttons_down(&self) -> &BTreeSet<u32> {
+        &self.buttons_down
+    }
+
+    pub fn toplevel_surfaces(&self) -> Vec<SurfaceKey> {
+        self.toplevels.keys().copied().collect()
+    }
+
+    pub fn toplevel_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
+        self.toplevels.get(&surface).copied()
+    }
+
+    /// Surface-local pointer coordinates for a focused surface.
+    pub fn pointer_local(&self, surface: SurfaceKey) -> Option<(i32, i32)> {
+        let rect = self.toplevels.get(&surface)?;
+        Some((
+            self.pointer_x.saturating_sub(rect.x),
+            self.pointer_y.saturating_sub(rect.y),
+        ))
+    }
+
+    /// Topmost mapped toplevel containing output-space `(x, y)`, if any.
+    /// Higher `SurfaceKey` values are composited on top and win hit-testing.
+    fn hit_test(&self, x: i32, y: i32) -> Option<SurfaceKey> {
+        if x < 0 || y < 0 || x >= OUTPUT_WIDTH as i32 || y >= OUTPUT_HEIGHT as i32 {
+            return None;
+        }
+        self.toplevels
+            .iter()
+            .rev()
+            .find_map(|(surface, rect)| rect.contains(x, y).then_some(*surface))
+    }
+
+    fn pointer_delta(
+        &self,
+        old_focus: Option<SurfaceKey>,
+        new_focus: Option<SurfaceKey>,
+        pointer_moved: bool,
+    ) -> InputDelta {
+        let mut delta = InputDelta::default();
+        if old_focus != new_focus {
+            delta.pointer_leave = old_focus;
+            delta.pointer_enter = new_focus;
+        } else if pointer_moved && old_focus.is_some() {
+            delta.pointer_motion = true;
+        }
+        delta
+    }
+
+    /// Record or update a mapped xdg_toplevel. A newly mapped toplevel becomes
+    /// keyboard focus; an existing toplevel's geometry update does not steal
+    /// focus. Pointer focus is recomputed from the current pointer position.
+    pub fn map_toplevel(
+        &mut self,
+        surface: SurfaceKey,
+        rect: InputRect,
+    ) -> Result<InputDelta, InputError> {
+        if rect.width == 0 || rect.height == 0 {
+            return Ok(InputDelta::default());
+        }
+        let old_pointer = self.pointer_focus;
+        let existing = self.toplevels.contains_key(&surface);
+        if !existing {
+            if self.toplevels.len() >= MAX_LAYERS {
+                return Err(InputError::ToplevelLimit);
+            }
+            self.toplevels.insert(surface, rect);
+            self.focus_order.push(surface);
+        } else {
+            self.toplevels.insert(surface, rect);
+        }
+        let mut delta = InputDelta::default();
+        if !existing {
+            let old_keyboard = self.keyboard_focus;
+            self.keyboard_focus = Some(surface);
+            if old_keyboard != Some(surface) {
+                delta.keyboard_leave = old_keyboard;
+                delta.keyboard_enter = Some(surface);
+            }
+        }
+        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        self.pointer_focus = new_pointer;
+        let pointer = self.pointer_delta(old_pointer, new_pointer, false);
+        delta.pointer_leave = pointer.pointer_leave;
+        delta.pointer_enter = pointer.pointer_enter;
+        Ok(delta)
+    }
+
+    /// Remove one or more mapped toplevels (surface destroyed/unmapped, role
+    /// destroyed or client disconnected). Focus falls back to the most recent
+    /// remaining mapped toplevel.
+    pub fn remove_toplevels(
+        &mut self,
+        surfaces: impl IntoIterator<Item = SurfaceKey>,
+    ) -> InputDelta {
+        let old_keyboard = self.keyboard_focus;
+        let old_pointer = self.pointer_focus;
+        let mut changed = false;
+        for surface in surfaces {
+            if self.toplevels.remove(&surface).is_some() {
+                changed = true;
+            }
+            self.focus_order.retain(|s| *s != surface);
+        }
+        if !changed {
+            return InputDelta::default();
+        }
+        if old_keyboard.is_some_and(|focused| !self.focus_order.contains(&focused)) {
+            self.keyboard_focus = self.focus_order.last().copied();
+        }
+        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        self.pointer_focus = new_pointer;
+        let mut delta = InputDelta::default();
+        if old_keyboard != self.keyboard_focus {
+            delta.keyboard_leave = old_keyboard;
+            delta.keyboard_enter = self.keyboard_focus;
+        }
+        let pointer = self.pointer_delta(old_pointer, new_pointer, false);
+        delta.pointer_leave = pointer.pointer_leave;
+        delta.pointer_enter = pointer.pointer_enter;
+        delta
+    }
+
+    pub fn remove_toplevel(&mut self, surface: SurfaceKey) -> InputDelta {
+        self.remove_toplevels([surface])
+    }
+
+    /// Move the synthetic pointer in output space and recompute pointer focus.
+    pub fn move_pointer(&mut self, x: i32, y: i32) -> Result<InputDelta, InputError> {
+        if !(-MAX_POINTER_COORD..=MAX_POINTER_COORD).contains(&x)
+            || !(-MAX_POINTER_COORD..=MAX_POINTER_COORD).contains(&y)
+        {
+            return Err(InputError::PointerOutOfRange);
+        }
+        let old_pointer = self.pointer_focus;
+        let moved = (self.pointer_x, self.pointer_y) != (x, y);
+        self.pointer_x = x;
+        self.pointer_y = y;
+        let new_pointer = self.hit_test(x, y);
+        self.pointer_focus = new_pointer;
+        Ok(self.pointer_delta(old_pointer, new_pointer, moved))
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+    }
+
+    pub fn press_key(&mut self, keycode: u32) -> Result<InputResult, InputError> {
+        if keycode > MAX_KEYCODE {
+            return Err(InputError::KeycodeOutOfRange);
+        }
+        if self.keyboard_focus.is_none() {
+            return Ok(InputResult::NoFocus);
+        }
+        if self.keys_down.contains(&keycode) {
+            return Ok(InputResult::Duplicate);
+        }
+        if self.keys_down.len() >= MAX_KEYS_DOWN {
+            return Ok(InputResult::Limit);
+        }
+        self.keys_down.insert(keycode);
+        Ok(InputResult::Applied)
+    }
+
+    pub fn release_key(&mut self, keycode: u32) -> Result<InputResult, InputError> {
+        if keycode > MAX_KEYCODE {
+            return Err(InputError::KeycodeOutOfRange);
+        }
+        if self.keyboard_focus.is_none() {
+            return Ok(InputResult::NoFocus);
+        }
+        if !self.keys_down.remove(&keycode) {
+            return Ok(InputResult::Ignored);
+        }
+        Ok(InputResult::Applied)
+    }
+
+    pub fn press_button(&mut self, button: u32) -> Result<InputResult, InputError> {
+        if button > MAX_BUTTON_CODE {
+            return Err(InputError::ButtonOutOfRange);
+        }
+        if self.pointer_focus.is_none() {
+            return Ok(InputResult::NoFocus);
+        }
+        if self.buttons_down.contains(&button) {
+            return Ok(InputResult::Duplicate);
+        }
+        if self.buttons_down.len() >= MAX_POINTER_BUTTONS {
+            return Ok(InputResult::Limit);
+        }
+        self.buttons_down.insert(button);
+        Ok(InputResult::Applied)
+    }
+
+    pub fn release_button(&mut self, button: u32) -> Result<InputResult, InputError> {
+        if button > MAX_BUTTON_CODE {
+            return Err(InputError::ButtonOutOfRange);
+        }
+        if self.pointer_focus.is_none() {
+            return Ok(InputResult::NoFocus);
+        }
+        if !self.buttons_down.remove(&button) {
+            return Ok(InputResult::Ignored);
+        }
+        Ok(InputResult::Applied)
+    }
+
+    /// Validate a synthetic axis value; the caller sends the `wl_pointer.axis`
+    /// event only when there is pointer focus.
+    pub fn validate_axis(axis: u32, value: f64) -> Result<(), InputError> {
+        if axis != AXIS_VERTICAL && axis != AXIS_HORIZONTAL {
+            return Err(InputError::AxisOutOfRange);
+        }
+        if !value.is_finite() || value.abs() > MAX_AXIS_VALUE {
+            return Err(InputError::AxisOutOfRange);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ConnectionId;
+
+    fn skey(connection: u64, surface: u64) -> SurfaceKey {
+        SurfaceKey {
+            connection: ConnectionId(connection),
+            surface,
+        }
+    }
+
+    fn rect(w: u32, h: u32) -> InputRect {
+        InputRect::new(0, 0, w, h)
+    }
+
+    #[test]
+    fn keyboard_focus_follows_mapping_order_and_falls_back() {
+        let mut input = InputState::new();
+        let a = skey(1, 1);
+        let b = skey(2, 1);
+        assert_eq!(input.keyboard_focus(), None);
+        let delta = input.map_toplevel(a, rect(160, 120)).unwrap();
+        assert_eq!(delta.keyboard_leave, None);
+        assert_eq!(delta.keyboard_enter, Some(a));
+        assert_eq!(input.keyboard_focus(), Some(a));
+
+        // Re-committing the already-mapped surface does not steal focus.
+        let delta = input.map_toplevel(a, rect(200, 140)).unwrap();
+        assert!(!delta.keyboard_changed());
+        assert_eq!(input.keyboard_focus(), Some(a));
+
+        // A newly mapped toplevel takes focus (leave old before enter new).
+        let delta = input.map_toplevel(b, rect(160, 120)).unwrap();
+        assert_eq!(delta.keyboard_leave, Some(a));
+        assert_eq!(delta.keyboard_enter, Some(b));
+        assert_eq!(input.keyboard_focus(), Some(b));
+
+        // Removing the focused toplevel falls back to the most recent live one.
+        let delta = input.remove_toplevel(b);
+        assert_eq!(delta.keyboard_leave, Some(b));
+        assert_eq!(delta.keyboard_enter, Some(a));
+        assert_eq!(input.keyboard_focus(), Some(a));
+
+        let delta = input.remove_toplevel(a);
+        assert_eq!(delta.keyboard_leave, Some(a));
+        assert_eq!(delta.keyboard_enter, None);
+        assert_eq!(input.keyboard_focus(), None);
+
+        // Removing unknown/duplicate surfaces is a no-op.
+        assert_eq!(input.remove_toplevel(a), InputDelta::default());
+    }
+
+    #[test]
+    fn pointer_hit_test_is_topmost_bounded_and_geometry_aware() {
+        let mut input = InputState::new();
+        assert_eq!(input.pointer_focus(), None);
+        assert_eq!(input.pointer_position(), (-1, -1));
+        let a = skey(1, 1);
+        let b = skey(2, 1);
+        input
+            .map_toplevel(a, InputRect::new(0, 0, 160, 120))
+            .unwrap();
+        // Pointer starts outside the output, so mapping alone does not focus.
+        assert_eq!(input.pointer_focus(), None);
+        let delta = input.move_pointer(10, 20).unwrap();
+        assert_eq!(delta.pointer_leave, None);
+        assert_eq!(delta.pointer_enter, Some(a));
+        assert!(!delta.pointer_motion);
+        assert_eq!(input.pointer_local(a), Some((10, 20)));
+
+        // Motion inside the same surface is reported without enter/leave.
+        let delta = input.move_pointer(30, 40).unwrap();
+        assert_eq!(delta.pointer_leave, None);
+        assert_eq!(delta.pointer_enter, None);
+        assert!(delta.pointer_motion);
+        assert_eq!(input.pointer_local(a), Some((30, 40)));
+
+        // A higher SurfaceKey (composited on top) wins overlapping hit-testing.
+        let delta = input
+            .map_toplevel(b, InputRect::new(0, 0, 160, 120))
+            .unwrap();
+        assert_eq!(delta.pointer_leave, Some(a));
+        assert_eq!(delta.pointer_enter, Some(b));
+
+        // Removing the topmost reveals the lower mapped toplevel.
+        let delta = input.remove_toplevel(b);
+        assert_eq!(delta.pointer_leave, Some(b));
+        assert_eq!(delta.pointer_enter, Some(a));
+
+        // Outside output bounds clears pointer focus; geometry updates resize it.
+        let delta = input.move_pointer(OUTPUT_WIDTH as i32, 10).unwrap();
+        assert_eq!(delta.pointer_leave, Some(a));
+        assert_eq!(delta.pointer_enter, None);
+        input.move_pointer(10, 10).unwrap();
+        let delta = input.map_toplevel(a, InputRect::new(0, 0, 4, 4)).unwrap();
+        assert_eq!(delta.pointer_leave, Some(a));
+        assert_eq!(delta.pointer_enter, None);
+    }
+
+    #[test]
+    fn keys_buttons_modifiers_are_bounded_and_require_focus() {
+        let mut input = InputState::new();
+        assert_eq!(input.press_key(30), Ok(InputResult::NoFocus));
+        assert_eq!(input.press_button(272), Ok(InputResult::NoFocus));
+        let a = skey(1, 1);
+        input.map_toplevel(a, rect(160, 120)).unwrap();
+        // Keyboard focus exists, pointer focus still requires motion.
+        assert_eq!(input.press_button(272), Ok(InputResult::NoFocus));
+        assert_eq!(input.press_key(30), Ok(InputResult::Applied));
+        assert_eq!(input.press_key(30), Ok(InputResult::Duplicate));
+        assert_eq!(input.release_key(30), Ok(InputResult::Applied));
+        assert_eq!(input.release_key(30), Ok(InputResult::Ignored));
+        assert_eq!(
+            input.press_key(MAX_KEYCODE + 1),
+            Err(InputError::KeycodeOutOfRange)
+        );
+
+        for key in 0..MAX_KEYS_DOWN as u32 {
+            let _ = input.release_key(key);
+            assert_eq!(input.press_key(key), Ok(InputResult::Applied));
+        }
+        assert_eq!(
+            input.press_key(MAX_KEYS_DOWN as u32 + 1),
+            Ok(InputResult::Limit)
+        );
+
+        input.move_pointer(10, 10).unwrap();
+        assert_eq!(input.press_button(272), Ok(InputResult::Applied));
+        assert_eq!(input.press_button(272), Ok(InputResult::Duplicate));
+        assert_eq!(input.release_button(272), Ok(InputResult::Applied));
+        assert_eq!(input.release_button(272), Ok(InputResult::Ignored));
+        for button in 0..MAX_POINTER_BUTTONS as u32 {
+            let _ = input.release_button(button);
+            assert_eq!(input.press_button(button), Ok(InputResult::Applied));
+        }
+        assert_eq!(
+            input.press_button(MAX_POINTER_BUTTONS as u32 + 1),
+            Ok(InputResult::Limit)
+        );
+        assert_eq!(
+            input.press_button(MAX_BUTTON_CODE + 1),
+            Err(InputError::ButtonOutOfRange)
+        );
+
+        input.set_modifiers(Modifiers {
+            depressed: 1,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+        assert_eq!(input.modifiers().depressed, 1);
+        assert_eq!(
+            input.move_pointer(MAX_POINTER_COORD + 1, 0),
+            Err(InputError::PointerOutOfRange)
+        );
+        assert_eq!(
+            InputState::validate_axis(2, 1.0),
+            Err(InputError::AxisOutOfRange)
+        );
+        assert_eq!(
+            InputState::validate_axis(0, f64::NAN),
+            Err(InputError::AxisOutOfRange)
+        );
+        assert_eq!(InputState::validate_axis(1, -2.5), Ok(()));
+    }
+
+    #[test]
+    fn serials_are_nonzero_and_increasing() {
+        let mut input = InputState::new();
+        let first = input.next_serial();
+        let second = input.next_serial();
+        assert_ne!(first, 0);
+        assert!(second > first);
+        assert_eq!(input.next_serial_preview(), third_serial(second));
+    }
+
+    fn third_serial(second: u32) -> u32 {
+        second.wrapping_add(1).max(1)
+    }
+}

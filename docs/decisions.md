@@ -6,11 +6,13 @@ design novel.
 
 ## Scope of the current slice
 
-Only the M0 vertical slice is implemented: one Cargo package, a pure session
-core, a bounded authority/worker IPC contract, a persistent Wayland/SHM
-session authority on a single fixed headless output, a replaceable software
-presentation worker, and the bounded Docker lab with real protocol-client
-fault and hostile-input tests. No GPU, DRM, seat/input, lock, Xwayland, shell
+Only the M0 vertical slice is implemented plus the M1 synthetic headless
+seat/input slice: one Cargo package, a pure session core, a bounded
+authority/worker IPC contract, a persistent Wayland/SHM session authority on a
+single fixed headless output, a replaceable software presentation worker, the
+bounded Docker lab with real protocol-client fault and hostile-input tests,
+and an authority-owned synthetic `wl_seat` v5 keyboard/pointer subset (D32;
+no physical input devices). No GPU, DRM, physical input, lock, Xwayland, shell
 integration or model is implemented.
 
 ## D1 — One package, one binary, internal process modes
@@ -1791,3 +1793,64 @@ integration or model is implemented.
   and a real `LibSeatSession`/logind path separately); or render-node allocation
   or foreign-heap import succeeds under a different permission/device setup
   (re-record the seam facts).
+
+## D32 — M1 headless synthetic seat/input: authority-owned focus/serials, static keymap, control-socket injection
+
+- **Decision:** Implement a minimal `wl_seat` **v5** global directly with
+  `wayland-server` types in the production authority (`src/session/wayland.rs`,
+  `src/core/input.rs`), advertising only `pointer` and `keyboard` capabilities
+  (`wl_touch` omitted). Implement `wl_keyboard` v5 (`keymap` `XKB_V1`,
+  `enter`/`leave`, `key` pressed/released, `modifiers`, `repeat_info`) and
+  `wl_pointer` v5 (`enter`/`leave`/`motion`/`button`/`axis`/`frame`, `set_cursor`
+  role/serial checks; cursor image not rendered). Focus, keys, modifiers,
+  buttons, pointer position, mapped toplevel geometry and nonzero serials live
+  in the pure `InputState` owned by the authority; transitions are deterministic
+  and do not involve the presentation worker. Keyboard focus follows the most
+  recently **mapped** xdg_toplevel (first successful buffer commit with the
+  `xdg_toplevel` role); repeated commits do not steal focus; removal falls back
+  to the next most recent mapped toplevel. Pointer focus is output-space
+  hit-testing over mapped xdg_toplevel geometry in software-compositor
+  stacking order (higher `SurfaceKey` on top); the pointer starts at `(-1,-1)`
+  so focus requires synthetic motion. Send a bounded static keymap text over a
+  sealed memfd (small fixed evdev subset: `ESC`, `1..3`, `a`, `b`, `space`),
+  validated with `xkbcli compile-keymap` rc=0; forward synthetic keycodes
+  unchanged. Expose synthetic injection only through private `ctl.sock`
+  commands (`synthetic-key`, `synthetic-modifiers`, `synthetic-pointer-move`,
+  `synthetic-pointer-button`, `synthetic-pointer-axis`) mirroring the
+  `arm-output-fault` gating convention; no `/dev/input`, evdev, libinput, udev
+  or seat manager is used.
+- **Alternatives:** Add the `xkbcommon` crate and compile/dump a full keymap
+  (rejected: new direct dependency/offline lock change and would advertise a
+  layout database Pikes does not manage); use Smithay's seat/input stack
+  (rejected: larger unowned state, renderer/seat coupling and M0 boundary
+  constraints); implement `wl_touch` or fake touch capability (rejected:
+  fabricating unsupported capabilities); read host input devices or use
+  libinput/evdev (rejected: forbidden outside backend and violates the lab
+  boundary); make the worker own focus (rejected: violates the ownership table
+  and would lose input across worker replacement); implement a window
+  manager/tiling focus policy (rejected: no observed shell use case yet;
+  deterministic recency is enough for the M1 court).
+- **Risk:** The static keymap covers only a tiny fixed key subset and has no
+  layout database, compose/dead keys, multi-layout groups or LED state; clients
+  needing real keyboard input cannot use it yet. No physical devices, hotplug,
+  touch, grabs, cursor pixels, key repeat timers, touch/key repeat v10
+  semantics, lock state, or login/session integration exist. Focus policy is
+  synthetic and intentionally smaller than any desktop window manager. Seat
+  protocol objects are capped at 16 keyboard + 16 pointer objects per
+  connection and errors use `wl_seat.missing_capability` for limit/touch
+  rejection rather than a dedicated limit error.
+- **Acceptance:** `src/core/input.rs` 4 pure unit tests (mapping-order focus
+  fallback, topmost/bounded/geometry-aware pointer hit-testing, bounded
+  key/button/modifier transitions, nonzero increasing serials) and
+  `tests/input.rs` 4 real-client tests (protocol/keymap/key/pointer/focus court;
+  disconnect cleanup; held `before_ready_pause` worker replacement preserving
+  focus/seat state and dispatching synthetic input during/after recovery with
+  restored frame A and frame B; bounded dispatch while a `recv_pause` worker is
+  stalled and across SIGKILL). `xkbcli compile-keymap` rc=0 recorded in
+  `docs/evidence.md`. No physical input/lock/seat-manager claim.
+- **Reverse if:** a real client or the Omarchy shell requires a full XKB layout
+  database/key repeat, touch, tablet, relative pointer, grabs or a real
+  focus/window policy; physical input devices or libinput/evdev/logind/seatd
+  integration is authorized (must add device ownership, hotplug, session
+  activation and lock routing separately); or the M1 protocol subset blocks
+  observed shell/app use in a real lab client test.

@@ -1,16 +1,18 @@
-# Pikes contracts (M0, executed subset only)
+# Pikes contracts (M0 executed subset + M1 synthetic headless seat/input)
 
 These are the contracts the current checkout implements and tests. Anything
 not listed here is `NOT IMPLEMENTED` (see `docs/compatibility.md`). Statuses
-refer to the bounded Docker lab only; no hardware/GPU, lock, input or shell
-claim is made. M2 Step 0 adds only the compile-only probe contract in §12;
-no runtime accelerated behavior is implemented.
+refer to the bounded Docker lab only; no hardware/GPU, physical input, lock or
+shell claim is made. M1 adds only the synthetic headless `wl_seat`/keyboard/
+pointer contract in §17 (authority-owned focus/serials, control-socket test
+injection; no physical devices). M2 Step 0 adds only the compile-only probe
+contract in §12; no runtime accelerated behavior is implemented.
 
 ## 1. Process and ownership model
 
 | Process | Owns | Does not own |
 |---|---|---|
-| Session authority (`pikes session`) | Wayland display + listener, accepted connections and protocol objects, xdg configure serials and acks, committed scene metadata, snapshot resources (sealed memfds and/or slots in the persistent snapshot arena), outstanding presentation uses, frame callback objects, worker epochs/supervision, per-epoch output establishment and published-generation symlink (`headless-0.frame` → current epoch file), reusable send/recv IPC buffers, bounded outbound worker queue with owned descriptors, private `ctl.sock` | Pixel composition, worker output writes (each worker writes only its inherited per-epoch fd) |
+| Session authority (`pikes session`) | Wayland display + listener, accepted connections and protocol objects, xdg configure serials and acks, committed scene metadata, snapshot resources (sealed memfds and/or slots in the persistent snapshot arena), outstanding presentation uses, frame callback objects, worker epochs/supervision, per-epoch output establishment and published-generation symlink (`headless-0.frame` → current epoch file), authority-owned synthetic seat/input focus, serials and seat state, reusable send/recv IPC buffers, bounded outbound worker queue with owned descriptors, private `ctl.sock` | Pixel composition, worker output writes (each worker writes only its inherited per-epoch fd), physical input devices |
 | Presentation worker (`pikes worker`) | Imported snapshot descriptors (sealed read-only; mapped or read into reusable buffer) or a read-only mapping of the authority arena (mapped once), composition into a persistent reusable frame buffer with incremental damage/occlusion and full-frame oracle fallback, writes only its authority-created epoch output descriptor for visible updates, completion reports for its epoch, reusable send/recv IPC buffers | Client connections, protocol objects, resource release decisions, epochs, output publication |
 | Test/client process | Its own Wayland connection, SHM pool/buffers, callbacks, connection lifetime | Session state |
 
@@ -26,7 +28,8 @@ no runtime accelerated behavior is implemented.
 
 - Global `wl_compositor` v5 (from `CompositorState::new`), `wl_shm` with only
   the mandatory `ARGB8888`/`XRGB8888` formats advertised, `wl_output`
-  `HEADLESS-1` at 320×240 scale 1, and `xdg_wm_base` version 1.
+  `HEADLESS-1` at 320×240 scale 1, `xdg_wm_base` version 1, and the M1
+  synthetic `wl_seat` v5 (keyboard + pointer only; contract in §17).
 - `wl_compositor`/`wl_shm`/`wl_output` semantics come from Smithay; see
   `docs/upstreams.md` for the inspected commit/buffer/SIGBUS paths.
 - **Minimal xdg-shell v1 toplevel subset:**
@@ -89,12 +92,13 @@ no runtime accelerated behavior is implemented.
     unknown or out-of-order completion sequences are ignored (counter
     `duplicates_ignored`); stale-epoch completions are rejected
     (`stale_rejected`) and never retire current resources.
-- **No advertised unsupported features:** no `wl_seat`, no popups, no
-  subsurfaces (beyond Smithay's `wl_subcompositor` global existing; synchronized
-  subsurface semantics are not implemented/tested), no damage semantics beyond
-  consuming the attribute, no presentation-time, no session-lock, no DMA-BUF.
-  The `wl_subcompositor` global currently comes from `CompositorState::new`;
-  clients using it are outside the tested contract.
+- **No advertised unsupported features:** no `wl_touch` capability (or
+  `wl_touch` semantics), no popups, no subsurfaces (beyond Smithay's
+  `wl_subcompositor` global existing; synchronized subsurface semantics are not
+  implemented/tested), no damage semantics beyond consuming the attribute, no
+  presentation-time, no session-lock, no DMA-BUF. The `wl_subcompositor` global
+  currently comes from `CompositorState::new`; clients using it are outside the
+  tested contract. Seat/input is the synthetic headless subset in §17 only.
 
 ## 3. Snapshot resource lifetime
 
@@ -263,9 +267,11 @@ invariant is claimed yet).
   exposes `workers_spawned` (successful child spawns only), `spawn_refusals`,
   `output_failures`, `restoring`, `restore_watermark`,
   `pending_restore_commits` and `pending_removes`.
-- **No lock/input claims:** there is no input routing, focus, seat, grab or
-  lock state at M0; none can be leaked or preserved. These remain mandatory
-  before any production/login claim.
+- **No lock or physical-input claims:** M1 adds only authority-owned
+  synthetic headless seat focus/serial state (§17), which survives worker
+  replacement; there is still no lock state, grab, physical input device,
+  hotplug, or login/session integration. Those remain mandatory before any
+  production/login claim.
 
 ## 5. Authority ↔ worker IPC contract (`src/ipc.rs`)
 
@@ -344,8 +350,15 @@ invariant is claimed yet).
 
 - Private `ctl.sock` inside the private 0700 runtime directory.
 - Line commands: `status`, `arm-fault NAME|none`,
-  `arm-output-fault STAGE[:COUNT|always]`, `release-fault`, `quit`.
+  `arm-output-fault STAGE[:COUNT|always]`, `release-fault`,
+  `synthetic-key KEYCODE pressed|released`,
+  `synthetic-modifiers DEPRESSED LATCHED LOCKED GROUP`,
+  `synthetic-pointer-move X Y`,
+  `synthetic-pointer-button BUTTON pressed|released`,
+  `synthetic-pointer-axis AXIS VALUE`, `quit`.
   Responses are `ok...` or `err ...`. `status` is `ok\nkey=value...end\n`.
+  The `synthetic-*` commands are test-only synthetic injection hooks (no
+  host input devices or `/dev/input`); see §17 for bounds and semantics.
 - `arm-fault` accepts only the compiled fault-name list (including
   `restore_pause`); it applies to the next spawned worker and is consumed on
   spawn. A fired one-shot worker fault consumes its name (`take_triggered_name`)
@@ -357,6 +370,12 @@ invariant is claimed yet).
   be positive. It arms one deterministic output-establishment failure for the
   next epoch rotation without changing production rotation or the real 25 ms
   second-attempt backoff. Invalid stage/count returns `err ...`.
+- Status keys added with the M1 synthetic seat: `keyboard_focus`,
+  `pointer_focus` (`<connection>:<surface>` or `-`), `pointer_x`, `pointer_y`,
+  `modifiers` (`depressed:latched:locked:group`), `keys_down`,
+  `pointer_buttons`, `input_serial_next`, `seat_objects`,
+  `seat_keyboard_objects`, `seat_pointer_objects`, `synthetic_input_events`,
+  `synthetic_input_ignored`, `synthetic_input_rejected`.
 - Status keys added with the correctness/performance batches:
   `output_epoch`, `output_failures`, `workers_spawned`, `spawn_refusals`,
   `restoring`, `restore_watermark`, `pending_restore_commits`, `pending_removes`,
@@ -481,6 +500,9 @@ invariant is claimed yet).
 | Retired stalled worker grace | 3000 ms default (`--worker-retire-grace-ms`) | authority timers |
 | Worker send/recv would-block deadline | 2 s | worker IPC helpers |
 | Worker queue/ring 4 MiB / 256 msgs | **NOT IMPLEMENTED as a shared-memory ring**; authority→worker backpressure is now a bounded 256-message owned-descriptor FIFO, while worker receive/SHM copy stays bounded indirectly by the counters above and the unchanged stall deadline | — |
+| Synthetic seat keyboard/pointer objects | ≤ 16 keyboard + pointer objects per connection (combined per kind); excess returns a `wl_seat` protocol error | `src/session/wayland.rs` seat dispatch |
+| Synthetic input state | ≤ 32 keys down, ≤ 16 pointer buttons down, keycode ≤ `0x3ff`, button ≤ `0xffff`, pointer coordinates within `[-4096, 4096]`, axis value finite and `|value| ≤ 4096`, mapped input toplevels ≤ 16 (matches `MAX_LAYERS`) | `src/core/input.rs` |
+| Synthetic injection arguments | control line bounded to 512 bytes (`ctl.sock` handler); malformed/out-of-range commands rejected and counted | `src/session/mod.rs` control + §17 |
 
 Remaining gap: the aggregate snapshot byte budget is enforced conservatively
 at commit time, and there is still no shared-memory IPC ring or IPC ring byte
@@ -566,7 +588,8 @@ advertised as a supported session or recovery mode.
 
 | Suite | Proves | Does not prove |
 |---|---|---|
-| `src` unit tests (36) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect` | Coverage-guided fuzzing, real protocol connections |
+| `src` unit tests (40) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect`; 4 pure M1 input tests (`keyboard_focus_follows_mapping_order_and_falls_back`, `pointer_hit_test_is_topmost_bounded_and_geometry_aware`, `keys_buttons_modifiers_are_bounded_and_require_focus`, `serials_are_nonzero_and_increasing`) | Coverage-guided fuzzing, real protocol connections |
+| `tests/input.rs` (4) | Executable M1 synthetic seat/input court with a real `wl_seat` v5 client: seat capabilities (pointer+keyboard, no touch), synthetic seat name, `XKB_V1` keymap memfd contents/NUL/size, `repeat_info`, keyboard enter+modifiers on mapped xdg_toplevel, synthetic key press/release/modifiers with nonzero increasing serials, duplicate/invalid injection handling, pointer enter/motion/button/axis/frame and leave-outside, focus move with leave-before-enter on a second client and fallback on toplevel destruction, client disconnect cleanup of focus and seat objects; focus/seat state and synthetic input survive a held `before_ready_pause` worker replacement with restored frame A over the same connection and frame B afterwards; synthetic injection stays bounded and reaches the original client while a `recv_pause` worker is stalled and across SIGKILL/recovery | Physical input devices, evdev/libinput, hotplug, touch, full XKB layout database, key repeat timing, cursor rendering, lock state, nested/physical presentation |
 | `tests/authority_boundary.rs` (7, always-on) | `authority_modules_reference_no_renderer_or_drm_types` scans `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs` and `src/ctl.rs` for forbidden renderer/DRM/EGL/GBM/seat tokens; gating tests verify the exact non-default cfg gate and `src/backend` location for `accelerated_probe`, `accelerated_gl`, `drm_probe`, `drm_court`/`drm_court_worker`, `drm_smithay_seam` and `egl_probe`, plus that no other `src` file references the gated module (the seam module is excluded from the `drm_probe`/`drm_court` reference loops because it imports their guest helpers) | Full type-system isolation (token scan is a heuristic; the non-default feature gate is the compile boundary) |
 | `tests/integration.rs` (21) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap); occluded update preserves output and completion then removal reveals (copy and arena); worker recovery full-recomposes occluded scene then incremental damage (copy and arena); persistent arena snapshot reader epochs stay bounded across 24 recoveries (`reader_epoch_entries <= 2`); one-shot completion fault (`before_completion_duplicate`) does not repeat on later frames | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
@@ -1214,3 +1237,84 @@ advertised as a supported session or recovery mode.
   R2/R3, `LibSeatSession`/logind/seatd/VT/lock/input, Smithay out-fence capture,
   `linux-dmabuf`/`linux-drm-syncobj-v1` protocol integration, or a production DRM
   worker; no such claim is made and the production path remains distinct.
+
+## 17. M1 headless synthetic seat/input contract
+
+- **Globals/versions:** one `wl_seat` global, version **5**. Advertises only
+  `capability` bits `pointer` (1) and `keyboard` (2); `touch` (4) is
+  deliberately omitted. Clients binding v2+ receive seat `name`
+  `pikes-seat0` before `capabilities`; v1 clients do not receive `name`;
+  v4+ keyboards receive `repeat_info` (rate 25, delay 600 ms); v5 pointers
+  receive `frame`. Events are emitted only when the bound resource version
+  permits them. `wl_keyboard`/`wl_pointer` objects inherit the bound seat
+  version (≤ 5).
+- **Implemented requests/events:**
+  - `wl_seat`: `get_pointer`, `get_keyboard`, `release` (v5); events `name`
+    (v2), `capabilities`. `get_touch` is rejected with
+    `wl_seat.missing_capability` and terminates the offending connection.
+  - `wl_keyboard` v5: `release` (v3); events `keymap` (`XKB_V1`), `enter`,
+    `leave`, `key` (pressed/released only; no v10 repeated state), `modifiers`,
+    `repeat_info` (v4).
+  - `wl_pointer` v5: `release` (v3), `set_cursor` (role check and latest
+    enter-serial gate; cursor image not rendered in headless output); events
+    `enter`, `leave`, `motion`, `button`, `axis`, `frame` (v5). `axis_source`,
+    `axis_stop`, `axis_discrete` and `warp` are not emitted; touch, grabs,
+    data-device, relative-pointer and lock protocols are absent.
+- **Keymap:** a static, self-contained minimal XKB text (evdev keycodes `ESC`,
+  `1..3`, `a`, `b`, `space`; `ONE_LEVEL`/`TWO_LEVEL` types) is written
+  NUL-terminated into a sealed memfd and sent with `wl_keyboard.keymap`
+  (`XKB_V1`, size includes the NUL). It was validated once in the lab with
+  `xkbcli compile-keymap` (rc=0). Pikes links no XKB library and ships no full
+  XKB layout database, compose rules, dead keys, multi-layout groups or LED
+  state; keycodes are forwarded unchanged as synthetic evdev codes.
+- **Focus policy (authority-owned, deterministic):**
+  - Keyboard focus is the most recently **mapped** xdg_toplevel, where mapped
+    means a successful buffer commit while the surface holds `xdg_toplevel`.
+    Repeated commits to an already-mapped toplevel do not steal focus. When a
+    toplevel is unmapped/destroyed/role-destroyed/disconnected, focus falls
+    back to the next most recent still-mapped toplevel, else none. Focus
+    transitions emit `wl_keyboard.leave` (old surface, when still alive)
+    before `enter` (new surface) and a `modifiers` event after `enter`.
+  - Pointer focus is output-space hit-testing over mapped xdg_toplevel
+    geometry in the same stacking order as the software compositor (higher
+    `SurfaceKey` = top). Output bounds are `[0,320) × [0,240)`; the pointer
+    starts at `(-1,-1)` so no surface has pointer focus until a synthetic
+    motion enters a mapped toplevel. Focus changes emit `leave` before `enter`;
+    same-surface motion emits `motion`. Pointer `enter`/`motion` coordinates
+    are surface-local fixed-point pixels relative to layer `(x,y)` (currently
+    `0,0`).
+  - All seat/keyboard/pointer serials are allocated by the authority
+    (`InputState::next_serial`), nonzero and monotonically increasing (wrapping
+    with 0 skipped). `keys` in `wl_keyboard.enter` is the current authority
+    keys-down set encoded as native-endian `u32` bytes.
+- **Synthetic injection (test-only control hook, no host devices):** commands
+  `synthetic-key`, `synthetic-modifiers`, `synthetic-pointer-move`,
+  `synthetic-pointer-button`, `synthetic-pointer-axis` on the private
+  `ctl.sock` (same gating convention as `arm-output-fault`: compiled into the
+  lab session binary, reachable only through the private runtime control
+  socket, not a public protocol/CLI API). No `/dev/input`, evdev, libinput,
+  udev or seat manager is read or linked by the authority. Every command is
+  synthetic and bounded: keys `≤ 0x3ff`, buttons `≤ 0xffff`, pointer
+  coordinates `[-4096,4096]`, axis value finite with `|v| ≤ 4096`, at most 32
+  keys and 16 buttons down, at most 16 keyboard and 16 pointer objects per
+  connection, and mapped input toplevels capped at 16. Commands are applied
+  synchronously in the authority loop; responses report `applied`, `no-focus`,
+  `duplicate`, `limit`, `ignored`, or `err`, counted in
+  `synthetic_input_events` / `synthetic_input_ignored` /
+  `synthetic_input_rejected`. Key/button events are emitted only with the
+  matching focus; no-focus/duplicate/limit transitions emit nothing.
+  `synthetic_input_events` counts applied commands (some produce only state
+  changes without a protocol event when no client object exists).
+- **Worker independence:** focus, keys/modifiers/buttons, pointer position,
+  serials and seat protocol objects are authority state and are not reset or
+  forwarded to the presentation worker. Worker failure/replacement does not
+  disconnect the seat or lose focus; synthetic injection is handled on the
+  control path without waiting for worker IPC, including while a worker is
+  stalled at a fault barrier or killed. Client disconnect removes that
+  connection's seat objects and focusables and reconciles focus to remaining
+  clients in the same loop iteration (`drain_disconnects`).
+- **Explicit non-claims:** no physical input devices/hotplug, no evdev/libinput/
+  logind/seatd, no touch, no full XKB layout database/key repeat timers, no
+  grabs/window-manager focus policy, no cursor image rendering, no lock state,
+  no nested/physical presentation. Only `tests/input.rs` plus the core input
+  unit tests establish this contract.

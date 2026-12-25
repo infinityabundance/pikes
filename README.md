@@ -9,8 +9,8 @@ and worker epochs) while a separately killable **presentation worker** composes
 and presents frames. Clients keep their Wayland connection and do not
 reconnect when the worker fails and is replaced.
 
-**Current milestone: M0 vertical slice plus M2 Steps 0/(a), a bounded M2(c)
-guest seam experiment, and M2 pre-work.**
+**Current milestone: M0 vertical slice plus M1 headless synthetic seat/input,
+M2 Steps 0/(a), a bounded M2(c) guest seam experiment, and M2 pre-work.**
 M2 Step 0 added the pinned accelerated lab image and a non-default,
 compile-only Smithay seam probe (`c8b68d2`). M2 step (a) (`333e6d4`) adds a
 non-default, feature-gated **software-GL worker contract experiment**
@@ -49,11 +49,30 @@ compositor yet.
   and removal acknowledgements.
 - Persistent session authority (`pikes session`) with real Wayland/SHM clients
   on a fixed headless `HEADLESS-1` output (320×240): `wl_compositor`,
-  `wl_surface`, `wl_shm` (ARGB8888/XRGB8888), `wl_output`, and a minimal direct
-  `xdg-shell` v1 toplevel subset (popups explicitly rejected). Output
-  establishment is guarded per epoch: a worker is spawned only after that
-  epoch's output generation is successfully created, initialized and
-  published; rotation failures are deterministic and reportable.
+  `wl_surface`, `wl_shm` (ARGB8888/XRGB8888), `wl_output`, a minimal direct
+  `xdg-shell` v1 toplevel subset (popups explicitly rejected), and the M1
+  synthetic headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no
+  physical devices; contract in `docs/contracts.md` §17). Output establishment
+  is guarded per epoch: a worker is spawned only after that epoch's output
+  generation is successfully created, initialized and published; rotation
+  failures are deterministic and reportable.
+- M1 synthetic headless seat/input: authority-owned focus/serials/keys/
+  modifiers/pointer state survives presentation-worker replacement and stall/
+  kill. `wl_seat` v5 advertises pointer+keyboard only (`name=pikes-seat0`);
+  `wl_keyboard` sends an `XKB_V1` static minimal keymap over a sealed memfd
+  (tiny fixed evdev subset, no full XKB layout database) plus `enter`/`leave`/
+  `key`/`modifiers`/`repeat_info`; `wl_pointer` sends `enter`/`leave`/`motion`/
+  `button`/`axis`/`frame` (cursor not rendered). Deterministic focus policy:
+  keyboard follows the most recently mapped xdg_toplevel; pointer hit-tests
+  mapped toplevel geometry in compositor stacking order. Synthetic injection
+  is only through private `ctl.sock` test hooks (`synthetic-key`,
+  `synthetic-modifiers`, `synthetic-pointer-move`, `synthetic-pointer-button`,
+  `synthetic-pointer-axis`) with bounded arguments/state, no `/dev/input`,
+  evdev/libinput/udev/seat manager, and no host device reads.
+  `tests/input.rs` (4 real-client tests) proves the event/order/serial court,
+  disconnect cleanup, focus/input preservation across held worker recovery,
+  and bounded input dispatch while a worker is stalled or killed; the static
+  keymap is validated once with `xkbcli compile-keymap` (rc=0).
 - Replaceable software worker (`pikes worker`) over bounded `SOCK_SEQPACKET` +
   `SCM_RIGHTS` IPC with reusable send/recv buffers. Client SHM is validated,
   copied into an authority-owned snapshot at commit (a sealed memfd under the
@@ -289,8 +308,13 @@ compositor yet.
 - No hardware/nested accelerated DRM/GPU presentation (only the non-default
   software-GL experiment), DMA-BUF import/leases, fences, direct scanout,
   presentation-time, fractional scale or multi-output.
-- No seat, keyboard/pointer input, focus, grabs, clipboard/data-device, popups,
-  subsurfaces semantics or layer-shell.
+- No **physical** seat, keyboard/pointer input, hotplug, touch/tablet,
+  relative-pointer, grabs, key repeat timers, full XKB layout/compose database,
+  cursor rendering, clipboard/data-device, popups, subsurface semantics or
+  layer-shell. The M1 `wl_seat` v5 is synthetic/headless only, with a minimal
+  deterministic focus policy and private-control-socket test injection; it does
+  not claim evdev/libinput/udev/logind/seatd, login/session integration, lock
+  state, or nested/physical presentation.
 - No session-lock, idle, portals/capture/screen-sharing or Xwayland.
 - No Omarchy Quickshell/Hyprland IPC adapter (`./lab/run omarchy` reports SKIP;
   the fixture is sparse and upstream tests rely on Python/Node).
@@ -465,6 +489,7 @@ Cargo.toml Cargo.lock
 src/
   lib.rs, main.rs        # session / worker / ctl process modes
   core/mod.rs            # pure deterministic reducer (deny unsafe)
+  core/input.rs          # pure authority-owned synthetic seat/input focus/serials (deny unsafe)
   arena.rs               # authority-owned persistent snapshot arena
   ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing (reused buffers)
   output.rs              # headless frame file with torn-frame detection
@@ -478,13 +503,14 @@ src/
   backend/drm_court_worker.rs # replaceable guest DRM worker fixture (non-default drm-court)
   backend/drm_smithay_seam.rs # guest Smithay DRM stack seam experiment (non-default drm-smithay-seam)
   session/mod.rs         # authority event loop, supervision, snapshots, outbound queue
-  session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 subset
+  session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 + synthetic wl_seat v5 subset
   ctl.rs                 # private control socket client
 tests/
   common/mod.rs          # real wayland-client fixtures (incl. pipelined multi-buffer) + session helpers
   authority_boundary.rs  # always-on authority/pure-core source boundary checks
   integration.rs         # recovery, boundary kills, stale/duplicate completions, occlusion
   hostile.rs             # malformed SHM, truncation, lifecycle during recovery
+  input.rs               # M1 synthetic seat/keyboard/pointer court + recovery/stall dispatch
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery court (shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing

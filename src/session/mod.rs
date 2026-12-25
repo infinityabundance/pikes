@@ -41,6 +41,7 @@ use crate::backend::software::{
     covered_by_opaque_layer, layer_rect, FrameComposer, LayerView, Rect,
 };
 use crate::backend::worker::FAULT_NAMES;
+use crate::core::input::{InputResult, InputState};
 use crate::core::{
     ConnectionId, Effect, Event, FailureReason, Layer, PixelFormat, SessionCore, SnapshotId,
     SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_SURFACE_DIM,
@@ -552,6 +553,14 @@ pub struct SessionState {
     pub(crate) surface_keys: std::collections::HashMap<ObjectId, SurfaceKey>,
     pub(crate) generations: BTreeMap<SurfaceKey, u64>,
     pub(crate) xdg_records: std::collections::HashMap<ObjectId, XdgSurfaceRecord>,
+    /// Authority-owned seat/input state (headless synthetic M1 milestone).
+    pub(crate) input: InputState,
+    pub(crate) keyboards: Vec<wayland::KeyboardRecord>,
+    pub(crate) pointers: Vec<wayland::PointerRecord>,
+    seat_objects: u32,
+    synthetic_input_events: u64,
+    synthetic_input_ignored: u64,
+    synthetic_input_rejected: u64,
     callbacks: BTreeMap<u64, (ConnectionId, Vec<wl_callback::WlCallback>)>,
     pub(crate) clients: Arc<ClientRegistry>,
     next_surface_id: u64,
@@ -1676,6 +1685,7 @@ impl SessionState {
     fn drain_disconnects(&mut self) {
         for connection in self.clients.drain_disconnects() {
             self.dispatch_event(Event::DisconnectConnection { connection }, 0);
+            self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
                 .keys()
@@ -1690,6 +1700,10 @@ impl SessionState {
     }
 
     pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
+        // Remove input focus/geometry while the surface proxy map still has
+        // any live surface (so a legal leave can reference it), then retire the
+        // surface and scene entry.
+        self.input_remove_toplevel(key);
         if let Some(surface) = self.surfaces.remove(&key) {
             let id = surface.id();
             self.surface_keys.remove(&id);
@@ -1787,6 +1801,9 @@ impl SessionState {
                                     self.complete_callbacks_now(callbacks);
                                 }
                                 self.apply_effects(effects, 0);
+                                if has_committed {
+                                    self.update_input_after_commit(surface, key, &layer);
+                                }
                                 // The snapshot might never have been referenced
                                 // if the commit was accepted but not presented
                                 // (for example in Degraded state); it is still
@@ -2443,6 +2460,49 @@ impl SessionState {
             self.snapshot_bytes_copied
         ));
         out.push_str(&format!("snapshots_created={}\n", self.snapshots_created));
+        let focus_label = |focus: Option<SurfaceKey>| match focus {
+            Some(key) => format!("{}:{}", key.connection.0, key.surface),
+            None => "-".to_string(),
+        };
+        out.push_str(&format!(
+            "keyboard_focus={}\n",
+            focus_label(self.input.keyboard_focus())
+        ));
+        out.push_str(&format!(
+            "pointer_focus={}\n",
+            focus_label(self.input.pointer_focus())
+        ));
+        let (pointer_x, pointer_y) = self.input.pointer_position();
+        out.push_str(&format!("pointer_x={pointer_x}\npointer_y={pointer_y}\n"));
+        let modifiers = self.input.modifiers();
+        out.push_str(&format!(
+            "modifiers={}:{}:{}:{}\n",
+            modifiers.depressed, modifiers.latched, modifiers.locked, modifiers.group
+        ));
+        out.push_str(&format!("keys_down={}\n", self.input.keys_down().len()));
+        out.push_str(&format!(
+            "pointer_buttons={}\n",
+            self.input.buttons_down().len()
+        ));
+        out.push_str(&format!(
+            "input_serial_next={}\n",
+            self.input.next_serial_preview()
+        ));
+        out.push_str(&format!("seat_objects={}\n", self.seat_objects));
+        out.push_str(&format!("seat_keyboard_objects={}\n", self.keyboards.len()));
+        out.push_str(&format!("seat_pointer_objects={}\n", self.pointers.len()));
+        out.push_str(&format!(
+            "synthetic_input_events={}\n",
+            self.synthetic_input_events
+        ));
+        out.push_str(&format!(
+            "synthetic_input_ignored={}\n",
+            self.synthetic_input_ignored
+        ));
+        out.push_str(&format!(
+            "synthetic_input_rejected={}\n",
+            self.synthetic_input_rejected
+        ));
         out
     }
 
@@ -2470,6 +2530,128 @@ impl SessionState {
                         format!("ok armed output fault {spec}\n")
                     }
                     Err(e) => format!("err {e}\n"),
+                }
+            }
+            Some("synthetic-key") => {
+                let key = parts.next().and_then(|value| value.parse::<u32>().ok());
+                let direction = parts.next();
+                let pressed = match direction {
+                    Some("pressed") => Some(true),
+                    Some("released") => Some(false),
+                    _ => None,
+                };
+                let (Some(key), Some(pressed), None) = (key, pressed, parts.next()) else {
+                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    return "err usage: synthetic-key KEYCODE pressed|released\n".to_string();
+                };
+                match self.synthetic_key(key, pressed) {
+                    Ok(InputResult::Applied) => {
+                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                        "ok synthetic-key applied\n".to_string()
+                    }
+                    Ok(result) => {
+                        self.synthetic_input_ignored =
+                            self.synthetic_input_ignored.saturating_add(1);
+                        format!("ok synthetic-key {}\n", input_result_label(result))
+                    }
+                    Err(err) => {
+                        self.synthetic_input_rejected =
+                            self.synthetic_input_rejected.saturating_add(1);
+                        format!("err {err}\n")
+                    }
+                }
+            }
+            Some("synthetic-modifiers") => {
+                let values: Option<Vec<u32>> = (0..4)
+                    .map(|_| parts.next().and_then(|value| value.parse::<u32>().ok()))
+                    .collect();
+                let Some(values) = values else {
+                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    return "err usage: synthetic-modifiers DEPRESSED LATCHED LOCKED GROUP\n"
+                        .to_string();
+                };
+                let result = self.synthetic_modifiers(values[0], values[1], values[2], values[3]);
+                if result == InputResult::Applied {
+                    self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                    "ok synthetic-modifiers applied\n".to_string()
+                } else {
+                    self.synthetic_input_ignored = self.synthetic_input_ignored.saturating_add(1);
+                    format!("ok synthetic-modifiers {}\n", input_result_label(result))
+                }
+            }
+            Some("synthetic-pointer-move") => {
+                let x = parts.next().and_then(|value| value.parse::<i32>().ok());
+                let y = parts.next().and_then(|value| value.parse::<i32>().ok());
+                let (Some(x), Some(y), None) = (x, y, parts.next()) else {
+                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    return "err usage: synthetic-pointer-move X Y\n".to_string();
+                };
+                match self.synthetic_pointer_move(x, y) {
+                    Ok(()) => {
+                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                        "ok synthetic-pointer-move applied\n".to_string()
+                    }
+                    Err(err) => {
+                        self.synthetic_input_rejected =
+                            self.synthetic_input_rejected.saturating_add(1);
+                        format!("err {err}\n")
+                    }
+                }
+            }
+            Some("synthetic-pointer-button") => {
+                let button = parts.next().and_then(|value| value.parse::<u32>().ok());
+                let pressed = match parts.next() {
+                    Some("pressed") => Some(true),
+                    Some("released") => Some(false),
+                    _ => None,
+                };
+                let (Some(button), Some(pressed), None) = (button, pressed, parts.next()) else {
+                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    return "err usage: synthetic-pointer-button BUTTON pressed|released\n"
+                        .to_string();
+                };
+                match self.synthetic_pointer_button(button, pressed) {
+                    Ok(InputResult::Applied) => {
+                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                        "ok synthetic-pointer-button applied\n".to_string()
+                    }
+                    Ok(result) => {
+                        self.synthetic_input_ignored =
+                            self.synthetic_input_ignored.saturating_add(1);
+                        format!(
+                            "ok synthetic-pointer-button {}\n",
+                            input_result_label(result)
+                        )
+                    }
+                    Err(err) => {
+                        self.synthetic_input_rejected =
+                            self.synthetic_input_rejected.saturating_add(1);
+                        format!("err {err}\n")
+                    }
+                }
+            }
+            Some("synthetic-pointer-axis") => {
+                let axis = parts.next().and_then(|value| value.parse::<u32>().ok());
+                let value = parts.next().and_then(|value| value.parse::<f64>().ok());
+                let (Some(axis), Some(value), None) = (axis, value, parts.next()) else {
+                    self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
+                    return "err usage: synthetic-pointer-axis AXIS VALUE\n".to_string();
+                };
+                match self.synthetic_pointer_axis(axis, value) {
+                    Ok(InputResult::Applied) => {
+                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
+                        "ok synthetic-pointer-axis applied\n".to_string()
+                    }
+                    Ok(result) => {
+                        self.synthetic_input_ignored =
+                            self.synthetic_input_ignored.saturating_add(1);
+                        format!("ok synthetic-pointer-axis {}\n", input_result_label(result))
+                    }
+                    Err(err) => {
+                        self.synthetic_input_rejected =
+                            self.synthetic_input_rejected.saturating_add(1);
+                        format!("err {err}\n")
+                    }
                 }
             }
             Some("release-fault") => match &self.worker.current_fault_marker {
@@ -2582,6 +2764,16 @@ fn build_sealed_snapshot(
     )
     .map_err(|_| "snapshot seal failed")?;
     Ok(file)
+}
+
+fn input_result_label(result: InputResult) -> &'static str {
+    match result {
+        InputResult::Applied => "applied",
+        InputResult::NoFocus => "no-focus",
+        InputResult::Duplicate => "duplicate",
+        InputResult::Limit => "limit",
+        InputResult::Ignored => "ignored",
+    }
 }
 
 /// Parse a control-socket output-fault specification. Test-only hook used to
@@ -2698,6 +2890,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
     let compositor_state = CompositorState::new::<SessionState>(&dh);
     let shm_state = ShmState::new::<SessionState>(&dh, []);
     let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(1, ());
+    wayland::create_seat_global(&dh);
     let output_manager_state = OutputManagerState::new();
 
     let output = Output::new(
@@ -2751,6 +2944,13 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         surface_keys: std::collections::HashMap::new(),
         generations: BTreeMap::new(),
         xdg_records: std::collections::HashMap::new(),
+        input: InputState::new(),
+        keyboards: Vec::new(),
+        pointers: Vec::new(),
+        seat_objects: 0,
+        synthetic_input_events: 0,
+        synthetic_input_ignored: 0,
+        synthetic_input_rejected: 0,
         callbacks: BTreeMap::new(),
         clients: Arc::new(ClientRegistry::new()),
         next_surface_id: 1,
@@ -3085,6 +3285,13 @@ mod tests {
             surface_keys: std::collections::HashMap::new(),
             generations: BTreeMap::new(),
             xdg_records: std::collections::HashMap::new(),
+            input: InputState::new(),
+            keyboards: Vec::new(),
+            pointers: Vec::new(),
+            seat_objects: 0,
+            synthetic_input_events: 0,
+            synthetic_input_ignored: 0,
+            synthetic_input_rejected: 0,
             callbacks: BTreeMap::new(),
             clients: Arc::new(ClientRegistry::new()),
             next_surface_id: 1,

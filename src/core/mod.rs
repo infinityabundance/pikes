@@ -5,6 +5,8 @@
 //! produces a bounded set of effects; the session authority executes them.
 #![deny(unsafe_code)]
 
+pub mod input;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Fixed headless lab output geometry.

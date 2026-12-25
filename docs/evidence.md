@@ -1811,3 +1811,110 @@ storage are now implemented).
    software-GL and guest-synthetic non-claims explicit.
 4. Implement the bounded structured diagnostic journal and M1 seat/input /
    broader xdg-shell semantics with executable courts.
+
+## Record: M1 headless synthetic seat/input court (working tree after `a4955dc`)
+
+- **Code state:** working tree on branch `main` at `a4955dc` adding
+  authority-owned `wl_seat` v5 keyboard/pointer (`src/session/wayland.rs`),
+  pure deterministic input state (`src/core/input.rs`), private control-socket
+  synthetic injection (`src/session/mod.rs`), shared client fixture seat event
+  tracking (`tests/common/mod.rs`) and executable court (`tests/input.rs`).
+- **Committed scope / status:** headless synthetic input only; no physical
+  devices, `/dev/input`, evdev, libinput, udev, logind, seatd/libseat, touch,
+  grabs, cursor rendering, lock state, nested/physical presentation or shell
+  compatibility claim. `authority_boundary` remained PASS (no forbidden
+  renderer/DRM/EGL/GBM/libseat tokens introduced in production modules).
+- **Commands and results (fresh artifacts under `lab/artifacts/`):**
+  - `./lab/run doctor` **PASS** (`doctor-1798210072`): 4 GiB/0 swap/2 CPU/256
+    PID limits verified, pinned image `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-drm`
+    id matches lock, rustc 1.100.1, Omarchy lock, no Python package, network
+    isolation and host-env checks PASS.
+  - `./lab/run build` **PASS** exit 0 (`build-1798210074`).
+  - `./lab/run fmt-fix` **PASS** (`fmt-fix-1798210180`); `./lab/run fmt`
+    **PASS** (`fmt-1798210258`).
+  - `./lab/run clippy` **PASS** (`clippy-1798210180`, `--all-targets -D warnings`).
+  - `./lab/run test` **PASS 89 passed + 1 ignored** (`test-1798210183`): lib
+    unit tests **40** (4 new in `core::input::tests`), `authority_boundary`
+    **7/7**, `bench` **8/8**, `faults` **1/1**, `hostile` **8/8**, new
+    `input` **4/4**, `integration` **21/21**; `faults_extended` remains the
+    expected **1 ignored** target (invoke via `./lab/run faults-extended`).
+  - `./lab/run faults` **PASS 101/101 copy + 101/101 arena**
+    (`faults-1798210221`); trend copy `fd_min=12 fd_max=12 RSS 5340 KiB`,
+    arena `fd_min=12 fd_max=12 RSS 5484->5488 KiB`; both transports printed
+    `faults: PASS transport=... recoveries=101`. Seed `0x50696b6573210001`.
+  - `./lab/run seam` **PASS** (`seam-1798210225`): accelerated-seam clippy,
+    1 probe unit test and `authority_boundary` 7/7.
+  - `./lab/run gl-seam` **PASS** (`gl-seam-1798210231`): accelerated-gl
+    clippy, `gles_worker` 1/1, `egl_probe` 1/1, `authority_boundary` 7/7,
+    release `accelerated_gl` **5/5** (software-GL llvmpipe contract
+    experiment only; no hardware claim).
+  - `./lab/run shell -- sh -c 'cargo test --locked --offline --test
+    authority_boundary'` **PASS 7/7** (`shell-1798210258`).
+- **Keymap validation (lab, read-only source extraction):** extracted
+  `MINIMAL_KEYMAP_TEXT` from `/pikes/src/session/wayland.rs` inside the
+  execution container and ran `xkbcli compile-keymap --keymap /tmp/pikes.xkb`;
+  **rc=0**, compiled output 1,339 B (`shell-1798210178`). This proves the
+  static text is accepted by the pinned `xkbcli`/libxkbcommon; it does not
+  provide a full layout database or layout semantics beyond the defined
+  subset.
+- **Protocol/focus implementation facts:** `wl_seat` global v5 with
+  `name=pikes-seat0`, capabilities pointer(1)|keyboard(2) only (no touch);
+  `get_touch` rejected with `missing_capability`; keymap `XKB_V1` NUL-terminated
+  sealed memfd (size includes NUL); `repeat_info` rate 25 delay 600 ms;
+  keyboard `enter` carries authority keys-down u32 bytes and is followed by
+  `modifiers`; `wl_pointer` v5 `enter`/`leave`/`motion`/`button`/`axis`/`frame`;
+  serials authority-generated nonzero increasing. Keyboard focus = most
+  recently mapped xdg_toplevel (first accepted buffer commit with role),
+  repeated commits do not steal focus, removal falls back to next most recent;
+  pointer focus = output-space hit-test of mapped toplevels in software
+  stacking order (higher `SurfaceKey` top), initial pointer `(-1,-1)`.
+- **Synthetic injection mechanism/gating:** private `ctl.sock` commands
+  `synthetic-key KEYCODE pressed|released`, `synthetic-modifiers D L L G`,
+  `synthetic-pointer-move X Y`, `synthetic-pointer-button BUTTON
+  pressed|released`, `synthetic-pointer-axis AXIS VALUE`; same lab test-hook
+  convention as `arm-output-fault` (not a public protocol/CLI API, no host
+  devices or `/dev/input`, no device/seat manager). Bounds: keycode ≤ 0x3ff,
+  button ≤ 0xffff, coords ±4096, finite axis |v| ≤ 4096, ≤32 keys and ≤16
+  buttons down, ≤16 keyboard and ≤16 pointer objects per connection, ≤16
+  mapped input toplevels. Responses report applied/no-focus/duplicate/limit/
+  ignored/err; status exposes focus, pointer, modifiers, counts and synthetic
+  counters.
+- **New tests:** `src/core/input.rs` 4 pure tests (focus mapping/fallback;
+  topmost/bounded/geometry-aware pointer hit-test; bounded key/button/modifier
+  transitions; nonzero increasing serials). `tests/input.rs` 4 real Wayland
+  client tests: (1) seat capabilities/name/keymap/repeat_info, keyboard
+  enter+modifiers+key+modifiers serials, duplicate/invalid injection, pointer
+  enter/motion/button/axis/frame/leave-outside, second-client focus
+  leave-before-enter and fallback on toplevel destruction; (2) client
+  disconnect removes focus and seat objects while another client remains and a
+  fresh connection works; (3) `before_ready_pause` held worker replacement:
+  authority accepts no replacement connection, focus/pointer/seat state survive,
+  synthetic input during recovery and after recovery reaches the original
+  connection, restored output is frame A after uncommitted SHM overwrite, frame
+  B commits legally afterwards; (4) `recv_pause` worker stall and SIGKILL:
+  timed control-socket synthetic injection under a 2 s bound completes while
+  the worker is stalled and during kill/recovery, reaches the original client,
+  and frame B restores with callback/release legal.
+- **What this record proves:** in the bounded headless software lab, the
+  authority owns and preserves synthetic seat/keyboard/pointer focus, serials
+  and state across worker replacement and worker stall/kill; a real
+  `wayland-client` connection receives correctly ordered protocol events from
+  synthetic injection; the static keymap text is accepted by pinned xkbcli;
+  client disconnect cleanup, bounded injection and the existing recovery/bounds
+  suites remain green.
+- **What this record does not prove:** no physical input, no input device
+  hotplug, no evdev/libinput/udev/logind/seatd integration, no touch/tablet/
+  relative-pointer/grabs, no full XKB layout database or key-repeat timing, no
+  cursor rendering, no window-manager focus policy, no lock/session/login
+  integration, no nested/physical presentation or GPU/DRM path, no shell
+  compatibility. It is not an Omarchy shell or production session gate.
+- **NOT RUN in this batch:** `./lab/run faults-extended` (100,000-recovery
+  extended court; default suite keeps it ignored as before), `./lab/run
+  drm-court` and `./lab/run drm-smithay-seam` (DRM/guest courts unaffected by
+  authority seat/input changes; no GPU/guest run performed), `./lab/run
+  egl-caps` (not touched), standalone `./lab/run bench` (bench tests ran inside
+  `./lab/run test`; no new performance claim made), `./lab/run omarchy`
+  (unavailable/SKIP at M0 per existing record).
+
+- **Passing 101 seeded recoveries and 4 input-court tests is not proof of all
+  interleavings or physical input behavior.**
