@@ -355,11 +355,18 @@ independent writeback oracle, with kill boundaries idle/submit/after_flip/
 retiring/handoff and a second client disconnect during paused recovery; default
 `drm-session-court-1798216851`, seeded `drm-session-court-1798216866`, and four
 256-cycle stress runs (`1798216274`/`1798216419`/`1798216559`/`1798216703`)
-passed with exact frames. **These results are still
+passed with exact frames. D38 adds strict BeforeCommit/AfterCommit ownership
+classification (AfterCommit uncertainty fails/quarantines the epoch with no
+retry/reuse/fake retirement), exact `ENOENT` `GETFB2` retirement proof, a
+13-case deterministic `--fault-matrix` (default/seeded PASS, artifacts
+`drm-session-court-1798221318`/`-1798221337`), and tests-only scalar
+compositor-oracle cross-checks. **These results are still
 synthetic virtual-kernel only**: no `LibSeatSession`/logind seat, no VT switch,
 no physical scanout and no R2/R3; the guest worker is a raw-ioctl fixture with
 CPU dumb-buffer composition and a synthetic VKMS composer-fault limitation
-(mitigated by splitting scanout from writeback capture, D36). Remaining
+(mitigated by splitting scanout from writeback capture, D36; the D38 fault
+matrix does not solve that kernel limitation and only drains its injected
+writeback-fence case). Remaining
 C1/C2/C3 blockers are the production seat path
 (`LibSeatSession`/logind with pause/activate and VT), a Smithay-independent
 out-fence capture/report/validation wiring (Smithay 0.7.1 `DrmEvent` returns no
@@ -589,7 +596,9 @@ worked around on the live session.
   IPC → VKMS atomic scanout/writeback with captured CRTC+writeback out-fences
   → independent oracle, kill boundaries idle/submit/after_flip/retiring/handoff
   plus second-client disconnect, 16-cycle default/seeded and 4×256-cycle stress
-  runs, bounded journal/FD/RSS) inside QEMU TCG. Still absent:
+  runs, bounded journal/FD/RSS, and D38 strict Before/After-commit ownership,
+  exact `ENOENT` retirement proof plus 13-case deterministic fault matrix and
+  tests-only scalar compositor oracle) inside QEMU TCG. Still absent:
   `LibSeatSession`/logind private seat manager and VT pause/resume, production
   out-fence capture/report (Smithay `DrmEvent` has none; guest raw ioctls only),
   foreign/kernel DMA-BUF import through `GlesRenderer`, real
@@ -599,7 +608,8 @@ worked around on the live session.
   PRIME-import udmabuf/dma_heap; render-node GBM allocation `EACCES`; vgem
   absent; future timeline-point export `EINVAL`; the synthetic VKMS composer
   fault under a pending writeback job at client kill is documented and
-  mitigated only in the guest fixture. Procedure to unblock: §7 authorization
+  mitigated only in the guest fixture (D38 does not solve it); production
+  DRM worker is not promoted. Procedure to unblock: §7 authorization
   of a disposable VKMS-enabled VM and a production path that uses Smithay/seat.
 - **Hardware court status:** **BLOCKED / NOT RUN** — no authorized hardware
   environment, no physical output observation fixture, no approved reset/

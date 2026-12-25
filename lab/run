@@ -1017,7 +1017,7 @@ cmd_drm_court() {
         printf 'mode=%s\n' "$_mode"
         printf 'seed=%s\n' "$_seed"
         printf 'count=%s\n' "$_count"
-        printf 'max_seconds=%s\n' "$_max_seconds"
+        printf 'session_max_seconds=%s\n' "$_max_seconds"
         printf 'container_exit=%s\n' "$_status"
         printf 'qemu_exit=%s\n' "${_qemu_exit:-}"
         printf 'probe_result=%s\n' "${_result:-}"
@@ -1141,11 +1141,13 @@ cmd_drm_session_court() {
     _seed="${PIKES_GUEST_SESSION_SEED:-${PIKES_GUEST_COURT_SEED:-20261225}}"
     _count="${PIKES_GUEST_SESSION_COUNT:-16}"
     _max_seconds="${PIKES_GUEST_SESSION_MAX_SECONDS:-180}"
+    _fault_matrix=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --seed) [ $# -ge 2 ] || die "--seed requires a value"; _seed="$2"; shift 2 ;;
             --count) [ $# -ge 2 ] || die "--count requires a value"; _count="$2"; shift 2 ;;
             --max-seconds) [ $# -ge 2 ] || die "--max-seconds requires a value"; _max_seconds="$2"; shift 2 ;;
+            --fault-matrix) _fault_matrix=1; shift ;;
             *) die "unknown drm-session-court option: $1" ;;
         esac
     done
@@ -1165,8 +1167,13 @@ cmd_drm_session_court() {
     esac
     _out="$(artifact_dir drm-session-court)"
     _status=0
-    run_bounded "drm-session-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_DRM_COURT_TIMEOUT" "$_out" "drm" -- \
-        sh /pikes/lab/drm_session_court.sh --seed "$_seed" --count "$_count" --max-seconds "$_max_seconds" || _status=$?
+    if [ "$_fault_matrix" = "1" ]; then
+        run_bounded "drm-session-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_DRM_COURT_TIMEOUT" "$_out" "drm" -- \
+            sh /pikes/lab/drm_session_court.sh --seed "$_seed" --count "$_count" --max-seconds "$_max_seconds" --fault-matrix || _status=$?
+    else
+        run_bounded "drm-session-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_DRM_COURT_TIMEOUT" "$_out" "drm" -- \
+            sh /pikes/lab/drm_session_court.sh --seed "$_seed" --count "$_count" --max-seconds "$_max_seconds" || _status=$?
+    fi
     _receipt="$_out/receipt.txt"
     if [ -f "$_out/serial.log" ]; then
         grep -a '^PIKES-DRM' "$_out/serial.log" 2>/dev/null | tr -d '\r' > "$_receipt" || true
@@ -1207,6 +1214,7 @@ cmd_drm_session_court() {
         printf 'verdict=%s\n' "$_verdict"
         printf 'reason=%s\n' "$_reason"
         printf 'session_result=%s\n' "${_result:-}"
+        printf 'session_fault_matrix=%s\n' "$_fault_matrix"
         printf 'container_exit=%s\n' "$_status"
         printf 'qemu_exit=%s\n' "${_qemu_exit:-}"
         printf 'probe_exit=%s\n' "${_probe_exit:-}"
@@ -1225,7 +1233,7 @@ cmd_drm_session_court() {
     log "drm-session-court: guest kernel=$(guest_lock_get kernel_release) config_sha256=$(guest_lock_get kernel_config_sha256) binary_sha256=${_binary_sha:-?}"
     if [ -f "$_receipt" ]; then
         log "drm-session-court: receipt lines ($(wc -l < "$_receipt")):"
-        grep -aE '^PIKES-DRM-SESSION: (court_start|client_ready|authority_spawn|oracle_started|cycle_recovery|cycle=|summary|timings_tcg|metrics|disconnect_|result|coordinator_drm_fds)' "$_receipt" | head -n 320 || true
+        grep -aE '^PIKES-DRM-SESSION: (court_start|client_ready|authority_spawn|oracle_started|cycle_recovery|cycle=|summary|timings_tcg|metrics|disconnect_|fault_case|fault_matrix_summary|fault_matrix_timings_tcg|result|coordinator_drm_fds)' "$_receipt" | head -n 420 || true
         grep -aE '^PIKES-DRM-SESSION(-WORKER|-ORACLE)?: .*(FAIL|ERROR)' "$_receipt" | head -n 80 || true
     fi
     log "drm-session-court: artifacts: $_out"
@@ -1380,10 +1388,11 @@ commands:
   drm-court [--probe|--court|--mode both|probe|court] [--seed N] [--count N] [--max-seconds N]
               offline bounded QEMU TCG guest DRM/VKMS qualification and recovery court
   drm-smithay-seam  offline bounded QEMU TCG guest Smithay DRM stack seam experiment
-  drm-session-court [--seed N] [--count N] [--max-seconds N]
+  drm-session-court [--seed N] [--count N] [--max-seconds N] [--fault-matrix]
               offline bounded QEMU TCG guest integrated session court: real
               Wayland client -> persistent authority -> replaceable DRM worker ->
-              VKMS -> independent writeback oracle
+              VKMS -> independent writeback oracle; --fault-matrix runs the
+              deterministic worker fault-injection matrix
   omarchy     pinned Omarchy shell fixture court (unavailable at M0)
   shell -- .. run a command inside the bounded container (source read-only)
   clean [--image] [--target] [--cargo]   remove only pikes-lab resources

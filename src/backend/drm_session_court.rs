@@ -31,6 +31,7 @@ use super::drm_probe::{io_err, poll_fd};
 use crate::ctl;
 
 pub(crate) const PREFIX: &str = "PIKES-DRM-SESSION";
+const FAULT_ENV: &str = "PIKES_DRM_SESSION_FAULT";
 pub const DEFAULT_SEED: u64 = 20261225;
 pub const DEFAULT_COUNT: u32 = 16;
 pub const DEFAULT_MAX_SECONDS: u64 = 180;
@@ -56,6 +57,7 @@ pub struct CourtConfig {
     pub seed: u64,
     pub count: u32,
     pub max_seconds: u64,
+    pub fault_matrix: bool,
 }
 
 impl Default for CourtConfig {
@@ -64,6 +66,7 @@ impl Default for CourtConfig {
             seed: DEFAULT_SEED,
             count: DEFAULT_COUNT,
             max_seconds: DEFAULT_MAX_SECONDS,
+            fault_matrix: false,
         }
     }
 }
@@ -266,6 +269,13 @@ fn parse_staged_config(text: &str) -> Result<Option<CourtConfig>, String> {
                     .parse()
                     .map_err(|_| format!("invalid court max_seconds: {v}"))?
             }
+            "fault_matrix" => {
+                cfg.fault_matrix = match v.trim() {
+                    "1" | "true" | "yes" => true,
+                    "0" | "false" | "no" => false,
+                    other => return Err(format!("invalid court fault_matrix: {other}")),
+                }
+            }
             other => return Err(format!("unknown court-config key: {other}")),
         }
     }
@@ -334,6 +344,7 @@ fn parse_cli_args(args: &[String]) -> Result<CourtConfig, String> {
                     .parse()
                     .map_err(|_| "invalid --max-seconds".to_string())?;
             }
+            "--fault-matrix" => cfg.fault_matrix = true,
             other => return Err(format!("unknown drm-session-court argument: {other}")),
         }
         i += 1;
@@ -978,6 +989,29 @@ fn validate_evidence_batch(
                 };
                 states.insert(key, killed);
             }
+            "retry" => {
+                let epoch = kv_u64(rec, "epoch")?;
+                let seq = kv_u64(rec, "seq")?;
+                let phase = kv_str(rec, "phase")?;
+                if phase != "scanout" && phase != "capture" {
+                    return Err(format!("retry epoch={epoch} seq={seq} bad phase={phase}"));
+                }
+                if kv_str(rec, "class")? != "before_commit"
+                    || kv_str(rec, "reused_pending")? != "0"
+                    || kv_u64(rec, "before_commit_retries")? == 0
+                {
+                    return Err(format!(
+                        "retry epoch={epoch} seq={seq} violated before-commit ownership receipt"
+                    ));
+                }
+            }
+            "retry_exhausted" | "uncertain" | "retire_rejected" => {
+                return Err(format!(
+                    "worker reported fatal fault receipt kind={kind} epoch={} seq={} in a campaign expecting success",
+                    kv_u64(rec, "epoch")?,
+                    kv_u64(rec, "seq")?
+                ));
+            }
             other => return Err(format!("unknown worker evidence kind: {other}")),
         }
     }
@@ -1056,6 +1090,7 @@ struct Harness {
     oracle_socket: PathBuf,
     boundary_path: PathBuf,
     evidence_path: PathBuf,
+    fault_path: PathBuf,
     oracle: Option<ChildProc>,
     authority: Option<ChildProc>,
     client: Option<ClientProc>,
@@ -1099,12 +1134,14 @@ impl Harness {
         let oracle_socket = dir.join("oracle.sock");
         let boundary_path = dir.join("worker-boundary");
         let evidence_path = dir.join("worker-evidence.log");
+        let fault_path = dir.join("worker-fault.conf");
         Ok(Self {
             dir,
             wayland_socket,
             oracle_socket,
             boundary_path,
             evidence_path,
+            fault_path,
             oracle: None,
             authority: None,
             client: None,
@@ -1173,6 +1210,7 @@ impl Harness {
             ),
         );
 
+        let _ = fs::write(&self.fault_path, "");
         let mut auth_cmd = Command::new(&exe);
         auth_cmd
             .arg("session")
@@ -1191,6 +1229,7 @@ impl Harness {
             .env("PIKES_DRM_SESSION_ORACLE_SOCK", &self.oracle_socket)
             .env("PIKES_DRM_SESSION_BOUNDARY", &self.boundary_path)
             .env("PIKES_DRM_SESSION_EVIDENCE", &self.evidence_path)
+            .env(FAULT_ENV, &self.fault_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -2521,6 +2560,756 @@ fn run_disconnect_phase(harness: &mut Harness, last_frame: u32) -> Result<(u32, 
 }
 
 // ---------------------------------------------------------------------------
+// Deterministic worker fault matrix (guest-test-only injection hooks)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum FaultExpect {
+    Retry {
+        phase: &'static str,
+        attempts: u64,
+        retries: usize,
+    },
+    Exhausted {
+        retries: usize,
+    },
+    AfterCommit {
+        phase: &'static str,
+    },
+    RetireGetfb2Error,
+    RetireStillPresent,
+}
+
+struct FaultCase {
+    name: &'static str,
+    spec: &'static str,
+    expect: FaultExpect,
+}
+
+const FAULT_CASES: &[FaultCase] = &[
+    FaultCase {
+        name: "before_commit_retry_scanout",
+        spec: "kind=before_commit_error frame_seq=2 attempts=1 phase=scanout",
+        expect: FaultExpect::Retry {
+            phase: "scanout",
+            attempts: 2,
+            retries: 1,
+        },
+    },
+    FaultCase {
+        name: "before_commit_retry_capture",
+        spec: "kind=before_commit_error frame_seq=2 attempts=1 phase=capture",
+        expect: FaultExpect::Retry {
+            phase: "capture",
+            attempts: 2,
+            retries: 1,
+        },
+    },
+    FaultCase {
+        name: "before_commit_exhausted",
+        spec: "kind=before_commit_error frame_seq=2 attempts=3 phase=scanout",
+        expect: FaultExpect::Exhausted { retries: 3 },
+    },
+    FaultCase {
+        name: "missing_crtc_fence",
+        spec: "kind=missing_crtc_fence frame_seq=2 phase=scanout",
+        expect: FaultExpect::AfterCommit { phase: "scanout" },
+    },
+    FaultCase {
+        name: "missing_wb_fence",
+        spec: "kind=missing_wb_fence frame_seq=2 phase=capture",
+        expect: FaultExpect::AfterCommit { phase: "capture" },
+    },
+    FaultCase {
+        name: "delayed_flip",
+        spec: "kind=delayed_flip frame_seq=2 phase=scanout",
+        expect: FaultExpect::AfterCommit { phase: "scanout" },
+    },
+    FaultCase {
+        name: "delayed_vblank",
+        spec: "kind=delayed_vblank frame_seq=2 phase=scanout",
+        expect: FaultExpect::AfterCommit { phase: "scanout" },
+    },
+    FaultCase {
+        name: "fence_not_signaled",
+        spec: "kind=fence_not_signaled frame_seq=2 phase=scanout",
+        expect: FaultExpect::AfterCommit { phase: "scanout" },
+    },
+    FaultCase {
+        name: "fence_wait_error",
+        spec: "kind=fence_wait_error frame_seq=2 phase=scanout",
+        expect: FaultExpect::AfterCommit { phase: "scanout" },
+    },
+    FaultCase {
+        name: "vblank_ioctl_error",
+        spec: "kind=vblank_ioctl_error frame_seq=2 phase=scanout",
+        expect: FaultExpect::AfterCommit { phase: "scanout" },
+    },
+    FaultCase {
+        name: "crtc_seq_error",
+        spec: "kind=crtc_seq_error frame_seq=2 phase=scanout",
+        expect: FaultExpect::AfterCommit { phase: "scanout" },
+    },
+    FaultCase {
+        name: "retire_getfb2_error",
+        spec: "kind=retire_getfb2_error frame_seq=2",
+        expect: FaultExpect::RetireGetfb2Error,
+    },
+    FaultCase {
+        name: "retire_still_present",
+        spec: "kind=retire_still_present frame_seq=2",
+        expect: FaultExpect::RetireStillPresent,
+    },
+];
+
+fn read_evidence_records(path: &Path) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read worker evidence: {}", io_err(&e))),
+    };
+    Ok(text.lines().map(parse_evidence_line).collect())
+}
+
+fn filter_evidence<'a>(
+    recs: &'a [BTreeMap<String, String>],
+    epoch: u64,
+    kind: &str,
+    frame_seq: Option<u64>,
+) -> Vec<&'a BTreeMap<String, String>> {
+    recs.iter()
+        .filter(|rec| {
+            rec.get("kind").map(|s| s.as_str()) == Some(kind)
+                && rec.get("epoch").and_then(|v| v.parse::<u64>().ok()) == Some(epoch)
+                && match frame_seq {
+                    Some(seq) => {
+                        rec.get("frame_seq").and_then(|v| v.parse::<u64>().ok()) == Some(seq)
+                    }
+                    None => true,
+                }
+        })
+        .collect()
+}
+
+fn wait_evidence_records(
+    path: &Path,
+    timeout: Duration,
+    predicate: impl Fn(&[BTreeMap<String, String>]) -> bool,
+) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let recs = read_evidence_records(path)?;
+        if predicate(&recs) {
+            return Ok(recs);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timeout waiting for fault-matrix evidence ({} records)",
+                recs.len()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn require_fault_field(
+    rec: &BTreeMap<String, String>,
+    key: &str,
+    want: &str,
+    case: &str,
+) -> Result<(), String> {
+    let got = kv_str(rec, key)?;
+    if got != want {
+        return Err(format!("fault case {case}: field {key}={got} want={want}"));
+    }
+    Ok(())
+}
+
+fn require_hit(rec: &BTreeMap<String, String>, case: &str) -> Result<(), String> {
+    if kv_str(rec, "hit")? == "none" || kv_u64(rec, "hits")? == 0 {
+        return Err(format!(
+            "fault case {case}: injection hit counter was not recorded (>0 required)"
+        ));
+    }
+    Ok(())
+}
+
+fn run_fault_matrix(harness: &mut Harness, cfg: CourtConfig) -> Result<(), String> {
+    let matrix_start = Instant::now();
+    let surface = harness.client_surface;
+    let client_pid = harness.client_pid;
+
+    let mut last_frame = ((cfg.seed & 0xffff) as u32).wrapping_add(0x4000);
+    {
+        let client = harness
+            .client
+            .as_mut()
+            .ok_or_else(|| "missing main client".to_string())?;
+        client_commit_normal(client, last_frame, surface, client_pid, true)?;
+    }
+    let st_warm = ctl_status(&harness.dir)?;
+    harness.check_authority_identity(&st_warm, false)?;
+    let focus = st_warm.get("keyboard_focus").cloned().unwrap_or_default();
+    if focus.is_empty() || focus == "-" {
+        return Err("fault matrix: keyboard focus not established".to_string());
+    }
+    harness.focus_key = Some(focus);
+    oracle_verify(harness, last_frame)?;
+    harness.capture_warmup();
+    let base_stale = kv_u64(&st_warm, "stale_rejected")?;
+    let base_dups = kv_u64(&st_warm, "duplicates_ignored")?;
+
+    let mut executed = 0u32;
+    let mut retry_receipts = 0u64;
+    let mut uncertain_receipts = 0u64;
+    let mut exhausted_receipts = 0u64;
+    let mut retire_rejected_receipts = 0u64;
+    let mut fatal_epochs = 0u64;
+    let mut replacement_epochs = 0u64;
+    let mut per_case_times: Vec<(&'static str, u64)> = Vec::new();
+
+    for (idx, case) in FAULT_CASES.iter().enumerate() {
+        let case_start = Instant::now();
+        if matrix_start.elapsed() > Duration::from_secs(cfg.max_seconds) {
+            return Err(format!(
+                "fault matrix duration cap reached after {idx} cases: elapsed={}s max_seconds={}",
+                matrix_start.elapsed().as_secs(),
+                cfg.max_seconds
+            ));
+        }
+        let st = wait_status(
+            &harness.dir,
+            |s| {
+                s.get("phase").map(|v| v == "running").unwrap_or(false)
+                    && s.get("in_flight").map(|v| v == "0").unwrap_or(false)
+                    && s.get("pending_callbacks")
+                        .map(|v| v == "0")
+                        .unwrap_or(false)
+                    && s.get("restoring").map(|v| v == "0").unwrap_or(false)
+            },
+            Duration::from_secs(15),
+            &format!("fault case {} start idle", case.name),
+        )?;
+        let old_epoch = kv_u64(&st, "epoch")?;
+        let old_pid = kv_u32(&st, "worker_pid")?;
+        harness.check_authority_invariants(&st, old_epoch, true)?;
+        let fault_epoch = old_epoch + 1;
+        let spec = format!("epoch={fault_epoch} {}\n", case.spec);
+        fs::write(&harness.fault_path, spec.as_bytes())
+            .map_err(|e| format!("write fault spec {}: {e}", case.name))?;
+        kill_pid(old_pid)?;
+        let rec = wait_recovery(
+            harness,
+            old_epoch,
+            old_pid,
+            RecoveryMode::None,
+            Duration::from_secs(30),
+        )?;
+        if rec.epoch != fault_epoch {
+            return Err(format!(
+                "fault case {}: expected worker epoch {fault_epoch}, got {}",
+                case.name, rec.epoch
+            ));
+        }
+        let fault_pid = rec.worker_pid;
+        oracle_verify(harness, last_frame)?;
+        let st_restored = ctl_status(&harness.dir)?;
+        harness.check_authority_invariants(&st_restored, fault_epoch, true)?;
+
+        let frame_t = last_frame.wrapping_add(1);
+        {
+            let client = harness
+                .client
+                .as_mut()
+                .ok_or_else(|| "missing main client".to_string())?;
+            client_commit_normal(client, frame_t, surface, client_pid, true)?;
+        }
+
+        let fatal = !matches!(case.expect, FaultExpect::Retry { .. });
+        let expected_epoch = if fatal { fault_epoch + 1 } else { fault_epoch };
+        let recs = wait_evidence_records(
+            &harness.evidence_path,
+            Duration::from_secs(10),
+            |recs| match case.expect {
+                FaultExpect::Retry { .. } => {
+                    !filter_evidence(recs, fault_epoch, "ack", Some(2)).is_empty()
+                }
+                FaultExpect::Exhausted { .. } => {
+                    !filter_evidence(recs, fault_epoch, "retry_exhausted", Some(2)).is_empty()
+                        && !filter_evidence(recs, expected_epoch, "ack", Some(1)).is_empty()
+                }
+                FaultExpect::AfterCommit { .. } => {
+                    !filter_evidence(recs, fault_epoch, "uncertain", Some(2)).is_empty()
+                        && !filter_evidence(recs, expected_epoch, "ack", Some(1)).is_empty()
+                }
+                FaultExpect::RetireGetfb2Error | FaultExpect::RetireStillPresent => {
+                    !filter_evidence(recs, fault_epoch, "retire_rejected", Some(2)).is_empty()
+                        && !filter_evidence(recs, expected_epoch, "ack", Some(1)).is_empty()
+                }
+            },
+        )?;
+
+        let st_after = wait_status(
+            &harness.dir,
+            |s| {
+                let pid = s
+                    .get("worker_pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let pid_ok = if fatal {
+                    pid != 0 && pid != fault_pid
+                } else {
+                    pid == fault_pid
+                };
+                s.get("phase").map(|v| v == "running").unwrap_or(false)
+                    && s.get("restoring").map(|v| v == "0").unwrap_or(false)
+                    && s.get("in_flight").map(|v| v == "0").unwrap_or(false)
+                    && s.get("pending_callbacks")
+                        .map(|v| v == "0")
+                        .unwrap_or(false)
+                    && s.get("epoch").and_then(|v| v.parse::<u64>().ok()) == Some(expected_epoch)
+                    && pid_ok
+            },
+            Duration::from_secs(20),
+            &format!("fault case {} settled state", case.name),
+        )?;
+        harness.check_authority_invariants(&st_after, expected_epoch, true)?;
+        let after_pid = kv_u32(&st_after, "worker_pid")?;
+        if fatal {
+            if after_pid == fault_pid {
+                return Err(format!(
+                    "fault case {}: worker epoch was not replaced after fatal fault",
+                    case.name
+                ));
+            }
+            replacement_epochs += 1;
+        } else if after_pid != fault_pid {
+            return Err(format!(
+                "fault case {}: soft retry unexpectedly replaced worker",
+                case.name
+            ));
+        }
+        oracle_verify(harness, frame_t)?;
+
+        if filter_evidence(&recs, fault_epoch, "start", None).len() != 1 {
+            return Err(format!(
+                "fault case {}: faulted epoch missing single start receipt",
+                case.name
+            ));
+        }
+        if filter_evidence(&recs, fault_epoch, "prep", Some(1)).len() != 1 {
+            return Err(format!(
+                "fault case {}: replacement epoch did not restore the pre-fault frame",
+                case.name
+            ));
+        }
+        let case_ms = case_start.elapsed().as_millis() as u64;
+        match case.expect {
+            FaultExpect::Retry {
+                phase,
+                attempts,
+                retries,
+            } => {
+                let prep = filter_evidence(&recs, fault_epoch, "prep", Some(2));
+                if prep.len() != 1 {
+                    return Err(format!(
+                        "fault case {}: expected one prep for retried frame",
+                        case.name
+                    ));
+                }
+                let got_attempts = kv_u64(prep[0], "attempts")?;
+                if got_attempts != attempts {
+                    return Err(format!(
+                        "fault case {}: prep attempts={got_attempts} want={attempts}",
+                        case.name
+                    ));
+                }
+                let retry = filter_evidence(&recs, fault_epoch, "retry", Some(2));
+                if retry.len() != retries {
+                    return Err(format!(
+                        "fault case {}: retry receipts={} want={retries}",
+                        case.name,
+                        retry.len()
+                    ));
+                }
+                for r in &retry {
+                    require_fault_field(r, "class", "before_commit", case.name)?;
+                    require_fault_field(r, "phase", phase, case.name)?;
+                    require_fault_field(r, "reused_pending", "0", case.name)?;
+                    if kv_u64(r, "before_commit_retries")? == 0 {
+                        return Err(format!(
+                            "fault case {}: retry receipt lacks before_commit_retries",
+                            case.name
+                        ));
+                    }
+                    require_hit(r, case.name)?;
+                }
+                if filter_evidence(&recs, fault_epoch, "retire", Some(2)).len() != 1
+                    || filter_evidence(&recs, fault_epoch, "ack", Some(2)).len() != 1
+                {
+                    return Err(format!(
+                        "fault case {}: retried frame missing retire/ack evidence",
+                        case.name
+                    ));
+                }
+                for kind in ["uncertain", "retry_exhausted", "retire_rejected"] {
+                    if !filter_evidence(&recs, fault_epoch, kind, Some(2)).is_empty() {
+                        return Err(format!(
+                            "fault case {}: unexpected {kind} receipt for retried frame",
+                            case.name
+                        ));
+                    }
+                }
+                retry_receipts += retry.len() as u64;
+                emit(
+                    "fault_case",
+                    &format!(
+                        "case={} idx={idx} outcome=soft_retry phase={phase} attempts={got_attempts} retry_receipts={} before_commit_bounded=yes reused_pending=0 no_fake_evidence=yes oracle=exact epoch={fault_epoch} worker_replaced=no case_ms={case_ms}",
+                        case.name,
+                        retry.len()
+                    ),
+                );
+            }
+            FaultExpect::Exhausted { retries } => {
+                let retry = filter_evidence(&recs, fault_epoch, "retry", Some(2));
+                if retry.len() != retries {
+                    return Err(format!(
+                        "fault case {}: retry receipts={} want={retries}",
+                        case.name,
+                        retry.len()
+                    ));
+                }
+                for r in &retry {
+                    require_fault_field(r, "class", "before_commit", case.name)?;
+                    require_fault_field(r, "reused_pending", "0", case.name)?;
+                    if kv_u64(r, "before_commit_retries")? == 0 {
+                        return Err(format!(
+                            "fault case {}: retry receipt lacks before_commit_retries",
+                            case.name
+                        ));
+                    }
+                }
+                if kv_u64(retry.last().unwrap(), "before_commit_retries")? != retries as u64 {
+                    return Err(format!(
+                        "fault case {}: bounded retry count mismatch",
+                        case.name
+                    ));
+                }
+                let ex = filter_evidence(&recs, fault_epoch, "retry_exhausted", Some(2));
+                if ex.len() != 1 {
+                    return Err(format!(
+                        "fault case {}: expected one retry_exhausted receipt",
+                        case.name
+                    ));
+                }
+                require_fault_field(ex[0], "reused_pending", "0", case.name)?;
+                require_fault_field(ex[0], "retire_evidence", "none", case.name)?;
+                require_fault_field(ex[0], "fatal_epoch", "yes", case.name)?;
+                require_hit(ex[0], case.name)?;
+                for kind in ["prep", "retire", "ack"] {
+                    if !filter_evidence(&recs, fault_epoch, kind, Some(2)).is_empty() {
+                        return Err(format!(
+                            "fault case {}: fake {kind} evidence after exhausted before-commit failure",
+                            case.name
+                        ));
+                    }
+                }
+                if !filter_evidence(&recs, fault_epoch, "uncertain", Some(2)).is_empty() {
+                    return Err(format!(
+                        "fault case {}: before-commit exhaustion misclassified as after-commit",
+                        case.name
+                    ));
+                }
+                retry_receipts += retry.len() as u64;
+                exhausted_receipts += 1;
+                fatal_epochs += 1;
+                emit(
+                    "fault_case",
+                    &format!(
+                        "case={} idx={idx} outcome=before_commit_exhausted retry_receipts={} attempts={retries} fatal_epoch=yes reused_pending=0 no_fake_evidence=yes oracle=exact epoch={fault_epoch} replacement_epoch={expected_epoch} case_ms={case_ms}",
+                        case.name,
+                        retry.len()
+                    ),
+                );
+            }
+            FaultExpect::AfterCommit { phase } => {
+                let unc = filter_evidence(&recs, fault_epoch, "uncertain", Some(2));
+                if unc.len() != 1 {
+                    return Err(format!(
+                        "fault case {}: expected one after-commit uncertain receipt",
+                        case.name
+                    ));
+                }
+                let u = unc[0];
+                require_fault_field(u, "class", "after_commit", case.name)?;
+                require_fault_field(u, "phase", phase, case.name)?;
+                require_fault_field(u, "reused_pending", "0", case.name)?;
+                require_fault_field(u, "retire_evidence", "none", case.name)?;
+                require_fault_field(u, "fatal_epoch", "yes", case.name)?;
+                if kv_u64(u, "after_commit_uncertain")? != 1 {
+                    return Err(format!(
+                        "fault case {}: after_commit_uncertain counter not 1",
+                        case.name
+                    ));
+                }
+                let fb = kv_u32(u, "fb")?;
+                if fb == 0 || kv_u32(u, "quarantined_fb")? != fb {
+                    return Err(format!(
+                        "fault case {}: uncertain fb not recorded as quarantined",
+                        case.name
+                    ));
+                }
+                require_hit(u, case.name)?;
+                if !filter_evidence(&recs, fault_epoch, "retry", Some(2)).is_empty() {
+                    return Err(format!(
+                        "fault case {}: after-commit uncertainty was blindly retried",
+                        case.name
+                    ));
+                }
+                for kind in ["prep", "retire", "ack"] {
+                    if !filter_evidence(&recs, fault_epoch, kind, Some(2)).is_empty() {
+                        return Err(format!(
+                            "fault case {}: fake {kind} evidence after after-commit uncertainty",
+                            case.name
+                        ));
+                    }
+                }
+                uncertain_receipts += 1;
+                fatal_epochs += 1;
+                emit(
+                    "fault_case",
+                    &format!(
+                        "case={} idx={idx} outcome=after_commit_uncertain phase={phase} fb={fb} quarantined=yes reused_pending=0 no_retry=yes no_fake_evidence=yes oracle=exact epoch={fault_epoch} replacement_epoch={expected_epoch} case_ms={case_ms}",
+                        case.name
+                    ),
+                );
+            }
+            FaultExpect::RetireGetfb2Error | FaultExpect::RetireStillPresent => {
+                if filter_evidence(&recs, fault_epoch, "prep", Some(2)).len() != 1 {
+                    return Err(format!(
+                        "fault case {}: expected legitimate prep before retirement check",
+                        case.name
+                    ));
+                }
+                let rej = filter_evidence(&recs, fault_epoch, "retire_rejected", Some(2));
+                if rej.len() != 1 {
+                    return Err(format!(
+                        "fault case {}: expected one retire_rejected receipt",
+                        case.name
+                    ));
+                }
+                let r = rej[0];
+                require_fault_field(r, "verdict", "rejected", case.name)?;
+                require_fault_field(r, "evidence", "rejected", case.name)?;
+                require_fault_field(r, "fatal_epoch", "yes", case.name)?;
+                require_hit(r, case.name)?;
+                let (want_result, want_detail) = match case.expect {
+                    FaultExpect::RetireGetfb2Error => {
+                        (format!("err(errno={})", libc::EIO), "requires_ENOENT")
+                    }
+                    _ => ("present".to_string(), "still_present"),
+                };
+                if kv_str(r, "getfb2_result")? != want_result {
+                    return Err(format!(
+                        "fault case {}: getfb2_result={} want={want_result}",
+                        case.name,
+                        kv_str(r, "getfb2_result")?
+                    ));
+                }
+                if !kv_str(r, "detail")?.contains(want_detail) {
+                    return Err(format!(
+                        "fault case {}: retirement rejection detail missing {want_detail}",
+                        case.name
+                    ));
+                }
+                for kind in ["retire", "ack"] {
+                    if !filter_evidence(&recs, fault_epoch, kind, Some(2)).is_empty() {
+                        return Err(format!(
+                            "fault case {}: fake {kind} evidence after rejected retirement",
+                            case.name
+                        ));
+                    }
+                }
+                retire_rejected_receipts += 1;
+                fatal_epochs += 1;
+                emit(
+                    "fault_case",
+                    &format!(
+                        "case={} idx={idx} outcome=retire_rejected getfb2_result={} no_retirement_evidence=yes fatal_epoch=yes oracle=exact epoch={fault_epoch} replacement_epoch={expected_epoch} case_ms={case_ms}",
+                        case.name, want_result
+                    ),
+                );
+            }
+        }
+
+        // Clear the spec and prove the surviving/replacement epoch presents a
+        // distinct frame normally with exact oracle pixels and no further
+        // replacement.
+        fs::write(&harness.fault_path, b"")
+            .map_err(|e| format!("clear fault spec {}: {e}", case.name))?;
+        let frame_t2 = frame_t.wrapping_add(1);
+        {
+            let client = harness
+                .client
+                .as_mut()
+                .ok_or_else(|| "missing main client".to_string())?;
+            client_commit_normal(client, frame_t2, surface, client_pid, true)?;
+        }
+        let st_t2 = wait_status(
+            &harness.dir,
+            |s| {
+                let pid = s
+                    .get("worker_pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let pid_ok = if fatal {
+                    pid != 0 && pid != fault_pid
+                } else {
+                    pid == fault_pid
+                };
+                s.get("phase").map(|v| v == "running").unwrap_or(false)
+                    && s.get("restoring").map(|v| v == "0").unwrap_or(false)
+                    && s.get("in_flight").map(|v| v == "0").unwrap_or(false)
+                    && s.get("pending_callbacks")
+                        .map(|v| v == "0")
+                        .unwrap_or(false)
+                    && s.get("epoch").and_then(|v| v.parse::<u64>().ok()) == Some(expected_epoch)
+                    && pid_ok
+            },
+            Duration::from_secs(15),
+            &format!("fault case {} follow-up settled state", case.name),
+        )?;
+        harness.check_authority_invariants(&st_t2, expected_epoch, true)?;
+        let t2_pid = kv_u32(&st_t2, "worker_pid")?;
+        if fatal && t2_pid == fault_pid {
+            return Err(format!(
+                "fault case {}: replacement worker identity not established",
+                case.name
+            ));
+        }
+        if !fatal && t2_pid != fault_pid {
+            return Err(format!(
+                "fault case {}: worker replaced during soft recovery",
+                case.name
+            ));
+        }
+        oracle_verify(harness, frame_t2)?;
+        let t2_seq = if fatal { 2u64 } else { 3u64 };
+        let recs2 =
+            wait_evidence_records(&harness.evidence_path, Duration::from_secs(10), |recs| {
+                !filter_evidence(recs, expected_epoch, "ack", Some(t2_seq)).is_empty()
+            })?;
+        if filter_evidence(&recs2, expected_epoch, "prep", Some(t2_seq)).len() != 1 {
+            return Err(format!(
+                "fault case {}: follow-up frame missing prep evidence",
+                case.name
+            ));
+        }
+        let st_case_end = ctl_status(&harness.dir)?;
+        if kv_u64(&st_case_end, "stale_rejected")? != base_stale
+            || kv_u64(&st_case_end, "duplicates_ignored")? != base_dups
+        {
+            return Err(format!(
+                "fault case {}: stale/duplicate acceptance changed stale={} dup={} want={base_stale}/{base_dups}",
+                case.name,
+                kv_u64(&st_case_end, "stale_rejected")?,
+                kv_u64(&st_case_end, "duplicates_ignored")?
+            ));
+        }
+        last_frame = frame_t2;
+        executed += 1;
+        per_case_times.push((case.name, case_start.elapsed().as_millis() as u64));
+    }
+
+    let st_final = ctl_status(&harness.dir)?;
+    let final_epoch = kv_u64(&st_final, "epoch")?;
+    harness.check_authority_invariants(&st_final, final_epoch, true)?;
+    if kv_u64(&st_final, "stale_rejected")? != base_stale
+        || kv_u64(&st_final, "duplicates_ignored")? != base_dups
+    {
+        return Err("fault matrix: final stale/duplicate counters changed".to_string());
+    }
+    harness.sample_metrics();
+    harness.authority_fd_end = proc_fd_count(harness.authority_pid);
+    harness.authority_rss_end = proc_rss_kib(harness.authority_pid);
+    harness.authority_fd_max = harness.authority_fd_max.max(harness.authority_fd_end);
+    harness.authority_rss_max = harness.authority_rss_max.max(harness.authority_rss_end);
+    let fd_warm = harness
+        .authority_fd_warmup
+        .unwrap_or(harness.authority_fd_start);
+    let rss_warm = harness
+        .authority_rss_warmup
+        .unwrap_or(harness.authority_rss_start);
+    let fd_growth = harness.authority_fd_end.saturating_sub(fd_warm);
+    let rss_growth = harness.authority_rss_end as i64 - rss_warm as i64;
+    if fd_growth > MAX_AUTHORITY_FD_GROWTH {
+        return Err(format!(
+            "fault matrix authority post-warmup FD growth {fd_growth} exceeds bound {MAX_AUTHORITY_FD_GROWTH}"
+        ));
+    }
+    if rss_growth > MAX_AUTHORITY_RSS_GROWTH_KIB {
+        return Err(format!(
+            "fault matrix authority post-warmup RSS growth {rss_growth} KiB exceeds bound {MAX_AUTHORITY_RSS_GROWTH_KIB} KiB"
+        ));
+    }
+    let journal_resp = ctl_cmd(&harness.dir, "journal")?;
+    if !journal_resp.starts_with("ok\n") || !journal_resp.ends_with("end\n") {
+        return Err("fault matrix bounded journal response shape unexpected".to_string());
+    }
+    if journal_resp.len() > 32 * 1024 {
+        return Err(format!(
+            "fault matrix journal response {} bytes exceeds 32 KiB bound",
+            journal_resp.len()
+        ));
+    }
+    let journal_lines = journal_resp.lines().count();
+    let journal_has_failed = journal_resp.contains("kind=worker_failed");
+    let journal_has_restored = journal_resp.contains("kind=restoration_completed");
+    let total_ms = matrix_start.elapsed().as_millis() as u64;
+    emit(
+        "fault_matrix_summary",
+        &format!(
+            "seed={} count={} max_seconds={} cases={} executed={} before_commit_retries={retry_receipts} after_commit_uncertain={uncertain_receipts} before_commit_exhausted={exhausted_receipts} retire_rejected={retire_rejected_receipts} fatal_epochs={fatal_epochs} authority_replacements={replacement_epochs} quarantined_no_reuse={uncertain_receipts} reused_pending=0 fake_retirement_evidence=0 fake_prep_or_ack_after_failure=0 oracle=exact_full_frame_640x480_XRGB8888 stale_rejected={base_stale} duplicates_ignored={base_dups} journal_lines={journal_lines} journal_has_worker_failed={journal_has_failed} journal_has_restoration_completed={journal_has_restored} scope=guest-synthetic-virtual-kernel-vkms-writeback no-physical-gpu not-R2 not-R3",
+            cfg.seed, cfg.count, cfg.max_seconds, FAULT_CASES.len(), executed
+        ),
+    );
+    emit(
+        "fault_matrix_timings_tcg",
+        &format!(
+            "label=guest_qemu_tcg_not_native total_ms={total_ms} cases={executed} per_case_ms[{}]",
+            per_case_times
+                .iter()
+                .map(|(name, ms)| format!("{name}:{ms}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    );
+    emit(
+        "metrics",
+        &format!(
+            "authority_fd_start={} warmup={:?} end={} growth={} max={} rss_start_kib={} rss_warmup_kib={:?} rss_end_kib={} rss_growth_kib={} rss_max_kib={} worker_fd_max={} worker_rss_max_kib={} client_fd_max={} client_rss_max_kib={} oracle_fd_max={} oracle_rss_max_kib={} bounds=fd_growth<={MAX_AUTHORITY_FD_GROWTH},rss_growth_kib<={MAX_AUTHORITY_RSS_GROWTH_KIB}",
+            harness.authority_fd_start,
+            harness.authority_fd_warmup,
+            harness.authority_fd_end,
+            fd_growth,
+            harness.authority_fd_max,
+            harness.authority_rss_start,
+            harness.authority_rss_warmup,
+            harness.authority_rss_end,
+            rss_growth,
+            harness.authority_rss_max,
+            harness.worker_fd_max,
+            harness.worker_rss_max,
+            harness.client_fd_max,
+            harness.client_rss_max,
+            harness.oracle_fd_max,
+            harness.oracle_rss_max,
+        ),
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Top-level court run
 // ---------------------------------------------------------------------------
 
@@ -2552,6 +3341,12 @@ fn run_court_inner(cfg: CourtConfig) -> Result<(), String> {
         "coordinator_drm_fds",
         "none coordinator holds no DRM descriptor or master (workers own VKMS)",
     );
+
+    if cfg.fault_matrix {
+        run_fault_matrix(&mut harness, cfg)?;
+        harness.completed = true;
+        return Ok(());
+    }
 
     let mut timings_kill_restored = TimingStats::default();
     let mut timings_kill_b = TimingStats::default();
@@ -2811,13 +3606,23 @@ pub fn run_court(cfg: CourtConfig) -> Result<(), String> {
     );
     match run_court_inner(cfg) {
         Ok(()) => {
-            emit(
-                "result",
-                &format!(
-                    "PASS seed={} count={} scope=synthetic/guest-vkms/writeback-oracle-640x480 not-physical-GPU not-R2 not-R3",
-                    cfg.seed, cfg.count
-                ),
-            );
+            if cfg.fault_matrix {
+                emit(
+                    "result",
+                    &format!(
+                        "PASS seed={} count={} mode=fault-matrix scope=synthetic/guest-vkms/writeback-oracle-640x480 not-physical-GPU not-R2 not-R3",
+                        cfg.seed, cfg.count
+                    ),
+                );
+            } else {
+                emit(
+                    "result",
+                    &format!(
+                        "PASS seed={} count={} scope=synthetic/guest-vkms/writeback-oracle-640x480 not-physical-GPU not-R2 not-R3",
+                        cfg.seed, cfg.count
+                    ),
+                );
+            }
             Ok(())
         }
         Err(e) => {

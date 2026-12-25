@@ -1563,12 +1563,39 @@ advertised as a supported session or recovery mode.
      writeback connector (`CRTC_ID`, `WRITEBACK_FB_ID`,
      `WRITEBACK_OUT_FENCE_PTR`) and CRTC out-fence; waits `FLIP_COMPLETE`,
      `VBLANK`, signaled CRTC out-fence and signaled writeback out-fence.
-  Only after both phases does the worker write `kind=prep` evidence
+  **Attempt classification (D38):** a failed attempt is strictly classified
+  by ownership state. An error before or from the atomic commit ioctl (commit
+  rejected; nothing accepted) is `BeforeCommit`: it may retry within the
+  bounded budget (`MAX_PRESENT_ATTEMPTS=3`, 50 ms delay) and records
+  `kind=retry epoch=.. seq=.. frame_seq=.. attempt=N phase=scanout|capture
+  class=before_commit before_commit_retries=N reused_pending=0 hit=..`; when
+  all bounded attempts fail it records `kind=retry_exhausted ... attempts=3
+  before_commit_retries=3 reused_pending=0 retire_evidence=none
+  fatal_epoch=yes` and exits with no prep/retire/ack evidence. Every error
+  after a successful atomic ioctl (missing returned CRTC/writeback fence
+  descriptor, flip/vblank wait timeout or error, fence poll error or
+  unsignaled fence, `WAIT_VBLANK` error, `CRTC_GET_SEQUENCE` error or inactive
+  CRTC) is `AfterCommit`: submission may have been accepted and completion is
+  uncertain. It is fatal for the epoch and MUST NOT retry, MUST NOT reuse or
+  explicitly release the pending/quarantined framebuffer or the previous
+  framebuffer, and records `kind=uncertain ... class=after_commit
+  quarantined_fb=FB reused_pending=0 retire_evidence=none fatal_epoch=yes
+  after_commit_uncertain=1 hit=..` with no prep/retire/ack evidence for the
+  failed frame; the worker exits, `Drop` skips explicit RMFB/GEM_CLOSE, and
+  the kernel owns cleanup when the DRM fd closes (owner-death-no-reuse). The
+  authority supervisor replaces the epoch and restores the committed scene.
+  Only after both phases succeed does the worker write `kind=prep` evidence
   (`flip_event=FLIP_COMPLETE vblank=VBLANK out_fence=signaled
-  wb_fence=signaled gate=flip+vblank+out_fence attempts=1..=3`) and then retire
-  the previous source framebuffer (`RMFB`, verifies `GETFB2` → `ENOENT`, then
-  `DESTROY_DUMB`; `kind=retire ... retired_fb=.. getfb2_after_rmfb=ENOENT
-  gate=flip+vblank+out_fence gate_ok=yes live_fbs<=2 reused_pending=0`). No
+  wb_fence=signaled gate=flip+vblank+out_fence attempts=1..=3`) and retire
+  the previous source framebuffer: `RMFB`, then a `GETFB2` probe that must
+  return the **exact `ENOENT` errno** as proof of absence (a successful
+  `GETFB2` means still present; any other errno is a failed check and MUST NOT
+  be treated as retirement), then `DESTROY_DUMB`. A failed check writes
+  `kind=retire_rejected ... verdict=rejected getfb2_result=present|err(errno=N)
+  evidence=rejected fatal_epoch=yes` and fails the epoch with no retire/ack
+  evidence. Only after all three retirement steps succeed does the worker
+  write `kind=retire ... retired_fb=.. getfb2_after_rmfb=ENOENT
+  gate=flip+vblank+out_fence gate_ok=yes live_fbs<=2 reused_pending=0`. No
   framebuffer is released while a flip/out-fence may be pending; stale or
   duplicate completion evidence never retires or reuses resources. On worker
   kill the process owns its DRM fd; SIGKILL closes it and the kernel owns
@@ -1576,15 +1603,46 @@ advertised as a supported session or recovery mode.
   and never reuses previous-epoch storage. On a deadline the authority marks
   the old epoch retired and a new epoch re-acquires master and restores the
   authority's committed scene.
-- **Fence-retirement closure (D31 gap):** Smithay 0.7.1 `DrmEvent` exposes no
-  out-fence API (`docs/decisions.md` D31); the guest worker uses the direct
-  DRM ioctl path to capture atomic `OUT_FENCE_PTR` and
+- **Fence-retirement closure and bounded retries (D31/D38):** Smithay 0.7.1
+  `DrmEvent` exposes no out-fence API (`docs/decisions.md` D31); the guest
+  worker uses the direct DRM ioctl path to capture atomic `OUT_FENCE_PTR` and
   `WRITEBACK_OUT_FENCE_PTR` descriptors and gates retirement/reporting on both
-  fences being signaled. A bounded retry (max 3 attempts, 50 ms delay,
+  fences being signaled. Bounded retry (max 3 attempts, 50 ms delay,
   flip/vblank wait 2000 ms, fence wait 1200 ms, vblank `EINVAL` retry ≤500 ms)
-  re-issues the scanout+capture sequence after transient validation/fence
-  errors without releasing any framebuffer (`attempts` recorded in prep
-  evidence; `present_attempts_gt1` in the summary).
+  applies **only to `BeforeCommit`** errors and never releases any framebuffer
+  (`attempts` recorded in prep evidence; `present_attempts_gt1` in the
+  summary). `AfterCommit` uncertainty is never retried and never produces
+  retirement/ack receipts (see above).
+- **Deterministic guest fault matrix and tests-only scalar oracle (D38):**
+  `./lab/run drm-session-court --fault-matrix` (staged `fault_matrix=1`; the
+  default run leaves the spec file empty and keeps default receipts
+  unchanged) reads a bounded guest-only spec once per worker epoch from the
+  file named by `PIKES_DRM_SESSION_FAULT` (`epoch`, `frame_seq`, `phase`,
+  `attempts`, `kind`; feature-gated under `drm-session-court`, no production
+  effect, no host access). It deterministically exercises: before-commit
+  retry (scanout and capture), bounded before-commit exhaustion, missing CRTC
+  and writeback out-fence descriptors, delayed `FLIP_COMPLETE` and `VBLANK`
+  bounded-wait timeouts, unsignaled CRTC out-fence bounded timeout, fence poll
+  error, `WAIT_VBLANK` ioctl error, `CRTC_GET_SEQUENCE` error, unexpected
+  `GETFB2` `EIO` that must reject retirement, and simulated still-present
+  `GETFB2`. Each case records non-zero hit counts and asserts BeforeCommit
+  retries are safe/bounded, AfterCommit never retries/reuses/claims retirement
+  and records no fake prep/retire/ack, rejected retirement records no
+  retirement evidence, device/fence errors do not panic or corrupt authority
+  state, failed epochs are replaced by the real authority supervisor with
+  exact-oracle restored and follow-up frames, stale/duplicate counters are
+  unchanged, and FD/RSS stay bounded. The injected missing-writeback-fence
+  case performs a bounded drain of the accepted capture commit before epoch
+  exit so the separate documented VKMS composer limitation is not triggered;
+  it still classifies the missing descriptor as AfterCommit uncertainty and
+  does not claim that the VKMS kernel limitation is solved. In
+  `src/backend/software.rs`, `#[cfg(test)]` tests only add a simple per-pixel
+  scalar reference renderer (explicit channel/alpha handling and clipping; no
+  shared helpers with the optimized compositor, not compiled into production
+  binaries) and cross-check optimized full/damage compose, covered-skip,
+  XRGB alpha forcing, empty-damage skip-publish and geometry checks across
+  varied widths/strides/offsets/damage rects/layer orders/pixel patterns,
+  including chunk/offset/alpha cases that would catch a masked row-copy bug.
 - **Observed VKMS kernel limitation and mitigation:** killing a client while a
   VKMS writeback composer job is still pending can trigger a kernel fault in
   `vkms_composer_worker` and permanently wedge writeback out-fences for that
@@ -1607,7 +1665,9 @@ advertised as a supported session or recovery mode.
   page ownership, **not** an adversarial security boundary against a
   compromised worker.
 - **Kill boundaries and fault schedule:** deterministic seeded cycle stage
-  rotation `idle`, `submit`, `after_flip`, `retiring`, `handoff`:
+  rotation `idle`, `submit`, `after_flip`, `retiring`, `handoff` (default
+  campaign); the separate `--fault-matrix` mode executes the deterministic
+  worker fault cases above without changing default campaign behaviour:
   - `idle`: after verified frame A is observed in the oracle, kill the idle
     worker.
   - `submit`: arm boundary, client commits A, worker reaches the scanout-phase
@@ -1638,12 +1698,18 @@ advertised as a supported session or recovery mode.
   counters exact; worker evidence ordering/gates/retirement chain
   (`start`→`prep`→`retire`→`ack`, boundary stage/epoch/pid alignment,
   `baseline_fbs<=8` (observed 0), `live_fbs<=2`, `reused_pending=0`,
-  `attempts` in `1..=3`); bounded journal shape (≤32 KiB response,
+  `attempts` in `1..=3`); in fault-matrix mode, every case hit counter >0,
+  BeforeCommit retries bounded, AfterCommit `reused_pending=0`/
+  `retire_evidence=none`/`fatal_epoch=yes`, rejected retirement has no
+  retirement evidence, replacement/restored and follow-up frames exact at the
+  oracle, stale/duplicate counters unchanged, bounded FD/RSS; bounded journal
+  shape (≤32 KiB response,
   `worker_failed` + `restoration_completed` present); authority post-warmup
   FD growth ≤48 and RSS growth ≤131072 KiB; worker/client/oracle peak FD and
   RSS reported; serial ≤4 MiB; guest/container timeouts and teardown.
 - **Commands, flags, defaults and bounds:** `./lab/run drm-session-court
-  [--seed N] [--count N] [--max-seconds N]`; defaults from `lab/manifest.env`:
+  [--seed N] [--count N] [--max-seconds N] [--fault-matrix]`; defaults from
+  `lab/manifest.env`:
   seed `20261225`, count `16`, max-seconds `180`; bounds count `1..=256`,
   max-seconds `1..=300`; guest/timeout/container `300 s`/`360 s` (QEMU TCG
   wrapper `PIKES_DRM_COURT_TIMEOUT`), image/pins unchanged. Internal guest

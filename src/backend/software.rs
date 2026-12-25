@@ -844,4 +844,472 @@ mod tests {
         let out_idx = (W as usize + 1) * 4;
         assert_eq!(&composer.buffer[out_idx..out_idx + 4], &BACKGROUND);
     }
+
+    // -----------------------------------------------------------------------
+    // Independent scalar pixel oracle (tests only). Deliberately simple
+    // per-pixel loops with explicit channel/alpha handling and clipping. It
+    // shares no helpers with the optimized compositor above so a bug in
+    // `copy_xrgb_row_masked`, background chunk fill, occlusion skip or region
+    // clipping cannot be mirrored into the expected frame.
+    // -----------------------------------------------------------------------
+
+    const SCALAR_BG: [u8; 4] = [0x20, 0x18, 0x10, 0xFF];
+
+    fn scalar_pixel(layers: &[LayerPixels], x: i64, y: i64) -> [u8; 4] {
+        let mut dst = SCALAR_BG;
+        for layer in layers {
+            let lw = layer.meta.width as usize;
+            let lh = layer.meta.height as usize;
+            let Some(expected) = lw.checked_mul(lh).and_then(|p| p.checked_mul(4)) else {
+                continue;
+            };
+            if expected == 0 || layer.pixels.len() != expected {
+                continue;
+            }
+            let lx0 = layer.meta.x as i64;
+            let ly0 = layer.meta.y as i64;
+            let lx1 = lx0 + layer.meta.width as i64;
+            let ly1 = ly0 + layer.meta.height as i64;
+            if x < lx0 || x >= lx1 || y < ly0 || y >= ly1 {
+                continue;
+            }
+            let sx = (x - lx0) as usize;
+            let sy = (y - ly0) as usize;
+            let idx = (sy * lw + sx) * 4;
+            let s = [
+                layer.pixels[idx],
+                layer.pixels[idx + 1],
+                layer.pixels[idx + 2],
+                layer.pixels[idx + 3],
+            ];
+            match layer.meta.format {
+                PixelFormat::Xrgb8888 => {
+                    dst = [s[0], s[1], s[2], 0xFF];
+                }
+                PixelFormat::Argb8888 => {
+                    let a = s[3] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 {
+                        dst = [s[0], s[1], s[2], 0xFF];
+                    } else {
+                        let inv = 255 - a;
+                        for c in 0..3 {
+                            let blended = s[c] as u32 + ((dst[c] as u32 * inv + 127) / 255);
+                            dst[c] = if blended > 255 { 255 } else { blended as u8 };
+                        }
+                        dst[3] = 0xFF;
+                    }
+                }
+            }
+        }
+        dst
+    }
+
+    fn scalar_render(width: u32, height: u32, layers: &[LayerPixels]) -> Vec<u8> {
+        let mut out = vec![0u8; width as usize * height as usize * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let p = scalar_pixel(layers, x as i64, y as i64);
+                let i = ((y as usize) * (width as usize) + x as usize) * 4;
+                out[i..i + 4].copy_from_slice(&p);
+            }
+        }
+        out
+    }
+
+    fn scalar_damage(
+        prev: &mut [u8],
+        width: u32,
+        height: u32,
+        layers: &[LayerPixels],
+        damage: Rect,
+    ) {
+        let x0 = damage.x0.max(0);
+        let y0 = damage.y0.max(0);
+        let x1 = damage.x1.min(width as i64);
+        let y1 = damage.y1.min(height as i64);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = scalar_pixel(layers, x, y);
+                let i = ((y as usize) * (width as usize) + x as usize) * 4;
+                prev[i..i + 4].copy_from_slice(&p);
+            }
+        }
+    }
+
+    struct ScalarRng(u64);
+
+    impl ScalarRng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+
+        fn range(&mut self, lo: i32, hi: i32) -> i32 {
+            let span = (hi - lo) as u32;
+            lo + (self.next_u32() % span) as i32
+        }
+    }
+
+    fn random_layer(rng: &mut ScalarRng, id: u64, w: i32, h: i32) -> LayerPixels {
+        let lw = rng.next_u32() % 9 + 1;
+        let lh = rng.next_u32() % 7 + 1;
+        let format = if rng.next_u32() & 1 == 0 {
+            PixelFormat::Xrgb8888
+        } else {
+            PixelFormat::Argb8888
+        };
+        let m = meta_id(
+            id,
+            rng.range(-6, w + 4),
+            rng.range(-6, h + 4),
+            lw,
+            lh,
+            format,
+        );
+        let count = lw as usize * lh as usize;
+        let mut pixels = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            let alpha = match rng.next_u32() % 5 {
+                0 => 0,
+                1 => 255,
+                2 => 128,
+                3 => 1 + (rng.next_u32() % 253) as u8,
+                _ => (rng.next_u32() & 0xFF) as u8,
+            };
+            let x_byte = if format == PixelFormat::Xrgb8888 {
+                // Arbitrary non-0xFF source X bytes; output must force 0xFF.
+                ((i as u8).wrapping_mul(37)) ^ (rng.next_u32() as u8)
+            } else {
+                alpha
+            };
+            pixels.extend_from_slice(&[
+                (rng.next_u32() & 0xFF) as u8,
+                (rng.next_u32() & 0xFF) as u8,
+                (rng.next_u32() & 0xFF) as u8,
+                x_byte,
+            ]);
+        }
+        if rng.next_u32().is_multiple_of(11) {
+            pixels.truncate(pixels.len().saturating_sub(1));
+        }
+        LayerPixels { meta: m, pixels }
+    }
+
+    #[test]
+    fn scalar_oracle_cross_checks_full_and_damage_across_geometries() {
+        let geometries = [
+            (1u32, 1u32),
+            (2, 3),
+            (3, 2),
+            (5, 4),
+            (7, 5),
+            (9, 4),
+            (10, 8),
+            (13, 3),
+            (17, 6),
+            (4, 4),
+        ];
+        let mut rng = ScalarRng(0x9e37_79b9_7f4a_7c15);
+        for &(w, h) in &geometries {
+            for case in 0..6u64 {
+                let count = (rng.next_u32() % 5) as usize;
+                let mut layers = Vec::with_capacity(count);
+                for i in 0..count {
+                    layers.push(random_layer(
+                        &mut rng,
+                        i as u64 + 1 + case * 16,
+                        w as i32,
+                        h as i32,
+                    ));
+                }
+                let views: Vec<LayerView<'_>> = layers
+                    .iter()
+                    .map(|l| LayerView {
+                        meta: l.meta,
+                        pixels: &l.pixels,
+                    })
+                    .collect();
+                let expected = scalar_render(w, h, &layers);
+                assert_eq!(compose_views(w, h, &views), expected, "full {w}x{h}");
+                let mut into = vec![0xAAu8; expected.len()];
+                assert!(compose_views_into(&mut into, w, h, &views));
+                assert_eq!(into, expected, "into {w}x{h}");
+
+                let mut composer = FrameComposer::new();
+                assert!(composer.full(w, h, &views));
+                assert_eq!(composer.buffer, expected, "composer full {w}x{h}");
+                let damage = match case {
+                    0 => Rect::EMPTY,
+                    1 => Rect::from_xywh(-3, -2, w as i64 + 5, h as i64 + 4),
+                    _ => Rect::from_xywh(
+                        rng.range(-4, w as i32 + 2) as i64,
+                        rng.range(-4, h as i32 + 2) as i64,
+                        rng.range(0, w as i32 + 3) as i64,
+                        rng.range(0, h as i32 + 3) as i64,
+                    ),
+                };
+                let before = composer.buffer.clone();
+                assert!(composer.damage(w, h, &views, damage));
+                if damage.clip_to(w, h).is_empty() {
+                    assert_eq!(composer.buffer, before, "empty damage must skip publish");
+                }
+                let mut scalar = before.clone();
+                scalar_damage(&mut scalar, w, h, &layers, damage);
+                assert_eq!(composer.buffer, scalar, "damage {w}x{h} case {case}");
+                assert_eq!(composer.buffer, expected, "damage full parity {w}x{h}");
+                let mut fresh = FrameComposer::new();
+                assert!(fresh.damage(w, h, &views, damage));
+                assert_eq!(fresh.buffer, expected, "uninitialized damage falls back");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_oracle_cross_checks_incremental_updates_and_covered_skip() {
+        const W: u32 = 13;
+        const H: u32 = 9;
+        let mut rng = ScalarRng(0x1234_5678_9abc_def0);
+        let mut scene: Vec<LayerPixels> = Vec::new();
+        let mut composer = FrameComposer::new();
+        let mut scalar = Vec::new();
+        for step in 0..24 {
+            let id = 1 + (rng.next_u32() % 5) as u64;
+            let old_rect = scene
+                .iter()
+                .find(|l| l.meta.surface.surface == id)
+                .map(|l| layer_rect(&l.meta));
+            let new_rect = if rng.next_u32().is_multiple_of(3) {
+                scene.retain(|l| l.meta.surface.surface != id);
+                None
+            } else {
+                let layer = random_layer(&mut rng, id, W as i32, H as i32);
+                let rect = layer_rect(&layer.meta);
+                match scene.iter().position(|l| l.meta.surface.surface == id) {
+                    Some(pos) => scene[pos] = layer,
+                    None => scene.push(layer),
+                }
+                Some(rect)
+            };
+            scene.sort_by_key(|l| l.meta.surface.surface);
+            let views: Vec<LayerView<'_>> = scene
+                .iter()
+                .map(|l| LayerView {
+                    meta: l.meta,
+                    pixels: &l.pixels,
+                })
+                .collect();
+            let damage = old_rect
+                .unwrap_or(Rect::EMPTY)
+                .union(new_rect.unwrap_or(Rect::EMPTY))
+                .clip_to(W, H);
+            let expected = scalar_render(W, H, &scene);
+            if step == 0 {
+                assert!(composer.full(W, H, &views));
+                assert_eq!(composer.buffer, expected, "initial full");
+                scalar = expected.clone();
+            } else {
+                assert!(composer.damage(W, H, &views, damage));
+                scalar_damage(&mut scalar, W, H, &scene, damage);
+                assert_eq!(composer.buffer, scalar, "incremental damage step {step}");
+                assert_eq!(
+                    composer.buffer, expected,
+                    "incremental full parity step {step}"
+                );
+            }
+        }
+
+        // Covered-skip: an opaque XRGB layer with arbitrary alpha bytes covers
+        // the changed lower layer; the optimized path skips background fill and
+        // produces the same pixels as the scalar oracle.
+        const CW: u32 = 11;
+        const CH: u32 = 7;
+        let lower_m = meta_id(1, 2, 2, 6, 3, PixelFormat::Argb8888);
+        let mut lower_pixels = Vec::new();
+        for i in 0..(6 * 3) {
+            lower_pixels.extend_from_slice(&[
+                (i * 3) as u8,
+                (i * 5) as u8,
+                (i * 7) as u8,
+                (i * 13) as u8,
+            ]);
+        }
+        let cover_m = meta_id(2, 1, 1, 9, 5, PixelFormat::Xrgb8888);
+        let mut cover_pixels = Vec::new();
+        for i in 0..(9 * 5) {
+            cover_pixels.extend_from_slice(&[
+                (i * 11) as u8,
+                (i * 17) as u8,
+                (i * 23) as u8,
+                (i * 29) as u8,
+            ]);
+        }
+        let lower = LayerPixels {
+            meta: lower_m,
+            pixels: lower_pixels,
+        };
+        let cover = LayerPixels {
+            meta: cover_m,
+            pixels: cover_pixels,
+        };
+        let layers = [lower.clone(), cover.clone()];
+        let views: Vec<LayerView<'_>> = layers
+            .iter()
+            .map(|l| LayerView {
+                meta: l.meta,
+                pixels: &l.pixels,
+            })
+            .collect();
+        let expected = scalar_render(CW, CH, &layers);
+        let mut composer = FrameComposer::new();
+        assert!(composer.full(CW, CH, &views));
+        assert_eq!(composer.buffer, expected);
+        let mut lower2 = lower.clone();
+        for b in lower2.pixels.iter_mut() {
+            *b = b.wrapping_add(37);
+        }
+        let layers2 = [lower2.clone(), cover.clone()];
+        let views2: Vec<LayerView<'_>> = layers2
+            .iter()
+            .map(|l| LayerView {
+                meta: l.meta,
+                pixels: &l.pixels,
+            })
+            .collect();
+        let damage = layer_rect(&lower2.meta).clip_to(CW, CH);
+        assert!(covered_by_opaque_layer(&views2[1..], damage));
+        let before = composer.buffer.clone();
+        assert!(composer.damage(CW, CH, &views2, damage));
+        assert_eq!(composer.buffer, before, "covered update is pixel-identical");
+        let expected2 = scalar_render(CW, CH, &layers2);
+        assert_eq!(composer.buffer, expected2);
+        let rect = Rect::from_xywh(2, 2, 4, 2);
+        let mut direct = before.clone();
+        assert!(compose_damage_into(&mut direct, CW, CH, &views2, rect));
+        let mut scalar_direct = before.clone();
+        scalar_damage(&mut scalar_direct, CW, CH, &layers2, rect);
+        assert_eq!(direct, scalar_direct);
+    }
+
+    #[test]
+    fn scalar_oracle_catches_row_copy_chunks_offsets_and_xrgb_alpha() {
+        // Visible row bytes of 20 (16+4), source row start misaligned mod 16,
+        // output stride not a multiple of 16 and non-0xFF X source bytes.
+        for &(w, h) in &[(13u32, 3u32), (7, 5), (5, 4), (3, 2)] {
+            for &(lx, ly, lw, lh) in &[
+                (-1i32, 0i32, 6u32, 3u32),
+                (0, 0, 5, 2),
+                (1, -1, 7, 4),
+                (-2, -1, 4, 5),
+            ] {
+                let m = meta_id(1, lx, ly, lw, lh, PixelFormat::Xrgb8888);
+                let mut pixels = Vec::new();
+                for i in 0..(lw * lh) {
+                    pixels.extend_from_slice(&[
+                        (i * 7) as u8,
+                        (i * 11) as u8,
+                        (i * 13) as u8,
+                        (i as u8 % 4) * 0x40,
+                    ]);
+                }
+                let layer = LayerPixels { meta: m, pixels };
+                let layers = [layer];
+                let views: Vec<LayerView<'_>> = layers
+                    .iter()
+                    .map(|l| LayerView {
+                        meta: l.meta,
+                        pixels: &l.pixels,
+                    })
+                    .collect();
+                let expected = scalar_render(w, h, &layers);
+                assert_eq!(compose_views(w, h, &views), expected, "full {w}x{h}");
+                let mut out = vec![0u8; expected.len()];
+                assert!(compose_views_into(&mut out, w, h, &views));
+                assert_eq!(out, expected, "into {w}x{h}");
+                let mut composer = FrameComposer::new();
+                assert!(composer.full(w, h, &views));
+                assert_eq!(composer.buffer, expected, "composer {w}x{h}");
+                let damage = layer_rect(&layers[0].meta).clip_to(w, h);
+                let mut prev = vec![0x7Fu8; expected.len()];
+                assert!(compose_damage_into(&mut prev, w, h, &views, damage));
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = ((y * w + x) * 4) as usize;
+                        let inside = (x as i64) >= damage.x0
+                            && (x as i64) < damage.x1
+                            && (y as i64) >= damage.y0
+                            && (y as i64) < damage.y1;
+                        if inside {
+                            assert_eq!(&prev[i..i + 4], &expected[i..i + 4]);
+                        } else {
+                            assert_eq!(prev[i], 0x7F, "outside damage untouched");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_oracle_verifies_empty_damage_skip_and_geometry_checks() {
+        const W: u32 = 6;
+        const H: u32 = 5;
+        let m = meta_id(1, -2, -1, 5, 4, PixelFormat::Argb8888);
+        let mut pixels = Vec::new();
+        for i in 0..(5 * 4) {
+            pixels.extend_from_slice(&[(i * 9) as u8, (i * 13) as u8, (i * 17) as u8, 96]);
+        }
+        let layer = LayerPixels { meta: m, pixels };
+        let layers = [layer];
+        let views: Vec<LayerView<'_>> = layers
+            .iter()
+            .map(|l| LayerView {
+                meta: l.meta,
+                pixels: &l.pixels,
+            })
+            .collect();
+        let expected = scalar_render(W, H, &layers);
+        let mut composer = FrameComposer::new();
+        assert!(composer.full(W, H, &views));
+        assert_eq!(composer.buffer, expected);
+        let before = composer.buffer.clone();
+        for damage in [
+            Rect::EMPTY,
+            Rect::from_xywh(-10, -10, 4, 4),
+            Rect::from_xywh(W as i64 + 2, 0, 3, 3),
+            Rect::from_xywh(0, 0, 0, 0),
+        ] {
+            assert!(composer.damage(W, H, &views, damage));
+            assert_eq!(
+                composer.buffer, before,
+                "skip-publish must not change pixels"
+            );
+        }
+        let mut direct = before.clone();
+        assert!(compose_damage_into(
+            &mut direct,
+            W,
+            H,
+            &views,
+            Rect::from_xywh(-10, 0, 3, 4)
+        ));
+        assert_eq!(direct, before);
+        let mut wrong = vec![0u8; expected.len() + 4];
+        assert!(!compose_views_into(&mut wrong, W, H, &views));
+        assert!(!compose_damage_into(
+            &mut wrong,
+            W,
+            H,
+            &views,
+            Rect::from_xywh(0, 0, 1, 1)
+        ));
+    }
 }

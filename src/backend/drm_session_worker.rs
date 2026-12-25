@@ -45,6 +45,7 @@ use crate::ipc::{recv_message_into, IpcError, Message};
 const ORACLE_ENV: &str = "PIKES_DRM_SESSION_ORACLE_SOCK";
 const BOUNDARY_ENV: &str = "PIKES_DRM_SESSION_BOUNDARY";
 const EVIDENCE_ENV: &str = "PIKES_DRM_SESSION_EVIDENCE";
+const FAULT_ENV: &str = "PIKES_DRM_SESSION_FAULT";
 const WAIT_MS: i32 = 2000;
 const FENCE_WAIT_MS: i32 = 1200;
 const BOUNDARY_WAIT: Duration = Duration::from_secs(20);
@@ -185,20 +186,310 @@ struct CommitEvidence {
 
 enum AttemptError {
     /// The atomic commit ioctl itself was rejected; the new framebuffer was
-    /// never installed and can be discarded safely.
+    /// never installed and can be discarded safely on failure.
     BeforeCommit(String),
     /// The commit was accepted; a framebuffer or fence may still be pending in
-    /// the kernel, so it must not be released by the worker.
+    /// the kernel, so it must not be released or reused by the worker and a
+    /// second attempt must not reuse it until retirement is proven.
     AfterCommit(String),
 }
 
-/// Wait for a DRM event matching `(ty, user_data)`, ignoring stale events left
-/// from a previous failed presentation attempt within the same epoch.
+impl AttemptError {
+    fn message(&self) -> &str {
+        match self {
+            AttemptError::BeforeCommit(m) | AttemptError::AfterCommit(m) => m,
+        }
+    }
+}
+
+/// Pure classification of a failed present attempt. `BeforeCommit` errors may
+/// be retried within the bounded attempt budget; `AfterCommit` uncertainty is
+/// always fatal for the epoch so no pending resource is ever reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttemptDisposition {
+    Retry,
+    ExhaustedBeforeCommit,
+    FatalAfterCommit,
+}
+
+fn attempt_disposition(
+    err: &AttemptError,
+    attempt_index: u32,
+    max_attempts: u32,
+) -> AttemptDisposition {
+    match err {
+        AttemptError::BeforeCommit(_) => {
+            if attempt_index.saturating_add(1) < max_attempts {
+                AttemptDisposition::Retry
+            } else {
+                AttemptDisposition::ExhaustedBeforeCommit
+            }
+        }
+        AttemptError::AfterCommit(_) => AttemptDisposition::FatalAfterCommit,
+    }
+}
+
+/// Proof required before a framebuffer can be recorded as retired. Only the
+/// exact `ENOENT` errno proves absence; any other error leaves the resource
+/// unproven and must fail the epoch without retirement evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetirementProof {
+    Retired,
+    StillPresent,
+    CheckFailed(i32),
+}
+
+fn classify_retirement(result: Result<(), i32>) -> RetirementProof {
+    match result {
+        Ok(()) => RetirementProof::StillPresent,
+        Err(errno) if errno == libc::ENOENT => RetirementProof::Retired,
+        Err(errno) => RetirementProof::CheckFailed(errno),
+    }
+}
+
+fn evidence_token(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if out.len() >= 160 {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_whitespace() || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        out.push('-');
+    }
+    out
+}
+
+/// Guest-test-only deterministic fault injection (feature-gated with the rest
+/// of this module). A spec is read once per worker epoch from the file named by
+/// `PIKES_DRM_SESSION_FAULT`; it has no production effect when the file is
+/// absent or empty and never touches host state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultKind {
+    BeforeCommitError,
+    MissingCrtcFence,
+    MissingWbFence,
+    DelayedFlip,
+    DelayedVblank,
+    FenceNotSignaled,
+    FenceWaitError,
+    VblankIoctlError,
+    CrtcSeqError,
+    RetireGetfb2Error,
+    RetireStillPresent,
+}
+
+impl FaultKind {
+    fn name(self) -> &'static str {
+        match self {
+            FaultKind::BeforeCommitError => "before_commit_error",
+            FaultKind::MissingCrtcFence => "missing_crtc_fence",
+            FaultKind::MissingWbFence => "missing_wb_fence",
+            FaultKind::DelayedFlip => "delayed_flip",
+            FaultKind::DelayedVblank => "delayed_vblank",
+            FaultKind::FenceNotSignaled => "fence_not_signaled",
+            FaultKind::FenceWaitError => "fence_wait_error",
+            FaultKind::VblankIoctlError => "vblank_ioctl_error",
+            FaultKind::CrtcSeqError => "crtc_seq_error",
+            FaultKind::RetireGetfb2Error => "retire_getfb2_error",
+            FaultKind::RetireStillPresent => "retire_still_present",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, String> {
+        Ok(match value {
+            "before_commit_error" => FaultKind::BeforeCommitError,
+            "missing_crtc_fence" => FaultKind::MissingCrtcFence,
+            "missing_wb_fence" => FaultKind::MissingWbFence,
+            "delayed_flip" => FaultKind::DelayedFlip,
+            "delayed_vblank" => FaultKind::DelayedVblank,
+            "fence_not_signaled" => FaultKind::FenceNotSignaled,
+            "fence_wait_error" => FaultKind::FenceWaitError,
+            "vblank_ioctl_error" => FaultKind::VblankIoctlError,
+            "crtc_seq_error" => FaultKind::CrtcSeqError,
+            "retire_getfb2_error" => FaultKind::RetireGetfb2Error,
+            "retire_still_present" => FaultKind::RetireStillPresent,
+            other => return Err(format!("unknown fault kind: {other}")),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FaultSpec {
+    kind: Option<FaultKind>,
+    epoch: Option<u64>,
+    frame_seq: Option<u64>,
+    phase: Option<bool>,
+    attempts: u32,
+    hits: u32,
+    fired: bool,
+}
+
+impl Default for FaultSpec {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            epoch: None,
+            frame_seq: None,
+            phase: None,
+            attempts: 1,
+            hits: 0,
+            fired: false,
+        }
+    }
+}
+
+impl FaultSpec {
+    fn load() -> Result<Self, String> {
+        let Some(path) = env::var_os(FAULT_ENV).map(PathBuf::from) else {
+            return Ok(Self::default());
+        };
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Ok(Self::default());
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Self::default());
+        }
+        Self::parse(text)
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut spec = Self::default();
+        for tok in text.split_whitespace() {
+            let Some((key, value)) = tok.split_once('=') else {
+                return Err(format!("malformed fault token: {tok}"));
+            };
+            match key {
+                "kind" | "fault" => spec.kind = Some(FaultKind::parse(value)?),
+                "epoch" => {
+                    spec.epoch = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("invalid fault epoch: {value}"))?,
+                    )
+                }
+                "frame_seq" => {
+                    spec.frame_seq = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("invalid fault frame_seq: {value}"))?,
+                    )
+                }
+                "phase" => {
+                    spec.phase = Some(match value {
+                        "scanout" => false,
+                        "capture" => true,
+                        _ => return Err(format!("invalid fault phase: {value}")),
+                    })
+                }
+                "attempts" => {
+                    let n: u32 = value
+                        .parse()
+                        .map_err(|_| format!("invalid fault attempts: {value}"))?;
+                    if n == 0 || n > MAX_PRESENT_ATTEMPTS {
+                        return Err(format!("fault attempts out of bounds: {n}"));
+                    }
+                    spec.attempts = n;
+                }
+                other => return Err(format!("unknown fault key: {other}")),
+            }
+        }
+        if spec.kind.is_none() {
+            return Err("fault spec missing kind".to_string());
+        }
+        Ok(spec)
+    }
+
+    fn matches(&self, epoch: u64, frame_seq: u64) -> Option<FaultKind> {
+        let kind = self.kind?;
+        if self.epoch.is_some_and(|want| want != epoch) {
+            return None;
+        }
+        if self.frame_seq.is_some_and(|want| want != frame_seq) {
+            return None;
+        }
+        Some(kind)
+    }
+
+    fn phase_matches(&self, writeback: bool) -> bool {
+        self.phase.map(|p| p == writeback).unwrap_or(true)
+    }
+
+    /// Injection hook for the atomic commit ioctl error path. Fails the first
+    /// `attempts` attempts of the matching phase; the caller's bounded retry
+    /// loop decides whether another attempt is allowed.
+    fn before_commit_error(
+        &mut self,
+        epoch: u64,
+        frame_seq: u64,
+        attempt_index: u32,
+        writeback: bool,
+    ) -> bool {
+        if self.matches(epoch, frame_seq) != Some(FaultKind::BeforeCommitError)
+            || !self.phase_matches(writeback)
+            || attempt_index + 1 > self.attempts
+        {
+            return false;
+        }
+        self.hits = self.hits.saturating_add(1);
+        true
+    }
+
+    fn take_fault(
+        &mut self,
+        kind: FaultKind,
+        epoch: u64,
+        frame_seq: u64,
+        attempt_index: u32,
+        writeback: bool,
+    ) -> bool {
+        if self.fired || attempt_index != 0 {
+            return false;
+        }
+        if self.matches(epoch, frame_seq) != Some(kind) || !self.phase_matches(writeback) {
+            return false;
+        }
+        self.fired = true;
+        self.hits = self.hits.saturating_add(1);
+        true
+    }
+
+    fn take_retire_fault(&mut self, kind: FaultKind, epoch: u64, frame_seq: u64) -> bool {
+        if self.fired || self.matches(epoch, frame_seq) != Some(kind) {
+            return false;
+        }
+        self.fired = true;
+        self.hits = self.hits.saturating_add(1);
+        true
+    }
+
+    fn hit_summary(&self) -> String {
+        match self.kind {
+            Some(kind) if self.hits > 0 => {
+                format!("hit={} hits={}", kind.name(), self.hits)
+            }
+            _ => "hit=none hits=0".to_string(),
+        }
+    }
+}
+
+/// Wait for a DRM event matching `(ty, user_data)`, ignoring/discarding stale
+/// events. When `drop_matching` is set (delayed-completion fault injection) the
+/// matching event is consumed but not delivered, so the bounded wait times out
+/// through the real timeout path.
 fn wait_matching_event(
     fd: RawFd,
     want_ty: u32,
     want_user_data: u64,
     timeout_ms: i32,
+    drop_matching: bool,
 ) -> Result<Option<EventPayload>, String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
     loop {
@@ -212,7 +503,12 @@ fn wait_matching_event(
             .min(i32::MAX as u128) as i32;
         match wait_event(fd, remaining_ms.max(1))? {
             None => return Ok(None),
-            Some(ev) if ev.ty == want_ty && ev.user_data == want_user_data => return Ok(Some(ev)),
+            Some(ev) if ev.ty == want_ty && ev.user_data == want_user_data => {
+                if drop_matching {
+                    continue;
+                }
+                return Ok(Some(ev));
+            }
             // Event for an earlier attempt's token; keep waiting.
             Some(_) => continue,
         }
@@ -221,7 +517,13 @@ fn wait_matching_event(
 
 /// Request a vblank event, retrying briefly on EINVAL while the CRTC's vblank
 /// enable state settles after a replacement modeset.
-fn request_vblank_retry(fd: RawFd, token: u64) -> Result<(), String> {
+fn request_vblank_retry(fd: RawFd, token: u64, inject_error: bool) -> Result<(), String> {
+    if inject_error {
+        return Err(format!(
+            "WAIT_VBLANK: injected {}",
+            io_err(&io::Error::from_raw_os_error(libc::EIO))
+        ));
+    }
     let deadline = Instant::now() + VBLANK_RETRY_WINDOW;
     loop {
         match request_vblank_event(fd, token) {
@@ -232,6 +534,47 @@ fn request_vblank_retry(fd: RawFd, token: u64) -> Result<(), String> {
             Err(e) => return Err(format!("WAIT_VBLANK: {}", io_err(&e))),
         }
     }
+}
+
+/// Best-effort bounded drain of an accepted commit's real completion events.
+/// Used only by the synthetic missing-writeback-fence injection so a VKMS
+/// writeback job is never left pending when the injected-fault epoch exits
+/// (the documented VKMS composer limitation), while the result is still
+/// classified as AfterCommit uncertainty with no retirement evidence.
+fn drain_fences_only(crtc_fence: RawFd, wb_fence: RawFd) {
+    let _ = poll_fd(crtc_fence, libc::POLLIN, FENCE_WAIT_MS);
+    if wb_fence >= 0 {
+        let _ = poll_fd(wb_fence, libc::POLLIN, FENCE_WAIT_MS);
+    }
+}
+
+fn drain_accepted_commit(fd: RawFd, token: u64, crtc_fence: RawFd, wb_fence: RawFd) {
+    let _ = wait_matching_event(fd, DRM_EVENT_FLIP_COMPLETE, token, WAIT_MS, false);
+    let vblank_token = token ^ 0x5a5a_5a5a_5a5a_5a5a;
+    if request_vblank_retry(fd, vblank_token, false).is_ok() {
+        let _ = wait_matching_event(fd, DRM_EVENT_VBLANK, vblank_token, WAIT_MS, false);
+    }
+    drain_fences_only(crtc_fence, wb_fence);
+}
+
+/// Bounded wait on a fence that is deliberately never signaled (test-only
+/// delayed-completion injection). Returns Ok(false) after the real poll timeout.
+fn wait_unsignaled_fence(timeout_ms: i32) -> io::Result<bool> {
+    let mut fds = [0i32; 2];
+    // SAFETY: `fds` is a valid two-element array for pipe2 to fill.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    let result = poll_fd(read_fd, libc::POLLIN, timeout_ms).map(|r| r & libc::POLLIN != 0);
+    // SAFETY: both descriptors are owned by this function and no longer used.
+    unsafe {
+        libc::close(read_fd);
+        libc::close(write_fd);
+    }
+    result
 }
 
 struct GuestWorker {
@@ -250,13 +593,23 @@ struct GuestWorker {
     boundary: BoundaryControl,
     evidence: EvidenceLog,
     drm: VkmsState,
+    drm_fault: FaultSpec,
     current: Option<FrameHandle>,
     live_source_fbs: u32,
+    abandon_drm_cleanup: bool,
 }
 
 impl Drop for GuestWorker {
     fn drop(&mut self) {
         self.flush_trace();
+        if self.abandon_drm_cleanup {
+            // A pending flip/fence or unproven retirement may still reference
+            // this epoch's framebuffers: do not issue explicit RMFB/GEM_CLOSE
+            // from userspace. Closing the owned DRM fd below hands cleanup to
+            // the kernel under the owner-death-no-reuse rule, and no receipt
+            // claims retirement.
+            return;
+        }
         let fd = self.drm.fd.as_raw_fd();
         if let Some(prev) = self.current.take() {
             let _ = rmfb(fd, prev.fb);
@@ -446,6 +799,29 @@ impl GuestWorker {
         self.boundary.trigger(stage, self.epoch, seq)
     }
 
+    /// Emit a retirement-rejected receipt and mark the epoch fatal without
+    /// recording any retirement evidence. The caller must let process exit
+    /// return the DRM fd to the kernel under the owner-death-no-reuse rule.
+    fn reject_retirement(
+        &mut self,
+        seq: u64,
+        fb: u32,
+        retired_fb: u32,
+        getfb2_result: &str,
+        detail: String,
+    ) -> String {
+        let fault = self.drm_fault.hit_summary();
+        self.evidence.line(format!(
+            "kind=retire_rejected epoch={} seq={seq} frame_seq={} fb={fb} retired_fb={retired_fb} verdict=rejected getfb2_result={} detail={} evidence=rejected fatal_epoch=yes {fault}",
+            self.epoch,
+            self.frame_seq,
+            evidence_token(getfb2_result),
+            evidence_token(&detail),
+        ));
+        self.abandon_drm_cleanup = true;
+        detail
+    }
+
     /// Compose the committed scene directly into a fresh VKMS dumb buffer,
     /// submit a real atomic commit with CRTC + writeback out-fences, wait for
     /// flip/vblank/fence evidence, then retire the previous framebuffer and
@@ -528,6 +904,7 @@ impl GuestWorker {
             .ok_or_else(|| "frame sequence exhausted".to_string())?;
         let mut committed: Option<CommitEvidence> = None;
         let mut used_attempt = 0u32;
+        let mut before_commit_retries = 0u32;
         let mut last_err = String::new();
         for attempt in 0..MAX_PRESENT_ATTEMPTS {
             let base = ((self.epoch & 0xFFFF) << 48)
@@ -540,35 +917,85 @@ impl GuestWorker {
             // Phase 1: scanout-only atomic commit. The `submit` kill boundary
             // lands here so a killed epoch never leaves an in-flight VKMS
             // writeback composer job referencing this process's framebuffer.
-            let mut phase_err: Option<(&str, String)> = None;
-            match self.commit_phase(fd, fb, base, seq, false, true) {
-                Ok(ev) => self.trace(&format!(
-                    "present_scanout_ok seq={seq} attempt={} flip_seq={} vblank_seq={}",
-                    attempt + 1,
-                    ev.flip.sequence,
-                    ev.vblank.sequence
-                )),
-                Err(AttemptError::BeforeCommit(e)) => phase_err = Some(("scanout_before", e)),
-                Err(AttemptError::AfterCommit(e)) => phase_err = Some(("scanout_after", e)),
-            }
-            if phase_err.is_none() {
-                // Phase 2: re-commit the same scanned-out framebuffer with the
-                // writeback connector and capture the real kernel writeback
-                // job. Retirement is gated on this commit's flip, vblank, CRTC
-                // out-fence and writeback out-fence.
-                match self.commit_phase(fd, fb, base | 1, seq, true, false) {
-                    Ok(evidence) => {
-                        committed = Some(evidence);
-                        used_attempt = attempt + 1;
-                        break;
+            let outcome: Result<CommitEvidence, (&str, AttemptError)> =
+                match self.commit_phase(fd, fb, base, seq, attempt, false, true) {
+                    Ok(ev) => {
+                        self.trace(&format!(
+                            "present_scanout_ok seq={seq} attempt={} flip_seq={} vblank_seq={}",
+                            attempt + 1,
+                            ev.flip.sequence,
+                            ev.vblank.sequence
+                        ));
+                        // Phase 2: re-commit the same scanned-out framebuffer with
+                        // the writeback connector and capture the real kernel
+                        // writeback job. Retirement is gated on this commit's flip,
+                        // vblank, CRTC out-fence and writeback out-fence.
+                        match self.commit_phase(fd, fb, base | 1, seq, attempt, true, false) {
+                            Ok(evidence) => Ok(evidence),
+                            Err(e) => Err(("capture", e)),
+                        }
                     }
-                    Err(AttemptError::BeforeCommit(e)) => phase_err = Some(("capture_before", e)),
-                    Err(AttemptError::AfterCommit(e)) => phase_err = Some(("capture_after", e)),
+                    Err(e) => Err(("scanout", e)),
+                };
+            match outcome {
+                Ok(evidence) => {
+                    committed = Some(evidence);
+                    used_attempt = attempt + 1;
+                    break;
                 }
-            }
-            if let Some((kind, e)) = phase_err {
-                self.trace(&format!("attempt_err_{kind} {e}"));
-                last_err = e;
+                Err((phase_name, err)) => {
+                    let disposition = attempt_disposition(&err, attempt, MAX_PRESENT_ATTEMPTS);
+                    let message = err.message().to_string();
+                    self.trace(&format!(
+                        "attempt_err phase={phase_name} disposition={disposition:?} {message}"
+                    ));
+                    match disposition {
+                        AttemptDisposition::FatalAfterCommit => {
+                            let fault = self.drm_fault.hit_summary();
+                            self.evidence.line(format!(
+                                "kind=uncertain epoch={} seq={seq} frame_seq={} attempt={} phase={phase_name} fb={fb} dumb_handle={} class=after_commit quarantined_fb={fb} reused_pending=0 retire_evidence=none fatal_epoch=yes before_commit_retries={before_commit_retries} after_commit_uncertain=1 {fault} reason={}",
+                                self.epoch,
+                                self.frame_seq,
+                                attempt + 1,
+                                dumb.handle,
+                                evidence_token(&message),
+                            ));
+                            // No retry, no retirement, no reuse of the pending
+                            // framebuffer: the authority replaces the epoch.
+                            self.abandon_drm_cleanup = true;
+                            return Err(format!(
+                                "present uncertain after commit (epoch={} seq={seq} phase={phase_name}): {message}",
+                                self.epoch
+                            ));
+                        }
+                        AttemptDisposition::Retry | AttemptDisposition::ExhaustedBeforeCommit => {
+                            before_commit_retries = before_commit_retries.saturating_add(1);
+                            let fault = self.drm_fault.hit_summary();
+                            self.evidence.line(format!(
+                                "kind=retry epoch={} seq={seq} frame_seq={} attempt={} phase={phase_name} class=before_commit before_commit_retries={before_commit_retries} reused_pending=0 {fault} reason={}",
+                                self.epoch,
+                                self.frame_seq,
+                                attempt + 1,
+                                evidence_token(&message),
+                            ));
+                            last_err = message;
+                            if disposition == AttemptDisposition::ExhaustedBeforeCommit {
+                                let fault = self.drm_fault.hit_summary();
+                                self.evidence.line(format!(
+                                    "kind=retry_exhausted epoch={} seq={seq} frame_seq={} fb={fb} dumb_handle={} attempts={MAX_PRESENT_ATTEMPTS} before_commit_retries={before_commit_retries} reused_pending=0 retire_evidence=none fatal_epoch=yes {fault} reason={}",
+                                    self.epoch,
+                                    self.frame_seq,
+                                    dumb.handle,
+                                    evidence_token(&last_err),
+                                ));
+                                self.abandon_drm_cleanup = true;
+                                return Err(format!(
+                                    "present failed after {MAX_PRESENT_ATTEMPTS} before-commit attempts: {last_err}"
+                                ));
+                            }
+                        }
+                    }
+                }
             }
             if attempt + 1 < MAX_PRESENT_ATTEMPTS {
                 std::thread::sleep(PRESENT_RETRY_DELAY);
@@ -581,11 +1008,12 @@ impl GuestWorker {
             crtc_seq_ns,
         }) = committed
         else {
-            // A failed attempt may have committed `fb`; never RMFB/release it
+            // No accepted commit evidence; never RMFB/release the framebuffer
             // here while a flip or fence might still be pending. Process exit
             // lets the kernel own cleanup of this epoch's DRM file.
+            self.abandon_drm_cleanup = true;
             return Err(format!(
-                "present failed after {MAX_PRESENT_ATTEMPTS} attempts: {last_err}"
+                "present failed without commit evidence: {last_err}"
             ));
         };
 
@@ -603,17 +1031,54 @@ impl GuestWorker {
         if let Some(prev) = self.current.take() {
             if prev.fb != fb {
                 if let Err(e) = rmfb(fd, prev.fb) {
-                    return Err(format!("RMFB prev {}: {}", prev.fb, io_err(&e)));
+                    let detail = format!("RMFB prev {}: {}", prev.fb, io_err(&e));
+                    let detail = self.reject_retirement(seq, fb, prev.fb, "na", detail);
+                    return Err(detail);
                 }
-                if get_fb2(fd, prev.fb).is_ok() {
-                    return Err(format!("prev fb {} still present after RMFB", prev.fb));
+                let retire_error_injected = self.drm_fault.take_retire_fault(
+                    FaultKind::RetireGetfb2Error,
+                    self.epoch,
+                    self.frame_seq,
+                );
+                let still_present_injected = !retire_error_injected
+                    && self.drm_fault.take_retire_fault(
+                        FaultKind::RetireStillPresent,
+                        self.epoch,
+                        self.frame_seq,
+                    );
+                let proof_result: Result<(), i32> = if retire_error_injected {
+                    Err(libc::EIO)
+                } else if still_present_injected {
+                    Ok(())
+                } else {
+                    match get_fb2(fd, prev.fb) {
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e.raw_os_error().unwrap_or(-1)),
+                    }
+                };
+                match classify_retirement(proof_result) {
+                    RetirementProof::Retired => {}
+                    RetirementProof::StillPresent => {
+                        let detail = format!("prev fb {} still present after RMFB", prev.fb);
+                        let detail = self.reject_retirement(seq, fb, prev.fb, "present", detail);
+                        return Err(detail);
+                    }
+                    RetirementProof::CheckFailed(errno) => {
+                        let detail = format!(
+                            "retirement check for prev fb {} failed: {} (requires ENOENT)",
+                            prev.fb,
+                            io_err(&io::Error::from_raw_os_error(errno))
+                        );
+                        let getfb2_result = format!("err(errno={errno})");
+                        let detail =
+                            self.reject_retirement(seq, fb, prev.fb, &getfb2_result, detail);
+                        return Err(detail);
+                    }
                 }
                 if let Err(e) = destroy_dumb(fd, prev.dumb_handle) {
-                    return Err(format!(
-                        "DESTROY_DUMB prev {}: {}",
-                        prev.dumb_handle,
-                        io_err(&e)
-                    ));
+                    let detail = format!("DESTROY_DUMB prev {}: {}", prev.dumb_handle, io_err(&e));
+                    let detail = self.reject_retirement(seq, fb, prev.fb, "ENOENT", detail);
+                    return Err(detail);
                 }
                 self.live_source_fbs = self.live_source_fbs.saturating_sub(1);
                 retired_fb = prev.fb;
@@ -657,12 +1122,14 @@ impl GuestWorker {
     /// Scanout phases request only the CRTC out-fence; capture phases also
     /// attach the persistent writeback framebuffer and its out-fence. The
     /// caller owns bounded retry semantics.
+    #[allow(clippy::too_many_arguments)]
     fn commit_phase(
         &mut self,
         fd: RawFd,
         fb: u32,
         token: u64,
         seq: u64,
+        attempt: u32,
         writeback: bool,
         submit_boundary: bool,
     ) -> Result<CommitEvidence, AttemptError> {
@@ -692,33 +1159,84 @@ impl GuestWorker {
         ));
         let commit_flags =
             DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_ATOMIC_ALLOW_MODESET;
+        if self
+            .drm_fault
+            .before_commit_error(self.epoch, self.frame_seq, attempt, writeback)
+        {
+            // Deterministic guest fault injection for the atomic commit ioctl
+            // error path (classified BeforeCommit: no commit was accepted).
+            return Err(AttemptError::BeforeCommit(format!(
+                "atomic commit ({phase}): injected {}",
+                io_err(&io::Error::from_raw_os_error(libc::EIO))
+            )));
+        }
         if let Err(e) = req.commit(fd, commit_flags) {
             return Err(AttemptError::BeforeCommit(format!(
                 "atomic commit ({phase}): {}",
                 io_err(&e)
             )));
         }
+        let crtc_fence_injected_missing = self.drm_fault.take_fault(
+            FaultKind::MissingCrtcFence,
+            self.epoch,
+            self.frame_seq,
+            attempt,
+            writeback,
+        );
+        let wb_fence_injected_missing = writeback
+            && self.drm_fault.take_fault(
+                FaultKind::MissingWbFence,
+                self.epoch,
+                self.frame_seq,
+                attempt,
+                writeback,
+            );
         // SAFETY: the kernel wrote a fresh owned out-fence descriptor into the
-        // stack slot whose address was passed via OUT_FENCE_PTR.
-        let crtc_fence_fd = if crtc_fence >= 0 {
+        // stack slot whose address was passed via OUT_FENCE_PTR. Injected
+        // missing-fence faults release any returned descriptor and take the
+        // absent-descriptor path.
+        let crtc_fence_fd = if crtc_fence_injected_missing {
+            if crtc_fence >= 0 {
+                // SAFETY: descriptor returned by this commit ioctl, not owned elsewhere.
+                unsafe {
+                    libc::close(crtc_fence);
+                }
+            }
+            None
+        } else if crtc_fence >= 0 {
             Some(unsafe { OwnedFd::from_raw_fd(crtc_fence) })
         } else {
             None
         };
         // SAFETY: the kernel wrote a fresh owned writeback out-fence fd.
-        let wb_fence_fd = if writeback && wb_fence >= 0 {
+        let mut quiesce_wb_fd: RawFd = -1;
+        let wb_fence_fd = if wb_fence_injected_missing {
+            if wb_fence >= 0 {
+                // Retain the real descriptor only for a bounded completion
+                // drain before the injected epoch exits (VKMS mitigation).
+                quiesce_wb_fd = wb_fence;
+            }
+            None
+        } else if writeback && wb_fence >= 0 {
             Some(unsafe { OwnedFd::from_raw_fd(wb_fence) })
         } else {
             None
         };
         let Some(crtc_fence_fd) = crtc_fence_fd else {
             return Err(AttemptError::AfterCommit(format!(
-                "missing CRTC out-fence descriptor ({phase}) crtc={crtc_fence}"
+                "missing CRTC out-fence descriptor ({phase}) crtc={crtc_fence} injected={crtc_fence_injected_missing}"
             )));
         };
         if writeback && wb_fence_fd.is_none() {
+            if quiesce_wb_fd >= 0 {
+                drain_accepted_commit(fd, token, crtc_fence_fd.as_raw_fd(), quiesce_wb_fd);
+                // SAFETY: descriptor returned by this commit ioctl, not owned elsewhere.
+                unsafe {
+                    libc::close(quiesce_wb_fd);
+                }
+            }
             return Err(AttemptError::AfterCommit(format!(
-                "missing writeback out-fence descriptor ({phase}) wb={wb_fence}"
+                "missing writeback out-fence descriptor ({phase}) wb={wb_fence} injected={wb_fence_injected_missing}"
             )));
         }
 
@@ -731,7 +1249,15 @@ impl GuestWorker {
         ));
         self.trace(&format!("present_flip_wait phase={phase} seq={seq}"));
 
-        let flip = match wait_matching_event(fd, DRM_EVENT_FLIP_COMPLETE, token, WAIT_MS) {
+        let drop_flip = self.drm_fault.take_fault(
+            FaultKind::DelayedFlip,
+            self.epoch,
+            self.frame_seq,
+            attempt,
+            writeback,
+        );
+        let flip = match wait_matching_event(fd, DRM_EVENT_FLIP_COMPLETE, token, WAIT_MS, drop_flip)
+        {
             Ok(Some(ev)) => ev,
             Ok(None) => {
                 return Err(AttemptError::AfterCommit(format!(
@@ -749,50 +1275,130 @@ impl GuestWorker {
             flip.sequence
         ));
         let vblank_token = token ^ 0x5a5a_5a5a_5a5a_5a5a;
-        if let Err(e) = request_vblank_retry(fd, vblank_token) {
+        let inject_vblank_error = self.drm_fault.take_fault(
+            FaultKind::VblankIoctlError,
+            self.epoch,
+            self.frame_seq,
+            attempt,
+            writeback,
+        );
+        if let Err(e) = request_vblank_retry(fd, vblank_token, inject_vblank_error) {
             return Err(AttemptError::AfterCommit(format!("{e} ({phase})")));
         }
-        let vblank = match wait_matching_event(fd, DRM_EVENT_VBLANK, vblank_token, WAIT_MS) {
-            Ok(Some(ev)) => ev,
-            Ok(None) => {
-                return Err(AttemptError::AfterCommit(format!(
-                    "timeout waiting for VBLANK ({phase})"
-                )))
-            }
-            Err(e) => {
-                return Err(AttemptError::AfterCommit(format!(
-                    "wait vblank event ({phase}): {e}"
-                )))
-            }
-        };
+        let drop_vblank = self.drm_fault.take_fault(
+            FaultKind::DelayedVblank,
+            self.epoch,
+            self.frame_seq,
+            attempt,
+            writeback,
+        );
+        let vblank =
+            match wait_matching_event(fd, DRM_EVENT_VBLANK, vblank_token, WAIT_MS, drop_vblank) {
+                Ok(Some(ev)) => ev,
+                Ok(None) => {
+                    return Err(AttemptError::AfterCommit(format!(
+                        "timeout waiting for VBLANK ({phase})"
+                    )))
+                }
+                Err(e) => {
+                    return Err(AttemptError::AfterCommit(format!(
+                        "wait vblank event ({phase}): {e}"
+                    )))
+                }
+            };
         self.trace(&format!(
             "present_vblank_ok phase={phase} seq={seq} seq_no={}",
             vblank.sequence
         ));
-        let crtc_signaled = poll_fd(crtc_fence_fd.as_raw_fd(), libc::POLLIN, FENCE_WAIT_MS)
-            .map(|r| r & libc::POLLIN != 0)
-            .unwrap_or(false);
+        let inject_fence_error = self.drm_fault.take_fault(
+            FaultKind::FenceWaitError,
+            self.epoch,
+            self.frame_seq,
+            attempt,
+            writeback,
+        );
+        let inject_fence_not_signaled = !inject_fence_error
+            && self.drm_fault.take_fault(
+                FaultKind::FenceNotSignaled,
+                self.epoch,
+                self.frame_seq,
+                attempt,
+                writeback,
+            );
+        let crtc_signaled = if inject_fence_error {
+            return Err(AttemptError::AfterCommit(format!(
+                "out-fence wait ({phase}): injected {}",
+                io_err(&io::Error::from_raw_os_error(libc::EIO))
+            )));
+        } else if inject_fence_not_signaled {
+            match wait_unsignaled_fence(FENCE_WAIT_MS) {
+                Ok(signaled) => signaled,
+                Err(e) => {
+                    return Err(AttemptError::AfterCommit(format!(
+                        "out-fence wait ({phase}): {}",
+                        io_err(&e)
+                    )))
+                }
+            }
+        } else {
+            match poll_fd(crtc_fence_fd.as_raw_fd(), libc::POLLIN, FENCE_WAIT_MS) {
+                Ok(r) => r & libc::POLLIN != 0,
+                Err(e) => {
+                    return Err(AttemptError::AfterCommit(format!(
+                        "out-fence poll ({phase}): {}",
+                        io_err(&e)
+                    )))
+                }
+            }
+        };
         let wb_signaled = match wb_fence_fd.as_ref() {
-            Some(fd) => poll_fd(fd.as_raw_fd(), libc::POLLIN, FENCE_WAIT_MS)
-                .map(|r| r & libc::POLLIN != 0)
-                .unwrap_or(false),
+            Some(fd) => match poll_fd(fd.as_raw_fd(), libc::POLLIN, FENCE_WAIT_MS) {
+                Ok(r) => r & libc::POLLIN != 0,
+                Err(e) => {
+                    return Err(AttemptError::AfterCommit(format!(
+                        "writeback out-fence poll ({phase}): {}",
+                        io_err(&e)
+                    )))
+                }
+            },
             None => true,
         };
         self.trace(&format!(
             "present_fences phase={phase} seq={seq} crtc={crtc_signaled} wb={wb_signaled}"
         ));
         if !crtc_signaled || !wb_signaled {
+            if writeback && inject_fence_not_signaled {
+                // Keep the synthetic capture path from leaving a pending VKMS
+                // writeback job at epoch exit (documented kernel limitation).
+                let crtc_raw = crtc_fence_fd.as_raw_fd();
+                let wb_raw = wb_fence_fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
+                drain_fences_only(crtc_raw, wb_raw);
+            }
             return Err(AttemptError::AfterCommit(format!(
                 "out-fence not signaled ({phase}) crtc={crtc_signaled} wb={wb_signaled}"
             )));
         }
-        let (active, crtc_seq, crtc_seq_ns) = match crtc_get_sequence(fd, self.drm.plan.crtc_id) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(AttemptError::AfterCommit(format!(
-                    "CRTC_GET_SEQUENCE ({phase}): {}",
-                    io_err(&e)
-                )))
+        let inject_crtc_seq_error = self.drm_fault.take_fault(
+            FaultKind::CrtcSeqError,
+            self.epoch,
+            self.frame_seq,
+            attempt,
+            writeback,
+        );
+        let (active, crtc_seq, crtc_seq_ns) = if inject_crtc_seq_error {
+            return Err(AttemptError::AfterCommit(format!(
+                "CRTC_GET_SEQUENCE ({phase}): injected {}",
+                io_err(&io::Error::from_raw_os_error(libc::EIO))
+            )));
+        } else {
+            match crtc_get_sequence(fd, self.drm.plan.crtc_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(AttemptError::AfterCommit(format!(
+                        "CRTC_GET_SEQUENCE ({phase}): {}",
+                        io_err(&e)
+                    )))
+                }
             }
         };
         if active == 0 {
@@ -943,6 +1549,7 @@ pub fn run_guest_worker(opts: WorkerOptions) -> Result<(), String> {
     // SAFETY: valid authority-created epoch output descriptor.
     let output = File::from(unsafe { OwnedFd::from_raw_fd(opts.output_fd) });
 
+    let drm_fault = FaultSpec::load()?;
     let mut drm = setup_vkms()?;
     let fd = drm.fd.as_raw_fd();
     let (wb_fd, oracle_w, oracle_h, _wb_msg) = oracle_handshake(opts.epoch)?;
@@ -1001,8 +1608,10 @@ pub fn run_guest_worker(opts: WorkerOptions) -> Result<(), String> {
         boundary: BoundaryControl::from_env(),
         evidence: EvidenceLog::open(),
         drm,
+        drm_fault,
         current: None,
         live_source_fbs: 0,
+        abandon_drm_cleanup: false,
     };
     worker.trace("start_done");
     let (fd_count, rss_kib) = super::drm_court::proc_metrics(None);
@@ -1039,4 +1648,102 @@ pub fn run_guest_worker(opts: WorkerOptions) -> Result<(), String> {
         )),
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempt_disposition_separates_before_and_after_commit() {
+        let before = AttemptError::BeforeCommit("rejected".to_string());
+        assert_eq!(
+            attempt_disposition(&before, 0, 3),
+            AttemptDisposition::Retry
+        );
+        assert_eq!(
+            attempt_disposition(&before, 1, 3),
+            AttemptDisposition::Retry
+        );
+        assert_eq!(
+            attempt_disposition(&before, 2, 3),
+            AttemptDisposition::ExhaustedBeforeCommit
+        );
+        assert_eq!(
+            attempt_disposition(&before, 0, 1),
+            AttemptDisposition::ExhaustedBeforeCommit
+        );
+        let after = AttemptError::AfterCommit("uncertain".to_string());
+        assert_eq!(
+            attempt_disposition(&after, 0, 3),
+            AttemptDisposition::FatalAfterCommit
+        );
+        assert_eq!(
+            attempt_disposition(&after, 1, 3),
+            AttemptDisposition::FatalAfterCommit
+        );
+        assert_eq!(before.message(), "rejected");
+        assert_eq!(after.message(), "uncertain");
+    }
+
+    #[test]
+    fn retirement_requires_exact_enoent() {
+        assert_eq!(
+            classify_retirement(Err(libc::ENOENT)),
+            RetirementProof::Retired
+        );
+        assert_eq!(classify_retirement(Ok(())), RetirementProof::StillPresent);
+        assert_eq!(
+            classify_retirement(Err(libc::EIO)),
+            RetirementProof::CheckFailed(libc::EIO)
+        );
+        assert_eq!(
+            classify_retirement(Err(libc::EPERM)),
+            RetirementProof::CheckFailed(libc::EPERM)
+        );
+        assert_eq!(
+            classify_retirement(Err(-1)),
+            RetirementProof::CheckFailed(-1)
+        );
+        assert_ne!(
+            classify_retirement(Err(libc::EIO)),
+            RetirementProof::Retired
+        );
+    }
+
+    #[test]
+    fn fault_spec_parses_matches_and_counts_hits() {
+        let empty = FaultSpec::default();
+        assert_eq!(empty.matches(1, 1), None);
+
+        let mut spec = FaultSpec::parse(
+            "kind=before_commit_error epoch=7 frame_seq=2 attempts=2 phase=scanout",
+        )
+        .expect("parse");
+        assert_eq!(spec.matches(7, 2), Some(FaultKind::BeforeCommitError));
+        assert_eq!(spec.matches(8, 2), None);
+        assert_eq!(spec.matches(7, 3), None);
+        assert!(spec.before_commit_error(7, 2, 0, false));
+        assert!(!spec.before_commit_error(7, 2, 0, true));
+        assert!(spec.before_commit_error(7, 2, 1, false));
+        assert!(!spec.before_commit_error(7, 2, 2, false));
+        assert_eq!(spec.hits, 2);
+        assert_eq!(spec.hit_summary(), "hit=before_commit_error hits=2");
+
+        let mut single = FaultSpec::parse("kind=delayed_flip epoch=3 frame_seq=2").expect("parse");
+        assert!(single.take_fault(FaultKind::DelayedFlip, 3, 2, 0, false));
+        assert!(!single.take_fault(FaultKind::DelayedFlip, 3, 2, 0, false));
+        assert_eq!(single.hits, 1);
+        let mut retire =
+            FaultSpec::parse("kind=retire_getfb2_error epoch=4 frame_seq=2").expect("parse");
+        assert!(retire.take_retire_fault(FaultKind::RetireGetfb2Error, 4, 2));
+        assert!(!retire.take_retire_fault(FaultKind::RetireGetfb2Error, 4, 2));
+        assert_eq!(retire.hits, 1);
+
+        assert!(FaultSpec::parse("kind=bogus epoch=1").is_err());
+        assert!(FaultSpec::parse("epoch=1").is_err());
+        assert!(FaultSpec::parse("kind=delayed_flip attempts=9").is_err());
+        assert!(FaultSpec::parse("kind=delayed_flip phase=other").is_err());
+        assert!(FaultSpec::parse("malformed").is_err());
+    }
 }

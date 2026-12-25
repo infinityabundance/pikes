@@ -2593,3 +2593,156 @@ storage are now implemented).
   long-lived/streaming control client (not a supported contract); no physical
   seat/lock recovery claim. Passing 102 tests + 1 ignored and the bounded
   churn run is not proof of all interleavings.
+
+## Record: working tree (D38: BeforeCommit/AfterCommit ownership, exact ENOENT retirement proof, deterministic worker fault matrix, tests-only scalar compositor oracle)
+
+- **Scope:** feature-gated guest worker/court refinements and tests-only
+  software-compositor oracle. `src/backend/drm_session_worker.rs` adds strict
+  `BeforeCommit`/`AfterCommit` attempt classification (`AfterCommit` fatal for
+  the epoch, no retry/reuse/release, no prep/retire/ack, `Drop` leaves cleanup
+  to kernel fd close, new `retry`/`retry_exhausted`/`uncertain`/
+  `retire_rejected` receipts and hit counters), exact `ENOENT` retirement
+  proof via `classify_retirement` (any other `GETFB2` errno rejects retirement
+  with no evidence), unit tests, and guest-only injection hooks under
+  `drm-session-court` (`PIKES_DRM_SESSION_FAULT` spec file: epoch/frame_seq/
+  phase/attempts/kind). `src/backend/drm_session_court.rs` adds `--fault-matrix`
+  (staged `fault_matrix=1`), 13 deterministic cases, evidence/invariant
+  assertions and timing receipts; default campaign receipts and summary are
+  unchanged. `src/backend/software.rs` adds `#[cfg(test)]`-only independent
+  simple per-pixel scalar oracle functions (no shared helpers, not compiled
+  into production binaries) and tests cross-checking full/damage compose,
+  covered-skip, XRGB alpha forcing, skip-publish and geometry across varied
+  geometries/strides/offsets/damage rects/layer orders/patterns. `lab/run`,
+  `lab/drm_session_court.sh`, `src/main.rs` usage, `docs/contracts.md` §19,
+  `docs/decisions.md` D38 and `docs/m2-hardware-plan.md` updated. No new crate,
+  `Cargo.lock` unchanged, production authority/core/ipc/output/ctl untouched,
+  guest image/kernel pins unchanged. **Synthetic guest only (QEMU TCG, VKMS
+  card0 + virtio-gpu card1/renderD128); no physical GPU, no R2/R3, production
+  DRM backend not promoted, no seat/logind/VT/lock or protocol dmabuf/syncobj.**
+- **State-machine rule and classification:** errors before/from the atomic
+  commit ioctl are `BeforeCommit` (bounded retry max 3, 50 ms; `kind=retry
+  class=before_commit before_commit_retries=N reused_pending=0 hit=..`;
+  exhaustion `kind=retry_exhausted attempts=3 reused_pending=0
+  retire_evidence=none fatal_epoch=yes`); every error after a successful
+  atomic ioctl (missing CRTC/writeback out-fence descriptor, FLIP/VBLANK
+  timeout/error, fence poll error/unsignaled fence, WAIT_VBLANK ioctl error,
+  CRTC_GET_SEQUENCE error/inactive) is `AfterCommit` and fatal: no retry, no
+  reuse/release of pending or previous framebuffers, `kind=uncertain
+  class=after_commit quarantined_fb=FB reused_pending=0 retire_evidence=none
+  fatal_epoch=yes after_commit_uncertain=1 hit=..`, no prep/retire/ack, worker
+  exits and the authority supervisor replaces it/restores the scene. Previous
+  framebuffer retirement requires `RMFB` + exact `GETFB2` `ENOENT` +
+  `DESTROY_DUMB`; `GETFB2` success is still-present and any other errno is
+  `kind=retire_rejected verdict=rejected getfb2_result=err(errno=5)
+  evidence=rejected fatal_epoch=yes` with no retire/ack. Audit found all
+  worker `GETFB2` sites: new-fb/writeback-fb metadata and retirement; only the
+  retirement site recorded absence, now strict.
+- **Fault-matrix cases (both seeds, 13/13 executed, every hit counter >0):**
+
+| Case | Injected fault / target | Expected/observed outcome | Receipt hit and ownership invariants |
+|---|---|---|---|
+| `before_commit_retry_scanout` | atomic commit ioctl error attempt 1 scanout | soft retry, `attempts=2`, same worker | `retry` `before_commit_retries=1 reused_pending=0 hit=before_commit_error hits=1`, exact oracle |
+| `before_commit_retry_capture` | atomic commit ioctl error attempt 1 capture | soft retry, `attempts=2`, same worker | `retry phase=capture before_commit_retries=1 hit=before_commit_error hits=1`, exact oracle |
+| `before_commit_exhausted` | atomic commit error attempts 1–3 | bounded exhaustion, epoch replaced | 3 `retry` receipts + `retry_exhausted attempts=3 before_commit_retries=3 fatal_epoch=yes hits=3`, no prep/retire/ack for failed frame, exact restored frame |
+| `missing_crtc_fence` | returned CRTC out-fence absent (scanout) | `AfterCommit` fatal, epoch replaced | `uncertain phase=scanout quarantined_fb=55 reused_pending=0 retire_evidence=none fatal_epoch=yes hit=missing_crtc_fence hits=1`, no retry/prep/retire/ack, exact restored frame |
+| `missing_wb_fence` | returned writeback out-fence absent (capture) | `AfterCommit` fatal, epoch replaced | `uncertain phase=capture ... hit=missing_wb_fence hits=1`, no prep/retire/ack; bounded drain of accepted capture avoids VKMS composer limitation |
+| `delayed_flip` | matching FLIP_COMPLETE consumed/not delivered; bounded wait timeout | `AfterCommit` fatal, epoch replaced | `uncertain phase=scanout ... hit=delayed_flip hits=1`, case ~2.65 s (real bounded wait), no retry/fake evidence |
+| `delayed_vblank` | matching VBLANK consumed/not delivered; bounded wait timeout | `AfterCommit` fatal, epoch replaced | `uncertain phase=scanout ... hit=delayed_vblank hits=1`, case ~2.67 s, no retry/fake evidence |
+| `fence_not_signaled` | CRTC fence poll on never-readable pipe; bounded fence timeout | `AfterCommit` fatal, epoch replaced | `uncertain phase=scanout ... hit=fence_not_signaled hits=1`, case ~1.88 s, no retry/fake evidence |
+| `fence_wait_error` | fence poll/ioctl error path (injected EIO) | `AfterCommit` fatal, epoch replaced | `uncertain phase=scanout ... hit=fence_wait_error hits=1`, no retry/fake evidence |
+| `vblank_ioctl_error` | WAIT_VBLANK ioctl error (injected EIO) | `AfterCommit` fatal, epoch replaced | `uncertain phase=scanout ... hit=vblank_ioctl_error hits=1`, no retry/fake evidence |
+| `crtc_seq_error` | CRTC_GET_SEQUENCE ioctl error (injected EIO) | `AfterCommit` fatal, epoch replaced | `uncertain phase=scanout ... hit=crtc_seq_error hits=1`, no retry/fake evidence |
+| `retire_getfb2_error` | GETFB2 after RMFB returns EIO | retirement rejected, epoch replaced | `retire_rejected getfb2_result=err(errno=5) detail=...requires_ENOENT evidence=rejected fatal_epoch=yes hit=retire_getfb2_error hits=1`; legitimate prep exists, no retire/ack |
+| `retire_still_present` | GETFB2 after RMFB returns present/Ok | retirement rejected, epoch replaced | `retire_rejected getfb2_result=present detail=...still_present_after_RMFB evidence=rejected fatal_epoch=yes hit=retire_still_present hits=1`; no retire/ack |
+
+  Every fatal case was followed by a distinct normal frame on the surviving
+  or replacement epoch verified exact by the oracle (and the restored pre-fault
+  frame exact after handshake clear); stale/duplicate counters stayed 0/0;
+  authority state invariants (phase running, restoring/in_flight/pending 0,
+  accepted/active connection identity, focus) held; journal bounded (75 lines)
+  with `worker_failed` and `restoration_completed`.
+- **Scalar oracle coverage (`src/backend/software.rs` tests-only):**
+  independent scalar pixel/background/clipping/alpha functions; tests
+  `scalar_oracle_cross_checks_full_and_damage_across_geometries` (10
+  geometries × 6 seeded scenes: full `compose_views`/`compose_views_into`,
+  `FrameComposer` full/damage, uninitialized damage fallback, malformed/ARGB/
+  XRGB mixed layers, negative/offscreen clipping, random damage rects and
+  empty-damage skip-publish), `scalar_oracle_cross_checks_incremental_updates_and_covered_skip`
+  (24 seeded scene updates with damage union, scalar damage simulation, full
+  parity, opaque XRGB cover with arbitrary alpha bytes and covered-skip
+  identity, direct damage), `scalar_oracle_catches_row_copy_chunks_offsets_and_xrgb_alpha`
+  (visible row bytes 20 = 16+4, misaligned source/destination offsets, non-0xFF
+  X bytes across widths/positions; catches masked row-copy chunk/offset/alpha
+  bugs), and `scalar_oracle_verifies_empty_damage_skip_and_geometry_checks`
+  (empty/clipped-out damage leaves buffer unchanged, wrong buffer length
+  returns false). Three worker unit tests cover `attempt_disposition`,
+  `classify_retirement` and `FaultSpec` parse/match/hit behavior.
+- **Commands, results and fresh artifacts:**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | Bounded lab memory/cpu/pids/net/uid/toolchain/image/guest checks all PASS. | `doctor-1798221406` |
+| `./lab/run fmt-fix`, `fmt` | **PASS** | Formatting applied/checked. | `fmt-fix-1798221257`, `fmt-1798221258` |
+| `./lab/run clippy` | **PASS** | Default `--all-targets -- -D warnings`. | `clippy-1798221258` |
+| `./lab/run shell -- sh -c 'cargo clippy --locked --offline --all-targets --features drm-session-court -- -D warnings'` | **PASS** | Feature clippy exit 0. | `shell-1798221258` |
+| `./lab/run shell -- sh -c 'cargo clippy --locked --offline --all-targets --features drm-session-court,drm-smithay-seam,accelerated-gl -- -D warnings'` | **PASS** | Combined feature clippy exit 0. | `shell-1798221260` |
+| `./lab/run shell -- sh -c 'cargo test --locked --offline --lib --features drm-session-court'` | **PASS** | **58 passed** including 3 worker classification/fault-spec and 4 scalar oracle tests. | `shell-1798221400` |
+| `./lab/run test` | **PASS** | **109 passed + 1 ignored**: 52 lib, 8 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 7 input, 21 integration, 4 journal; ignored `faults_extended`; 20 s, `oom_kill=0`. | `test-1798221267` |
+| `./lab/run faults` | **PASS** | **101/101 copy** and **101/101 arena**; copy FD 12/12 RSS delta 0 KiB, arena FD 12/12 RSS +4 KiB. | `faults-1798221293` |
+| `./lab/run shell -- sh -c 'cargo test --locked --offline --test authority_boundary'` | **PASS** | **8/8** (authority free of DRM/renderer tokens; new hooks stay feature-gated under `src/backend`). | `shell-1798221293` |
+| `./lab/run drm-session-court` | **PASS** | Default unchanged: seed 20261225, 16 recoveries, 39 verified frames (A observed 7, restored A 16, B 16), boundaries `[after_flip:3,handoff:3,idle:4,retiring:3,submit:3]`, handoff kills 3, completion faults 3/3, `stale=1 dup=2`, starts 21/preps 49/retires 46/acks 43/boundaries 9, `baseline_fbs=0`, focus 1:1, accepted total 2, disconnect phase restored, journal 75 lines with worker_failed/restoration_completed, `present_attempts_gt1=0`, FD growth 0 (warmup 12→12), RSS +164 KiB; guest wall 12 s, serial 53,020 B. | `drm-session-court-1798221299` |
+| `./lab/run drm-session-court --fault-matrix` | **PASS** | Seed 20261225, 13/13 cases executed, `before_commit_retries=5 after_commit_uncertain=8 before_commit_exhausted=1 retire_rejected=2 fatal_epochs=11 authority_replacements=11 quarantined_no_reuse=8 reused_pending=0 fake_retirement_evidence=0 fake_prep_or_ack_after_failure=0 oracle=exact_full_frame_640x480_XRGB8888 stale=0 dup=0`, journal 75 lines with worker_failed/restoration_completed, FD growth 0 (12→12), RSS +76 KiB; guest wall 19 s. | `drm-session-court-1798221318` |
+| `./lab/run drm-session-court --fault-matrix --seed 20261226` | **PASS** | Seeded matrix identical counters/assertions, 13/13 executed, FD growth 0, RSS +72 KiB; guest wall 19 s. | `drm-session-court-1798221337` |
+| `./lab/run drm-court` | **PASS** | Unchanged guest probe+court (`mode=both`, 32 recoveries, 96 verified frames), `summary=ok=105 unsupported=4 failed=0`, coordinator FD post-warmup growth 0, RSS +140 KiB, wall_ms 16,915. | `drm-court-1798221360` |
+| `./lab/run seam` | **PASS** | Feature seam clippy + probes + `authority_boundary` 8/8. | `seam-1798221177` |
+| `./lab/run gl-seam` | **PASS** | Software-GL court 5/5, 101 seeded recoveries, nested llvmpipe scope; software module shared-path tests ran after scalar-oracle addition. | `gl-seam-1798221181` |
+
+- **TCG timing matrix (`label=guest_qemu_tcg_not_native`, NOT native performance):**
+  - default court (`drm-session-court-1798221299`, n=16): kill→restored-verified
+    min/avg/max 192/215/271 ms; B commit→verified 78/84/94 ms; authority
+    detect_us 0/34092/76469; recover_us 92297/107002/134145; cycle 424/526/715 ms.
+  - fault matrix seed 20261225 (`drm-session-court-1798221318`): total_ms=14348;
+    per-case total ms `before_commit_retry_scanout:650,
+    before_commit_retry_capture:672, before_commit_exhausted:715,
+    missing_crtc_fence:633, missing_wb_fence:681, delayed_flip:2652,
+    delayed_vblank:2669, fence_not_signaled:1889, fence_wait_error:677,
+    vblank_ioctl_error:678, crtc_seq_error:678, retire_getfb2_error:736,
+    retire_still_present:756` (fault_case `case_ms` excludes follow-up frame;
+    per-case total includes restore/trigger/follow-up; bounded waits account for
+    the delayed/fence timeouts).
+  - fault matrix seed 20261226 (`drm-session-court-1798221337`): total_ms=14547;
+    per-case totals 663/694/758/679/706/2657/2666/1880/689/682/690/766/750 ms.
+  - All timings are guest QEMU TCG values, not native performance; detection
+    time and time to first verified restored frame remain reported separately.
+- **Invariants/trends:** default court unchanged (`present_attempts_gt1=0`, FD
+  growth 0, RSS +164 KiB, accepted/active/focus identity preserved, exact
+  oracle A/restored A/B, disconnect phase); fault matrix exercised all 13
+  injected branches with hit counts >0, no AfterCommit retry, no reuse or
+  fabrication of retirement evidence, exact oracle restored/follow-up frames,
+  unchanged stale/duplicate counters, bounded journal/FD/RSS; `./lab/run test`
+  and feature lib tests green; no production authority/core modules changed.
+- **What this record proves:** in the synthetic guest, BeforeCommit failures
+  retry safely and boundedly; AfterCommit submission uncertainty quarantines
+  pending resources and fails the epoch for real authority supervisor
+  replacement/restoration without blind retry or fake retirement evidence;
+  non-`ENOENT` `GETFB2` errors are rejected as retirement proof; device/fence/
+  timeout error paths are handled without panic or authority-state corruption;
+  and the optimized software compositor matches an independent simple scalar
+  reference across the tested geometries/damage/occlusion/alpha/skip cases.
+- **What this record does not prove / non-claims:** synthetic virtual-kernel
+  VKMS in QEMU TCG only; no physical GPU scanout, R2/R3, production DRM worker
+  promotion, seat/logind/VT/lock, physical input, EGL/GBM/zero-copy or
+  protocol dmabuf/syncobj. The VKMS writeback-composer pending-job kernel
+  limitation is distinct and **not solved** by this change: the missing-
+  writeback-fence injection only bounds-drains that accepted capture commit in
+  the fault matrix to avoid triggering the documented limitation, while still
+  classifying the missing descriptor as AfterCommit. Fault injection is
+  guest-test-only, feature-gated, deterministic and not production behavior.
+  Scalar oracle tests cover bounded seeded geometries/patterns, not all
+  possible inputs or independent execution at runtime.
+- **NOT RUN:** `./lab/run faults-extended` (100,000-recovery extended court)
+  — production authority/worker recovery state machines and default paths
+  were not changed; changes are feature-gated guest worker/court logic,
+  tests-only scalar oracle and docs. No full 256-cycle guest stress rerun was
+  performed for the same reason; the default campaign and two fault-matrix
+  seeds cover the changed paths.

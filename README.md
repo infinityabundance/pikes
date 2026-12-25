@@ -39,9 +39,14 @@ production Pikes authority → authority-spawned replaceable guest DRM worker
 over the production worker IPC → VKMS atomic scanout + writeback with captured
 CRTC and writeback out-fences → separate independent writeback oracle, across
 idle/submit/after_flip/retiring/handoff kills and a second-client disconnect
-during paused recovery. All guest results are **synthetic virtual-kernel
-evidence**, not physical GPU/R2/R3, and the production DRM worker is not
-promoted. There is still no hardware GPU/DRM/EGL presentation,
+during paused recovery; D38 adds strict BeforeCommit/AfterCommit ownership
+(fatal/quarantined epoch on submission uncertainty, no blind retry or fake
+retirement), exact `ENOENT` `GETFB2` retirement proof, a deterministic
+13-case `--fault-matrix` (`./lab/run drm-session-court --fault-matrix`) and a
+tests-only scalar software-compositor oracle. All guest results are
+**synthetic virtual-kernel evidence**, not physical GPU/R2/R3, and the
+production DRM worker is not promoted; the VKMS writeback-window limitation
+remains distinct and is not solved by D38. There is still no hardware GPU/DRM/EGL presentation,
 seat/input, session-lock, Xwayland, Omarchy shell integration or diagnostic/
 model process. The Omarchy integration matrix in `docs/compatibility.md` is
 almost entirely `NOT IMPLEMENTED`; gate G4 is open. This is not a daily-driver

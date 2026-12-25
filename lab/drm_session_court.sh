@@ -21,11 +21,13 @@ SERIAL_MAX_BYTES=4194304
 SEED="${PIKES_GUEST_SESSION_SEED:-${PIKES_GUEST_COURT_SEED:-20261225}}"
 COUNT="${PIKES_GUEST_SESSION_COUNT:-16}"
 MAX_SECONDS="${PIKES_GUEST_SESSION_MAX_SECONDS:-180}"
+FAULT_MATRIX=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --seed) SEED="${2:-}"; shift 2 ;;
         --count) COUNT="${2:-}"; shift 2 ;;
         --max-seconds) MAX_SECONDS="${2:-}"; shift 2 ;;
+        --fault-matrix) FAULT_MATRIX=1; shift ;;
         *) printf 'drm-session-court-inner: unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
@@ -105,6 +107,9 @@ done < /tmp/pikes-libs.txt
 } > "$OUT/runtime-manifest.txt"
 printf 'mode=session-court\nseed=%s\ncount=%s\nmax_seconds=%s\n' \
     "$SEED" "$COUNT" "$MAX_SECONDS" > "$RUNTIME/court-config"
+if [ "$FAULT_MATRIX" = "1" ]; then
+    printf 'fault_matrix=1\n' >> "$RUNTIME/court-config"
+fi
 chmod 644 "$RUNTIME/court-config"
 
 # Boot the disposable TCG guest. All outputs are bounded by the single boot,
@@ -165,6 +170,7 @@ binary_sha="$(sha256sum "$RUNTIME/pikes" | awk '{print $1}')"
     printf 'session_seed=%s\n' "$SEED"
     printf 'session_count=%s\n' "$COUNT"
     printf 'session_max_seconds=%s\n' "$MAX_SECONDS"
+    printf 'session_fault_matrix=%s\n' "$FAULT_MATRIX"
 } > "$OUT/guest-metrics.txt"
 
 if [ "$oversize" = "yes" ]; then

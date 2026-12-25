@@ -2289,3 +2289,119 @@ integration or model is implemented.
   or locking semantics). Keep the volatile-copy safety rule, opaque-only
   background skip, full-frame oracle parity, single-writer publication contract
   and level-triggered message delivery in any replacement.
+
+## D38 — Submission-uncertainty ownership, strict ENOENT retirement proof, deterministic worker fault matrix and tests-only scalar compositor oracle
+
+- **Decision:** keep the guest worker's two-phase VKMS commit and fence gate,
+  but make the failed-attempt state machine ownership-explicit and prove the
+  previously unexercised branches deterministically:
+  1. **BeforeCommit vs AfterCommit classification** (`src/backend/drm_session_worker.rs`):
+     an error before or from the atomic-commit ioctl (commit rejected, nothing
+     accepted) is `BeforeCommit` and may retry within the existing bounded
+     budget (`MAX_PRESENT_ATTEMPTS=3`, 50 ms delay). Every error after a
+     successful atomic ioctl — missing returned CRTC/writeback out-fence
+     descriptor, flip/vblank wait timeout or error, out-fence poll error or
+     unsignaled fence, `WAIT_VBLANK` error, `CRTC_GET_SEQUENCE` error/inactive
+     — is `AfterCommit` and is immediately fatal for the epoch: no retry, no
+     reuse or explicit release of the pending/quarantined framebuffer or the
+     previous framebuffer, no prep/retire/ack receipt, no inferred completion.
+     It writes `kind=uncertain ... class=after_commit quarantined_fb=FB
+     reused_pending=0 retire_evidence=none fatal_epoch=yes
+     after_commit_uncertain=1`, sets an abandon flag so `Drop` skips explicit
+     RMFB/GEM_CLOSE and the kernel owns cleanup on DRM fd close
+     (owner-death-no-reuse), then exits for the real authority supervisor to
+     replace the worker and restore the committed scene. `BeforeCommit`
+     receipts are `kind=retry ... class=before_commit before_commit_retries=N
+     reused_pending=0` and, on bounded exhaustion, `kind=retry_exhausted ...
+     attempts=3 reused_pending=0 retire_evidence=none fatal_epoch=yes`.
+  2. **Exact `ENOENT` retirement proof:** the previous framebuffer is retained
+     only when `RMFB`, then a `GETFB2` probe that returns the exact `ENOENT`
+     errno, then `DESTROY_DUMB` all succeed. A successful `GETFB2` means still
+     present; any other errno (for example `EIO`) fails the retirement check
+     (`kind=retire_rejected ... verdict=rejected getfb2_result=present|err(errno=N)
+     evidence=rejected fatal_epoch=yes`) with no retire/ack evidence and
+     epoch exit. The pure `classify_retirement` helper and unit tests pin this
+     rule; all `GETFB2` sites in the worker were audited.
+  3. **Deterministic guest fault matrix:** add guest-test-only injection hooks
+     under the existing non-default `drm-session-court` feature and
+     `./lab/run drm-session-court --fault-matrix` (staged `fault_matrix=1`,
+     default off). A per-epoch spec file named by `PIKES_DRM_SESSION_FAULT`
+     selects `epoch`/`frame_seq`/`phase`/`attempts`/`kind` and is read once at
+     worker start; default runs use an empty file and keep default campaign
+     receipts unchanged. The 13 executed cases cover before-commit retry
+     (scanout/capture), bounded before-commit exhaustion, missing CRTC out-fence
+     descriptor, missing writeback out-fence descriptor, delayed
+     `FLIP_COMPLETE`, delayed `VBLANK`, unsignaled CRTC out-fence bounded wait,
+     fence poll error, `WAIT_VBLANK` ioctl error, `CRTC_GET_SEQUENCE` error,
+     unexpected `GETFB2` `EIO` at retirement and simulated still-present
+     `GETFB2`. Each case records non-zero hit counts and asserts ownership
+     invariants, exact-oracle restored/follow-up frames, unchanged
+     stale/duplicate counters, no fake retirement/prep/ack evidence and bounded
+     FD/RSS. The injected missing-writeback-fence case bounds-drains the
+     accepted capture commit before epoch exit to avoid the separate
+     documented VKMS composer limitation while still classifying the missing
+     descriptor as `AfterCommit`; this is not a production fix for that
+     kernel limitation.
+  4. **Tests-only scalar compositor oracle:** add `#[cfg(test)]` simple
+     per-pixel scalar reference functions in `src/backend/software.rs` with
+     explicit channel/alpha/clipping logic and no shared helpers with the
+     optimized path (not compiled into production binaries). Cross-check
+     optimized full compose, damage compose, covered-skip/occlusion, XRGB
+     alpha forcing, empty-damage skip-publish and geometry errors across
+     varied geometries, strides/offsets, damage rects, layer orders and pixel
+     patterns, including row-copy chunk/offset/alpha cases that would catch a
+     shared-helper bug.
+- **Why:** the previous retry loop treated rejected commits and accepted-but-
+  uncertain commits identically and could re-issue a commit reusing a
+  framebuffer whose completion/retirement was unproven; timeout/fence/ioctl
+  failure branches were never exercised by stress campaigns that observed zero
+  retries; the retirement probe accepted any `GETFB2` error as absent; and the
+  full-frame reference shared the masked row-copy helper with the optimized
+  path. These are correctness/observability/independence gaps independent of
+  physical hardware.
+- **Alternatives:** keep one bounded retry loop for all errors (rejected: an
+  accepted commit may still reference the framebuffer; retrying would reuse a
+  pending resource or race retirement); treat non-`ENOENT` `GETFB2` errors as
+  absence (rejected: `EIO`/`EPERM` are not proof of retirement); rely on stress
+  runs to hit the branches (rejected: zero retries in campaigns; deterministic
+  injection needed); make the scalar reference call the optimized helper
+  (rejected: not independent); gate new behavior behind a default-on phase
+  (rejected: default campaign receipts must remain stable); modify the
+  immutable guest kernel/image or work around the VKMS composer fault in
+  production (rejected: out of scope/pins unchanged).
+- **Risk:** `AfterCommit` now fails the worker epoch instead of attempting an
+  in-epoch recovery; the authority supervisor replaces it and restores the
+  committed scene, so recovery latency follows ordinary worker replacement. A
+  transient post-commit error therefore surfaces as an epoch replacement rather
+  than an in-process retry, which is intentional and measurable in fault-matrix
+  receipts. `BeforeCommit` retries remain bounded and only reuse a framebuffer
+  whose commit was rejected. The missing-writeback injection's bounded drain
+  adds guest-only delay in the fault matrix only; default latency/behavior is
+  unchanged (`present_attempts_gt1=0`). Guest injection is not a production
+  feature, has no host access and is compiled only with
+  `drm-session-court`.
+- **Acceptance:** fresh bounded-lab artifacts: `./lab/run test` **109 passed +
+  1 ignored** (52 lib, 8 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 7
+  input, 21 integration, 4 journal; ignored `faults_extended`); feature lib
+  tests **58 passed** (includes 3 worker classification/fault-spec and 4 scalar
+  oracle tests); `./lab/run faults` **101/101 copy + 101/101 arena**;
+  `./lab/run shell -- sh -c 'cargo test --locked --offline --test
+  authority_boundary'` **8/8**; fmt/fmt-fix/default+feature+combined clippy
+  PASS; `./lab/run drm-session-court` PASS unchanged (16 recoveries, 39
+  verified frames, `present_attempts_gt1=0`, FD growth 0, RSS +164 KiB);
+  `--fault-matrix` PASS 13/13 cases executed for seeds 20261225 and 20261226
+  (`before_commit_retries=5 after_commit_uncertain=8 before_commit_exhausted=1
+  retire_rejected=2 fatal_epochs=11 authority_replacements=11
+  quarantined_no_reuse=8 reused_pending=0 fake_retirement_evidence=0
+  oracle=exact...`, FD growth 0, RSS +76/+72 KiB); `./lab/run drm-court` PASS
+  (`ok=105 unsupported=4 failed=0`); `seam`/`gl-seam` PASS. Artifacts and TCG
+  timings are recorded in `docs/evidence.md`.
+- **Reverse if:** a later guest path proves a post-commit error can be
+  retried without reusing or releasing pending resources (for example with an
+  explicit fence-ownership transfer), then a narrower retry policy may be
+  reintroduced with fresh fault-matrix evidence; if VKMS no longer exposes the
+  writeback-composer fault, the injection-only drain can be removed; if the
+  optimized compositor is replaced by an independent oracle at runtime, the
+  tests-only scalar oracle can be revisited. Keep strict exact-`ENOENT`
+  retirement proof, no-reuse on submission uncertainty, and default campaign
+  receipt stability.
