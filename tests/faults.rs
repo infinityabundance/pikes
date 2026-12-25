@@ -336,7 +336,7 @@ fn hundred_seeded_recoveries_preserve_connection_scene_and_bounds() {
         if records.len() > WARMUP_RECOVERIES {
             trend.push((records.len(), sess.fd_count(), sess.rss_kib()));
         }
-        if records.len() % 10 == 0 {
+        if records.len().is_multiple_of(10) {
             println!(
                 "faults: recoveries={} iterations={} last_kind={} last_epoch={} frame={}",
                 records.len(),

@@ -10,7 +10,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{expected_empty_output, make_memfd, FixtureClient, SessionProc};
+use common::{expected_empty_output, make_memfd, BufferSpec, FixtureClient, SessionProc};
 use rustix::process::Signal;
 use wayland_client::protocol::wl_shm;
 
@@ -41,12 +41,14 @@ fn oversized_dimension_commit_rejected_other_client_continues() {
     let file = make_memfd("pikes-hostile-dim", 5000 * 4);
     let (_pool, buffer) = hostile.create_pool_buffer(
         &file,
-        5000 * 4,
-        0,
-        5000,
-        1,
-        5000 * 4,
-        wl_shm::Format::Xrgb8888,
+        BufferSpec {
+            pool_size: 5000 * 4,
+            offset: 0,
+            width: 5000,
+            height: 1,
+            stride: 5000 * 4,
+            format: wl_shm::Format::Xrgb8888,
+        },
     );
     let seq = hostile
         .begin_frame_with_buffer(&buffer, 5000, 1)
@@ -87,12 +89,14 @@ fn snapshot_budget_overflow_rejected_without_copying() {
     let file = make_memfd("pikes-hostile-budget", size as u64);
     let (_pool, buffer) = hostile.create_pool_buffer(
         &file,
-        size as i32,
-        0,
-        4096,
-        4096,
-        4096 * 4,
-        wl_shm::Format::Xrgb8888,
+        BufferSpec {
+            pool_size: size as i32,
+            offset: 0,
+            width: 4096,
+            height: 4096,
+            stride: 4096 * 4,
+            format: wl_shm::Format::Xrgb8888,
+        },
     );
     let before = sess.status();
     let copied_before: u64 = before["snapshot_bytes_copied"].parse().unwrap_or(0);
@@ -137,12 +141,14 @@ fn truncated_shm_pool_does_not_kill_authority_or_other_client() {
     let file = make_memfd("pikes-hostile-truncate", size as u64);
     let (_pool, buffer) = hostile.create_pool_buffer(
         &file,
-        size as i32,
-        0,
-        160,
-        120,
-        160 * 4,
-        wl_shm::Format::Xrgb8888,
+        BufferSpec {
+            pool_size: size,
+            offset: 0,
+            width: 160,
+            height: 120,
+            stride: 160 * 4,
+            format: wl_shm::Format::Xrgb8888,
+        },
     );
     // Shrink the backing memfd behind the server's mapping, so the server's
     // first read faults (SIGBUS) rather than reading a valid committed image.
@@ -199,12 +205,14 @@ fn malformed_buffer_requests_kill_only_the_offending_connection() {
     let file = make_memfd("pikes-bad-stride", size as u64);
     let (_pool, _buffer) = bad_stride.create_pool_buffer(
         &file,
-        size as i32,
-        0,
-        160,
-        120,
-        100,
-        wl_shm::Format::Xrgb8888,
+        BufferSpec {
+            pool_size: size,
+            offset: 0,
+            width: 160,
+            height: 120,
+            stride: 100,
+            format: wl_shm::Format::Xrgb8888,
+        },
     );
     assert!(
         bad_stride.wait_protocol_error(T),
@@ -224,12 +232,14 @@ fn malformed_buffer_requests_kill_only_the_offending_connection() {
     let file2 = make_memfd("pikes-bad-format", size as u64);
     let (_pool2, _buffer2) = bad_format.create_pool_buffer(
         &file2,
-        size as i32,
-        0,
-        160,
-        120,
-        160 * 4,
-        wl_shm::Format::Rgb565,
+        BufferSpec {
+            pool_size: size,
+            offset: 0,
+            width: 160,
+            height: 120,
+            stride: 160 * 4,
+            format: wl_shm::Format::Rgb565,
+        },
     );
     assert!(
         bad_format.wait_protocol_error(T),

@@ -48,11 +48,11 @@ fn real_connection_survives_worker_kill_and_restores_frame() {
     // Restored scene shows A, not the uncommitted overwrite.
     let (hdr_a2, _) = sess.wait_output(2, 1, T);
     assert!(hdr_a2.epoch >= 2);
-    assert_eq!(hdr_a2.pid as u32, sess.worker_pid());
+    assert_eq!(hdr_a2.pid, sess.worker_pid());
     assert_ne!(sess.worker_pid(), worker_pid_before);
 
     // Distinct frame B over the original connection.
-    session_commit_and_verify(&mut sess, &mut client, 2);
+    session_commit_and_verify(&sess, &mut client, 2);
     let status_final = sess.status();
     assert_eq!(status_final["accepted_connections"], "1");
     assert_eq!(status_final["active_connections"], "1");
@@ -107,7 +107,7 @@ fn kill_at_each_submission_and_retirement_boundary() {
         client.wait_released(seq_b + 1, T).expect("release B");
 
         // Continue over the same connection with frame C.
-        session_commit_and_verify(&mut sess, &mut client, 3);
+        session_commit_and_verify(&sess, &mut client, 3);
         let status = sess.status();
         assert_eq!(status["accepted_connections"], "1", "point {point}");
         assert_eq!(status["active_connections"], "1", "point {point}");
@@ -186,7 +186,7 @@ fn client_disconnect_during_recovery_keeps_second_client() {
                 && s.get("epoch")
                     .and_then(|e| e.parse::<u64>().ok())
                     .unwrap_or(0)
-                    >= epoch0 + 1
+                    > epoch0
         },
         T,
         "recovering with paused worker",

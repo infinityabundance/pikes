@@ -642,6 +642,13 @@ cmd_fmt() {
         cargo fmt --all -- --check
 }
 
+cmd_fmt_fix() {
+    require_image; compute_budget; refuse_budget; check_disk
+    _out="$(artifact_dir fmt-fix)"
+    run_bounded "fmt-fix" "$PIKES_IMAGE_TAG" "1000:1000" "none" 300 "$_out" "rw" -- \
+        cargo fmt --all
+}
+
 cmd_clippy() {
     require_image; compute_budget; refuse_budget; check_disk
     _out="$(artifact_dir clippy)"
@@ -692,6 +699,7 @@ case "$cmd" in
     faults)  cmd_faults "$@" ;;
     bench)   cmd_bench "$@" ;;
     fmt)     cmd_fmt "$@" ;;
+    fmt-fix) cmd_fmt_fix "$@" ;;
     clippy)  cmd_clippy "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
     clean)   cmd_clean "$@" ;;
@@ -709,6 +717,7 @@ commands:
   faults      run the fault-injection court inside the bounded container
   bench       run the same-backend benchmark suite inside the bounded container
   fmt         cargo fmt --check inside the bounded container
+  fmt-fix     cargo fmt --all inside the bounded container (repo writable)
   clippy      cargo clippy -D warnings inside the bounded container
   omarchy     pinned Omarchy shell fixture court (unavailable at M0)
   shell -- .. run a command inside the bounded container (source read-only)

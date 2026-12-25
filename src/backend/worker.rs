@@ -250,7 +250,7 @@ impl Worker {
             return Err("hello fd count mismatch".to_string());
         }
         let mut next = BTreeMap::new();
-        for (meta, fd) in metas.into_iter().zip(fds.into_iter()) {
+        for (meta, fd) in metas.into_iter().zip(fds) {
             let pixels = Self::import(&meta, fd)?;
             next.insert(meta.surface, LayerPixels { meta, pixels });
         }

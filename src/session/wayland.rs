@@ -192,7 +192,7 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                     },
                 );
             }
-            xdg_surface::Request::GetPopup { id: _, .. } => {
+            xdg_surface::Request::GetPopup { .. } => {
                 // Popups are outside the M0 slice; reject explicitly rather
                 // than pretending to configure an unsupported surface.
                 data.wm_base

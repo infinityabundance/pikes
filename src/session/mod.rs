@@ -315,7 +315,7 @@ impl SessionState {
         if let Some((_connection, callbacks)) = self.callbacks.remove(&seq) {
             let now = self.now_ms();
             for callback in callbacks {
-                let _ = callback.done(now);
+                callback.done(now);
             }
         }
     }
@@ -865,7 +865,7 @@ impl SessionState {
         }
         let now = self.now_ms();
         for callback in callbacks {
-            let _ = callback.done(now);
+            callback.done(now);
         }
     }
 
@@ -1366,7 +1366,7 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
             };
 
             let mut retired_index: Option<usize> = None;
-            for (target, revents) in targets.into_iter().zip(revents.into_iter()) {
+            for (target, revents) in targets.into_iter().zip(revents) {
                 if !revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
                     continue;
                 }

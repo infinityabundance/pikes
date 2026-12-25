@@ -37,10 +37,7 @@ pub fn parse_status(response: &str) -> BTreeMap<String, String> {
 pub fn status(runtime_dir: &Path) -> io::Result<BTreeMap<String, String>> {
     let response = ctl_request(runtime_dir, "status")?;
     if !response.starts_with("ok\n") {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("ctl status failed: {response}"),
-        ));
+        return Err(io::Error::other(format!("ctl status failed: {response}")));
     }
     Ok(parse_status(&response))
 }

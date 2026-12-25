@@ -46,7 +46,7 @@ pub fn fixture_pixels(frame: u32, width: u32, height: u32) -> Vec<u8> {
 /// Independent prediction of the empty-scene headless output.
 pub fn expected_empty_output() -> Vec<u8> {
     let mut out = vec![0u8; (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize];
-    for chunk in out.chunks_exact_mut(4) {
+    for chunk in out.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&pikes::backend::software::BACKGROUND);
     }
     out
@@ -64,6 +64,17 @@ pub fn expected_output(frame: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// wl_shm pool/buffer geometry supplied by hostile-input tests.
+#[derive(Clone, Copy, Debug)]
+pub struct BufferSpec {
+    pub pool_size: i32,
+    pub offset: i32,
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+    pub format: wl_shm::Format,
 }
 
 /// Create a memfd-backed client SHM segment of `size` bytes.
@@ -575,15 +586,20 @@ impl FixtureClient {
     pub fn create_pool_buffer(
         &self,
         file: &File,
-        pool_size: i32,
-        offset: i32,
-        width: i32,
-        height: i32,
-        stride: i32,
-        format: wl_shm::Format,
+        spec: BufferSpec,
     ) -> (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
-        let pool = self.shm.create_pool(file.as_fd(), pool_size, &self.qh, ());
-        let buffer = pool.create_buffer(offset, width, height, stride, format, &self.qh, ());
+        let pool = self
+            .shm
+            .create_pool(file.as_fd(), spec.pool_size, &self.qh, ());
+        let buffer = pool.create_buffer(
+            spec.offset,
+            spec.width,
+            spec.height,
+            spec.stride,
+            spec.format,
+            &self.qh,
+            (),
+        );
         let _ = self.conn.flush();
         (pool, buffer)
     }
@@ -664,7 +680,6 @@ impl FixtureClient {
                 tv_nsec: 5_000_000,
             };
             let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
-            drop(pfds);
             if ready {
                 let _ = guard.read();
             } else {
@@ -762,7 +777,6 @@ impl FixtureClient {
             let fd = guard.connection_fd();
             let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
             let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
-            drop(pfds);
             if ready {
                 match guard.read() {
                     Ok(_) => {}
@@ -812,7 +826,6 @@ fn pump_until<F: FnMut(&ClientState) -> bool>(
         let fd = guard.connection_fd();
         let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
         let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
-        drop(pfds);
         if ready {
             match guard.read() {
                 Ok(_) => {}

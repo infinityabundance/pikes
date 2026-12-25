@@ -20,7 +20,7 @@ pub fn compose(width: u32, height: u32, layers: &[LayerPixels]) -> Vec<u8> {
         .saturating_mul(height as usize)
         .saturating_mul(4);
     let mut out = vec![0u8; out_len];
-    for chunk in out.chunks_exact_mut(4) {
+    for chunk in out.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&BACKGROUND);
     }
     let out_w = width as i64;
@@ -114,7 +114,7 @@ mod tests {
             pixels: vec![9u8; 4 * 4 * 4],
         };
         let out = compose(2, 2, &[layer]);
-        assert_eq!(out, vec![9, 9, 9, 255].repeat(4));
+        assert_eq!(out, [9u8, 9, 9, 255].repeat(4));
     }
 
     #[test]
