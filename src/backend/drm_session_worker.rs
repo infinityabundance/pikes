@@ -37,8 +37,10 @@ use super::drm_session_keeper::{KeeperPool, KEEPER_ENV};
 use super::software::compose_views_into;
 use super::worker::{
     load_pixels, report_presentation_with_fault, worker_send, FaultPoint, FaultState,
-    ImportedLayer, WorkerOptions, FAULT_EXIT_START,
+    ImportedLayer, WorkerOptions,
 };
+#[cfg(feature = "lab-hooks")]
+use crate::backend::worker::FAULT_EXIT_START;
 use crate::core::MAX_LAYERS;
 use crate::ipc::{recv_message_into, IpcError, Message};
 
@@ -1713,6 +1715,7 @@ impl GuestWorker {
 /// error. Reuses the production worker argument surface and IPC semantics.
 pub fn run_guest_worker(opts: WorkerOptions) -> Result<(), String> {
     let fault = FaultState::new(opts.fault.clone(), opts.fault_marker.clone())?;
+    #[cfg(feature = "lab-hooks")]
     if opts.fault.as_deref() == Some(FAULT_EXIT_START) {
         return Ok(());
     }

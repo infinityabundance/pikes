@@ -1,7 +1,20 @@
 //! Session authority: owns Wayland connections, protocol state, committed
 //! scene snapshots, worker epochs and recovery. Never renders frames.
 
+mod control;
+#[cfg(feature = "lab-hooks")]
+mod hooks;
+mod in_process;
+mod input_source;
+mod lock_auth;
+mod snapshot;
+mod status;
+mod trust;
 mod wayland;
+#[cfg(feature = "lab-hooks")]
+pub use hooks::{OutputFault, OutputFaultStage, TestPresenterFail, TestPresenterFailKind};
+use in_process::InProcessRenderOp;
+use input_source::InputSourceConnection;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -21,7 +34,6 @@ use rustix::io::{fcntl_setfd, FdFlags};
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 use rustix::net::sockopt::socket_peercred;
 use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
-use rustix::process::geteuid;
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
@@ -48,15 +60,14 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 
 use crate::arena::{arena_capacity, AuthorityArena};
-use crate::backend::software::{
-    covered_by_opaque_layer, layer_rect, FrameComposer, LayerView, Rect,
-};
-use crate::backend::worker::FAULT_NAMES;
+use crate::backend::software::FrameComposer;
 use crate::core::input::{InputRect, InputResult, InputState, LayerInputSurface, LockInputSurface};
+#[cfg(feature = "lab-hooks")]
+use crate::core::journal::InputCommandKind;
 use crate::core::journal::{
-    failure_code, state_error_code, FaultKind, InputCommandKind, InputOutcome,
-    InputSourceEventKind, IpcRejectReason, Journal, JournalEvent, OutputFailureStage,
-    SnapshotRejectReason, SpawnRefuseReason, WmSceneOutcome, MAX_SNAPSHOT_RECORDS,
+    failure_code, state_error_code, FaultKind, InputOutcome, InputSourceEventKind, IpcRejectReason,
+    Journal, JournalEvent, OutputFailureStage, SnapshotRejectReason, SpawnRefuseReason,
+    WmSceneOutcome, MAX_SNAPSHOT_RECORDS,
 };
 use crate::core::layer::{compute_geometry, LayerError, LayerKind, LayerRegistry, LayerState};
 use crate::core::lock::{
@@ -138,19 +149,6 @@ const MAX_CONTROL_REAPS_PER_ITERATION: usize = 2;
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_millis(1000);
 const CONTROL_MAX_LIFETIME: Duration = Duration::from_secs(5);
 
-/// Bounds for the optional private input-source IPC (`input.sock`). The
-/// authority accepts one active same-uid source connection at a time (a new
-/// connection replaces the old one, releasing held physical input), reads at
-/// most `MAX_INPUT_LINE_BYTES`-bounded lines incrementally from the event loop
-/// and never blocks protocol/presentation dispatch on a stalled source.
-const MAX_INPUT_LINE_BYTES: usize = 256;
-const MAX_INPUT_READ_CALLS_PER_ITERATION: usize = 4;
-const MAX_INPUT_EVENTS_PER_ITERATION: usize = 32;
-const MAX_INPUT_BYTES_PER_ITERATION: usize = 2048;
-const MAX_INPUT_NAME_LEN: usize = 31;
-const INPUT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_INPUT_ACCEPTS_PER_ITERATION: usize = 2;
-
 /// Peer credentials captured at accept time for a private control connection.
 /// Used only to gate authenticated takeover commands; ordinary control
 /// commands keep their existing trusted-local harness semantics.
@@ -196,44 +194,6 @@ impl ControlConnection {
         self.deadline = Self::deadline_after(self.accepted_at, now);
     }
 }
-
-/// One active private input-source connection (neutral normalized events only;
-/// no device paths, keymap or device-driver state live in the authority).
-struct InputSourceConnection {
-    stream: UnixStream,
-    read_buf: [u8; MAX_INPUT_LINE_BYTES],
-    read_len: usize,
-    hello_done: bool,
-    caps_keyboard: bool,
-    caps_pointer: bool,
-    name: String,
-    accepted_at: Instant,
-}
-
-impl InputSourceConnection {
-    fn new(stream: UnixStream, now: Instant) -> Self {
-        Self {
-            stream,
-            read_buf: [0u8; MAX_INPUT_LINE_BYTES],
-            read_len: 0,
-            hello_done: false,
-            caps_keyboard: false,
-            caps_pointer: false,
-            name: String::new(),
-            accepted_at: now,
-        }
-    }
-
-    fn caps_label(&self) -> String {
-        match (self.caps_keyboard, self.caps_pointer) {
-            (true, true) => "keyboard,pointer".to_string(),
-            (true, false) => "keyboard".to_string(),
-            (false, true) => "pointer".to_string(),
-            _ => "-".to_string(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotTransport {
     /// Copy client rows into a scratch buffer, write the memfd, seal it
@@ -247,112 +207,6 @@ pub enum SnapshotTransport {
     /// once and receives `(offset, len)` slices without per-frame memfd,
     /// mapping or descriptor transfer.
     Arena,
-}
-
-/// Test-only presenter failure injection kind. Never set unless explicitly
-/// requested by the lab court; bounded and deterministic (no shell/path
-/// evaluation).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TestPresenterFailKind {
-    /// `spawn_worker` refuses before starting a worker process.
-    Spawn,
-    /// The spawned worker exits before Ready (`exit_start` fault).
-    ExitStart,
-}
-
-impl TestPresenterFailKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Spawn => "spawn",
-            Self::ExitStart => "exit_start",
-        }
-    }
-}
-
-/// Bounded test-only fault injected into spawns of one presenter mode.
-/// `remaining` decrements for each matching spawn attempt until exhausted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TestPresenterFail {
-    pub mode: PresenterMode,
-    pub kind: TestPresenterFailKind,
-    pub remaining: u32,
-}
-
-impl TestPresenterFail {
-    /// Parse `MODE[:KIND][:COUNT]` with MODE software|accelerated|guest,
-    /// KIND spawn|exit_start, COUNT a positive bounded counter (default 1).
-    pub fn parse(spec: &str) -> Result<Self, String> {
-        let mut parts = spec.split(':');
-        let mode = match parts.next() {
-            Some("software") => PresenterMode::Software,
-            Some("accelerated") => PresenterMode::Accelerated,
-            Some("guest") => PresenterMode::Guest,
-            Some(other) => return Err(format!("unknown presenter mode in test fault: {other}")),
-            None => return Err("empty test presenter fault spec".to_string()),
-        };
-        let second = parts.next();
-        let third = parts.next();
-        if parts.next().is_some() {
-            return Err(format!("invalid test presenter fault spec: {spec}"));
-        }
-        let parse_kind = |value: &str| match value {
-            "spawn" => Some(TestPresenterFailKind::Spawn),
-            "exit_start" | "exit" => Some(TestPresenterFailKind::ExitStart),
-            _ => None,
-        };
-        let parse_count = |value: &str| {
-            value
-                .parse::<u32>()
-                .ok()
-                .filter(|count| *count > 0)
-                .ok_or_else(|| format!("invalid test presenter fault count: {value}"))
-        };
-        let (kind, remaining) = match (second, third) {
-            (None, None) => (TestPresenterFailKind::Spawn, 1),
-            (Some(value), None) => match parse_kind(value) {
-                Some(kind) => (kind, 1),
-                None => (TestPresenterFailKind::Spawn, parse_count(value)?),
-            },
-            (Some(kind), Some(count)) => {
-                let kind = parse_kind(kind)
-                    .ok_or_else(|| format!("unknown test presenter fault kind: {kind}"))?;
-                (kind, parse_count(count)?)
-            }
-            _ => unreachable!("split parts exhausted"),
-        };
-        Ok(Self {
-            mode,
-            kind,
-            remaining,
-        })
-    }
-
-    pub fn label(&self) -> String {
-        format!(
-            "{}:{}:{}",
-            self.mode.label(),
-            self.kind.label(),
-            self.remaining
-        )
-    }
-}
-
-/// Deterministic output-establishment failure injection for tests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputFaultStage {
-    /// Fail before creating the new epoch output file.
-    Create,
-    /// Fail after creating, before initializing (invalidating) its header.
-    Invalidate,
-    /// Fail after initializing, before publishing the output symlink.
-    Publish,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OutputFault {
-    pub stage: OutputFaultStage,
-    /// Rotation attempts to fail; `0` fails every attempt.
-    pub remaining: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -371,9 +225,11 @@ pub struct SessionConfig {
     /// code, composition in the authority, no worker process/IPC/memfd). Not a
     /// supported recovery/session mode; used only for the lab baseline.
     pub in_process_presenter: bool,
-    /// Persistent fault injected into every spawned worker (crash-loop tests).
+    /// Lab-only persistent worker fault injection (feature `lab-hooks`).
+    #[cfg(feature = "lab-hooks")]
     pub worker_fault: Option<String>,
-    /// Deterministic output-establishment failure injection (tests only).
+    /// Lab-only deterministic output-establishment failure injection.
+    #[cfg(feature = "lab-hooks")]
     pub output_fault: Option<OutputFault>,
     /// Enable the M1.2 authority-owned minimal tiling/focus/workspace WM.
     /// Default off preserves the M0/M1 unmanaged stacked-toplevel contract.
@@ -387,15 +243,24 @@ pub struct SessionConfig {
     /// Configured trusted-locker executable allowlist (canonical paths). Empty
     /// defaults fail-closed: every session-lock request is rejected.
     pub trusted_lockers: Vec<PathBuf>,
-    /// Test-only deterministic simulation hook: while this path exists, retired
-    /// worker processes are kept quarantined without `try_wait` reaping to
-    /// simulate an unreapable (D-state) child. Never set in production.
+    /// Configured trusted input-source broker executable allowlist (canonical
+    /// paths). Empty defaults fail-closed: every input-source connection is
+    /// rejected without displacing any active source.
+    pub trusted_input_sources: Vec<PathBuf>,
+    /// Lab-only deterministic quarantine-hold simulation hook.
+    #[cfg(feature = "lab-hooks")]
     pub test_quarantine_hold: Option<PathBuf>,
     /// Bind the optional private `input.sock` input-source IPC. Default off:
     /// the synthetic `ctl.sock` hooks remain the only default lab input path.
     pub input_source_enabled: bool,
-    /// Test-only bounded presenter failure injection (never set in production).
+    /// Lab-only bounded presenter failure injection.
+    #[cfg(feature = "lab-hooks")]
     pub test_presenter_fail: Option<TestPresenterFail>,
+    /// Lab-only failure-rate budget override `(max_failures_in_window,
+    /// window_ms)` used by recovery courts that intentionally perform many
+    /// rapid kills; production always uses the built-in defaults.
+    #[cfg(feature = "lab-hooks")]
+    pub test_presenter_failure_budget: Option<(u32, u64)>,
 }
 
 impl SessionConfig {
@@ -409,15 +274,22 @@ impl SessionConfig {
             snapshot_transport: SnapshotTransport::Copy,
             presenter_mode: PresenterMode::Software,
             in_process_presenter: false,
+            #[cfg(feature = "lab-hooks")]
             worker_fault: None,
+            #[cfg(feature = "lab-hooks")]
             output_fault: None,
             wm_enabled: false,
             theme_path: None,
             background: crate::backend::software::BACKGROUND,
             trusted_lockers: Vec::new(),
+            trusted_input_sources: Vec::new(),
+            #[cfg(feature = "lab-hooks")]
             test_quarantine_hold: None,
             input_source_enabled: false,
+            #[cfg(feature = "lab-hooks")]
             test_presenter_fail: None,
+            #[cfg(feature = "lab-hooks")]
+            test_presenter_failure_budget: None,
         }
     }
 }
@@ -489,14 +361,6 @@ impl SnapshotEntry {
     }
 }
 
-#[derive(Clone)]
-enum InProcessRenderOp {
-    Hello(Vec<Layer>),
-    Scene(Vec<Layer>),
-    Present(Layer),
-    Remove(SurfaceKey),
-}
-
 fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
     LayerMeta {
         surface: layer.surface,
@@ -511,45 +375,6 @@ fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
         format: layer.format,
         stack,
     }
-}
-
-/// Content identity used by the benchmark-only in-process presenter, matching
-/// the worker's unchanged-layer reuse rule (stack ordering is separate).
-fn in_process_meta_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
-    a.surface == b.surface
-        && a.snapshot == b.snapshot
-        && a.generation == b.generation
-        && a.width == b.width
-        && a.height == b.height
-        && a.x == b.x
-        && a.y == b.y
-        && a.tile_width == b.tile_width
-        && a.tile_height == b.tile_height
-        && a.format == b.format
-}
-
-fn in_process_reused_layers(old: &[LayerMeta], next: &[LayerMeta]) -> u32 {
-    let mut remaining: Vec<LayerMeta> = old.to_vec();
-    let mut reused = 0u32;
-    for meta in next {
-        if let Some(index) = remaining
-            .iter()
-            .position(|candidate| in_process_meta_eq(candidate, meta))
-        {
-            remaining.remove(index);
-            reused = reused.saturating_add(1);
-        }
-    }
-    reused
-}
-
-fn in_process_rect_area(rect: Rect, width: u32, height: u32) -> u32 {
-    let clipped = rect.clip_to(width, height);
-    if clipped.is_empty() {
-        return 0;
-    }
-    let area = clipped.width().saturating_mul(clipped.height());
-    u32::try_from(area).unwrap_or(u32::MAX)
 }
 
 pub(crate) struct XdgSurfaceRecord {
@@ -996,12 +821,16 @@ struct WorkerRuntime {
     started_at: Option<Instant>,
     pending_spawn: Option<(u64, Instant)>,
     retired: Vec<RetiredWorker>,
+    #[cfg(feature = "lab-hooks")]
     pending_fault: Option<String>,
+    #[cfg(feature = "lab-hooks")]
     current_fault_marker: Option<PathBuf>,
+    #[cfg(feature = "lab-hooks")]
     fault_counter: u64,
     outstanding_since: Option<Instant>,
     last_progress: Instant,
     shadow: WorkerSceneShadow,
+    #[cfg(feature = "lab-hooks")]
     test_presenter_fail: Option<TestPresenterFail>,
 }
 
@@ -1015,12 +844,16 @@ impl WorkerRuntime {
             started_at: None,
             pending_spawn: None,
             retired: Vec::new(),
+            #[cfg(feature = "lab-hooks")]
             pending_fault: None,
+            #[cfg(feature = "lab-hooks")]
             current_fault_marker: None,
+            #[cfg(feature = "lab-hooks")]
             fault_counter: 0,
             outstanding_since: None,
             last_progress: now,
             shadow: WorkerSceneShadow::default(),
+            #[cfg(feature = "lab-hooks")]
             test_presenter_fail: None,
         }
     }
@@ -1041,6 +874,7 @@ pub struct SessionState {
     output_epoch: u64,
     output_file: File,
     output_writer: FrameWriterState,
+    #[cfg(feature = "lab-hooks")]
     output_fault: Option<OutputFault>,
     arena: Option<AuthorityArena>,
     arena_retire: Vec<ArenaRetire>,
@@ -1143,6 +977,8 @@ pub struct SessionState {
     /// normalized input events; broker-owned device access stays off-authority).
     input_source_listener: Option<UnixListener>,
     input_source: Option<InputSourceConnection>,
+    /// Bounded pending-handshake slots; never displace the active source.
+    input_source_pending: Vec<InputSourceConnection>,
     input_source_accepted: u64,
     input_source_events: u64,
     input_source_rejected: u64,
@@ -1183,6 +1019,13 @@ impl SessionState {
         (self.started.elapsed().as_millis() & 0xFFFF_FFFF) as u32
     }
 
+    /// Monotonic event timestamp in milliseconds, sampled only on transitions
+    /// (failure/status/control events), never on the frame hot path.
+    fn monotonic_ms(&self) -> u64 {
+        let ms = self.started.elapsed().as_millis();
+        u64::try_from(ms).unwrap_or(u64::MAX)
+    }
+
     fn set_last_error(&mut self, msg: impl Into<String>) {
         self.last_worker_error = msg.into();
     }
@@ -1202,10 +1045,12 @@ impl SessionState {
         self.state_generation = self.state_generation.saturating_add(1);
     }
 
+    #[cfg(feature = "lab-hooks")]
     fn note_input_injection(&mut self, kind: InputCommandKind, outcome: InputOutcome) {
         self.record_journal(JournalEvent::InputInjection { kind, outcome });
     }
 
+    #[cfg(feature = "lab-hooks")]
     fn note_input_rejected(&mut self, kind: InputCommandKind) {
         self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
         self.record_journal(JournalEvent::InputRejected { kind });
@@ -1718,230 +1563,6 @@ impl SessionState {
         if let Err(err) = self.wm_try_apply(candidate, had_pending) {
             self.set_last_error(format!("wm transaction deferred: {err:?}"));
         }
-    }
-
-    /// One-line deterministic status description of every tracked window:
-    /// `conn:surface:ws:x:y:tile_w:tile_h:src_w:src_h:cfg_w:cfg_h:cfg_active:focus:visible`
-    /// separated by `;`, ordered by workspace then stable window order.
-    fn wm_layout_status(&self) -> String {
-        let current = self.wm.current_workspace();
-        let mut entries = Vec::new();
-        for workspace in 0..WORKSPACE_COUNT {
-            let order = self.wm.workspace_windows(workspace);
-            let area = self.usable_area_for(&self.layer_stack);
-            let layout = self.wm.layout_in_area(workspace, area);
-            for (index, key) in order.iter().enumerate() {
-                let tile = layout.get(index).map(|(_, tile)| *tile).unwrap_or_default();
-                let scene = self.core.scene.get(key);
-                let src_w = scene.map(|layer| layer.width).unwrap_or(0);
-                let src_h = scene.map(|layer| layer.height).unwrap_or(0);
-                let record = self
-                    .surfaces
-                    .get(key)
-                    .and_then(|surface| self.xdg_records.get(&surface.id()));
-                let (cfg_w, cfg_h, cfg_active) = match record {
-                    Some(record) => {
-                        let (w, h) = record.configured_size.unwrap_or((0, 0));
-                        (w, h, record.configured_active)
-                    }
-                    None => (0, 0, false),
-                };
-                let focused = self.wm.focused_in(workspace) == Some(*key);
-                let visible = workspace == current && !tile.is_empty();
-                entries.push(format!(
-                    "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-                    key.connection.0,
-                    key.surface,
-                    workspace + 1,
-                    tile.x,
-                    tile.y,
-                    tile.width,
-                    tile.height,
-                    src_w,
-                    src_h,
-                    cfg_w,
-                    cfg_h,
-                    u8::from(cfg_active),
-                    u8::from(focused),
-                    u8::from(visible),
-                ));
-            }
-        }
-        let mut text = entries.join(";");
-        if text.len() > MAX_WM_STATUS_BYTES {
-            // All fields are ASCII digits/separators; find a safe ASCII cut.
-            let mut cut = MAX_WM_STATUS_BYTES;
-            while cut > 0 && !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            text.truncate(cut);
-        }
-        if text.is_empty() {
-            "-".to_string()
-        } else {
-            text
-        }
-    }
-
-    /// Bounded authority state snapshot for the native Omarchy adapter.
-    ///
-    /// Every value is authority-owned and either numeric, a validated label or
-    /// hex-encoded text; untrusted client strings never appear raw. Lines are
-    /// key=value and the whole response is capped at `MAX_OMARCHY_STATE_BYTES`.
-    fn omarchy_state_text(&self) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        let _ = writeln!(out, "v=1");
-        let _ = writeln!(out, "wm={}", u8::from(self.config.wm_enabled));
-        let current = self.wm.current_workspace();
-        let _ = writeln!(out, "workspace={}", current + 1);
-        let _ = writeln!(out, "workspace_count={WORKSPACE_COUNT}");
-        for workspace in 0..WORKSPACE_COUNT {
-            let _ = writeln!(
-                out,
-                "workspace_entry={},{},{}",
-                workspace + 1,
-                u8::from(workspace == current),
-                self.wm.workspace_windows(workspace).len()
-            );
-        }
-        let focus = self.wm.focused();
-        let focus_key = focus
-            .map(|key| format!("{}:{}", key.connection.0, key.surface))
-            .unwrap_or_else(|| "-".to_string());
-        let (focus_app, focus_title) = focus.map(|key| self.window_labels(key)).unwrap_or_default();
-        let _ = writeln!(out, "focus_key={focus_key}");
-        let _ = writeln!(out, "focus_app_hex={}", hex_encode(&focus_app));
-        let _ = writeln!(out, "focus_title_hex={}", hex_encode(&focus_title));
-        let _ = writeln!(
-            out,
-            "locked={}",
-            u8::from(self.lock_phase != SessionLockPhase::Unlocked)
-        );
-        let _ = writeln!(out, "lock_phase={}", self.lock_phase.label());
-        let _ = writeln!(
-            out,
-            "theme_source={}",
-            if self.theme_background.is_some() {
-                "file"
-            } else {
-                "default"
-            }
-        );
-        let _ = writeln!(
-            out,
-            "theme_background={}",
-            self.theme_background.as_deref().unwrap_or("-")
-        );
-        let _ = writeln!(
-            out,
-            "theme_foreground={}",
-            self.theme_foreground.as_deref().unwrap_or("-")
-        );
-        let _ = writeln!(
-            out,
-            "theme_accent={}",
-            self.theme_accent.as_deref().unwrap_or("-")
-        );
-        let area = self.usable_area_for(&self.layer_stack);
-        let _ = writeln!(
-            out,
-            "usable_area={},{},{},{}",
-            area.x, area.y, area.width, area.height
-        );
-        let _ = writeln!(out, "layers_mapped={}", self.layer_stack.mapped_count());
-        let mut total = 0usize;
-        let mut emitted = 0usize;
-        let mut truncated = false;
-        for workspace in 0..WORKSPACE_COUNT {
-            let order = self.wm.workspace_windows(workspace);
-            let layout = self.wm.layout_in_area(workspace, area);
-            for (index, key) in order.iter().enumerate() {
-                total += 1;
-                if emitted >= MAX_LAYERS {
-                    truncated = true;
-                    continue;
-                }
-                let tile = layout.get(index).map(|(_, tile)| *tile).unwrap_or_default();
-                let (app_id, title) = self.window_labels(*key);
-                let focused = self.wm.focused_in(workspace) == Some(*key);
-                let visible = workspace == current && !tile.is_empty();
-                let line = format!(
-                    "window={}:{},{},{},{},{},{},{},{},{},{}\n",
-                    key.connection.0,
-                    key.surface,
-                    workspace + 1,
-                    tile.x,
-                    tile.y,
-                    tile.width,
-                    tile.height,
-                    u8::from(focused),
-                    u8::from(visible),
-                    hex_encode(&app_id),
-                    hex_encode(&title)
-                );
-                if out.len() + line.len() > MAX_OMARCHY_STATE_BYTES {
-                    truncated = true;
-                    continue;
-                }
-                out.push_str(&line);
-                emitted += 1;
-            }
-        }
-        let _ = writeln!(out, "windows_total={total}");
-        let _ = writeln!(out, "windows_emitted={emitted}");
-        let _ = writeln!(out, "truncated={}", u8::from(truncated));
-        out
-    }
-
-    fn window_labels(&self, key: SurfaceKey) -> (String, String) {
-        let Some(surface) = self.surfaces.get(&key) else {
-            return (String::new(), String::new());
-        };
-        let Some(record) = self.xdg_records.get(&surface.id()) else {
-            return (String::new(), String::new());
-        };
-        (record.app_id.clone(), record.title.clone())
-    }
-
-    fn journal_text(&self) -> String {
-        use std::fmt::Write as _;
-        let snapshot = self.journal.snapshot(MAX_SNAPSHOT_RECORDS);
-        let mut out = String::new();
-        let _ = writeln!(out, "ok");
-        let _ = writeln!(out, "journal_capacity={}", snapshot.capacity);
-        let _ = writeln!(out, "journal_total={}", snapshot.total);
-        let _ = writeln!(out, "journal_dropped={}", snapshot.dropped);
-        let _ = writeln!(out, "journal_stored={}", snapshot.stored);
-        let _ = writeln!(out, "journal_omitted={}", snapshot.omitted);
-        let _ = writeln!(out, "journal_truncated={}", u8::from(snapshot.truncated));
-        let _ = writeln!(
-            out,
-            "journal_oldest_seq={}",
-            snapshot.oldest_stored_seq.unwrap_or(0)
-        );
-        let _ = writeln!(
-            out,
-            "journal_newest_seq={}",
-            snapshot.newest_stored_seq.unwrap_or(0)
-        );
-        let _ = writeln!(out, "journal_returned={}", snapshot.records.len());
-        for record in &snapshot.records {
-            let _ = writeln!(
-                out,
-                "record seq={} gen={} epoch={} kind={} a={} b={} c={} d={}",
-                record.seq,
-                record.state_generation,
-                record.epoch,
-                record.kind.label(),
-                record.a,
-                record.b,
-                record.c,
-                record.d
-            );
-        }
-        let _ = writeln!(out, "end");
-        out
     }
 
     fn dispatch_event(&mut self, event: Event, depth: u32) {
@@ -2831,6 +2452,7 @@ impl SessionState {
     }
 
     /// Consume one injected output-establishment failure for `stage`, if armed.
+    #[cfg(feature = "lab-hooks")]
     fn take_output_fault(&mut self, stage: OutputFaultStage) -> bool {
         let Some(fault) = self.output_fault else {
             return false;
@@ -2858,6 +2480,7 @@ impl SessionState {
     /// generation belonging to a different epoch.
     fn rotate_epoch_output(&mut self, epoch: u64) -> Result<(), String> {
         let new_path = epoch_output_path(&self.runtime_dir, epoch);
+        #[cfg(feature = "lab-hooks")]
         if self.take_output_fault(OutputFaultStage::Create) {
             self.record_journal_at(
                 epoch,
@@ -2881,6 +2504,7 @@ impl SessionState {
                 return Err(format!("create epoch output: {e}"));
             }
         };
+        #[cfg(feature = "lab-hooks")]
         if self.take_output_fault(OutputFaultStage::Invalidate) {
             let _ = fs::remove_file(&new_path);
             self.record_journal_at(
@@ -2921,6 +2545,7 @@ impl SessionState {
                 return Err(format!("output writer state: {e}"));
             }
         };
+        #[cfg(feature = "lab-hooks")]
         if self.take_output_fault(OutputFaultStage::Publish) {
             drop(file);
             let _ = fs::remove_file(&new_path);
@@ -2995,7 +2620,9 @@ impl SessionState {
             return Ok(());
         }
         let current_presenter = self.presenter.current();
+        #[cfg(feature = "lab-hooks")]
         let mut forced_exit_start = false;
+        #[cfg(feature = "lab-hooks")]
         if let Some(fail) = self.worker.test_presenter_fail {
             if fail.mode == current_presenter && fail.remaining > 0 {
                 let remaining = fail.remaining.saturating_sub(1);
@@ -3055,25 +2682,29 @@ impl SessionState {
         let child_arena_raw = child_arena.as_ref().map(|fd| fd.as_raw_fd());
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
 
-        let fault = if forced_exit_start {
-            Some(crate::backend::worker::FAULT_EXIT_START.to_string())
-        } else {
-            self.worker
-                .pending_fault
-                .take()
-                .or_else(|| self.config.worker_fault.clone())
-        };
-        let injected_fault = fault.as_deref().map(fault_kind);
-        self.worker.fault_counter = self.worker.fault_counter.saturating_add(1);
-        let marker = if forced_exit_start {
-            None
-        } else {
-            fault.as_ref().map(|_| {
-                self.runtime_dir.join(format!(
-                    "fault-{}-{}.marker",
-                    epoch.0, self.worker.fault_counter
-                ))
-            })
+        #[cfg(feature = "lab-hooks")]
+        let (fault, marker, injected_fault) = {
+            let fault = if forced_exit_start {
+                Some(crate::backend::worker::FAULT_EXIT_START.to_string())
+            } else {
+                self.worker
+                    .pending_fault
+                    .take()
+                    .or_else(|| self.config.worker_fault.clone())
+            };
+            let injected_fault = fault.as_deref().map(hooks::fault_kind);
+            self.worker.fault_counter = self.worker.fault_counter.saturating_add(1);
+            let marker = if forced_exit_start {
+                None
+            } else {
+                fault.as_ref().map(|_| {
+                    self.runtime_dir.join(format!(
+                        "fault-{}-{}.marker",
+                        epoch.0, self.worker.fault_counter
+                    ))
+                })
+            };
+            (fault, marker, injected_fault)
         };
 
         let mut cmd = Command::new(exe);
@@ -3097,6 +2728,7 @@ impl SessionState {
         if let Some(raw) = child_arena_raw {
             cmd.arg("--arena-fd").arg(raw.to_string());
         }
+        #[cfg(feature = "lab-hooks")]
         if let Some(name) = &fault {
             cmd.arg("--fault").arg(name);
             if let Some(marker) = &marker {
@@ -3116,7 +2748,10 @@ impl SessionState {
         self.worker.child = Some(child);
         self.worker.ipc = Some(parent_fd);
         self.worker.started_at = Some(Instant::now());
-        self.worker.current_fault_marker = marker;
+        #[cfg(feature = "lab-hooks")]
+        {
+            self.worker.current_fault_marker = marker;
+        }
         let now = Instant::now();
         self.worker.outstanding_since = None;
         self.worker.last_progress = now;
@@ -3124,24 +2759,37 @@ impl SessionState {
         if self.presenter.fallback_used() && self.presenter.current() == PresenterMode::Software {
             self.fallback_spawns = self.fallback_spawns.saturating_add(1);
         }
-        if let Some(kind) = injected_fault {
-            self.record_journal_at(epoch.0, JournalEvent::WorkerFaultInjected { fault: kind });
-        }
+        #[cfg(feature = "lab-hooks")]
+        let journal_fault = {
+            if let Some(kind) = injected_fault {
+                self.record_journal_at(epoch.0, JournalEvent::WorkerFaultInjected { fault: kind });
+            }
+            injected_fault.unwrap_or(FaultKind::None)
+        };
+        #[cfg(not(feature = "lab-hooks"))]
+        let journal_fault = FaultKind::None;
         self.record_journal_at(
             epoch.0,
             JournalEvent::WorkerSpawned {
                 attempt: self.core.consecutive_failures,
-                fault: injected_fault.unwrap_or(FaultKind::None),
+                fault: journal_fault,
             },
         );
         Ok(())
     }
 
     fn quarantine_hold_active(&self) -> bool {
-        self.config
-            .test_quarantine_hold
-            .as_deref()
-            .is_some_and(|path| path.exists())
+        #[cfg(feature = "lab-hooks")]
+        {
+            self.config
+                .test_quarantine_hold
+                .as_deref()
+                .is_some_and(|path| path.exists())
+        }
+        #[cfg(not(feature = "lab-hooks"))]
+        {
+            false
+        }
     }
 
     /// Non-blocking retire/reap of a worker child/ipc pair. Never waits on the
@@ -3269,7 +2917,10 @@ impl SessionState {
         self.reader_epochs_dirty = true;
         self.worker.worker_pid = None;
         self.worker.started_at = None;
-        self.worker.current_fault_marker = None;
+        #[cfg(feature = "lab-hooks")]
+        {
+            self.worker.current_fault_marker = None;
+        }
         let child = self.worker.child.take();
         let ipc = self.worker.ipc.take();
         if child.is_none() && ipc.is_none() {
@@ -3316,7 +2967,9 @@ impl SessionState {
                 reason: fallback_reason,
                 failures,
                 epoch: fallback_epoch,
-            } = self.presenter.on_worker_failed(reason, next_epoch)
+            } = self
+                .presenter
+                .on_worker_failed(reason, next_epoch, self.monotonic_ms())
             {
                 self.record_journal_at(
                     fallback_epoch,
@@ -3727,279 +3380,6 @@ impl SessionState {
         }
     }
 
-    /*
-     * M1.4 authority-owned ext-session-lock state and fail-closed policy.
-     */
-
-    /// True iff `pid_raw`/`uid` identify a trusted locker process: same uid as
-    /// the authority and `/proc/<pid>/exe` resolves to a configured trusted
-    /// executable path. Empty allowlist is fail-closed (always false).
-    pub(super) fn peer_is_trusted_locker(&self, pid_raw: i32, uid: u32) -> bool {
-        if self.config.trusted_lockers.is_empty() {
-            return false;
-        }
-        if pid_raw <= 0 || uid != geteuid().as_raw() {
-            return false;
-        }
-        let Ok(exe) = fs::read_link(format!("/proc/{pid_raw}/exe")) else {
-            return false;
-        };
-        let exe = fs::canonicalize(&exe).unwrap_or(exe);
-        self.config
-            .trusted_lockers
-            .iter()
-            .any(|allowed| allowed == &exe)
-    }
-
-    fn quarantine_blocks_lock_acceptance(&self) -> bool {
-        if self.config.in_process_presenter {
-            return false;
-        }
-        if self.worker.retired.len() >= MAX_RETIRED_WORKERS {
-            return true;
-        }
-        if self.needs_lock_fence() && self.worker.retired.len() + 1 >= MAX_RETIRED_WORKERS {
-            return true;
-        }
-        false
-    }
-
-    fn prune_takeover_state(&mut self, now: Instant) {
-        self.lock_takeover_challenges
-            .retain(|challenge| now <= challenge.deadline);
-        if self.lock_takeover_challenges.len() > MAX_TAKEOVER_CHALLENGES {
-            let excess = self.lock_takeover_challenges.len() - MAX_TAKEOVER_CHALLENGES;
-            self.lock_takeover_challenges.drain(..excess);
-        }
-        self.lock_takeover_authorizations
-            .retain(|authorization| now <= authorization.deadline);
-        if self.lock_takeover_authorizations.len() > MAX_TAKEOVER_AUTHORIZATIONS {
-            let excess = self.lock_takeover_authorizations.len() - MAX_TAKEOVER_AUTHORIZATIONS;
-            self.lock_takeover_authorizations.drain(..excess);
-        }
-    }
-
-    fn has_takeover_authorization(&self, pid: u32, uid: u32, now: Instant) -> bool {
-        self.lock_takeover_authorizations
-            .iter()
-            .any(|authorization| {
-                authorization.pid == pid
-                    && authorization.uid == uid
-                    && now <= authorization.deadline
-            })
-    }
-
-    fn consume_takeover_authorization(&mut self, pid: u32, uid: u32, now: Instant) -> bool {
-        let Some(index) = self
-            .lock_takeover_authorizations
-            .iter()
-            .position(|authorization| {
-                authorization.pid == pid
-                    && authorization.uid == uid
-                    && now <= authorization.deadline
-            })
-        else {
-            return false;
-        };
-        self.lock_takeover_authorizations.remove(index);
-        true
-    }
-
-    /// Decide a session-lock request from verified peer identity/channel and
-    /// current fail-closed lock state. Consumes a one-shot takeover
-    /// authorization only when a takeover is actually accepted.
-    pub(super) fn lock_request_decision(
-        &mut self,
-        channel_trusted: bool,
-        pid_raw: i32,
-        uid: u32,
-        connection: ConnectionId,
-    ) -> LockRequestDecision {
-        let now = Instant::now();
-        self.prune_takeover_state(now);
-        let phase = self.lock_phase;
-        let trusted = channel_trusted && self.peer_is_trusted_locker(pid_raw, uid);
-        if !trusted {
-            // Untrusted/bad-policy requests never change state or counters that
-            // imply authorization; rejection accounting is recorded by caller.
-            return LockRequestDecision::RejectUnauthorized;
-        }
-        if pid_raw <= 0 {
-            return LockRequestDecision::RejectUnauthorized;
-        }
-        match phase {
-            SessionLockPhase::Unlocked => {
-                if self.quarantine_blocks_lock_acceptance() {
-                    LockRequestDecision::RejectQuarantine
-                } else {
-                    LockRequestDecision::AcceptNew
-                }
-            }
-            SessionLockPhase::Engaging | SessionLockPhase::Locked => {
-                LockRequestDecision::RejectBusy
-            }
-            SessionLockPhase::Lost => {
-                if self.lock_lost_owner_connection == Some(connection) {
-                    return LockRequestDecision::RejectUnauthorized;
-                }
-                let pid = pid_raw as u32;
-                if !self.has_takeover_authorization(pid, uid, now) {
-                    return LockRequestDecision::RejectTakeoverUnauthorized;
-                }
-                if self.quarantine_blocks_lock_acceptance() {
-                    return LockRequestDecision::RejectQuarantine;
-                }
-                if self.consume_takeover_authorization(pid, uid, now) {
-                    LockRequestDecision::AcceptTakeover
-                } else {
-                    LockRequestDecision::RejectTakeoverUnauthorized
-                }
-            }
-        }
-    }
-
-    pub(super) fn reject_lock_request(
-        &mut self,
-        connection: ConnectionId,
-        decision: LockRequestDecision,
-    ) {
-        self.lock_rejected_requests = self.lock_rejected_requests.saturating_add(1);
-        let event = match decision {
-            LockRequestDecision::RejectUnauthorized => {
-                self.lock_rejected_unauthorized = self.lock_rejected_unauthorized.saturating_add(1);
-                self.set_last_error("session lock request rejected: untrusted locker");
-                crate::core::journal::LockEventKind::RejectedUnauthorized
-            }
-            LockRequestDecision::RejectTakeoverUnauthorized => {
-                self.lock_takeover_rejected_auth =
-                    self.lock_takeover_rejected_auth.saturating_add(1);
-                self.set_last_error(
-                    "session lock request rejected: authenticated trusted takeover required",
-                );
-                crate::core::journal::LockEventKind::TakeoverRejected
-            }
-            LockRequestDecision::RejectQuarantine => {
-                self.lock_rejected_quarantine = self.lock_rejected_quarantine.saturating_add(1);
-                self.set_last_error(
-                    "session lock request rejected: retired worker quarantine full",
-                );
-                crate::core::journal::LockEventKind::RejectedQuarantine
-            }
-            _ => {
-                self.set_last_error("session lock request rejected: session already locked");
-                crate::core::journal::LockEventKind::RejectedSecond
-            }
-        };
-        self.bump_state_generation();
-        self.record_journal(JournalEvent::SessionLock {
-            event,
-            connection: connection.0,
-            count: self.lock_rejected_requests.min(u32::MAX as u64) as u32,
-        });
-    }
-
-    fn control_peer_is_trusted(&self, peer: Option<ControlPeer>) -> Option<ControlPeer> {
-        let peer = peer?;
-        if peer.trusted_locker && self.peer_is_trusted_locker(peer.pid, peer.uid) {
-            Some(peer)
-        } else {
-            None
-        }
-    }
-
-    fn issue_takeover_challenge(&mut self, peer: Option<ControlPeer>) -> String {
-        let now = Instant::now();
-        let Some(peer) = self.control_peer_is_trusted(peer) else {
-            self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
-            self.record_journal(JournalEvent::SessionLock {
-                event: crate::core::journal::LockEventKind::TakeoverRejected,
-                connection: 0,
-                count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
-            });
-            return "err unauthorized trusted locker\n".to_string();
-        };
-        if self.lock_phase != SessionLockPhase::Lost {
-            return "err no lost locked session\n".to_string();
-        }
-        self.prune_takeover_state(now);
-        let nonce = self.lock_takeover_nonce_next.max(1);
-        self.lock_takeover_nonce_next = nonce.saturating_add(1);
-        let pid = peer.pid.max(0) as u32;
-        self.lock_takeover_challenges.retain(|c| c.pid != pid);
-        if self.lock_takeover_challenges.len() >= MAX_TAKEOVER_CHALLENGES {
-            self.lock_takeover_challenges.remove(0);
-        }
-        self.lock_takeover_challenges.push(TakeoverChallenge {
-            nonce,
-            pid,
-            uid: peer.uid,
-            deadline: now + TAKEOVER_TTL,
-        });
-        self.lock_takeover_challenge_count = self.lock_takeover_challenge_count.saturating_add(1);
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::TakeoverChallenge,
-            connection: 0,
-            count: self.lock_takeover_challenges.len() as u32,
-        });
-        self.bump_state_generation();
-        format!("ok nonce={nonce}\n")
-    }
-
-    fn authorize_takeover(&mut self, peer: Option<ControlPeer>, nonce: u64) -> String {
-        let now = Instant::now();
-        let Some(peer) = self.control_peer_is_trusted(peer) else {
-            self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
-            self.record_journal(JournalEvent::SessionLock {
-                event: crate::core::journal::LockEventKind::TakeoverRejected,
-                connection: 0,
-                count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
-            });
-            return "err unauthorized trusted locker\n".to_string();
-        };
-        if self.lock_phase != SessionLockPhase::Lost {
-            return "err no lost locked session\n".to_string();
-        }
-        self.prune_takeover_state(now);
-        let pid = peer.pid.max(0) as u32;
-        // One-shot: any authorize attempt consumes this peer's outstanding
-        // challenge, so wrong/duplicate/replayed nonces cannot be retried.
-        let matched = self.lock_takeover_challenges.iter().any(|challenge| {
-            challenge.pid == pid
-                && challenge.uid == peer.uid
-                && challenge.nonce == nonce
-                && now <= challenge.deadline
-        });
-        self.lock_takeover_challenges.retain(|c| c.pid != pid);
-        if !matched {
-            self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
-            self.record_journal(JournalEvent::SessionLock {
-                event: crate::core::journal::LockEventKind::TakeoverRejected,
-                connection: 0,
-                count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
-            });
-            self.bump_state_generation();
-            return "err invalid or expired takeover nonce\n".to_string();
-        }
-        self.lock_takeover_authorizations.retain(|a| a.pid != pid);
-        if self.lock_takeover_authorizations.len() >= MAX_TAKEOVER_AUTHORIZATIONS {
-            self.lock_takeover_authorizations.remove(0);
-        }
-        self.lock_takeover_authorizations
-            .push(TakeoverAuthorization {
-                pid,
-                uid: peer.uid,
-                deadline: now + TAKEOVER_TTL,
-            });
-        self.lock_takeover_authorized_count = self.lock_takeover_authorized_count.saturating_add(1);
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::TakeoverAuthorized,
-            connection: 0,
-            count: self.lock_takeover_authorizations.len() as u32,
-        });
-        self.bump_state_generation();
-        "ok authorized\n".to_string()
-    }
-
     pub(super) fn lock_owner_object_is(&self, lock_id: &ObjectId) -> bool {
         self.lock_owner_object.as_ref() == Some(lock_id)
             && matches!(
@@ -4215,7 +3595,10 @@ impl SessionState {
         self.reader_epochs_dirty = true;
         self.worker.worker_pid = None;
         self.worker.started_at = None;
-        self.worker.current_fault_marker = None;
+        #[cfg(feature = "lab-hooks")]
+        {
+            self.worker.current_fault_marker = None;
+        }
         self.worker.pending_spawn = None;
         // Non-blocking fence: signal SIGKILL and quarantine the old child/ipc
         // epoch until reaped. The epoch stays in `live_reader_epochs` so its
@@ -5842,471 +5225,6 @@ impl SessionState {
             .fold(0u64, |acc, entry| acc.saturating_add(entry.byte_len()))
     }
 
-    fn create_snapshot(
-        &mut self,
-        buffer: &wl_buffer::WlBuffer,
-        live_bytes: u64,
-        budget_bytes: u64,
-    ) -> Result<SnapshotEntry, String> {
-        enum CopiedSnapshot {
-            Memory(Vec<u8>),
-            Mapped(File),
-            Copy(Vec<u8>),
-            Arena {
-                offset: usize,
-                alloc_len: usize,
-                len: usize,
-            },
-        }
-        self.flush_arena_retire();
-        let snapshots_in_memory = self.config.in_process_presenter;
-        let transport = self.config.snapshot_transport;
-        let copied = with_buffer_contents(
-            buffer,
-            |ptr, len, data| -> Result<(CopiedSnapshot, u32, u32, PixelFormat), &'static str> {
-                let format = match data.format {
-                    wl_shm::Format::Argb8888 => PixelFormat::Argb8888,
-                    wl_shm::Format::Xrgb8888 => PixelFormat::Xrgb8888,
-                    _ => return Err("unsupported format"),
-                };
-                if data.width <= 0 || data.height <= 0 {
-                    return Err("nonpositive dimension");
-                }
-                let width = data.width as u32;
-                let height = data.height as u32;
-                if width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
-                    return Err("dimension over limit");
-                }
-                let row = width.checked_mul(4).ok_or("row overflow")?;
-                let stride = u32::try_from(data.stride).map_err(|_| "negative stride")?;
-                if stride < row {
-                    return Err("stride smaller than row");
-                }
-                let offset = usize::try_from(data.offset).map_err(|_| "negative offset")?;
-                let total = (stride as usize)
-                    .checked_mul(height as usize)
-                    .ok_or("size overflow")?;
-                let end = offset.checked_add(total).ok_or("offset overflow")?;
-                if end > len {
-                    return Err("buffer exceeds pool");
-                }
-                let snap_len = (row as usize)
-                    .checked_mul(height as usize)
-                    .ok_or("snapshot overflow")?;
-                if snap_len > crate::core::MAX_SNAPSHOT_BYTES {
-                    return Err("snapshot over limit");
-                }
-                // Aggregate budget is enforced before allocating or copying
-                // the snapshot bytes. New bytes are counted in addition to all
-                // currently live snapshots (conservative; no release credit).
-                if live_bytes.saturating_add(snap_len as u64) > budget_bytes {
-                    return Err("aggregate snapshot budget exceeded");
-                }
-                let copied = if snapshots_in_memory {
-                    let mut snap = vec![0u8; snap_len];
-                    // SAFETY: `ptr` is valid for `len` bytes for the duration of
-                    // this closure (Smithay contract) and the source bounds were
-                    // checked above; `snap` is a distinct allocation of snap_len
-                    // bytes; volatile accesses allow concurrent client mutation.
-                    unsafe {
-                        copy_rows_volatile(
-                            ptr,
-                            snap.as_mut_ptr(),
-                            offset,
-                            stride as usize,
-                            row as usize,
-                            height as usize,
-                        );
-                    }
-                    CopiedSnapshot::Memory(snap)
-                } else if transport == SnapshotTransport::Arena {
-                    let Some(arena) = self.arena.as_mut() else {
-                        return Err("snapshot arena missing");
-                    };
-                    let Some((slot_offset, alloc_len)) = arena.alloc_slot(snap_len) else {
-                        return Err("snapshot arena exhausted");
-                    };
-                    // SAFETY: `ptr` is valid for `len` bytes for the duration of
-                    // this closure (Smithay contract); source bounds were
-                    // checked above; the destination slot was just allocated
-                    // and is not published while being written.
-                    if let Err(reason) = unsafe {
-                        arena.copy_rows_volatile(
-                            slot_offset,
-                            ptr,
-                            offset,
-                            stride as usize,
-                            row as usize,
-                            height as usize,
-                        )
-                    } {
-                        arena.free_slot(slot_offset, alloc_len);
-                        return Err(reason);
-                    }
-                    CopiedSnapshot::Arena {
-                        offset: slot_offset,
-                        alloc_len,
-                        len: snap_len,
-                    }
-                } else if transport == SnapshotTransport::Mapped {
-                    CopiedSnapshot::Mapped(build_sealed_snapshot(
-                        ptr,
-                        offset,
-                        stride as usize,
-                        row as usize,
-                        height as usize,
-                        snap_len,
-                    )?)
-                } else {
-                    let mut snap = vec![0u8; snap_len];
-                    // SAFETY: same validated bounds as above; distinct Vec.
-                    unsafe {
-                        copy_rows_volatile(
-                            ptr,
-                            snap.as_mut_ptr(),
-                            offset,
-                            stride as usize,
-                            row as usize,
-                            height as usize,
-                        );
-                    }
-                    CopiedSnapshot::Copy(snap)
-                };
-                Ok((copied, width, height, format))
-            },
-        );
-        let (copied, width, height, format) = match copied {
-            Ok(Ok(v)) => v,
-            Ok(Err(reason)) => return Err(reason.to_string()),
-            Err(e) => return Err(format!("shm access: {e}")),
-        };
-        let storage = match copied {
-            CopiedSnapshot::Memory(pixels) => SnapshotStorage::Memory(pixels),
-            CopiedSnapshot::Mapped(file) => SnapshotStorage::Sealed(file),
-            CopiedSnapshot::Copy(pixels) => {
-                let fd = memfd_create(
-                    "pikes-snapshot",
-                    MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-                )
-                .map_err(|e| format!("snapshot memfd: {e}"))?;
-                ftruncate(&fd, pixels.len() as u64)
-                    .map_err(|e| format!("snapshot truncate: {e}"))?;
-                let file = File::from(fd);
-                file.write_all_at(&pixels, 0)
-                    .map_err(|e| format!("snapshot write: {e}"))?;
-                fcntl_add_seals(
-                    &file,
-                    SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
-                )
-                .map_err(|e| format!("snapshot seal: {e}"))?;
-                SnapshotStorage::Sealed(file)
-            }
-            CopiedSnapshot::Arena {
-                offset,
-                alloc_len,
-                len,
-            } => SnapshotStorage::Arena {
-                offset,
-                alloc_len,
-                len,
-            },
-        };
-        let byte_len = u64::from(width)
-            .saturating_mul(u64::from(height))
-            .saturating_mul(4);
-        self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(byte_len);
-        self.snapshots_created = self.snapshots_created.saturating_add(1);
-        Ok(SnapshotEntry {
-            storage,
-            width,
-            height,
-            format,
-            sent_epochs: BTreeSet::new(),
-        })
-    }
-
-    fn start_in_process_presenter(&mut self) {
-        let epoch = self.core.epoch;
-        self.dispatch_event(Event::WorkerReady { epoch }, 0);
-    }
-
-    /// Benchmark-only in-process composition from authority memory snapshots.
-    /// Mirrors the worker's ordered layer model, unchanged-layer reuse, damage/
-    /// occlusion decisions, output publication and `PresentedStats` counters,
-    /// without memfd creation, descriptor transfer or worker IPC.
-    fn render_scene_in_process(&mut self, epoch: WorkerEpoch, op: InProcessRenderOp) -> bool {
-        let mut composer = std::mem::take(&mut self.in_process_composer);
-        let old_metas: Vec<LayerMeta> = self.in_process_layers.clone();
-        let ordered: Vec<Layer> = match &op {
-            InProcessRenderOp::Hello(layers) | InProcessRenderOp::Scene(layers) => layers.clone(),
-            InProcessRenderOp::Present(_) | InProcessRenderOp::Remove(_) => {
-                self.core.visible_layers_ordered()
-            }
-        };
-        let new_metas: Vec<LayerMeta> = ordered
-            .iter()
-            .enumerate()
-            .map(|(index, layer)| layer_meta_of(layer, index as u32))
-            .collect();
-        let mut stats = PresentedStats::skipped(0);
-        let mut missing: Option<SnapshotId> = None;
-        let mut ok = false;
-        let mut publish = true;
-        {
-            let mut views: Vec<LayerView<'_>> = Vec::with_capacity(ordered.len());
-            for (index, layer) in ordered.iter().enumerate() {
-                let Some(entry) = self.snapshots.get(&layer.snapshot) else {
-                    missing = Some(layer.snapshot);
-                    break;
-                };
-                let Some(px) = entry.memory() else {
-                    missing = Some(layer.snapshot);
-                    break;
-                };
-                views.push(LayerView {
-                    meta: layer_meta_of(layer, index as u32),
-                    pixels: px,
-                });
-            }
-            if missing.is_none() {
-                ok = true;
-                match &op {
-                    InProcessRenderOp::Hello(_) => {
-                        composer.invalidate();
-                        ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
-                        let reused = in_process_reused_layers(&old_metas, &new_metas);
-                        stats = PresentedStats::full();
-                        stats.reused_layers = reused;
-                    }
-                    InProcessRenderOp::Scene(_) => {
-                        let reused = in_process_reused_layers(&old_metas, &new_metas);
-                        let old_order: Vec<SurfaceKey> =
-                            old_metas.iter().map(|meta| meta.surface).collect();
-                        let new_order: Vec<SurfaceKey> =
-                            new_metas.iter().map(|meta| meta.surface).collect();
-                        if !composer.initialized || old_order != new_order {
-                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
-                            stats = PresentedStats::full();
-                            stats.reused_layers = reused;
-                        } else {
-                            let mut damage = Rect::EMPTY;
-                            for old in &old_metas {
-                                let same = new_metas
-                                    .iter()
-                                    .find(|layer| layer.surface == old.surface)
-                                    .is_some_and(|layer| in_process_meta_eq(old, layer));
-                                if !same {
-                                    damage = damage.union(layer_rect(old));
-                                }
-                            }
-                            for layer in &new_metas {
-                                let same = old_metas
-                                    .iter()
-                                    .find(|old| old.surface == layer.surface)
-                                    .is_some_and(|old| in_process_meta_eq(old, layer));
-                                if !same {
-                                    damage = damage.union(layer_rect(layer));
-                                }
-                            }
-                            let damage = damage.clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
-                            if damage.is_empty() {
-                                publish = false;
-                                stats = PresentedStats::skipped(reused);
-                            } else {
-                                let visible = {
-                                    let mut max_changed_new: Option<usize> = None;
-                                    for (index, layer) in new_metas.iter().enumerate() {
-                                        let same = old_metas
-                                            .iter()
-                                            .find(|old| old.surface == layer.surface)
-                                            .is_some_and(|old| in_process_meta_eq(old, layer));
-                                        if !same {
-                                            max_changed_new = Some(
-                                                max_changed_new.map_or(index, |m| m.max(index)),
-                                            );
-                                        }
-                                    }
-                                    let mut max_removed_old: Option<usize> = None;
-                                    for (index, old) in old_metas.iter().enumerate() {
-                                        if !new_metas
-                                            .iter()
-                                            .any(|layer| layer.surface == old.surface)
-                                        {
-                                            max_removed_old = Some(
-                                                max_removed_old.map_or(index, |m| m.max(index)),
-                                            );
-                                        }
-                                    }
-                                    let higher_start = match (max_changed_new, max_removed_old) {
-                                        (Some(changed), Some(removed)) => {
-                                            (changed + 1).max(removed)
-                                        }
-                                        (Some(changed), None) => changed + 1,
-                                        (None, Some(removed)) => removed,
-                                        (None, None) => views.len(),
-                                    }
-                                    .min(views.len());
-                                    !covered_by_opaque_layer(&views[higher_start..], damage)
-                                };
-                                if !visible {
-                                    publish = false;
-                                    stats = PresentedStats::skipped(reused);
-                                } else {
-                                    ok = composer.damage(
-                                        OUTPUT_WIDTH,
-                                        OUTPUT_HEIGHT,
-                                        &views,
-                                        damage,
-                                    );
-                                    publish = ok;
-                                    stats = PresentedStats::damage(
-                                        reused,
-                                        in_process_rect_area(damage, OUTPUT_WIDTH, OUTPUT_HEIGHT),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    InProcessRenderOp::Present(layer) => {
-                        let old_index = old_metas
-                            .iter()
-                            .position(|meta| meta.surface == layer.surface);
-                        let old_meta = old_index.map(|index| old_metas[index]);
-                        let new_index = new_metas
-                            .iter()
-                            .position(|meta| meta.surface == layer.surface);
-                        let new_meta = new_index.map(|index| new_metas[index]);
-                        let reused = u32::from(
-                            old_meta
-                                .zip(new_meta)
-                                .is_some_and(|(old, new)| in_process_meta_eq(&old, &new)),
-                        );
-                        let order_changed = old_index
-                            .zip(new_index)
-                            .is_some_and(|(old, new)| old != new);
-                        if !composer.initialized || order_changed {
-                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
-                            stats = PresentedStats::full();
-                            stats.reused_layers = reused;
-                        } else if reused == 1 {
-                            publish = false;
-                            stats = PresentedStats::skipped(reused);
-                        } else {
-                            let old_rect = old_meta
-                                .map(|meta| layer_rect(&meta))
-                                .unwrap_or(Rect::EMPTY);
-                            let new_rect = new_meta
-                                .map(|meta| layer_rect(&meta))
-                                .unwrap_or(Rect::EMPTY);
-                            let damage = old_rect
-                                .union(new_rect)
-                                .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
-                            if damage.is_empty() {
-                                publish = false;
-                                stats = PresentedStats::skipped(reused);
-                            } else {
-                                let visible = match new_index {
-                                    Some(index) => {
-                                        !covered_by_opaque_layer(&views[index + 1..], damage)
-                                    }
-                                    None => true,
-                                };
-                                if !visible {
-                                    publish = false;
-                                    stats = PresentedStats::skipped(reused);
-                                } else {
-                                    ok = composer.damage(
-                                        OUTPUT_WIDTH,
-                                        OUTPUT_HEIGHT,
-                                        &views,
-                                        damage,
-                                    );
-                                    publish = ok;
-                                    stats = PresentedStats::damage(
-                                        reused,
-                                        in_process_rect_area(damage, OUTPUT_WIDTH, OUTPUT_HEIGHT),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    InProcessRenderOp::Remove(surface) => {
-                        let old_index = old_metas.iter().position(|meta| meta.surface == *surface);
-                        if !composer.initialized {
-                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
-                            stats = PresentedStats::full();
-                        } else if let Some(old_meta) = old_index.map(|index| old_metas[index]) {
-                            let damage = layer_rect(&old_meta).clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
-                            if damage.is_empty() {
-                                publish = false;
-                                stats = PresentedStats::skipped(0);
-                            } else {
-                                let higher_start = old_index.unwrap_or(0).min(views.len());
-                                let visible =
-                                    !covered_by_opaque_layer(&views[higher_start..], damage);
-                                if visible {
-                                    ok = composer.damage(
-                                        OUTPUT_WIDTH,
-                                        OUTPUT_HEIGHT,
-                                        &views,
-                                        damage,
-                                    );
-                                    publish = ok;
-                                    stats = PresentedStats::damage(
-                                        0,
-                                        in_process_rect_area(damage, OUTPUT_WIDTH, OUTPUT_HEIGHT),
-                                    );
-                                } else {
-                                    publish = false;
-                                    stats = PresentedStats::skipped(0);
-                                }
-                            }
-                        } else {
-                            publish = false;
-                            stats = PresentedStats::skipped(0);
-                        }
-                    }
-                }
-            }
-        }
-        self.in_process_composer = composer;
-        if missing.is_some() || !ok {
-            self.in_process_composer.invalidate();
-            self.set_last_error(format!(
-                "in-process snapshot missing or not memory-backed: {missing:?}"
-            ));
-            return false;
-        }
-        if publish {
-            let Some(frame_seq) = self.in_process_frame_seq.checked_add(1) else {
-                self.set_last_error("in-process frame sequence exhausted");
-                return false;
-            };
-            let header = OutputHeader {
-                version: OUTPUT_VERSION,
-                format: OUTPUT_FORMAT_XRGB8888,
-                width: OUTPUT_WIDTH,
-                height: OUTPUT_HEIGHT,
-                epoch: epoch.0,
-                seq: frame_seq,
-                pid: std::process::id(),
-            };
-            if let Err(e) = self.output_writer.write_frame(
-                &self.output_file,
-                &header,
-                &self.in_process_composer.buffer,
-            ) {
-                self.in_process_composer.invalidate();
-                self.set_last_error(format!("in-process write_frame: {e}"));
-                return false;
-            }
-            self.in_process_frame_seq = frame_seq;
-        }
-        self.in_process_layers = new_metas;
-        self.record_worker_stats(stats);
-        true
-    }
-
     fn worker_busy(&self) -> bool {
         match self.core.phase {
             WorkerPhase::Starting => self.worker.child.is_some(),
@@ -6363,10 +5281,8 @@ impl SessionState {
         for conn in &self.control_pending {
             consider(conn.deadline);
         }
-        if let Some(source) = self.input_source.as_ref() {
-            if !source.hello_done {
-                consider(source.accepted_at + INPUT_HANDSHAKE_TIMEOUT);
-            }
+        if let Some(deadline) = self.input_source_next_deadline() {
+            consider(deadline);
         }
         best.map(|b| b.saturating_duration_since(now))
     }
@@ -6613,1245 +5529,6 @@ impl SessionState {
         self.control_pending = deferred;
     }
 
-    /// Drop an input source that has not completed the bounded `hello`
-    /// handshake within `INPUT_HANDSHAKE_TIMEOUT` without blocking the loop.
-    fn expire_input_source_handshake(&mut self, now: Instant) {
-        let expired = self.input_source.as_ref().is_some_and(|source| {
-            !source.hello_done && now.duration_since(source.accepted_at) >= INPUT_HANDSHAKE_TIMEOUT
-        });
-        if expired {
-            self.reject_input_source("input source handshake timeout");
-        }
-    }
-
-    /// Release every physically held key/button/modifier through the normal
-    /// focused protocol path and clear the physical sets. Used when an input
-    /// source disconnects/replaces/is rejected so no phantom held input leaks
-    /// (D34); lock state is never changed by this transition.
-    fn release_input_source_state(&mut self) {
-        let held_keys: Vec<u32> = self.input.keys_down().iter().copied().collect();
-        for key in held_keys {
-            let _ = self.synthetic_key(key, false);
-        }
-        let held_buttons: Vec<u32> = self.input.buttons_down().iter().copied().collect();
-        for button in held_buttons {
-            let _ = self.synthetic_pointer_button(button, false);
-        }
-        let modifiers = self.input.modifiers();
-        if modifiers.depressed != 0
-            || modifiers.latched != 0
-            || modifiers.locked != 0
-            || modifiers.group != 0
-        {
-            let _ = self.synthetic_modifiers(0, 0, 0, 0);
-        }
-    }
-
-    fn drop_input_source(&mut self, reason: &str) {
-        if self.input_source.take().is_some() {
-            self.input_source_disconnects = self.input_source_disconnects.saturating_add(1);
-            self.release_input_source_state();
-            self.record_journal(JournalEvent::InputSource {
-                event: InputSourceEventKind::Detached,
-                outcome: InputOutcome::Applied,
-            });
-            let _ = reason;
-        }
-    }
-
-    fn reject_input_source(&mut self, _reason: &str) {
-        self.input_source_rejected = self.input_source_rejected.saturating_add(1);
-        self.record_journal(JournalEvent::InputSource {
-            event: InputSourceEventKind::Rejected,
-            outcome: InputOutcome::Rejected,
-        });
-        self.drop_input_source(_reason);
-    }
-
-    /// Accept at most `MAX_INPUT_ACCEPTS_PER_ITERATION` same-uid input-source
-    /// connections without blocking. A valid new connection atomically replaces
-    /// any existing source after releasing that source's held input state.
-    fn handle_input_source_accept(&mut self, now: Instant) {
-        let Some(listener) = self.input_source_listener.take() else {
-            return;
-        };
-        for _ in 0..MAX_INPUT_ACCEPTS_PER_ITERATION {
-            match listener.accept() {
-                Ok((stream, _addr)) => {
-                    let peer_ok = socket_peercred(&stream)
-                        .map(|cred| cred.uid.as_raw() == geteuid().as_raw())
-                        .unwrap_or(false);
-                    if !peer_ok {
-                        self.input_source_rejected = self.input_source_rejected.saturating_add(1);
-                        self.record_journal(JournalEvent::InputSource {
-                            event: InputSourceEventKind::Rejected,
-                            outcome: InputOutcome::Rejected,
-                        });
-                        drop(stream);
-                        continue;
-                    }
-                    if let Err(_e) = stream.set_nonblocking(true) {
-                        self.input_source_rejected = self.input_source_rejected.saturating_add(1);
-                        drop(stream);
-                        continue;
-                    }
-                    self.drop_input_source("replaced by new input source");
-                    self.input_source_accepted = self.input_source_accepted.saturating_add(1);
-                    self.input_source = Some(InputSourceConnection::new(stream, now));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
-        self.input_source_listener = Some(listener);
-    }
-
-    /// Apply one bounded normalized input-source line. Protocol errors reject
-    /// and drop the source fail-closed; capability violations reject too.
-    fn handle_input_source_line(&mut self, line: &[u8]) {
-        if line.len() > MAX_INPUT_LINE_BYTES {
-            self.reject_input_source("input line too long");
-            return;
-        }
-        if line.iter().any(|b| {
-            !(b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b' ' | b'\t' | b'\r' | b'=' | b',' | b'_' | b'-' | b'.' | b'+'
-                ))
-        }) {
-            self.reject_input_source("invalid input line bytes");
-            return;
-        }
-        let Ok(text) = std::str::from_utf8(line) else {
-            self.reject_input_source("invalid input line encoding");
-            return;
-        };
-        let trimmed = text.trim_end_matches('\r').trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        if tokens.is_empty() || tokens.len() > 6 {
-            self.reject_input_source("invalid input token count");
-            return;
-        }
-        let hello_done = self
-            .input_source
-            .as_ref()
-            .is_some_and(|source| source.hello_done);
-        if !hello_done {
-            if tokens[0] != "hello" || tokens.len() != 3 {
-                self.reject_input_source("input source hello required");
-                return;
-            }
-            let mut caps_keyboard = false;
-            let mut caps_pointer = false;
-            let mut name: Option<&str> = None;
-            for token in &tokens[1..] {
-                if let Some(caps) = token.strip_prefix("caps=") {
-                    if caps.is_empty() {
-                        self.reject_input_source("empty input caps");
-                        return;
-                    }
-                    for cap in caps.split(',') {
-                        match cap {
-                            "keyboard" if !caps_keyboard => caps_keyboard = true,
-                            "pointer" if !caps_pointer => caps_pointer = true,
-                            _ => {
-                                self.reject_input_source("invalid input caps");
-                                return;
-                            }
-                        }
-                    }
-                } else if let Some(value) = token.strip_prefix("name=") {
-                    if value.is_empty()
-                        || value.len() > MAX_INPUT_NAME_LEN
-                        || !value
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                    {
-                        self.reject_input_source("invalid input source name");
-                        return;
-                    }
-                    name = Some(value);
-                } else {
-                    self.reject_input_source("unknown input hello field");
-                    return;
-                }
-            }
-            if (!caps_keyboard && !caps_pointer) || name.is_none() {
-                self.reject_input_source("incomplete input hello");
-                return;
-            }
-            if let Some(source) = self.input_source.as_mut() {
-                source.hello_done = true;
-                source.caps_keyboard = caps_keyboard;
-                source.caps_pointer = caps_pointer;
-                source.name = name.unwrap_or("-").to_string();
-            }
-            self.record_journal(JournalEvent::InputSource {
-                event: InputSourceEventKind::Attached,
-                outcome: InputOutcome::Applied,
-            });
-            return;
-        }
-        let (caps_keyboard, caps_pointer) = match self.input_source.as_ref() {
-            Some(source) if source.hello_done => (source.caps_keyboard, source.caps_pointer),
-            _ => return,
-        };
-        let outcome: InputResult = match tokens.as_slice() {
-            ["key", code, direction] => {
-                if !caps_keyboard {
-                    self.reject_input_source("keyboard capability not announced");
-                    return;
-                }
-                let (Some(code), Some(pressed)) = (
-                    code.parse::<u32>().ok(),
-                    match *direction {
-                        "pressed" => Some(true),
-                        "released" => Some(false),
-                        _ => None,
-                    },
-                ) else {
-                    self.reject_input_source("malformed key event");
-                    return;
-                };
-                match self.synthetic_key(code, pressed) {
-                    Ok(result) => result,
-                    Err(_) => {
-                        self.reject_input_source("key event rejected");
-                        return;
-                    }
-                }
-            }
-            ["modifiers", depressed, latched, locked, group] => {
-                if !caps_keyboard {
-                    self.reject_input_source("keyboard capability not announced");
-                    return;
-                }
-                let parsed: Option<Vec<u32>> = [depressed, latched, locked, group]
-                    .iter()
-                    .map(|v| v.parse::<u32>().ok())
-                    .collect();
-                let Some(values) = parsed else {
-                    self.reject_input_source("malformed modifiers event");
-                    return;
-                };
-                self.synthetic_modifiers(values[0], values[1], values[2], values[3])
-            }
-            ["pointer-move", x, y] => {
-                if !caps_pointer {
-                    self.reject_input_source("pointer capability not announced");
-                    return;
-                }
-                let (Some(x), Some(y)) = (x.parse::<i32>().ok(), y.parse::<i32>().ok()) else {
-                    self.reject_input_source("malformed pointer move");
-                    return;
-                };
-                match self.synthetic_pointer_move(x, y) {
-                    Ok(()) => InputResult::Applied,
-                    Err(_) => {
-                        self.reject_input_source("pointer move rejected");
-                        return;
-                    }
-                }
-            }
-            ["pointer-button", button, direction] => {
-                if !caps_pointer {
-                    self.reject_input_source("pointer capability not announced");
-                    return;
-                }
-                let (Some(button), Some(pressed)) = (
-                    button.parse::<u32>().ok(),
-                    match *direction {
-                        "pressed" => Some(true),
-                        "released" => Some(false),
-                        _ => None,
-                    },
-                ) else {
-                    self.reject_input_source("malformed pointer button");
-                    return;
-                };
-                match self.synthetic_pointer_button(button, pressed) {
-                    Ok(result) => result,
-                    Err(_) => {
-                        self.reject_input_source("pointer button rejected");
-                        return;
-                    }
-                }
-            }
-            ["pointer-axis", axis, value] => {
-                if !caps_pointer {
-                    self.reject_input_source("pointer capability not announced");
-                    return;
-                }
-                let (Some(axis), Some(value)) =
-                    (axis.parse::<u32>().ok(), value.parse::<f64>().ok())
-                else {
-                    self.reject_input_source("malformed pointer axis");
-                    return;
-                };
-                match self.synthetic_pointer_axis(axis, value) {
-                    Ok(result) => result,
-                    Err(_) => {
-                        self.reject_input_source("pointer axis rejected");
-                        return;
-                    }
-                }
-            }
-            _ => {
-                self.reject_input_source("unknown or malformed input event");
-                return;
-            }
-        };
-        self.input_source_events = self.input_source_events.saturating_add(1);
-        self.record_journal(JournalEvent::InputSource {
-            event: InputSourceEventKind::Delivered,
-            outcome: input_outcome(outcome),
-        });
-    }
-
-    /// Incrementally service the active input source: read at most the bounded
-    /// per-iteration byte/read/event budget, process complete bounded lines and
-    /// drop the source on EOF/protocol violation without touching lock state.
-    fn service_input_source(&mut self, _now: Instant) {
-        let mut events_left = MAX_INPUT_EVENTS_PER_ITERATION;
-        let mut read_calls = 0usize;
-        let mut bytes_left = MAX_INPUT_BYTES_PER_ITERATION;
-        while events_left > 0 && read_calls <= MAX_INPUT_READ_CALLS_PER_ITERATION {
-            let line_pos = match self.input_source.as_ref() {
-                Some(source) => source.read_buf[..source.read_len]
-                    .iter()
-                    .position(|&b| b == b'\n'),
-                None => return,
-            };
-            if let Some(pos) = line_pos {
-                let mut copy = [0u8; MAX_INPUT_LINE_BYTES];
-                let line_len = pos.min(MAX_INPUT_LINE_BYTES);
-                if let Some(source) = self.input_source.as_mut() {
-                    copy[..line_len].copy_from_slice(&source.read_buf[..line_len]);
-                    let remaining = source.read_len - (pos + 1);
-                    source.read_buf.copy_within(pos + 1..source.read_len, 0);
-                    source.read_len = remaining;
-                }
-                self.handle_input_source_line(&copy[..line_len]);
-                events_left = events_left.saturating_sub(1);
-                continue;
-            }
-            let (read_len, space_bound) = match self.input_source.as_ref() {
-                Some(source) => (
-                    source.read_len,
-                    MAX_INPUT_LINE_BYTES.saturating_sub(source.read_len),
-                ),
-                None => return,
-            };
-            if read_len >= MAX_INPUT_LINE_BYTES {
-                self.reject_input_source("input line too long");
-                return;
-            }
-            if read_calls >= MAX_INPUT_READ_CALLS_PER_ITERATION || bytes_left == 0 {
-                break;
-            }
-            let space = space_bound.min(bytes_left);
-            if space == 0 {
-                break;
-            }
-            read_calls += 1;
-            let read_result = match self.input_source.as_mut() {
-                Some(source) => {
-                    let start = source.read_len;
-                    let result = source
-                        .stream
-                        .read(&mut source.read_buf[start..start + space]);
-                    match result {
-                        Ok(n) => {
-                            source.read_len += n;
-                            Ok(n)
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                None => return,
-            };
-            match read_result {
-                Ok(0) => {
-                    self.drop_input_source("input source EOF");
-                    return;
-                }
-                Ok(n) => {
-                    bytes_left = bytes_left.saturating_sub(n);
-                    continue;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    self.drop_input_source("input source read error");
-                    return;
-                }
-            }
-        }
-    }
-
-    fn input_source_status_name(&self) -> String {
-        match self.input_source.as_ref() {
-            Some(source) if source.hello_done => source.name.clone(),
-            _ => "-".to_string(),
-        }
-    }
-
-    fn input_source_status_caps(&self) -> String {
-        match self.input_source.as_ref() {
-            Some(source) if source.hello_done => source.caps_label(),
-            _ => "-".to_string(),
-        }
-    }
-
-    fn layer_layout_status(&self) -> String {
-        let mut surfaces: Vec<&crate::core::layer::LayerSurface> =
-            self.layer_stack.iter_surfaces().collect();
-        surfaces.sort_by_key(|surface| (surface.order, surface.key));
-        let mut entries = Vec::new();
-        for surface in surfaces {
-            let record = self
-                .surfaces
-                .get(&surface.key)
-                .and_then(|wl_surface| self.layer_records.get(&wl_surface.id()));
-            let (serial, acked, configured, initial) = match record {
-                Some(record) => (
-                    record.serial,
-                    record
-                        .acked_serial
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "-".to_string()),
-                    record.configured,
-                    record.initial_configure_sent,
-                ),
-                None => (0, "-".to_string(), false, false),
-            };
-            let geometry = compute_geometry(&surface.state, OUTPUT_WIDTH, OUTPUT_HEIGHT);
-            let (x, y, w, h) = match geometry {
-                Ok(rect) => (rect.x, rect.y, rect.width, rect.height),
-                Err(_) => (0, 0, 0, 0),
-            };
-            let state = surface.state;
-            entries.push(format!(
-                "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-                surface.key.connection.0,
-                surface.key.surface,
-                surface.order,
-                state.layer.as_u32(),
-                state.anchor.bits(),
-                state.width,
-                state.height,
-                state.exclusive_zone,
-                state.margin.top,
-                state.margin.right,
-                state.margin.bottom,
-                state.margin.left,
-                state.keyboard_interactivity.as_u32(),
-                x,
-                y,
-                w,
-                h,
-                u8::from(surface.mapped),
-                u8::from(initial),
-                u8::from(configured),
-                serial,
-                acked,
-                surface.namespace.len()
-            ));
-        }
-        let mut text = entries.join(";");
-        if text.len() > MAX_WM_STATUS_BYTES {
-            let mut cut = MAX_WM_STATUS_BYTES;
-            while cut > 0 && !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            text.truncate(cut);
-        }
-        if text.is_empty() {
-            "-".to_string()
-        } else {
-            text
-        }
-    }
-
-    fn status_text(&self) -> String {
-        let mut out = String::new();
-        let phase = match self.core.phase {
-            WorkerPhase::Starting => "starting",
-            WorkerPhase::Running => "running",
-            WorkerPhase::Recovering => "recovering",
-            WorkerPhase::Degraded => "degraded",
-        };
-        out.push_str(&format!("phase={phase}\n"));
-        out.push_str(&format!(
-            "presenter={}\n",
-            if self.config.in_process_presenter {
-                "in-process"
-            } else {
-                "worker"
-            }
-        ));
-        out.push_str(&format!(
-            "worker_presenter={}\n",
-            self.presenter.current().label()
-        ));
-        out.push_str(&format!(
-            "presenter_preferred={}\n",
-            self.presenter.preferred().label()
-        ));
-        out.push_str(&format!(
-            "presenter_transitions={}\n",
-            self.presenter.transitions()
-        ));
-        out.push_str(&format!(
-            "presenter_failures={}\n",
-            self.presenter.preferred_failures()
-        ));
-        out.push_str(&format!(
-            "fallback_threshold={FALLBACK_MAX_CONSECUTIVE_FAILURES}\n"
-        ));
-        out.push_str(&format!(
-            "fallback_used={}\n",
-            u8::from(self.presenter.fallback_used())
-        ));
-        out.push_str(&format!(
-            "fallback_reason={}\n",
-            self.presenter
-                .fallback_reason()
-                .map(FallbackReason::label)
-                .unwrap_or("-")
-        ));
-        out.push_str(&format!(
-            "fallback_epoch={}\n",
-            self.presenter.fallback_epoch().unwrap_or(0)
-        ));
-        out.push_str(&format!("fallback_spawns={}\n", self.fallback_spawns));
-        out.push_str(&format!(
-            "test_presenter_fail={}\n",
-            self.worker
-                .test_presenter_fail
-                .map(|fail| fail.label())
-                .unwrap_or_else(|| "-".to_string())
-        ));
-        out.push_str(&format!("epoch={}\n", self.core.epoch.0));
-        out.push_str(&format!(
-            "worker_pid={}\n",
-            self.worker.worker_pid.unwrap_or(0)
-        ));
-        out.push_str(&format!("restarts={}\n", self.core.restart_attempts));
-        out.push_str(&format!(
-            "consecutive_failures={}\n",
-            self.core.consecutive_failures
-        ));
-        out.push_str(&format!(
-            "accepted_connections={}\n",
-            self.core.accepted_total
-        ));
-        out.push_str(&format!("active_connections={}\n", self.core.active.len()));
-        let ids: Vec<String> = self.core.active.iter().map(|c| c.0.to_string()).collect();
-        out.push_str(&format!("active_connection_ids={}\n", ids.join(",")));
-        out.push_str(&format!("commits={}\n", self.core.commits));
-        out.push_str(&format!("rejected_commits={}\n", self.rejected_commits));
-        out.push_str(&format!("presented_seq={}\n", self.core.presented_seq));
-        out.push_str(&format!("stale_rejected={}\n", self.core.stale_rejected));
-        out.push_str(&format!(
-            "duplicates_ignored={}\n",
-            self.core.duplicates_ignored
-        ));
-        out.push_str(&format!("in_flight={}\n", self.core.in_flight_len()));
-        out.push_str(&format!(
-            "pending_callbacks={}\n",
-            self.core.pending_callbacks()
-        ));
-        out.push_str(&format!("snapshots={}\n", self.snapshots.len()));
-        out.push_str(&format!(
-            "snapshot_budget_bytes={}\n",
-            self.config.snapshot_budget_bytes
-        ));
-        out.push_str(&format!(
-            "live_snapshot_bytes={}\n",
-            self.live_snapshot_bytes()
-        ));
-        if let Some(arena) = self.arena.as_ref() {
-            out.push_str(&format!("arena_bytes={}\n", arena.len()));
-            out.push_str(&format!("arena_free_bytes={}\n", arena.free_bytes()));
-            out.push_str(&format!("arena_allocations={}\n", arena.allocations()));
-            out.push_str(&format!("arena_reuses={}\n", arena.reuses()));
-        } else {
-            out.push_str(
-                "arena_bytes=0\narena_free_bytes=0\narena_allocations=0\narena_reuses=0\n",
-            );
-        }
-        out.push_str(&format!(
-            "arena_retiring_slots={}\n",
-            self.arena_retire.len()
-        ));
-        out.push_str(&format!(
-            "arena_quarantine_reclaims={}\n",
-            self.arena_quarantine_reclaims
-        ));
-        out.push_str(&format!(
-            "arena_direct_reclaims={}\n",
-            self.arena_direct_reclaims
-        ));
-        // Total historical reader-epoch entries retained across live snapshots
-        // and retiring arena slots. Pruning keeps this bounded by the current
-        // epoch plus live retired/queued epochs across repeated recovery.
-        let reader_epoch_entries: usize = self
-            .snapshots
-            .values()
-            .map(|entry| entry.sent_epochs.len())
-            .sum::<usize>()
-            + self
-                .arena_retire
-                .iter()
-                .map(|record| record.reader_epochs.len())
-                .sum::<usize>();
-        out.push_str(&format!("reader_epoch_entries={reader_epoch_entries}\n"));
-        out.push_str(&format!("output_path={}\n", self.output_path.display()));
-        out.push_str(&format!("output_epoch={}\n", self.output_epoch));
-        out.push_str(&format!("output_failures={}\n", self.output_failures));
-        out.push_str(&format!("workers_spawned={}\n", self.workers_spawned));
-        out.push_str(&format!("spawn_refusals={}\n", self.spawn_refusals));
-        out.push_str(&format!(
-            "worker_full_recomposes={}\n",
-            self.worker_full_recomposes
-        ));
-        out.push_str(&format!(
-            "worker_damage_recomposes={}\n",
-            self.worker_damage_recomposes
-        ));
-        out.push_str(&format!(
-            "worker_skipped_composes={}\n",
-            self.worker_skipped_composes
-        ));
-        out.push_str(&format!(
-            "worker_reused_layers={}\n",
-            self.worker_reused_layers
-        ));
-        out.push_str(&format!(
-            "worker_composed_pixels={}\n",
-            self.worker_composed_pixels
-        ));
-        out.push_str(&format!(
-            "worker_last_reused_layers={}\n",
-            self.worker_last_reused_layers
-        ));
-        out.push_str(&format!(
-            "worker_last_composed_pixels={}\n",
-            self.worker_last_composed_pixels
-        ));
-        out.push_str(&format!(
-            "restoring={}\n",
-            u8::from(self.core.restore_in_progress())
-        ));
-        out.push_str(&format!(
-            "restore_watermark={}\n",
-            self.core.restore_watermark().unwrap_or(0)
-        ));
-        out.push_str(&format!(
-            "pending_restore_commits={}\n",
-            self.core.pending_restore_commits()
-        ));
-        out.push_str(&format!(
-            "pending_removes={}\n",
-            self.core.pending_removes()
-        ));
-        out.push_str(&format!(
-            "fault_armed={}\n",
-            self.worker.pending_fault.as_deref().unwrap_or("-")
-        ));
-        out.push_str(&format!(
-            "fault_marker={}\n",
-            self.worker
-                .current_fault_marker
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "-".to_string())
-        ));
-        out.push_str(&format!("last_detect_us={}\n", self.last_detect_us));
-        out.push_str(&format!("last_recover_us={}\n", self.last_recover_us));
-        out.push_str(&format!(
-            "last_worker_error={}\n",
-            if self.last_worker_error.is_empty() {
-                "-"
-            } else {
-                self.last_worker_error.as_str()
-            }
-        ));
-        out.push_str(&format!("retired_workers={}\n", self.worker.retired.len()));
-        out.push_str(&format!("retired_quarantine_cap={MAX_RETIRED_WORKERS}\n"));
-        out.push_str(&format!(
-            "quarantine_full_refusals={}\n",
-            self.quarantine_refusals
-        ));
-        out.push_str(&format!(
-            "quarantine_hold={}\n",
-            u8::from(self.quarantine_hold_active())
-        ));
-        out.push_str(&format!(
-            "quarantine_spawn_waiting={}\n",
-            self.worker.quarantine_spawn_waiting.unwrap_or(0)
-        ));
-        out.push_str(&format!("outbound_queued={}\n", self.worker_outbound.len()));
-        out.push_str(&format!("outbound_peak={}\n", self.outbound_peak));
-        out.push_str(&format!("ipc_messages={}\n", self.ipc_messages));
-        out.push_str(&format!("ipc_fds_passed={}\n", self.ipc_fds_passed));
-        out.push_str(&format!(
-            "snapshot_bytes_copied={}\n",
-            self.snapshot_bytes_copied
-        ));
-        out.push_str(&format!("snapshots_created={}\n", self.snapshots_created));
-        let focus_label = |focus: Option<SurfaceKey>| match focus {
-            Some(key) => format!("{}:{}", key.connection.0, key.surface),
-            None => "-".to_string(),
-        };
-        out.push_str(&format!(
-            "keyboard_focus={}\n",
-            focus_label(self.input.keyboard_focus())
-        ));
-        out.push_str(&format!(
-            "pointer_focus={}\n",
-            focus_label(self.input.pointer_focus())
-        ));
-        let (pointer_x, pointer_y) = self.input.pointer_position();
-        out.push_str(&format!("pointer_x={pointer_x}\npointer_y={pointer_y}\n"));
-        let modifiers = self.input.modifiers();
-        out.push_str(&format!(
-            "modifiers={}:{}:{}:{}\n",
-            modifiers.depressed, modifiers.latched, modifiers.locked, modifiers.group
-        ));
-        out.push_str(&format!("keys_down={}\n", self.input.keys_down().len()));
-        out.push_str(&format!(
-            "pointer_buttons={}\n",
-            self.input.buttons_down().len()
-        ));
-        out.push_str(&format!(
-            "input_serial_next={}\n",
-            self.input.next_serial_preview()
-        ));
-        out.push_str(&format!("seat_objects={}\n", self.seat_objects));
-        out.push_str(&format!("seat_keyboard_objects={}\n", self.keyboards.len()));
-        out.push_str(&format!("seat_pointer_objects={}\n", self.pointers.len()));
-        out.push_str(&format!(
-            "wm_enabled={}\n",
-            u8::from(self.config.wm_enabled)
-        ));
-        out.push_str(&format!("workspace={}\n", self.wm.current_workspace() + 1));
-        out.push_str(&format!("workspace_count={WORKSPACE_COUNT}\n"));
-        out.push_str(&format!("wm_windows={}\n", self.wm.window_count()));
-        out.push_str(&format!("wm_visible={}\n", self.wm.visible_windows().len()));
-        out.push_str(&format!("wm_focus={}\n", focus_label(self.wm.focused())));
-        out.push_str(&format!("wm_commands={}\n", self.wm_commands));
-        out.push_str(&format!("wm_tx_accepted={}\n", self.wm_tx_accepted));
-        out.push_str(&format!("wm_tx_deferred={}\n", self.wm_tx_deferred));
-        out.push_str(&format!("wm_tx_coalesced={}\n", self.wm_tx_coalesced));
-        out.push_str(&format!(
-            "wm_tx_pending={}\n",
-            u8::from(self.pending_target.is_some())
-        ));
-        out.push_str(&format!("hidden_commits={}\n", self.hidden_commits));
-        out.push_str(&format!(
-            "scene_generation={}\n",
-            self.core.scene_generation
-        ));
-        out.push_str(&format!(
-            "scene_acked_generation={}\n",
-            self.core.scene_acked_generation
-        ));
-        out.push_str(&format!(
-            "scene_pending={}\n",
-            u8::from(self.core.scene_pending())
-        ));
-        out.push_str(&format!("scene_coalesced={}\n", self.core.scene_coalesced));
-        out.push_str(&format!(
-            "pending_scene_callbacks={}\n",
-            self.core.pending_scene_callbacks()
-        ));
-        out.push_str(&format!("wm_layout={}\n", self.wm_layout_status()));
-        out.push_str(&format!("layer_count={}\n", self.layer_records.len()));
-        out.push_str(&format!(
-            "layer_mapped={}\n",
-            self.layer_stack.mapped_count()
-        ));
-        out.push_str(&format!(
-            "layer_configured={}\n",
-            self.layer_records
-                .values()
-                .filter(|record| record.configured)
-                .count()
-        ));
-        let area = self.usable_area_for(&self.layer_stack);
-        out.push_str(&format!(
-            "usable_area={},{},{},{}\n",
-            area.x, area.y, area.width, area.height
-        ));
-        out.push_str(&format!("layer_layout={}\n", self.layer_layout_status()));
-        out.push_str(&format!("lock_phase={}\n", self.lock_phase.label()));
-        out.push_str(&format!(
-            "locked={}\n",
-            u8::from(self.lock_phase != SessionLockPhase::Unlocked)
-        ));
-        out.push_str(&format!(
-            "lock_owner={}\n",
-            self.lock_owner_connection
-                .map(|connection| connection.0.to_string())
-                .unwrap_or_else(|| "-".to_string())
-        ));
-        out.push_str(&format!(
-            "lock_surfaces={}\n",
-            self.lock_surface_records.len()
-        ));
-        let mut lock_surface_keys: Vec<String> = self
-            .lock_surface_records
-            .values()
-            .map(|record| format!("{}:{}", record.connection.0, record.surface_key.surface))
-            .collect();
-        lock_surface_keys.sort();
-        out.push_str(&format!(
-            "lock_surface_keys={}\n",
-            if lock_surface_keys.is_empty() {
-                "-".to_string()
-            } else {
-                lock_surface_keys.join(",")
-            }
-        ));
-        out.push_str(&format!("lock_outputs={}\n", self.lock_outputs.len()));
-        out.push_str(&format!(
-            "lock_outputs_secure={}\n",
-            self.lock_outputs
-                .values()
-                .filter(|output| output.committed)
-                .count()
-        ));
-        out.push_str(&format!(
-            "lock_content_layers={}\n",
-            self.lock_content_order.len()
-        ));
-        out.push_str(&format!(
-            "lock_required_generation={}\n",
-            self.lock_required_generation
-        ));
-        out.push_str(&format!(
-            "lock_retain_on_loss={}\n",
-            u8::from(self.lock_retain_on_loss)
-        ));
-        out.push_str(&format!(
-            "lock_rejected_requests={}\n",
-            self.lock_rejected_requests
-        ));
-        out.push_str(&format!(
-            "lock_rejected_unauthorized={}\n",
-            self.lock_rejected_unauthorized
-        ));
-        out.push_str(&format!(
-            "lock_rejected_quarantine={}\n",
-            self.lock_rejected_quarantine
-        ));
-        out.push_str(&format!(
-            "trusted_locker_policy={}\n",
-            if self.config.trusted_lockers.is_empty() {
-                "none"
-            } else {
-                "configured"
-            }
-        ));
-        out.push_str(&format!(
-            "trusted_lockers={}\n",
-            self.config.trusted_lockers.len()
-        ));
-        out.push_str(&format!(
-            "lock_takeover_challenges={}\n",
-            self.lock_takeover_challenge_count
-        ));
-        out.push_str(&format!(
-            "lock_takeover_authorized={}\n",
-            self.lock_takeover_authorized_count
-        ));
-        out.push_str(&format!(
-            "lock_takeover_rejected_auth={}\n",
-            self.lock_takeover_rejected_auth
-        ));
-        out.push_str(&format!("lock_takeovers={}\n", self.lock_takeovers));
-        out.push_str(&format!("lock_unlocks={}\n", self.lock_unlocks));
-        out.push_str(&format!(
-            "lock_surface_commits={}\n",
-            self.lock_surface_commits
-        ));
-        out.push_str(&format!(
-            "theme_background={}\n",
-            self.theme_background.as_deref().unwrap_or("default")
-        ));
-        out.push_str(&format!(
-            "theme_foreground={}\n",
-            self.theme_foreground.as_deref().unwrap_or("-")
-        ));
-        out.push_str(&format!(
-            "theme_accent={}\n",
-            self.theme_accent.as_deref().unwrap_or("-")
-        ));
-        out.push_str(&format!(
-            "theme_source={}\n",
-            if self.theme_background.is_some() {
-                "file"
-            } else {
-                "default"
-            }
-        ));
-        out.push_str(&format!(
-            "synthetic_input_events={}\n",
-            self.synthetic_input_events
-        ));
-        out.push_str(&format!(
-            "synthetic_input_ignored={}\n",
-            self.synthetic_input_ignored
-        ));
-        out.push_str(&format!(
-            "synthetic_input_rejected={}\n",
-            self.synthetic_input_rejected
-        ));
-        out.push_str(&format!(
-            "control_pending={}\n",
-            self.control_pending.len() + self.control_in_service
-        ));
-        out.push_str(&format!("control_accepted={}\n", self.control_accepted));
-        out.push_str(&format!("control_reaped={}\n", self.control_reaped));
-        out.push_str(&format!(
-            "input_source_enabled={}\n",
-            u8::from(self.config.input_source_enabled)
-        ));
-        out.push_str(&format!(
-            "input_source_connected={}\n",
-            u8::from(
-                self.input_source
-                    .as_ref()
-                    .is_some_and(|source| source.hello_done)
-            )
-        ));
-        out.push_str(&format!(
-            "input_source_name={}\n",
-            self.input_source_status_name()
-        ));
-        out.push_str(&format!(
-            "input_source_caps={}\n",
-            self.input_source_status_caps()
-        ));
-        out.push_str(&format!(
-            "input_source_accepted={}\n",
-            self.input_source_accepted
-        ));
-        out.push_str(&format!(
-            "input_source_events={}\n",
-            self.input_source_events
-        ));
-        out.push_str(&format!(
-            "input_source_rejected={}\n",
-            self.input_source_rejected
-        ));
-        out.push_str(&format!(
-            "input_source_disconnects={}\n",
-            self.input_source_disconnects
-        ));
-        out.push_str(&format!("journal_capacity={}\n", self.journal.capacity()));
-        out.push_str(&format!(
-            "journal_total={}\n",
-            self.journal.total_recorded()
-        ));
-        out.push_str(&format!("journal_stored={}\n", self.journal.len()));
-        out.push_str(&format!("journal_dropped={}\n", self.journal.dropped()));
-        out
-    }
-
-    fn execute_control(&mut self, command: &str, peer: Option<ControlPeer>) -> String {
-        let mut parts = command.split_whitespace();
-        match parts.next() {
-            Some("status") => format!("ok\n{}end\n", self.status_text()),
-            Some("omarchy-state") => {
-                if parts.next().is_some() {
-                    return "err usage: omarchy-state\n".to_string();
-                }
-                format!("ok\n{}end\n", self.omarchy_state_text())
-            }
-            Some("omarchy-workspace") => {
-                let value = parts.next();
-                let extra = parts.next();
-                let (Some(value), None) = (value, extra) else {
-                    return "err usage: omarchy-workspace N\n".to_string();
-                };
-                let Ok(workspace) = value.parse::<usize>() else {
-                    return "err invalid workspace\n".to_string();
-                };
-                if workspace == 0 || workspace > WORKSPACE_COUNT {
-                    return "err workspace out of range\n".to_string();
-                }
-                if !self.config.wm_enabled {
-                    return "err wm disabled\n".to_string();
-                }
-                if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
-                    return "err locked\n".to_string();
-                }
-                self.wm_handle_command(WmCommand::SwitchWorkspace(workspace - 1));
-                format!("ok wm-workspace {workspace}\n")
-            }
-            Some("omarchy-focus") => {
-                let direction = parts.next();
-                let extra = parts.next();
-                let (Some(direction), None) = (direction, extra) else {
-                    return "err usage: omarchy-focus next|prev\n".to_string();
-                };
-                let command = match direction {
-                    "next" => WmCommand::FocusNext,
-                    "prev" => WmCommand::FocusPrev,
-                    _ => return "err invalid focus direction\n".to_string(),
-                };
-                if !self.config.wm_enabled {
-                    return "err wm disabled\n".to_string();
-                }
-                if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
-                    return "err locked\n".to_string();
-                }
-                self.wm_handle_command(command);
-                format!("ok wm-focus {direction}\n")
-            }
-            Some("journal") => {
-                if parts.next().is_some() {
-                    return "err usage: journal\n".to_string();
-                }
-                self.journal_text()
-            }
-            Some("arm-fault") => {
-                let name = parts.next().unwrap_or("");
-                if name.is_empty() || name == "none" {
-                    self.worker.pending_fault = None;
-                    return "ok cleared\n".to_string();
-                }
-                if !FAULT_NAMES.contains(&name) {
-                    return "err unknown fault\n".to_string();
-                }
-                self.worker.pending_fault = Some(name.to_string());
-                format!("ok armed {name}\n")
-            }
-            Some("arm-output-fault") => {
-                let spec = parts.next().unwrap_or("");
-                match parse_output_fault_spec(spec) {
-                    Ok(fault) => {
-                        self.output_fault = Some(fault);
-                        format!("ok armed output fault {spec}\n")
-                    }
-                    Err(e) => format!("err {e}\n"),
-                }
-            }
-            Some("synthetic-key") => {
-                let key = parts.next().and_then(|value| value.parse::<u32>().ok());
-                let direction = parts.next();
-                let pressed = match direction {
-                    Some("pressed") => Some(true),
-                    Some("released") => Some(false),
-                    _ => None,
-                };
-                let (Some(key), Some(pressed), None) = (key, pressed, parts.next()) else {
-                    self.note_input_rejected(InputCommandKind::Key);
-                    return "err usage: synthetic-key KEYCODE pressed|released\n".to_string();
-                };
-                match self.synthetic_key(key, pressed) {
-                    Ok(InputResult::Applied) => {
-                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
-                        self.note_input_injection(InputCommandKind::Key, InputOutcome::Applied);
-                        "ok synthetic-key applied\n".to_string()
-                    }
-                    Ok(InputResult::Consumed) => {
-                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
-                        self.note_input_injection(InputCommandKind::Key, InputOutcome::Consumed);
-                        "ok synthetic-key consumed\n".to_string()
-                    }
-                    Ok(result) => {
-                        self.synthetic_input_ignored =
-                            self.synthetic_input_ignored.saturating_add(1);
-                        self.note_input_injection(InputCommandKind::Key, input_outcome(result));
-                        format!("ok synthetic-key {}\n", input_result_label(result))
-                    }
-                    Err(err) => {
-                        self.note_input_rejected(InputCommandKind::Key);
-                        format!("err {err}\n")
-                    }
-                }
-            }
-            Some("synthetic-modifiers") => {
-                let values: Option<Vec<u32>> = (0..4)
-                    .map(|_| parts.next().and_then(|value| value.parse::<u32>().ok()))
-                    .collect();
-                let Some(values) = values else {
-                    self.note_input_rejected(InputCommandKind::Modifiers);
-                    return "err usage: synthetic-modifiers DEPRESSED LATCHED LOCKED GROUP\n"
-                        .to_string();
-                };
-                let result = self.synthetic_modifiers(values[0], values[1], values[2], values[3]);
-                if result == InputResult::Applied {
-                    self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
-                    self.note_input_injection(InputCommandKind::Modifiers, InputOutcome::Applied);
-                    "ok synthetic-modifiers applied\n".to_string()
-                } else {
-                    self.synthetic_input_ignored = self.synthetic_input_ignored.saturating_add(1);
-                    self.note_input_injection(InputCommandKind::Modifiers, input_outcome(result));
-                    format!("ok synthetic-modifiers {}\n", input_result_label(result))
-                }
-            }
-            Some("synthetic-pointer-move") => {
-                let x = parts.next().and_then(|value| value.parse::<i32>().ok());
-                let y = parts.next().and_then(|value| value.parse::<i32>().ok());
-                let (Some(x), Some(y), None) = (x, y, parts.next()) else {
-                    self.note_input_rejected(InputCommandKind::PointerMove);
-                    return "err usage: synthetic-pointer-move X Y\n".to_string();
-                };
-                match self.synthetic_pointer_move(x, y) {
-                    Ok(()) => {
-                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
-                        self.note_input_injection(
-                            InputCommandKind::PointerMove,
-                            InputOutcome::Applied,
-                        );
-                        "ok synthetic-pointer-move applied\n".to_string()
-                    }
-                    Err(err) => {
-                        self.note_input_rejected(InputCommandKind::PointerMove);
-                        format!("err {err}\n")
-                    }
-                }
-            }
-            Some("synthetic-pointer-button") => {
-                let button = parts.next().and_then(|value| value.parse::<u32>().ok());
-                let pressed = match parts.next() {
-                    Some("pressed") => Some(true),
-                    Some("released") => Some(false),
-                    _ => None,
-                };
-                let (Some(button), Some(pressed), None) = (button, pressed, parts.next()) else {
-                    self.note_input_rejected(InputCommandKind::PointerButton);
-                    return "err usage: synthetic-pointer-button BUTTON pressed|released\n"
-                        .to_string();
-                };
-                match self.synthetic_pointer_button(button, pressed) {
-                    Ok(InputResult::Applied) => {
-                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
-                        self.note_input_injection(
-                            InputCommandKind::PointerButton,
-                            InputOutcome::Applied,
-                        );
-                        "ok synthetic-pointer-button applied\n".to_string()
-                    }
-                    Ok(result) => {
-                        self.synthetic_input_ignored =
-                            self.synthetic_input_ignored.saturating_add(1);
-                        self.note_input_injection(
-                            InputCommandKind::PointerButton,
-                            input_outcome(result),
-                        );
-                        format!(
-                            "ok synthetic-pointer-button {}\n",
-                            input_result_label(result)
-                        )
-                    }
-                    Err(err) => {
-                        self.note_input_rejected(InputCommandKind::PointerButton);
-                        format!("err {err}\n")
-                    }
-                }
-            }
-            Some("synthetic-pointer-axis") => {
-                let axis = parts.next().and_then(|value| value.parse::<u32>().ok());
-                let value = parts.next().and_then(|value| value.parse::<f64>().ok());
-                let (Some(axis), Some(value), None) = (axis, value, parts.next()) else {
-                    self.note_input_rejected(InputCommandKind::PointerAxis);
-                    return "err usage: synthetic-pointer-axis AXIS VALUE\n".to_string();
-                };
-                match self.synthetic_pointer_axis(axis, value) {
-                    Ok(InputResult::Applied) => {
-                        self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
-                        self.note_input_injection(
-                            InputCommandKind::PointerAxis,
-                            InputOutcome::Applied,
-                        );
-                        "ok synthetic-pointer-axis applied\n".to_string()
-                    }
-                    Ok(result) => {
-                        self.synthetic_input_ignored =
-                            self.synthetic_input_ignored.saturating_add(1);
-                        self.note_input_injection(
-                            InputCommandKind::PointerAxis,
-                            input_outcome(result),
-                        );
-                        format!("ok synthetic-pointer-axis {}\n", input_result_label(result))
-                    }
-                    Err(err) => {
-                        self.note_input_rejected(InputCommandKind::PointerAxis);
-                        format!("err {err}\n")
-                    }
-                }
-            }
-            Some("lock-takeover-challenge") => {
-                if parts.next().is_some() {
-                    return "err usage: lock-takeover-challenge\n".to_string();
-                }
-                self.issue_takeover_challenge(peer)
-            }
-            Some("lock-takeover-authorize") => {
-                let nonce = parts.next().and_then(|v| v.parse::<u64>().ok());
-                let (Some(nonce), None) = (nonce, parts.next()) else {
-                    return "err usage: lock-takeover-authorize NONCE\n".to_string();
-                };
-                self.authorize_takeover(peer, nonce)
-            }
-            Some("release-fault") => {
-                let result = match &self.worker.current_fault_marker {
-                    Some(marker) => {
-                        let mut release = marker.as_os_str().to_os_string();
-                        release.push(".release");
-                        Some(fs::write(PathBuf::from(release), b"go\n"))
-                    }
-                    None => None,
-                };
-                match result {
-                    Some(Ok(())) => {
-                        self.record_journal(JournalEvent::FaultReleased { released: true });
-                        "ok released\n".to_string()
-                    }
-                    Some(Err(e)) => {
-                        self.record_journal(JournalEvent::FaultReleased { released: false });
-                        format!("err {e}\n")
-                    }
-                    None => {
-                        self.record_journal(JournalEvent::FaultReleased { released: false });
-                        "err no fault marker\n".to_string()
-                    }
-                }
-            }
-            Some("test-presenter-fail") => {
-                let spec = parts.next().unwrap_or("");
-                if parts.next().is_some() {
-                    return "err usage: test-presenter-fail MODE[:KIND][:COUNT]|none\n".to_string();
-                }
-                if spec.is_empty() || spec == "none" || spec == "off" {
-                    self.worker.test_presenter_fail = None;
-                    return "ok test-presenter-fail cleared\n".to_string();
-                }
-                match TestPresenterFail::parse(spec) {
-                    Ok(fail) => {
-                        self.worker.test_presenter_fail = Some(fail);
-                        format!("ok test-presenter-fail {spec}\n")
-                    }
-                    Err(e) => format!("err {e}\n"),
-                }
-            }
-            Some("quit") => {
-                self.quitting = true;
-                "ok bye\n".to_string()
-            }
-            _ => "err unknown command\n".to_string(),
-        }
-    }
-
     fn cleanup(&mut self) {
         self.clear_worker_outbound();
         // Non-blocking shutdown: signal SIGKILL and drop handles without
@@ -7874,6 +5551,7 @@ impl SessionState {
         let _ = fs::remove_file(self.runtime_dir.join("ctl.sock"));
         let _ = fs::remove_file(self.runtime_dir.join("input.sock"));
         self.input_source = None;
+        self.input_source_pending.clear();
         let _ = fs::remove_file(self.runtime_dir.join(&self.config.socket_name));
         let _ = fs::remove_file(&lock_socket_path);
         let _ = fs::remove_file(
@@ -7950,17 +5628,6 @@ fn build_sealed_snapshot(
     Ok(file)
 }
 
-fn input_result_label(result: InputResult) -> &'static str {
-    match result {
-        InputResult::Applied => "applied",
-        InputResult::NoFocus => "no-focus",
-        InputResult::Duplicate => "duplicate",
-        InputResult::Limit => "limit",
-        InputResult::Ignored => "ignored",
-        InputResult::Consumed => "consumed",
-    }
-}
-
 fn input_outcome(result: InputResult) -> InputOutcome {
     match result {
         InputResult::Applied => InputOutcome::Applied,
@@ -7969,23 +5636,6 @@ fn input_outcome(result: InputResult) -> InputOutcome {
         InputResult::Limit => InputOutcome::Limit,
         InputResult::Ignored => InputOutcome::Ignored,
         InputResult::Consumed => InputOutcome::Consumed,
-    }
-}
-
-fn fault_kind(name: &str) -> FaultKind {
-    match name {
-        "exit_start" => FaultKind::ExitStart,
-        "before_ready_pause" => FaultKind::BeforeReadyPause,
-        "recv_pause" => FaultKind::RecvPause,
-        "after_import_pause" => FaultKind::AfterImportPause,
-        "before_completion_pause" => FaultKind::BeforeCompletionPause,
-        "restore_pause" => FaultKind::RestorePause,
-        "after_completion_pause" => FaultKind::AfterCompletionPause,
-        "before_completion_duplicate" => FaultKind::DuplicateCompletion,
-        "before_completion_stale_epoch" => FaultKind::StaleEpoch,
-        "before_completion_stale_seq" => FaultKind::StaleSeq,
-        "before_completion_stale_exit" => FaultKind::StaleExit,
-        _ => FaultKind::Unknown,
     }
 }
 
@@ -8015,33 +5665,6 @@ fn snapshot_reject_reason(reason: &str) -> SnapshotRejectReason {
         _ => SnapshotRejectReason::Other,
     }
 }
-
-/// Parse a control-socket output-fault specification. Test-only hook used to
-/// arm one deterministic output-establishment failure before a recovery.
-fn parse_output_fault_spec(spec: &str) -> Result<OutputFault, String> {
-    let mut parts = spec.splitn(2, ':');
-    let stage = match parts.next() {
-        Some("create") => OutputFaultStage::Create,
-        Some("invalidate") => OutputFaultStage::Invalidate,
-        Some("publish") => OutputFaultStage::Publish,
-        _ => return Err(format!("unknown output fault stage: {spec}")),
-    };
-    let remaining = match parts.next() {
-        None => 1,
-        Some("always") => 0,
-        Some(raw) => {
-            let count: u32 = raw
-                .parse()
-                .map_err(|_| format!("invalid output fault count: {raw}"))?;
-            if count == 0 {
-                return Err("output fault count must be positive (use 'always')".to_string());
-            }
-            count
-        }
-    };
-    Ok(OutputFault { stage, remaining })
-}
-
 fn epoch_output_path(runtime_dir: &Path, epoch: u64) -> PathBuf {
     runtime_dir.join(format!("headless-0.epoch-{epoch}.frame"))
 }
@@ -8082,6 +5705,18 @@ fn load_theme_colors(path: &Path) -> Option<ThemeColors> {
     parse_omarchy_colors(text)
 }
 
+fn new_presenter_policy(config: &SessionConfig) -> PresenterFallback {
+    #[cfg(feature = "lab-hooks")]
+    if let Some((max_failures, window_ms)) = config.test_presenter_failure_budget {
+        return PresenterFallback::with_failure_budget(
+            config.presenter_mode,
+            max_failures,
+            window_ms,
+        );
+    }
+    PresenterFallback::new(config.presenter_mode)
+}
+
 /// Run the session authority event loop until `quit` or a fatal setup error.
 pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     if config.trusted_lockers.len() > MAX_TRUSTED_LOCKERS {
@@ -8090,14 +5725,18 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             config.trusted_lockers.len()
         ));
     }
-    // Canonicalize configured trusted-locker executable paths once; an
-    // unresolved path stays as-is (canonicalization failure -> never matches
+    // Canonicalize configured trusted executable paths once; an unresolved
+    // path stays as-is (canonicalization failure -> never matches
     // /proc/<pid>/exe, fail-closed).
-    config.trusted_lockers = config
-        .trusted_lockers
-        .iter()
-        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
-        .collect();
+    config.trusted_lockers = trust::canonicalize_allowlist(&config.trusted_lockers);
+    if config.trusted_input_sources.len() > input_source::MAX_TRUSTED_INPUT_SOURCES {
+        return Err(format!(
+            "too many --trusted-input-source paths: {} > {}",
+            config.trusted_input_sources.len(),
+            input_source::MAX_TRUSTED_INPUT_SOURCES
+        ));
+    }
+    config.trusted_input_sources = trust::canonicalize_allowlist(&config.trusted_input_sources);
     let mut theme_background = None;
     let mut theme_foreground = None;
     let mut theme_accent = None;
@@ -8160,7 +5799,9 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         .map_err(|e| format!("ctl nonblocking: {e}"))?;
 
     // Optional private input-source IPC: same runtime directory (0700) and a
-    // 0600 socket; same-uid peer credentials are verified at accept time. No
+    // 0600 socket. Peer credentials and the configured `--trusted-input-source`
+    // executable allowlist are verified before a pending handshake can replace
+    // the active source (fail-closed when no allowlist is configured). No
     // device node is ever opened by the authority.
     let input_source_listener = if config.input_source_enabled {
         let input_path = config.runtime_dir.join("input.sock");
@@ -8229,6 +5870,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         output_epoch: initial_output_epoch,
         output_file,
         output_writer,
+        #[cfg(feature = "lab-hooks")]
         output_fault: config.output_fault,
         arena,
         arena_retire: Vec::new(),
@@ -8296,11 +5938,15 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         next_surface_id: 1,
         started: now,
         worker: {
+            #[allow(unused_mut)]
             let mut worker = WorkerRuntime::new(now);
-            worker.test_presenter_fail = config.test_presenter_fail;
+            #[cfg(feature = "lab-hooks")]
+            {
+                worker.test_presenter_fail = config.test_presenter_fail;
+            }
             worker
         },
-        presenter: PresenterFallback::new(config.presenter_mode),
+        presenter: new_presenter_policy(&config),
         fallback_spawns: 0,
         ctl_listener,
         control_pending: Vec::new(),
@@ -8309,6 +5955,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         control_reaped: 0,
         input_source_listener,
         input_source: None,
+        input_source_pending: Vec::new(),
         input_source_accepted: 0,
         input_source_events: 0,
         input_source_rejected: 0,
@@ -8393,6 +6040,10 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                     pfds.push(PollFd::new(&source.stream, PollFlags::IN));
                     targets.push(PollTarget::InputSource);
                 }
+                for source in &state.input_source_pending {
+                    pfds.push(PollFd::new(&source.stream, PollFlags::IN));
+                    targets.push(PollTarget::InputSourcePending);
+                }
                 for conn in &state.control_pending {
                     let flags = if conn.responded {
                         PollFlags::OUT
@@ -8449,7 +6100,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                     PollTarget::InputSourceAccept => {
                         state.handle_input_source_accept(Instant::now());
                     }
-                    PollTarget::InputSource => {
+                    PollTarget::InputSource | PollTarget::InputSourcePending => {
                         state.service_input_source(Instant::now());
                     }
                     PollTarget::ControlPending => {}
@@ -8488,6 +6139,7 @@ enum PollTarget {
     Control,
     InputSourceAccept,
     InputSource,
+    InputSourcePending,
     ControlPending,
     WorkerIpc,
     Retired(usize),
@@ -8680,6 +6332,7 @@ mod tests {
             output_epoch: 1,
             output_file,
             output_writer,
+            #[cfg(feature = "lab-hooks")]
             output_fault: None,
             arena,
             arena_retire: Vec::new(),
@@ -8747,7 +6400,7 @@ mod tests {
             next_surface_id: 1,
             started: now,
             worker: WorkerRuntime::new(now),
-            presenter: PresenterFallback::new(config.presenter_mode),
+            presenter: new_presenter_policy(&config),
             fallback_spawns: 0,
             ctl_listener,
             control_pending: Vec::new(),
@@ -8756,6 +6409,7 @@ mod tests {
             control_reaped: 0,
             input_source_listener: None,
             input_source: None,
+            input_source_pending: Vec::new(),
             input_source_accepted: 0,
             input_source_events: 0,
             input_source_rejected: 0,

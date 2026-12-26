@@ -918,6 +918,7 @@ impl GlesWorker {
 /// authority disconnect or error.
 pub fn run_gles_worker(opts: WorkerOptions) -> Result<(), String> {
     let fault = FaultState::new(opts.fault.clone(), opts.fault_marker.clone())?;
+    #[cfg(feature = "lab-hooks")]
     if opts.fault.as_deref() == Some(crate::backend::worker::FAULT_EXIT_START) {
         // Crash-loop fixture: exit before EGL initialization or becoming ready.
         return Ok(());

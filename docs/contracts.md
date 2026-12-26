@@ -474,17 +474,22 @@ invariants are specified in §25 (not present at M0).
 ## 6. Control socket contract (`src/ctl.rs`, `ctl.sock`)
 
 - Private `ctl.sock` inside the private 0700 runtime directory.
-- Line commands: `status`, `journal`, `arm-fault NAME|none`,
+- Line commands: production `status`, `journal`, `omarchy-state`,
+  `omarchy-workspace N`, `omarchy-focus next|prev`,
+  `lock-takeover-challenge`, `lock-takeover-authorize NONCE`, `quit`; lab-only
+  (compiled only with the non-default `lab-hooks` feature) `arm-fault NAME|none`,
   `arm-output-fault STAGE[:COUNT|always]`, `release-fault`,
   `synthetic-key KEYCODE pressed|released`,
   `synthetic-modifiers DEPRESSED LATCHED LOCKED GROUP`,
   `synthetic-pointer-move X Y`,
   `synthetic-pointer-button BUTTON pressed|released`,
-  `synthetic-pointer-axis AXIS VALUE`, `quit`.
+  `synthetic-pointer-axis AXIS VALUE`, `test-presenter-fail SPEC|none`.
   Responses are `ok...` or `err ...`. `status` is `ok\nkey=value...end\n`;
-  `journal` is the bounded structured snapshot in §18.
-  The `synthetic-*` commands are test-only synthetic injection hooks (no
-  host input devices or `/dev/input`); see §17 for bounds and semantics.
+  `journal` is the bounded structured snapshot in §18. In a production build
+  the lab-only commands are compiled out entirely and return
+  `err unknown command`; the hook strings are absent from the binary (§29).
+  The `synthetic-*` commands are lab injection hooks (no host input devices
+  or `/dev/input`); see §17 for bounds and semantics and §29 for gating.
 - **Nonblocking bounded control handling:** accepted `ctl.sock` connections
   are set nonblocking and served incrementally from the authority event loop
   with `poll` (bounded pending list `MAX_CONTROL_CONNECTIONS = 8`, read line
@@ -546,14 +551,17 @@ invariants are specified in §25 (not present at M0).
 - **Optional neutral input-source IPC (`--input-source`, `input.sock`):**
   separate from `ctl.sock`, bound only when the authority is started with
   `--input-source` in the same private 0700 runtime dir as a 0600 socket; one
-  active same-uid source (`SO_PEERCRED` uid check), replaceable by a new valid
-  connection. It accepts bounded normalized lines (`hello`, `key`,
-  `modifiers`, `pointer-move`, `pointer-button`, `pointer-axis`) and never
-  opens device nodes; see §26 for the protocol, bounds, capability checks,
-  held-state release and lock isolation. Status keys: `input_source_enabled`,
-  `input_source_connected`, `input_source_name`, `input_source_caps`,
-  `input_source_accepted`, `input_source_events`, `input_source_rejected`,
-  `input_source_disconnects`.
+  active trusted source, replaceable only after broker identity and the bounded
+  `hello` handshake succeed (§26/§29; default fail-closed without
+  `--trusted-input-source PATH`). It accepts bounded normalized lines (`hello`,
+  `key`, `modifiers`, `pointer-move`, `pointer-button`, `pointer-axis`) and
+  never opens device nodes; see §26 for the protocol, bounds, capability
+  checks, held-state release and lock isolation. Status keys:
+  `input_source_enabled`, `input_source_connected`, `input_source_name`,
+  `input_source_caps`, `input_source_accepted`, `input_source_events`,
+  `input_source_rejected`, `input_source_disconnects`,
+  `input_source_policy` (`none|configured`), `input_source_trusted_sources`,
+  `input_source_pending`.
 
 ## 7. Headless output contract (`src/output.rs`)
 
@@ -3102,10 +3110,14 @@ full 100k campaign).
   `MAX_TAKEOVER_AUTHORIZATIONS=4`, TTL 5 s); zero idle-wakeup regression
   (idle benchmark unchanged; RETIRED_POLL_INTERVAL wakeups occur only while
   a quarantined worker is unreaped). Footprint measured fresh in the bounded
-  lab (see `docs/evidence.md`): release binary 25,866,096 bytes, `ldd` only
+  lab (pre-RC regeneration in `docs/architecture-budget.md` / `docs/evidence.md`):
+  release binary with `debug = 1` **26,236,808 bytes** unstripped and
+  **2,395,000 bytes** as a stripped deployment copy (`strip`), `ldd` only
   `libgcc_s.so.1`/`libc.so.6`/`ld-linux`, 64 unique normal Rust dependency
-  crates (70 including build edges), authority RSS baseline ~6.4–7.3 MiB
-  across headless/software courts; no heavyweight verification tooling added.
+  crates (70 including build edges), ready/no-client authority RSS baseline
+  ~4124 KiB (courts with clients ~6.4–8 MiB); the historical 25,866,096-byte
+  figure was the unstripped debug-info release binary, not the deployment
+  artifact; no heavyweight verification tooling added.
 
 **Honest remaining M1.4 gaps:** no PAM implementation, password or credential
 handling in the authority—real authentication is delegated to the trusted
@@ -3169,11 +3181,25 @@ no nested/physical session evidence.
   sessions stay locked and input continues to lock-only focus after restart.
   Device open/close/restart/reconnect is bounded; no privileged host/DRM
   device access is mediated because none exists in the guest fixture.
-- **Authority input-source IPC (`input.sock`, `--input-source`):** neutral
-  same-uid Unix stream in the 0700 runtime dir (mode 0600), one active source
-  at a time; a valid new same-uid connection atomically replaces the old one
-  after releasing its held state. Lines are ASCII, ≤ `MAX_INPUT_LINE_BYTES =
-  256` bytes, ≤6 whitespace tokens; first line must be
+- **Authority input-source IPC (`input.sock`, `--input-source`,
+  `--trusted-input-source PATH`):** neutral trusted-broker Unix stream in the
+  0700 runtime dir (mode 0600). Trust policy is **default fail-closed:** with
+  no configured `--trusted-input-source PATH` (bounded ≤8 canonical
+  executables) every connection is rejected. A connection is trusted only if
+  `SO_PEERCRED` has the authority euid and `/proc/<pid>/exe` resolves to a
+  configured executable; identity is checked at accept and re-checked when
+  the pending `hello` handshake completes (documented TOCTOU limit: a
+  compromised same-uid allowed executable is inside the trust boundary).
+  New connections occupy bounded pending-handshake slots
+  (`MAX_INPUT_PENDING = 2`) and **never** replace/displace the active source at
+  accept time. Only after identity + a valid bounded `hello` handshake does
+  the authority atomically swap: release the old source's held physical state
+  through the normal focused routing path (D34), detach the old source, then
+  attach the new one. Malformed, oversized, incomplete, stalled (2 s handshake
+  timeout) or untrusted pending connections are rejected without touching the
+  active source or its held state; a hostile client cannot displace or DoS the
+  active broker. Lines are ASCII, ≤ `MAX_INPUT_LINE_BYTES = 256` bytes, ≤6
+  whitespace tokens; first line must be
   `hello caps=<keyboard,pointer subset> name=<1..=31 [A-Za-z0-9_.-]>`
   (capabilities required, duplicate/unknown caps rejected). Subsequent typed
   events: `key <u32> pressed|released`, `modifiers <u32> <u32> <u32> <u32>`,
@@ -3182,18 +3208,19 @@ no nested/physical session evidence.
   capability; all values reuse the bounded `InputState` limits (keycode ≤
   `0x3ff`, button ≤ `0xffff`, coords in `[-4096,4096]`, finite axis `|v| ≤
   4096`, ≤32 keys/≤16 buttons). Malformed, unknown, out-of-range, oversized
-  or capability-unauthorized lines close the source fail-closed, increment
-  `input_source_rejected`, clear held physical state and never deliver a
-  partial event. Nonblocking service: max 2 accepts/4 read calls/2048 bytes/
-  32 lines per event-loop iteration; incomplete lines are buffered within the
-  256-byte bound; a source without `hello` within 2 s is dropped. Disconnect/
-  EOF/replacement never blocks presentation/protocol/input dispatch; journal
-  records closed `input_source` events (`Attached`/`Detached`/`Rejected`/
-  `Delivered` + outcome, no keycodes/buttons/coordinates/names) and status
-  exposes the `input_source_*` keys (§6). Normalized events travel through the
-  same authority focus/serial/WM/lock routing as other seat input; the
-  test-only `ctl.sock` synthetic hooks remain separate and are not used as
-  the guest production input path.
+  or capability-unauthorized active lines close the active source fail-closed,
+  increment `input_source_rejected`, clear held physical state and never
+  deliver a partial event. Nonblocking service: max 2 accepts/4 read calls/
+  2048 bytes/32 lines per event-loop iteration; incomplete lines are buffered
+  within the 256-byte bound. Disconnect/EOF/replacement never blocks
+  presentation/protocol/input dispatch; journal records closed `input_source`
+  events (`Attached`/`Detached`/`Rejected`/`Delivered` + outcome, no
+  keycodes/buttons/coordinates/names) and status exposes the `input_source_*`
+  keys (§6) including `input_source_policy`, `input_source_trusted_sources`
+  and `input_source_pending`. Normalized events travel through the same
+  authority focus/serial/WM/lock routing as other seat input; the lab-only
+  `ctl.sock` synthetic hooks remain separate (compiled only with `lab-hooks`)
+  and are not used as the guest production input path.
 - **Guest court scenarios (`./lab/run seat-court`, `mode=seat-court`):**
   three phases in one disposable guest with deterministic SHM client
   fixtures (`pikes seat-client`, which continuously pumps Wayland and writes
@@ -3227,16 +3254,20 @@ no nested/physical session evidence.
   further worker kill, and ordinary client proofs never receive input. Bounds
   checked: authority FD growth ≤48, RSS growth ≤128 MiB, broker/client FDs
   ≤64; clean teardown.
-- **Default-suite tests (no guest):** `tests/input_source.rs` (5 tests) uses
-  a fake broker over the real socket: capability announcement/translation
-  (key/modifiers/pointer/button/axis, serials), same-uid/0600/0700 checks,
-  replacement, malformed/oversized/unauthorized rejection, partial-line/stall
-  responsiveness, broker disconnect releasing held state and preventing
-  phantom keys on a later focus, lock isolation + broker loss/restart +
-  worker kill staying locked, and worker-stalled/replacement input delivery;
-  `tests/authority_boundary.rs` now has **10** tests including a seat-court
-  feature/module gating guard and forbids `evdev`/`uinput`/`libinput`/`udev`/
-  `seatd`/`logind` tokens in production core/session/ipc/output/ctl.
+- **Default-suite tests (no guest, `lab-hooks` enabled by `./lab/run test`):**
+  `tests/input_source.rs` (7 tests) uses a fake broker over the real socket:
+  capability announcement/translation (key/modifiers/pointer/button/axis,
+  serials), same-uid/0600/0700 checks, replacement, malformed/oversized/
+  unauthorized rejection, partial-line/stall responsiveness, broker disconnect
+  releasing held state and preventing phantom keys on a later focus, lock
+  isolation + broker loss/restart + worker kill staying locked,
+  worker-stalled/replacement input delivery, default fail-closed policy and
+  untrusted same-uid executable rejection without displacing the active
+  broker, and bounded pending-handshake slots/timeouts that keep the old source
+  working until identity + hello swap; `tests/authority_boundary.rs` now has
+  **13** tests including seat-court/hook feature/module gating guards, the
+  `src/session/mod.rs <= 7000` line budget and the no-blocking/no-renderer
+  guards in production core/session/ipc/output/ctl.
   Remaining honest gaps: deterministic guest client (not real foot inside
   the guest); single headless output; no physical devices/hotplug, no
   production seat manager/seatd/logind/libseat/VT/DRM-master mediation, no
@@ -3270,12 +3301,17 @@ no nested/physical session evidence.
   benchmark-only in-process presenter is unchanged and has no fallback.
 - **Pure deterministic fallback policy (`src/core/presenter.rs`):**
   `PresenterFallback` is clock-free, IO-free, unsafe-free state with
-  `FALLBACK_MAX_CONSECUTIVE_FAILURES = 3`. It is notified of worker failures
-  in `SessionState::handle_worker_failure` (only for the current epoch after
-  the existing stale-epoch filter) and of verified restoration completion
-  (`old_phase != Running -> Running`, the same point that records
-  `restoration_completed`). Failure criteria: **all** `FailureReason` values
-  count (`Exit`, `Stall`, `Protocol`, `SpawnFailed`, `WorkerError`).
+  `FALLBACK_MAX_CONSECUTIVE_FAILURES = 3`, `FALLBACK_FAILURE_WINDOW_MS =
+  60_000`, `FALLBACK_MAX_FAILURES_IN_WINDOW = 5` and a fixed
+  `FALLBACK_FAILURE_RING_CAPACITY = 8` timestamp ring. The authority supplies a
+  monotonic millisecond event timestamp only on failure transitions
+  (`started.elapsed()`); there is zero presenter work per frame. It is notified
+  of worker failures in `SessionState::handle_worker_failure` (only for the
+  current epoch after the existing stale-epoch filter) and of verified
+  restoration completion (`old_phase != Running -> Running`, the same point
+  that records `restoration_completed`). Failure criteria: **all**
+  `FailureReason` values count (`Exit`, `Stall`, `Protocol`, `SpawnFailed`,
+  `WorkerError`).
   1. **Startup failure:** if the preferred accelerated presenter has never
      reached a verified `Running` restoration since session start, the first
      failure (spawn refusal, startup/readiness exit before `Ready`, stall, or
@@ -3289,7 +3325,15 @@ no nested/physical session evidence.
      replacement during recovery/startup counts toward the streak. Normal
      isolated crashes (including the 101-recovery accelerated court) never
      trigger fallback.
-  3. **One-way, no flapping:** the first fallback switches the current
+  3. **Bounded failure-rate budget (anti-flapping):** independently of the
+     consecutive streak, recent preferred-presenter failure timestamps are
+     retained in a fixed 8-entry ring; the fifth failure within the 60 s
+     window triggers `FailureRate` even when every crash is followed by a
+     verified restoration. Isolated failures separated by more than the window
+     never trigger (single-kill recovery stays accelerated), memory is fixed
+     and there is no allocation. Once fallen back the policy is one-way; the
+     failure ring is never consulted for software failures.
+  4. **One-way, no flapping:** the first fallback switches the current
      presenter from `accelerated` to `software` once. There is no automatic
      re-promotion to accelerated. Subsequent software failures are governed
      by the existing core bound `MAX_RESTART_ATTEMPTS = 4` (five consecutive
@@ -3312,19 +3356,22 @@ no nested/physical session evidence.
   Status exposes: `worker_presenter` (current), `presenter_preferred`,
   `presenter_transitions` (0 or 1), `presenter_failures` (total failures while
   the preferred presenter was current, including an isolated earlier crash),
-  `fallback_threshold=3`, `fallback_used`, `fallback_reason`
-  (`startup_failure|consecutive_failures|-`), `fallback_epoch`, `fallback_spawns`
-  (successful software spawns after fallback), `test_presenter_fail` and the
-  existing `workers_spawned`, `restarts`, `consecutive_failures`, `epoch`,
-  `retired_workers` and quarantine counters.
-- **Test-only failure injection:** `--test-presenter-fail MODE[:KIND][:COUNT]`
-  (session startup) and private ctl `test-presenter-fail SPEC|none` arm a
-  bounded, strictly parsed counter scoped to one presenter mode and kind:
-  `spawn` (spawn refusal before any process) or `exit_start` (the spawned
-  worker exits before `Ready` via the existing one-shot/single-process fault
-  argument). It performs no shell evaluation, path lookup or arbitrary command
-  execution and is empty/off by default; it exists only for deterministic
-  court evidence and is never a production fallback trigger.
+  `fallback_threshold=3`, `presenter_failures_in_window` (bounded current
+  window count), `presenter_failure_window_ms=60000`,
+  `presenter_failure_budget=5`, `fallback_used`, `fallback_reason`
+  (`startup_failure|consecutive_failures|failure_rate|-`), `fallback_epoch`,
+  `fallback_spawns` (successful software spawns after fallback), lab-only
+  `test_presenter_fail` (with `lab-hooks`) and the existing `workers_spawned`,
+  `restarts`, `consecutive_failures`, `epoch`, `retired_workers` and
+  quarantine counters.
+- **Test-only failure injection (compiled only with `lab-hooks`):**
+  `--test-presenter-fail MODE[:KIND][:COUNT]` (session startup) and private ctl
+  `test-presenter-fail SPEC|none` arm a bounded, strictly parsed counter scoped
+  to one presenter mode and kind: `spawn` (spawn refusal before any process) or
+  `exit_start` (the spawned worker exits before `Ready` via the existing
+  one-shot/single-process fault argument). It performs no shell evaluation,
+  path lookup or arbitrary command execution, is empty/off by default, and is
+  not compiled into the production binary; see §29.
 - **Preservation invariants across fallback:** because fallback is a normal
   authority-side worker failure/epoch transition, all existing invariants
   hold: accepted/active client connections and `ConnectionId`s are unchanged
@@ -3392,16 +3439,27 @@ no nested/physical session evidence.
      accelerated spawns (bounded hook) trigger fallback at epoch 6 while the
      lock is `engaging` with `lock_surfaces=0`; secure blank is restored by the
      software worker, output monitor allows only secure blank/lock (pre-lock
-     ordinary allowed only at epoch <= paused epoch) and reports no leak; lock
-     handshake then locks/unlocks normally, paused input (`x`) is preserved
+     ordinary allowed only at epoch <= paused epoch) and reports no leak; the
+     lock handshake then locks/unlocks normally, paused input (`x`) is preserved
      and `e+Return` proof is `xe`, focus/connections unchanged.
-- **Default-suite coverage (no feature):** `src/core/presenter.rs` unit tests
-  (6: startup immediate, single-crash non-fallback, threshold/non-flapping,
-  inclusive/never-zero threshold, software/guest never fall back, all failure
-  reasons count); `tests/fallback.rs` (4: software status/single-kill no
-  fallback, bounded test-hook degradation with `workers_spawned=0`,
+  7. **Failure-rate budget across successful restorations:** one fixture client
+     commits a frame, then five worker SIGKILLs each followed by a verified
+     accelerated restoration and another client commit (consecutive streak
+     stays 1). Failure 5 triggers fallback with `fallback_reason=failure_rate`,
+     `presenter_failures_in_window=5`, `presenter_failure_budget=5`,
+     `presenter_failure_window_ms=60000`, unchanged connection identity and
+     byte/output continuity; a subsequent software kill stays on software with
+     one transition (no flap).
+- **Default-suite coverage (with `lab-hooks` for hook tests):** `src/core/presenter.rs`
+  unit tests (9: startup immediate, single-crash non-fallback,
+  threshold/non-flapping, inclusive/never-zero threshold, software/guest never
+  fall back, all failure reasons count, repeated restore-crash cycles trigger
+  failure rate, slow separated failures stay accelerated, inclusive window
+  boundary and bounded ring); `tests/fallback.rs` (4: software status/single-
+  kill no fallback, bounded test-hook degradation with `workers_spawned=0`,
   strict bounded spec parser, `--presenter auto` resolves software without the
-  feature). `tests/authority_boundary.rs` remains 10/10.
+  feature). `tests/authority_boundary.rs` is 13/13 (including hook compile-out,
+  module budget and footprint guards).
 - **Honest gaps:** accelerated in this lab is llvmpipe software-GL only; no
   hardware/DRM/physical evidence. No automatic re-promotion/retry policy is
   implemented (one-way by design). Guest presenter has no fallback target.
@@ -3544,3 +3602,102 @@ no nested/physical session evidence.
   physical GPU/input/seatd/logind/VT, no production lock authentication UI; the
   Qt package version warning above is a pinned-image observation, not resolved
   by rebuilding.
+
+## 29. Pre-RC hardening contracts: trusted input-source replacement, lab-hooks compile-out, failure-rate budget, module/architectural budgets and footprint (`docs/architecture-budget.md`, D53–D55)
+
+- **Input-source trust boundary and replacement ordering (D53):** the private
+  `input.sock` remains mode 0600 in the 0700 runtime dir, but trust is
+  default-fail-closed. Startup accepts bounded
+  `--trusted-input-source PATH` entries (≤ `MAX_TRUSTED_INPUT_SOURCES = 8`,
+  canonicalized once). A new connection is accepted only if its `SO_PEERCRED`
+  pid/uid has the authority euid and `/proc/<pid>/exe` resolves to a configured
+  executable; the same identity is re-checked when the pending `hello`
+  completes, immediately before swap. Trust is not inferred from a mere existing
+  session or same-uid match. `/proc/<pid>/exe` resolution has normal PID/exec
+  TOCTOU limits; this is a minimal executable/channel policy, not a sandbox
+  against a compromised allowed same-uid broker or passed descriptors.
+- **Pending handshake slots and atomic swap:** new connections enter at most
+  `MAX_INPUT_PENDING = 2` pending slots and never replace the active source at
+  accept time. Pending handling reads at most bounded lines and requires the
+  full valid `hello caps=... name=...` within `INPUT_HANDSHAKE_TIMEOUT = 2 s`.
+  Malformed, oversized, incomplete, stalled or untrusted pending connections are
+  rejected (`input_source_rejected`, journal `input_source` rejected) without
+  touching the active source, its connection or held physical input state. Only
+  after identity + handshake validation does the authority atomically release
+  the old source's held key/button/modifier state through the normal focused
+  routing path (D34), detach the old source, increment accepted/disconnects as
+  applicable, and attach the new source. A hostile client cannot displace or
+  DoS the active broker. Lock routing/isolation is unchanged: while locked, all
+  source events route only to lock surfaces and broker loss/replacement never
+  unlocks. Status exposes `input_source_policy` (`none|configured`),
+  `input_source_trusted_sources`, `input_source_pending`, and the existing
+  `input_source_*` counters.
+- **Lab hooks compile-out (`lab-hooks` non-default feature):** synthetic input
+  commands (`synthetic-key`, `synthetic-modifiers`, `synthetic-pointer-move/
+  button/axis`), fault commands (`arm-fault`, `arm-output-fault`,
+  `release-fault`), test presenter failure (`test-presenter-fail` /
+  `--test-presenter-fail`), quarantine-hold (`--test-quarantine-hold`),
+  worker faults (`--worker-fault`, worker `--fault`/`--fault-marker` and fault
+  boundary constants/state), output fault rotation (`--fault-output-rotate`)
+  and the lab input-source probe live only behind the non-default `lab-hooks`
+  Cargo feature (`src/session/hooks.rs`, cfg-gated worker fault state/CLI
+  branches, cfg-gated session/main branches). Production/default builds compile
+  none of this code in: `default = []`; the default release binary contains no
+  distinctive hook command/fault strings and rejects the hook CLI flags as
+  unknown arguments; ctl returns `err unknown command` for hook commands.
+  Static guards in `tests/authority_boundary.rs` assert the cfg/feature gating
+  and absence of hook literals from production dispatch modules. Read-only
+  `status`, `journal`, `omarchy-*`, lock-takeover and `quit` remain production
+  control-plane commands.
+- **Lab invocation and production build:** `./lab/run test`, `faults`,
+  `faults-extended`, `bench`, `app-court`, `wm-court`, `layer-court`,
+  `lock-court` (`lock-fixture,lab-hooks`), `fallback-court`
+  (`accelerated-gl,lab-hooks`), `omarchy-court` (`lock-fixture,lab-hooks`) and
+  the guest court scripts enable the features they need (including
+  `lab-hooks`); `./lab/run build` and default `./lab/run clippy` compile without
+  any lab feature. Direct `cargo test` without `--features lab-hooks` compiles
+  the production boundary/lib tests but hook-dependent integration/court
+  tests are expected to be run through the lab or with the feature; this is
+  documented in README. Feature clippy is run for `lab-hooks` and existing
+  non-default features.
+- **Presenter failure-rate budget (D54, §27):** pure `core::presenter` retains
+  startup-immediate and 3-consecutive rules and adds a fixed-capacity
+  (8-entry) ring of failure timestamps with `FALLBACK_MAX_FAILURES_IN_WINDOW =
+  5` within `FALLBACK_FAILURE_WINDOW_MS = 60_000`; the fifth failure in-window
+  triggers one-way fallback with reason `failure_rate` even across successful
+  restorations. Isolated failures separated by > window stay accelerated,
+  memory is fixed with no per-frame calls/allocations; authority passes a
+  monotonic millisecond timestamp only on failure transitions. Status exposes
+  `presenter_failures_in_window`, `presenter_failure_window_ms=60000`,
+  `presenter_failure_budget=5`, `fallback_reason` including `failure_rate`, and
+  journal records the closed reason code. `fallback-court` scenario 7 exercises
+  five crash→restore→client-activity cycles and confirms no flap. Production
+  thresholds stay fixed; the lab-only `lab-hooks` flag
+  `--test-presenter-failure-budget MAX[:WINDOW_MS]` lets the existing
+  101-recovery accelerated court run its rapid-kill recovery invariants without
+  triggering the default rate rule, and is compiled out of production.
+- **Module extraction and architectural budgets (D55):** orchestration stays in
+  `src/session/mod.rs` (budget ≤ 7000 lines; currently 6719, was 9065) with
+  extracted modules `control.rs`, `status.rs`, `input_source.rs`, `trust.rs`,
+  `lock_auth.rs`, `hooks.rs` (cfg), `in_process.rs`, `snapshot.rs`. Budgets and
+  empirical measurements live in `docs/architecture-budget.md`: zero blocking
+  worker ops, zero renderer/GPU deps in deterministic core/session, zero
+  unbounded queues/allocations, zero LLM/model dependency, no unnecessary idle
+  wakeups, production hook compile-out, compartmentalized protocol adapters/
+  shell/test fixtures. Static guards enforce the line budget and module
+  presence.
+- **Footprint measurement contract:** `./lab/run footprint` builds the default
+  release binary without features in the bounded offline container, measures
+  the unstripped release artifact (debug = 1 retained), measures a stripped
+  copy (`strip`), records `ldd`, unique Rust dependency counts (`cargo tree`,
+  name-only normal/all edges), hook-string/CLI/ctl absence checks and a ready
+  authority `VmRSS` baseline, writing `lab/artifacts/footprint-*/footprint.txt`.
+  The deployment artifact must be reported separately from the debug-info
+  release binary; the lab does not silently remove `debug = 1` from the release
+  profile. Fresh measurements are in `docs/evidence.md` and
+  `docs/architecture-budget.md`.
+- **Honest non-claims:** software headless lab only; no production PAM/login,
+  no physical input/seatd/logind/libseat/VT/production seat manager, no
+  GPU/DRM/KMS/physical scanout, no Omarchy/Hyprland shell fallback, no runtime
+  LLM/model integration; synthetic QEMU TCG guest courts are labelled
+  separately.

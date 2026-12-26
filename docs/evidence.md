@@ -4614,3 +4614,133 @@ storage are now implemented).
   `seam`/`gl-seam`/`bench`, full 100k campaigns and heavyweight guest DRM
   courts (`drm-court`/`drm-smithay-seam`/`drm-wb-crash`) NOT RUN for reasons
   above.
+
+## Record: working tree on `9b0bc15` (pre-RC hardening: trusted input-source replacement, lab-hooks compile-out, presenter failure-rate budget, module extraction and footprint measurement; D53–D55)
+
+- **Scope and code state:** HEAD `9b0bc15` plus working-tree changes (no
+  history rewrite, no new Cargo crate, `Cargo.lock` unchanged, no Python
+  anywhere). Adds default-fail-closed trusted input-source broker identity with
+  bounded pending handshake slots and identity+hello-before-swap ordering;
+  non-default `lab-hooks` Cargo feature compiling out synthetic input/fault
+  hooks and test-only flags; fixed-ring presenter failure-rate budget
+  (5 failures/60 s, ring 8) across successful restorations; extraction of
+  authority responsibilities into `src/session/{control,status,input_source,
+  trust,lock_auth,hooks,in_process,snapshot}.rs` (mod.rs 9065 -> 6719 lines);
+  `./lab/run footprint` production default release (no hooks) measurement with
+  separate stripped deployment copy. Still software headless/llvmpipe lab only;
+  no production PAM/login, no physical input/seatd/logind/libseat/VT/production
+  seat manager, no GPU/DRM/KMS/physical scanout, no Omarchy/Hyprland fallback,
+  no LLM/model runtime.
+- **Executed commands and results (all inside bounded offline Docker lab;
+  heavy jobs serialized, fresh artifacts under `lab/artifacts/`):**
+
+| Command | Result | Notes / artifact |
+|---|---|---|
+| `./lab/run doctor` | **PASS** | cgroup/id/image/Omarchy/Quickshell/foot/waybar/no-python/isolation checks; `doctor-1798289123` |
+| `./lab/run fmt-fix` / `fmt` | **PASS** | `fmt-fix-1798289367`, `fmt-1798289368` |
+| `./lab/run clippy` (default, no features) | **PASS** | production/no-hooks compile+clippy `-D warnings`; `clippy-1798289369` |
+| `cargo clippy --features lab-hooks` / `lab-hooks,lock-fixture` via lab shell | **PASS** | feature clippy both exit 0; `shell-1798289373`, `shell-1798289378` |
+| `./lab/run build` (default no features) | **PASS** | production debug build; `build-1798289382` |
+| `./lab/run test` (`--features lab-hooks`) | **PASS** | **216 passed + 0 failed + 12 ignored** (93 lib incl. 9 presenter + trust test, 10 app_protocol, **13 authority_boundary**, 14 bench, 4 fallback, 1 faults, 8 hostile, 7 input, **7 input_source**, 22 integration, 4 journal, 5 layer_shell, 3 omarchy_adapter, 13 session_lock, 12 wm; ignored 2 app_terminal, 1 faults_extended, 2 layer_court, 4 lock_court, 1 omarchy_court, 2 wm_court); `test-1798289384` |
+| `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena**; `faults-1798289427` |
+| `./lab/run app-court` | **PASS** | 2/2; `app-court-1798289429` |
+| `./lab/run wm-court` | **PASS** | 2/2; `wm-court-1798289430` |
+| `./lab/run layer-court` | **PASS** | 2/2; `layer-court-1798289430` |
+| `./lab/run lock-court` | **PASS** | 4/4 (`lock-fixture,lab-hooks`); `lock-court-1798289431` |
+| `./lab/run fallback-court` | **PASS** | **7/7** incl. new failure-rate scenario (`accelerated-gl,lab-hooks`, release); `fallback-court-1798289435` |
+| `./lab/run omarchy-court` | **PASS** | 1/1 end-to-end (`lock-fixture,lab-hooks`); `omarchy-court-1798289441` |
+| `./lab/run faults-extended --shard 0 --shards 100 --debug` | **PASS** | bounded headless smoke **1000/1000**, wall 9,856 ms; `faults-extended-1798289467` |
+| `./lab/run faults-extended --suite wm --shard 0 --shards 100 --debug` | **PASS** | bounded WM smoke **1000/1000**, wall 12,658 ms; `faults-extended-1798289477` |
+| `./lab/run seam` | **PASS** | accelerated-seam clippy/probe/boundary 13/13; `seam-1798289452` |
+| `./lab/run gl-seam` | **PASS** | accelerated-gl,lab-hooks clippy + GL/egl/boundary + release accelerated_gl 5/5 (101/101 recoveries; lab-only `--test-presenter-failure-budget 200:60000` in the 101-recovery court); `gl-seam-1798289490` |
+| `./lab/run drm-session-court --count 2 --max-seconds 60` | **PASS** | short synthetic QEMU TCG/VKMS guest court (not physical GPU/R2/R3): seed 20261225, 2 recoveries, 5 verified frames, oracle exact 640x480, guest wall 5 s, binary sha `80643643…`; `drm-session-court-1798289340` |
+| `./lab/run seat-court --count 2 --max-seconds 200` | **PASS** | guest-local virtual uinput/evdev seat court (not physical/seatd/logind/VT): seed 20261225, count 2, phases 3 overlap/wm/lock isolation/recovery/broker restart PASS, guest wall 5 s, binary sha `81b09f84…`; `seat-court-1798289350` |
+| `./lab/run footprint` | **PASS** | production default release (no features, `debug=1`): unstripped **26,236,808 bytes**, stripped **2,395,000 bytes** (saved 23,841,808), `ldd` only `linux-vdso.so.1`/`libgcc_s.so.1`/`libc.so.6`/`ld-linux-x86-64.so.2`, deps **64 normal / 70 all-edge** unique crates, all checked hook strings **ABSENT**, `--test-presenter-fail` **rejected_unknown_argument**, ctl `synthetic-key` → `err unknown command`, ready/no-client authority RSS **4124 KiB**; `footprint-1798289443` |
+| `./lab/run bench` | **NOT RUN** | presenter failure-rate policy is off the frame hot path (only failure/restoration transitions); input-source/pending are off steady-state presentation; worker fault compile-out adds no steady-state work in default production (lab-hooks bench code path unchanged). Not a performance claim. |
+| full 100,000-recovery headless/WM campaigns | **NOT RUN** | supervisor/presenter/input paths changed; bounded 1000/1000 headless + WM smokes, 101x2 faults court, 7/7 fallback court and guest courts cover the diff; full campaign remains a separate gate. |
+
+- **Input auth / replacement matrix (`tests/input_source.rs` 7/7,
+  `input_source_pending`/`input_source_policy`/`input_source_trusted_sources`):**
+  default no `--trusted-input-source` → socket bound but every connection
+  rejected (`input_source_policy=none`, accepted=0, connected=0); configured
+  allowlist matching test executable → active broker attaches and delivers;
+  same-uid different-executable probe (`pikes input-source-probe`) rejected at
+  accept with active broker name/accepted/disconnects unchanged and active input
+  still delivered; configured allowlist not matching test executable → valid
+  hello from same-uid test process rejected; stalled pending connection timeout
+  (2 s) leaves active source connected/working; malformed/partial pending and
+  bounded pending slots (MAX=2) reject excess without displacing active; valid
+  trusted replacement swaps only after hello, releases old held key through
+  focused client (`key A released` + `keys_down=0`), increments accepted/
+  disconnects, preserves connection; lock isolation/loss/worker-kill tests
+  unchanged and pass. Same-uid bad-uid integration case is not creatable
+  unprivileged; unit tests in `src/session/trust.rs` cover uid/pid/empty/
+  nonexistent allowlist fail-closed behavior. Documented TOCTOU limit: same-uid
+  allowed executable/PID reuse is inside the executable trust boundary.
+- **Hook compile-out / production verification:** static guards in
+  `tests/authority_boundary.rs` (13/13) assert `default = []`, non-default
+  `lab-hooks`, cfg-gated `session::hooks` module + types + control dispatch,
+  cfg-gated worker fault state/constants, cfg-gated CLI flags/probe, and no
+  hook literals in production dispatch/status/input-source modules. Runtime
+  production release checks from `footprint-1798289443`: no distinctive
+  synthetic/fault/worker-fault strings (`synthetic-key`, `synthetic-modifiers`,
+  `synthetic-pointer`, `arm-fault`, `arm-output-fault`, `release-fault`,
+  `test-presenter-fail`, `test-presenter-failure-budget`,
+  `test-quarantine-hold`, `restore_pause`, `recv_pause`,
+  `before_completion_pause`, `before_completion_stale_epoch`) in the default
+  release binary; `pikes session --test-presenter-fail ...` returns
+  `unknown session argument`; ctl `synthetic-key` returns `err unknown
+  command`. Lab commands (`test`, `faults`, `faults-extended`, `bench`,
+  `app-court`, `wm-court`, `layer-court`, `lock-court`, `fallback-court`,
+  `omarchy-court`, `gl-seam`, guest `drm-session-court`/`drm-wb-crash`/
+  `seat-court` scripts) explicitly enable required features including
+  `lab-hooks`; `./lab/run build` and default `clippy` compile without any lab
+  feature. Direct `cargo test` without `--features lab-hooks` compiles but does
+  not provide the hook runtime for hook-dependent integration/court tests;
+  documented in README/§29.
+- **Presenter failure-rate budget results:** unit tests cover rare isolated
+  crashes (1 failure stays accelerated), rapid restore→crash cycles (failure 5
+  within 60 s triggers `failure_rate`), slow failures separated by > window
+  (12 failures stay accelerated), inclusive boundary (age == window counts),
+  fixed ring overwrite (capacity 8, no growth), and existing startup/3-
+  consecutive/one-way no-flap rules (9 unit tests). `fallback-court` scenario
+  7 (`fallback-court-1798289435`, artifact `failure-rate-budget`) ran 5
+  SIGKILL→successful accelerated restoration→client commit cycles in 336 ms:
+  failures_in_window=5, window=60000, budget=5, fallback_reason=failure_rate,
+  fallback_epoch=6, transitions=1, accepted connection/active id unchanged,
+  post-fallback software kill stayed software with preferred_failures=5 and no
+  flap. Default accelerated single-kill court (`accelerated_gl.rs`) remains on
+  accelerated; the 101-recovery accelerated court uses lab-only
+  `--test-presenter-failure-budget 200:60000` so its rapid intentional kills
+  test recovery invariants without the default rate rule (production defaults
+  fixed 5/60 s).
+- **Module extraction line counts (before -> after):** `src/session/mod.rs`
+  **9065 -> 6719**; new `status.rs` 815, `input_source.rs` 664, `hooks.rs` 403
+  (cfg), `in_process.rs` 339, `lock_auth.rs` 261, `snapshot.rs` 190,
+  `control.rs` 92, `trust.rs` 89; existing `wayland.rs` 1992. Boundary test
+  enforces ≤7000 lines and module presence. No public API/session behavior
+  change; unit tests remain passing.
+- **Footprint / budgets:** see `docs/architecture-budget.md` and
+  `footprint-1798289443`: deployment artifact is the stripped **2.40 MB** copy,
+  not the **26.24 MB** debug-info release binary (older `25.87 MB` figure was
+  unstripped debug-info). Release profile keeps `debug = 1` for lab
+  diagnostics; stripping is explicit in `./lab/run footprint`. Fresh authority
+  RSS in courts: omarchy baseline 7684 -> max 8168 KiB
+  (`omarchy-court-1798289441`); ready/no-client baseline 4124 KiB
+  (`footprint-1798289443`). Architectural budgets documented (zero blocking
+  worker ops, zero renderer/GPU deps in core/session, bounded queues/rings,
+  zero LLM dependency, no per-frame presenter work/idle-wakeup regression,
+  hook compile-out, compartmentalized adapters/fixtures) with static guards.
+- **Docs updated:** `docs/contracts.md` §6/§26/§27/§29,
+  `docs/decisions.md` D53–D55 (+D49 historical footprint annotation),
+  `docs/architecture-budget.md` (new), `README.md`,
+  `docs/compatibility.md`, `docs/upstreams.md`, this record.
+- **Remaining unverified / honest non-claims:** no production PAM/login or
+  credential verification in authority; no physical input/seatd/logind/libseat/
+  VT or production seat manager (seat court is guest-only virtual uinput/evdev);
+  no GPU/DRM/KMS/physical scanout or hardware acceleration (accelerated is
+  llvmpipe software-GL); no Omarchy/Hyprland shell fallback or full shell
+  compatibility; no runtime LLM/model integration; `bench`, full 100k recovery
+  campaigns, heavyweight guest DRM courts (`drm-court`/`drm-smithay-seam`/
+  `drm-wb-crash`) NOT RUN (stated reasons); stripped artifact measurement uses
+  a copy in lab tmpfs, not yet an install/packaging target.

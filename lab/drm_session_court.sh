@@ -75,7 +75,7 @@ log "qemu: $qemu_version; /dev/kvm=$dev_kvm; accel=tcg; mem=$PIKES_GUEST_MEMORY 
 # Build the current session-court binary offline from the locked cache.
 log "building current pikes drm-session-court binary (feature drm-session-court, offline, locked)"
 build_start="$(date +%s)"
-if ! cargo build --locked --offline -j "$CARGO_BUILD_JOBS" --features drm-session-court --bin pikes \
+if ! cargo build --locked --offline -j "$CARGO_BUILD_JOBS" --features drm-session-court,lab-hooks --bin pikes \
     > "$OUT/cargo-build.log" 2>&1; then
     cat "$OUT/cargo-build.log" >&2
     fail "cargo build --features drm-session-court failed"

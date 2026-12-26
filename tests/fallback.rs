@@ -9,7 +9,10 @@ mod common;
 use std::time::Duration;
 
 use common::{FixtureClient, SessionProc};
-use pikes::session::{PresenterMode, TestPresenterFail, TestPresenterFailKind};
+#[cfg(feature = "lab-hooks")]
+use pikes::session::PresenterMode;
+#[cfg(feature = "lab-hooks")]
+use pikes::session::{TestPresenterFail, TestPresenterFailKind};
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
@@ -60,6 +63,7 @@ fn software_presenter_single_kill_recovers_without_fallback() {
     sess.quit();
 }
 
+#[cfg(feature = "lab-hooks")]
 #[test]
 fn software_presenter_failure_hook_degrades_bounded_without_fallback() {
     // The bounded test-only hook refuses the first five software spawns: the
@@ -97,6 +101,7 @@ fn software_presenter_failure_hook_degrades_bounded_without_fallback() {
     sess.quit();
 }
 
+#[cfg(feature = "lab-hooks")]
 #[test]
 fn test_presenter_fail_spec_parser_is_bounded_and_strict() {
     let spawn = TestPresenterFail::parse("accelerated").expect("default spec");

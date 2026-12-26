@@ -2,11 +2,17 @@
 //! headless output. It owns no protocol objects and holds no client
 //! connections; it can be killed and replaced at any point.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::File;
+#[cfg(feature = "lab-hooks")]
+use std::fs::OpenOptions;
+use std::io;
+#[cfg(feature = "lab-hooks")]
+use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "lab-hooks")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rustix::fs::{fcntl_get_seals, SealFlags};
@@ -22,18 +28,30 @@ use crate::ipc::{
 };
 use crate::output::{FrameWriterState, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
 
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_EXIT_START: &str = "exit_start";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_BEFORE_READY_PAUSE: &str = "before_ready_pause";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_RECV_PAUSE: &str = "recv_pause";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_AFTER_IMPORT_PAUSE: &str = "after_import_pause";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_BEFORE_COMPLETION_PAUSE: &str = "before_completion_pause";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_RESTORE_PAUSE: &str = "restore_pause";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_AFTER_COMPLETION_PAUSE: &str = "after_completion_pause";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_DUPLICATE_COMPLETION: &str = "before_completion_duplicate";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_STALE_EPOCH: &str = "before_completion_stale_epoch";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_STALE_SEQ: &str = "before_completion_stale_seq";
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_STALE_EXIT: &str = "before_completion_stale_exit";
 
+#[cfg(feature = "lab-hooks")]
 pub const FAULT_NAMES: &[&str] = &[
     FAULT_EXIT_START,
     FAULT_BEFORE_READY_PAUSE,
@@ -75,12 +93,28 @@ pub(crate) enum FaultPoint {
     AfterCompletion,
 }
 
+#[cfg(not(feature = "lab-hooks"))]
+pub(crate) struct FaultState;
+
+#[cfg(not(feature = "lab-hooks"))]
+impl FaultState {
+    pub(crate) fn new(_name: Option<String>, _marker: Option<PathBuf>) -> Result<Self, String> {
+        Ok(Self)
+    }
+
+    pub(crate) fn hit(&mut self, _point: FaultPoint, _epoch: u64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "lab-hooks")]
 pub(crate) struct FaultState {
     name: Option<String>,
     marker: Option<PathBuf>,
     fired: bool,
 }
 
+#[cfg(feature = "lab-hooks")]
 impl FaultState {
     pub(crate) fn new(name: Option<String>, marker: Option<PathBuf>) -> Result<Self, String> {
         if let Some(name) = &name {
@@ -170,6 +204,7 @@ impl FaultState {
     }
 }
 
+#[cfg(feature = "lab-hooks")]
 fn release_path(marker: &Path) -> PathBuf {
     let mut s = marker.as_os_str().to_os_string();
     s.push(".release");
@@ -325,44 +360,49 @@ pub(crate) fn report_presentation_with_fault(
     stats: PresentedStats,
 ) -> WorkerResult<Option<String>> {
     fault.hit(FaultPoint::BeforeCompletion, epoch)?;
-    let name = fault.take_triggered_name();
-    match name.as_deref() {
-        Some(FAULT_STALE_EXIT) => {
-            // Represents a superseded worker reporting completion after
-            // the authority moved on to a newer epoch.
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
-            return Ok(Some("stale_exit".to_string()));
-        }
-        Some(FAULT_DUPLICATE_COMPLETION) => {
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
-        }
-        Some(FAULT_STALE_EPOCH) => {
-            let stale = Message::Presented {
-                epoch: epoch.wrapping_add(100),
-                seq,
-                frame_seq,
-                timestamp_ns: started.elapsed().as_nanos() as u64,
-                stats,
-            };
-            worker_send(ipc, &stale, &[], send_buf)?;
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
-        }
-        Some(FAULT_STALE_SEQ) => {
-            let stale = Message::Presented {
-                epoch,
-                seq: seq.wrapping_add(1000),
-                frame_seq,
-                timestamp_ns: started.elapsed().as_nanos() as u64,
-                stats,
-            };
-            worker_send(ipc, &stale, &[], send_buf)?;
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
-        }
-        _ => {
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
+    #[cfg(feature = "lab-hooks")]
+    {
+        let name = fault.take_triggered_name();
+        match name.as_deref() {
+            Some(FAULT_STALE_EXIT) => {
+                // Represents a superseded worker reporting completion after
+                // the authority moved on to a newer epoch.
+                send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
+                return Ok(Some("stale_exit".to_string()));
+            }
+            Some(FAULT_DUPLICATE_COMPLETION) => {
+                send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
+                send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
+            }
+            Some(FAULT_STALE_EPOCH) => {
+                let stale = Message::Presented {
+                    epoch: epoch.wrapping_add(100),
+                    seq,
+                    frame_seq,
+                    timestamp_ns: started.elapsed().as_nanos() as u64,
+                    stats,
+                };
+                worker_send(ipc, &stale, &[], send_buf)?;
+                send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
+            }
+            Some(FAULT_STALE_SEQ) => {
+                let stale = Message::Presented {
+                    epoch,
+                    seq: seq.wrapping_add(1000),
+                    frame_seq,
+                    timestamp_ns: started.elapsed().as_nanos() as u64,
+                    stats,
+                };
+                worker_send(ipc, &stale, &[], send_buf)?;
+                send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
+            }
+            _ => {
+                send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
+            }
         }
     }
+    #[cfg(not(feature = "lab-hooks"))]
+    send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
     fault.hit(FaultPoint::AfterCompletion, epoch)?;
     Ok(None)
 }
@@ -1180,6 +1220,7 @@ impl Worker {
 /// Run the presentation worker until shutdown, authority disconnect, or error.
 pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
     let fault = FaultState::new(opts.fault.clone(), opts.fault_marker.clone())?;
+    #[cfg(feature = "lab-hooks")]
     if opts.fault.as_deref() == Some(FAULT_EXIT_START) {
         // Crash-loop fixture: exit before becoming ready.
         return Ok(());

@@ -476,3 +476,149 @@ fn seat_court_modules_are_cfg_gated_and_only_under_backend() {
         }
     }
 }
+
+#[test]
+fn lab_hooks_are_feature_gated_and_absent_from_production_dispatch() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cargo = fs::read_to_string(manifest.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo.contains("default = []"),
+        "lab-hooks must stay non-default"
+    );
+    assert!(
+        cargo.contains("lab-hooks = []"),
+        "lab-hooks feature must exist"
+    );
+
+    let session_mod =
+        fs::read_to_string(manifest.join("src/session/mod.rs")).expect("read session/mod.rs");
+    assert!(
+        session_mod.contains("#[cfg(feature = \"lab-hooks\")]\nmod hooks;"),
+        "session hooks module must be cfg-gated behind lab-hooks"
+    );
+    assert!(
+        session_mod.contains("#[cfg(feature = \"lab-hooks\")]\npub use hooks::{"),
+        "hook types must be cfg-gated behind lab-hooks"
+    );
+    assert!(
+        manifest.join("src/session/hooks.rs").is_file(),
+        "hook implementation must live in the gated hooks module"
+    );
+
+    let control =
+        fs::read_to_string(manifest.join("src/session/control.rs")).expect("read control.rs");
+    assert!(
+        control.contains("#[cfg(feature = \"lab-hooks\")]\n        if let Some(response) = self.execute_hook_control"),
+        "production control dispatch must only call hooks behind cfg(lab-hooks)"
+    );
+    let hook_literals = [
+        "synthetic-key",
+        "synthetic-modifiers",
+        "synthetic-pointer",
+        "arm-fault",
+        "arm-output-fault",
+        "release-fault",
+        "test-presenter-fail",
+        "test-quarantine-hold",
+        "restore_pause",
+        "recv_pause",
+        "before_completion",
+    ];
+    for file in [
+        "src/session/mod.rs",
+        "src/session/control.rs",
+        "src/session/status.rs",
+        "src/session/input_source.rs",
+    ] {
+        let source = fs::read_to_string(manifest.join(file)).expect("read production source");
+        for literal in hook_literals {
+            assert!(
+                !source.contains(literal),
+                "{file} must not contain lab hook literal {literal:?} in production code"
+            );
+        }
+    }
+
+    let main = fs::read_to_string(manifest.join("src/main.rs")).expect("read main.rs");
+    for flag in [
+        "--worker-fault",
+        "--fault-output-rotate",
+        "--test-quarantine-hold",
+        "--test-presenter-fail",
+        "--test-presenter-failure-budget",
+        "--fault",
+        "--fault-marker",
+    ] {
+        let needle = format!("#[cfg(feature = \"lab-hooks\")]\n            \"{flag}\"");
+        let needle_simple = format!("#[cfg(feature = \"lab-hooks\")]\n        \"{flag}\"");
+        assert!(
+            main.contains(&needle) || main.contains(&needle_simple),
+            "CLI hook flag {flag} must be cfg-gated"
+        );
+    }
+    assert!(
+        main.contains("#[cfg(feature = \"lab-hooks\")]\n        \"input-source-probe\""),
+        "test probe subcommand must be cfg-gated"
+    );
+
+    let worker =
+        fs::read_to_string(manifest.join("src/backend/worker.rs")).expect("read worker.rs");
+    assert!(
+        worker.contains("#[cfg(not(feature = \"lab-hooks\"))]\npub(crate) struct FaultState;"),
+        "worker fault state must compile out without lab-hooks"
+    );
+    for name in [
+        "FAULT_RECV_PAUSE",
+        "FAULT_RESTORE_PAUSE",
+        "FAULT_BEFORE_COMPLETION_PAUSE",
+        "FAULT_EXIT_START",
+    ] {
+        assert!(
+            worker.contains(&format!(
+                "#[cfg(feature = \"lab-hooks\")]\npub const {name}"
+            )),
+            "worker fault constant {name} must be cfg-gated"
+        );
+    }
+}
+
+#[test]
+fn authority_modularization_budget_is_bounded() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let session_mod = manifest.join("src/session/mod.rs");
+    let lines = fs::read_to_string(&session_mod)
+        .expect("read session/mod.rs")
+        .lines()
+        .count();
+    assert!(
+        lines <= 7000,
+        "src/session/mod.rs must stay orchestration-focused (got {lines} lines; budget 7000)"
+    );
+    for module in [
+        "control.rs",
+        "status.rs",
+        "input_source.rs",
+        "lock_auth.rs",
+        "trust.rs",
+        "in_process.rs",
+        "snapshot.rs",
+        "hooks.rs",
+        "wayland.rs",
+    ] {
+        assert!(
+            manifest.join("src/session").join(module).is_file(),
+            "extracted session module {module} must exist"
+        );
+    }
+    // Pure deterministic core stays dependency-free of renderer/process/types.
+    let presenter =
+        fs::read_to_string(manifest.join("src/core/presenter.rs")).expect("read core/presenter.rs");
+    assert!(presenter.contains("FALLBACK_MAX_FAILURES_IN_WINDOW"));
+    assert!(presenter.contains("FALLBACK_FAILURE_RING_CAPACITY"));
+    assert!(
+        !presenter.contains("Vec<u64>")
+            && !presenter.contains("Instant")
+            && !presenter.contains("std::time"),
+        "presenter failure-rate budget must stay fixed-ring/clock-free"
+    );
+}

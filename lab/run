@@ -718,7 +718,78 @@ cmd_test() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir test)"
     run_bounded "test" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_TEST_TIMEOUT" "$_out" "ro" -- \
-        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" -- --test-threads="$PIKES_TEST_THREADS"
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" -- --test-threads="$PIKES_TEST_THREADS"
+}
+
+cmd_footprint() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir footprint)"
+    run_bounded "footprint" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_BUILD_TIMEOUT" "$_out" "ro" -- \
+        sh -c 'set -e
+            OUT="${PIKES_ARTIFACT_DIR:-/lab/out}"
+            cargo build --locked --offline --release -j "$CARGO_BUILD_JOBS"
+            BIN="$CARGO_TARGET_DIR/release/pikes"
+            cp "$BIN" /tmp/pikes-unstripped
+            cp "$BIN" /tmp/pikes-stripped
+            strip /tmp/pikes-stripped
+            UNSTRIPPED=$(stat -c %s /tmp/pikes-unstripped)
+            STRIPPED=$(stat -c %s /tmp/pikes-stripped)
+            SHRUNK=$((UNSTRIPPED - STRIPPED))
+            LDD=$(ldd "$BIN" 2>&1 | tr "\n" ";")
+            DEPS_NORMAL=$(cargo tree --locked --offline --edges normal --prefix none 2>/dev/null | awk "NF {print \$1}" | sort -u | wc -l | tr -d " ")
+            DEPS_ALL=$(cargo tree --locked --offline --edges all --prefix none 2>/dev/null | awk "NF {print \$1}" | sort -u | wc -l | tr -d " ")
+            HOOK_STRINGS=present
+            for s in synthetic-key synthetic-modifiers synthetic-pointer arm-fault arm-output-fault release-fault test-presenter-fail test-presenter-failure-budget test-quarantine-hold restore_pause recv_pause before_completion_pause before_completion_stale_epoch; do
+                if grep -aqF -- "$s" /tmp/pikes-stripped; then
+                    echo "hook_string_$s=PRESENT"
+                    HOOK_STRINGS=present
+                else
+                    echo "hook_string_$s=ABSENT"
+                fi
+            done
+            if grep -aqF -- "synthetic-key" /tmp/pikes-stripped || grep -aqF -- "arm-output-fault" /tmp/pikes-stripped || grep -aqF -- "test-presenter-fail" /tmp/pikes-stripped; then
+                HOOK_STRINGS=present
+            else
+                HOOK_STRINGS=absent
+            fi
+            timeout 2 "$BIN" session --runtime-dir /tmp/prod-flag --test-presenter-fail accelerated:1 > /tmp/prod-flag.err 2>&1 || true
+            if grep -q "unknown session argument: --test-presenter-fail" /tmp/prod-flag.err; then
+                FLAG_RESULT=rejected_unknown_argument
+            else
+                FLAG_RESULT=unexpected
+            fi
+            rm -rf /tmp/prod-run
+            mkdir -p /tmp/prod-run
+            "$BIN" session --runtime-dir /tmp/prod-run --worker-stall-ms 1000 --worker-retire-grace-ms 3000 > /tmp/prod-session.log 2>&1 &
+            SPID=$!
+            i=0
+            while [ ! -f /tmp/prod-run/ready ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+            i=0
+            while [ "$i" -lt 100 ]; do
+                if "$BIN" ctl --runtime-dir /tmp/prod-run status 2>/dev/null | grep -q "^phase=running"; then break; fi
+                sleep 0.05
+                i=$((i + 1))
+            done
+            RSS_KIB=$(awk "/^VmRSS:/{print \$2}" "/proc/$SPID/status" 2>/dev/null || echo 0)
+            "$BIN" ctl --runtime-dir /tmp/prod-run synthetic-key 30 pressed > /tmp/prod-ctl.out 2>&1 || true
+            "$BIN" ctl --runtime-dir /tmp/prod-run quit >/dev/null 2>&1 || true
+            wait "$SPID" 2>/dev/null || true
+            CTL_RESPONSE=$(tr "\n" " " < /tmp/prod-ctl.out)
+            {
+                printf "binary=release-default-no-features\n"
+                printf "unstripped_bytes=%s\n" "$UNSTRIPPED"
+                printf "stripped_bytes=%s\n" "$STRIPPED"
+                printf "strip_saved_bytes=%s\n" "$SHRUNK"
+                printf "ldd=%s\n" "$LDD"
+                printf "deps_normal_unique=%s\n" "$DEPS_NORMAL"
+                printf "deps_all_unique=%s\n" "$DEPS_ALL"
+                printf "hook_strings=%s\n" "$HOOK_STRINGS"
+                printf "prod_hook_flag=%s\n" "$FLAG_RESULT"
+                printf "prod_ctl_hook_response=%s\n" "$CTL_RESPONSE"
+                printf "authority_baseline_rss_kib=%s\n" "$RSS_KIB"
+            } > "$OUT/footprint.txt"
+            cat "$OUT/footprint.txt"'
 }
 
 cmd_faults() {
@@ -726,7 +797,7 @@ cmd_faults() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir faults)"
     run_bounded "faults" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_FAULT_TIMEOUT" "$_out" "ro" -- \
-        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test faults -- --test-threads="$PIKES_TEST_THREADS" --nocapture
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --test faults -- --test-threads="$PIKES_TEST_THREADS" --nocapture
 }
 
 cmd_app_court() {
@@ -734,7 +805,7 @@ cmd_app_court() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir app-court)"
     run_bounded "app-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_APP_COURT_TIMEOUT" "$_out" "ro" -- \
-        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test app_terminal -- --ignored --test-threads=1 --nocapture
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --test app_terminal -- --ignored --test-threads=1 --nocapture
 }
 
 cmd_wm_court() {
@@ -742,7 +813,7 @@ cmd_wm_court() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir wm-court)"
     run_bounded "wm-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_WM_COURT_TIMEOUT" "$_out" "ro" -- \
-        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test wm_court -- --ignored --test-threads=1 --nocapture
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --test wm_court -- --ignored --test-threads=1 --nocapture
 }
 
 cmd_layer_court() {
@@ -750,7 +821,7 @@ cmd_layer_court() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir layer-court)"
     run_bounded "layer-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_LAYER_COURT_TIMEOUT" "$_out" "ro" -- \
-        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test layer_court -- --ignored --test-threads=1 --nocapture
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --test layer_court -- --ignored --test-threads=1 --nocapture
 }
 
 cmd_lock_court() {
@@ -758,7 +829,7 @@ cmd_lock_court() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir lock-court)"
     run_bounded "lock-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_LOCK_COURT_TIMEOUT" "$_out" "ro" -- \
-        cargo test --locked --offline --features lock-fixture -j "$PIKES_CARGO_JOBS" --test lock_court -- --ignored --test-threads=1 --nocapture
+        cargo test --locked --offline --features lock-fixture,lab-hooks -j "$PIKES_CARGO_JOBS" --test lock_court -- --ignored --test-threads=1 --nocapture
 }
 
 cmd_fallback_court() {
@@ -766,7 +837,7 @@ cmd_fallback_court() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir fallback-court)"
     run_bounded "fallback-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_FALLBACK_COURT_TIMEOUT" "$_out" "ro" -- \
-        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --release --features accelerated-gl --test fallback_court -- --ignored --test-threads=1 --nocapture
+        cargo test --locked --offline --features accelerated-gl,lab-hooks -j "$PIKES_CARGO_JOBS" --release --test fallback_court -- --ignored --test-threads=1 --nocapture
 }
 
 cmd_omarchy_court() {
@@ -774,7 +845,7 @@ cmd_omarchy_court() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir omarchy-court)"
     run_bounded "omarchy-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_OMARCHY_COURT_TIMEOUT" "$_out" "ro" -- \
-        cargo test --locked --offline --features lock-fixture -j "$PIKES_CARGO_JOBS" --test omarchy_court -- --ignored --test-threads=1 --nocapture
+        cargo test --locked --offline --features lock-fixture,lab-hooks -j "$PIKES_CARGO_JOBS" --test omarchy_court -- --ignored --test-threads=1 --nocapture
 }
 
 cmd_bench() {
@@ -782,7 +853,7 @@ cmd_bench() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir bench)"
     run_bounded "bench" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_FAULT_TIMEOUT" "$_out" "ro" -- \
-        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --release --test bench -- --test-threads=1 --nocapture
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --release --test bench -- --test-threads=1 --nocapture
 }
 
 cmd_faults_extended() {
@@ -827,13 +898,13 @@ cmd_faults_extended() {
         run_bounded "faults-extended-s${_shard}of${_shards}" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "ro" -- \
             env PIKES_COURT_SUITE="$_suite" PIKES_COURT_SHARD="$_shard" PIKES_COURT_SHARDS="$_shards" \
                 PIKES_COURT_MAX_SECONDS="$_max_seconds" \
-                cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --release --test faults_extended -- \
+                cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --release --test faults_extended -- \
                 --ignored --test-threads=1 --nocapture
     else
         run_bounded "faults-extended-s${_shard}of${_shards}" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "ro" -- \
             env PIKES_COURT_SUITE="$_suite" PIKES_COURT_SHARD="$_shard" PIKES_COURT_SHARDS="$_shards" \
                 PIKES_COURT_MAX_SECONDS="$_max_seconds" \
-                cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --test faults_extended -- \
+                cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --test faults_extended -- \
                 --ignored --test-threads=1 --nocapture
     fi
 }
@@ -877,11 +948,11 @@ cmd_gl_seam() {
     _timeout="${PIKES_GL_SEAM_TIMEOUT:-1200}"
     run_bounded "gl-seam" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "ro" -- \
         sh -c 'set -e
-            cargo clippy --locked --offline -j "$CARGO_BUILD_JOBS" --all-targets --features accelerated-gl -- -D warnings
-            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-gl --lib gles_worker::tests -- --test-threads="$RUST_TEST_THREADS" --nocapture
-            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-gl --lib egl_probe::tests -- --test-threads="$RUST_TEST_THREADS" --nocapture
-            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-gl --test authority_boundary -- --test-threads="$RUST_TEST_THREADS"
-            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --release --features accelerated-gl --test accelerated_gl -- --test-threads=1 --nocapture'
+            cargo clippy --locked --offline -j "$CARGO_BUILD_JOBS" --all-targets --features accelerated-gl,lab-hooks -- -D warnings
+            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-gl,lab-hooks --lib gles_worker::tests -- --test-threads="$RUST_TEST_THREADS" --nocapture
+            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-gl,lab-hooks --lib egl_probe::tests -- --test-threads="$RUST_TEST_THREADS" --nocapture
+            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --features accelerated-gl,lab-hooks --test authority_boundary -- --test-threads="$RUST_TEST_THREADS"
+            cargo test --locked --offline -j "$CARGO_BUILD_JOBS" --release --features accelerated-gl,lab-hooks --test accelerated_gl -- --test-threads=1 --nocapture'
 }
 
 cmd_egl_caps() {
@@ -889,7 +960,7 @@ cmd_egl_caps() {
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
     _out="$(artifact_dir egl-caps)"
     run_bounded "egl-caps" "$PIKES_IMAGE_TAG" "1000:1000" "none" 600 "$_out" "ro" -- \
-        cargo run --quiet --locked --offline -j "$PIKES_CARGO_JOBS" --features accelerated-gl -- egl-caps
+        cargo run --quiet --locked --offline -j "$PIKES_CARGO_JOBS" --features accelerated-gl,lab-hooks -- egl-caps
 }
 
 guest_lock_get() {
@@ -1685,6 +1756,7 @@ case "$cmd" in
     image)   cmd_image "$@" ;;
     fetch)   cmd_fetch "$@" ;;
     build)   cmd_build "$@" ;;
+    footprint) cmd_footprint "$@" ;;
     test)    cmd_test "$@" ;;
     faults)  cmd_faults "$@" ;;
     app-court) cmd_app_court "$@" ;;
@@ -1721,7 +1793,10 @@ commands:
   image       build the pinned minimal Arch/Rust lab image (explicit network phase)
   fetch       fetch Cargo dependencies into the bounded cache (explicit network phase)
   build       cargo build --locked --offline inside the bounded container
-  test        cargo test --locked --offline inside the bounded container
+  footprint   release default (no lab-hooks) build: unstripped/stripped size,
+              ldd, dependency counts, hook-string/command absence, RSS baseline
+  test        cargo test --locked --offline --features lab-hooks (lab tests
+              need synthetic/fault hooks; production build has none)
   faults      run the fault-injection court inside the bounded container
   app-court   run the M1.1 real unmodified terminal (foot) app court with
               worker-kill state preservation inside the bounded container

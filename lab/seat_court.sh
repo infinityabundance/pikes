@@ -65,7 +65,7 @@ log "qemu: $qemu_version; /dev/kvm=$dev_kvm; accel=tcg; mem=$PIKES_GUEST_MEMORY 
 
 log "building current pikes seat-court binary (feature seat-court, offline, locked)"
 build_start="$(date +%s)"
-if ! cargo build --locked --offline -j "$CARGO_BUILD_JOBS" --features seat-court --bin pikes \
+if ! cargo build --locked --offline -j "$CARGO_BUILD_JOBS" --features seat-court,lab-hooks --bin pikes \
     > "$OUT/cargo-build.log" 2>&1; then
     cat "$OUT/cargo-build.log" >&2
     fail "cargo build --features seat-court failed"

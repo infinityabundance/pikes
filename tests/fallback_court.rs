@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     expected_empty_output, expected_solid_scene, parse_layer_layout, parse_usable_area,
-    parse_wm_layout, wait_until, LockFixtureClient, SessionProc, SolidLayer,
+    parse_wm_layout, wait_until, FixtureClient, LockFixtureClient, SessionProc, SolidLayer,
 };
 use pikes::core::theme::{parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex};
 use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
@@ -2119,4 +2119,106 @@ fn fallback_court_lock_engagement_failure_fail_closed() {
     wait_proc_gone(terminal_pid, STEP_BOUND).expect("foot reaped");
     wait_proc_gone(worker_pid, STEP_BOUND).expect("worker reaped");
     wait_proc_gone(authority_pid, STEP_BOUND).expect("authority reaped");
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 7: bounded failure-rate budget triggers fallback across repeated
+// successful restore -> crash-on-client-activity cycles (anti-flapping).
+// ---------------------------------------------------------------------------
+
+#[ignore = "run via ./lab/run fallback-court (requires accelerated-gl, lab-hooks)"]
+#[test]
+fn fallback_court_failure_rate_budget_triggers_across_successful_restorations() {
+    let started = Instant::now();
+    let mut sess = SessionProc::launch_gl(2000, 3000, None);
+    let initial = sess.wait_epoch_running(1, T);
+    assert_no_fallback_yet(&initial);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+    let connected = sess.status();
+    assert_eq!(connected["accepted_connections"], "1");
+    let accepted = connected["accepted_connections"].clone();
+    let ids = connected["active_connection_ids"].clone();
+
+    // Five crash -> verified-restoration cycles within the 60 s window. Each
+    // crash is separated by a successful accelerated restoration and client
+    // commit activity, so the consecutive streak never reaches 3; only the
+    // bounded failure-rate budget must trigger fallback on failure 5.
+    for cycle in 1..=5u64 {
+        let epoch = cycle + 1;
+        sess.kill_worker(Signal::KILL);
+        let status = sess.wait_epoch_running(epoch, T);
+        assert_connection_retained(&status, &accepted, &ids);
+        if cycle < 5 {
+            assert_eq!(status["worker_presenter"], "accelerated");
+            assert_eq!(status["fallback_used"], "0");
+            assert_eq!(status["presenter_failures"], cycle.to_string());
+            assert_eq!(status["presenter_failures_in_window"], cycle.to_string());
+        } else {
+            assert_eq!(status["worker_presenter"], "software");
+            assert_eq!(status["fallback_used"], "1");
+            assert_eq!(status["fallback_reason"], "failure_rate");
+            assert_eq!(status["presenter_failures"], "5");
+            assert_eq!(status["presenter_failures_in_window"], "5");
+            assert_eq!(status["presenter_failure_window_ms"], "60000");
+            assert_eq!(status["presenter_failure_budget"], "5");
+            assert_eq!(status["presenter_transitions"], "1");
+            assert_eq!(status["fallback_epoch"], epoch.to_string());
+            assert!(status["fallback_spawns"].parse::<u64>().unwrap() >= 1);
+        }
+        // Client activity after each restoration succeeds on the same
+        // connection; the buffer release proves the restored epoch presented.
+        client
+            .commit_frame(cycle as u32 + 1, T)
+            .expect("client activity after restoration");
+        sess.wait_output(epoch, cycle as u32 + 1, T);
+        let status = sess.status();
+        assert_connection_retained(&status, &accepted, &ids);
+    }
+    let journal = ctl_ok(&sess, "journal");
+    assert_eq!(
+        journal.matches("presenter_fallback").count(),
+        1,
+        "failure-rate fallback must transition exactly once: {journal}"
+    );
+    assert_eq!(journal.matches("kind=presenter_fallback").count(), 1);
+    assert!(journal.contains("worker_failed"));
+    assert!(journal.contains("restoration_completed"));
+
+    // No flapping: further software failures stay on software and never
+    // increment preferred-presenter failures or transitions.
+    sess.kill_worker(Signal::KILL);
+    let status = sess.wait_epoch_running(7, T);
+    assert_connection_retained(&status, &accepted, &ids);
+    assert_eq!(status["worker_presenter"], "software");
+    assert_eq!(status["fallback_used"], "1");
+    assert_eq!(status["fallback_reason"], "failure_rate");
+    assert_eq!(status["presenter_transitions"], "1");
+    assert_eq!(status["presenter_failures"], "5");
+    client
+        .commit_frame(7, T)
+        .expect("frame 7 after software kill");
+    sess.wait_output(7, 7, T);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(90),
+        "failure-rate fallback court exceeded bound: {elapsed:?}"
+    );
+    write_artifact(
+        "failure-rate-budget",
+        &format!(
+            "scenario=repeated-restore-crash-cycles-failure-rate-fallback\n\
+             backend=llvmpipe-software-GL -> software-shm fallback\n\
+             cycles=5 successes_between=4 streak_failures=1\n\
+             failures_in_window=5 window_ms=60000 budget=5\n\
+             fallback_reason=failure_rate fallback_epoch=6 transitions=1\n\
+             connections={accepted} active_ids={ids} unchanged=true\n\
+             post_fallback_software_kill=no-flap preferred_failures=5\n\
+             elapsed_ms={}\n\
+             result=PASS",
+            elapsed.as_millis()
+        ),
+    );
+    sess.quit();
 }

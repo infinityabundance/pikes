@@ -530,11 +530,13 @@ This is not a daily-driver compositor yet.
   fallback-court`, `tests/fallback.rs`, `tests/fallback_court.rs`, D51/§27):
   `--presenter accelerated` (llvmpipe software-GL) is the preferred presenter
   with automatic one-way fallback to the software SHM worker. Pure
-  deterministic policy (`src/core/presenter.rs`, 6 unit tests): immediate
+  deterministic policy (`src/core/presenter.rs`, 9 unit tests): immediate
   fallback on first failure before a verified `Running` restoration
   (`startup_failure`), or on 3 consecutive runtime failures without an
-  intervening verified restoration (`consecutive_failures`); a single
-  accelerated crash recovers on accelerated and resets the streak; no
+  intervening verified restoration (`consecutive_failures`), or on a bounded
+  failure-rate budget of 5 failures within a 60 s sliding window held in a
+  fixed 8-entry ring (`failure_rate`) even across successful restorations; a
+  single accelerated crash recovers on accelerated and resets the streak; no
   flapping/re-promotion; later software failures use the existing bounded
   `MAX_RESTART_ATTEMPTS=4` -> `Degraded` path. The authority switches only
   the worker `--presenter` label through the existing failure/epoch/output/
@@ -544,14 +546,16 @@ This is not a daily-driver compositor yet.
   exact XRGB8888 bytes match between accelerated and software for solid/
   theme/terminal/lock scenes. Closed journal `presenter_fallback`, status
   counters (`presenter_preferred`, `worker_presenter`, `presenter_transitions`,
-  `presenter_failures`, `fallback_threshold=3`, `fallback_used`,
-  `fallback_reason`, `fallback_epoch`, `fallback_spawns`) and a bounded
-  test-only `--test-presenter-fail MODE[:KIND][:COUNT]`/ctl hook support the
-  6-scenario `fallback-court` (real foot/waybar: baseline/single-kill/stale,
-  initial and replacement startup failures with connected panel+terminal,
-  repeated runtime failures + bounded software degradation, locked fallback/
-  unlock/locked software degradation, lock-engagement fail-closed convergence;
-  newest `fallback-court-1798256614` 6/6, 5 s). Honest limits: llvmpipe
+  `presenter_failures`, `fallback_threshold=3`, `presenter_failures_in_window`,
+  `presenter_failure_window_ms=60000`, `presenter_failure_budget=5`,
+  `fallback_used`, `fallback_reason` (including `failure_rate`), `fallback_epoch`,
+  `fallback_spawns`) and a lab-only (`lab-hooks`) `--test-presenter-fail
+  MODE[:KIND][:COUNT]`/ctl hook support the 7-scenario `fallback-court` (real
+  foot/waybar: baseline/single-kill/stale, initial and replacement startup
+  failures with connected panel+terminal, repeated runtime failures + bounded
+  software degradation, locked fallback/unlock/locked software degradation,
+  lock-engagement fail-closed convergence, and five restore-crash cycles
+  triggering the failure-rate budget with no flap). Honest limits: llvmpipe
   software-GL only (no hardware/DRM/physical/R2/R3), no automatic re-promotion,
   no Hyprland fallback, no guest fallback target; full 100k/bench NOT RUN
   (bounded 1000/1000 headless+WM shards and 101x2 faults ran).
@@ -587,8 +591,9 @@ This is not a daily-driver compositor yet.
   `omarchy-shell` IPC/PAM lock UI/theme assets/live theme apply/portals/idle/
   notifications/Xwayland/multi-output/physical GPU/input; Quickshell emits a
   non-fatal Qt 6.12.0-vs-6.12.1 package warning. Image `image-1798257119`;
-  doctor `doctor-1798257998`; default suite now **208 passed + 12 ignored**
-  (`test-1798258023`); authority boundary 11/11.
+  doctor `doctor-1798257998`; pre-RC default suite is **216 passed + 12
+  ignored** in the bounded lab (run with `--features lab-hooks`; production
+  `./lab/run build` compiles without hooks); authority boundary 13/13.
 - Integrated guest session court (working tree, **non-default feature
   `drm-session-court`**, D36, `docs/contracts.md` §19): joins the existing
   components inside the bounded QEMU TCG guest: a separate real
@@ -1002,6 +1007,48 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   100,000 recovery campaigns and `bench` NOT RUN (recovery state machines and
   steady-state hot path unchanged; bounded smokes/courts cover the diff).
 
+## Pre-RC hardening status (D53–D55)
+
+- **Input-source trust/replacement:** `input.sock` is default fail-closed;
+  startup `--trusted-input-source PATH` entries (≤8) authorize broker
+  executables by peer uid + `/proc/<pid>/exe` checked at accept and re-checked
+  at hello completion. New connections wait in bounded pending handshake slots
+  (2, 2 s timeout) and never displace the active source; only identity + valid
+  `hello` swaps atomically after releasing old held physical state (D34).
+  `tests/input_source.rs` 7/7 covers fail-closed policy, untrusted same-uid
+  executable rejection, stalled/malformed/partial pending, bounded slots and
+  valid replacement with held-key release; documented TOCTOU limits remain.
+- **Production hook compile-out:** non-default `lab-hooks` feature gates all
+  synthetic input and fault-injection commands/flags (ctl `synthetic-*`,
+  `arm-fault`, `arm-output-fault`, `release-fault`, `test-presenter-fail`;
+  session/worker test flags and worker fault points). Default `./lab/run
+  build` and clippy compile without hooks; lab test/court commands enable the
+  features they need. `./lab/run footprint` confirms the default release binary
+  lacks distinctive hook strings and rejects hook flags/ctl commands.
+- **Presenter failure-rate budget:** in addition to startup-immediate and
+  3-consecutive rules, 5 failures within a 60 s sliding window (fixed 8-entry
+  ring; monotonic timestamps supplied only on failure transitions) trigger
+  one-way `failure_rate` fallback across successful restorations; isolated slow
+  failures stay accelerated. `fallback-court` 7/7 includes five restore-crash
+  cycles (336 ms) with connection continuity and no flap.
+- **Module/budget/footprint:** `src/session/mod.rs` 9065 -> 6719 lines with
+  extracted `control/status/input_source/trust/lock_auth/hooks/in_process/
+  snapshot` modules; budgets and line map in `docs/architecture-budget.md`.
+  Fresh `./lab/run footprint` (`footprint-1798289443`): default release
+  (`debug = 1`) **26,236,808 bytes** unstripped vs **2,395,000 bytes** stripped
+  deployment copy; `ldd` only `libgcc_s`/`libc`/`ld-linux`; 64 normal / 70
+  all-edge unique crates; ready/no-client authority RSS 4124 KiB. Fresh
+  bounded-lab validation: doctor PASS; fmt/clippy (default, `lab-hooks`,
+  `lock-fixture`)/build PASS; test **216 passed + 12 ignored** (with
+  `--features lab-hooks`); faults 101/101 copy+arena; app/wm/layer 2/2 each;
+  lock 4/4; fallback 7/7; omarchy 1/1; seam 13/13; gl-seam 5/5 (101/101
+  recoveries); bounded headless+WM extended smokes 1000/1000 each; short
+  synthetic guest drm-session-court 2/2 and seat-court PASS. `bench` and full
+  100k campaigns NOT RUN (reasons in `docs/evidence.md`). Honest non-claims
+  unchanged: no production PAM/login, no physical input/seatd/logind/VT or
+  production seat manager, no GPU/DRM/physical scanout, no Hyprland fallback,
+  no LLM/runtime integration.
+
 ## Lab usage
 
 Everything builds/tests inside the bounded Docker lab; do not run Cargo on the
@@ -1010,12 +1057,13 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter tests (208 passed + 12 ignored; court/extended targets ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter tests with --features lab-hooks (216 passed + 12 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
 ./lab/run lock-court  # M1.4 fail-closed ext-session-lock court: real foot/waybar lock/input/unlock, lock-client SIGKILL, worker kills/stale/duplicate/saturation, authenticated takeover/quarantine fence (feature lock-fixture)
-./lab/run fallback-court  # D51 bounded accelerated-to-software presenter fallback court: real foot/waybar under accelerated-gl (llvmpipe), startup/runtime/lock/lock-engagement fallback, connection/scene/input/lock preservation (non-default accelerated-gl)
+./lab/run fallback-court  # D51/D54 bounded accelerated-to-software presenter fallback court: real foot/waybar under accelerated-gl (llvmpipe), startup/runtime/lock/lock-engagement/failure-rate fallback, connection/scene/input/lock preservation (non-default accelerated-gl + lab-hooks)
+./lab/run footprint  # default release (no lab-hooks) unstripped vs stripped size, ldd, dependency counts, hook-string/flag/ctl absence and authority RSS baseline
 ./lab/run omarchy-court  # M1.5 native Omarchy adapter + real Quickshell 0.3.2 QML shell slice + two real foot terminals + lock fixture: theme/focus/workspace pixels, pointer-click workspace switch, idle/active/locked worker kills, unchanged PIDs/connections (feature lock-fixture)
 ./lab/run omarchy    # alias for omarchy-court
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
@@ -1043,11 +1091,14 @@ workspace mode; default unmanaged), `--theme PATH` (bounded three-key Omarchy
 `colors.toml` root background; worker `--background RRGGBB|#RRGGBB`), `--snapshot-transport copy|mapped|arena`
 (default `copy`), `--presenter software|accelerated|auto|guest` on `session`
 (default `software`; `accelerated` requires the non-default `accelerated-gl`
-feature and falls back once to software on startup/3-consecutive-failure
-criteria; `auto` resolves accelerated only when compiled with the feature;
-`guest` requires the non-default `drm-session-court` feature with
-`--snapshot-transport copy`; `--test-presenter-fail MODE[:KIND][:COUNT]` is a
-bounded test-only injection hook; `--presenter software|accelerated|guest` on
+feature and falls back once to software on startup/3-consecutive-failure/
+5-failures-in-60 s-budget criteria; `auto` resolves accelerated only when
+compiled with the feature; `guest` requires the non-default
+`drm-session-court` feature with `--snapshot-transport copy`; the input-source
+IPC (`--input-source`) is default fail-closed and accepts broker identity only
+via bounded `--trusted-input-source PATH` allowlist entries; the lab-only
+`--test-presenter-fail MODE[:KIND][:COUNT]` hook requires the non-default
+`lab-hooks` feature; `--presenter software|accelerated|guest` on
 `worker`),
 `pikes egl-caps`
 (requires the same feature; read-only capability probe) and worker
@@ -1154,8 +1205,10 @@ src/
   backend/seat_broker.rs # guest-only seat broker: uinput virtual devices + evdev read/normalize (non-default seat-court)
   backend/seat_client.rs # guest-only deterministic SHM wl_seat proof client (non-default seat-court)
   backend/seat_court.rs  # guest-only seat/input court coordinator: stacking, WM, lock isolation, recovery (non-default seat-court)
-  session/mod.rs         # authority event loop, supervision, snapshots, outbound queue
+  session/mod.rs         # authority event loop orchestration, supervision, snapshots, outbound queue (<=7000 lines)
   session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 + synthetic wl_seat v5 subset + bounded title/app_id
+  session/{control,status,input_source,trust,lock_auth,in_process,snapshot}.rs # extracted protocol/format/trust/snapshot helpers
+  session/hooks.rs       # lab-hooks-only synthetic input/fault dispatch and test types
   ctl.rs                 # private control socket client
 tests/
   common/mod.rs          # real wayland-client fixtures (incl. pipelined multi-buffer) + session helpers
@@ -1187,6 +1240,7 @@ docs/
   decisions.md           # numbered decisions, risks, reversal conditions
   contracts.md           # executed M0 contracts and limits
   evidence.md            # commands, results, artifacts, known losses
+  architecture-budget.md # architectural budgets, module line map, stripped/unstripped footprint
   compatibility.md       # audited Omarchy v4.6.3 integration matrix
   smithay-seam.md        # source audit: DRM/exporter/seat seam for accelerated worker
   accelerated-recovery.md # cited research: DMA-BUF/sync/DRM/seat/GPU-reset recovery seam

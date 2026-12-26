@@ -52,6 +52,11 @@ lock-fixture = ["dep:wayland-client"]
 # kernel input devices, real evdev normalization and neutral input-source IPC
 # delivery to the authority. Non-default; never linked into production.
 seat-court = ["drm-session-court", "lock-fixture"]
+# Lab-only synthetic input and fault-injection hooks (ct.sock synthetic-key/
+# pointer/modifier commands, arm-fault/output-fault/release-fault, test
+# presenter/ quarantine hooks and worker fault boundary points).
+# Non-default: production/default builds compile none of this code in.
+lab-hooks = []
 
 [dev-dependencies]
 wayland-client = "=0.31.14"

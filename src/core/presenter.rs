@@ -15,6 +15,14 @@
 //!   verified `Running` restoration in between. A single crash followed by a
 //!   successful replacement restoration resets the streak and stays on the
 //!   preferred presenter.
+//! - A bounded failure-rate budget runs alongside the consecutive rule: the
+//!   policy keeps a fixed-capacity ring of recent preferred-presenter failure
+//!   timestamps (monotonic milliseconds supplied by the authority only on
+//!   failure events). More than `FALLBACK_MAX_FAILURES_IN_WINDOW - 1` failures
+//!   within `FALLBACK_FAILURE_WINDOW_MS` trigger fallback even when every
+//!   crash is followed by a verified `Running` restoration. This catches a
+//!   renderer that repeatedly restores and then crashes on subsequent client
+//!   activity without doing any work on the frame hot path.
 //! - Once fallen back the policy never promotes back to the preferred
 //!   presenter (no flapping); subsequent software failures are governed by the
 //!   core's bounded restart/degraded path.
@@ -25,6 +33,14 @@ use super::FailureReason;
 /// Consecutive accelerated failures (without a verified Running restoration
 /// between them) after which the supervisor switches to the software worker.
 pub const FALLBACK_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Sliding monotonic window for the bounded failure-rate budget (60 s).
+pub const FALLBACK_FAILURE_WINDOW_MS: u64 = 60_000;
+/// Number of preferred-presenter failures within the window that triggers
+/// fallback even when a verified restoration succeeds after each failure.
+pub const FALLBACK_MAX_FAILURES_IN_WINDOW: u32 = 5;
+/// Fixed capacity of the recent-failure timestamp ring (bounded memory, no
+/// allocation; at least `FALLBACK_MAX_FAILURES_IN_WINDOW` entries).
+pub const FALLBACK_FAILURE_RING_CAPACITY: usize = 8;
 
 /// Neutral presenter selector. The authority only passes the label to the
 /// worker command line; it never interprets renderer types.
@@ -72,6 +88,9 @@ pub enum FallbackReason {
     /// The preferred presenter accumulated the configured consecutive failure
     /// threshold without an intervening verified Running restoration.
     ConsecutiveFailures,
+    /// The preferred presenter exceeded the bounded failure-rate budget
+    /// within the sliding window, even across successful restorations.
+    FailureRate,
 }
 
 impl FallbackReason {
@@ -79,6 +98,7 @@ impl FallbackReason {
         match self {
             Self::StartupFailure => "startup_failure",
             Self::ConsecutiveFailures => "consecutive_failures",
+            Self::FailureRate => "failure_rate",
         }
     }
 
@@ -87,6 +107,7 @@ impl FallbackReason {
         match self {
             Self::StartupFailure => 1,
             Self::ConsecutiveFailures => 2,
+            Self::FailureRate => 3,
         }
     }
 }
@@ -111,6 +132,13 @@ pub struct PresenterFallback {
     preferred: PresenterMode,
     current: PresenterMode,
     max_consecutive_failures: u32,
+    max_failures_in_window: u32,
+    failure_window_ms: u64,
+    /// Fixed ring of recent preferred-presenter failure event timestamps
+    /// (monotonic ms). Oldest entry is at `failure_ring_next` when full.
+    failure_ring: [u64; FALLBACK_FAILURE_RING_CAPACITY],
+    failure_ring_len: usize,
+    failure_ring_next: usize,
     startup_healthy: bool,
     consecutive_failures: u32,
     preferred_failures: u64,
@@ -126,6 +154,11 @@ impl PresenterFallback {
             preferred,
             current: preferred,
             max_consecutive_failures: FALLBACK_MAX_CONSECUTIVE_FAILURES,
+            max_failures_in_window: FALLBACK_MAX_FAILURES_IN_WINDOW,
+            failure_window_ms: FALLBACK_FAILURE_WINDOW_MS,
+            failure_ring: [0; FALLBACK_FAILURE_RING_CAPACITY],
+            failure_ring_len: 0,
+            failure_ring_next: 0,
             startup_healthy: false,
             consecutive_failures: 0,
             preferred_failures: 0,
@@ -141,6 +174,51 @@ impl PresenterFallback {
         let mut policy = Self::new(preferred);
         policy.max_consecutive_failures = max.max(1);
         policy
+    }
+
+    /// Testable constructor with an explicit bounded failure-rate budget.
+    pub fn with_failure_budget(
+        preferred: PresenterMode,
+        max_failures_in_window: u32,
+        failure_window_ms: u64,
+    ) -> Self {
+        let mut policy = Self::new(preferred);
+        policy.max_failures_in_window = max_failures_in_window.max(1);
+        policy.failure_window_ms = failure_window_ms.max(1);
+        policy
+    }
+
+    pub fn max_failures_in_window(&self) -> u32 {
+        self.max_failures_in_window
+    }
+
+    pub fn failure_window_ms(&self) -> u64 {
+        self.failure_window_ms
+    }
+
+    pub fn failure_ring_capacity(&self) -> usize {
+        FALLBACK_FAILURE_RING_CAPACITY
+    }
+
+    /// Count recent failure timestamps still inside the sliding window ending
+    /// at `now_ms`. Pure and bounded by the fixed ring capacity.
+    pub fn failures_in_window(&self, now_ms: u64) -> u32 {
+        let mut count = 0u32;
+        for index in 0..self.failure_ring_len {
+            let timestamp = self.failure_ring[index];
+            if now_ms.saturating_sub(timestamp) <= self.failure_window_ms {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    fn record_failure_timestamp(&mut self, now_ms: u64) {
+        self.failure_ring[self.failure_ring_next] = now_ms;
+        self.failure_ring_next = (self.failure_ring_next + 1) % FALLBACK_FAILURE_RING_CAPACITY;
+        if self.failure_ring_len < FALLBACK_FAILURE_RING_CAPACITY {
+            self.failure_ring_len += 1;
+        }
     }
 
     pub fn preferred(&self) -> PresenterMode {
@@ -192,11 +270,14 @@ impl PresenterFallback {
     }
 
     /// Record one failed epoch for the current presenter. `next_epoch` is the
-    /// epoch the supervisor will assign to the replacement worker.
+    /// epoch the supervisor will assign to the replacement worker. `now_ms` is
+    /// a monotonic event timestamp supplied only on failure transitions (never
+    /// on the frame path).
     pub fn on_worker_failed(
         &mut self,
         _reason: FailureReason,
         next_epoch: u64,
+        now_ms: u64,
     ) -> PresenterOutcome {
         // Only failures of the preferred presenter before fallback count
         // toward a presenter transition. Software failures after fallback are
@@ -206,17 +287,24 @@ impl PresenterFallback {
         }
         self.preferred_failures = self.preferred_failures.saturating_add(1);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.record_failure_timestamp(now_ms);
+        let failures_in_window = self.failures_in_window(now_ms);
         let Some(target) = self.preferred.fallback_target() else {
             return PresenterOutcome::Stay;
         };
         let trigger = if !self.startup_healthy {
-            Some(FallbackReason::StartupFailure)
+            Some((FallbackReason::StartupFailure, self.consecutive_failures))
         } else if self.consecutive_failures >= self.max_consecutive_failures {
-            Some(FallbackReason::ConsecutiveFailures)
+            Some((
+                FallbackReason::ConsecutiveFailures,
+                self.consecutive_failures,
+            ))
+        } else if failures_in_window >= self.max_failures_in_window {
+            Some((FallbackReason::FailureRate, failures_in_window))
         } else {
             None
         };
-        let Some(reason) = trigger else {
+        let Some((reason, failures)) = trigger else {
             return PresenterOutcome::Stay;
         };
         self.current = target;
@@ -228,7 +316,7 @@ impl PresenterFallback {
             from: self.preferred,
             to: target,
             reason,
-            failures: self.consecutive_failures,
+            failures,
             epoch: next_epoch,
         }
     }
@@ -239,7 +327,11 @@ mod tests {
     use super::*;
 
     fn fail(policy: &mut PresenterFallback, epoch: u64) -> PresenterOutcome {
-        policy.on_worker_failed(FailureReason::Exit, epoch)
+        policy.on_worker_failed(FailureReason::Exit, epoch, 0)
+    }
+
+    fn fail_at(policy: &mut PresenterFallback, epoch: u64, now_ms: u64) -> PresenterOutcome {
+        policy.on_worker_failed(FailureReason::Exit, epoch, now_ms)
     }
 
     #[test]
@@ -247,7 +339,7 @@ mod tests {
         let mut policy = PresenterFallback::new(PresenterMode::Accelerated);
         assert_eq!(policy.current(), PresenterMode::Accelerated);
         assert!(!policy.startup_healthy());
-        let outcome = policy.on_worker_failed(FailureReason::SpawnFailed, 2);
+        let outcome = policy.on_worker_failed(FailureReason::SpawnFailed, 2, 0);
         assert_eq!(
             outcome,
             PresenterOutcome::Fallback {
@@ -375,7 +467,7 @@ mod tests {
         let mut outcome = PresenterOutcome::Stay;
         let mut counted = 0usize;
         for (index, reason) in reasons.into_iter().enumerate() {
-            outcome = policy.on_worker_failed(reason, 2 + index as u64);
+            outcome = policy.on_worker_failed(reason, 2 + index as u64, index as u64);
             counted += 1;
             if counted < FALLBACK_MAX_CONSECUTIVE_FAILURES as usize {
                 assert_eq!(outcome, PresenterOutcome::Stay);
@@ -392,5 +484,100 @@ mod tests {
             }
         ));
         assert_eq!(policy.current(), PresenterMode::Software);
+    }
+
+    #[test]
+    fn repeated_restore_then_crash_cycles_trigger_failure_rate_budget() {
+        let mut policy = PresenterFallback::new(PresenterMode::Accelerated);
+        policy.on_worker_running();
+        // Every crash is followed by a verified Running restoration, so the
+        // consecutive streak stays at 1; the bounded failure-rate budget must
+        // still trigger on the fifth failure inside the 60 s window.
+        for index in 0..4u64 {
+            let now = 1_000 + index * 5_000;
+            assert_eq!(fail_at(&mut policy, 2 + index, now), PresenterOutcome::Stay);
+            assert_eq!(policy.consecutive_failures(), 1);
+            policy.on_worker_running();
+            assert_eq!(policy.consecutive_failures(), 0);
+            assert_eq!(policy.failures_in_window(now), (index + 1) as u32);
+        }
+        let outcome = fail_at(&mut policy, 6, 21_000);
+        assert_eq!(
+            outcome,
+            PresenterOutcome::Fallback {
+                from: PresenterMode::Accelerated,
+                to: PresenterMode::Software,
+                reason: FallbackReason::FailureRate,
+                failures: FALLBACK_MAX_FAILURES_IN_WINDOW,
+                epoch: 6,
+            }
+        );
+        assert_eq!(policy.current(), PresenterMode::Software);
+        assert_eq!(policy.fallback_reason(), Some(FallbackReason::FailureRate));
+        assert_eq!(policy.fallback_epoch(), Some(6));
+        assert_eq!(policy.transitions(), 1);
+        assert_eq!(policy.preferred_failures(), 5);
+        // One-way: further failures do not flap or grow the counter.
+        policy.on_worker_running();
+        assert_eq!(fail_at(&mut policy, 7, 22_000), PresenterOutcome::Stay);
+        assert_eq!(policy.current(), PresenterMode::Software);
+        assert_eq!(policy.preferred_failures(), 5);
+        assert_eq!(policy.transitions(), 1);
+    }
+
+    #[test]
+    fn slow_failures_separated_beyond_window_stay_accelerated() {
+        let mut policy = PresenterFallback::new(PresenterMode::Accelerated);
+        policy.on_worker_running();
+        let window = FALLBACK_FAILURE_WINDOW_MS;
+        for index in 0..12u64 {
+            let now = index * (window + 1);
+            assert_eq!(fail_at(&mut policy, 2 + index, now), PresenterOutcome::Stay);
+            policy.on_worker_running();
+            assert_eq!(policy.failures_in_window(now), 1);
+            assert!(!policy.fallback_used());
+        }
+        assert_eq!(policy.current(), PresenterMode::Accelerated);
+        assert_eq!(policy.preferred_failures(), 12);
+        assert_eq!(policy.transitions(), 0);
+    }
+
+    #[test]
+    fn failure_window_boundary_is_inclusive_and_ring_is_bounded() {
+        let mut policy =
+            PresenterFallback::with_failure_budget(PresenterMode::Accelerated, 3, 1000);
+        policy.on_worker_running();
+        // Boundary: an old failure exactly 1000 ms back still counts.
+        assert_eq!(fail_at(&mut policy, 2, 0), PresenterOutcome::Stay);
+        policy.on_worker_running();
+        assert_eq!(fail_at(&mut policy, 3, 500), PresenterOutcome::Stay);
+        policy.on_worker_running();
+        let outcome = fail_at(&mut policy, 4, 1000);
+        assert!(matches!(
+            outcome,
+            PresenterOutcome::Fallback {
+                reason: FallbackReason::FailureRate,
+                failures: 3,
+                ..
+            }
+        ));
+        assert!(
+            FALLBACK_FAILURE_RING_CAPACITY >= FALLBACK_MAX_FAILURES_IN_WINDOW as usize,
+            "failure ring capacity must cover the default budget"
+        );
+
+        // Ring stays fixed-size: many separated failures overwrite the oldest
+        // without allocation or unbounded growth.
+        let mut slow = PresenterFallback::with_failure_budget(PresenterMode::Accelerated, 100, 10);
+        slow.on_worker_running();
+        for index in 0..(FALLBACK_FAILURE_RING_CAPACITY as u64 * 4) {
+            let now = index * 1000;
+            assert_eq!(fail_at(&mut slow, 2 + index, now), PresenterOutcome::Stay);
+            assert_eq!(slow.failures_in_window(now), 1);
+            slow.on_worker_running();
+        }
+        assert_eq!(slow.failure_ring_capacity(), FALLBACK_FAILURE_RING_CAPACITY);
+        assert_eq!(slow.current(), PresenterMode::Accelerated);
+        assert!(!slow.fallback_used());
     }
 }

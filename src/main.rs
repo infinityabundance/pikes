@@ -5,21 +5,20 @@ use pikes::backend::software::BACKGROUND;
 use pikes::backend::worker::{run_worker, WorkerOptions};
 use pikes::core::theme::{parse_hex_rgb, rgb_to_xrgb_bytes};
 use pikes::ctl;
-use pikes::session::{
-    run_session, OutputFault, OutputFaultStage, PresenterMode, SessionConfig, SnapshotTransport,
-    TestPresenterFail,
-};
+use pikes::session::{run_session, PresenterMode, SessionConfig, SnapshotTransport};
+#[cfg(feature = "lab-hooks")]
+use pikes::session::{OutputFault, OutputFaultStage, TestPresenterFail};
 
 #[cfg(feature = "lock-fixture")]
 mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--trusted-locker PATH]... [--test-quarantine-hold PATH] [--test-presenter-fail MODE[:KIND][:COUNT]] [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|fence|stale] (internal guest worker)\n  pikes drm-smithay-seam (requires the drm-smithay-seam feature; guest Smithay DRM seam probe)\n  pikes drm-smithay-seam-worker --sock-fd FD --epoch N --frame N (internal guest seam worker)\n  pikes drm-session-court [--seed N --count N --max-seconds N --fault-matrix] [--keeper-pending] (requires the drm-session-court feature)\n  pikes drm-session-client --socket PATH (internal guest client fixture)\n  pikes drm-session-oracle --socket PATH --width W --height H (internal guest writeback oracle)\n  pikes drm-session-keeper --socket PATH --ready PATH --release PATH --status PATH --width W --height H --slots N (internal guest source-fb keeper)\n  pikes drm-wb-crash [--case-id ID --point P --action A --source-owner O --wb-owner O --wb-target T --holder-fd 0|1 --max-seconds N] (requires the drm-session-court feature)\n  pikes drm-wb-actor --point P --action A ... (internal guest writeback-crash actor)\n  pikes drm-wb-keeper --ready PATH --release PATH ... (internal guest writeback-crash resource keeper)\n  pikes drm-wb-probe (internal guest writeback-crash replacement probe)\n  pikes lock-client --socket PATH --color #RRGGBB [--width W --height H] [--status PATH] [--input-proof PATH] [--unlock-file PATH] (requires the lock-fixture feature)
-        pikes seat-court [--seed N --count N --max-seconds N] (requires the seat-court feature; guest only)
-        pikes seat-broker --input-socket PATH [--name NAME] [--width W --height H] [--ready PATH] [--stats PATH] (internal guest seat broker)
-        pikes seat-client --socket PATH [--proof PATH] (internal guest client fixture)\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)
-        pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>"
+    );
+    #[cfg(feature = "lab-hooks")]
+    eprintln!(
+        "lab-hooks: pikes session [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--test-quarantine-hold PATH] [--test-presenter-fail MODE[:KIND][:COUNT]] [--test-presenter-failure-budget MAX[:WINDOW_MS]]; pikes worker [--fault NAME --fault-marker PATH]; pikes ctl <arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault>; pikes input-source-probe --socket PATH [--send LINE] [--hold-ms N]"
     );
     std::process::exit(2);
 }
@@ -178,6 +177,14 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        #[cfg(feature = "lab-hooks")]
+        "input-source-probe" => match run_input_source_probe_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("input-source-probe failed: {e}");
+                ExitCode::from(1)
+            }
+        },
         "ctl" => match run_ctl_command(&rest) {
             Ok(response) => {
                 print!("{response}");
@@ -222,17 +229,24 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut socket_name = "wayland-0".to_string();
     let mut stall_ms = 500u64;
     let mut retire_ms = 3000u64;
+    #[cfg(feature = "lab-hooks")]
     let mut worker_fault: Option<String> = None;
     let mut snapshot_budget_bytes: Option<u64> = None;
     let mut snapshot_transport = SnapshotTransport::Copy;
     let mut presenter_mode = PresenterMode::Software;
     let mut in_process_presenter = false;
+    #[cfg(feature = "lab-hooks")]
     let mut output_fault: Option<OutputFault> = None;
     let mut wm_enabled = false;
     let mut theme_path: Option<PathBuf> = None;
     let mut trusted_lockers: Vec<PathBuf> = Vec::new();
+    let mut trusted_input_sources: Vec<PathBuf> = Vec::new();
+    #[cfg(feature = "lab-hooks")]
     let mut test_quarantine_hold: Option<PathBuf> = None;
+    #[cfg(feature = "lab-hooks")]
     let mut test_presenter_fail: Option<TestPresenterFail> = None;
+    #[cfg(feature = "lab-hooks")]
+    let mut test_presenter_failure_budget: Option<(u32, u64)> = None;
     let mut input_source_enabled = false;
     let mut i = 0;
     while i < args.len() {
@@ -282,7 +296,9 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                     other => return Err(format!("unknown --presenter: {other}")),
                 }
             }
+            #[cfg(feature = "lab-hooks")]
             "--worker-fault" => worker_fault = Some(take_value(args, &mut i, "--worker-fault")?),
+            #[cfg(feature = "lab-hooks")]
             "--fault-output-rotate" => {
                 output_fault = Some(parse_output_fault(&take_value(
                     args,
@@ -296,6 +312,12 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
             "--trusted-locker" => {
                 trusted_lockers.push(PathBuf::from(take_value(args, &mut i, "--trusted-locker")?))
             }
+            "--trusted-input-source" => trusted_input_sources.push(PathBuf::from(take_value(
+                args,
+                &mut i,
+                "--trusted-input-source",
+            )?)),
+            #[cfg(feature = "lab-hooks")]
             "--test-quarantine-hold" => {
                 test_quarantine_hold = Some(PathBuf::from(take_value(
                     args,
@@ -303,12 +325,35 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                     "--test-quarantine-hold",
                 )?))
             }
+            #[cfg(feature = "lab-hooks")]
             "--test-presenter-fail" => {
                 test_presenter_fail = Some(TestPresenterFail::parse(&take_value(
                     args,
                     &mut i,
                     "--test-presenter-fail",
                 )?)?)
+            }
+            #[cfg(feature = "lab-hooks")]
+            "--test-presenter-failure-budget" => {
+                let raw = take_value(args, &mut i, "--test-presenter-failure-budget")?;
+                let mut parts = raw.split(':');
+                let max = parts
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| "invalid --test-presenter-failure-budget".to_string())?;
+                let window = match parts.next() {
+                    None => 60_000u64,
+                    Some(v) => v
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|v| *v > 0)
+                        .ok_or_else(|| "invalid --test-presenter-failure-budget".to_string())?,
+                };
+                if parts.next().is_some() {
+                    return Err("invalid --test-presenter-failure-budget".to_string());
+                }
+                test_presenter_failure_budget = Some((max, window));
             }
             "--input-source" => input_source_enabled = true,
             other => return Err(format!("unknown session argument: {other}")),
@@ -341,17 +386,61 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
         return Err("guest presenter supports --snapshot-transport copy only".to_string());
     }
     config.in_process_presenter = in_process_presenter;
-    config.worker_fault = worker_fault;
-    config.output_fault = output_fault;
+    #[cfg(feature = "lab-hooks")]
+    {
+        config.worker_fault = worker_fault;
+        config.output_fault = output_fault;
+        config.test_quarantine_hold = test_quarantine_hold;
+        config.test_presenter_fail = test_presenter_fail;
+        config.test_presenter_failure_budget = test_presenter_failure_budget;
+    }
     config.wm_enabled = wm_enabled;
     config.theme_path = theme_path;
     config.trusted_lockers = trusted_lockers;
-    config.test_quarantine_hold = test_quarantine_hold;
-    config.test_presenter_fail = test_presenter_fail;
+    config.trusted_input_sources = trusted_input_sources;
     config.input_source_enabled = input_source_enabled;
     run_session(config)
 }
 
+#[cfg(feature = "lab-hooks")]
+fn run_input_source_probe_command(args: &[String]) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+    let mut socket: Option<PathBuf> = None;
+    let mut send: Option<String> = None;
+    let mut hold_ms = 0u64;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => socket = Some(PathBuf::from(take_value(args, &mut i, "--socket")?)),
+            "--send" => send = Some(take_value(args, &mut i, "--send")?),
+            "--hold-ms" => {
+                hold_ms = take_value(args, &mut i, "--hold-ms")?
+                    .parse()
+                    .map_err(|_| "invalid --hold-ms".to_string())?;
+            }
+            other => return Err(format!("unknown input-source-probe argument: {other}")),
+        }
+        i += 1;
+    }
+    let socket = socket.ok_or_else(|| "--socket required".to_string())?;
+    let mut stream =
+        UnixStream::connect(&socket).map_err(|e| format!("connect input.sock: {e}"))?;
+    if let Some(line) = send {
+        stream
+            .write_all(line.as_bytes())
+            .and_then(|_| stream.write_all(b"\n"))
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("write input line: {e}"))?;
+    }
+    if hold_ms > 0 {
+        std::thread::sleep(Duration::from_millis(hold_ms.min(10_000)));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lab-hooks")]
 fn parse_output_fault(spec: &str) -> Result<OutputFault, String> {
     let mut parts = spec.splitn(2, ':');
     let stage = match parts.next() {
@@ -383,7 +472,9 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     let mut import_mapped = false;
     let mut arena_fd: Option<i32> = None;
     let mut presenter = "software".to_string();
+    #[allow(unused_mut)]
     let mut fault: Option<String> = None;
+    #[allow(unused_mut)]
     let mut fault_marker: Option<PathBuf> = None;
     let mut background = BACKGROUND;
     let mut i = 0;
@@ -425,7 +516,9 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
                 )
             }
             "--presenter" => presenter = take_value(args, &mut i, "--presenter")?,
+            #[cfg(feature = "lab-hooks")]
             "--fault" => fault = Some(take_value(args, &mut i, "--fault")?),
+            #[cfg(feature = "lab-hooks")]
             "--fault-marker" => {
                 fault_marker = Some(PathBuf::from(take_value(args, &mut i, "--fault-marker")?))
             }

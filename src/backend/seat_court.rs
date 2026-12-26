@@ -596,7 +596,9 @@ impl Authority {
             .arg("30000")
             .arg("--worker-retire-grace-ms")
             .arg("3000")
-            .arg("--input-source");
+            .arg("--input-source")
+            .arg("--trusted-input-source")
+            .arg(exe);
         if wm {
             cmd.arg("--wm");
         }

@@ -418,6 +418,15 @@ its Qt6/QML/PAM/polkit runtime closure listed below.
   software output, no full Omarchy shell/plugin/`omarchy-shell` IPC/Hyprland
   IPC/PAM UI/physical GPU/input/seat/portal/clipboard/idle/notifications/
   XWayland compatibility.
+- **Pre-RC hardening upstream impact:** none. The non-default `lab-hooks = []`
+  Cargo feature adds no crate and `Cargo.lock` is unchanged; trusted input
+  source identity reuses existing `rustix` `SO_PEERCRED` + `/proc/<pid>/exe`
+  (no new dependency); the presenter failure-rate budget is pure fixed-ring
+  Rust; module extraction reuses existing crates. Footprint stripping in
+  `./lab/run footprint` uses the image's existing `strip` (binutils, already
+  present through the pinned `gcc` package), not a new pin. Image
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell` and pinned inputs
+  are unchanged.
 
 ### Cargo dependencies (all locked in `Cargo.lock`)
 

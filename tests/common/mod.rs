@@ -390,6 +390,17 @@ fn default_trusted_lockers() -> Vec<PathBuf> {
     out
 }
 
+/// Default trusted input-source allowlist: the test binary process itself
+/// (the fake broker connects from the test process). The `pikes` helper binary
+/// is deliberately *not* trusted so a same-uid untrusted-executable probe is
+/// possible in tests.
+fn default_trusted_input_sources() -> Vec<PathBuf> {
+    match std::env::current_exe() {
+        Ok(exe) => vec![exe],
+        Err(_) => vec![PathBuf::from(env!("CARGO_BIN_EXE_pikes"))],
+    }
+}
+
 struct LaunchSpec<'a> {
     stall_ms: u64,
     retire_ms: u64,
@@ -402,9 +413,11 @@ struct LaunchSpec<'a> {
     wm: bool,
     theme_path: Option<&'a Path>,
     trusted_lockers: Vec<PathBuf>,
+    trusted_input_sources: Vec<PathBuf>,
     quarantine_hold: Option<PathBuf>,
     input_source: bool,
     test_presenter_fail: Option<&'a str>,
+    test_presenter_failure_budget: Option<&'a str>,
 }
 
 impl<'a> LaunchSpec<'a> {
@@ -421,9 +434,11 @@ impl<'a> LaunchSpec<'a> {
             wm: false,
             theme_path: None,
             trusted_lockers: default_trusted_lockers(),
+            trusted_input_sources: default_trusted_input_sources(),
             quarantine_hold: None,
             input_source: false,
             test_presenter_fail: None,
+            test_presenter_failure_budget: None,
         }
     }
 }
@@ -441,6 +456,15 @@ impl SessionProc {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
         spec.worker_fault = worker_fault;
         spec.presenter = Some("accelerated");
+        Self::launch_internal(spec)
+    }
+
+    /// Feature-gated accelerated presenter with an explicit lab-only failure
+    /// rate budget override (used by the 101-recovery accelerated court).
+    pub fn launch_gl_with_failure_budget(stall_ms: u64, retire_ms: u64, budget_spec: &str) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.presenter = Some("accelerated");
+        spec.test_presenter_failure_budget = Some(budget_spec);
         Self::launch_internal(spec)
     }
 
@@ -601,17 +625,39 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
-    /// Launch with the optional private input-source IPC bound at `input.sock`.
+    /// Launch with the optional private input-source IPC bound at `input.sock`
+    /// and the test binary process as the trusted input-source executable.
     pub fn launch_with_input_source(stall_ms: u64, retire_ms: u64) -> Self {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
         spec.input_source = true;
+        spec.trusted_input_sources = default_trusted_input_sources();
         Self::launch_internal(spec)
+    }
+
+    /// Launch with the input-source IPC bound and an explicit trusted executable
+    /// allowlist (empty allowlist = default fail-closed policy).
+    pub fn launch_with_input_source_allowlist(
+        stall_ms: u64,
+        retire_ms: u64,
+        allowlist: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.input_source = true;
+        spec.trusted_input_sources = allowlist.to_vec();
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with the input-source IPC bound and no trusted executable policy
+    /// (production default fail-closed: every connection is rejected).
+    pub fn launch_input_source_no_policy(stall_ms: u64, retire_ms: u64) -> Self {
+        Self::launch_with_input_source_allowlist(stall_ms, retire_ms, &[])
     }
 
     /// Launch with the optional private input-source IPC and the M1.2 WM.
     pub fn launch_with_input_source_wm(stall_ms: u64, retire_ms: u64) -> Self {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
         spec.input_source = true;
+        spec.trusted_input_sources = default_trusted_input_sources();
         spec.wm = true;
         Self::launch_internal(spec)
     }
@@ -660,9 +706,11 @@ impl SessionProc {
             wm,
             theme_path,
             trusted_lockers,
+            trusted_input_sources,
             quarantine_hold,
             input_source,
             test_presenter_fail,
+            test_presenter_failure_budget,
         } = spec;
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -713,6 +761,9 @@ impl SessionProc {
         for trusted in &trusted_lockers {
             cmd.arg("--trusted-locker").arg(trusted);
         }
+        for trusted in &trusted_input_sources {
+            cmd.arg("--trusted-input-source").arg(trusted);
+        }
         if let Some(hold) = quarantine_hold {
             cmd.arg("--test-quarantine-hold").arg(hold);
         }
@@ -721,6 +772,9 @@ impl SessionProc {
         }
         if let Some(fail_spec) = test_presenter_fail {
             cmd.arg("--test-presenter-fail").arg(fail_spec);
+        }
+        if let Some(budget_spec) = test_presenter_failure_budget {
+            cmd.arg("--test-presenter-failure-budget").arg(budget_spec);
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())

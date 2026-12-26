@@ -646,7 +646,11 @@ fn gl_worker_hundred_seeded_recoveries_preserve_connection_scene_and_bounds() {
     println!(
         "gl-faults: backend=software-GL(llvmpipe/surfaceless EGL) scope=nested contract experiment; no hardware scanout; R2/R3 NOT advertised"
     );
-    let mut sess = SessionProc::launch_gl(3000, 3000, None);
+    // This court intentionally performs 101 rapid kills; raise the lab-only
+    // failure-rate budget so the recovery invariants are measured without
+    // triggering the default 5-in-60s fallback (the default budget is covered
+    // by the presenter unit tests and fallback-court scenario 7).
+    let mut sess = SessionProc::launch_gl_with_failure_budget(3000, 3000, "200:60000");
     sess.wait_epoch_running(1, T);
     let mut client = FixtureClient::connect(&sess.socket_path).expect("client connect");
     let mut frame: u32 = 1;

@@ -3599,10 +3599,12 @@ integration or model is implemented.
   `faults-extended --shard 0 --shards 100 --debug` **1000/1000** and bounded
   WM `faults-extended --suite wm --shard 0 --shards 100 --debug`
   **1000/1000**; short guest synthetic `drm-session-court --count 2` PASS
-  (QEMU TCG/VKMS only, not physical); fmt-fix/fmt/clippy PASS; fresh release
-  footprint 25,866,096
-  bytes, `ldd` only `libgcc_s.so.1`/`libc.so.6`/`ld-linux`, 64 normal / 70
-  all-edge unique Rust crates, authority RSS baseline ~6.4–7.3 MiB. Full
+  (QEMU TCG/VKMS only, not physical); fmt-fix/fmt/clippy PASS; historical
+  unstripped debug-info release footprint 25,866,096 bytes (superseded by
+  D55/D53 fresh measurement: unstripped debug=1 26,236,808 bytes vs
+  stripped deployment 2,395,000 bytes; see `docs/architecture-budget.md`),
+  `ldd` only `libgcc_s.so.1`/`libc.so.6`/`ld-linux`, 64 normal / 70 all-edge
+  unique Rust crates, authority RSS baseline ~6.4–7.3 MiB in courts. Full
   100,000-recovery campaign **NOT RUN** (recovery supervision/retirement code
   changed, so the bounded 1000/1000 shard smoke and 101×2 faults court were
   run instead; justify the bounded shard and keep the gate open for a full
@@ -3931,3 +3933,162 @@ integration or model is implemented.
   production PAM/authentication or physical seat/GPU integration is attempted
   (separate gates), or the adapter protocol grows beyond the closed observed
   subset (re-audit bounds/ownership and update §28/D52).
+
+## D53 — Pre-RC input trust boundary: trusted input-source broker identity before replacement, bounded pending handshakes and compile-out of lab hooks
+
+- **Decision:** (a) The private `input.sock` authority channel no longer
+  replaces an active source on a same-uid match or at accept time. Startup
+  accepts bounded `--trusted-input-source PATH` entries (≤8, canonicalized
+  once). Connections are checked at accept and again immediately before swap
+  using the same trusted-executable pattern as D49: mode 0600 socket in the
+  0700 runtime dir, `SO_PEERCRED` same-euid, and `/proc/<pid>/exe` matching a
+  configured executable; an empty allowlist is fail-closed (every connection
+  rejected). New connections occupy at most `MAX_INPUT_PENDING = 2` pending
+  handshake slots and must complete the bounded `hello caps=... name=...`
+  within `INPUT_HANDSHAKE_TIMEOUT = 2 s`. Only after identity + handshake
+  validation does the authority atomically swap: release old held physical
+  state through the normal focused routing path (D34), detach old source, then
+  attach new. Malformed/oversized/incomplete/stalled/untrusted pending
+  connections are rejected without touching the active source or held state;
+  active protocol violations remain fail-closed as before. The authority
+  remains nonblocking and bounded (pending vector ≤2, line ≤256 B, per-iteration
+  read/event budgets).
+  (b) All lab synthetic-input/fault hooks are compiled only behind the
+  non-default `lab-hooks` Cargo feature: ctl `synthetic-key/modifiers/pointer-*`,
+  `arm-fault`, `arm-output-fault`, `release-fault`, `test-presenter-fail`;
+  session CLI `--worker-fault`, `--fault-output-rotate`, `--test-quarantine-hold`,
+  `--test-presenter-fail`; worker CLI `--fault`/`--fault-marker` and fault
+  boundary constants/state; the lab input-source probe subcommand. Production
+  ctl retains read-only status/journal/Omarchy commands, lock-takeover and
+  quit. `./lab/run test`, fault/bench/court commands and guest scripts enable
+  the features they need; `./lab/run build` and default clippy compile without
+  hooks. Static tests assert cfg gating and production dispatch modules contain
+  no hook literals; `./lab/run footprint` verifies the default release binary
+  lacks distinctive hook strings and rejects hook flags/commands.
+- **Alternatives rejected:** continuing to trust any same-uid connection
+  (rejected: a same-uid untrusted executable could displace the broker or DoS
+  input before handshake); replacing at accept time (rejected: an incomplete or
+  hostile connection would detach the working source and release held state);
+  accepting a connection before identity re-check (rejected: narrower TOCTOU
+  window is better; pid/exe semantics still documented); leaving hook dispatch
+  in production dispatch with runtime checks (rejected: reviewer requested
+  compile-out; strings/code would remain); making `lab-hooks` default
+  (rejected: embeds test fault/synthetic input in production); new crates or
+  Python tooling (rejected: existing `SO_PEERCRED`, `/proc`, ctl/CLI suffice).
+- **Risk / honest limits:** `/proc/<pid>/exe` has normal PID/exec TOCTOU
+  limits; a compromised same-uid allowed broker (or descriptors passed from it)
+  is inside the trust boundary. This is minimal executable/channel policy, not
+  a sandbox. Same-uid bad-uid integration rejection cannot be created
+  unprivileged; unit tests cover uid/pid rejections and integration tests cover
+  default fail-closed + untrusted same-uid different-executable probes. No
+  production seat manager/physical input/PAM is claimed. `--trusted-input-source`
+  is a startup allowlist flag, not a config framework; multiple entries are
+  bounded but no live reload.
+- **Acceptance:** `tests/input_source.rs` 7 tests (trust default fail-closed,
+  untrusted same-uid executable rejected without displacement, bounded pending
+  slots/timeout/malformed/partial keep active source, valid replacement swaps
+  only after hello and releases held keys); `tests/authority_boundary.rs` 13
+  tests (hook cfg guards, hook literals absent from production dispatch,
+  module budget); `./lab/run test`, `clippy` (default + `lab-hooks`) and
+  `footprint` production check (fresh evidence in `docs/evidence.md`).
+- **Reverse if:** input-source trust is delegated to a real session/seat manager
+  or standard protocol (replace allowlist with that identity source while
+  preserving default fail-closed, pending-before-swap ordering and D34 release);
+  or lab court tooling moves outside the repository binary (hooks could move to
+  separate fixture binaries, keeping production free of them).
+
+## D54 — Presenter failure-rate budget (anti-flapping) alongside startup-immediate and consecutive rules
+
+- **Decision:** extend pure deterministic `core::presenter::PresenterFallback`
+  with a bounded failure-rate budget: fixed-capacity 8-entry ring of recent
+  preferred-presenter failure timestamps (monotonic ms), sliding window
+  `FALLBACK_FAILURE_WINDOW_MS = 60_000`, threshold
+  `FALLBACK_MAX_FAILURES_IN_WINDOW = 5` (the fifth failure in-window triggers
+  one-way fallback with new reason `FailureRate`, label `failure_rate`, closed
+  journal reason code 3). Existing startup-immediate and 3-consecutive rules are
+  retained and evaluated first. `on_worker_failed(reason, next_epoch, now_ms)`
+  receives a monotonic event timestamp only on failure transitions (authority
+  `started.elapsed()`), and `on_worker_running` keeps resetting the consecutive
+  streak without clearing the failure ring; there is zero presenter work per
+  frame, no allocation, no clock/IO/unsafe in core, and the policy remains
+  one-way. Status exposes `presenter_failures_in_window`,
+  `presenter_failure_window_ms`, `presenter_failure_budget`; journal records
+  the closed reason code. Unit tests inject event times for rapid cycles, slow
+  separated failures, inclusive window boundary and ring bound; `fallback-court`
+  scenario 7 runs five SIGKILL→successful accelerated restoration→client commit
+  cycles and verifies fallback at failure 5 with connection continuity and no
+  flap after a software kill.
+- **Alternatives rejected:** resetting the failure budget on successful
+  restoration (rejected: exactly the evade/flap behavior the reviewer flagged);
+  per-frame counters or timer sampling in the presenter path (rejected: hot
+  path work; authority only supplies failure transition time); unbounded
+  failure timestamp vector (rejected: fixed 8-entry ring is bounded and covers
+  the threshold); pure cumulative failure count without a window (rejected:
+  would eventually fall back after harmless rare crashes); config framework
+  (rejected: fixed documented constants; `with_failure_budget` only for unit
+  tests, plus a lab-hooks-only `--test-presenter-failure-budget MAX[:WINDOW_MS]`
+  override used by the existing 101-recovery accelerated court so its rapid
+  kills measure recovery invariants instead of triggering the default rate
+  rule; production defaults remain fixed).
+- **Risk / honest limits:** thresholds are fixed defaults (5 failures/60 s;
+  ring 8) with no runtime config; the failure-rate budget only applies to a
+  preferred presenter with a fallback target (accelerated), software/guest
+  unchanged; monotonic time is authority session-relative, not wall clock;
+  fallback remains one-way; llvmpipe software-GL only, not hardware GPU.
+- **Acceptance:** 9 presenter unit tests; `fallback-court` scenario 7 passes in
+  ~0.34 s (fresh artifact in `docs/evidence.md`); default `fallback.rs` tests
+  remain 4; `authority_boundary` module budget remains bounded; no default-suite
+  regression (216 passed + 12 ignored).
+- **Reverse if:** presenter recovery policy gains a bounded retry/backoff or
+  hardware health signal that should supersede the failure-rate heuristic;
+  thresholds need per-deployment policy (introduce explicit bounded config and
+  re-run court/boundary); or the authority stops sampling monotonic transition
+  time at failure sites.
+
+## D55 — Pre-RC architectural leanness: extract authority modules, document budgets, measure stripped deployment artifact
+
+- **Decision:** (a) keep `src/session/mod.rs` as orchestration and extract
+  independent responsibilities without behavior/API change:
+  `control.rs` (production ctl dispatch, 92 lines), `status.rs` (status/Omarchy/
+  journal/layout formatting, 815), `input_source.rs` (protocol parser + trusted
+  pending-handshake swap, 664), `trust.rs` (shared `/proc/<pid>/exe` allowlist
+  check, 89), `lock_auth.rs` (trusted-locker/takeover helpers, 261),
+  `hooks.rs` (cfg `lab-hooks` dispatch/types, 403), `in_process.rs`
+  (benchmark-only in-process composition, 336), `snapshot.rs` (snapshot
+  acquisition, 190). `src/session/mod.rs` reduces from 9065 to 6719 lines;
+  `authority_boundary.rs` enforces a ≤7000 line budget and module presence.
+  (b) document architectural budgets in `docs/architecture-budget.md`: zero
+  blocking worker ops, zero renderer/GPU/DRM/seat deps in deterministic
+  core/session, zero unbounded queues/allocations, zero LLM/model runtime
+  dependency, no unnecessary idle wakeups, production hook compile-out,
+  compartmentalized protocol adapters/shell/test fixtures, and measured binary/
+  dependency/RSS footprint. (c) add `./lab/run footprint` measuring the default
+  release binary with `debug = 1` (unstripped) and a `strip`ed deployment copy
+  separately, plus `ldd`, unique crate counts, hook-string/CLI/ctl absence and
+  authority ready RSS. `debug = 1` remains in the release profile because lab
+  diagnostics rely on it; stripping is a deployment measurement/step, not a
+  silent profile change. Update docs/README footprint references to report both
+  numbers clearly (replacing the single 25.87 MB debug-info figure).
+- **Alternatives rejected:** a large multi-crate/module rewrite (rejected:
+  bounded extraction only, behavior preserved); removing `debug = 1` from
+  release to shrink the lab binary (rejected: changes lab debugging and mixes
+  deployment stripping with lab build profile); treating unstripped release
+  debug-info size as deployment size (rejected: misleads footprint claims);
+  leaving budgets only in prose without guards (rejected: static/behavioral
+  guards added).
+- **Risk / honest limits:** extracted module methods remain authority-owned and
+  in-process; `status_text`/`control` still allocate per control request (not
+  hot path); no config framework added; the stripped size is measured with the
+  image's `strip` copy, not yet wired into an install target/packaging; RSS
+  baseline varies with clients/courts (ready baseline ~4124 KiB in footprint;
+  court baselines remain documented separately). Full 100k campaigns remain a
+  separate unrun gate.
+- **Acceptance:** module line counts and budget guard; default + feature
+  clippy/test; `./lab/run footprint` artifact with exact unstripped/stripped
+  bytes, ldd, 64 normal / 70 all-edge crates, hook absence, prod behavior
+  checks and RSS; docs updated (`architecture-budget.md`, contracts §29, D53–55,
+  evidence record, README/compatibility/upstreams).
+- **Reverse if:** authority grows well past budget again (split by ownership/
+  failure domain into crates/processes with explicit new ownership rules) or
+  deployment packaging adopts a different strip/symbol policy (record exact
+  profile and re-measure).

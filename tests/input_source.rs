@@ -14,6 +14,7 @@ use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::{
@@ -677,4 +678,246 @@ fn release_marker(marker: &Path) {
     let mut path = marker.as_os_str().to_os_string();
     path.push(".release");
     fs::write(std::path::PathBuf::from(path), b"go\n").expect("write release marker");
+}
+
+#[test]
+fn input_source_trust_policy_is_fail_closed_and_checks_peer_executable() {
+    // No configured --trusted-input-source: production default is fail-closed.
+    let mut sess = SessionProc::launch_input_source_no_policy(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let st = sess.status();
+    assert_eq!(st["input_source_policy"], "none");
+    assert_eq!(st["input_source_trusted_sources"], "0");
+    let mut rejected_broker = FakeBroker::connect(&sess);
+    rejected_broker.hello("keyboard,pointer", "should-not-attach");
+    let st = wait_status(&sess, "fail-closed input source rejected", |s| {
+        s.get("input_source_rejected").is_some_and(|v| v == "1")
+    });
+    assert_eq!(st["input_source_connected"], "0");
+    assert_eq!(st["input_source_accepted"], "0");
+    assert_eq!(st["input_source_pending"], "0");
+    assert_eq!(st["input_source_name"], "-");
+    drop(rejected_broker);
+    sess.quit();
+
+    // Allowlist containing only the test binary: the test process connects as
+    // a trusted broker, while a same-uid process with a different executable
+    // (the pikes helper binary) is rejected without displacing it.
+    let mut sess = SessionProc::launch_with_input_source(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let st = sess.status();
+    assert_eq!(st["input_source_policy"], "configured");
+    assert_eq!(st["input_source_trusted_sources"], "1");
+    let mut client = connect_seat_client(&sess);
+    client.commit_frame(1, T).expect("commit frame 1");
+    client
+        .wait_keyboard_enter_count(1, T)
+        .expect("keyboard focus");
+    let mut broker = FakeBroker::connect(&sess);
+    broker.hello("keyboard,pointer", "trusted-active");
+    wait_source_connected(&sess);
+    broker.send(&format!("key {KEY_A} pressed"));
+    broker.send(&format!("key {KEY_A} released"));
+    client
+        .wait_key_count(2, T)
+        .expect("trusted input delivered");
+
+    let rejected_before = status_u64(&sess.status(), "input_source_rejected");
+    let probe_exe = env!("CARGO_BIN_EXE_pikes");
+    let status = Command::new(probe_exe)
+        .arg("input-source-probe")
+        .arg("--socket")
+        .arg(sess.input_socket_path())
+        .arg("--send")
+        .arg("hello caps=keyboard,pointer name=untrusted-probe")
+        .arg("--hold-ms")
+        .arg("20")
+        .status()
+        .expect("spawn untrusted same-uid probe");
+    assert!(status.success(), "probe exit: {status:?}");
+    let st = wait_status(&sess, "untrusted same-uid probe rejected", |s| {
+        status_u64(s, "input_source_rejected") > rejected_before
+    });
+    assert_eq!(st["input_source_connected"], "1");
+    assert_eq!(st["input_source_name"], "trusted-active");
+    assert_eq!(st["input_source_accepted"], "1");
+    assert_eq!(st["input_source_pending"], "0");
+    assert_eq!(st["input_source_disconnects"], "0");
+    broker.send(&format!("key {KEY_B} pressed"));
+    broker.send(&format!("key {KEY_B} released"));
+    client
+        .wait_key_count(4, T)
+        .expect("active trusted broker unaffected by untrusted peer");
+    assert_eq!(
+        (client.key_events()[2].key, client.key_events()[2].state),
+        (KEY_B, 1)
+    );
+    broker.disconnect();
+    wait_status(&sess, "trusted broker detach", |s| {
+        s.get("input_source_connected").is_some_and(|v| v == "0")
+    });
+    sess.quit();
+
+    // A configured allowlist that does not match the test process rejects a
+    // same-uid connection even with a valid hello (fail-closed).
+    let allow = vec![std::path::PathBuf::from(env!("CARGO_BIN_EXE_pikes"))];
+    let mut sess = SessionProc::launch_with_input_source_allowlist(1000, 3000, &allow);
+    sess.wait_epoch_running(1, T);
+    let mut broker = FakeBroker::connect(&sess);
+    broker.hello("keyboard,pointer", "wrong-executable");
+    let st = wait_status(&sess, "unlisted executable rejected", |s| {
+        s.get("input_source_rejected").is_some_and(|v| v == "1")
+    });
+    assert_eq!(st["input_source_connected"], "0");
+    assert_eq!(st["input_source_accepted"], "0");
+    assert_eq!(st["input_source_pending"], "0");
+    sess.quit();
+}
+
+#[test]
+fn input_source_pending_handshake_never_displaces_active_source_until_swap() {
+    let mut sess = SessionProc::launch_with_input_source(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let mut client = connect_seat_client(&sess);
+    client.commit_frame(1, T).expect("commit frame 1");
+    client
+        .wait_keyboard_enter_count(1, T)
+        .expect("keyboard focus");
+    let mut active = FakeBroker::connect(&sess);
+    active.hello("keyboard,pointer", "active-seat");
+    wait_source_connected(&sess);
+    active.send(&format!("key {KEY_A} pressed"));
+    active.send(&format!("key {KEY_A} released"));
+    client.wait_key_count(2, T).expect("active input initial");
+
+    // 1. A stalled new connection (no hello) occupies a pending slot only.
+    let stalled = FakeBroker::connect(&sess);
+    let st = wait_status(&sess, "stalled pending slot", |s| {
+        s.get("input_source_pending").is_some_and(|v| v == "1")
+    });
+    assert_eq!(st["input_source_connected"], "1");
+    assert_eq!(st["input_source_name"], "active-seat");
+    assert_eq!(st["input_source_accepted"], "1");
+    assert_eq!(st["input_source_disconnects"], "0");
+    active.send(&format!("key {KEY_B} pressed"));
+    active.send(&format!("key {KEY_B} released"));
+    client
+        .wait_key_count(4, T)
+        .expect("active source works with stalled pending");
+    assert_eq!(
+        (client.key_events()[2].key, client.key_events()[2].state),
+        (KEY_B, 1)
+    );
+
+    // The stalled pending connection times out without touching the active
+    // source (bounded handshake timeout).
+    let st = wait_status(&sess, "pending handshake timeout", |s| {
+        s.get("input_source_pending").is_some_and(|v| v == "0")
+            && status_u64(s, "input_source_rejected") >= 1
+    });
+    assert_eq!(st["input_source_connected"], "1");
+    assert_eq!(st["input_source_name"], "active-seat");
+    assert_eq!(st["input_source_disconnects"], "0");
+    drop(stalled);
+    active.send(&format!("key {KEY_A} pressed"));
+    active.send(&format!("key {KEY_A} released"));
+    client.wait_key_count(6, T).expect("active after timeout");
+
+    // 2. Malformed and incomplete pending hellos are rejected without
+    // displacing the active source. Bounded pending slots reject excess.
+    let before = status_u64(&sess.status(), "input_source_rejected");
+    let mut bad = FakeBroker::connect(&sess);
+    bad.send("hello caps=touch name=bad");
+    let st = wait_status(&sess, "bad pending hello rejected", |s| {
+        status_u64(s, "input_source_rejected") > before
+    });
+    assert_eq!(st["input_source_connected"], "1");
+    assert_eq!(st["input_source_name"], "active-seat");
+    assert_eq!(st["input_source_accepted"], "1");
+    drop(bad);
+
+    let before = status_u64(&sess.status(), "input_source_rejected");
+    let mut partial = FakeBroker::connect(&sess);
+    partial.raw(b"hello caps=keyboard");
+    let st = wait_status(&sess, "partial pending hello slot", |s| {
+        s.get("input_source_pending").is_some_and(|v| v == "1")
+    });
+    assert_eq!(st["input_source_name"], "active-seat");
+    let mut excess = Vec::new();
+    for _ in 0..3 {
+        excess.push(FakeBroker::connect(&sess));
+    }
+    let st = wait_status(&sess, "bounded pending slots", |s| {
+        s.get("input_source_pending").is_some_and(|v| v == "2")
+            && status_u64(s, "input_source_rejected") > before
+    });
+    assert_eq!(st["input_source_connected"], "1");
+    assert_eq!(st["input_source_name"], "active-seat");
+    active.send(&format!("key {KEY_B} pressed"));
+    active.send(&format!("key {KEY_B} released"));
+    client
+        .wait_key_count(8, T)
+        .expect("active source works under pending churn");
+    drop(partial);
+    drop(excess);
+    wait_status(&sess, "pending churn cleared", |s| {
+        s.get("input_source_pending").is_some_and(|v| v == "0")
+    });
+
+    // 3. Valid trusted replacement swaps only after hello; old held physical
+    // state is released per D34 before detaching the old source.
+    active.send(&format!("key {KEY_A} pressed"));
+    let st = wait_status(&sess, "held key before replacement", |s| {
+        s.get("keys_down").is_some_and(|v| v == "1")
+    });
+    client
+        .wait_key_count(9, T)
+        .expect("held key press delivered");
+    assert_eq!(st["input_source_name"], "active-seat");
+    let accepted_before = status_u64(&st, "input_source_accepted");
+    let disconnects_before = status_u64(&st, "input_source_disconnects");
+    let keys_before = client.key_events().len();
+    assert_eq!(keys_before, 9);
+    let mut replacement = FakeBroker::connect(&sess);
+    replacement.hello("keyboard", "replacement-seat");
+    let st = wait_status(&sess, "replacement swapped", |s| {
+        s.get("input_source_name")
+            .is_some_and(|v| v == "replacement-seat")
+    });
+    assert_eq!(st["input_source_connected"], "1");
+    assert_eq!(st["input_source_caps"], "keyboard");
+    assert_eq!(st["input_source_pending"], "0");
+    assert_eq!(
+        status_u64(&st, "input_source_accepted"),
+        accepted_before + 1
+    );
+    assert!(status_u64(&st, "input_source_disconnects") > disconnects_before);
+    assert_eq!(st["keys_down"], "0");
+    client
+        .wait_key_count(keys_before + 1, T)
+        .expect("old held key released on swap");
+    assert_eq!(
+        client
+            .key_events()
+            .last()
+            .map(|event| (event.key, event.state)),
+        Some((KEY_A, 0))
+    );
+    drop(active);
+    replacement.send(&format!("key {KEY_B} pressed"));
+    replacement.send(&format!("key {KEY_B} released"));
+    client
+        .wait_key_count(keys_before + 3, T)
+        .expect("replacement input delivered");
+    assert_eq!(
+        client
+            .key_events()
+            .last()
+            .map(|event| (event.key, event.state)),
+        Some((KEY_B, 0))
+    );
+    let st = sess.status();
+    assert_eq!(st["input_source_name"], "replacement-seat");
+    assert_eq!(st["accepted_connections"], "1");
+    sess.quit();
 }
