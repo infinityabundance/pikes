@@ -15,9 +15,11 @@ M0/M1 unmanaged stacked-toplevel contract; no broad Hyprland/Quickshell
 compatibility claim). M1.3 adds the bounded layer-shell panel/theme subset in
 §23; M1.4 adds only the bounded fail-closed `ext-session-lock-v1` subset in
 §25 (trusted-locker policy and delegated-authenticated takeover, no PAM/
-credential handling in the authority, no physical input, no guest-local seat/
-virtual-device input yet). M2 Step 0 adds only the compile-only probe
-contract in §12; no runtime accelerated behavior is implemented.
+credential handling in the authority, no physical input; the guest-local
+seat broker and virtual-device kernel input in §26 are a **guest-only
+uinput/evdev seat fixture**, not a production seat manager or host/physical
+device). M2 Step 0 adds only the compile-only probe contract in §12; no
+runtime accelerated behavior is implemented.
 
 ## 1. Process and ownership model
 
@@ -541,6 +543,17 @@ invariants are specified in §25 (not present at M0).
 - This socket is trusted-local harness control, not a public API and not a
   sandbox boundary against same-UID processes in the same runtime dir; it
   does not accept shell/Lua or arbitrary commands.
+- **Optional neutral input-source IPC (`--input-source`, `input.sock`):**
+  separate from `ctl.sock`, bound only when the authority is started with
+  `--input-source` in the same private 0700 runtime dir as a 0600 socket; one
+  active same-uid source (`SO_PEERCRED` uid check), replaceable by a new valid
+  connection. It accepts bounded normalized lines (`hello`, `key`,
+  `modifiers`, `pointer-move`, `pointer-button`, `pointer-axis`) and never
+  opens device nodes; see §26 for the protocol, bounds, capability checks,
+  held-state release and lock isolation. Status keys: `input_source_enabled`,
+  `input_source_connected`, `input_source_name`, `input_source_caps`,
+  `input_source_accepted`, `input_source_events`, `input_source_rejected`,
+  `input_source_disconnects`.
 
 ## 7. Headless output contract (`src/output.rs`)
 
@@ -786,7 +799,7 @@ advertised as a supported session or recovery mode.
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds, `arena_retiring_slots=0`, and bounded `reader_epoch_entries <= 2` after verified recovery | All interleavings, physical presentation, GPU fences |
 | `tests/faults_extended.rs` (1 ignored extended target; **two separate 100,000-recovery suites**: headless default and WM-enabled `--suite wm`) | Deterministic contiguous shard partition, long-lived sessions. Headless suite: seven courts (static/continuous/multi/retired-arena/backpressure/output/mixed) as before (`667438e`, `d56f290`, `cfac67b`). WM suite: seven M1.2/D42 courts (`wm_static_tiled` 20k, `wm_continuous_switch` 20k, `wm_multi_tiled` 20k, `wm_retired_arena_hidden` 10k, `wm_transaction_backpressure` 10k, `wm_output_fault_switch` 10k, `wm_mixed_adversarial` 10k) with exact solid tiled-scene oracles, intended==presented==input-routing/layout/configures, hidden-commit isolation, atomic coalesced pending transactions, retired-worker quarantine/reuse, output-fault refusal/retry, configure/ack invalid cases, stale/duplicate rejection and FD/RSS bounds; WM coverage counters in receipt/print. Full WM run PASS 100,000/100,000 across shards 0–3 of 4 (D44) | All interleavings, GPU/DRM/accelerated path, physical presentation, production-SLO latency, broad app compatibility |
 | `tests/bench.rs` (14) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); **new D47 multi-window WM/transaction court `workload9`–`workload14`** (§24) with paired monolithic-control/split-arena/split-copy runs, independent solid-scene output oracles, exact output/snapshot/worker-stat/hidden/WM-counter parity assertions; high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, coalesced/deferred backpressure timing, end-to-end latency from isolated primitives |
-| **Total `./lab/run test`** | **178 tests** = 78 unit (incl. 2 `core::lock`) + 10 `app_protocol` + 8 authority_boundary + 14 bench + 1 faults + 8 hostile + 7 input + 22 integration + 4 journal + 5 `layer_shell` + 9 `session_lock` + 12 wm; ignored: 2 `app_terminal`, 1 `faults_extended`, 2 `layer_court`, 3 `lock_court`, 2 `wm_court` (10 ignored total; foot/panel/lock courts and extended court are invoked separately). With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
+| **Total `./lab/run test`** | **189 tests** = 78 unit (incl. 2 `core::lock` and `core::journal` input-source events) + 10 `app_protocol` + 10 authority_boundary + 14 bench + 1 faults + 8 hostile + 7 input + 5 `input_source` + 22 integration + 4 journal + 5 `layer_shell` + 13 `session_lock` + 12 wm; ignored: 2 `app_terminal`, 1 `faults_extended`, 2 `layer_court`, 4 `lock_court`, 2 `wm_court` (11 ignored total; foot/panel/lock courts and extended court are invoked separately). With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
 
@@ -2766,10 +2779,12 @@ full 100k campaign).
   credential handling** (real authentication lives in the trusted locker
   process; the lab fixture uses a documented test-only local credential
   file), no physical input (evdev/libinput/udev), no seatd/logind/libseat/VT
-  switching, **no guest-local seat management or virtual-device input yet**
-  (explicitly remaining M1.4 work), no GPU/DRM/physical scanout, no
-  multi-output/hotplug and no Omarchy lock-plugin/Quickshell compatibility
-  claim. Only the bounded headless lab software SHM worker is used.
+  switching, no production seat manager (the separate §26 guest-local
+  seat/virtual-device input is a **guest-only uinput/evdev seat fixture**,
+  not a production seat manager or host/physical device), no GPU/DRM/
+  physical scanout, no multi-output/hotplug and no Omarchy lock-plugin/
+  Quickshell compatibility claim. Only the bounded headless lab software SHM
+  worker is used.
 - **Advertised protocol/globals and bounds:** the authority creates only
   `ext_session_lock_manager_v1` v1 (`lock`, `destroy`). Clients bind
   `ext_session_lock_v1` v1 (`get_lock_surface`, `unlock_and_destroy`,
@@ -3085,8 +3100,134 @@ full 100k campaign).
 handling in the authority—real authentication is delegated to the trusted
 locker process (the lab fixture's runtime credential file is a test-only
 mechanism, not production authentication); no physical keyboard/pointer/seat
-device ownership; no seatd/logind/libseat/VT switching or login session; no
-guest-local seat management or virtual-device input (remaining M1.4 work); no
-session-termination command beyond external authority process termination;
+device ownership; no seatd/logind/libseat/VT switching or login session; the
+§26 guest-local seat broker and virtual-device input are a **guest-only seat
+fixture**, not a production seat manager, and no host/physical device is used;
+no session-termination command beyond external authority process termination;
 no multi-output lock evidence (one fixed output); no GPU/DRM/physical scanout;
 no nested/physical session evidence.
+
+## 26. Guest-local seat broker and virtual-device kernel input court (`seat-court`)
+
+- **Scope and non-claims:** a non-default, **guest-only** feature
+  (`seat-court = ["drm-session-court", "lock-fixture"]`, no new crates,
+  `Cargo.lock` unchanged) with modules `src/backend/seat_broker.rs`,
+  `seat_client.rs` and `seat_court.rs` gated behind that feature. It runs
+  only inside the existing disposable QEMU TCG guest (512 MiB/2 vCPU,
+  `-accel tcg`, `/dev/kvm` absent, `-net none`, read-only 9p staging, serial
+  cap 4 MiB, guest timeout 300 s, container timeout 480 s). It is a
+  **guest-local seat fixture** owning virtual input devices and delivering
+  normalized events to the authority; it is explicitly **not** `seatd`,
+  `logind`, `libseat`, VT switching, DRM-master/device mediation or a
+  production seat manager. DRM ownership in the guest remains with the
+  existing replaceable DRM worker/keeper (§19/§22); no DRM ownership moves
+  into the authority. All results are guest-local virtual-device evidence;
+  no physical input/device, host device, network or GPU/R2/R3 claim is made.
+- **Virtual device method (uinput):** the pinned guest kernel has
+  `CONFIG_INPUT=y`, `CONFIG_INPUT_EVDEV=y` and `CONFIG_INPUT_UINPUT=m`
+  (kernel `7.3.9-arch1-1`); the guest module closure now includes
+  `drivers/input/misc/uinput.ko` from the pinned `linux` package
+  (`guest.lock` rebuilt; no package/snapshot change). Init creates
+  `/dev/input` after mounting devtmpfs and reports
+  `node_uinput=present`. The guest broker opens `/dev/uinput`, configures a
+  virtual keyboard (`pikes-vkbd`, EV_KEY subset including modifiers) and a
+  virtual pointer (`pikes-vmouse`, EV_REL X/Y/WHEEL/HWHEEL + BTN_* buttons),
+  creates both devices, finds the kernel-created `/dev/input/event*` nodes by
+  `EVIOCGNAME`, and reads real kernel evdev events. Stimulus commands on the
+  broker stdin (`key CODE pressed|released`, `btn CODE ...`, `rel DX DY`,
+  `wheel N`, `hwheel N`, `stats`, `quit`) only write real `input_event`
+  records to the uinput device; the authority sees only events read back
+  from kernel evdev through the broker. Normalization: keyboard `EV_KEY`
+  codes are forwarded as Linux input keycodes; broker tracks
+  Shift/Control/Alt/Caps from modifier keycodes and emits `modifiers` masks
+  (Shift=1, Lock=2, Control=4, Mod1=8); `EV_REL` is accumulated and clamped
+  to the guest headless output `[0,319]×[0,239]` and emitted as absolute
+  `pointer-move`; `REL_WHEEL`/`REL_HWHEEL` map to vertical/horizontal axis
+  `value = raw * 15.0`; mouse `EV_KEY` buttons forward raw Linux button
+  codes. `virtio-input`/QMP was not needed and is not used.
+- **Broker/seat semantics:** the broker process is the guest-local seat
+  owner/broker: it alone opens `/dev/uinput` and `/dev/input/event*`, bounds
+  device/event records and prints/writes bounded counters
+  (`uinput_commands`, `uinput_events`, `evdev_events`, `forwarded`, per-kind
+  counts, `errors`). It is replaceable: SIGKILL closes its uinput fds and the
+  kernel destroys those virtual devices; a restarted broker creates fresh
+  devices/event nodes, connects a new same-uid input source and input resumes
+  without a client reconnect or lock change. Authority-side broker loss
+  clears held physical keys/buttons/modifiers and emits legal releases/
+  modifiers-0 to current focus (D34) without touching lock state; locked
+  sessions stay locked and input continues to lock-only focus after restart.
+  Device open/close/restart/reconnect is bounded; no privileged host/DRM
+  device access is mediated because none exists in the guest fixture.
+- **Authority input-source IPC (`input.sock`, `--input-source`):** neutral
+  same-uid Unix stream in the 0700 runtime dir (mode 0600), one active source
+  at a time; a valid new same-uid connection atomically replaces the old one
+  after releasing its held state. Lines are ASCII, ≤ `MAX_INPUT_LINE_BYTES =
+  256` bytes, ≤6 whitespace tokens; first line must be
+  `hello caps=<keyboard,pointer subset> name=<1..=31 [A-Za-z0-9_.-]>`
+  (capabilities required, duplicate/unknown caps rejected). Subsequent typed
+  events: `key <u32> pressed|released`, `modifiers <u32> <u32> <u32> <u32>`,
+  `pointer-move <i32> <i32>`, `pointer-button <u32> pressed|released`,
+  `pointer-axis <axis_u32> <f64>`. Events require the matching announced
+  capability; all values reuse the bounded `InputState` limits (keycode ≤
+  `0x3ff`, button ≤ `0xffff`, coords in `[-4096,4096]`, finite axis `|v| ≤
+  4096`, ≤32 keys/≤16 buttons). Malformed, unknown, out-of-range, oversized
+  or capability-unauthorized lines close the source fail-closed, increment
+  `input_source_rejected`, clear held physical state and never deliver a
+  partial event. Nonblocking service: max 2 accepts/4 read calls/2048 bytes/
+  32 lines per event-loop iteration; incomplete lines are buffered within the
+  256-byte bound; a source without `hello` within 2 s is dropped. Disconnect/
+  EOF/replacement never blocks presentation/protocol/input dispatch; journal
+  records closed `input_source` events (`Attached`/`Detached`/`Rejected`/
+  `Delivered` + outcome, no keycodes/buttons/coordinates/names) and status
+  exposes the `input_source_*` keys (§6). Normalized events travel through the
+  same authority focus/serial/WM/lock routing as other seat input; the
+  test-only `ctl.sock` synthetic hooks remain separate and are not used as
+  the guest production input path.
+- **Guest court scenarios (`./lab/run seat-court`, `mode=seat-court`):**
+  three phases in one disposable guest with deterministic SHM client
+  fixtures (`pikes seat-client`, which continuously pumps Wayland and writes
+  per-event keyboard/modifier/pointer proof files with serials; real
+  unmodified `foot` is not staged in the guest and this is an explicit
+  honest limit—`foot`/`waybar` remain covered by the host app/WM/layer/lock
+  courts). (1) **Unmanaged overlapping stacking + real input + recovery:**
+  authority `--presenter software --input-source`, two 160×120 clients at
+  origin (B topmost), broker virtual keyboard/pointer stimulus produces
+  Shift/modifiers, key press/release, pointer enter/motion/button/axis,
+  leave/re-enter; proof files show focus only on topmost B, nonzero
+  increasing serials, exact keymap events; headless output matches an
+  independent exact 320×240 pixel oracle for topmost B; `count` seeded worker
+  SIGKILL cycles with a held key verify exact restored pixels, unchanged
+  client connection identities, released/continued input on the same
+  connections and exact post-recovery frames; broker SIGKILL with a held key
+  clears held state (release emitted/keys_down=0), restarted broker creates
+  fresh uinput devices and forwards real evdev again with connections
+  unchanged. (2) **WM tiling pointer/stacking:** authority `--wm` with two
+  clients tiled by `wm_layout`; broker pointer hits the correct tile
+  (surface-local coords/leave-enter), button reaches only the hit tile and
+  keyboard reaches only WM focus; serials increasing. (3) **Lock isolation,
+  recovery, broker restart and loss:** trusted `pikes lock-client` on the
+  private `<socket>-lock` channel engages the fail-closed lock; virtual
+  keyboard/modifiers/pointer/button/axis reach only the lock client/proof,
+  ordinary client proof is unchanged, output matches exact lock pixels;
+  broker kill/restart and worker SIGKILL while locked keep `lock_phase=locked`,
+  `locked=1`, exact lock pixels, unchanged connections and lock-only input;
+  unlock restores ordinary content/focus/input; a second lock then lock-client
+  SIGKILL enters `Lost`, retains exact lock content across virtual input and a
+  further worker kill, and ordinary client proofs never receive input. Bounds
+  checked: authority FD growth ≤48, RSS growth ≤128 MiB, broker/client FDs
+  ≤64; clean teardown.
+- **Default-suite tests (no guest):** `tests/input_source.rs` (5 tests) uses
+  a fake broker over the real socket: capability announcement/translation
+  (key/modifiers/pointer/button/axis, serials), same-uid/0600/0700 checks,
+  replacement, malformed/oversized/unauthorized rejection, partial-line/stall
+  responsiveness, broker disconnect releasing held state and preventing
+  phantom keys on a later focus, lock isolation + broker loss/restart +
+  worker kill staying locked, and worker-stalled/replacement input delivery;
+  `tests/authority_boundary.rs` now has **10** tests including a seat-court
+  feature/module gating guard and forbids `evdev`/`uinput`/`libinput`/`udev`/
+  `seatd`/`logind` tokens in production core/session/ipc/output/ctl.
+  Remaining honest gaps: deterministic guest client (not real foot inside
+  the guest); single headless output; no physical devices/hotplug, no
+  production seat manager/seatd/logind/libseat/VT/DRM-master mediation, no
+  key-repeat timers/full XKB layout, no GPU/physical scanout or nested
+  session.

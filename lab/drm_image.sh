@@ -106,7 +106,8 @@ for sym in \
     CONFIG_NET_9P=m CONFIG_NET_9P_VIRTIO=m CONFIG_9P_FS=m \
     CONFIG_DEVTMPFS=y CONFIG_DEVTMPFS_MOUNT=y CONFIG_BLK_DEV_INITRD=y \
     CONFIG_RD_ZSTD=y CONFIG_IKCONFIG=y CONFIG_IKCONFIG_PROC=y \
-    CONFIG_SERIAL_8250=y CONFIG_SERIAL_8250_CONSOLE=y
+    CONFIG_SERIAL_8250=y CONFIG_SERIAL_8250_CONSOLE=y \
+    CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_INPUT_UINPUT=m
 do
     grep -qx "$sym" "$OUT/kernel-config.txt" || die "guest kernel config missing required symbol: $sym"
 done
@@ -136,6 +137,7 @@ fs/9p/9p.ko.zst
 net/9p/9pnet.ko.zst
 net/9p/9pnet_virtio.ko.zst
 fs/netfs/netfs.ko.zst
+drivers/input/misc/uinput.ko.zst
 "
 for path in $mod_paths; do
     src="usr/lib/modules/$rel/kernel/$path"
@@ -170,6 +172,7 @@ export PATH=/bin
 /bin/busybox mount -t devtmpfs none /dev 2>/dev/null || true
 /bin/busybox mount -t devpts none /dev/pts 2>/dev/null || true
 /bin/busybox mount -t tmpfs none /tmp 2>/dev/null || true
+/bin/busybox mkdir -p /dev/input 2>/dev/null || true
 echo "PIKES-DRM: init=start kernel=$(/bin/busybox uname -r) uid=$(id -u 2>/dev/null || echo 0)"
 if [ -r /proc/config.gz ]; then
     /bin/busybox zcat /proc/config.gz > /tmp/kernel-config 2>/dev/null
@@ -196,6 +199,7 @@ for n in /dev/dri/*; do
     [ -e "$n" ] && echo "PIKES-DRM: dev_dri=${n##*/}"
 done
 [ -e /dev/udmabuf ] && echo "PIKES-DRM: node_udmabuf=present" || echo "PIKES-DRM: node_udmabuf=absent"
+[ -e /dev/uinput ] && echo "PIKES-DRM: node_uinput=present" || echo "PIKES-DRM: node_uinput=absent"
 if [ -d /dev/dma_heap ]; then
     for h in /dev/dma_heap/*; do
         [ -e "$h" ] && echo "PIKES-DRM: node_dma_heap=${h##*/}"

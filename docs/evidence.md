@@ -4201,3 +4201,174 @@ storage are now implemented).
 - **Budgets guard / footprint summary:** zero blocking worker waits in production authority (static guard PASS), zero renderer/GPU dependencies in deterministic core/session (boundary 9/9 PASS), bounded queues/allocations (existing bounds + quarantine 8, trusted lockers 8, takeover challenge/auth 4 each, TTL 5 s), zero LLM/model runtime dependency (no diagnostic/model process linked), no idle wakeup regression (poll timer only while quarantined unreaped; no bench claim). Documentation/limits updated in `docs/contracts.md` §25, `docs/decisions.md` D49, `docs/compatibility.md`, `README.md`.
 - **Known gaps / unverified / honest non-claims:** no PAM implementation, password or credential handling in the authority; the lab fixture's runtime credential file is a test-only local auth mechanism, not production authentication; real user authentication (PAM/etc.) must be provided by the configured trusted locker; no physical input/evdev/libinput/udev, no seatd/logind/libseat/VT switching, **no guest-local seat management or virtual-device input yet** (remaining M1.4 work), no login/session integration, no session-termination command beyond external authority process termination; one fixed headless software output (no multi-output/new-output lock evidence); no GPU/DRM/KMS/physical scanout or nested/physical session; `/proc` must be available for `/proc/<pid>/exe` identity resolution (failure is fail-closed); a real kernel D-state child was not created—unreapable behavior is deterministically simulated by the hold hook while real SIGKILL responsiveness was measured with paused/blocked workers; the trusted-locker policy is not a same-uid compromise sandbox. **Full 100,000-recovery campaign is NOT RUN:** recovery supervision/retirement changed, so the bounded 1000/1000 headless shard (`faults-extended-1798253184`), the bounded 1000/1000 WM shard (`faults-extended-1798253390`), the 101×2 `faults` court and the default 183-test suite exercise the changed paths; a full campaign remains the gate for a recovery milestone claim. Heavyweight guest/DRM suites (`drm-court`, `drm-smithay-seam`, `drm-wb-crash`) were not rerun (immutable guest pins and their code unchanged; only short synthetic `drm-session-court --count 2` ran).
 - **What this record proves:** within the bounded headless software lab, the authority no longer blocks on worker termination/reaping and never reuses a quarantined retired epoch's resources; lock requests are denied by default unless issued by a configured trusted locker over the private trusted channel; untrusted clients cannot lock, unlock, or force states; a `Lost` lock remains locked-secure and only a new trusted locker completing the documented one-shot authenticated handshake can take over and restore exact ordinary scene/input; all existing lock/recovery courts remain green.
+
+## Record: working tree on `7028f38` (M1.4 outstanding: guest-local seat broker and virtual-device kernel input court with lock/recovery isolation)
+
+- **Scope and change:** add the non-default guest-only `seat-court` feature
+  (`seat-court = ["drm-session-court", "lock-fixture"]`, no new crates,
+  `Cargo.lock` unchanged) with `src/backend/seat_broker.rs` (guest-local seat
+  fixture: `/dev/uinput` virtual keyboard `pikes-vkbd` + pointer
+  `pikes-vmouse`, real `/dev/input/event*` evdev read/normalization, bounded
+  status/ready files and stdin stimulus commands), `src/backend/seat_client.rs`
+  (deterministic SHM client fixture with keyboard/modifier/pointer proof files
+  and serially increasing events), and `src/backend/seat_court.rs` (three-phase
+  guest coordinator); neutral authority input-source IPC in
+  `src/session/mod.rs` (`--input-source`, private 0600 `input.sock`, same-uid
+  `SO_PEERCRED`, capability announcement, bounded line/read/event budgets,
+  held-state release on source loss, lock isolation, closed journal events,
+  status counters); `src/core/journal.rs` `InputSource` closed event kind;
+  `src/backend/drm_session_worker.rs` bounded `SET_MASTER` `EBUSY` retry for the
+  guest dead-epoch master-release race; default suite `tests/input_source.rs`
+  (5 tests) and `tests/authority_boundary.rs` (10 tests incl. seat-court gating
+  and forbidden `evdev`/`uinput`/`libinput`/`udev`/`seatd`/`logind` tokens in
+  production core/session/ipc/output/ctl); guest initramfs module closure adds
+  `drivers/input/misc/uinput.ko` (same pinned `linux 7.3.9.arch1-1` and
+  `busybox 1.36.1-4` packages/snapshot); lab `./lab/run seat-court` command
+  (`lab/seat_court.sh`, `PIKES_SEAT_COURT_TIMEOUT=480`). Docs updated:
+  `contracts.md` §6/§25/§26, `decisions.md` D50, `m2-hardware-plan.md`,
+  `upstreams.md`, `compatibility.md`, `README.md`. No production core DRM/
+  evdev/libinput/udev/seatd/logind tokens; broker modules only under
+  `src/backend` behind the non-default feature.
+- **Guest image/module change and pins (`lab/guest.lock`):** `./lab/run drm-image
+  --force` PASS (`drm-image-1798254398`, 9 s, bounded network phase, builder
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-layer` id `sha256:dced8cf0...`):
+  `linux=7.3.9.arch1-1`, `release=7.3.9-arch1-1`, `busybox=1.36.1-4`, config
+  sha256 `7d891bc5b91b213759354f3feaec39d3c0229a730eca6d64f8ece1d448a45d25`,
+  kernel image sha256 `39a4c5b07638dd350a45afdf6745d7fda740d0f9b5ef0e264f116152de82698c`,
+  **new initramfs sha256
+  `4f880eb15e5808ac861f9f449f8c9a4c9297d687215162527ff7377ac0970e`**
+  (1,070,550 B; previously `db854a56...`/1,061,725 B), `packages_sha256
+  e4ed04728b3fea0869d2c8b3bfc28147d928ff4f29118d4e89e5f7ef453d4816`, builder
+  script sha `c9fb068ec2ba7d0a5180ee649c9723aa98af3591239d5f7698bac6ac6fd9c3de`.
+  Kernel config confirmed `CONFIG_INPUT=y`, `CONFIG_INPUT_EVDEV=y`,
+  `CONFIG_INPUT_UINPUT=m`; module closure now 10 `.ko` including
+  `drivers/input/misc/uinput.ko`; init creates `/dev/input`; guest serial
+  reports `module_load=OK path=.../uinput.ko`, `node_uinput=present`.
+  `virtio-input`/QMP not used.
+- **Real kernel-input proof (guest `seat-court-1798255173`, seed `20261225`, count 2, max_seconds 200, feature `seat-court`, QEMU TCG 512 MiB/2 vCPU, `-net none`, guest wall 6 s + build 4 s, serial 6,035 B, binary sha `fc4751fd9ff1e612edb88833209ebbfd46547903abc6011c43c60d7f4c75c69f`):**
+  mode=`guest-seat-uinput-evdev`, `virtual_device_only=yes`, `no_host_input=yes`,
+  no physical GPU/R2/R3. Broker counters prove the kernel path:
+  phase1 `uinput_commands=21 uinput_events=46 evdev_events=46 forwarded=23
+  keys=13 modifiers=2 pointer_moves=4 buttons=2 axes=2 errors=0` (evdev read
+  count equals kernel input events written); restarted broker
+  `uinput_events=4 evdev_events=4 forwarded=2`; phase2
+  `uinput_events=13 evdev_events=13 forwarded=6` (keys 2, pointer moves 2,
+  buttons 2); phase3 broker1 `uinput_events=27 evdev_events=27 forwarded=15`,
+  broker2 `uinput_events=30 evdev_events=30 forwarded=14`. `pikes seat-client`
+  proof files showed `keymap`, `seat-capabilities bits=3`, keyboard enter/leave,
+  key press/release, `modifiers depressed=1/0`, pointer enter/motion/button/
+  axis/frame with nonzero strictly increasing serials; broker stdout/ready
+  lines report `devices=keyboard,mouse uinput=yes evdev=yes
+  caps=keyboard,pointer authority=connected`.
+- **Court scenarios/results (single disposable guest per run):**
+  - **Phase 1 unmanaged overlapping stacking + real input + recovery:** two
+    160×120 clients, B topmost; exact 320×240 output matched topmost B pattern;
+    keyboard/modifiers/pointer/button/axis hit only B (A proof no key/pointer);
+    pointer left outside and re-entered with pointer enter count ≥2; 2 seeded
+    worker SIGKILL cycles with a held key restored exact pixels, kept
+    `accepted_connections=2` and `active_connection_ids=1,2`, released the held
+    key, delivered new input and committed exact new frames on the same
+    connections; broker SIGKILL with a held key cleared `keys_down=0` and
+    emitted release, restarted broker ran on new uinput/evdev nodes with
+    clients unchanged; authority `fd_start=12 fd_max=19`, `rss_start_kib=4320
+    rss_max_kib=5968`, `broker_fds=8 client_fds=6 input_events=25 rejected=0`.
+  - **Phase 2 WM tiling pointer/stacking:** two tiled windows (`a_xy=0,0`,
+    `b_xy=160,0`); broker pointer hit each tile with local `(40,40)` enter and
+    leave from the other; button only reached hit tile; keyboard only reached
+    WM focus; proofs serial-valid; `fd_start=12 fd_max=12`, `rss=5580 KiB`,
+    `broker_fds=8`.
+  - **Phase 3 lock isolation/recovery/loss:** trusted `pikes lock-client` on
+    private `<socket>-lock` channel (`/mnt/runtime/pikes`, canonical same)
+    locked; virtual input reached only lock proof (keys/modifiers/pointer/
+    button/axis), ordinary proof key/pointer/button/motion counts unchanged,
+    exact lock #123456 pixels; broker SIGKILL/restart while locked kept
+    `lock_phase=locked locked=1`, emitted held release, exact lock pixels,
+    restarted source delivered lock-only input; worker SIGKILL while locked
+    with input active restored exact lock pixels, kept `locked=1`,
+    `input_source_connected=1`, unchanged connections and lock-only input;
+    clean unlock restored exact ordinary frame 5/focus/input; second lock
+    (#654321) then lock-client SIGKILL entered `lost` (`locked=1`), retained
+    exact lock pixels across virtual input and another worker SIGKILL, and
+    ordinary proof counts stayed unchanged (no ordinary input);
+    `fd_start=12 fd_max=20`, `rss_start_kib=5628 rss_max_kib=6920`,
+    `broker_fds=8 client_fds=6`; all phases `teardown=ok` and
+    `PIKES-SEAT-COURT: result=PASS`.
+- **TCG timing (labelled guest QEMU TCG, not native/physical):** seat court
+  `PIKES-SEAT-COURT summary ... duration_ms=2158`; QEMU guest wall 6 s; build
+  4 s. Existing guest court re-verification after initramfs change (all
+  labelled synthetic/virtual-kernel, NOT physical):
+  - `./lab/run drm-court --count 8 --max-seconds 45` PASS
+    (`drm-court-1798254815`, guest wall 12 s): probe `ok=96 unsupported=9
+    failed=0`; court `ok=62 unsupported=4 failed=0 seed=20261225 count=8
+    wall_ms=7787` (short count 8; full 32 NOT RUN).
+  - `./lab/run drm-smithay-seam` PASS (`drm-smithay-seam-1798254966`, guest
+    wall 10 s, `ok=48 unsupported=2 failed=0 wall_ms=5452`).
+  - `./lab/run drm-session-court --count 2 --max-seconds 60` PASS
+    (`drm-session-court-1798255090`, guest wall 6 s, seed 20261225, 2
+    recoveries/5 verified frames, exact 640×480 oracle, TCG
+    `kill_to_restored_ms min=175 avg=181 max=187`, `b_commit_to_verified_ms
+    min=87 avg=88 max=89`, `cycle_ms 377..557`).
+  - `./lab/run drm-session-court --fault-matrix --count 2 --max-seconds 120`
+    PASS (`drm-session-court-1798254941`, guest wall 17 s, 13/13 cases,
+    `fatal_epochs=11 authority_replacements=11 quarantined_no_reuse=8`,
+    TCG `total_ms=13000`, per-case 555–2567 ms, `stale_rejected=0
+    duplicates_ignored=0`, oracle exact).
+  - `./lab/run drm-session-court --keeper-pending --count 3 --max-seconds 60`
+    PASS (`drm-session-court-1798255171`, guest wall 6 s, all 3 pending
+    stages hit once, `total_hits=3 wb_pending_hits=3`, keeper alive/clean,
+    kernel `tainted_delta=0 warnings_delta=0 kernel_oops=0`, oracle exact,
+    TCG `kill_to_restored_verified_ms min=175 avg=187 max=202`).
+  - `./lab/run drm-wb-crash` PASS (`drm-wb-crash-1798254984`, 18 fixed cases,
+    host summaries report 18/18 PASS; 4 keeper-source certified-healthy cases
+    healthy, explicit writeback-disable wedge still recorded honestly; no
+    oops/WARN/taint hidden).
+- **Default suite / host courts (fresh artifacts):** `./lab/run doctor` PASS
+  (`doctor-1798255172`: 4 GiB RAM/0 swap/2 CPU/256 PIDs, no `/dev/kvm`, image
+  pin/rustc 1.100.1/QEMU 11.1.4/no python); `./lab/run test` **189 passed + 11
+  ignored** (`test-1798255188`): 78 lib, 10 app_protocol, 10
+  authority_boundary, 14 bench, 1 faults, 8 hostile, 7 input, **5 new
+  input_source**, 22 integration, 4 journal, 5 layer_shell, 13 session_lock,
+  12 wm; ignored 2 app_terminal, 1 faults_extended, 2 layer_court, 4
+  lock_court, 2 wm_court; 22 s, peak 72,503,296 B, `oom_kill=0`;
+  `./lab/run faults` PASS **101/101 copy + 101/101 arena**
+  (`faults-1798255124`); `./lab/run lock-court` **4/4 PASS**
+  (`lock-court-1798255130`, existing real foot/waybar, lock-client SIGKILL,
+  worker matrix, authenticated takeover/quarantine fence; output monitors
+  `forbidden=0`); `./lab/run app-court` **2/2** (`app-court-1798255141`),
+  `./lab/run wm-court` **2/2** (`wm-court-1798255146`), `./lab/run layer-court`
+  **2/2** (`layer-court-1798255140`); `./lab/run fmt` PASS
+  (`fmt-1798255101`), `./lab/run clippy` PASS (`clippy-1798255102`), feature
+  clippy `--features seat-court` and `--features lock-fixture` all-targets
+  `-D warnings` PASS (`shell-1798255111`).
+- **Transient/failed runs and fix (honest record):** after adding `uinput.ko`
+  the guest boot timing changed and `drm-session-court` once failed
+  (`drm-session-court-1798254838`: cycle 1 submit expected epoch 3 got 4) and
+  `--fault-matrix` failed twice (`drm-session-court-1798254883` expected
+  epoch 3 got 4; `drm-session-court-1798254893` expected epoch 4 got 5) with
+  serial `worker failed: SET_MASTER on card0: errno=16(EBUSY)` after a killed
+  epoch — the dead-epoch master-release race. Added a bounded 40×5 ms `EBUSY`
+  retry on guest fixture `SET_MASTER` (no framebuffer/resource reuse, no
+  authority change); all subsequent default/fault-matrix/keeper runs PASS
+  above. One keeper run with `--count 2` (`drm-session-court-1798254863`)
+  failed because keeper mode asserts all 3 pending stages are hit and count 2
+  only covers 2 stages (harness stage coverage, not a regression); count 3
+  PASS (`drm-session-court-1798255171`).
+- **Honest remaining gaps / non-claims:** guest-local seat fixture only
+  (virtual uinput devices inside QEMU TCG; no host/physical input/device, no
+  network); not `seatd`/`logind`/`libseat`/VT switching/production seat
+  manager, no DRM-master mediation or production DRM worker promotion; guest
+  client is deterministic SHM fixture, not unmodified foot inside the guest;
+  one fixed headless software output; no physical GPU/R2/R3/nested session;
+  full 100,000-recovery extended campaign and full 32-seed `drm-court` are
+  **NOT RUN** (recovery/supervision unchanged; 101×2 faults, the 189-test
+  default suite and fresh short guest courts ran instead; bounded extended
+  shards and `bench`/`seam` were not re-run).
+- **What this record proves:** inside the disposable QEMU TCG guest, a
+  guest-local seat broker creates real kernel uinput virtual keyboard/pointer
+  devices, kernel evdev events are read and normalized by the broker and
+  delivered to the persistent authority over a bounded same-uid private
+  input-source IPC (not `ctl.sock` synthetic injection); authority focus/WM/
+  lock routing, D34 physical held semantics, exact output restoration across
+  worker SIGKILL, broker disconnect/restart, lock-only input isolation,
+  lock-client loss fail-closed behavior, and bounded FD/RSS all hold; existing
+  default/host and guest courts remain green after the guest initramfs change.

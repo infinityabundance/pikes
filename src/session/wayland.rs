@@ -84,7 +84,7 @@ const SEAT_REPEAT_DELAY: i32 = 600;
 const MAX_SEAT_OBJECTS_PER_CONNECTION: usize = 16;
 
 /// Static, self-contained US basic alphanumeric XKB keymap text. It covers the
-/// fixed evdev subset needed for real typing through a terminal: letters
+/// fixed Linux input keycode subset needed for real typing through a terminal: letters
 /// `a..z`, digits `0..9`, basic US punctuation, `Escape`, `Tab`, `Return`,
 /// `BackSpace`, `Space`, `Caps_Lock`, `Shift`/`Control`/`Alt` modifiers and
 /// their modifier map. It does NOT load any system XKB layout database and
@@ -255,7 +255,7 @@ pub(crate) struct PointerRecord {
     pub enter_serial: u32,
 }
 
-pub struct SeatData {
+pub struct SeatBinding {
     connection: ConnectionId,
 }
 
@@ -269,9 +269,9 @@ pub struct DataDeviceData;
 
 pub struct DataSourceData;
 
-impl std::fmt::Debug for SeatData {
+impl std::fmt::Debug for SeatBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SeatData(conn={})", self.connection.0)
+        write!(f, "SeatBinding(conn={})", self.connection.0)
     }
 }
 
@@ -462,7 +462,7 @@ impl GlobalDispatch<wl_seat::WlSeat, (), SessionState> for SessionState {
             .get_data::<PikesClientData>()
             .map(|data| data.connection)
             .unwrap_or(ConnectionId(0));
-        let seat = data_init.init(resource, SeatData { connection });
+        let seat = data_init.init(resource, SeatBinding { connection });
         state.seat_objects = state.seat_objects.saturating_add(1);
         state.record_journal(JournalEvent::SeatLifecycle {
             event: SeatEventKind::Bind,
@@ -475,13 +475,13 @@ impl GlobalDispatch<wl_seat::WlSeat, (), SessionState> for SessionState {
     }
 }
 
-impl Dispatch<wl_seat::WlSeat, SeatData, SessionState> for SessionState {
+impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
     fn request(
         state: &mut SessionState,
         _client: &Client,
         seat: &wl_seat::WlSeat,
         request: wl_seat::Request,
-        data: &SeatData,
+        data: &SeatBinding,
         _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, SessionState>,
     ) {
@@ -570,7 +570,7 @@ impl Dispatch<wl_seat::WlSeat, SeatData, SessionState> for SessionState {
         state: &mut SessionState,
         _client_id: smithay::reexports::wayland_server::backend::ClientId,
         _resource: &wl_seat::WlSeat,
-        _data: &SeatData,
+        _data: &SeatBinding,
     ) {
         state.seat_objects = state.seat_objects.saturating_sub(1);
         state.record_journal(JournalEvent::SeatLifecycle {

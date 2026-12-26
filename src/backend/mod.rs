@@ -44,3 +44,13 @@ pub mod drm_session_worker;
 // Guest-only deterministic VKMS writeback pending-job failure-boundary fixture.
 #[cfg(feature = "drm-session-court")]
 pub mod drm_wb_crash;
+
+// Guest-only seat broker + virtual-device input court: guest-local uinput
+// devices, real kernel evdev normalization and neutral authority input-source
+// delivery. Never linked into production authority/worker builds.
+#[cfg(feature = "seat-court")]
+pub mod seat_broker;
+#[cfg(feature = "seat-court")]
+pub mod seat_client;
+#[cfg(feature = "seat-court")]
+pub mod seat_court;

@@ -214,7 +214,21 @@ font packages, and the current `-m3-layer` image adds the M1.3 real panel
 | `kernel-config.txt` | `kernel_config_sha256 7d891bc5b91b213759354f3feaec39d3c0229a730eca6d64f8ece1d448a45d25`; `CONFIG_DRM_VKMS=m`, `CONFIG_DRM_VIRTIO_GPU=m`, `CONFIG_UDMABUF=y`, `CONFIG_DMABUF_HEAPS(_SYSTEM)=y`, `CONFIG_NET_9P(_VIRTIO)=m` |
 | `packages.txt` | `packages_sha256 e4ed04728b3fea0869d2c8b3bfc28147d928ff4f29118d4e89e5f7ef453d4816` |
 | `builder_script_sha256` | `d164a6005c644e6cc30e1ac5c0410e6c9d0aba9063cc6b7327b7b029196a3433` |
-| `guest_modules` | 9 `.ko`: `vkms`, `virtio_dma_buf`, `virtio-gpu`, `netfs`, `9pnet`, `9p`, `9pnet_virtio`, `ttm`, `drm_ttm_helper` |
+| `guest_modules` | 10 `.ko` (updated 2026-12-26 for D50): `vkms`, `virtio_dma_buf`, `virtio-gpu`, `netfs`, `9pnet`, `9p`, `9pnet_virtio`, `uinput`, `ttm`, `drm_ttm_helper` |
+
+  **Guest artifact refresh (2026-12-26, D50):** same pinned packages/snapshot
+  (`linux 7.3.9.arch1-1`, `busybox 1.36.1-4`, `arch_snapshot 2026/12/20`),
+  rebuilt by `./lab/run drm-image --force` (`drm-image-1798254398`) with the
+  builder image `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-layer` (id
+  `sha256:dced8cf0...`), builder script sha
+  `c9fb068ec2ba7d0a5180ee649c9723aa98af3591239d5f7698bac6ac6fd9c3de`: module
+  closure adds `drivers/input/misc/uinput.ko` (kernel config already had
+  `CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_INPUT_UINPUT=m`); new
+  `initramfs_sha256`
+  `4f880eb15e5808ac861f9f449f8c9a4c9297d687215162527ff7377ac0970e` (1,070,550
+  B, replaces `db854a56...`/1,061,725 B); `vmlinuz` and `kernel-config.txt`
+  pins unchanged; init creates `/dev/input` and reports
+  `node_uinput=present`. `virtio-input` was not needed/added.
 
   `./lab/run drm-court` re-verifies authoring pins/hashes and config symbols,
   stages the current `--features drm-court` binary + `ldd` closure (`libc`,

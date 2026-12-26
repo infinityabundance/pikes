@@ -43,6 +43,13 @@ fn assert_no_forbidden_tokens(path: &Path) {
         "gbm",
         "drm::",
         "gbm::",
+        "evdev",
+        "uinput",
+        "libinput",
+        "libudev",
+        "udev",
+        "seatd",
+        "logind",
     ];
     for token in forbidden {
         assert!(
@@ -402,6 +409,51 @@ fn drm_session_court_modules_are_cfg_gated_and_only_under_backend() {
             "drm_session_keeper",
             "drm_wb_crash",
         ] {
+            assert!(
+                !source.contains(module),
+                "{} must not reference {module}",
+                rel.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn seat_court_modules_are_cfg_gated_and_only_under_backend() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend_mod =
+        fs::read_to_string(manifest.join("src/backend/mod.rs")).expect("read src/backend/mod.rs");
+    for module in ["seat_broker", "seat_client", "seat_court"] {
+        assert!(
+            backend_mod.contains(&format!(
+                "#[cfg(feature = \"seat-court\")]\npub mod {module};"
+            )),
+            "{module} must be gated behind the seat-court feature"
+        );
+        assert!(
+            manifest.join(format!("src/backend/{module}.rs")).is_file(),
+            "{module} must live under src/backend"
+        );
+    }
+    let cargo = fs::read_to_string(manifest.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo.contains("seat-court = [\"drm-session-court\", \"lock-fixture\"]"),
+        "seat-court must stay non-default and depend only on existing guest/lock features"
+    );
+    let mut all_sources = Vec::new();
+    collect_rust_files(&manifest.join("src"), &mut all_sources);
+    for file in all_sources {
+        let rel = file.strip_prefix(&manifest).unwrap_or(&file);
+        if rel == Path::new("src/backend/mod.rs")
+            || rel == Path::new("src/backend/seat_broker.rs")
+            || rel == Path::new("src/backend/seat_client.rs")
+            || rel == Path::new("src/backend/seat_court.rs")
+            || rel == Path::new("src/main.rs")
+        {
+            continue;
+        }
+        let source = fs::read_to_string(&file).expect("read source");
+        for module in ["seat_broker", "seat_client", "seat_court"] {
             assert!(
                 !source.contains(module),
                 "{} must not reference {module}",

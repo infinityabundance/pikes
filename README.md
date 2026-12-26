@@ -12,8 +12,9 @@ reconnect when the worker fails and is replaced.
 **Current milestone: M0 vertical slice plus M1 headless synthetic seat/input,
 M1.1 real terminal app court, M1.2 minimal opt-in keyboard WM court, M1.3
 minimal real layer-shell panel/theme court, M1.4 fail-closed secure session
-locking court, M2 Steps 0/(a), a bounded M2(c) guest seam experiment, and M2
-pre-work.**
+locking court, a guest-only seat broker/virtual-device kernel input court
+(uinput/evdev inside the disposable QEMU guest, D50/§26), M2 Steps 0/(a), a
+bounded M2(c) guest seam experiment, and M2 pre-work.**
 M2 Step 0 added the pinned accelerated lab image and a non-default,
 compile-only Smithay seam probe (`c8b68d2`). M2 step (a) (`333e6d4`) adds a
 non-default, feature-gated **software-GL worker contract experiment**
@@ -154,14 +155,18 @@ state). Default `tests/session_lock.rs` (13 tests, no real apps) and
 PTY/panel/input proofs, real `pikes lock-client` process SIGKILL + output
 monitor, worker kills/stale/duplicate/unlock-transition/saturation matrix,
 authenticated takeover + quarantine fence) establish this in the bounded
-headless software lab. This is a **bounded fail-closed lock subset only**: no
+headless software lab. The separate guest-only seat fixture (`./lab/run
+seat-court`, D50/§26) runs virtual uinput keyboard/pointer devices through the
+real guest kernel evdev path into the neutral authority input-source IPC; it
+is a **guest-only seat fixture, not a production seat manager** and uses no
+host/physical device. This is a **bounded fail-closed lock subset only**: no
 PAM implementation or credential handling in the authority (delegated to the
 trusted locker; the fixture credential file is test-only), no physical input,
-seatd/logind/libseat/VT switching, guest-local seat/virtual-device input
-(remaining M1.4 work), multi-output evidence or GPU/DRM/physical presentation. There is still no hardware GPU/DRM/EGL
-presentation, physical seat/input, session-lock beyond the M1.4 subset,
-Xwayland, Omarchy shell integration or diagnostic/model process. The
-Omarchy integration matrix in
+no production seatd/logind/libseat/VT switching or seat manager, no
+multi-output evidence or GPU/DRM/physical presentation. There is still no
+hardware GPU/DRM/EGL presentation, physical seat/input, session-lock beyond
+the M1.4 subset, Xwayland, Omarchy shell integration or diagnostic/model
+process. The Omarchy integration matrix in
 `docs/compatibility.md` is almost entirely `NOT IMPLEMENTED`; gate G4 is open.
 This is not a daily-driver compositor yet.
 
@@ -223,9 +228,10 @@ This is not a daily-driver compositor yet.
   includes 10 focused `app_protocol` tests without foot (data-device manager
   v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard, raw
   xdg-shell configure/ack state-machine tests, and D45 unmap/remap identity
-  with fresh remap configure/ack and consumed-watermark checks), **183 passed + 11
+  with fresh remap configure/ack and consumed-watermark checks), **189 passed + 11
   ignored** in total (including M1.3 `layer_shell` tests, M1.4 `session_lock`
-  tests and D47 multi-window WM benchmark tests); `app-court` 2/2, FD 12/12,
+  tests, the 5 `input_source` tests, 10 `authority_boundary` tests and D47
+  multi-window WM benchmark tests); `app-court` 2/2, FD 12/12,
   RSS delta ≤4 KiB. One terminal only — no broad app compatibility, no
   clipboard transfer, no popups/subsurface composition/CSD, no GPU/seat (and
   only the bounded M1.4 lock subset).
@@ -257,10 +263,12 @@ This is not a daily-driver compositor yet.
   `./lab/run test` includes 12 focused `wm` tests (including the D44
   consumed-key pending-candidate regression and D45 unmap/remap-under-
   saturation/recovery plus reuse/damage counters) and 10 `app_protocol` tests
-  (183 passed + 11 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
-  `layer_court` tests; M1.4 adds 13 `session_lock` tests and 4 ignored
-  `lock_court` tests; D49 adds non-blocking quarantine and trusted-locker/
-  takeover coverage; D47 adds 6 multi-window WM bench tests, 14 bench total); the extended court's new 100,000-recovery
+  (189 passed + 11 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
+  `layer_court` tests; M1.4 adds 13 `session_lock` tests, 5 `input_source`
+  tests and 4 ignored `lock_court` tests; D49 adds non-blocking quarantine and
+  trusted-locker/takeover coverage; D50/§26 adds guest-only seat broker/
+  virtual-device kernel input and input-source IPC coverage; D47 adds 6
+  multi-window WM bench tests, 14 bench total); the extended court's new 100,000-recovery
   WM suite (`./lab/run faults-extended --suite wm`, D44) passes
   100,000/100,000 across seven WM courts/four shards (32 sessions, 625.99 s
   test wall, 0 failed invariants; `docs/evidence.md`). D45 (IPC v4) keeps
@@ -338,8 +346,27 @@ This is not a daily-driver compositor yet.
   with inner `lock-court-*.txt` summaries). Honest limits: no PAM/password
   handling in the authority (delegated to the trusted locker; fixture credential
   file is test-only), no physical input or seatd/logind/libseat/VT switching,
-  no guest-local seat/virtual-device input yet, one headless software output
+  no production seat manager (the separate §26 guest-only uinput/evdev seat
+  fixture is not a production seat manager), one headless software output
   only, no GPU/DRM/physical claim.
+- **M1.4 guest-local seat broker and virtual-device kernel input**
+  (`./lab/run seat-court`, `src/backend/seat_{broker,client,court}.rs`,
+  `tests/input_source.rs`, D50, `docs/contracts.md` §26): a **guest-only**,
+  non-default `seat-court` feature fixture inside the disposable QEMU TCG
+  guest (no host input/devices/network). A replaceable guest-local seat broker
+  creates real virtual keyboard/pointer devices via `/dev/uinput`, opens the
+  kernel-created `/dev/input/event*` evdev nodes, normalizes and delivers
+  bounded typed events over a private same-uid `input.sock` to the thin
+  authority, which owns focus/serials/held state/WM/lock routing and remains
+  neutral (no evdev/libinput/udev/DRM tokens in production core/session). The
+  guest court proves real kernel-input delivery to a deterministic SHM
+  client, stacking/tile routing, fail-closed lock interaction (input reaches
+  only the trusted lock client; ordinary proofs unchanged; lock-client SIGKILL
+  stays `Lost`), worker-kill recovery with held key/broker restart without
+  client reconnect or unlock, broker disconnect/stall isolation, and bounded
+  FD/RSS. It is explicitly **not** seatd/logind/libseat/VT switching/DRM-master
+  mediation or a production seat manager; the guest client is a deterministic
+  SHM fixture, not real foot inside the guest.
 - Bounded structured diagnostic journal (`src/core/journal.rs`, contract
   `docs/contracts.md` §18, decision D33): a closed typed event enum records
   redacted recovery/fault/supervision lifecycle metadata (client connect/
@@ -538,8 +565,8 @@ This is not a daily-driver compositor yet.
   **non-default feature `drm-court`**, behind `libc 0.2.192`):
   `./lab/run drm-image` is the explicit bounded network phase that caches pinned
   guest artifacts (`linux 7.3.9.arch1-1`, static `busybox 1.36.1-4`,
-  deterministic initramfs, kernel config, 9-module closure; pins and hashes in
-  `lab/guest.lock`); `./lab/run drm-court` runs offline with **no `/dev/kvm`, no
+  deterministic initramfs, kernel config, 10-module closure incl. `uinput.ko`;
+  pins and hashes in `lab/guest.lock`); `./lab/run drm-court` runs offline with **no `/dev/kvm`, no
   privileged container, no host devices/GPU/modules and no network** (`-accel
   tcg`, 512 MiB/2 vCPU guest, read-only 9p staging of the current binary + ldd
   closure, serial receipts, timeouts, teardown). Flags `--probe|--court|--mode`,
@@ -685,9 +712,10 @@ This is not a daily-driver compositor yet.
   only, with a minimal deterministic focus policy and private-control-socket
   test injection; it does not claim evdev/libinput/udev/logind/seatd,
   login/session integration, or nested/physical presentation. M1.4 adds only
-  the bounded fail-closed session-lock subset; authentication/PAM UI,
-  physical input, seatd/logind/libseat/VT switching and guest-local seat/
-  virtual-device input remain unimplemented.
+  the bounded fail-closed session-lock subset and the separate §26 guest-only
+  uinput/evdev seat fixture (D50); authentication/PAM UI, physical input,
+  seatd/logind/libseat/VT switching, production seat management and DRM-master
+  mediation remain unimplemented.
 - **No broad window management**: M1.2 `--wm` is an opt-in minimal keyboard
   tiling/focus/workspace layer (fixed 3 workspaces, equal columns, fixed Alt
   shortcuts). There is no floating layout, gaps setting, user keybinding or WM
@@ -699,8 +727,10 @@ This is not a daily-driver compositor yet.
   unmanaged stacked toplevels.
 - No session-lock beyond the bounded M1.4 fail-closed subset (no PAM/
   credential handling in the authority—delegated to the trusted locker—no
-  physical input, seatd/logind/libseat/VT switching, or guest-local seat/
-  virtual-device input); no idle, portals/capture/screen-sharing or Xwayland.
+  physical input, seatd/logind/libseat/VT switching, or production seat
+  manager; the §26 guest-only uinput/evdev seat fixture is not a production
+  seat manager or host/physical device); no idle, portals/capture/screen-sharing
+  or Xwayland.
 - No Omarchy Quickshell/Hyprland IPC adapter (`./lab/run omarchy` reports SKIP;
   the fixture is sparse and upstream tests rely on Python/Node).
 - No diagnostic/model process and no diagnostic IPC/model proposal path
@@ -855,11 +885,12 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock tests (183 passed + 11 ignored; court/extended targets ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source tests (189 passed + 11 ignored; court/extended targets ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
 ./lab/run lock-court  # M1.4 fail-closed ext-session-lock court: real foot/waybar lock/input/unlock, lock-client SIGKILL, worker kills/stale/duplicate/saturation, authenticated takeover/quarantine fence (feature lock-fixture)
+./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default) or WM-enabled suite (release; receipts)
@@ -926,7 +957,15 @@ deterministic lock client, real `pikes lock-client` process SIGKILL, worker
 kills at acquisition/locked/unlock/client-loss, stale/duplicate completions,
 saturation/backpressure and byte-exact restore; artifacts under
 `lab/artifacts/lock-court-*` with inner `lock-court-*.txt` summaries, timeout
-`PIKES_LOCK_COURT_TIMEOUT=480`), and
+`PIKES_LOCK_COURT_TIMEOUT=480`), `./lab/run seat-court` runs the bounded
+offline M1.4 guest-only seat broker and virtual-device kernel input court with
+the non-default `seat-court` feature (QEMU TCG guest: `/dev/uinput` virtual
+keyboard/pointer → real guest evdev → seat broker → neutral authority
+`input.sock` → deterministic SHM `wl_seat` client; overlapping stacking,
+WM tile routing, fail-closed lock isolation, broker kill/restart, worker kill
+recovery with held key, exact 320×240 pixel oracles and FD/RSS bounds;
+artifacts under `lab/artifacts/seat-court-*`, timeout
+`PIKES_SEAT_COURT_TIMEOUT=480`), and
 `./lab/run faults` runs the seeded court on copy and arena. `./lab/run faults-extended` runs deterministic contiguous
 shards (`--shard S --shards N`) for `--suite headless` (default; 100,000
 headless recoveries) or `--suite wm` (100,000 WM-enabled recoveries across the
@@ -971,6 +1010,9 @@ src/
   backend/drm_court.rs   # guest DRM recovery court coordinator (non-default drm-court)
   backend/drm_court_worker.rs # replaceable guest DRM worker fixture (non-default drm-court)
   backend/drm_smithay_seam.rs # guest Smithay DRM stack seam experiment (non-default drm-smithay-seam)
+  backend/seat_broker.rs # guest-only seat broker: uinput virtual devices + evdev read/normalize (non-default seat-court)
+  backend/seat_client.rs # guest-only deterministic SHM wl_seat proof client (non-default seat-court)
+  backend/seat_court.rs  # guest-only seat/input court coordinator: stacking, WM, lock isolation, recovery (non-default seat-court)
   session/mod.rs         # authority event loop, supervision, snapshots, outbound queue
   session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 + synthetic wl_seat v5 subset
   ctl.rs                 # private control socket client
@@ -988,6 +1030,7 @@ tests/
   layer_court.rs         # ignored M1.3 real waybar + foot theme/stacking/input/worker-kill court (run via ./lab/run layer-court)
   session_lock.rs        # M1.4 default-suite ext-session-lock protocol/input/error/client-loss/stale/unlock tests
   lock_court.rs          # ignored M1.4 real-app/process-SIGKILL/worker-recovery/saturation lock court (run via ./lab/run lock-court)
+  input_source.rs        # M1.4 default-suite neutral authority input-source IPC protocol/state/lock/focus/isolation tests
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery headless + WM-enabled suites (suites, shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing

@@ -681,7 +681,23 @@ fn setup_vkms() -> Result<VkmsState, String> {
         ));
     };
     let raw = fd.as_raw_fd();
-    set_master(raw).map_err(|e| format!("SET_MASTER on {node}: {}", io_err(&e)))?;
+    // A killed previous epoch's DRM master release can still be completing when
+    // the replacement worker starts (D38 dead-epoch KMS cleanup race). Retry a
+    // bounded number of EBUSY attempts in the guest fixture before failing the
+    // epoch; this never reuses any framebuffer or previous-epoch resource.
+    let mut master_attempts = 0u32;
+    loop {
+        match set_master(raw) {
+            Ok(()) => break,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && master_attempts < 40 => {
+                master_attempts += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                return Err(format!("SET_MASTER on {node}: {}", io_err(&e)));
+            }
+        }
+    }
     for cap in [
         DRM_CLIENT_CAP_UNIVERSAL_PLANES,
         DRM_CLIENT_CAP_ATOMIC,

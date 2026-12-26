@@ -14,7 +14,10 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|guest] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--trusted-locker PATH]... [--test-quarantine-hold PATH] [--bench-in-process-presenter] [--wm]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|fence|stale] (internal guest worker)\n  pikes drm-smithay-seam (requires the drm-smithay-seam feature; guest Smithay DRM seam probe)\n  pikes drm-smithay-seam-worker --sock-fd FD --epoch N --frame N (internal guest seam worker)\n  pikes drm-session-court [--seed N --count N --max-seconds N --fault-matrix] [--keeper-pending] (requires the drm-session-court feature)\n  pikes drm-session-client --socket PATH (internal guest client fixture)\n  pikes drm-session-oracle --socket PATH --width W --height H (internal guest writeback oracle)\n  pikes drm-session-keeper --socket PATH --ready PATH --release PATH --status PATH --width W --height H --slots N (internal guest source-fb keeper)\n  pikes drm-wb-crash [--case-id ID --point P --action A --source-owner O --wb-owner O --wb-target T --holder-fd 0|1 --max-seconds N] (requires the drm-session-court feature)\n  pikes drm-wb-actor --point P --action A ... (internal guest writeback-crash actor)\n  pikes drm-wb-keeper --ready PATH --release PATH ... (internal guest writeback-crash resource keeper)\n  pikes drm-wb-probe (internal guest writeback-crash replacement probe)\n  pikes lock-client --socket PATH --color #RRGGBB [--width W --height H] [--status PATH] [--input-proof PATH] [--unlock-file PATH] (requires the lock-fixture feature)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|guest] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--trusted-locker PATH]... [--test-quarantine-hold PATH] [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|fence|stale] (internal guest worker)\n  pikes drm-smithay-seam (requires the drm-smithay-seam feature; guest Smithay DRM seam probe)\n  pikes drm-smithay-seam-worker --sock-fd FD --epoch N --frame N (internal guest seam worker)\n  pikes drm-session-court [--seed N --count N --max-seconds N --fault-matrix] [--keeper-pending] (requires the drm-session-court feature)\n  pikes drm-session-client --socket PATH (internal guest client fixture)\n  pikes drm-session-oracle --socket PATH --width W --height H (internal guest writeback oracle)\n  pikes drm-session-keeper --socket PATH --ready PATH --release PATH --status PATH --width W --height H --slots N (internal guest source-fb keeper)\n  pikes drm-wb-crash [--case-id ID --point P --action A --source-owner O --wb-owner O --wb-target T --holder-fd 0|1 --max-seconds N] (requires the drm-session-court feature)\n  pikes drm-wb-actor --point P --action A ... (internal guest writeback-crash actor)\n  pikes drm-wb-keeper --ready PATH --release PATH ... (internal guest writeback-crash resource keeper)\n  pikes drm-wb-probe (internal guest writeback-crash replacement probe)\n  pikes lock-client --socket PATH --color #RRGGBB [--width W --height H] [--status PATH] [--input-proof PATH] [--unlock-file PATH] (requires the lock-fixture feature)
+        pikes seat-court [--seed N --count N --max-seconds N] (requires the seat-court feature; guest only)
+        pikes seat-broker --input-socket PATH [--name NAME] [--width W --height H] [--ready PATH] [--stats PATH] (internal guest seat broker)
+        pikes seat-client --socket PATH [--proof PATH] (internal guest client fixture)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -145,6 +148,27 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        "seat-court" => match run_seat_court_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("seat-court failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "seat-broker" => match run_seat_broker_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("seat-broker failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "seat-client" => match run_seat_client_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("seat-client failed: {e}");
+                ExitCode::from(1)
+            }
+        },
         "ctl" => match run_ctl_command(&rest) {
             Ok(response) => {
                 print!("{response}");
@@ -199,6 +223,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut theme_path: Option<PathBuf> = None;
     let mut trusted_lockers: Vec<PathBuf> = Vec::new();
     let mut test_quarantine_hold: Option<PathBuf> = None;
+    let mut input_source_enabled = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -261,6 +286,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                     "--test-quarantine-hold",
                 )?))
             }
+            "--input-source" => input_source_enabled = true,
             other => return Err(format!("unknown session argument: {other}")),
         }
         i += 1;
@@ -297,6 +323,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     config.theme_path = theme_path;
     config.trusted_lockers = trusted_lockers;
     config.test_quarantine_hold = test_quarantine_hold;
+    config.input_source_enabled = input_source_enabled;
     run_session(config)
 }
 
@@ -455,6 +482,13 @@ fn run_drm_probe_command(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "drm-court")]
     {
         // The immutable guest init always invokes `pikes drm-probe`; a staged
+        // `mode=seat-court` selects the guest seat/virtual-input court.
+        #[cfg(feature = "seat-court")]
+        if pikes::backend::seat_court::run_staged_if_selected(std::path::Path::new(
+            "/mnt/runtime/court-config",
+        ))? {
+            return Ok(());
+        }
         // `mode=smith-seam` selects the guest Smithay seam experiment.
         #[cfg(feature = "drm-smithay-seam")]
         if pikes::backend::drm_smithay_seam::run_staged_if_selected(std::path::Path::new(
@@ -583,6 +617,42 @@ fn run_drm_session_oracle_command(args: &[String]) -> Result<(), String> {
     {
         let _ = args;
         Err("drm-session-oracle requires the drm-session-court feature".to_string())
+    }
+}
+
+fn run_seat_court_command(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "seat-court")]
+    {
+        pikes::backend::seat_court::run_court_cli(args)
+    }
+    #[cfg(not(feature = "seat-court"))]
+    {
+        let _ = args;
+        Err("seat-court requires the seat-court feature".to_string())
+    }
+}
+
+fn run_seat_broker_command(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "seat-court")]
+    {
+        pikes::backend::seat_broker::run_broker_cli(args)
+    }
+    #[cfg(not(feature = "seat-court"))]
+    {
+        let _ = args;
+        Err("seat-broker requires the seat-court feature".to_string())
+    }
+}
+
+fn run_seat_client_command(args: &[String]) -> Result<(), String> {
+    #[cfg(feature = "seat-court")]
+    {
+        pikes::backend::seat_client::run_client_cli(args)
+    }
+    #[cfg(not(feature = "seat-court"))]
+    {
+        let _ = args;
+        Err("seat-client requires the seat-court feature".to_string())
     }
 }
 

@@ -54,9 +54,9 @@ use crate::backend::software::{
 use crate::backend::worker::FAULT_NAMES;
 use crate::core::input::{InputRect, InputResult, InputState, LayerInputSurface, LockInputSurface};
 use crate::core::journal::{
-    failure_code, state_error_code, FaultKind, InputCommandKind, InputOutcome, IpcRejectReason,
-    Journal, JournalEvent, OutputFailureStage, SnapshotRejectReason, SpawnRefuseReason,
-    WmSceneOutcome, MAX_SNAPSHOT_RECORDS,
+    failure_code, state_error_code, FaultKind, InputCommandKind, InputOutcome,
+    InputSourceEventKind, IpcRejectReason, Journal, JournalEvent, OutputFailureStage,
+    SnapshotRejectReason, SpawnRefuseReason, WmSceneOutcome, MAX_SNAPSHOT_RECORDS,
 };
 use crate::core::layer::{compute_geometry, LayerError, LayerKind, LayerRegistry, LayerState};
 use crate::core::lock::{
@@ -128,6 +128,19 @@ const MAX_CONTROL_REAPS_PER_ITERATION: usize = 2;
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_millis(1000);
 const CONTROL_MAX_LIFETIME: Duration = Duration::from_secs(5);
 
+/// Bounds for the optional private input-source IPC (`input.sock`). The
+/// authority accepts one active same-uid source connection at a time (a new
+/// connection replaces the old one, releasing held physical input), reads at
+/// most `MAX_INPUT_LINE_BYTES`-bounded lines incrementally from the event loop
+/// and never blocks protocol/presentation dispatch on a stalled source.
+const MAX_INPUT_LINE_BYTES: usize = 256;
+const MAX_INPUT_READ_CALLS_PER_ITERATION: usize = 4;
+const MAX_INPUT_EVENTS_PER_ITERATION: usize = 32;
+const MAX_INPUT_BYTES_PER_ITERATION: usize = 2048;
+const MAX_INPUT_NAME_LEN: usize = 31;
+const INPUT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_INPUT_ACCEPTS_PER_ITERATION: usize = 2;
+
 /// Peer credentials captured at accept time for a private control connection.
 /// Used only to gate authenticated takeover commands; ordinary control
 /// commands keep their existing trusted-local harness semantics.
@@ -171,6 +184,43 @@ impl ControlConnection {
 
     fn note_progress(&mut self, now: Instant) {
         self.deadline = Self::deadline_after(self.accepted_at, now);
+    }
+}
+
+/// One active private input-source connection (neutral normalized events only;
+/// no device paths, keymap or device-driver state live in the authority).
+struct InputSourceConnection {
+    stream: UnixStream,
+    read_buf: [u8; MAX_INPUT_LINE_BYTES],
+    read_len: usize,
+    hello_done: bool,
+    caps_keyboard: bool,
+    caps_pointer: bool,
+    name: String,
+    accepted_at: Instant,
+}
+
+impl InputSourceConnection {
+    fn new(stream: UnixStream, now: Instant) -> Self {
+        Self {
+            stream,
+            read_buf: [0u8; MAX_INPUT_LINE_BYTES],
+            read_len: 0,
+            hello_done: false,
+            caps_keyboard: false,
+            caps_pointer: false,
+            name: String::new(),
+            accepted_at: now,
+        }
+    }
+
+    fn caps_label(&self) -> String {
+        match (self.caps_keyboard, self.caps_pointer) {
+            (true, true) => "keyboard,pointer".to_string(),
+            (true, false) => "keyboard".to_string(),
+            (false, true) => "pointer".to_string(),
+            _ => "-".to_string(),
+        }
     }
 }
 
@@ -254,6 +304,9 @@ pub struct SessionConfig {
     /// worker processes are kept quarantined without `try_wait` reaping to
     /// simulate an unreapable (D-state) child. Never set in production.
     pub test_quarantine_hold: Option<PathBuf>,
+    /// Bind the optional private `input.sock` input-source IPC. Default off:
+    /// the synthetic `ctl.sock` hooks remain the only default lab input path.
+    pub input_source_enabled: bool,
 }
 
 impl SessionConfig {
@@ -274,6 +327,7 @@ impl SessionConfig {
             background: crate::backend::software::BACKGROUND,
             trusted_lockers: Vec::new(),
             test_quarantine_hold: None,
+            input_source_enabled: false,
         }
     }
 }
@@ -956,6 +1010,14 @@ pub struct SessionState {
     control_in_service: usize,
     control_accepted: u64,
     control_reaped: u64,
+    /// Optional private input-source listener and active connection (neutral
+    /// normalized input events; broker-owned device access stays off-authority).
+    input_source_listener: Option<UnixListener>,
+    input_source: Option<InputSourceConnection>,
+    input_source_accepted: u64,
+    input_source_events: u64,
+    input_source_rejected: u64,
+    input_source_disconnects: u64,
     journal: Journal,
     state_generation: u64,
     quitting: bool,
@@ -5992,6 +6054,11 @@ impl SessionState {
         for conn in &self.control_pending {
             consider(conn.deadline);
         }
+        if let Some(source) = self.input_source.as_ref() {
+            if !source.hello_done {
+                consider(source.accepted_at + INPUT_HANDSHAKE_TIMEOUT);
+            }
+        }
         best.map(|b| b.saturating_duration_since(now))
     }
 
@@ -6018,6 +6085,7 @@ impl SessionState {
 
     fn process_timers(&mut self, now: Instant) {
         self.reap_expired_control(now);
+        self.expire_input_source_handshake(now);
         if let Some((epoch, deadline)) = self.worker.pending_spawn {
             if now >= deadline {
                 self.worker.pending_spawn = None;
@@ -6234,6 +6302,399 @@ impl SessionState {
         // one busy or idle slot cannot starve the others.
         deferred.extend(keep);
         self.control_pending = deferred;
+    }
+
+    /// Drop an input source that has not completed the bounded `hello`
+    /// handshake within `INPUT_HANDSHAKE_TIMEOUT` without blocking the loop.
+    fn expire_input_source_handshake(&mut self, now: Instant) {
+        let expired = self.input_source.as_ref().is_some_and(|source| {
+            !source.hello_done && now.duration_since(source.accepted_at) >= INPUT_HANDSHAKE_TIMEOUT
+        });
+        if expired {
+            self.reject_input_source("input source handshake timeout");
+        }
+    }
+
+    /// Release every physically held key/button/modifier through the normal
+    /// focused protocol path and clear the physical sets. Used when an input
+    /// source disconnects/replaces/is rejected so no phantom held input leaks
+    /// (D34); lock state is never changed by this transition.
+    fn release_input_source_state(&mut self) {
+        let held_keys: Vec<u32> = self.input.keys_down().iter().copied().collect();
+        for key in held_keys {
+            let _ = self.synthetic_key(key, false);
+        }
+        let held_buttons: Vec<u32> = self.input.buttons_down().iter().copied().collect();
+        for button in held_buttons {
+            let _ = self.synthetic_pointer_button(button, false);
+        }
+        let modifiers = self.input.modifiers();
+        if modifiers.depressed != 0
+            || modifiers.latched != 0
+            || modifiers.locked != 0
+            || modifiers.group != 0
+        {
+            let _ = self.synthetic_modifiers(0, 0, 0, 0);
+        }
+    }
+
+    fn drop_input_source(&mut self, reason: &str) {
+        if self.input_source.take().is_some() {
+            self.input_source_disconnects = self.input_source_disconnects.saturating_add(1);
+            self.release_input_source_state();
+            self.record_journal(JournalEvent::InputSource {
+                event: InputSourceEventKind::Detached,
+                outcome: InputOutcome::Applied,
+            });
+            let _ = reason;
+        }
+    }
+
+    fn reject_input_source(&mut self, _reason: &str) {
+        self.input_source_rejected = self.input_source_rejected.saturating_add(1);
+        self.record_journal(JournalEvent::InputSource {
+            event: InputSourceEventKind::Rejected,
+            outcome: InputOutcome::Rejected,
+        });
+        self.drop_input_source(_reason);
+    }
+
+    /// Accept at most `MAX_INPUT_ACCEPTS_PER_ITERATION` same-uid input-source
+    /// connections without blocking. A valid new connection atomically replaces
+    /// any existing source after releasing that source's held input state.
+    fn handle_input_source_accept(&mut self, now: Instant) {
+        let Some(listener) = self.input_source_listener.take() else {
+            return;
+        };
+        for _ in 0..MAX_INPUT_ACCEPTS_PER_ITERATION {
+            match listener.accept() {
+                Ok((stream, _addr)) => {
+                    let peer_ok = socket_peercred(&stream)
+                        .map(|cred| cred.uid.as_raw() == geteuid().as_raw())
+                        .unwrap_or(false);
+                    if !peer_ok {
+                        self.input_source_rejected = self.input_source_rejected.saturating_add(1);
+                        self.record_journal(JournalEvent::InputSource {
+                            event: InputSourceEventKind::Rejected,
+                            outcome: InputOutcome::Rejected,
+                        });
+                        drop(stream);
+                        continue;
+                    }
+                    if let Err(_e) = stream.set_nonblocking(true) {
+                        self.input_source_rejected = self.input_source_rejected.saturating_add(1);
+                        drop(stream);
+                        continue;
+                    }
+                    self.drop_input_source("replaced by new input source");
+                    self.input_source_accepted = self.input_source_accepted.saturating_add(1);
+                    self.input_source = Some(InputSourceConnection::new(stream, now));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        self.input_source_listener = Some(listener);
+    }
+
+    /// Apply one bounded normalized input-source line. Protocol errors reject
+    /// and drop the source fail-closed; capability violations reject too.
+    fn handle_input_source_line(&mut self, line: &[u8]) {
+        if line.len() > MAX_INPUT_LINE_BYTES {
+            self.reject_input_source("input line too long");
+            return;
+        }
+        if line.iter().any(|b| {
+            !(b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b' ' | b'\t' | b'\r' | b'=' | b',' | b'_' | b'-' | b'.' | b'+'
+                ))
+        }) {
+            self.reject_input_source("invalid input line bytes");
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(line) else {
+            self.reject_input_source("invalid input line encoding");
+            return;
+        };
+        let trimmed = text.trim_end_matches('\r').trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.is_empty() || tokens.len() > 6 {
+            self.reject_input_source("invalid input token count");
+            return;
+        }
+        let hello_done = self
+            .input_source
+            .as_ref()
+            .is_some_and(|source| source.hello_done);
+        if !hello_done {
+            if tokens[0] != "hello" || tokens.len() != 3 {
+                self.reject_input_source("input source hello required");
+                return;
+            }
+            let mut caps_keyboard = false;
+            let mut caps_pointer = false;
+            let mut name: Option<&str> = None;
+            for token in &tokens[1..] {
+                if let Some(caps) = token.strip_prefix("caps=") {
+                    if caps.is_empty() {
+                        self.reject_input_source("empty input caps");
+                        return;
+                    }
+                    for cap in caps.split(',') {
+                        match cap {
+                            "keyboard" if !caps_keyboard => caps_keyboard = true,
+                            "pointer" if !caps_pointer => caps_pointer = true,
+                            _ => {
+                                self.reject_input_source("invalid input caps");
+                                return;
+                            }
+                        }
+                    }
+                } else if let Some(value) = token.strip_prefix("name=") {
+                    if value.is_empty()
+                        || value.len() > MAX_INPUT_NAME_LEN
+                        || !value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                    {
+                        self.reject_input_source("invalid input source name");
+                        return;
+                    }
+                    name = Some(value);
+                } else {
+                    self.reject_input_source("unknown input hello field");
+                    return;
+                }
+            }
+            if (!caps_keyboard && !caps_pointer) || name.is_none() {
+                self.reject_input_source("incomplete input hello");
+                return;
+            }
+            if let Some(source) = self.input_source.as_mut() {
+                source.hello_done = true;
+                source.caps_keyboard = caps_keyboard;
+                source.caps_pointer = caps_pointer;
+                source.name = name.unwrap_or("-").to_string();
+            }
+            self.record_journal(JournalEvent::InputSource {
+                event: InputSourceEventKind::Attached,
+                outcome: InputOutcome::Applied,
+            });
+            return;
+        }
+        let (caps_keyboard, caps_pointer) = match self.input_source.as_ref() {
+            Some(source) if source.hello_done => (source.caps_keyboard, source.caps_pointer),
+            _ => return,
+        };
+        let outcome: InputResult = match tokens.as_slice() {
+            ["key", code, direction] => {
+                if !caps_keyboard {
+                    self.reject_input_source("keyboard capability not announced");
+                    return;
+                }
+                let (Some(code), Some(pressed)) = (
+                    code.parse::<u32>().ok(),
+                    match *direction {
+                        "pressed" => Some(true),
+                        "released" => Some(false),
+                        _ => None,
+                    },
+                ) else {
+                    self.reject_input_source("malformed key event");
+                    return;
+                };
+                match self.synthetic_key(code, pressed) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.reject_input_source("key event rejected");
+                        return;
+                    }
+                }
+            }
+            ["modifiers", depressed, latched, locked, group] => {
+                if !caps_keyboard {
+                    self.reject_input_source("keyboard capability not announced");
+                    return;
+                }
+                let parsed: Option<Vec<u32>> = [depressed, latched, locked, group]
+                    .iter()
+                    .map(|v| v.parse::<u32>().ok())
+                    .collect();
+                let Some(values) = parsed else {
+                    self.reject_input_source("malformed modifiers event");
+                    return;
+                };
+                self.synthetic_modifiers(values[0], values[1], values[2], values[3])
+            }
+            ["pointer-move", x, y] => {
+                if !caps_pointer {
+                    self.reject_input_source("pointer capability not announced");
+                    return;
+                }
+                let (Some(x), Some(y)) = (x.parse::<i32>().ok(), y.parse::<i32>().ok()) else {
+                    self.reject_input_source("malformed pointer move");
+                    return;
+                };
+                match self.synthetic_pointer_move(x, y) {
+                    Ok(()) => InputResult::Applied,
+                    Err(_) => {
+                        self.reject_input_source("pointer move rejected");
+                        return;
+                    }
+                }
+            }
+            ["pointer-button", button, direction] => {
+                if !caps_pointer {
+                    self.reject_input_source("pointer capability not announced");
+                    return;
+                }
+                let (Some(button), Some(pressed)) = (
+                    button.parse::<u32>().ok(),
+                    match *direction {
+                        "pressed" => Some(true),
+                        "released" => Some(false),
+                        _ => None,
+                    },
+                ) else {
+                    self.reject_input_source("malformed pointer button");
+                    return;
+                };
+                match self.synthetic_pointer_button(button, pressed) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.reject_input_source("pointer button rejected");
+                        return;
+                    }
+                }
+            }
+            ["pointer-axis", axis, value] => {
+                if !caps_pointer {
+                    self.reject_input_source("pointer capability not announced");
+                    return;
+                }
+                let (Some(axis), Some(value)) =
+                    (axis.parse::<u32>().ok(), value.parse::<f64>().ok())
+                else {
+                    self.reject_input_source("malformed pointer axis");
+                    return;
+                };
+                match self.synthetic_pointer_axis(axis, value) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.reject_input_source("pointer axis rejected");
+                        return;
+                    }
+                }
+            }
+            _ => {
+                self.reject_input_source("unknown or malformed input event");
+                return;
+            }
+        };
+        self.input_source_events = self.input_source_events.saturating_add(1);
+        self.record_journal(JournalEvent::InputSource {
+            event: InputSourceEventKind::Delivered,
+            outcome: input_outcome(outcome),
+        });
+    }
+
+    /// Incrementally service the active input source: read at most the bounded
+    /// per-iteration byte/read/event budget, process complete bounded lines and
+    /// drop the source on EOF/protocol violation without touching lock state.
+    fn service_input_source(&mut self, _now: Instant) {
+        let mut events_left = MAX_INPUT_EVENTS_PER_ITERATION;
+        let mut read_calls = 0usize;
+        let mut bytes_left = MAX_INPUT_BYTES_PER_ITERATION;
+        while events_left > 0 && read_calls <= MAX_INPUT_READ_CALLS_PER_ITERATION {
+            let line_pos = match self.input_source.as_ref() {
+                Some(source) => source.read_buf[..source.read_len]
+                    .iter()
+                    .position(|&b| b == b'\n'),
+                None => return,
+            };
+            if let Some(pos) = line_pos {
+                let mut copy = [0u8; MAX_INPUT_LINE_BYTES];
+                let line_len = pos.min(MAX_INPUT_LINE_BYTES);
+                if let Some(source) = self.input_source.as_mut() {
+                    copy[..line_len].copy_from_slice(&source.read_buf[..line_len]);
+                    let remaining = source.read_len - (pos + 1);
+                    source.read_buf.copy_within(pos + 1..source.read_len, 0);
+                    source.read_len = remaining;
+                }
+                self.handle_input_source_line(&copy[..line_len]);
+                events_left = events_left.saturating_sub(1);
+                continue;
+            }
+            let (read_len, space_bound) = match self.input_source.as_ref() {
+                Some(source) => (
+                    source.read_len,
+                    MAX_INPUT_LINE_BYTES.saturating_sub(source.read_len),
+                ),
+                None => return,
+            };
+            if read_len >= MAX_INPUT_LINE_BYTES {
+                self.reject_input_source("input line too long");
+                return;
+            }
+            if read_calls >= MAX_INPUT_READ_CALLS_PER_ITERATION || bytes_left == 0 {
+                break;
+            }
+            let space = space_bound.min(bytes_left);
+            if space == 0 {
+                break;
+            }
+            read_calls += 1;
+            let read_result = match self.input_source.as_mut() {
+                Some(source) => {
+                    let start = source.read_len;
+                    let result = source
+                        .stream
+                        .read(&mut source.read_buf[start..start + space]);
+                    match result {
+                        Ok(n) => {
+                            source.read_len += n;
+                            Ok(n)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => return,
+            };
+            match read_result {
+                Ok(0) => {
+                    self.drop_input_source("input source EOF");
+                    return;
+                }
+                Ok(n) => {
+                    bytes_left = bytes_left.saturating_sub(n);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.drop_input_source("input source read error");
+                    return;
+                }
+            }
+        }
+    }
+
+    fn input_source_status_name(&self) -> String {
+        match self.input_source.as_ref() {
+            Some(source) if source.hello_done => source.name.clone(),
+            _ => "-".to_string(),
+        }
+    }
+
+    fn input_source_status_caps(&self) -> String {
+        match self.input_source.as_ref() {
+            Some(source) if source.hello_done => source.caps_label(),
+            _ => "-".to_string(),
+        }
     }
 
     fn layer_layout_status(&self) -> String {
@@ -6706,6 +7167,42 @@ impl SessionState {
         ));
         out.push_str(&format!("control_accepted={}\n", self.control_accepted));
         out.push_str(&format!("control_reaped={}\n", self.control_reaped));
+        out.push_str(&format!(
+            "input_source_enabled={}\n",
+            u8::from(self.config.input_source_enabled)
+        ));
+        out.push_str(&format!(
+            "input_source_connected={}\n",
+            u8::from(
+                self.input_source
+                    .as_ref()
+                    .is_some_and(|source| source.hello_done)
+            )
+        ));
+        out.push_str(&format!(
+            "input_source_name={}\n",
+            self.input_source_status_name()
+        ));
+        out.push_str(&format!(
+            "input_source_caps={}\n",
+            self.input_source_status_caps()
+        ));
+        out.push_str(&format!(
+            "input_source_accepted={}\n",
+            self.input_source_accepted
+        ));
+        out.push_str(&format!(
+            "input_source_events={}\n",
+            self.input_source_events
+        ));
+        out.push_str(&format!(
+            "input_source_rejected={}\n",
+            self.input_source_rejected
+        ));
+        out.push_str(&format!(
+            "input_source_disconnects={}\n",
+            self.input_source_disconnects
+        ));
         out.push_str(&format!("journal_capacity={}\n", self.journal.capacity()));
         out.push_str(&format!(
             "journal_total={}\n",
@@ -6960,6 +7457,8 @@ impl SessionState {
             .join(format!("{}-lock", self.config.socket_name));
         let _ = fs::remove_file(self.runtime_dir.join("ready"));
         let _ = fs::remove_file(self.runtime_dir.join("ctl.sock"));
+        let _ = fs::remove_file(self.runtime_dir.join("input.sock"));
+        self.input_source = None;
         let _ = fs::remove_file(self.runtime_dir.join(&self.config.socket_name));
         let _ = fs::remove_file(&lock_socket_path);
         let _ = fs::remove_file(
@@ -7241,6 +7740,23 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         .set_nonblocking(true)
         .map_err(|e| format!("ctl nonblocking: {e}"))?;
 
+    // Optional private input-source IPC: same runtime directory (0700) and a
+    // 0600 socket; same-uid peer credentials are verified at accept time. No
+    // device node is ever opened by the authority.
+    let input_source_listener = if config.input_source_enabled {
+        let input_path = config.runtime_dir.join("input.sock");
+        let _ = fs::remove_file(&input_path);
+        let listener =
+            UnixListener::bind(&input_path).map_err(|e| format!("bind input source: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("input source nonblocking: {e}"))?;
+        let _ = fs::set_permissions(&input_path, fs::Permissions::from_mode(0o600));
+        Some(listener)
+    } else {
+        None
+    };
+
     let mut display = Display::<SessionState>::new().map_err(|e| format!("display: {e}"))?;
     let dh = display.handle();
     let arena = if config.snapshot_transport == SnapshotTransport::Arena {
@@ -7364,6 +7880,12 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         control_in_service: 0,
         control_accepted: 0,
         control_reaped: 0,
+        input_source_listener,
+        input_source: None,
+        input_source_accepted: 0,
+        input_source_events: 0,
+        input_source_rejected: 0,
+        input_source_disconnects: 0,
         journal: Journal::new(),
         state_generation: 0,
         quitting: false,
@@ -7436,6 +7958,14 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                 targets.push(PollTarget::TrustedLockerAccept);
                 pfds.push(PollFd::new(&state.ctl_listener, PollFlags::IN));
                 targets.push(PollTarget::Control);
+                if let Some(listener) = state.input_source_listener.as_ref() {
+                    pfds.push(PollFd::new(listener, PollFlags::IN));
+                    targets.push(PollTarget::InputSourceAccept);
+                }
+                if let Some(source) = state.input_source.as_ref() {
+                    pfds.push(PollFd::new(&source.stream, PollFlags::IN));
+                    targets.push(PollTarget::InputSource);
+                }
                 for conn in &state.control_pending {
                     let flags = if conn.responded {
                         PollFlags::OUT
@@ -7489,6 +8019,12 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                     PollTarget::Control => {
                         state.handle_control(Instant::now());
                     }
+                    PollTarget::InputSourceAccept => {
+                        state.handle_input_source_accept(Instant::now());
+                    }
+                    PollTarget::InputSource => {
+                        state.service_input_source(Instant::now());
+                    }
                     PollTarget::ControlPending => {}
                     PollTarget::WorkerIpc => {
                         state.drain_current_worker();
@@ -7506,6 +8042,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             state.drain_disconnects();
             state.drain_worker_outbound();
             state.service_control(Instant::now());
+            state.service_input_source(Instant::now());
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
             }
@@ -7522,6 +8059,8 @@ enum PollTarget {
     WaylandAccept,
     TrustedLockerAccept,
     Control,
+    InputSourceAccept,
+    InputSource,
     ControlPending,
     WorkerIpc,
     Retired(usize),
@@ -7784,6 +8323,12 @@ mod tests {
             control_in_service: 0,
             control_accepted: 0,
             control_reaped: 0,
+            input_source_listener: None,
+            input_source: None,
+            input_source_accepted: 0,
+            input_source_events: 0,
+            input_source_rejected: 0,
+            input_source_disconnects: 0,
             journal: Journal::new(),
             state_generation: 0,
             quitting: false,

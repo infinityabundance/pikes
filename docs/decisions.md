@@ -3615,3 +3615,95 @@ integration or model is implemented.
   hardware-supported pidfd/unreapable-child handling becomes available and
   eliminates the need for the quarantine poll; or multi-output/seatd
   integration changes lock ownership/evidence rules.
+
+## D50 — Guest-local seat broker and virtual-device kernel input (uinput/evdev guest fixture only)
+
+- **Decision:** complete the remaining M1.4 guest-local input slice with an
+  explicitly **guest-only** seat fixture under the non-default
+  `seat-court` feature (modules `src/backend/seat_broker.rs`,
+  `seat_client.rs`, `seat_court.rs`; `seat-court = ["drm-session-court",
+  "lock-fixture"]`; no new crates, `Cargo.lock` unchanged). Use the real
+  kernel input path inside the disposable QEMU TCG guest: the pinned guest
+  kernel has `CONFIG_INPUT_UINPUT=m` and `CONFIG_INPUT_EVDEV=y`; add
+  `drivers/input/misc/uinput.ko` to the pinned guest module closure and
+  rebuild `./lab/run drm-image` (same `linux 7.3.9.arch1-1`/`busybox
+  1.36.1-4` packages/snapshot; new initramfs pin recorded in
+  `lab/guest.lock`), create `/dev/input` in guest init and verify
+  `/dev/uinput` present. The guest-local seat broker creates a real virtual
+  keyboard (`pikes-vkbd`) and pointer (`pikes-vmouse`) through `/dev/uinput`,
+  opens the kernel-created `/dev/input/event*` nodes by `EVIOCGNAME`, reads
+  and normalizes real evdev events, and delivers bounded typed lines to the
+  authority over a new neutral private `input.sock` IPC (`--input-source`).
+  The authority remains thin/deterministic and opens no device node: it
+  validates same-uid peer credentials/0600 socket/0700 dir, bounded ASCII
+  lines/tokens, capability announcement, numeric bounds and queue/read
+  budgets, applies events through the existing focus/WM/lock/seat state
+  machine, and on source loss clears held physical state with legal releases
+  (D34). The broker is replaceable; authority owns focus/serials/held state/
+  lock routing. Ownership split: **broker/seaport fixture** owns guest device
+  nodes and evdev normalization; **authority** owns protocol/focus/serials/
+  WM/lock routing; existing **DRM worker/keeper** keep DRM ownership unchanged
+  (no DRM moved into authority).
+- **Why uinput rather than virtio-input/QMP:** the pinned kernel already
+  provides `CONFIG_INPUT_UINPUT=m` + built-in evdev, so a guest-local broker
+  can create/destroy real kernel input devices with `/dev/uinput`, read the
+  kernel evdev events back and prove the complete virtual-device → kernel →
+  evdev → broker → authority → client path without adding QMP control
+  sockets, host input devices, virtio-input console plumbing or a new guest
+  device model. `virtio-input`/QMP was not needed and is not used.
+- **Alternatives:** injecting through the existing `ctl.sock` synthetic hooks
+  (rejected: task explicitly forbids calling synthetic ctl injection
+  virtual-device input; it bypasses kernel evdev); using host `/dev/input` or
+  libinput/udev/logind/seatd (rejected: forbidden by the bounded lab and
+  ownership boundary); adding a production seat manager in the authority
+  (rejected: authority must stay neutral/small; device access stays in a
+  replaceable backend broker); committing `seatd`/`libseat`/VT/DRM-master
+  mediation into this slice (rejected: guest-local seat fixture only; no
+  production seat manager claim); reverse-engineering QEMU QMP synthetic
+  input instead of uinput (rejected: heavier guest control plane for no
+  additional evidence over kernel uinput/evdev); staging real `foot` into the
+  guest (deferred: heavy font/PTY/app staging; deterministic SHM client with
+  exact pixel/event proofs used, while real foot/waybar remain covered by host
+  courts; honest limit stated); putting the broker in production core
+  (rejected: evdev/device tokens stay feature-gated under `src/backend` only).
+- **Risk / honest limits:** this is a **guest-local virtual-device seat
+  fixture**, not `seatd`/`logind`/`libseat`, not VT switching, not a
+  production seat manager and not DRM-master/device mediation; no host
+  device, host input or network is used. The guest client is a deterministic
+  SHM client (`pikes seat-client`, proof files + exact 320×240 headless pixel
+  oracle), not unmodified foot inside the guest. Authority `input.sock` is
+  same-uid/private-path authenticated, not a sandbox against a compromised
+  same-uid process; protocol is a small line protocol with bounded lengths/
+  budgets. Guest timing numbers are QEMU TCG only, not physical/hardware
+  latency. Physical input, production seatd/logind/libseat/VT integration,
+  production seat manager, GPU/DRM physical scanout, R2/R3 and login/session
+  integration remain outstanding. No physical input/device or production
+  seat manager is claimed.
+- **Acceptance (fresh bounded-lab artifacts in `docs/evidence.md`):** pinned
+  guest image rebuilt with `uinput.ko` (`drm-image-1798254398` PASS, new
+  initramfs sha `4f880eb...`, `/dev/uinput` present in guest);
+  `./lab/run seat-court` PASS (`seat-court-1798255173`, seed 20261225 count 2:
+  overlap topmost stacking, real uinput→evdev→broker→authority→client
+  keyboard/modifiers/pointer/button/axis, exact output oracle, 2 worker-kill
+  recovery cycles with held input and exact restoration, broker loss/restart,
+  WM tiled pointer/keyboard routing, lock-only input/ordinary isolation,
+  locked worker recovery, unlock restore, lock-client SIGKILL `Lost` retained
+  lock pixels/no ordinary input, FD growth ≤8/RSS bounded); default
+  `./lab/run test` **189 passed + 11 ignored** (new `tests/input_source.rs`
+  5 tests, authority_boundary 10 incl. gating/token guard); `./lab/run
+  faults` 101/101 copy + 101/101 arena; lock-court 4/4, app-court 2/2,
+  wm-court 2/2, layer-court 2/2; re-verified guest courts after initramfs
+  change: drm-court 8-seed PASS, drm-smithay-seam PASS, drm-session-court
+  default/fault-matrix/keeper PASS, drm-wb-crash PASS; fmt/clippy (default,
+  `seat-court`, `lock-fixture`) PASS. Guest D38 worker fixture adds a bounded
+  `SET_MASTER` `EBUSY` retry for the dead-epoch master-release race observed
+  once after guest image timing changed. Full 100,000 extended campaign NOT
+  RUN (recovery/supervision unchanged).
+- **Reverse if:** guest-local seat fixture is promoted into a production
+  seat/input stack (requires explicit seatd/logind/libseat/VT and device-
+  ownership design, lock/session integration and separate evidence); real
+  `foot`/shell staging into the guest becomes required for application input
+  realism; a device hotplug/grab/tablet relative-pointer policy is needed; or
+  the neutral input-source IPC is replaced by a standard seat protocol (must
+  keep bounded validation, same-uid/private channel authentication, D34
+  held-state release and lock isolation).

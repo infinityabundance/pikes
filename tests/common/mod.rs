@@ -403,6 +403,7 @@ struct LaunchSpec<'a> {
     theme_path: Option<&'a Path>,
     trusted_lockers: Vec<PathBuf>,
     quarantine_hold: Option<PathBuf>,
+    input_source: bool,
 }
 
 impl<'a> LaunchSpec<'a> {
@@ -420,6 +421,7 @@ impl<'a> LaunchSpec<'a> {
             theme_path: None,
             trusted_lockers: default_trusted_lockers(),
             quarantine_hold: None,
+            input_source: false,
         }
     }
 }
@@ -551,6 +553,21 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
+    /// Launch with the optional private input-source IPC bound at `input.sock`.
+    pub fn launch_with_input_source(stall_ms: u64, retire_ms: u64) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.input_source = true;
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with the optional private input-source IPC and the M1.2 WM.
+    pub fn launch_with_input_source_wm(stall_ms: u64, retire_ms: u64) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.input_source = true;
+        spec.wm = true;
+        Self::launch_internal(spec)
+    }
+
     /// Launch with the test-only deterministic quarantine-hold simulation path.
     pub fn launch_quarantine_hold(stall_ms: u64, retire_ms: u64, hold_path: &Path) -> Self {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
@@ -596,6 +613,7 @@ impl SessionProc {
             theme_path,
             trusted_lockers,
             quarantine_hold,
+            input_source,
         } = spec;
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -649,6 +667,9 @@ impl SessionProc {
         if let Some(hold) = quarantine_hold {
             cmd.arg("--test-quarantine-hold").arg(hold);
         }
+        if input_source {
+            cmd.arg("--input-source");
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -676,6 +697,10 @@ impl SessionProc {
 
     pub fn status(&self) -> BTreeMap<String, String> {
         ctl::status(&self.runtime_dir).expect("ctl status")
+    }
+
+    pub fn input_socket_path(&self) -> PathBuf {
+        self.runtime_dir.join("input.sock")
     }
 
     pub fn ctl(&self, command: &str) -> String {

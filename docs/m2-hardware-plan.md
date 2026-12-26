@@ -653,6 +653,16 @@ worked around on the live session.
   device-loss harness. Guest VKMS/virtio-gpu results never satisfy this court.
   Procedure to unblock: §7 authorization of a named test machine/VM and
   independent observation.
+- **Seat/VT/logind status:** the new §26 `seat-court` (D50) adds only a
+  **guest-local seat fixture** inside the disposable QEMU TCG guest (virtual
+  uinput keyboard/mouse devices → real kernel evdev → replaceable guest seat
+  broker → neutral authority `input.sock`), with lock/recovery isolation.
+  It is not `seatd`/`logind`/`libseat`, not VT switching, not DRM-master
+  mediation and not a production seat manager; no host/physical input/device
+  is used. Production seat management (seatd/logind/libseat acquisition, VT
+  pause/resume, physical device ownership and login session activation)
+  remains **outstanding/BLOCKED** and requires the separately authorized
+  disposable VM/seat path above.
 - No production DRM worker, physical scanout, seat/logind, lock, hardware
   capability, R2 or R3 is claimed for any of the above. Executed in this batch:
   the integrated guest session court (`drm-session-court`, D36), the bounded

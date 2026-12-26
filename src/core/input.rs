@@ -35,9 +35,9 @@ pub const MAX_POINTER_BUTTONS: usize = 16;
 /// Synthetic input coordinates are accepted only in
 /// `[-MAX_POINTER_COORD, MAX_POINTER_COORD]` on each axis.
 pub const MAX_POINTER_COORD: i32 = 4096;
-/// Linux evdev keycode bound accepted by the synthetic keyboard fixture.
+/// Linux input keycode bound accepted by the seat input path.
 pub const MAX_KEYCODE: u32 = 0x3ff;
-/// Linux input button code bound accepted by the synthetic pointer fixture.
+/// Linux input button code bound accepted by the seat pointer path.
 pub const MAX_BUTTON_CODE: u32 = 0xffff;
 /// Maximum absolute synthetic axis value.
 pub const MAX_AXIS_VALUE: f64 = 4096.0;

@@ -51,6 +51,7 @@ pub enum JournalKind {
     InputFocusChanged,
     InputInjection,
     InputRejected,
+    InputSource,
     SeatLifecycle,
     WmSceneTransaction,
     SessionLock,
@@ -87,6 +88,7 @@ impl JournalKind {
             Self::InputFocusChanged => "input_focus_changed",
             Self::InputInjection => "input_injection",
             Self::InputRejected => "input_rejected",
+            Self::InputSource => "input_source",
             Self::SeatLifecycle => "seat_lifecycle",
             Self::WmSceneTransaction => "wm_scene_transaction",
             Self::SessionLock => "session_lock",
@@ -121,6 +123,7 @@ impl JournalKind {
         Self::InputFocusChanged,
         Self::InputInjection,
         Self::InputRejected,
+        Self::InputSource,
         Self::SeatLifecycle,
         Self::WmSceneTransaction,
         Self::SessionLock,
@@ -209,6 +212,17 @@ pub enum LockEventKind {
     TakeoverAuthorized = 14,
     TakeoverRejected = 15,
     TakeoverStarted = 16,
+}
+
+/// Closed input-source lifecycle/event codes (opaque typed input delivery path;
+/// never carries keycodes, buttons, coordinates or names).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InputSourceEventKind {
+    Attached = 1,
+    Detached = 2,
+    Rejected = 3,
+    Delivered = 4,
 }
 
 /// Closed seat lifecycle event codes with counts only.
@@ -406,6 +420,10 @@ pub enum JournalEvent {
     InputRejected {
         kind: InputCommandKind,
     },
+    InputSource {
+        event: InputSourceEventKind,
+        outcome: InputOutcome,
+    },
     SeatLifecycle {
         event: SeatEventKind,
         count: u32,
@@ -519,6 +537,10 @@ impl JournalEvent {
                 [kind as u64, outcome as u64, 0, 0],
             ),
             Self::InputRejected { kind } => (JournalKind::InputRejected, [kind as u64, 0, 0, 0]),
+            Self::InputSource { event, outcome } => (
+                JournalKind::InputSource,
+                [event as u64, outcome as u64, 0, 0],
+            ),
             Self::SeatLifecycle { event, count } => (
                 JournalKind::SeatLifecycle,
                 [event as u64, u64::from(count), 0, 0],

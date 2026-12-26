@@ -24,7 +24,7 @@
 //! - Focus fallback on removal is deterministic: the window now at
 //!   `min(old_index, new_len - 1)` becomes focused, else the workspace has no
 //!   focus.
-//! - Keyboard shortcuts are matched purely from authority-owned evdev keycodes
+//! - Keyboard shortcuts are matched purely from authority-owned input keycodes
 //!   and the depressed XKB modifier mask. Only Alt (`Mod1`, bit 3 / value 8)
 //!   shortcuts are bound; Control suppresses them. `Alt+h`/`Alt+l` focus the
 //!   previous/next tile, `Alt+Shift+h`/`Alt+Shift+l` swap with it,
@@ -46,7 +46,7 @@ pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_CONTROL: u32 = 1 << 2;
 pub const MOD_ALT: u32 = 1 << 3;
 
-/// Linux evdev keycodes for keys present in the static keymap subset.
+/// Linux input keycodes for keys present in the static keymap subset.
 pub const KEY_1: u32 = 2;
 pub const KEY_2: u32 = 3;
 pub const KEY_3: u32 = 4;
@@ -147,7 +147,7 @@ pub enum WmCommand {
     MoveFocusedToWorkspace(usize),
 }
 
-/// Match an authority-owned evdev keycode plus depressed modifier mask against
+/// Match an authority-owned input keycode plus depressed modifier mask against
 /// the documented minimal shortcut set. Unknown/unbound keys return `None`.
 pub fn match_keybinding(keycode: u32, depressed: u32) -> Option<WmCommand> {
     if depressed & MOD_ALT == 0 || depressed & MOD_CONTROL != 0 {
