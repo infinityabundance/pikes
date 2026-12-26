@@ -1,10 +1,11 @@
 #!/bin/sh
-# Contract-test fixture for the bounded session-supervisor court.
+# Contract-test fixture for the bounded session-supervisor court (D60).
 #
 # This is a POSIX sh lab fixture only (no Python, no host effect, no network,
 # no sockets/devices). It is NEVER a real Hyprland implementation and is used
-# solely to exercise the supervisor's fresh-session fallback/rollback and
-# fail-closed authentication contracts inside the bounded Docker lab.
+# solely to exercise the supervisor's startup-fallback, durable environment,
+# non-destructive health and process-retirement contracts inside the bounded
+# Docker lab.
 set -eu
 
 mode="${1:-}"
@@ -12,9 +13,10 @@ mode="${1:-}"
 
 proof_dir=""
 lifetime_ms=500
-pikes_bin=""
-runtime_dir=""
+child_seconds=5
 marker=""
+runtime_dir=""
+pikes_bin=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -26,8 +28,8 @@ while [ "$#" -gt 0 ]; do
             lifetime_ms="$2"
             shift 2
             ;;
-        --pikes)
-            pikes_bin="$2"
+        --child-seconds)
+            child_seconds="$2"
             shift 2
             ;;
         --runtime-dir)
@@ -36,6 +38,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --marker)
             marker="$2"
+            shift 2
+            ;;
+        --pikes)
+            pikes_bin="$2"
             shift 2
             ;;
         *)
@@ -55,6 +61,7 @@ write_proof() {
         printf 'mode=%s\n' "$mode"
         printf 'pid=%s\n' "$$"
         printf 'ppid=%s\n' "$PPID"
+        printf 'pgrp=%s\n' "$(awk '{print $5}' "/proc/$$/stat" 2>/dev/null || printf '?')"
         printf 'runtime_dir=%s\n' "${XDG_RUNTIME_DIR:-}"
         printf 'home=%s\n' "${HOME:-}"
         printf 'cwd=%s\n' "$(pwd)"
@@ -74,12 +81,15 @@ case "$mode" in
             printf 'fixture: fresh XDG_RUNTIME_DIR missing\n' >&2
             exit 65
         fi
+        # Record the user session artifacts visible through preserved HOME/config.
+        if [ -n "${HOME:-}" ] && [ -f "$HOME/theme-marker" ]; then
+            printf 'theme_marker=present\n' > "$XDG_RUNTIME_DIR/theme-seen"
+        fi
         if [ -n "$proof_dir" ]; then
             write_proof "$proof_dir/fallback-ran.txt"
         fi
         : > "$XDG_RUNTIME_DIR/ready"
         : > "$XDG_RUNTIME_DIR/fixture-session"
-        # Stay alive for the bounded lifetime, then exit cleanly.
         steps=$(( lifetime_ms / 50 ))
         i=0
         while [ "$i" -lt "$steps" ]; do
@@ -98,7 +108,7 @@ case "$mode" in
         if [ -n "$proof_dir" ]; then
             write_proof "$proof_dir/fallback-attempted.txt"
         fi
-        # Never create the configured ready marker; supervisor bounds/kills us.
+        # Never create the configured ready marker; supervisor bounds us.
         i=0
         while [ "$i" -lt 400 ]; do
             sleep 0.05
@@ -106,17 +116,19 @@ case "$mode" in
         done
         exit 0
         ;;
-    authority-unknown-once)
-        if [ -z "$pikes_bin" ] || [ -z "$runtime_dir" ] || [ -z "$marker" ]; then
-            printf 'fixture: authority-unknown-once requires --pikes --runtime-dir --marker\n' >&2
-            exit 64
+    authority-leave-survivor)
+        # Authority fixture: spawn a stubborn grandchild in the same process
+        # group and exit before any Pikes authority socket/status exists. The
+        # supervisor must detect the surviving process group before launching
+        # any startup fallback (fail closed pending retirement).
+        /bin/sh -c "trap '' TERM; sleep $child_seconds; sleep $child_seconds" &
+        child_pid=$!
+        if [ -n "$proof_dir" ]; then
+            mkdir -p "$proof_dir"
+            printf 'pid=%s\n' "$child_pid" > "$proof_dir/survivor-pid.txt.tmp"
+            mv "$proof_dir/survivor-pid.txt.tmp" "$proof_dir/survivor-pid.txt"
         fi
-        if [ -f "$marker" ]; then
-            # Second invocation: die before creating any socket/ready marker.
-            exit 1
-        fi
-        : > "$marker"
-        exec "$pikes_bin" session --runtime-dir "$runtime_dir" --test-session-exit-after-status 1
+        exit 1
         ;;
     *)
         printf 'fixture: unknown mode: %s\n' "$mode" >&2

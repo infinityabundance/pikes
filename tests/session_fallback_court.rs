@@ -1,27 +1,27 @@
 #![cfg(feature = "lab-hooks")]
-//! Executable P0 session-supervisor contract court.
+//! Executable P0 session-supervisor contract court (simplified D60 policy).
 //!
-//! This court exercises the separate `pikes session-supervisor` process and
-//! pure decision policy with configured fixture commands/authority hooks. It
-//! is explicitly a **labeled contract test**: the fallback command is a POSIX
-//! sh lab fixture (`lab/session-supervisor-fixture.sh`), not real Hyprland.
-//! Real Hyprland execution is NOT RUN in this lab (no DRM/input/seat/logind in
-//! the unprivileged container; see docs/evidence.md and D56).
+//! Explicitly a **labeled contract test**: the fallback command is the POSIX
+//! sh lab fixture `lab/session-supervisor-fixture.sh`, not real Hyprland.
+//! Real Hyprland execution is NOT RUN in this bounded lab (no DRM/input/seat/
+//! logind in the unprivileged container; see docs/evidence.md and D60).
 //!
 //! Scenarios:
 //! 1. healthy authority -> monitor, no fallback, clean shutdown.
-//! 2. startup failure before status (unknown state) -> fail-closed auth
-//!    required, fallback never launched.
-//! 3. crash-loop confirmed-unlocked authority -> fresh-session fallback
-//!    launched with isolated env/runtime, health passes, clean report.
-//! 4. locked and lost sessions then authority unrecoverable -> fallback
-//!    refused, trusted authentication required, no fresh unlocked session.
-//! 5. fallback start failure and fallback health timeout -> bounded rollback
-//!    to a fresh Pikes authority, then clean shutdown.
-//! 6. both fallback and rollback fail -> bounded explicit auth-required
-//!    termination, no loop.
-//! 7. authority lock state becomes unknown mid-run (second instance dies
-//!    before status) -> fail closed.
+//! 2. freshly-authenticated startup fallback (no Pikes session begun) with
+//!    production environment preservation/cleanup; refused without the
+//!    explicit startup proof (env spoofing ignored).
+//! 3. authority locks and dies between supervisor polls -> reauthentication
+//!    required, no restart, no fallback (cached unlocked state not trusted).
+//! 4. missed probe preserves the session (health temporarily_unresponsive ->
+//!    degraded), never kills/restarts/falls back; clean quit still works.
+//! 5. authority exits leaving a stubborn child in its process group ->
+//!    retirement unproven blocks startup fallback (fail closed) and terminal
+//!    authorized cleanup bounded-retires the group.
+//! 6. fallback start failure and health timeout fail closed bounded (no
+//!    rollback, no loop).
+//! 7. explicitly authorized termination of a genuinely hung authority fails
+//!    closed with `authorized_termination` and no replacement.
 //!
 //! `#[ignore]` in the default suite; run with
 //! `./lab/run session-fallback-court` (offline, bounded, pinned image).
@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use common::LockFixtureClient;
 use pikes::ctl;
 use pikes::supervisor::{parse_receipt, EXIT_AUTH_REQUIRED, EXIT_OK};
-use rustix::process::{kill_process, Pid, Signal};
+use rustix::process::{kill_process, kill_process_group, Pid, Signal};
 
 const T: Duration = Duration::from_secs(10);
 const RUN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -64,10 +64,8 @@ fn add_flag(args: &mut Vec<String>, flag: &str, value: &str) {
 fn base_supervisor_args() -> Vec<String> {
     let mut args = Vec::new();
     add_flag(&mut args, "--probe-interval-ms", "25");
-    add_flag(&mut args, "--probe-timeout-ms", "500");
-    add_flag(&mut args, "--authority-start-timeout-ms", "4000");
+    add_flag(&mut args, "--probe-timeout-ms", "150");
     add_flag(&mut args, "--fallback-start-timeout-ms", "800");
-    add_flag(&mut args, "--fallback-health-grace-ms", "150");
     args
 }
 
@@ -103,6 +101,25 @@ fn proof_files(proof_dir: &Path) -> Vec<String> {
     out
 }
 
+fn proof_map(path: &Path) -> (BTreeMap<String, String>, String) {
+    let proof = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut map = BTreeMap::new();
+    for line in proof.lines() {
+        if let Some(rest) = line.strip_prefix("env:") {
+            if let Some((k, v)) = rest.split_once('=') {
+                map.insert(k.to_string(), v.to_string());
+            }
+            continue;
+        }
+        for key in ["mode", "pid", "ppid", "pgrp", "runtime_dir", "home", "cwd"] {
+            if let Some(value) = line.strip_prefix(&format!("{key}=")) {
+                map.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+    (map, proof)
+}
+
 fn read_pid_file(root: &Path, label: &str) -> u32 {
     let path = root.join(format!("{label}.pid"));
     let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -110,6 +127,37 @@ fn read_pid_file(root: &Path, label: &str) -> u32 {
         .find_map(|line| line.trim().strip_prefix("pid="))
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or_else(|| panic!("no pid in {}", path.display()))
+}
+
+fn group_members(pgid: u32) -> u32 {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{name}/stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next();
+        let _ppid = fields.next();
+        let pgrp = fields.next().and_then(|v| v.parse::<u32>().ok());
+        if matches!(state, Some("Z") | Some("X")) {
+            continue;
+        }
+        if pgrp == Some(pgid) {
+            count += 1;
+        }
+    }
+    count
 }
 
 fn cleanup_root_processes(root: &Path) {
@@ -129,6 +177,7 @@ fn cleanup_root_processes(root: &Path) {
                 if let Ok(raw) = value.trim().parse::<i32>() {
                     if raw > 1 {
                         if let Some(pid) = Pid::from_raw(raw) {
+                            let _ = kill_process_group(pid, Signal::KILL);
                             let _ = kill_process(pid, Signal::KILL);
                         }
                     }
@@ -188,6 +237,10 @@ impl SupervisorRun {
     }
 
     fn spawn(&mut self, args: &[String]) {
+        self.spawn_env(args, &[], &[]);
+    }
+
+    fn spawn_env(&mut self, args: &[String], envs: &[(&str, &str)], removes: &[&str]) {
         let mut cmd = Command::new(pikes_bin());
         cmd.arg("session-supervisor")
             .arg("--runtime-root")
@@ -196,6 +249,12 @@ impl SupervisorRun {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for key in removes {
+            cmd.env_remove(key);
+        }
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
         let child = cmd.spawn().expect("spawn pikes session-supervisor");
         self.child = Some(child);
     }
@@ -300,6 +359,47 @@ fn runtime_entries(dir: &Path) -> Vec<String> {
     out
 }
 
+fn assert_reauth_fail_closed(
+    run: &SupervisorRun,
+    receipt: &BTreeMap<String, String>,
+    expect_between_polls: bool,
+) {
+    assert_eq!(
+        receipt.get("outcome").map(String::as_str),
+        Some("auth_required")
+    );
+    assert_eq!(
+        receipt.get("last_auth_reason").map(String::as_str),
+        Some("reauthentication_required")
+    );
+    assert_eq!(
+        receipt.get("reauthentication_required").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(receipt.get("session_begun").map(String::as_str), Some("1"));
+    assert_eq!(receipt.get("fallback_used").map(String::as_str), Some("0"));
+    assert_eq!(
+        receipt.get("fallback_attempts").map(String::as_str),
+        Some("0")
+    );
+    if expect_between_polls {
+        let lock_state = receipt
+            .get("last_lock_state")
+            .map(String::as_str)
+            .unwrap_or("-");
+        assert!(
+            matches!(lock_state, "unlocked" | "unknown"),
+            "lock acquisition should have happened between supervisor polls, last_lock_state={lock_state}"
+        );
+    }
+    assert!(!run.dir("authority-2").exists(), "no automatic restart");
+    assert!(!run.dir("fallback-1").exists(), "no automatic fallback");
+    assert!(
+        proof_files(&run.proof_dir).is_empty(),
+        "fallback fixture must not run"
+    );
+}
+
 #[ignore = "run via ./lab/run session-fallback-court (contract court)"]
 #[test]
 fn session_fallback_court_healthy_authority_no_fallback() {
@@ -310,33 +410,25 @@ fn session_fallback_court_healthy_authority_no_fallback() {
     let running = run.wait_receipt(
         |m| {
             m.get("phase").map(String::as_str) == Some("authority_running")
+                && m.get("health").map(String::as_str) == Some("healthy")
+                && m.get("session_begun").map(String::as_str) == Some("1")
                 && m.get("last_lock_state").map(String::as_str) == Some("unlocked")
         },
         T,
         "healthy authority running unlocked",
     );
     assert_eq!(running.get("fallback_used").map(String::as_str), Some("0"));
-    assert_eq!(
-        running.get("authority_attempts").map(String::as_str),
-        Some("1")
-    );
     assert!(run.dir("authority-1").is_dir());
     assert!(!run.dir("fallback-1").exists());
     assert!(proof_files(&run.proof_dir).is_empty());
-    // Stay healthy under monitoring; no fallback appears.
-    thread::sleep(Duration::from_millis(250));
+    self_assert_bounded_transitions(&running);
+    thread::sleep(Duration::from_millis(200));
     assert!(!run.dir("fallback-1").exists());
-    assert!(proof_files(&run.proof_dir).is_empty());
     let status = ctl::status(&run.dir("authority-1")).expect("authority-1 status");
     assert_eq!(
         status.get("lock_phase").map(String::as_str),
         Some("unlocked")
     );
-    assert_eq!(
-        run.receipt_map().get("phase").map(String::as_str),
-        Some("authority_running")
-    );
-    // Clean shutdown through the authority's production quit command.
     run.quit_runtime(&run.dir("authority-1"));
     let final_receipt = run.final_receipt(T, EXIT_OK);
     assert_eq!(
@@ -344,16 +436,12 @@ fn session_fallback_court_healthy_authority_no_fallback() {
         Some("authority_exited_clean")
     );
     assert_eq!(
-        final_receipt.get("authority_attempts").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(
-        final_receipt.get("failures_in_window").map(String::as_str),
-        Some("0")
-    );
-    assert_eq!(
         final_receipt.get("fallback_attempts").map(String::as_str),
         Some("0")
+    );
+    assert_eq!(
+        final_receipt.get("cleanup_retirement").map(String::as_str),
+        Some("proven")
     );
     assert!(!run.dir("authority-2").exists());
     let raw = run.receipt_raw();
@@ -366,172 +454,157 @@ fn session_fallback_court_healthy_authority_no_fallback() {
     write_artifact("healthy-authority", &summary);
 }
 
-#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
-#[test]
-fn session_fallback_court_startup_failure_unknown_is_auth_required() {
-    let started = Instant::now();
-    let mut summary = String::new();
-    summary.push_str("scenario=startup-failure-unknown-auth-required\n");
-    summary.push_str("court_kind=contract-test fixture_job=no-fallback-on-unknown\n");
-    for (label, authority) in [
-        ("early_exit", "/bin/false"),
-        ("invalid_command", "/nonexistent/pikes-authority"),
-    ] {
-        let mut run = SupervisorRun::new(&format!("startup-{label}"));
-        let mut args = base_supervisor_args();
-        add_flag(&mut args, "--authority", authority);
-        fallback_fixture(
-            &mut args,
-            "fallback-healthy",
-            &run.proof_dir,
-            &["--lifetime-ms", "300"],
-        );
-        add_flag(&mut args, "--fallback-ready-file", "ready");
-        run.spawn(&args);
-        let receipt = run.final_receipt(T, EXIT_AUTH_REQUIRED);
-        assert_eq!(
-            receipt.get("outcome").map(String::as_str),
-            Some("auth_required")
-        );
-        assert_eq!(
-            receipt.get("last_lock_state").map(String::as_str),
-            Some("unknown")
-        );
-        assert_eq!(receipt.get("fallback_used").map(String::as_str), Some("0"));
-        assert_eq!(
-            receipt.get("fallback_attempts").map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            receipt.get("authority_attempts").map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(receipt.get("rollback_used").map(String::as_str), Some("0"));
-        assert!(!run.dir("fallback-1").exists(), "fallback must not launch");
-        assert!(
-            !run.dir("authority-2").exists(),
-            "no retry for unknown state"
-        );
-        assert!(
-            proof_files(&run.proof_dir).is_empty(),
-            "fixture fallback must never run"
-        );
-        let raw = run.receipt_raw();
-        assert!(raw.contains("auth_reason=startup_uncertain"), "{raw}");
-        summary.push_str(&format!("case={label} authority={authority}\n"));
-        summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
-        summary.push_str(&raw);
-    }
-    write_artifact("startup-unknown", &summary);
+fn self_assert_bounded_transitions(receipt: &BTreeMap<String, String>) {
+    let transitions: usize = receipt
+        .get("transitions")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let entries: usize = receipt
+        .get("receipt_entries")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    assert!(
+        transitions <= 64 && entries <= 64,
+        "bounded receipt/transition violated: transitions={transitions} entries={entries}"
+    );
 }
 
 #[ignore = "run via ./lab/run session-fallback-court (contract court)"]
 #[test]
-fn session_fallback_court_crash_loop_unlocked_launches_fresh_fallback() {
+fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
     let started = Instant::now();
-    let mut run = SupervisorRun::new("fallback-fresh");
+    let mut summary = String::new();
+    summary.push_str("scenario=startup-fresh-auth-fallback-env-preserved\n");
+    summary.push_str("court_kind=contract-test fixture_job=posix-sh-fallback\n");
+    summary.push_str("real_hyprland=NOT_RUN\n");
+
+    // Allowed: explicit freshly-authenticated startup proof, no session begun.
+    let mut run = SupervisorRun::new("startup-fresh");
+    let home = run.root.join("user-home");
+    let config = home.join(".config");
+    fs::create_dir_all(&config).expect("user config");
+    fs::write(home.join("theme-marker"), "theme").expect("theme marker");
+    let stale_runtime = run.root.join("stale-runtime");
+    fs::create_dir_all(&stale_runtime).expect("stale runtime");
+    fs::write(stale_runtime.join("wayland-99"), "").expect("stale compositor socket");
+    let home_s = home.to_string_lossy().into_owned();
+    let config_s = config.to_string_lossy().into_owned();
+    let stale_runtime_s = stale_runtime.to_string_lossy().into_owned();
     let mut args = base_supervisor_args();
-    authority_pikes(&mut args, &["--test-session-exit-after-status", "1"]);
+    args.push("--freshly-authenticated-startup".to_string());
+    add_flag(&mut args, "--authority", "/bin/false");
     fallback_fixture(
         &mut args,
         "fallback-healthy",
         &run.proof_dir,
-        &["--lifetime-ms", "700"],
+        &["--lifetime-ms", "250"],
     );
     add_flag(&mut args, "--fallback-ready-file", "ready");
-    run.spawn(&args);
+    run.spawn_env(
+        &args,
+        &[
+            ("HOME", &home_s),
+            ("XDG_CONFIG_HOME", &config_s),
+            ("XDG_RUNTIME_DIR", &stale_runtime_s),
+            ("WAYLAND_DISPLAY", "wayland-99"),
+            ("WAYLAND_SOCKET", "99"),
+            ("DISPLAY", ":99"),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "stale-hyprland"),
+            ("PIKES_STALE_TOKEN", "stale-pikes"),
+            ("LANG", "en_US.UTF-8"),
+        ],
+        &[],
+    );
     let receipt = run.final_receipt(RUN_TIMEOUT, EXIT_OK);
     assert_eq!(
         receipt.get("outcome").map(String::as_str),
         Some("fallback_exited_clean")
     );
     assert_eq!(
-        receipt.get("authority_attempts").map(String::as_str),
-        Some("3")
+        receipt
+            .get("freshly_authenticated_startup")
+            .map(String::as_str),
+        Some("1")
     );
+    assert_eq!(receipt.get("session_begun").map(String::as_str), Some("0"));
     assert_eq!(
-        receipt.get("failures_in_window").map(String::as_str),
-        Some("3")
+        receipt.get("retirement_check").map(String::as_str),
+        Some("proven")
     );
     assert_eq!(receipt.get("fallback_used").map(String::as_str), Some("1"));
+    assert_eq!(
+        receipt.get("fallback_attempts").map(String::as_str),
+        Some("1")
+    );
     assert_eq!(
         receipt.get("fallback_healthy").map(String::as_str),
         Some("1")
     );
     assert_eq!(
-        receipt.get("fallback_attempts").map(String::as_str),
-        Some("1")
+        receipt.get("cleanup_retirement").map(String::as_str),
+        Some("proven")
     );
-    assert_eq!(receipt.get("rollback_used").map(String::as_str), Some("0"));
+    self_assert_bounded_transitions(&receipt);
     let fallback_dir = run.dir("fallback-1");
     assert!(fallback_dir.is_dir());
-    assert_eq!(
-        receipt
-            .get("fallback_runtime_dir")
-            .map(String::as_str)
-            .unwrap_or("-"),
-        fallback_dir.to_string_lossy()
-    );
-    for n in 1..=3 {
-        assert!(run.dir(&format!("authority-{n}")).is_dir());
-    }
-    assert!(!run.dir("authority-4").exists());
+    assert!(!run.dir("authority-2").exists());
     assert!(!run.dir("fallback-2").exists());
-    assert!(!run.dir("rollback-1").exists());
-
-    // Fresh-session isolation proof from the fixture itself.
-    let proof_path = run.proof_dir.join("fallback-ran.txt");
-    let proof = fs::read_to_string(&proof_path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", proof_path.display()));
-    let mut proof_map = BTreeMap::new();
-    for line in proof.lines() {
-        if let Some(rest) = line.strip_prefix("env:") {
-            if let Some((k, v)) = rest.split_once('=') {
-                proof_map.insert(k.to_string(), v.to_string());
-            }
-            continue;
-        }
-        for key in ["mode", "pid", "ppid", "runtime_dir", "home", "cwd"] {
-            if let Some(value) = line.strip_prefix(&format!("{key}=")) {
-                proof_map.insert(key.to_string(), value.to_string());
-            }
-        }
-    }
+    let (proof, raw_proof) = proof_map(&run.proof_dir.join("fallback-ran.txt"));
     assert_eq!(
-        proof_map.get("runtime_dir").map(String::as_str),
+        proof.get("runtime_dir").map(String::as_str),
         Some(fallback_dir.to_string_lossy().as_ref())
     );
     assert_eq!(
-        proof_map.get("XDG_RUNTIME_DIR").map(String::as_str),
+        proof.get("XDG_RUNTIME_DIR").map(String::as_str),
         Some(fallback_dir.to_string_lossy().as_ref())
     );
-    let expected_home = run.root.join("home-fallback-1");
-    assert_eq!(
-        proof_map.get("HOME").map(String::as_str),
-        Some(expected_home.to_string_lossy().as_ref())
+    assert_ne!(
+        proof.get("XDG_RUNTIME_DIR").map(String::as_str),
+        Some(stale_runtime_s.as_str())
     );
+    assert_eq!(proof.get("HOME").map(String::as_str), Some(home_s.as_str()));
     assert_eq!(
-        proof_map.get("cwd").map(String::as_str),
-        Some(expected_home.to_string_lossy().as_ref())
+        proof.get("XDG_CONFIG_HOME").map(String::as_str),
+        Some(config_s.as_str())
     );
-    assert_eq!(
-        proof_map.get("WAYLAND_DISPLAY").map(String::as_str),
-        Some("wayland-0")
-    );
-    for forbidden_key in [
-        "DBUS_SESSION_BUS_ADDRESS",
+    assert_eq!(proof.get("cwd").map(String::as_str), Some(home_s.as_str()));
+    assert_eq!(proof.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+    for stale in [
+        "WAYLAND_DISPLAY",
         "WAYLAND_SOCKET",
         "DISPLAY",
         "HYPRLAND_INSTANCE_SIGNATURE",
-        "PAM_RHOST",
-        "SSH_AUTH_SOCK",
+        "PIKES_STALE_TOKEN",
     ] {
         assert!(
-            !proof_map.contains_key(forbidden_key),
-            "fallback env leaked {forbidden_key}: {proof}"
+            !proof.contains_key(stale),
+            "stale compositor env {stale} leaked into production fallback: {raw_proof}"
         );
     }
-    for line in proof.lines() {
+    assert!(
+        fallback_dir.join("theme-seen").is_file(),
+        "preserved HOME theme/config must be visible to fallback"
+    );
+    assert!(
+        !fallback_dir.join("wayland-99").exists(),
+        "stale compositor socket must not exist in fresh runtime dir"
+    );
+    let entries = runtime_entries(&fallback_dir);
+    assert!(entries.contains(&"ready".to_string()));
+    assert!(entries.contains(&"fixture-session".to_string()));
+    for forbidden in [
+        "ctl.sock",
+        "wayland-0",
+        "wayland-0-lock",
+        "headless-0.frame",
+        "input.sock",
+    ] {
+        assert!(
+            !entries.contains(&forbidden.to_string()),
+            "fresh fallback runtime must not contain {forbidden}"
+        );
+    }
+    for line in raw_proof.lines() {
         if line.starts_with("env:")
             || line.starts_with("fd=")
             || line.starts_with("cwd=")
@@ -552,429 +625,394 @@ fn session_fallback_court_crash_loop_unlocked_launches_fresh_fallback() {
             }
         }
     }
-    for (key, value) in &proof_map {
-        let allowed_key = matches!(
-            key.as_str(),
-            "PATH"
-                | "HOME"
-                | "XDG_RUNTIME_DIR"
-                | "XDG_CONFIG_HOME"
-                | "XDG_CACHE_HOME"
-                | "XDG_DATA_HOME"
-                | "TMPDIR"
-                | "LANG"
-                | "LC_ALL"
-                | "WAYLAND_DISPLAY"
-                | "PWD"
-                | "OLDPWD"
-                | "SHLVL"
-                | "_"
-                | "mode"
-                | "pid"
-                | "ppid"
-                | "cwd"
-                | "home"
-                | "runtime_dir"
-        );
-        assert!(
-            allowed_key,
-            "unexpected fallback environment key {key}={value}; proof:\n{proof}"
-        );
-    }
-    let fresh_entries = runtime_entries(&fallback_dir);
-    assert!(fresh_entries.contains(&"ready".to_string()));
-    assert!(fresh_entries.contains(&"fixture-session".to_string()));
-    for forbidden in [
-        "ctl.sock",
-        "wayland-0",
-        "wayland-0-lock",
-        "headless-0.frame",
-        "input.sock",
-    ] {
-        assert!(
-            !fresh_entries.contains(&forbidden.to_string()),
-            "fallback runtime dir must be fresh, found {forbidden}"
-        );
-    }
-    let raw = run.receipt_raw();
-    let mut summary = String::new();
-    summary.push_str("scenario=crash-loop-unlocked-fresh-fallback\n");
-    summary.push_str("court_kind=contract-test fixture_job=posix-sh-fallback\n");
-    summary.push_str("real_hyprland=NOT_RUN\n");
-    let mut proof_snapshot = String::new();
-    for line in proof.lines() {
-        proof_snapshot.push_str(line);
-        proof_snapshot.push('\n');
-    }
     summary.push_str(&format!(
-        "fallback_proof_begin\n{proof_snapshot}fallback_proof_end\n"
+        "fallback_proof_begin\n{raw_proof}fallback_proof_end\n"
     ));
+    let raw = run.receipt_raw();
+
+    // Refused: without explicit fresh-auth startup proof (even with env spoof).
+    let mut refused = SupervisorRun::new("startup-refused");
+    let mut refused_args = base_supervisor_args();
+    add_flag(&mut refused_args, "--authority", "/bin/false");
+    fallback_fixture(
+        &mut refused_args,
+        "fallback-healthy",
+        &refused.proof_dir,
+        &["--lifetime-ms", "150"],
+    );
+    add_flag(&mut refused_args, "--fallback-ready-file", "ready");
+    refused.spawn_env(&refused_args, &[("PIKES_FRESHLY_AUTHENTICATED", "1")], &[]);
+    let refused_receipt = refused.final_receipt(T, EXIT_AUTH_REQUIRED);
+    assert_eq!(
+        refused_receipt.get("outcome").map(String::as_str),
+        Some("auth_required")
+    );
+    assert_eq!(
+        refused_receipt.get("last_auth_reason").map(String::as_str),
+        Some("startup_unproven")
+    );
+    assert_eq!(
+        refused_receipt
+            .get("freshly_authenticated_startup")
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        refused_receipt.get("fallback_used").map(String::as_str),
+        Some("0")
+    );
+    assert!(!refused.dir("fallback-1").exists());
+    assert!(proof_files(&refused.proof_dir).is_empty());
+    self_assert_bounded_transitions(&refused_receipt);
+
     summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
     summary.push_str(&raw);
-    write_artifact("crash-loop-fallback", &summary);
+    write_artifact("startup-fresh-fallback", &summary);
 }
 
-fn lock_then_kill_authority(run: &mut SupervisorRun, expect_lost: bool, summary: &mut String) {
-    run.spawn(&run.args_with_trusted_lock());
+fn args_with_trusted_lock(run: &SupervisorRun) -> Vec<String> {
+    let exe = std::env::current_exe()
+        .expect("current exe")
+        .to_string_lossy()
+        .into_owned();
+    let mut args = base_supervisor_args();
+    // Long probe interval so lock acquisition and authority death both happen
+    // between supervisor status polls.
+    add_flag(&mut args, "--probe-interval-ms", "5000");
+    args.push("--freshly-authenticated-startup".to_string());
+    authority_pikes(&mut args, &["--trusted-locker", &exe]);
+    fallback_fixture(
+        &mut args,
+        "fallback-healthy",
+        &run.proof_dir,
+        &["--lifetime-ms", "200"],
+    );
+    add_flag(&mut args, "--fallback-ready-file", "ready");
+    args
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_authority_death_after_lock_requires_reauth() {
+    let started = Instant::now();
+    let mut run = SupervisorRun::new("lock-between-polls");
+    let args = args_with_trusted_lock(&run);
+    run.spawn(&args);
     run.wait_receipt(
         |m| {
             m.get("phase").map(String::as_str) == Some("authority_running")
+                && m.get("session_begun").map(String::as_str) == Some("1")
                 && m.get("last_lock_state").map(String::as_str) == Some("unlocked")
         },
         T,
-        "authority running unlocked before lock",
+        "authority running unlocked before unseen lock",
     );
+    // Acquire the lock with the trusted locker and wait for the locked event,
+    // but kill the authority before the supervisor's next status poll.
     let lock_socket = run.dir("authority-1").join("wayland-0-lock");
     let mut lock = LockFixtureClient::connect(&lock_socket, true).expect("lock fixture client");
     lock.lock_and_commit(LOCK_COL, 320, 240, T)
         .expect("lock and commit");
     lock.wait_locked(T).expect("locked event");
-    run.wait_receipt(
-        |m| m.get("last_lock_state").map(String::as_str) == Some("locked"),
-        T,
-        "supervisor observes locked state",
-    );
-    if expect_lost {
-        drop(lock);
-        run.wait_receipt(
-            |m| m.get("last_lock_state").map(String::as_str) == Some("lost"),
-            T,
-            "supervisor observes lost state",
-        );
-    }
     let pid = read_pid_file(&run.root, "authority-1");
-    let target = Pid::from_raw(pid as i32).expect("pid");
-    kill_process(target, Signal::KILL).expect("kill authority");
+    kill_process(Pid::from_raw(pid as i32).expect("pid"), Signal::KILL).expect("kill authority");
+    let receipt = run.final_receipt(T, EXIT_AUTH_REQUIRED);
+    assert_reauth_fail_closed(&run, &receipt, true);
+    assert_eq!(receipt.get("exit_code").map(String::as_str), Some("3"));
+    self_assert_bounded_transitions(&receipt);
+    let raw = run.receipt_raw();
+    assert!(
+        raw.contains("kind=authority_terminated"),
+        "receipt missing termination transition: {raw}"
+    );
+    let mut summary = String::new();
+    summary.push_str("scenario=authority-death-after-lock-between-polls\n");
+    summary.push_str("court_kind=contract-test fixture_job=no-unlocked-restart-or-fallback\n");
+    summary.push_str("lock_observed_by_supervisor=no\n");
+    summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
+    summary.push_str(&raw);
+    write_artifact("death-after-lock", &summary);
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_missed_probe_preserves_session() {
+    let started = Instant::now();
+    let mut run = SupervisorRun::new("missed-probe");
+    let mut args = base_supervisor_args();
+    args.push("--freshly-authenticated-startup".to_string());
+    authority_pikes(&mut args, &["--test-session-stall-status-after", "1"]);
+    fallback_fixture(
+        &mut args,
+        "fallback-healthy",
+        &run.proof_dir,
+        &["--lifetime-ms", "200"],
+    );
+    add_flag(&mut args, "--fallback-ready-file", "ready");
+    run.spawn(&args);
+    run.wait_receipt(
+        |m| {
+            m.get("phase").map(String::as_str) == Some("authority_running")
+                && m.get("health").map(String::as_str) == Some("healthy")
+                && m.get("session_begun").map(String::as_str) == Some("1")
+        },
+        T,
+        "authority healthy before probe stall",
+    );
+    let degraded = run.wait_receipt(
+        |m| m.get("health").map(String::as_str) == Some("degraded"),
+        T,
+        "health degraded after missed probes",
+    );
+    assert_eq!(
+        degraded.get("phase").map(String::as_str),
+        Some("authority_running")
+    );
+    assert_eq!(degraded.get("fallback_used").map(String::as_str), Some("0"));
+    assert!(!run.dir("fallback-1").exists());
+    assert!(proof_files(&run.proof_dir).is_empty());
+    let pid = read_pid_file(&run.root, "authority-1");
+    assert!(
+        Path::new(&format!("/proc/{pid}")).exists(),
+        "missed probes must not kill the authority process"
+    );
+    // The authority is still alive and serving its control interface; quit is
+    // clean and the supervisor completes cleanly without any replacement.
+    run.quit_runtime(&run.dir("authority-1"));
+    let receipt = run.final_receipt(T, EXIT_OK);
+    assert_eq!(
+        receipt.get("outcome").map(String::as_str),
+        Some("authority_exited_clean")
+    );
+    assert_eq!(receipt.get("fallback_used").map(String::as_str), Some("0"));
+    assert!(!run.dir("authority-2").exists());
+    assert!(!run.dir("fallback-1").exists());
+    let raw = run.receipt_raw();
+    assert!(raw.contains("kind=health_unresponsive"), "{raw}");
+    assert!(raw.contains("kind=health_degraded"), "{raw}");
+    assert!(!raw.contains("kind=fallback_start"), "{raw}");
+    self_assert_bounded_transitions(&receipt);
+    let mut summary = String::new();
+    summary.push_str("scenario=missed-probe-preserves-session\n");
+    summary.push_str("court_kind=contract-test fixture_job=non-destructive-health-probe\n");
+    summary.push_str("authority_killed_by_supervisor=no\n");
+    summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
+    summary.push_str(&raw);
+    write_artifact("missed-probe", &summary);
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_surviving_child_blocks_fallback_and_cleans_up() {
+    let started = Instant::now();
+    let mut run = SupervisorRun::new("survivor");
+    let mut args = base_supervisor_args();
+    args.push("--freshly-authenticated-startup".to_string());
+    add_flag(&mut args, "--authority", "/bin/sh");
+    add_flag(
+        &mut args,
+        "--authority-arg",
+        &fixture_script().to_string_lossy(),
+    );
+    add_flag(&mut args, "--authority-arg", "authority-leave-survivor");
+    add_flag(&mut args, "--authority-arg", "--proof-dir");
+    add_flag(
+        &mut args,
+        "--authority-arg",
+        &run.proof_dir.to_string_lossy(),
+    );
+    add_flag(&mut args, "--authority-arg", "--child-seconds");
+    add_flag(&mut args, "--authority-arg", "5");
+    fallback_fixture(
+        &mut args,
+        "fallback-healthy",
+        &run.proof_dir,
+        &["--lifetime-ms", "200"],
+    );
+    add_flag(&mut args, "--fallback-ready-file", "ready");
+    run.spawn(&args);
     let receipt = run.final_receipt(T, EXIT_AUTH_REQUIRED);
     assert_eq!(
         receipt.get("outcome").map(String::as_str),
         Some("auth_required")
     );
+    assert_eq!(
+        receipt.get("last_auth_reason").map(String::as_str),
+        Some("retirement_unproven")
+    );
+    assert_eq!(
+        receipt.get("retirement_check").map(String::as_str),
+        Some("unproven")
+    );
+    assert!(
+        receipt
+            .get("retirement_survivors")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+            >= 1
+    );
     assert_eq!(receipt.get("fallback_used").map(String::as_str), Some("0"));
     assert_eq!(
         receipt.get("fallback_attempts").map(String::as_str),
         Some("0")
     );
-    assert_eq!(receipt.get("rollback_used").map(String::as_str), Some("0"));
     assert_eq!(
-        receipt.get("authority_attempts").map(String::as_str),
-        Some("1")
+        receipt.get("cleanup_retirement").map(String::as_str),
+        Some("proven")
     );
-    assert_eq!(
-        receipt.get("last_lock_state").map(String::as_str),
-        Some(if expect_lost { "lost" } else { "locked" })
-    );
-    assert!(
-        !run.dir("authority-2").exists(),
-        "no fresh unlocked authority"
-    );
-    assert!(!run.dir("fallback-1").exists(), "no fallback session");
-    assert!(
-        proof_files(&run.proof_dir).is_empty(),
-        "fixture not launched"
-    );
-    let raw = run.receipt_raw();
-    let expected_reason = if expect_lost {
-        "auth_reason=session_lost"
-    } else {
-        "auth_reason=session_locked"
-    };
-    assert!(
-        raw.contains(expected_reason),
-        "receipt missing {expected_reason}: {raw}"
-    );
-    summary.push_str(&format!(
-        "case={} locked_killed_order=observed-before-kill\n",
-        if expect_lost { "lost" } else { "locked" }
-    ));
-    summary.push_str(&raw);
-}
-
-impl SupervisorRun {
-    fn args_with_trusted_lock(&self) -> Vec<String> {
-        let exe = std::env::current_exe()
-            .expect("current exe")
-            .to_string_lossy()
-            .into_owned();
-        let mut args = base_supervisor_args();
-        authority_pikes(&mut args, &["--trusted-locker", &exe]);
-        fallback_fixture(
-            &mut args,
-            "fallback-healthy",
-            &self.proof_dir,
-            &["--lifetime-ms", "300"],
-        );
-        add_flag(&mut args, "--fallback-ready-file", "ready");
-        args
-    }
-}
-
-#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
-#[test]
-fn session_fallback_court_locked_and_lost_refuse_fallback() {
-    let started = Instant::now();
-    let mut summary = String::new();
-    summary.push_str("scenario=locked-lost-refuse-fallback-auth-required\n");
-    summary.push_str("court_kind=contract-test fixture_job=no-unlocked-fallback\n");
-    for (name, expect_lost) in [("locked", false), ("lost", true)] {
-        let mut run = SupervisorRun::new(&format!("lock-{name}"));
-        lock_then_kill_authority(&mut run, expect_lost, &mut summary);
-        summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
-    }
-    write_artifact("locked-lost-refused", &summary);
-}
-
-fn rollback_scenario(
-    label: &str,
-    fallback_mode: &str,
-    extra_fallback: &[&str],
-    extra_supervisor: &[&str],
-    summary: &mut String,
-) {
-    let mut run = SupervisorRun::new(label);
-    let mut args = base_supervisor_args();
-    for pair in extra_supervisor.chunks(2) {
-        args.push(pair[0].to_string());
-        args.push(pair[1].to_string());
-    }
-    authority_pikes(&mut args, &["--test-session-exit-after-status", "1"]);
-    fallback_fixture(&mut args, fallback_mode, &run.proof_dir, extra_fallback);
-    add_flag(&mut args, "--fallback-ready-file", "ready");
-    run.spawn(&args);
-    let running = run.wait_receipt(
-        |m| {
-            m.get("phase").map(String::as_str) == Some("authority_running")
-                && m.get("authority_role").map(String::as_str) == Some("rollback")
-                && m.get("last_lock_state").map(String::as_str) == Some("unlocked")
-        },
-        RUN_TIMEOUT,
-        "rollback fresh Pikes authority running unlocked",
-    );
-    assert_eq!(running.get("fallback_used").map(String::as_str), Some("1"));
-    assert_eq!(
-        running.get("fallback_healthy").map(String::as_str),
-        Some("0")
-    );
-    assert_eq!(
-        running.get("fallback_attempts").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(running.get("rollback_used").map(String::as_str), Some("1"));
-    assert_eq!(
-        running.get("rollback_attempts").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(
-        running.get("authority_attempts").map(String::as_str),
-        Some("3")
-    );
-    assert!(run.dir("fallback-1").is_dir());
-    assert!(proof_files(&run.proof_dir).contains(&"fallback-attempted.txt".to_string()));
-    let rollback_dir = run.dir("rollback-1");
-    assert!(rollback_dir.is_dir());
-    assert_eq!(
-        running
-            .get("rollback_runtime_dir")
-            .map(String::as_str)
-            .unwrap_or("-"),
-        rollback_dir.to_string_lossy()
-    );
-    for n in 1..=3 {
-        assert!(run.dir(&format!("authority-{n}")).is_dir());
-        assert!(!runtime_entries(&run.dir(&format!("authority-{n}")))
-            .iter()
-            .any(|e| e == "fixture-session"));
-    }
-    let entries = runtime_entries(&rollback_dir);
-    assert!(entries.contains(&"ctl.sock".to_string()));
-    assert!(entries.contains(&"wayland-0".to_string()));
-    assert!(!run.dir("fallback-2").exists());
-    assert!(!run.dir("rollback-2").exists());
-    assert!(!run.dir("authority-4").exists());
-    let rollback_pid = read_pid_file(&run.root, "rollback-1");
-    for n in 1..=3 {
-        let authority_pid = read_pid_file(&run.root, &format!("authority-{n}"));
-        assert_ne!(rollback_pid, authority_pid);
-    }
-    // Clean shutdown of the fresh rollback Pikes session.
-    run.quit_runtime(&rollback_dir);
-    let receipt = run.final_receipt(T, EXIT_OK);
-    assert_eq!(
-        receipt.get("outcome").map(String::as_str),
-        Some("rollback_exited_clean")
-    );
-    assert_eq!(receipt.get("rollback_used").map(String::as_str), Some("1"));
-    assert_eq!(
-        receipt.get("rollback_attempts").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(
-        receipt.get("fallback_attempts").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(
-        receipt.get("authority_attempts").map(String::as_str),
-        Some("3")
-    );
-    let raw = run.receipt_raw();
-    summary.push_str(&format!("case={label} fallback_mode={fallback_mode}\n"));
-    summary.push_str(&raw);
-}
-
-#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
-#[test]
-fn session_fallback_court_fallback_failure_rolls_back_bounded() {
-    let started = Instant::now();
-    let mut summary = String::new();
-    summary.push_str("scenario=fallback-failure-rollback-fresh-pikes\n");
-    summary.push_str("court_kind=contract-test fixture_job=posix-sh-fallback-failure\n");
-    rollback_scenario(
-        "fallback-start-fail",
-        "fallback-fail-exit",
-        &[],
-        &[],
-        &mut summary,
-    );
-    rollback_scenario(
-        "fallback-health-timeout",
-        "fallback-fail-timeout",
-        &[],
-        &["--fallback-start-timeout-ms", "600"],
-        &mut summary,
-    );
-
-    summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
-    write_artifact("fallback-rollback", &summary);
-}
-
-#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
-#[test]
-fn session_fallback_court_both_fail_bounded_auth_required() {
-    let started = Instant::now();
-    let mut run = SupervisorRun::new("both-fail");
-    let mut args = base_supervisor_args();
-    authority_pikes(&mut args, &["--test-session-exit-after-status", "1"]);
-    fallback_fixture(&mut args, "fallback-fail-exit", &run.proof_dir, &[]);
-    add_flag(&mut args, "--fallback-ready-file", "ready");
-    add_flag(&mut args, "--rollback", "/bin/false");
-    run.spawn(&args);
-    let receipt = run.final_receipt(RUN_TIMEOUT, EXIT_AUTH_REQUIRED);
-    assert_eq!(
-        receipt.get("outcome").map(String::as_str),
-        Some("auth_required")
-    );
-    assert_eq!(receipt.get("fallback_used").map(String::as_str), Some("1"));
-    assert_eq!(
-        receipt.get("fallback_attempts").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(receipt.get("rollback_used").map(String::as_str), Some("1"));
-    assert_eq!(
-        receipt.get("rollback_attempts").map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(
-        receipt.get("authority_attempts").map(String::as_str),
-        Some("3")
-    );
-    assert_eq!(
-        receipt.get("last_lock_state").map(String::as_str),
-        Some("unknown")
-    );
-    assert_eq!(receipt.get("exit_code").map(String::as_str), Some("3"));
-    assert!(run.dir("fallback-1").is_dir());
-    assert!(run.dir("rollback-1").is_dir());
-    assert!(!run.dir("fallback-2").exists());
-    assert!(!run.dir("rollback-2").exists());
-    assert!(!run.dir("authority-4").exists());
-    let entries = runtime_entries(&run.dir("rollback-1"));
-    assert!(!entries.contains(&"ctl.sock".to_string()));
-    assert!(proof_files(&run.proof_dir).contains(&"fallback-attempted.txt".to_string()));
-    let raw = run.receipt_raw();
-    assert!(raw.contains("auth_reason=rollback_failed"), "{raw}");
-    let transitions: usize = receipt
-        .get("transitions")
+    assert!(!run.dir("fallback-1").exists());
+    assert!(!run.dir("authority-2").exists());
+    assert!(!run.proof_dir.join("fallback-ran.txt").exists());
+    let survivor_text =
+        fs::read_to_string(run.proof_dir.join("survivor-pid.txt")).expect("survivor proof");
+    let survivor_pid: u32 = survivor_text
+        .trim()
+        .strip_prefix("pid=")
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+        .expect("survivor pid");
     assert!(
-        transitions <= 64,
-        "transition/receipt bound violated: {transitions}"
+        !Path::new(&format!("/proc/{survivor_pid}")).exists(),
+        "authorized terminal cleanup must bounded-retire the stubborn child"
     );
+    let authority_pgid = read_pid_file(&run.root, "authority-1");
+    assert_eq!(
+        group_members(authority_pgid),
+        0,
+        "no surviving processes may remain in the authority process group"
+    );
+    self_assert_bounded_transitions(&receipt);
+    let raw = run.receipt_raw();
+    assert!(raw.contains("kind=retirement_unproven"), "{raw}");
     let mut summary = String::new();
-    summary.push_str("scenario=both-fail-bounded-auth-required\n");
-    summary.push_str(
-        "court_kind=contract-test fixture_job=posix-sh-fallback-and-/bin/false-rollback\n",
-    );
+    summary.push_str("scenario=surviving-child-blocks-fallback-fail-closed\n");
+    summary.push_str("court_kind=contract-test fixture_job=stubborn-grandchild-process-group\n");
     summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
     summary.push_str(&raw);
-    write_artifact("both-fail", &summary);
+    write_artifact("surviving-child", &summary);
 }
 
 #[ignore = "run via ./lab/run session-fallback-court (contract court)"]
 #[test]
-fn session_fallback_court_unknown_mid_run_fails_closed() {
+fn session_fallback_court_fallback_failure_bounded_auth_no_loop() {
     let started = Instant::now();
-    let mut run = SupervisorRun::new("unknown-midrun");
-    let marker = run.root.join("authority-once.marker");
-    let script = fixture_script();
-    let mut args = base_supervisor_args();
-    add_flag(&mut args, "--authority", "/bin/sh");
-    for value in [
-        script.to_string_lossy().into_owned(),
-        "authority-unknown-once".to_string(),
-        "--pikes".to_string(),
-        pikes_bin().to_string_lossy().into_owned(),
-        "--runtime-dir".to_string(),
-        "{runtime-dir}".to_string(),
-        "--marker".to_string(),
-        marker.to_string_lossy().into_owned(),
+    let mut summary = String::new();
+    summary.push_str("scenario=fallback-failure-bounded-auth-no-loop\n");
+    summary.push_str("court_kind=contract-test fixture_job=posix-sh-fallback-failure\n");
+    for (name, mode, extra, extra_supervisor) in [
+        (
+            "fallback-start-fail",
+            "fallback-fail-exit",
+            Vec::<&str>::new(),
+            Vec::<(&str, &str)>::new(),
+        ),
+        (
+            "fallback-health-timeout",
+            "fallback-fail-timeout",
+            vec!["--lifetime-ms", "5000"],
+            vec![("--fallback-start-timeout-ms", "500")],
+        ),
     ] {
-        add_flag(&mut args, "--authority-arg", &value);
+        let mut run = SupervisorRun::new(name);
+        let mut args = base_supervisor_args();
+        args.push("--freshly-authenticated-startup".to_string());
+        for (flag, value) in extra_supervisor {
+            add_flag(&mut args, flag, value);
+        }
+        add_flag(&mut args, "--authority", "/bin/false");
+        fallback_fixture(&mut args, mode, &run.proof_dir, &extra);
+        add_flag(&mut args, "--fallback-ready-file", "ready");
+        run.spawn(&args);
+        let receipt = run.final_receipt(T, EXIT_AUTH_REQUIRED);
+        assert_eq!(
+            receipt.get("outcome").map(String::as_str),
+            Some("auth_required")
+        );
+        assert_eq!(
+            receipt.get("last_auth_reason").map(String::as_str),
+            Some("fallback_failed")
+        );
+        assert_eq!(receipt.get("fallback_used").map(String::as_str), Some("1"));
+        assert_eq!(
+            receipt.get("fallback_attempts").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            receipt.get("cleanup_retirement").map(String::as_str),
+            Some("proven")
+        );
+        assert!(run.dir("fallback-1").is_dir());
+        assert!(!run.dir("fallback-2").exists());
+        assert!(!run.dir("authority-2").exists());
+        assert!(!run.dir("rollback-1").exists());
+        assert!(run.proof_dir.join("fallback-attempted.txt").is_file());
+        self_assert_bounded_transitions(&receipt);
+        let raw = run.receipt_raw();
+        assert!(raw.contains("kind=fallback_failed"), "{raw}");
+        summary.push_str(&format!("case={name} fallback_mode={mode}\n"));
+        summary.push_str(&raw);
     }
+    summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
+    write_artifact("fallback-failure-bounded", &summary);
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_authorized_hung_termination_fail_closed() {
+    let started = Instant::now();
+    let mut run = SupervisorRun::new("authorized-hung");
+    let mut args = base_supervisor_args();
+    args.push("--freshly-authenticated-startup".to_string());
+    add_flag(&mut args, "--authorized-terminate-unresponsive-ms", "300");
+    authority_pikes(&mut args, &["--test-session-stall-status-after", "1"]);
     fallback_fixture(
         &mut args,
         "fallback-healthy",
         &run.proof_dir,
-        &["--lifetime-ms", "300"],
+        &["--lifetime-ms", "200"],
     );
     add_flag(&mut args, "--fallback-ready-file", "ready");
     run.spawn(&args);
-    let receipt = run.final_receipt(RUN_TIMEOUT, EXIT_AUTH_REQUIRED);
+    run.wait_receipt(
+        |m| {
+            m.get("phase").map(String::as_str) == Some("authority_running")
+                && m.get("session_begun").map(String::as_str) == Some("1")
+        },
+        T,
+        "authority running before authorized hung termination",
+    );
+    let pid = read_pid_file(&run.root, "authority-1");
+    let receipt = run.final_receipt(T, EXIT_AUTH_REQUIRED);
     assert_eq!(
         receipt.get("outcome").map(String::as_str),
         Some("auth_required")
     );
     assert_eq!(
-        receipt.get("authority_attempts").map(String::as_str),
-        Some("2")
+        receipt.get("last_auth_reason").map(String::as_str),
+        Some("authorized_termination")
     );
     assert_eq!(
-        receipt.get("failures_in_window").map(String::as_str),
-        Some("1")
+        receipt.get("health").map(String::as_str),
+        Some("confirmed_terminated")
     );
     assert_eq!(
-        receipt.get("last_lock_state").map(String::as_str),
-        Some("unknown")
+        receipt.get("cleanup_retirement").map(String::as_str),
+        Some("proven")
     );
     assert_eq!(receipt.get("fallback_used").map(String::as_str), Some("0"));
-    assert_eq!(
-        receipt.get("fallback_attempts").map(String::as_str),
-        Some("0")
-    );
-    assert_eq!(receipt.get("rollback_used").map(String::as_str), Some("0"));
-    assert!(marker.is_file(), "first instance ran and set marker");
-    assert!(run.dir("authority-1").is_dir());
-    assert!(run.dir("authority-2").is_dir());
-    assert!(!run.dir("authority-3").exists());
     assert!(!run.dir("fallback-1").exists());
+    assert!(!run.dir("authority-2").exists());
     assert!(proof_files(&run.proof_dir).is_empty());
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert_eq!(group_members(pid), 0);
+    self_assert_bounded_transitions(&receipt);
     let raw = run.receipt_raw();
-    assert!(raw.contains("auth_reason=session_state_unknown"), "{raw}");
-    assert!(raw.contains("kind=authority_restart"), "{raw}");
+    assert!(raw.contains("kind=health_degraded"), "{raw}");
+    assert!(raw.contains("kind=authority_terminated"), "{raw}");
     let mut summary = String::new();
-    summary.push_str("scenario=unknown-mid-run-fail-closed\n");
-    summary.push_str("court_kind=contract-test fixture_job=authority-dies-before-status\n");
+    summary.push_str("scenario=authorized-hung-termination-fail-closed\n");
+    summary.push_str("court_kind=contract-test fixture_job=explicit-authorized-termination\n");
+    summary.push_str("automatic_kill_on_timeout=no\n");
     summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
     summary.push_str(&raw);
-    write_artifact("unknown-midrun", &summary);
+    write_artifact("authorized-hung", &summary);
 }

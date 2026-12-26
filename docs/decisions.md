@@ -4487,3 +4487,89 @@ integration or model is implemented.
   pipeline/Propose/Validate/Apply transaction is introduced (requires new
   decision, redaction/bounds tests and missing/stalled/malformed-response
   courts).
+
+## D60 — Simplify the P0 session supervisor: reauth after session start, non-destructive health, proven process retirement and production fallback environment
+
+- **Context:** reviewer P0 findings on the D56 supervisor: (1) cached
+  unlocked state/freshness was treated as proof; (2) bounded waiting did not
+  prove process retirement or cover child/grandchild processes; (3) a missed
+  probe could destroy the desktop; (4) the supervisor was becoming a session
+  manager (~2,225 lines in the two main files); (5) production fallback erased
+  the user environment/config/themes and blindly inherited/created
+  `WAYLAND_DISPLAY`.
+- **What changed (removed rather than added):** removed the authority failure
+  ring/window, `UNLOCKED_FRESHNESS_MS`, confirmed-unlocked restarts,
+  3-failure threshold, locked/engaging/lost/unknown status gates, authority
+  roles, rollback command/attempts and `--rollback*` flags. Lock state is now
+  diagnostic evidence only, never a restart/fallback decision input. New
+  conservative policy (`src/core/session_supervisor.rs`) has observational
+  health states `Starting`/`Healthy`/`TemporarilyUnresponsive`/`Degraded`/
+  `ConfirmedTerminated`/`PendingRetirement`; missed/error probes or readiness
+  timeouts only update health and preserve the session (no kill/restart/
+  fallback). A missed probe never terminates; the only timeout termination path
+  is the explicitly configured `--authorized-terminate-unresponsive-ms`,
+  which fails closed with `authorized_termination`.
+- **Reauthentication latch:** the first valid status latches `session_begun=1`
+  (one authority attempt). Clean exit after a begun session completes
+  `authority_exited_clean`; any other termination requires trusted
+  reauthentication (`outcome=auth_required`, `auth_reason=
+  reauthentication_required`, exit 3, no restart/fallback). A lock acquired and
+  authority death between supervisor polls deterministically yields this
+  result even with the startup proof flag set.
+- **Startup fallback:** one fallback attempt only with the explicit trusted
+  context `--freshly-authenticated-startup` proof (argv only; env spoof
+  ignored), while `session_begun` is still false, a fallback is configured,
+  and previous process-group retirement is proven. Startup failure without
+  those conditions fails closed (`startup_unproven`/`fallback_not_configured`).
+  Fallback failure/timeout fails closed (`fallback_failed`); no rollback or
+  loop. The latch prevents automatic login/spoofed startup from bypassing
+  required reauthentication after a protected Pikes session began.
+- **Safe retirement:** authority/fallback children run in their own process
+  group (`process_group(0)`; workers inherit it), direct child reaped via
+  `try_wait`, bounded `/proc/<pid>/stat` process-group inspection excluding
+  zombies verifies no surviving child/grandchild before any replacement. If
+  survivors remain, the result is `pending_retirement`/`retirement_unproven`,
+  exit 3, and no fallback/replacement is launched (no seat/DRM competition).
+  Explicitly authorized termination paths (terminal teardown and
+  `--authorized-terminate-unresponsive-ms`) do bounded process-group SIGTERM
+  then SIGKILL and prove retirement; no new resource manager is built.
+- **Production fallback environment:** authority still gets `env_clear()` with
+  fresh private runtime/home. Fallback now preserves normal user environment/
+  configuration/home/themes/session services while using a fresh session-scoped
+  private `XDG_RUNTIME_DIR` and stripping stale compositor variables
+  (`WAYLAND_*`, `HYPRLAND_*`, `PIKES_*`, `DISPLAY`, `XAUTHORITY`, session-desktop
+  labels, startup tokens). `WAYLAND_DISPLAY` is stripped, not inherited;
+  fixture proof asserts preserved HOME/config/theme, fresh runtime dir, absent
+  stale env/sockets and no authority state leakage.
+- **Line-count reduction:** `src/core/session_supervisor.rs` + `src/supervisor.rs`
+  went from 1,336 + 889 = 2,225 lines to 761 + 991 = 1,752 lines (-473, -21%),
+  while removing lock/freshness/failure-ring/restart/rollback/role state and
+  adding health, retirement-proof and production-environment behavior.
+- **Executed validation (bounded offline Docker lab, fresh artifacts):**
+  `./lab/run test` **238 passed + 19 ignored** (`test-1798301558`; lib 103,
+  session_supervisor 6, session_fallback_court 7 ignored);
+  `./lab/run session-fallback-court` **7/7** (`session-fallback-court-1798301601`,
+  labeled contract tests, real Hyprland NOT RUN); `./lab/run faults`
+  **101/101 copy + 101/101 arena** (`faults-1798301611`); app/wm/layer 2/2 each,
+  lock 4/4, fallback 7/7, omarchy 1/1
+  (`app-court-1798301613`/`wm-court-1798301614`/`layer-court-1798301615`/
+  `lock-court-1798301616`/`fallback-court-1798301617`/`omarchy-court-1798301636`);
+  bounded integrated smoke **1000/1000** (`faults-extended-1798301643`);
+  footprint `footprint-1798301665`: unstripped **26,601,880 B**, stripped
+  **2,481,416 B**, 64 normal/70 all-edge crates, all hook strings (incl. new
+  `test-session-stall-status-after`) ABSENT, production supervisor fail-closed
+  check exit 3/outcome `auth_required`/`last_lock_state=unknown`, RSS baseline
+  3392 KiB. fmt-fix/fmt/clippy default and feature clippy (`lock-fixture,lab-hooks,
+  accelerated-gl`) PASS.
+- **Honest non-claims:** POSIX sh fixture contract only; **real Hyprland
+  execution NOT RUN** (gate OPEN); no login manager/PAM/seat/logind/libseat/VT
+  implementation in Pikes; no host login/config/device change; no physical
+  GPU/DRM; full 100k/bench/guest courts NOT RUN (supervisor separate; only a
+  lab-hooks status-stall hook/control branch changed in the authority, covered
+  by default tests + bounded integrated 1000/1000 smoke).
+- **Reverse if:** real login/PAM/session-manager or Hyprland execution is
+  introduced (must preserve the session-start reauthentication latch and
+  trusted startup-proof boundary); retirement proof or environment policy
+  changes (re-run default tests + all 7 contract scenarios); the supervisor
+  acquires authority state carryover or becomes a session manager (reject or
+  require a new decision).

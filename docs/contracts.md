@@ -3707,187 +3707,192 @@ no nested/physical session evidence.
   LLM/model integration; synthetic QEMU TCG guest courts are labelled
   separately.
 
-## 30. P0 safe session-supervisor with fresh-session fallback/rollback (`./lab/run session-fallback-court`, D56)
+## 30. Simplified P0 session-supervisor: reauth after session start, non-destructive health, proven retirement, production fallback environment (`./lab/run session-fallback-court`, D60)
 
-- **Scope and non-claims:** Pikes adds a separate, bounded session-supervisor
-  process for the case where the Pikes authority itself cannot recover. It is
-  NOT part of the authority, frame path, input dispatch or worker IPC path, owns
-  no Wayland protocol objects/sockets/client connections/snapshots, adds no
-  crate, runs no LLM/model, modifies no login/PAM/seat/DRM configuration and
-  raises no privilege. It is launched only by an external session/login
-  manager in a future integration; in this lab it is exercised with the pinned
-  image, bounded timeouts and a POSIX sh fixture command. **Real Hyprland
-  execution is NOT RUN** in this bounded lab; see the explicit contract-test
-  vs real-Hyprland definition below. The supervisor never claims to be a
-  Hyprland compatibility layer or a PAM/login implementation.
-- **Process modes and separation (`src/supervisor.rs`, `src/core/session_supervisor.rs`):**
-  `pikes session-supervisor --runtime-root DIR ...` (also reachable through the
-  argv0 alias `pikes-session`) runs the IO glue in a separate process. The pure
-  decision policy lives in `src/core/session_supervisor.rs` (`#![deny(unsafe_code)]`,
+- **Scope and non-claims:** Pikes provides a separate, bounded
+  session-supervisor process and pure policy for authority lifecycle
+  reporting, verified fallback, safe resource retirement and startup failure
+  reporting. It is NOT part of the authority, frame path, input dispatch or
+  worker IPC path; it owns no Wayland protocol objects/sockets/client
+  connections/snapshots, adds no crate, runs no model, modifies no login/PAM/
+  seat/DRM configuration and raises no privilege. Pikes does NOT implement a
+  login manager, authentication system or general session orchestration: login
+  lifecycle, authentication, seat acquisition and session termination remain
+  delegated to existing Linux/session-manager facilities. In this lab the
+  supervisor is exercised with the pinned image, bounded timeouts and a POSIX
+  sh fixture command. **Real Hyprland execution is NOT RUN**; see the explicit
+  contract-test vs real-Hyprland definition below.
+- **Process modes and separation:** `pikes session-supervisor --runtime-root DIR`
+  (also argv0 alias `pikes-session`) runs the IO glue in a separate process;
+  pure policy lives in `src/core/session_supervisor.rs` (`#![deny(unsafe_code)]`,
   no clocks, IO, process handles, allocations, renderer/DRM/seat tokens or
-  unsafe) and is unit-tested in the default suite. Static guards in
-  `tests/authority_boundary.rs::session_supervisor_policy_is_pure_and_process_separate`
-  require the policy to be clock/process/IO-free and the supervisor module to
-  contain no `crate::session`, `wayland_server`, `smithay`, `sh -c` or `unsafe`.
-  `src/main.rs` routes both `session-supervisor` and the `pikes-session` argv0
-  alias; the production/default build compiles the supervisor without lab
-  hooks.
+  unsafe; fixed 64-entry receipt ring). `tests/authority_boundary.rs::
+  session_supervisor_policy_is_pure_and_process_separate` guards purity and
+  process separation (no `crate::session`, `wayland_server`, `smithay`, `sh -c`
+  or `unsafe` in the glue). `src/main.rs` routes both names; production/default
+  builds compile the supervisor without lab hooks.
+- **Removed complexity (D60):** the previous failure ring/window,
+  `UNLOCKED_FRESHNESS_MS` cached-unlocked eligibility, confirmed-unlocked
+  restarts, 3-failure threshold, locked/engaging/lost/unknown status gates,
+  authority roles, rollback command/attempts and `--rollback*` flags are gone.
+  Lock state is diagnostic only; no restart/fallback decision uses cached lock
+  state or observation freshness. The two supervisor files dropped from 2,225
+  to 1,752 lines while adding process-group retirement proof, health states
+  and the production fallback environment policy.
 - **CLI and bounded configuration:** required `--runtime-root DIR` (absolute,
-  created/validated mode 0700), optional `--receipt PATH` (default
-  `<runtime-root>/supervisor-receipt.txt`), `--authority PATH` + bounded
-  `--authority-arg ARG` (≤ `MAX_CMD_ARGS = 16`, each ≤512 bytes, expanded
-  `{runtime-dir}`/`{home-dir}` placeholders, absolute executable paths only,
-  no shell evaluation), optional `--fallback PATH` + bounded `--fallback-arg`, `--fallback-ready-file NAME`
-  (simple relative filename only), `--rollback PATH` + `--rollback-arg`
-  (default: current Pikes binary `session --runtime-dir {runtime-dir}`), and
-  bounded timeout overrides (`--authority-start-timeout-ms`, `--probe-interval-ms`,
-  `--probe-timeout-ms`, `--fallback-start-timeout-ms`,
-  `--fallback-health-grace-ms`; all range-checked). The default authority is the
-  current binary's `session` mode with a fresh runtime directory.
-- **Fresh session directory layout and environment allowlist:** every authority
-  attempt, fallback attempt and rollback attempt receives a brand-new private
-  runtime directory and home (`<runtime-root>/authority-N`, `fallback-N`,
-  `rollback-N`, `home-<label>`; all created mode 0700; existing paths are an
-  error, never reused). Children are spawned with `env_clear()` plus only:
-  `PATH=/usr/bin:/bin`, `HOME=<fresh home>`, `XDG_RUNTIME_DIR=<fresh runtime>`,
-  `XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_DATA_HOME` under the fresh home,
-  `TMPDIR=<fresh home>/tmp`, `LANG=C`, `LC_ALL=C`, `WAYLAND_DISPLAY=wayland-0`,
-  with a private working directory (`<fresh home>`), stdin `null` and
-  stdout/stderr redirected to a private log under the runtime root. No parent
-  `DISPLAY`/`WAYLAND_SOCKET`/`DBUS_SESSION_BUS_ADDRESS`/
-  `HYPRLAND_INSTANCE_SIGNATURE`/Pikes runtime variables), authority
-  descriptor/socket, Pikes state or client connection is passed. The verified
-  fixture proof records complete env, cwd, PID/PPID and `/proc/$$/fd` links;
-  the court asserts only the allowlisted env keys, fresh paths, no authority
-  runtime/socket tokens and no Pikes sockets inside the fallback runtime dir.
-- **Startup, readiness, health and crash policy (pure deterministic state):**
-  constants `AUTHORITY_MAX_FAILURES = 3`, `AUTHORITY_FAILURE_WINDOW_MS = 60_000`,
-  `AUTHORITY_FAILURE_RING_CAPACITY = 8`, `AUTHORITY_START_TIMEOUT_MS = 10_000`
-  (default; override bounded ≥100 ms), `AUTHORITY_PROBE_INTERVAL_MS = 200`
-  (default), `AUTHORITY_PROBE_TIMEOUT_MS = 1_000`, `UNLOCKED_FRESHNESS_MS = 2_000`,
-  `FALLBACK_MAX_ATTEMPTS = 1`, `FALLBACK_START_TIMEOUT_MS = 10_000`,
-  `FALLBACK_HEALTH_GRACE_MS = 500`, `ROLLBACK_MAX_ATTEMPTS = 1`,
-  `RECEIPT_CAPACITY = 64`. Readiness is a bounded `status` handshake over the
-  existing private `<runtime>/ctl.sock` (no blocking waits or sleeps in the
-  authority; supervisor polls with bounded timeouts/tick). After readiness,
-  periodic status probes sample `lock_phase`; a transport/response failure is a
-  health failure (`ProbeUncertain`, fail-closed). Authority process exit with
-  status 0 after at least one valid status is a clean session end; exit before
-  any status or nonzero/signal exit is a failure. Confirmed-unlocked failures
-  are timestamped in the fixed failure ring: fewer than 3 failures within 60 s
-  restart the authority with fresh runtime state; the third triggers the
-  unrecoverable decision. A `status` response with missing/unknown `lock_phase`
-  fails closed immediately (`UnknownStatus`).
-- **Locked/uncertain fail-closed gating:** fallback eligibility is decided only
-  from the last authoritative state of the *failing authority instance*
-  (state resets to `Unknown` at every fresh start). Fallback is never launched
-  if the last observed state is `engaging`, `locked` or `lost`, if the instance
-  died before its first valid status, if a probe could not confirm state, if
-  the last `Unlocked` observation is older than `UNLOCKED_FRESHNESS_MS` at
-  failure time, or if a malformed status is returned. On any such condition the
-  supervisor does not restart a fresh unlocked authority and does not start a
-  fallback: it terminates its managed child, writes an explicit
-  `outcome=auth_required` receipt and exits with code **3** (trusted
-  authentication/login handoff; no session created, no Hyprland/fallback
-  command executed). Confirmed-locked/lost failure is immediate fail-closed
-  (not retried). If a confirmed-unlocked authority fails 3 times in-window and
-  no fallback is configured, the decision is also `auth_required`
-  (`fallback_not_configured`).
-- **Fresh-session fallback:** only after the confirmed-unlocked failure
-  threshold is reached and a fallback command is configured, and bounded to
-  one attempt (`FALLBACK_MAX_ATTEMPTS = 1`), the supervisor launches the
-  configured fallback with a brand-new private runtime/home as above. No
-  Pikes socket/authority fd/state/client connection is inherited. Health is a
-  configured readiness marker (`--fallback-ready-file NAME` under the fresh
-  runtime) and/or staying alive through `FALLBACK_HEALTH_GRACE_MS`, bounded by
-  `FALLBACK_START_TIMEOUT_MS`; early exit, exit before health or timeout is a
-  fallback failure. A healthy fallback is monitored until it exits; clean exit
-  0 completes with `outcome=fallback_exited_clean` and exit code 0. Fallback
-  is never a looping/re-entering path.
-- **Rollback policy:** if the fallback fails to start, exits before its health
-  contract, times out or exits unexpectedly after health, the supervisor rolls
-  back once (`ROLLBACK_MAX_ATTEMPTS = 1`) to a fresh Pikes authority (configurable
-  `--rollback`; default current binary `session --runtime-dir {runtime-dir}`)
-  with a new `rollback-1` runtime/home. The rollback authority is monitored like
-  a primary authority (must confirm `Unlocked` via status) but failures are
-  terminal (`auth_required`, `rollback_failed`) with no second rollback, no
-  re-entry to fallback and no unbounded retry. If both fallback and rollback
-  fail, the supervisor terminates cleanly with `outcome=auth_required`, exit
-  code 3, explicit transition receipt and no further process launch.
+  mode 0700), optional `--receipt PATH` (default
+  `<runtime-root>/supervisor-receipt.txt`), explicit
+  `--freshly-authenticated-startup` trusted-context proof flag (never read
+  from environment), `--authority PATH` + bounded `--authority-arg ARG`
+  (`MAX_CMD_ARGS = 16`, each ≤512 bytes, `{runtime-dir}`/`{home-dir}`
+  placeholders, absolute executables only, no shell evaluation), optional
+  `--fallback PATH` + `--fallback-arg`, `--fallback-ready-file NAME` (simple
+  relative filename), and bounded range-checked overrides
+  `--probe-interval-ms`, `--probe-timeout-ms`, `--fallback-start-timeout-ms`,
+  `--authorized-terminate-unresponsive-ms`. Defaults: authority start timeout
+  10 s, probe interval 200 ms, probe timeout 1 s, fallback start timeout 10 s,
+  fallback health grace 500 ms, retirement proof timeout 500 ms. The default
+  authority is the current binary's `session` mode with a fresh runtime
+  directory.
+- **Health state semantics (pure deterministic state):** states `Starting`,
+  `Healthy`, `TemporarilyUnresponsive` (missed/error probe), `Degraded`
+  (≥ `DEGRADED_AFTER_MISSES = 3` consecutive misses), `ConfirmedTerminated`
+  (process exit/wait status proven) and `PendingRetirement`. A missed/error
+  probe or readiness timeout NEVER kills, signals, restarts or launches a
+  fallback; it only records/updates health and keeps the existing session
+  alive. A valid status observation resets health to `Healthy` (transition
+  `health_recovered`). Missing/unknown `lock_phase` or malformed status is
+  treated as a probe error (session preserved), not an immediate kill. There
+  is no automatic kill on timeout. A genuinely unrecoverable hang has a
+  separately authorized, fail-closed termination path: only when launched with
+  `--authorized-terminate-unresponsive-ms N` may the supervisor terminate the
+  authority process group after N ms continuously unresponsive, then report
+  `auth_required` / `authorized_termination` (exit 3). Without that explicit
+  flag the session is preserved indefinitely and only reported.
+- **Session-start latch, reauthentication and lock regression:** the first
+  valid status response latches `session_begun=1` (single authority attempt,
+  no restarts). A clean exit after a begun session completes with
+  `outcome=authority_exited_clean` (exit 0). Any other authority termination
+  after a begun session is `ConfirmedTerminated` → trusted reauthentication
+  required: `outcome=auth_required`, `auth_reason=reauthentication_required`,
+  `reauthentication_required=1`, exit 3, no restart and no fallback. This
+  holds even if the last observed state was `unlocked`, if the supervisor
+  holds the freshly-authenticated startup flag, or if lock acquisition occurred
+  between supervisor polls (the deterministic between-polls regression);
+  cached unlocked state is never proof of an unlocked session.
+- **Freshly-authenticated startup fallback:** a single fallback attempt is
+  allowed ONLY when all hold: the supervisor was launched with the explicit
+  `--freshly-authenticated-startup` proof (trusted session/login manager
+  context; env spoofing ignored), `session_begun` is still false (no authority
+  status/readiness ever existed for this session), a fallback command is
+  configured, and previous process-group retirement is proven. Otherwise
+  startup failure fails closed (`auth_reason=startup_unproven` or
+  `fallback_not_configured`, exit 3, no fallback). Once a Pikes session has
+  begun, failures are `reauthentication_required`; the startup proof cannot
+  bypass it, so automatic login cannot skip required reauthentication. One
+  fallback attempt only (`FALLBACK_MAX_ATTEMPTS = 1`); fallback failure, early
+  exit or health timeout fails closed with `auth_required`/`fallback_failed`,
+  exit 3, no rollback and no loop.
+- **Safe retirement before replacement:** every authority and fallback child
+  is spawned in its own process group (`process_group(0)`); authority worker
+  children inherit it. The direct child is reaped with `try_wait` (`waitpid`).
+  Before any replacement/fallback launch the supervisor runs a bounded
+  (500 ms) retirement proof using `/proc/<pid>/stat` process-group inspection
+  excluding zombies: it requires the direct child reaped AND zero live
+  processes in that process group (children/grandchildren included). If
+  survivors remain, retirement is unproven: `health=pending_retirement`,
+  `retirement_check=unproven`, `auth_reason=retirement_unproven`, exit 3, and
+  no replacement/fallback is launched (never competing for seat/DRM). Process-
+  group termination happens only through explicitly authorized paths: terminal
+  supervisor teardown (bounded SIGTERM then SIGKILL of the dedicated group,
+  then bounded retirement proof; recorded in `cleanup_retirement`) and the
+  optional `--authorized-terminate-unresponsive-ms` path. No new resource
+  manager is implemented.
+- **Environment policy:** the authority receives `env_clear()` plus fresh
+  private runtime/home paths (`authority-1`, `home-authority-1` with
+  `config`/`cache`/`data`/`tmp`, mode 0700), `PATH=/usr/bin:/bin`, `LANG`/
+  `LC_ALL=C`, private cwd and log. The production fallback preserves the
+  normal user environment/configuration/home/themes and intended session
+  services (`HOME`, `XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_DATA_HOME`, `PATH`,
+  locale, other user variables) while replacing `XDG_RUNTIME_DIR` with a fresh
+  session-scoped private runtime directory and stripping stale
+  compositor-specific variables (`WAYLAND_DISPLAY`, `WAYLAND_SOCKET`,
+  `WAYLAND_*`, `HYPRLAND_*`, `PIKES_*`, `DISPLAY`, `XAUTHORITY`,
+  `XDG_CURRENT_DESKTOP`/`XDG_SESSION_DESKTOP`, `SWAYSOCK`, `I3SOCK`,
+  `DESKTOP_STARTUP_ID`, `XDG_ACTIVATION_TOKEN`). `WAYLAND_DISPLAY` is stripped,
+  never blindly inherited; the fallback creates its own session socket in the
+  fresh runtime dir and stale sockets from the old runtime dir are absent. No
+  authority runtime/socket/fd/state is passed.
 - **Bounded structured receipt/journal:** every transition/decision is kept in
-  a fixed-capacity ring (`RECEIPT_CAPACITY = 64`, oldest overwritten) in the
-  pure policy and written atomically (mode 0600) to the receipt path on each
-  transition and at exit. Fields include `receipt_version=1`, `outcome`
-  (`running|auth_required|authority_exited_clean|fallback_exited_clean|rollback_exited_clean`),
-  `exit_code` (`pending|0|3`), `phase`, `authority_role`,
-  `authority_attempts`, `rollback_attempts`, `fallback_configured`,
-  `fallback_attempts`, `fallback_used`, `fallback_healthy`, `rollback_used`,
-  `last_lock_state`, `failures_in_window`, `max_authority_failures`,
-  `failure_window_ms`, `unlocked_freshness_ms`, `probe_interval_ms`,
-  `last_authority_runtime_dir`, `rollback_runtime_dir`, `fallback_runtime_dir`,
-  `transitions`, `receipt_entries` and `transition_<i>=kind=... attempt=...
-  failures=... lock_state=... failure=... auth_reason=... completion=... now_ms=...`.
-  Child PID files (`<label>.pid`) and spawn-error log live only under the
-  private runtime root. The receipt is outside the authority hot path.
+  a fixed-capacity ring (`RECEIPT_CAPACITY = 64`, oldest overwritten) in pure
+  policy and written atomically (mode 0600) on transitions/exit. Fields:
+  `receipt_version=1`, `outcome` (`running|auth_required|authority_exited_clean|
+  fallback_exited_clean`), `exit_code` (`pending|0|3`), `phase`, `health`,
+  `session_begun`, `freshly_authenticated_startup`, `fallback_configured`,
+  `fallback_attempts`, `fallback_used`, `fallback_healthy`, `last_lock_state`,
+  `last_auth_reason`, `reauthentication_required`, `probe_interval_ms`,
+  `retirement_check`, `retirement_survivors`, `cleanup_retirement`,
+  `cleanup_survivors`, `last_authority_runtime_dir`, `fallback_runtime_dir`,
+  `transitions`, `receipt_entries`, `now_ms` and `transition_<i>=kind=...
+  attempt=... health=... lock_state=... auth_reason=... completion=...
+  now_ms=...`. Child PID files and spawn-error log stay under the private
+  runtime root. The receipt is outside the authority hot path.
 - **Executable contract court (`./lab/run session-fallback-court`, artifacts
   `lab/artifacts/session-fallback-court-*`):** `tests/session_fallback_court.rs`
-  (feature `lab-hooks`, `#[ignore]` default) runs 7 deterministic scenarios,
-  writing per-scenario artifact files and printing receipts:
-  1. healthy authority → monitor, read-only status round-trip, no fallback,
-     clean `ctl quit` shutdown (`authority_exited_clean`);
-  2. startup failure before status (`/bin/false` early exit and nonexistent
-     authority command) → `auth_required`/`startup_uncertain`, zero fallback
-     attempts, no fallback dir/proof, no retry;
-  3. crash-loop confirmed-unlocked authority (`lab-hooks`
-     `--test-session-exit-after-status 1`, 3 fresh attempts) → fallback launched
-     fresh, fixture health passes, clean `fallback_exited_clean`, env/runtime/
-     fd isolation assertions from the fixture proof;
-  4. locked and lost sessions then authority SIGKILL → `auth_required`
-     (`session_locked`/`session_lost`), no fallback, no new unlocked authority,
-     no fixture launch;
-  5. fallback start failure and fallback health timeout → bounded rollback to
-     fresh Pikes `rollback-1`, healthy unlocked rollback monitored, clean
-     `rollback_exited_clean`, no loop;
-  6. both fallback and rollback fail (`/bin/false`) → bounded explicit
-     `auth_required`/`rollback_failed`, exit 3, no additional attempts;
-  7. unknown mid-run (first instance confirmed unlocked then exits; second dies
-     before creating socket/status) → single restart then fail-closed
-     `auth_required`/`session_state_unknown`, zero fallback.
-  The only lab-only authority hook used is non-default `lab-hooks`
-  `--test-session-exit-after-status N` (deterministic exit shortly after
-  serving N status responses; compiled out of production and verified absent
-  by footprint/boundary checks). Default-suite tests add 16 pure policy unit
-  tests, 3 small `tests/session_supervisor.rs` process tests (fail-closed
-  startup/spawn/clean-exit-before-status, argv0 alias) and one static boundary
-  guard.
+  (features `lock-fixture,lab-hooks`, `#[ignore]` default) runs 7 deterministic
+  labeled contract scenarios with a POSIX sh fixture:
+  1. healthy authority → monitor, healthy/unlocked status, no fallback, clean
+     `ctl quit` shutdown (`authority_exited_clean`);
+  2. freshly-authenticated startup fallback (no Pikes session begun) with
+     production env preservation/cleanup proof (HOME/config/theme retained,
+     `WAYLAND_DISPLAY`/`HYPRLAND_*`/`PIKES_*`/`DISPLAY` stripped, fresh
+     `XDG_RUNTIME_DIR`, no stale socket) and refusal without the explicit
+     startup proof (env spoof ignored);
+  3. authority locks and dies between supervisor polls (5 s probe interval) →
+     `auth_required`/`reauthentication_required`, no restart, no fallback;
+  4. missed probes preserve the session (`health_unresponsive` →
+     `health_degraded`), authority process alive, clean `ctl quit` still
+     completes cleanly; no fallback;
+  5. authority exits leaving a stubborn grandchild in its process group →
+     retirement unproven blocks fallback (`retirement_unproven`,
+     `pending_retirement`, exit 3), authorized terminal cleanup bounded-retires
+     the group (`cleanup_retirement=proven`) and no survivor remains;
+  6. fallback start failure and health timeout fail closed bounded
+     (`fallback_failed`, one attempt, no rollback/loop);
+  7. explicitly authorized termination of a stalled authority fails closed
+     (`authorized_termination`, `confirmed_terminated`, cleanup proven, no
+     replacement).
+  Lab-only authority hooks `--test-session-exit-after-status` and
+  `--test-session-stall-status-after` are non-default `lab-hooks`, compiled
+  out of production and verified absent by footprint/boundary checks.
+  Default-suite tests: 10 pure policy unit tests plus 6 `tests/session_supervisor.rs`
+  process regressions (startup refusal incl. env spoof, fresh-auth startup
+  fallback + env preservation, authority death after session start needs
+  reauth, surviving child retirement fail-closed + cleanup, fallback failure
+  bounded no rollback, argv0 alias) and one static boundary guard.
 - **Exact definition: contract test vs real Hyprland:** the court is a
-  **labeled contract test** using the POSIX sh fixture
-  `lab/session-supervisor-fixture.sh` (no Python, sockets, devices or host
-  effect) as the configured fallback authority-agnostic command. It proves the
-  supervisor policy, fresh-session environment/runtime isolation, fail-closed
-  lock/uncertain gating and bounded rollback/receipt semantics only. It does
+  **labeled contract test** using `lab/session-supervisor-fixture.sh` (POSIX sh,
+  no Python, sockets, devices or host effect). It proves supervisor policy,
+  production fallback environment preservation/cleanup, non-destructive health,
+  reauthentication-required and retirement-proof semantics only. It does
   **not** execute Hyprland, a real desktop session, DRM/KMS/seatd/logind/VT,
   PAM/login authentication, a Hyprland IPC compatibility layer, or any host
   login change. **Real Hyprland investigation (honest outcome):** at the pinned
-  Arch snapshot `extra/hyprland 0.57.2-5` is queryable in the image's local
-  pacman sync database (read-only `pacman -Si`), but it is **not installed**
-  and **NOT RUN**: the image does not include it or its large dependency
-  closure (`aquamarine`, `hyprcursor`, `hyprgraphics`, `hyprland-guiutils`,
-  `hyprlang`, `hyprutils`, `hyprwire`, `lua`, `sdbus-cpp`, `xorg-xwayland`,
-  etc.), and the unprivileged `--cap-drop=ALL` bounded container has no
-  `/dev/dri`, no `/dev/input`, no `/run/seatd.sock`, no logind/VT/DRM master or
-  host seat; installing/network-fetching the package closure would bloat the
-  pinned image and still cannot present. The real Hyprland fallback execution
-  gate therefore remains **OPEN**; no Hyprland execution or compatibility is
-  claimed.
+  Arch snapshot `extra/hyprland 0.57.2-5` is queryable in the local pacman
+  sync database (read-only `pacman -Si`) but is **not installed** and **NOT
+  RUN**; the image lacks it and its dependency closure, and the unprivileged
+  `--cap-drop=ALL` bounded container has no `/dev/dri`, `/dev/input`,
+  `/run/seatd.sock`, logind/VT/DRM master or host seat. The real Hyprland
+  fallback execution gate remains **OPEN**; no Hyprland execution or
+  compatibility is claimed.
 - **Reverse if:** real login/PAM/session-manager integration is introduced
-  (must preserve the fail-closed locked/uncertain path and document the
-  external authentication handoff); real Hyprland execution is attempted in a
-  separately authorized seat/DRM environment (must be labeled separately and
-  not inferred from this fixture court); the supervisor gains state carryover
-  or authority IPC (must re-prove fresh-session isolation and that recovery
-  remains outside the frame/input path); or thresholds/freshness semantics
-  change (re-run the pure unit tests and all 7 court scenarios).
+  (must preserve the reauthentication latch and document the trusted startup
+  proof boundary); real Hyprland execution is attempted in a separately
+  authorized seat/DRM environment (label separately, never inferred from this
+  fixture court); the supervisor gains state carryover or authority IPC (must
+  re-prove fresh-session isolation and that recovery stays outside the frame/
+  input path); or health/retirement thresholds change (re-run pure unit tests
+  and all 7 court scenarios).
 
 ## 31. Integrated 100,000-recovery extended suite contract (`--suite integrated`, D57)
 

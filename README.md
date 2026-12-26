@@ -37,9 +37,10 @@ minimal real layer-shell panel/theme court, M1.4 fail-closed secure session
 locking court, a guest-only seat broker/virtual-device kernel input court
 (uinput/evdev inside the disposable QEMU guest, D50/§26), M2 Steps 0/(a), a
 bounded accelerated-to-software presenter fallback preserving connections/
-scene/input/lock state (D51/§27), a bounded P0 separate session-supervisor
-fallback/rollback contract with locked/uncertain auth-required policy and a
-labeled contract-only Hyprland handoff (D56/§30), a P0 integrated
+scene/input/lock state (D51/§27), a bounded P0 simplified session-supervisor
+contract with reauthentication after session start, non-destructive health,
+proven process retirement, production fallback environment and a labeled
+contract-only Hyprland handoff (D60/§30), a P0 integrated
 100,000-recovery extended campaign covering lock, fallback, layer,
 input-source and Omarchy paths (D57/§31), a bounded M2(c) guest seam
 experiment, and M2 pre-work.**
@@ -235,23 +236,25 @@ This is not a daily-driver compositor yet.
   evaluation. `./lab/run footprint` proves the default no-lab-hooks release
   binary includes `diagnose` and adapter export while hook strings stay
   absent; no LLM/inference, daemon or systemd dependency exists.
-- **P0 safe session supervisor / emergency fallback contract** (`pikes
+- **P0 simplified session supervisor / emergency fallback contract** (`pikes
   session-supervisor`, argv0 alias `pikes-session`, `src/core/session_supervisor.rs`,
-  `src/supervisor.rs`, `docs/contracts.md` §30, D56): separate bounded process
-  (not in authority/frame/input path) launching fresh Pikes authority attempts
-  in fresh 0700 runtime/home with `env_clear()` + allowlisted env, monitoring
-  readiness/health/lock state via the existing control socket. Confirmed
-  unlocked crash-loop (3 failures/60 s) launches one configured fresh-session
-  fallback; locked/engaging/lost, unknown-before-status, failed-probe, stale
-  unlocked observation or malformed status returns fail-closed
-  `auth_required` (exit 3 + explicit bounded receipt, no fallback, no fresh
-  unlocked session); fallback start/health failure rolls back once to fresh
-  Pikes; both failing terminates cleanly. `./lab/run session-fallback-court`
+  `src/supervisor.rs`, `docs/contracts.md` §30, D60): separate bounded process
+  (not in authority/frame/input path) launching one fresh Pikes authority in a
+  fresh 0700 runtime/home with cleared env, monitoring readiness/health via the
+  control socket without killing on missed probes. The first valid status
+  latches a begun session; later authority termination requires trusted
+  reauthentication (`auth_required`/`reauthentication_required`, exit 3, no
+  restart/fallback), independent of cached lock state. One startup fallback is
+  allowed only with explicit freshly-authenticated startup proof before any
+  session begun and after proven process-group retirement (children/
+  grandchildren); fallback failure fails closed (no rollback/loop). Production
+  fallback preserves user config/home/themes and strips stale compositor env/
+  sockets (including `WAYLAND_DISPLAY`). `./lab/run session-fallback-court`
   **7/7** is explicitly a **labeled contract test** with a POSIX sh fixture
   (`lab/session-supervisor-fixture.sh`). **Real Hyprland execution is NOT RUN**
   (blocked by missing DRM/input/seat/logind/VT in the unprivileged lab and an
-  uninstalled 40+ package closure; package is queryable at the pinned snapshot
-  `extra/hyprland 0.57.2-5`).
+  uninstalled dependency closure; `extra/hyprland 0.57.2-5` is queryable at the
+  pinned snapshot).
 - Pure deterministic session core (`src/core/mod.rs`, no unsafe/I/O/clocks):
   commits, presentation intents, in-flight uses, callback bookkeeping, sealed
   snapshot lifetimes, worker epochs, bounded restart/backoff to `Degraded`,
@@ -895,9 +898,10 @@ This is not a daily-driver compositor yet.
   execution**: M1.5 provides only the bounded native adapter subset
   (`omarchy-state`/workspace/focus) and the Pikes-authored minimal QML slice in
   real Quickshell 0.3.2 (`./lab/run omarchy-court`); the P0 session supervisor
-  is a separate contract-only fallback/rollback path tested with a POSIX sh
-  fixture (no Hyprland launch, no full Hyprland compatibility/emulator, no
-  login/PAM implementation, no host/login changes); the fixture `shell/shell.qml`, plugin host/registry,
+  is a separate contract-only path (fresh-auth startup fallback only, reauth
+  after session start, non-destructive probes, proven process retirement)
+  tested with a POSIX sh fixture (no Hyprland launch, no full Hyprland
+  compatibility/emulator, no login/PAM implementation, no host/login changes); the fixture `shell/shell.qml`, plugin host/registry,
   `omarchy-shell` Unix-socket IPC (`ping`/`applyTheme`/bar widgets/plugin
   targets), `Quickshell.Hyprland`/Hyprland `.socket*`/`hyprctl`/Lua dispatch,
   lock plugin/PAM UI, theme `shell.toml`/assets/live apply, portals, idle,
@@ -1129,51 +1133,63 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   no LLM/runtime integration. (D55 footprint/test counts here are historical;
   fresh P0 numbers are in the next section.)
 
-## P0 session-supervisor status (D56)
+## P0 simplified session-supervisor status (D60)
 
 - **Separate bounded process:** `pikes session-supervisor --runtime-root DIR`
   (or argv0 `pikes-session`) with pure deterministic policy in
-  `src/core/session_supervisor.rs` (16 default unit tests, fixed 8-entry
-  failure ring, fixed 64-entry receipt ring, no clocks/IO/process/unsafe) and
-  process glue in `src/supervisor.rs` (fresh runtime/home per attempt,
-  `env_clear()` + explicit env allowlist, bounded status probes, no shell
-  eval, absolute bounded argv, no new crate, separate from authority/frame/
-  input paths). Static guard:
+  `src/core/session_supervisor.rs` (10 default unit tests, fixed 64-entry
+  receipt ring, no clocks/IO/process/unsafe) and process glue in
+  `src/supervisor.rs` (fresh authority runtime/home; production fallback env;
+  non-destructive probes; process-group retirement proof; no shell eval,
+  bounded absolute argv, no new crate, separate from authority/frame/input
+  paths). Static guard:
   `tests/authority_boundary.rs::session_supervisor_policy_is_pure_and_process_separate`.
-- **Policy:** 3 confirmed-unlocked authority failures within 60 s → one fresh
-  fallback attempt (if configured); fewer restarts fresh; locked/engaging/lost,
-  unknown-before-status, probe failure, stale (>2 s) unlocked observation or
-  malformed status fails closed with `outcome=auth_required`, exit code 3, no
-  fallback and no fresh unlocked authority. Fallback start/health failure rolls
-  back once to fresh Pikes; both failing terminates bounded with explicit
-  receipt; no loop/re-entry. Fresh-session isolation asserted from fixture
-  proof (fresh paths, allowlisted env only, no authority env/fd/socket/state,
-  no Pikes sockets in fallback runtime dir).
+- **Simplified policy (removed cached unlock/freshness/restart/rollback):**
+  health is observational (`starting`/`healthy`/`temporarily_unresponsive`/
+  `degraded`/`confirmed_terminated`/`pending_retirement`); a missed/error probe
+  or readiness timeout never kills/restarts/falls back and preserves the
+  session. The first valid status latches `session_begun=1`; any later
+  authority termination requires trusted reauthentication
+  (`auth_required`/`reauthentication_required`, exit 3, no restart/fallback)
+  regardless of cached unlocked state or lock acquisition between polls. One
+  startup fallback is allowed only with the explicit trusted
+  `--freshly-authenticated-startup` proof (argv only; env spoof ignored),
+  before any session begun, and after process-group retirement proof (direct
+  child reaped + bounded `/proc` pgrp inspection covering children/
+  grandchildren; survivors block fallback fail-closed). Fallback failure fails
+  closed; no rollback/loop. Only an explicitly configured
+  `--authorized-terminate-unresponsive-ms` path may terminate a hung authority
+  and still fails closed. Production fallback preserves HOME/config/data/cache/
+  themes/session services, uses a fresh runtime dir and strips stale
+  `WAYLAND_*`/`HYPRLAND_*`/`PIKES_*`/`DISPLAY` variables (including
+  `WAYLAND_DISPLAY`, never blindly inherited).
 - **Contract court:** `./lab/run session-fallback-court` **7/7**
-  (`session-fallback-court-1798290551`, 4 s, artifacts
-  `lab/artifacts/session-fallback-court-*` per scenario: healthy/no-fallback,
-  startup-unknown auth-required, crash-loop fresh fallback, locked+lost
-  refused, fallback failure rollback, both fail bounded, unknown mid-run fail
-  closed). Explicitly labeled **contract test** using
-  `lab/session-supervisor-fixture.sh`; never presented as real Hyprland.
-- **Real Hyprland blocker:** query `shell-1798289920` found `extra/hyprland
-  0.57.2-5` in the pinned Arch sync database but not installed; 40+
-  dependencies + no `/dev/dri`, `/dev/input`, `/run/seatd.sock`, logind/VT/DRM
-  master/host seat in the `--cap-drop=ALL` container. Real Hyprland execution
-  remains **NOT RUN**, gate OPEN.
+  (`session-fallback-court-1798301601`, artifacts
+  `lab/artifacts/session-fallback-court-*`): healthy; fresh-auth startup
+  fallback + production env preservation/refusal spoof; lock+death between
+  polls reauth; missed probe preserves session; surviving stubborn
+  child/grandchild blocks fallback + bounded cleanup; fallback failure bounded
+  no loop; authorized hung termination fail-closed. Explicitly labeled
+  **contract test** using `lab/session-supervisor-fixture.sh`; never presented
+  as real Hyprland.
+- **Real Hyprland blocker:** `extra/hyprland 0.57.2-5` is queryable in the
+  pinned Arch sync database but not installed; dependency closure absent and no
+  `/dev/dri`, `/dev/input`, `/run/seatd.sock`, logind/VT/DRM master/host seat in
+  the `--cap-drop=ALL` container. Real Hyprland execution remains **NOT RUN**,
+  gate OPEN.
 - **Fresh validation (bounded lab, this checkout):** doctor PASS; fmt-fix/fmt/
-  clippy (default + `lab-hooks` + `lock-fixture,lab-hooks`) PASS; test **236
-  passed + 19 ignored** (109 lib incl. 16 new, 14 authority_boundary, 3 new
-  session_supervisor integration, 7 new ignored session_fallback_court); faults
-  101/101 copy+arena; app/wm/layer 2/2 each; lock 4/4; fallback 7/7; omarchy
-  1/1; session-fallback-court 7/7; bounded WM extended smoke 1000/1000; short
-  synthetic QEMU TCG guest drm-session-court --count 2 PASS; footprint
-  (`footprint-1798290598`): default release unstripped **26,544,136 bytes** /
-  stripped **2,471,384 bytes**, 64 normal / 70 all-edge crates, all checked hook
-  strings absent incl. `test-session-exit-after-status`, production supervisor
-  `/bin/false` fail-closed exit 3/outcome auth_required, ready RSS 4256 KiB.
-  `bench` and full 100k campaigns NOT RUN (supervisor separate; steady-state hot
-  path/authority recovery unchanged except cfg-gated lab-hooks exit hook).
+  clippy default + feature (`lock-fixture,lab-hooks,accelerated-gl`) PASS; test
+  **238 passed + 19 ignored** (lib 103 incl. 10 policy, authority_boundary 14,
+  session_supervisor 6, 7 ignored session_fallback_court); faults 101/101
+  copy+arena; app/wm/layer 2/2 each; lock 4/4; fallback 7/7; omarchy 1/1;
+  session-fallback-court 7/7; bounded integrated smoke 1000/1000; footprint
+  (`footprint-1798301665`): unstripped **26,601,880 bytes** / stripped
+  **2,481,416 bytes**, 64 normal / 70 all-edge crates, all hook strings absent
+  incl. `test-session-exit-after-status`/`test-session-stall-status-after`,
+  production supervisor `/bin/false` fail-closed exit 3/outcome auth_required,
+  ready RSS 3392 KiB. `bench`, full 100k and guest courts NOT RUN (supervisor
+  separate; only cfg-gated lab-hooks status-stall/exit hooks changed in the
+  authority, covered by default tests + bounded integrated 1000/1000 smoke).
   Full evidence in `docs/evidence.md`.
 
 ## Stage 1 architecture freeze and diagnostic control-plane status (D58–D59)
@@ -1253,7 +1269,7 @@ host. There is no Python anywhere.
 ./lab/run footprint  # default release (no lab-hooks) unstripped vs stripped size, ldd, dependency counts, hook-string/flag/ctl absence, read-only diagnose/export checks and authority RSS baseline
 ./lab/run omarchy-court  # M1.5 native Omarchy adapter + real Quickshell 0.3.2 QML shell slice + two real foot terminals + lock fixture: theme/focus/workspace pixels, pointer-click workspace switch, idle/active/locked worker kills, unchanged PIDs/connections (feature lock-fixture)
 ./lab/run omarchy    # alias for omarchy-court
-./lab/run session-fallback-court  # P0 separate session-supervisor contract court (7 scenarios): fresh-session fallback/rollback, locked/lost/unknown fail-closed auth-required handoff, bounded receipts, POSIX sh fixture fallback (feature lock-fixture,lab-hooks; labeled contract test, NOT real Hyprland execution)
+./lab/run session-fallback-court  # P0 simplified session-supervisor contract court (7 scenarios): fresh-auth startup fallback + production env preservation, reauth after lock/session start, non-destructive missed probes, retirement proof/stubborn survivor, fallback failure bounded, authorized hung termination (feature lock-fixture,lab-hooks; labeled contract test, NOT real Hyprland execution)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
@@ -1288,11 +1304,13 @@ via bounded `--trusted-input-source PATH` allowlist entries; the lab-only
 `--test-presenter-fail MODE[:KIND][:COUNT]` hook requires the non-default
 `lab-hooks` feature; `--presenter software|accelerated|guest` on
 `worker`),
-`pikes session-supervisor --runtime-root DIR [--authority PATH]
-[--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]...
-[--fallback-ready-file NAME] [--rollback PATH] [--rollback-arg ARG]...`
-(also argv0 alias `pikes-session`; separate bounded supervisor/fallback/rollback
-contract process, D56/§30) and `pikes egl-caps`
+`pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup]
+[--authority PATH] [--authority-arg ARG]... [--fallback PATH]
+[--fallback-arg ARG]... [--fallback-ready-file NAME]
+[--authorized-terminate-unresponsive-ms N]`
+(also argv0 alias `pikes-session`; separate bounded supervisor for health
+reporting, reauth-required termination, proven-retirement startup fallback and
+production fallback env, D60/§30) and `pikes egl-caps`
 (requires the same feature; read-only capability probe) and worker
 `--arena-fd`; `./lab/run drm-image` builds/caches pinned QEMU guest artifacts
 (explicit network phase) and `./lab/run drm-court` runs offline synthetic
@@ -1385,7 +1403,7 @@ src/
   core/lock.rs           # pure M1.4 ext-session-lock handshake/constants/secure blank key (deny unsafe)
   core/presenter.rs      # pure neutral presenter mode + bounded one-way fallback policy (deny unsafe)
   core/session_supervisor.rs # pure deterministic session-supervisor policy + bounded receipt (deny unsafe)
-  supervisor.rs          # separate pikes session-supervisor / pikes-session process (fresh env, probes, fallback/rollback, receipt)
+  supervisor.rs          # separate pikes session-supervisor / pikes-session process (fresh env, non-destructive probes, process-group retirement, production fallback env, receipt)
   arena.rs               # authority-owned persistent snapshot arena
   ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing (reused buffers)
   output.rs              # headless frame file with torn-frame detection
@@ -1427,15 +1445,15 @@ tests/
   fallback_court.rs      # ignored D51 feature-gated real foot/waybar accelerated-to-software fallback court (run via ./lab/run fallback-court)
   omarchy_adapter.rs     # M1.5 default-suite adapter state/commands/watch/fail-closed tests
   omarchy_court.rs       # ignored M1.5 real Quickshell slice + adapter + two foot + lock worker-kill recovery court (run via ./lab/run omarchy-court)
-  session_supervisor.rs  # default-suite supervisor fail-closed startup/argv0 alias process tests
+  session_supervisor.rs  # default-suite supervisor regressions (reauth after session start, fresh-auth startup fallback/env, retirement fail-closed, fallback failure, argv0 alias)
   diagnose.rs            # default-suite bounded/redacted `diagnose` schema, lock truth, recovery counters, stalled-ctl responsiveness and export-adapter tests
-  session_fallback_court.rs # ignored P0 contract court: fresh-session fallback/rollback + locked/lost/unknown fail-closed (run via ./lab/run session-fallback-court)
+  session_fallback_court.rs # ignored P0 contract court: fresh-auth startup fallback/env, reauth after lock/session start, missed probe preservation, retirement proof, fallback failure, authorized hung termination (run via ./lab/run session-fallback-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery headless, WM-enabled and integrated new-path suites (suites, shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock
-  session-supervisor-fixture.sh # P0 POSIX sh contract fixture fallback/unknown-once (NOT real Hyprland, no host effect)
+  session-supervisor-fixture.sh # P0 POSIX sh contract fixture: fallback-* and stubborn process-group survivor authority (NOT real Hyprland, no host effect)
   journal_export.sh      # external bounded/redacted POSIX sh+awk diagnose->JSON journal export adapter (offline-tested, not a daemon)
   omarchy-slice/shell.qml # M1.5 Pikes-authored minimal real Quickshell QML bar slice
 docs/

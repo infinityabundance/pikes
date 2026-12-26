@@ -16,6 +16,10 @@ impl SessionState {
         let mut parts = command.split_whitespace();
         match parts.next() {
             Some("status") => {
+                #[cfg(feature = "lab-hooks")]
+                if !self.note_test_status_request() {
+                    return String::new();
+                }
                 let response = format!("ok\n{}end\n", self.status_text());
                 #[cfg(feature = "lab-hooks")]
                 self.note_test_status_served();

@@ -5111,3 +5111,94 @@ storage are now implemented).
   Xwayland, production auth/seat/logind, real Hyprland fallback execution,
   GPU/physical validation, and typed Observe/Diagnose→Propose/Validate/Apply+
   Verify transaction interface with model-optional diagnostics.
+
+## Record: simplified P0 session supervisor — reauth after session start, non-destructive health probes, proven process retirement and production fallback environment (D60, working tree on `b986dde`)
+
+- **Scope and deletions:** reviewer P0 findings fixed by removing the D56
+  cached-unlocked/freshness eligibility, authority failure ring/window,
+  confirmed-unlocked restarts, 3-failure threshold, locked/engaging/lost/unknown
+  status gates, authority roles, rollback command/attempts and `--rollback*`
+  flags. Lock state is diagnostic only; no decision trusts cached lock state or
+  freshness. `SessionSupervisor` is a single-attempt conservative state machine
+  with observational health states `Starting`/`Healthy`/`TemporarilyUnresponsive`/
+  `Degraded`/`ConfirmedTerminated`/`PendingRetirement`, a `session_begun`
+  latch, one fresh-auth startup fallback attempt, no rollback and a bounded
+  64-entry receipt ring. `src/supervisor.rs` adds process-group containment,
+  bounded retirement proof and production fallback environment policy, and
+  removes the generic session-manager behavior (no login/PAM/seat lifecycle).
+- **Line counts before/after:** `src/core/session_supervisor.rs` 1,336 →
+  **761** (includes 10 unit tests; was 16); `src/supervisor.rs` 889 → **991**;
+  two-file total **2,225 → 1,752 lines (-473, -21%)** while adding retirement
+  proof, health states and production fallback environment. Default tests
+  `tests/session_supervisor.rs` 172 → 528 (6 deterministic process regressions),
+  contract court `tests/session_fallback_court.rs` 980 → 1,021 (7 scenarios),
+  POSIX fixture 125 → 137 lines (stubborn process-group survivor mode).
+- **New policy (deterministic):** missed/error probe or readiness timeout only
+  records `temporarily_unresponsive` then `degraded` (after 3 misses), recovers
+  to `healthy` on a valid status, and never kills/signals/restarts/falls back;
+  missing/unknown lock_phase or malformed status is a probe error preserving the
+  session. Only an explicitly configured `--authorized-terminate-unresponsive-ms`
+  path may terminate a permanently hung group, still failing closed with
+  `auth_required`/`authorized_termination`. First valid status latches
+  `session_begun=1`; clean exit after that is `authority_exited_clean`, any
+  other termination requires `reauthentication_required` (exit 3, no
+  restart/fallback) regardless of cached unlocked state or lock acquisition
+  between polls. Startup fallback requires argv `--freshly-authenticated-startup`
+  (env spoof ignored), no begun session, configured fallback and proven
+  retirement; fallback failure fails closed `fallback_failed` (no rollback/loop).
+- **Retirement proof design:** children spawned with `process_group(0)`
+  (authority workers inherit the group), direct child reaped via `try_wait`,
+  bounded 500 ms `/proc/<pid>/stat` scan excluding zombies verifies zero live
+  process-group members before fallback; survivors produce `pending_retirement`/
+  `retirement_unproven` fail-closed with no fallback/seat/DRM competition.
+  Explicitly authorized terminal teardown and the hung-termination path perform
+  bounded process-group SIGTERM then SIGKILL then retirement proof; receipt
+  records `retirement_check`/`retirement_survivors`/`cleanup_retirement`/
+  `cleanup_survivors`.
+- **Production fallback environment:** authority keeps cleared env + fresh
+  private runtime/home (`authority-1`, `home-authority-1`, mode 0700). Fallback
+  preserves normal user env/config/home/themes/session services (`HOME`,
+  `XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_DATA_HOME`, `PATH`, locale, other user
+  vars), uses a fresh session-scoped `XDG_RUNTIME_DIR`, and strips stale
+  compositor variables (`WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `WAYLAND_*`,
+  `HYPRLAND_*`, `PIKES_*`, `DISPLAY`, `XAUTHORITY`, session-desktop labels,
+  startup tokens). `WAYLAND_DISPLAY` is stripped, never blindly inherited; the
+  fixture proves HOME/config/theme preserved, stale env/socket absent and fresh
+  runtime dir without authority tokens. The session-start latch ensures
+  automatic login / startup proof cannot bypass required reauthentication.
+- **Fresh bounded-lab artifacts (all offline inside Docker, heavy jobs serialized):**
+
+| Command | Result | Artifact / notes |
+|---|---|---|
+| `./lab/run doctor` | **PASS** | `doctor-1798300818` (4 GiB, 0 swap, 2 CPUs, 256 PIDs, unprivileged/offline, pinned image verified) |
+| `./lab/run fmt-fix` / `./lab/run fmt` | **PASS** | `fmt-fix-1798301550`, `fmt-1798301551` |
+| `./lab/run clippy` | **PASS** | `clippy-1798301553` (default features, `-D warnings`) |
+| `./lab/run shell -- cargo clippy --locked --offline --features lock-fixture,lab-hooks,accelerated-gl --all-targets -- -D warnings` | **PASS** | `shell-1798301553` |
+| `./lab/run test` | **PASS** | **238 passed + 0 failed + 19 ignored** (`test-1798301558`; lib 103 incl. 10 supervisor policy; authority_boundary 14; session_supervisor **6**; session_fallback_court 7 ignored; other suites unchanged) |
+| `./lab/run session-fallback-court` | **PASS** | **7/7** contract scenarios (`session-fallback-court-1798301601`; artifacts per scenario: healthy, startup-fresh-fallback+env, death-after-lock, missed-probe, surviving-child, fallback-failure-bounded, authorized-hung) |
+| `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena** (`faults-1798301611`) |
+| `./lab/run app-court` | **PASS** | 2/2 (`app-court-1798301613`) |
+| `./lab/run wm-court` | **PASS** | 2/2 (`wm-court-1798301614`) |
+| `./lab/run layer-court` | **PASS** | 2/2 (`layer-court-1798301615`) |
+| `./lab/run lock-court` | **PASS** | 4/4 (`lock-court-1798301616`) |
+| `./lab/run fallback-court` | **PASS** | 7/7 (`fallback-court-1798301617`) |
+| `./lab/run omarchy-court` | **PASS** | 1/1 (`omarchy-court-1798301636`) |
+| `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded integrated smoke **1000/1000**, wall 12,251 ms, peak 687,083,520 B, `oom_kill=0`, `forbidden_frames_total=0` (`faults-extended-1798301643`) |
+| `./lab/run footprint` | **PASS** | `footprint-1798301665`: unstripped **26,601,880 B** / stripped **2,481,416 B** (saved 24,120,464), 64 normal / 70 all-edge crates, ldd only vdso/libgcc_s/libc/ld-linux, all checked hook strings ABSENT incl. `test-session-stall-status-after`, production hook flags rejected, prod supervisor `/bin/false` exit **3**/`outcome=auth_required`/`last_lock_state=unknown`, prod `diagnose` yes 1714 B + export yes, ready RSS 3392 KiB |
+| `./lab/run bench` | **NOT RUN** | supervisor is a separate process; steady-state frame/input/IPC/recovery hot path unchanged. Not a performance claim. |
+| full 100,000-recovery campaign | **NOT RUN** | supervisor separate; only cfg-gated `lab-hooks` authority status-stall/exit hooks/control branch changed, covered by default tests + bounded integrated 1000/1000 smoke; full campaign remains a separate gate. |
+| short guest `drm-session-court --count 2` | **NOT RUN** | authority hot path/recovery/DRM unchanged; change is a cfg-gated `lab-hooks` status control branch only; prior guest evidence remains separate. |
+| real Hyprland / actual Omarchy shell / Xwayland / PAM / physical GPU | **NOT RUN (gates OPEN)** | real Hyprland still not installed/run; no login manager/PAM/seat/logind/libseat/VT implementation in Pikes; no host changes. |
+
+- **What this proves:** the simplified supervisor on this tree deterministically
+  requires reauthentication after a begun Pikes session (including lock
+  acquisition between polls), preserves sessions on missed probes, blocks
+  startup fallback fail-closed when process-group retirement is unproven but
+  bounded-cleans stubborn survivors, preserves normal user env/config/home/
+  themes while stripping stale compositor env/sockets, and keeps all existing
+  tests/faults/courts plus bounded integrated smoke green.
+- **What this does not prove / honest non-claims:** POSIX sh fixture contract
+  only; real Hyprland execution NOT RUN; no login manager/PAM/authentication/
+  seat lifecycle implementation in Pikes; no host login/config/device changes;
+  no physical GPU/DRM/KMS/scanout; no bench/full-100k/guest claims. Full
+  remaining gates unchanged (`docs/compatibility-profile.md`).

@@ -5,7 +5,7 @@
   `470ba00c2fc246eaa5903863d9a81c48225687e1` (`lab/omarchy.lock`).
 - **Hyprland version target observed:** `extra/hyprland 0.57.2-5` is queryable
   in the pinned Arch snapshot's sync database (`lab/image.lock`), **not
-  installed and NOT RUN** (see `docs/contracts.md` §30, D56). This profile
+  installed and NOT RUN** (see `docs/contracts.md` §30, D60). This profile
   makes no compatibility assumption beyond that observed package revision and
   does not claim Hyprland execution, IPC emulation or drop-in session support.
 - **Pinned lab environment:** image
@@ -143,7 +143,7 @@ Gates open:
 4. **Production session/auth:** real PAM/login/seat manager/logind/seatd/VT;
    authority delegates auth but no production integration exists.
 5. **Real Hyprland execution/fallback:** contract-only supervisor; package
-   queryable at pinned snapshot, not installed/run; gate OPEN (D56/§30).
+   queryable at pinned snapshot, not installed/run; gate OPEN (D60/§30).
 6. **GPU/physical validation:** no hardware GPU/DRM/KMS/scanout; only headless
    software and bounded llvmpipe software-GL fallback evidence.
 7. **Control-plane transactions:** Propose/Validate/Apply/rollback typed
@@ -168,7 +168,7 @@ Gates open:
 | Accelerated→software presenter fallback | `src/core/presenter.rs`, bounded llvmpipe path | `3405a85` (D51/D54), `./lab/run fallback-court` 7/7, §27 |
 | Native Omarchy adapter + minimal Quickshell slice | `src/omarchy.rs`, `lab/omarchy-slice/shell.qml` | `9b0bc15` (M1.5), `./lab/run omarchy-court` 1/1, §28 |
 | Pre-RC trust/budget/boundary/footprint | `src/session/input_source.rs`, `tests/authority_boundary.rs`, `docs/architecture-budget.md` | `5f08960` (D53–D55), `./lab/run footprint`, §29 |
-| Session-supervisor contract fallback/rollback | `src/core/session_supervisor.rs`, `src/supervisor.rs`, POSIX sh fixture | `bbe39d2` (D56), `./lab/run session-fallback-court` 7/7 (contract-only), §30 |
+| Simplified session supervisor (reauth after session start, non-destructive health, retirement proof, production fallback env) | `src/core/session_supervisor.rs`, `src/supervisor.rs`, POSIX sh fixture | D60 (this change), `./lab/run session-fallback-court` 7/7 (contract-only), §30 |
 | Read-only diagnostic control plane + journal export adapter | `ctl diagnose`/`pikes diagnose`, `lab/journal_export.sh`, `tests/diagnose.rs` | D58/D59 (this change), `docs/contracts.md` §32, `docs/evidence.md` record; open gates above |
 
 ## 6. Profile change policy

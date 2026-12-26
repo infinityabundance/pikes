@@ -14,6 +14,7 @@ mod wayland;
 #[cfg(feature = "lab-hooks")]
 pub use hooks::{
     OutputFault, OutputFaultStage, TestPresenterFail, TestPresenterFailKind, TestStatusExit,
+    TestStatusStall,
 };
 use in_process::InProcessRenderOp;
 use input_source::InputSourceConnection;
@@ -269,6 +270,11 @@ pub struct SessionConfig {
     /// after serving this many `status` responses (0/none = disabled).
     #[cfg(feature = "lab-hooks")]
     pub test_session_exit_after_status: Option<u32>,
+    /// Lab-only deterministic supervisor court hook: after serving this many
+    /// `status` responses, stop answering further status probes while keeping
+    /// the authority session alive (used to prove non-destructive health).
+    #[cfg(feature = "lab-hooks")]
+    pub test_session_stall_status_after: Option<u32>,
 }
 
 impl SessionConfig {
@@ -300,6 +306,8 @@ impl SessionConfig {
             test_presenter_failure_budget: None,
             #[cfg(feature = "lab-hooks")]
             test_session_exit_after_status: None,
+            #[cfg(feature = "lab-hooks")]
+            test_session_stall_status_after: None,
         }
     }
 }
@@ -844,6 +852,8 @@ struct WorkerRuntime {
     test_presenter_fail: Option<TestPresenterFail>,
     #[cfg(feature = "lab-hooks")]
     test_status_exit: Option<TestStatusExit>,
+    #[cfg(feature = "lab-hooks")]
+    test_status_stall: Option<TestStatusStall>,
 }
 
 impl WorkerRuntime {
@@ -869,6 +879,8 @@ impl WorkerRuntime {
             test_presenter_fail: None,
             #[cfg(feature = "lab-hooks")]
             test_status_exit: None,
+            #[cfg(feature = "lab-hooks")]
+            test_status_stall: None,
         }
     }
 }
@@ -5960,6 +5972,9 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                 worker.test_status_exit = config
                     .test_session_exit_after_status
                     .map(TestStatusExit::new);
+                worker.test_status_stall = config
+                    .test_session_stall_status_after
+                    .map(TestStatusStall::new);
             }
             worker
         },

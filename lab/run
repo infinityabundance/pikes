@@ -740,7 +740,7 @@ cmd_footprint() {
             DEPS_NORMAL=$(cargo tree --locked --offline --edges normal --prefix none 2>/dev/null | awk "NF {print \$1}" | sort -u | wc -l | tr -d " ")
             DEPS_ALL=$(cargo tree --locked --offline --edges all --prefix none 2>/dev/null | awk "NF {print \$1}" | sort -u | wc -l | tr -d " ")
             HOOK_STRINGS=present
-            for s in synthetic-key synthetic-modifiers synthetic-pointer arm-fault arm-output-fault release-fault test-presenter-fail test-presenter-failure-budget test-session-exit-after-status test-quarantine-hold restore_pause recv_pause before_completion_pause before_completion_stale_epoch; do
+            for s in synthetic-key synthetic-modifiers synthetic-pointer arm-fault arm-output-fault release-fault test-presenter-fail test-presenter-failure-budget test-session-exit-after-status test-session-stall-status-after test-quarantine-hold restore_pause recv_pause before_completion_pause before_completion_stale_epoch; do
                 if grep -aqF -- "$s" /tmp/pikes-stripped; then
                     echo "hook_string_$s=PRESENT"
                     HOOK_STRINGS=present
@@ -1867,9 +1867,11 @@ commands:
               pointer-click integration, worker SIGKILL (idle/active/locked),
               lock/unlock restore and unchanged PIDs/connections (feature lock-fixture)
   session-fallback-court  run the P0 separate session-supervisor contract
-              court: fresh-session fallback/rollback, locked/lost/unknown
-              fail-closed trusted-auth handoff and bounded receipts (POSIX sh
-              lab fixture; NOT real Hyprland execution)
+              court: fresh-auth startup fallback (contract-only), production
+              fallback environment preservation, non-destructive health probes,
+              reauthentication-required after session start, proven process-
+              group retirement and bounded receipts (POSIX sh lab fixture;
+              NOT real Hyprland execution)
   faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
               run a deterministic resumable shard of the 100,000-recovery court
               (headless default; wm = 100,000 recoveries on M1.2/D42 WM paths;

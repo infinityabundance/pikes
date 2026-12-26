@@ -14,11 +14,11 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--rollback PATH] [--rollback-arg ARG]...\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR"
     );
     #[cfg(feature = "lab-hooks")]
     eprintln!(
-        "lab-hooks: pikes session [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--test-quarantine-hold PATH] [--test-presenter-fail MODE[:KIND][:COUNT]] [--test-presenter-failure-budget MAX[:WINDOW_MS]]; pikes worker [--fault NAME --fault-marker PATH]; pikes ctl <arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault>; pikes input-source-probe --socket PATH [--send LINE] [--hold-ms N]"
+        "lab-hooks: pikes session [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--test-quarantine-hold PATH] [--test-presenter-fail MODE[:KIND][:COUNT]] [--test-presenter-failure-budget MAX[:WINDOW_MS]] [--test-session-exit-after-status N] [--test-session-stall-status-after N]; pikes worker [--fault NAME --fault-marker PATH]; pikes ctl <arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault>; pikes input-source-probe --socket PATH [--send LINE] [--hold-ms N]"
     );
     std::process::exit(2);
 }
@@ -281,6 +281,8 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut input_source_enabled = false;
     #[cfg(feature = "lab-hooks")]
     let mut test_session_exit_after_status: Option<u32> = None;
+    #[cfg(feature = "lab-hooks")]
+    let mut test_session_stall_status_after: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -399,6 +401,16 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "invalid --test-session-exit-after-status".to_string())?;
                 test_session_exit_after_status = Some(count);
             }
+            #[cfg(feature = "lab-hooks")]
+            "--test-session-stall-status-after" => {
+                let raw = take_value(args, &mut i, "--test-session-stall-status-after")?;
+                let count = raw
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| "invalid --test-session-stall-status-after".to_string())?;
+                test_session_stall_status_after = Some(count);
+            }
             other => return Err(format!("unknown session argument: {other}")),
         }
         i += 1;
@@ -437,6 +449,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
         config.test_presenter_fail = test_presenter_fail;
         config.test_presenter_failure_budget = test_presenter_failure_budget;
         config.test_session_exit_after_status = test_session_exit_after_status;
+        config.test_session_stall_status_after = test_session_stall_status_after;
     }
     config.wm_enabled = wm_enabled;
     config.theme_path = theme_path;

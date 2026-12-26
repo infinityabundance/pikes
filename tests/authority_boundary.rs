@@ -639,14 +639,12 @@ fn session_supervisor_policy_is_pure_and_process_separate() {
     let policy = fs::read_to_string(manifest.join("src/core/session_supervisor.rs"))
         .expect("read core/session_supervisor.rs");
     for needle in [
-        "AUTHORITY_MAX_FAILURES",
-        "AUTHORITY_FAILURE_WINDOW_MS",
-        "AUTHORITY_FAILURE_RING_CAPACITY",
-        "UNLOCKED_FRESHNESS_MS",
+        "DEGRADED_AFTER_MISSES",
         "FALLBACK_MAX_ATTEMPTS",
-        "ROLLBACK_MAX_ATTEMPTS",
         "RECEIPT_CAPACITY",
         "AuthoritativeLockState",
+        "HealthState",
+        "AuthReason",
         "SupervisorDecision",
     ] {
         assert!(
@@ -676,8 +674,11 @@ fn session_supervisor_policy_is_pure_and_process_separate() {
         "env_clear()",
         "{runtime-dir}",
         "EXIT_AUTH_REQUIRED",
-        ".kill()",
-        ".try_wait()",
+        "freshly-authenticated-startup",
+        "process_group(0)",
+        "kill_process_group",
+        "try_wait()",
+        "is_stale_compositor_env",
     ] {
         assert!(
             supervisor.contains(needle),

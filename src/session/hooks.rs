@@ -66,6 +66,38 @@ impl TestStatusExit {
     }
 }
 
+/// Bounded lab-only supervisor court hook: after serving a configured number
+/// of `status` responses, stop answering further `status` probes (the
+/// connection closes without a response) while continuing normal authority
+/// operation. Used to prove missed probes preserve the session.
+#[derive(Clone, Copy, Debug)]
+pub struct TestStatusStall {
+    remaining: u32,
+    stalled: bool,
+}
+
+impl TestStatusStall {
+    pub fn new(remaining: u32) -> Self {
+        Self {
+            remaining,
+            stalled: false,
+        }
+    }
+
+    /// Returns true when this status request may be served.
+    pub fn allow_status(&mut self) -> bool {
+        if self.stalled {
+            return false;
+        }
+        if self.remaining <= 1 {
+            self.stalled = true;
+        } else {
+            self.remaining -= 1;
+        }
+        true
+    }
+}
+
 /// Bounded test-only fault injected into spawns of one presenter mode.
 /// `remaining` decrements for each matching spawn attempt until exhausted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +241,15 @@ impl SessionState {
         if let Some(exit) = self.worker.test_status_exit.as_mut() {
             exit.served_status();
         }
+    }
+
+    pub(super) fn note_test_status_request(&mut self) -> bool {
+        if let Some(stall) = self.worker.test_status_stall.as_mut() {
+            if !stall.allow_status() {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn test_status_exit_due(&self, now: Instant) -> bool {
