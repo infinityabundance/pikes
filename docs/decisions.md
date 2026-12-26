@@ -4917,3 +4917,173 @@ integration or model is implemented.
 - **Reverse if:** proc scan tolerance widens beyond `NotFound`, unknown is
   treated as zero, or retirement can be proven without a known-zero live
   member scan and reaped direct child.
+
+## D66 — Session-bound control transactions, explicit local authorization boundary and honest confirmation levels
+
+- **Context:** the D63 canonical control protocol checked `expected_generation`
+  on mutations but did not bind mutations to the authority session id; a fresh
+  authority restarts generations while retaining the same generation numbers,
+  so old observations could otherwise be misapplied. The same-UID socket
+  trust model also needed to be stated explicitly without implying delegated
+  or scoped agent permissions, and transaction milestones needed one closed
+  vocabulary that never overclaims beyond proven evidence (accepted vs
+  worker-confirmed vs kernel-scanout-confirmed).
+- **Decision (session binding):** `apply` and `rollback` now require
+  `expected_session_id` matching the current `authority_session_id` in
+  addition to `expected_generation`; missing/malformed session fields are
+  `invalid_request`, mismatches are the closed `stale_session` error with no
+  state change or generation advance, and rejected events are bounded. The
+  CLI requires `--expected-session ID` for apply/rollback; `validate` accepts
+  optional `--expected-session`/`--expected-generation` checks and reports
+  `stale_session`/`stale_generation` in `validation_errors` without mutation.
+  `authority_session_id` is echoed in responses and every event record carries
+  `session_id`. Transaction history remains memory-only and session-bound:
+  after a fresh authority restart the session id changes, old-session apply/
+  rollback preconditions fail `stale_session`, and old transaction ids are not
+  portable (`transaction_not_found`). Correct session+generation continues to
+  work across worker recovery (new epoch, same authority session).
+- **Decision (authorization boundary):** capabilities advertises an explicit
+  `authorization` object with `model=local_same_uid_private_socket_cli_trust_only`,
+  `peer_authentication=same_uid_peer_credential_on_private_0700_ctl_sock`,
+  `delegated_agent_permissions=none_not_implemented`,
+  `scoped_agent_permissions=none_not_implemented`,
+  `agent_identity=not_supported_local_same_uid_only` and a note; `permissions`
+  includes `no_delegated_or_scoped_agent_permissions`; `unsupported` lists
+  `delegated_agent_permissions` and `scoped_agent_permissions`. No scoped/
+  delegated agent permission model is implemented or advertised; mutation
+  session binding is a precondition check, not delegated authorization.
+- **Decision (confirmation levels):** define closed `ConfirmationLevel`
+  values `accepted` (authority atomic apply), `presented_worker_confirmed`
+  (exact worker scene-ack evidence `scene_acked_generation == scene_generation`)
+  and `scanout_kernel_confirmed` (real kernel scanout/fence evidence). Apply/
+  rollback responses include `confirmation_level` plus
+  `scanout_kernel_confirmed:false`; applied/rolled_back events carry
+  `accepted`, `control_transaction_presented` carries
+  `presented_worker_confirmed`; inspect scene and surface `--explain` use the
+  same vocabulary (`presented_worker_confirmed`, `kernel_scanout_verified=false`,
+  `confirmation_level`, unavailable `scanout_kernel_confirmed`).
+  `KERNEL_SCANOUT_EVIDENCE_AVAILABLE=false`: the software headless worker has
+  no kernel scanout/fence evidence, so `scanout_kernel_confirmed` is marked
+  unavailable in capabilities and is never emitted/claimed. Capabilities
+  documents that a future DRM/guest worker would need to feed real kernel
+  fence/scanout completion evidence into the authority; the synthetic QEMU TCG
+  guest DRM court is not wired to the control plane and is not a confirmation
+  source. The six operations remain frozen at exactly
+  `capabilities`/`inspect`/`events`/`validate`/`apply`/`rollback`.
+- **Protocol impact:** `pikes-control` version remains 1 with explicit schema
+  additions (`requires_expected_session`, `authorization`,
+  `confirmation_levels`, event `session_id`/`confirmation_level`, response
+  `confirmation_level`/`scanout_kernel_confirmed`, validate optional
+  `expected_session_id`, error code `stale_session`). Capabilities response
+  bound increased from 16 KiB to 24 KiB (observed 19,272 bytes) within the
+  global 32 KiB response cap.
+- **Validation:** fresh bounded lab (`docs/evidence.md` record): default suite
+  **266 passed + 23 ignored** (`test-1798310230`); `./lab/run control-plane-court`
+  **2/2**; `fmt`/`clippy`/feature clippy clean; control-plane tests include
+  stale/wrong session rejection with no change, validate optional session,
+  fresh authority restart and non-portable rollback, correct session across
+  worker recovery, paused-worker accepted-vs-presented event separation, no
+  kernel scanout claim, capabilities authorization/confirmation/frozen-six
+  assertions and event `session_id` checks.
+- **Alternatives rejected:** accepting mutations with generation only (rejected:
+  generations restart with a fresh authority); treating a session id as an
+  auth token (rejected: it is an opaque correlation/precondition value and
+  same-UID peer check remains the trust boundary); adding an agent/role/
+  capability permission engine (rejected: not implemented, would advertise
+  unenforced permissions and expand core); emitting `scanout_kernel_confirmed`
+  from the guest DRM court or software paths (rejected: no control-plane kernel
+  evidence path; would overclaim); adding a new operation or open action enum
+  (rejected: six-operation freeze and one reversible action).
+- **Honest non-claims:** local same-UID private-socket CLI trust only; no
+  delegated/scoped agent permissions; no kernel scanout evidence on the
+  software headless path; session id is not an auth token; only one layout
+  action; no LLM/model/network/durable history.
+- **Reverse if:** mutations can succeed without exact session+generation; a
+  fresh authority accepts old-session preconditions or imports old rollback
+  history; capabilities advertises delegated/scoped agent permissions or extra
+  operations; `scanout_kernel_confirmed` is emitted without real kernel
+  evidence; or events/responses claim stronger confirmation than proven.
+
+## D67 — Permanent architecture regression budgets and presentation extraction boundary
+
+- **Context:** the control-plane addition (~2,636 core protocol, 1,621 session
+  handler, 669 CLI lines pre-change) prompted reviewer guidance to establish
+  permanent executable budgets for trusted production code size, authority
+  memory, idle CPU, normal-frame allocations/copying, dependency count,
+  control-plane interference with frame deadlines and binary size, and to
+  evaluate moving JSON serialization/schema descriptions/human formatting out
+  of the authority where safe.
+- **Decision (budgets):** `lab/budgets.env` is the single numeric source.
+  `tests/architecture_budget.rs` (default suite) gates trusted production
+  SLOC (non-empty, non-comment physical lines before the first inline
+  `#[cfg(test)]` module across `src/**/*.rs` excluding `src/backend/**` and
+  `src/lock_fixture.rs`): total ≤ 26,500 (current 24,856 across 33 files),
+  per-module ≤ 6,000 (top `session/mod.rs` 5,588), focused budgets
+  `core/control.rs` ≤ 2,300 (2,106), `core/control_presentation.rs` ≤ 450
+  (376), `session/control_plane.rs` ≤ 1,850 (1,663), `control_cli.rs` ≤ 800
+  (701), `session/mod.rs` raw ≤ 7,000 (6,881); plus dependency/lock package
+  bounds and protocol freeze/authorization/confirmation assertions.
+  `./lab/run budget` runs that gate plus release binary size (unstripped
+  ≤ 30,000,000 B; stripped ≤ 3,145,728 B), ready RSS ≤ 6,144 KiB, 400 ms idle
+  CPU/context-switch budgets (≤ 10,000,000 ns / ≤ 20 switches), and the
+  allocation/idle/interference benches. `./lab/run footprint` now emits binary/
+  dependency/RSS budget lines and fails on regression. `tests/bench.rs` adds
+  named allocation and idle budget assertions and a new release
+  `control_plane_interference_bound` test measuring frame-observation and
+  synthetic-key dispatch latency with 2 sustained concurrent inspect/events/
+  validate readers vs same-session baseline, gated by conservative thresholds
+  (concurrent frame p99 ≤ 5×baseline + 50 ms, p50 likewise, input p99 ≤ 250 ms)
+  and driver/connection/worker invariants.
+- **Fresh budget measurements:** `budget-1798310323` PASS — source/deps/lock
+  checks pass; release unstripped 27,994,552 B, stripped 2,825,112 B; ready RSS
+  3,716 KiB; idle CPU 0 ns / 0 switches; arena minflt 0, 5,200 slots for
+  200+5,000 frames, retiring slots 0, snapshot bytes 384,000,000; interference
+  639 ok/0 err requests, frame p50/p99 151.9/366.4 µs baseline vs 196.6/297.0 µs
+  concurrent (allowed p99 51,832.1 µs), input p99 43.2→136.7 µs (limit
+  250,000 µs). `footprint-1798310339` PASS (same binary sizes, RSS 3,720 KiB,
+  64 normal/70 all crates, hooks absent, diagnose/schema/export ok).
+  `bench-1798310343` **15/15** PASS. Numbers are regression measurements in
+  the bounded software-headless lab, not hardware or real-time guarantees.
+- **Decision (presentation extraction):** move prose descriptions, capability
+  documentation tables (authorization/confirmation), schema description text
+  and the capabilities renderer into presentation-only
+  `src/core/control_presentation.rs`; keep human formatting only in
+  `src/control_cli.rs`; keep typed validation, request parsing, closed action
+  semantics, canonical schemas and `SchemaBuilder` in `src/core/control.rs`;
+  keep the authority speaking canonical JSON because it is the single wire
+  protocol shared with the CLI/adapters and moving serialization out would
+  require extra IPC or break canonical parity. The handler references the
+  presentation renderer only for `capabilities`. Because the deployment
+  artifact is one `pikes` binary including CLI and authority modes, the
+  presentation renderer remains linked; extraction reduced `control.rs`
+  relative to added protocol fields and tightened the boundary, while the
+  stripped binary grew +18,744 B (unstripped +61,088 B) from required protocol/
+  schema/authorization/confirmation additions (measured before 27,933,464/
+  2,806,368 B vs after 27,994,552/2,825,112 B).
+- **Alternatives rejected:** leaving budgets as prose only (rejected: no
+  regression gate); counting raw lines including tests/generated/backend
+  sources (rejected: dishonest/noisy; documented production SLOC rule instead);
+  compiling an allocator counter into production (rejected: production impact;
+  existing arena/minflt/slot/snapshot counters used as proxy metrics and
+  documented); hard real-time interference claims (rejected: thresholds are
+  conservative lab regression bounds); moving all JSON serialization out of
+  the authority or adding a second IPC/presentation encoding (rejected: breaks
+  one canonical protocol and adds IPC); splitting the single binary solely to
+  shrink one mode (rejected for this slice).
+- **Validation:** fresh bounded lab (`docs/evidence.md` record): doctor PASS,
+  fmt/clippy/feature clippy clean, test 266 passed/23 ignored, faults 101/101
+  copy + 101/101 arena, app/wm/layer/lock/fallback/omarchy/session-fallback/
+  control-plane courts all PASS (2/2, 2/2, 2/2, 4/4, 7/7, 1/1, 9/9, 2/2),
+  budget PASS, footprint PASS, bench 15/15, bounded integrated smoke
+  1000/1000, synthetic guest `drm-session-court --count 2` PASS (TCG); full
+  100k NOT RUN (recovery state machines unchanged).
+- **Honest non-claims:** budgets are lab regression gates, not hardware/
+  real-time guarantees; extraction does not reduce the single binary; no
+  allocator counter in production; no delegated/scoped agent permissions; no
+  kernel scanout evidence on software headless; guest DRM TCG is synthetic.
+- **Reverse if:** a budget gate is removed/weakened or current values exceed
+  limits without documented review; production SLOC definition changes
+  silently; control-plane reads interfere beyond conservative bounds or move
+  onto input/presentation hot paths; validation/semantics move out of the
+  authority with extra IPC/canonical protocol divergence; or binary/dependency/
+  RSS/idle/allocations regress past the documented limits.

@@ -5570,3 +5570,106 @@ storage are now implemented).
   because the unprivileged container `/proc` stays readable; no login/session
   manager or Hyprland compatibility layer; full 100k and bench NOT RUN as
   above.
+
+## Record: session-bound control transactions, explicit authorization/confirmation levels and permanent architecture budget gates (D66/D67, working tree on `3787adc`)
+
+- **Scope of change:** localized control-protocol/CLI/tests/docs plus new
+  permanent regression gates and minimal presentation extraction. Changes:
+  `src/core/control.rs` (session-bound commands, closed `stale_session`, closed
+  `ConfirmationLevel`, authorization/confirmation schema fields, event
+  `session_id`/`confirmation_level`, response `confirmation_level`/
+  `scanout_kernel_confirmed`, validate optional expected session, capabilities
+  bound 24 KiB), new presentation-only
+  `src/core/control_presentation.rs` (prose/schema descriptions and
+  capabilities renderer/tables), `src/session/control_plane.rs` (session
+  preconditions, confirmation levels, inspect scene/surface vocabulary,
+  event confirmation levels/session id), `src/control_cli.rs`
+  (`--expected-session` flags/help/human formatting), `src/main.rs` usage,
+  `tests/control_plane.rs` (+2 tests, session-bound existing flows, paused
+  worker accepted vs presented), `tests/control_plane_court.rs` CLI flows,
+  new `tests/architecture_budget.rs`, new `lab/budgets.env` and
+  `lab/budget.sh`, `lab/run` `budget`/footprint budget checks,
+  `tests/bench.rs` (allocation/idle budget assertions + release
+  `control_plane_interference_bound`). No host commands/tests; no Python; all
+  work in the bounded Docker lab.
+- **Session binding / authorization / confirmation semantics:**
+
+  | Aspect | Implemented behavior | Evidence |
+  |---|---|---|
+  | Required mutation preconditions | `apply`/`rollback` require `expected_session_id` matching `authority_session_id` AND `expected_generation`; missing/malformed request fields `invalid_request`, mismatch `stale_session`, no state change/generation advance; `validate` accepts both optionally and reports `stale_session`/`stale_generation` in `validation_errors` | `tests/control_plane.rs` (4 tests), `tests/control_plane_court.rs` 2/2, `src/core/control.rs` unit tests |
+  | Worker recovery vs fresh restart | Same authority session id survives worker kill/recovery (new epoch); correct session+generation rollback works across recovery; fresh authority restart changes session id, rejects old-session apply/rollback `stale_session`, and old transaction ids are not portable (`transaction_not_found`) | `test-1798310230`, `control-plane-court-1798310278` |
+  | Authorization boundary | Capabilities `authorization` explicitly says `local_same_uid_private_socket_cli_trust_only`; delegated/scoped agent permissions `none_not_implemented` and listed unsupported; permissions include `no_delegated_or_scoped_agent_permissions`; no scoped agent permission model implemented/advertised | `tests/control_plane.rs`, `tests/architecture_budget.rs`, `src/core/control.rs` unit tests |
+  | Frozen operations | Exactly six operations (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`) and one reversible action; no extras; capabilities lists `requires_expected_session` true only for apply/rollback | same tests + `dependency_and_protocol_freeze_budgets_hold` |
+  | Confirmation vocabulary | Closed `accepted` / `presented_worker_confirmed` / `scanout_kernel_confirmed`; apply/rollback responses report `accepted` (or `presented_worker_confirmed` only if exact ack already present) + `scanout_kernel_confirmed=false`; applied/rolled_back events carry `accepted`, `control_transaction_presented` alone carries `presented_worker_confirmed`; events/response carry session id | `tests/control_plane.rs` paused-worker test + `control-plane-court-1798310278`; full event stream asserted no `scanout_kernel_confirmed` |
+  | Kernel scanout honesty | `KERNEL_SCANOUT_EVIDENCE_AVAILABLE=false`; capabilities marks `scanout_kernel_confirmed` `available=false`, `evidence=not_available_software_headless_worker`; inspect scene and surface `--explain` expose `presented_worker_confirmed`/`kernel_scanout_verified=false`/`confirmation_level` and unavailable `scanout_kernel_confirmed`; synthetic guest DRM court not wired to control plane | `budget-1798310323` source/deps gate, `footprint-1798310339` production checks, `drm-session-court-1798310370` (synthetic TCG only) |
+
+- **Permanent architecture budgets (definition/current/gate):**
+
+  | Budget | Definition / limit | Fresh value | Gate artifact |
+  |---|---|---|---|
+  | Trusted production code size | Non-empty non-comment physical lines before first inline `#[cfg(test)]` across `src/**/*.rs` excluding `src/backend/**` and `src/lock_fixture.rs`; total ≤ 26,500 SLOC; per module ≤ 6,000; `core/control.rs` ≤ 2,300; `core/control_presentation.rs` ≤ 450; `session/control_plane.rs` ≤ 1,850; `control_cli.rs` ≤ 800; `session/mod.rs` raw ≤ 7,000 | 33 files, **24,856 SLOC** (top: `session/mod.rs` 5,588, `core/control.rs` 2,106, `session/wayland.rs` 1,829, `session/control_plane.rs` 1,663, `core/mod.rs` 1,443); control.rs 2,106, control_presentation 376, control_plane 1,663, control_cli 701; session/mod raw 6,881 | `tests/architecture_budget.rs`, `budget-1798310323`, `test-1798310230` |
+  | Authority memory | Ready RSS (worker running, no clients) ≤ 6,144 KiB | **3,716 KiB** (budget gate) / **3,720 KiB** (footprint) | `budget-1798310323`, `footprint-1798310339` |
+  | Idle CPU | 400 ms window: CPU ≤ 10,000,000 ns, context switches ≤ 20 (libtest bench server+worker same bounds) | **0 ns, 0 switches** (monolithic and split) | `budget-1798310323`, `bench-1798310343` (`idle_cpu_budget` PASS) |
+  | Normal-frame allocations/copying | Serial arena path: minflt ≤ 0, arena allocations = warmup+frames, retiring slots 0, snapshot bytes = frames × 76,800; no production allocator counter (documented proxy metrics); mapped/copy minor faults recorded as known non-arena costs | arena minflt **0**, allocations **5,200** (200+5,000), retiring **0**, snapshot bytes **384,000,000**; mapped minflt 105,000 recorded | `budget-1798310323`, `bench-1798310343` (`steady_state_allocation_budget` PASS) |
+  | Dependency count | unique normal ≤ 64; all ≤ 70; `Cargo.lock` packages ≤ 130; no new direct deps | **64 / 70 / 125** | `budget-1798310323`, `footprint-1798310339`, `tests/architecture_budget.rs` |
+  | Binary size | default no-feature release (`debug=1`): unstripped ≤ 30,000,000 B; stripped ≤ 3,145,728 B | **27,994,552 B** unstripped / **2,825,112 B** stripped; previous 27,933,464 / 2,806,368 (+61,088 / +18,744 B) | `budget-1798310323`, `footprint-1798310339` |
+  | Control-plane interference | release `control_plane_interference_bound`: 60 sequential frames/phase, 2 concurrent inspect/events/validate readers; concurrent p99 ≤ 5×base p99 + 50 ms (and p50 bound); synthetic-key dispatch p99 ≤ 250 ms; no worker/connection change or stale/duplicate/reject | budget run: 639 ok / 0 err; base frame p50/p99 **151.9/366.4 µs**, concurrent **196.6/297.0 µs** (allowed p99 51,832.1 µs); input p99 **43.2 → 136.7 µs** (limit 250,000 µs) — PASS. Full bench: 618 ok/0 err; 136.3/416.6 → 192.4/325.0 µs; input 40.4→52.9 µs | `budget-1798310323`, `bench-1798310343` |
+
+- **Extraction / binary impact:** prose descriptions, capability documentation
+  tables and the capabilities renderer moved to presentation-only
+  `src/core/control_presentation.rs` (401 raw / 376 production SLOC); human
+  formatting remains only in `src/control_cli.rs` (730 raw / 701 SLOC); typed
+  validation/parsing/schemas/`SchemaBuilder` remain in `src/core/control.rs`
+  (2,626 raw / 2,106 SLOC). Canonical JSON stays the wire protocol because
+  moving serialization out would require extra IPC or break one-canonical-
+  protocol parity; the authority handler references the presentation renderer
+  only for `capabilities`; the single `pikes` binary still links the CLI and
+  capability renderer, so extraction tightened the module boundary without
+  shrinking the artifact, while required protocol/schema/authorization/
+  confirmation fields grew the stripped binary by 18,744 B (measured before/
+  after in `footprint-1798310339`).
+- **Commands and results (fresh bounded lab; all `oom_kill=0`, `timed_out=no` unless noted):**
+
+  | Command | Result | Notes / artifact |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | image/rustc 1.100.1/no python/limits/isolation; 4 GiB/0 swap/2 CPU/256 PID; `doctor-1798310394` |
+  | `./lab/run fmt-fix` / `fmt` | **PASS** | `fmt-fix-1798310223`, `fmt-1798310224` |
+  | `./lab/run clippy` / feature clippy (`lock-fixture,lab-hooks,accelerated-gl`) via lab shell | **PASS** | all-targets `-D warnings`; `clippy-1798310226`, `shell-1798310394` (6 s, peak 478,941,184 B) |
+  | `./lab/run test` | **PASS** | **266 passed + 0 failed + 23 ignored** (`test-1798310230`, 37 s, peak 982,433,792 B); lib 120, authority_boundary 14, new architecture_budget 2, control_plane 4, bench 15, all prior suites unchanged |
+  | `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena** (`faults-1798310275`, 2 s, peak 24,682,496 B; copy RSS delta +68 KiB, arena +68 KiB, zero stale/duplicate) |
+  | `./lab/run app-court` / `wm-court` / `layer-court` / `lock-court` | **PASS** | 2/2, 2/2, 2/2, 4/4 (`app-court-1798310285`, `wm-court-1798310285`, `layer-court-1798310286`, `lock-court-1798310287`) |
+  | `./lab/run fallback-court` / `omarchy-court` / `session-fallback-court` | **PASS** | 7/7, 1/1, 9/9 (`fallback-court-1798310291`, `omarchy-court-1798310310`, `session-fallback-court-1798310312`, 9 s, peak 198,234,112 B; contract-only, real Hyprland NOT RUN) |
+  | `./lab/run control-plane-court` | **PASS** | **2/2** (`control-plane-court-1798310278`, 4 s, peak 392,343,552 B): real foot + deterministic fixtures, worker recovery, byte-exact rollback, session-bound CLI, stalled readers, hostile bounds |
+  | `./lab/run budget` | **PASS** | source/deps/size/RSS/idle/allocation/interference gates all PASS; `budget-1798310323` (14 s, peak 559,841,280 B) |
+  | `./lab/run footprint` | **PASS** | unstripped **27,994,552 B**, stripped **2,825,112 B**, saved **25,169,440**; deps 64/70; hooks absent; hook flags rejected; production supervisor exit 3/auth_required; diagnose 1815 B/schema/export yes; baseline RSS **3,720 KiB**; budgets pass (`footprint-1798310339`) |
+  | `./lab/run bench` | **PASS** | **15/15** release tests, 5 s, peak 30,224,384 B (`bench-1798310343`); allocation/idle budgets PASS; interference PASS (618 ok/0 err); full same-backend benchmarks retained |
+  | `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded integrated smoke **1000/1000**, wall 12,607 ms, 17 s container, peak 539,447,296 B, `forbidden_frames_total=0` (`faults-extended-1798310350`) — run because shared authority/control handler changed |
+  | `./lab/run drm-session-court --count 2 --max-seconds 60` | **PASS** | synthetic QEMU TCG/VKMS guest court only (not physical GPU/R2/R3): seed 20261225, count 2, recoveries 2, verified_frames 5, oracle exact 640x480, guest_wall 6 s/build 4 s, kill_to_restored 189..201 ms, FD growth 0, RSS growth +168 KiB, binary sha256 `819d79fadf852ddd44aaa973026ee57676c74368f89af9de749fc7cfb3f0bb63` (`drm-session-court-1798310370`, 10 s, peak 548,581,376 B); launches authority standalone |
+  | full 100,000-recovery headless/WM campaigns | **NOT RUN** | recovery state machines and worker/IPC composition unchanged; the change is in the control protocol/handler/CLI, budgets/docs and bench assertions; bounded integrated 1000/1000 + 101×2 faults + all courts cover the diff; full campaign remains a separate gate |
+
+- **Line counts:** `src/core/control.rs` 2,636→**2,626 raw** (2,106
+  production SLOC), new `src/core/control_presentation.rs` **401 raw** (376
+  SLOC), `src/session/control_plane.rs` 1,621→**1,727 raw** (1,663 SLOC),
+  `src/control_cli.rs` 669→**730 raw** (701 SLOC); `src/session/mod.rs`
+  6,881 raw unchanged (budget 7,000); trusted production total **24,856 SLOC**
+  across 33 files.
+- **What this proves:** inside the bounded lab, control mutations are bound to
+  both authority session identity and state generation; stale/wrong sessions
+  and fresh restarts reject explicitly with no change; rollback history is
+  not portable across sessions; capabilities exposes the local same-UID-only
+  authorization boundary with no delegated/scoped agent permission claim;
+  accepted vs worker-confirmed presentation are distinct and a paused worker
+  cannot promote a transaction; kernel scanout confirmation is explicitly
+  unavailable and never emitted on software; permanent source/dependency/
+  binary/RSS/idle/allocation/interference regression gates execute and pass
+  in the bounded lab.
+- **Honest non-claims / remaining unverified:** local same-UID private-socket
+  CLI trust only; no delegated/scoped/per-agent permission model; no kernel
+  scanout evidence on the software headless path (future DRM/guest worker
+  evidence required; synthetic TCG guest DRM court is not a control-plane
+  confirmation source); budgets are lab regression gates, not hardware or
+  real-time guarantees; interference thresholds are conservative regression
+  bounds; the single binary did not shrink from presentation extraction
+  (grew 18,744 B stripped for required protocol fields); one layout action
+  only; no LLM/model/network/durable journal; full 100k NOT RUN as justified
+  above; real Hyprland NOT RUN; physical GPU/DRM/KMS/scanout unverified.

@@ -412,6 +412,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
             target_workspace: 2,
         },
         expected_generation: Some(g0),
+        expected_session_id: Some(session_id.clone()),
     });
     assert!(bool_field(&validate, "valid"));
     let predicted_generation = u64_field(&validate, "predicted_generation");
@@ -427,6 +428,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
             target_workspace: 2,
         },
         expected_generation: g0 - 1,
+        expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&stale, "ok"));
     assert_eq!(str_field(&stale, "error"), "stale_generation");
@@ -437,6 +439,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
             target_workspace: 2,
         },
         expected_generation: g0,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply, "ok"));
     let txn = u64_field(&apply, "txn");
@@ -446,6 +449,11 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
         predicted_generation
     );
     assert!(!bool_field(&apply, "presented_verified"));
+    assert!(
+        str_field(&apply, "confirmation_level") == "accepted"
+            || str_field(&apply, "confirmation_level") == "presented_worker_confirmed"
+    );
+    assert!(!bool_field(&apply, "scanout_kernel_confirmed"));
     let scene_generation = u64_field(&apply, "scene_generation");
     wait_event(
         &sess,
@@ -533,6 +541,8 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
             &txn.to_string(),
             "--expected-generation",
             &g_recovered.to_string(),
+            "--expected-session",
+            &session_id,
         ],
         &sess.runtime_dir,
     );
@@ -633,11 +643,13 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     let seq_before = u64_field(&events_since(&sess, 0), "newest_sequence");
 
     // Validate/apply/rollback with exact pixel oracle across recovery.
+    let session_id = str_field(&workspace0, "authority_session_id").to_string();
     let validate = sess.control_cmd(&ControlCommand::Validate {
         action: ControlAction::MoveFocusedWindow {
             target_workspace: 3,
         },
         expected_generation: Some(g0),
+        expected_session_id: Some(session_id.clone()),
     });
     assert!(bool_field(&validate, "valid"));
     let apply = sess.control_cmd(&ControlCommand::Apply {
@@ -645,6 +657,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
             target_workspace: 3,
         },
         expected_generation: g0,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply, "ok"));
     let txn = u64_field(&apply, "txn");
@@ -681,6 +694,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     let rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn,
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&rollback, "ok"));
     wait_quiet(&sess, "quiet after rollback");
@@ -696,6 +710,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
             target_workspace: 2,
         },
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply2, "ok"));
     let txn2 = u64_field(&apply2, "txn");
@@ -706,6 +721,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
             target_workspace: 3,
         },
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply3, "ok"));
     wait_quiet(&sess, "quiet after apply3");
@@ -713,6 +729,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     let superseded = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn2,
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&superseded, "ok"));
     assert_eq!(str_field(&superseded, "error"), "transaction_superseded");

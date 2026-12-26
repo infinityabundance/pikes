@@ -232,7 +232,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     // --- Capabilities: canonical self-description shared by CLI and API ---
     let caps = sess.control_cmd(&ControlCommand::Capabilities);
     let caps_response = sess.control(&ControlCommand::Capabilities.render_request_json());
-    assert!(caps_response.len() <= 16 * 1024);
+    assert!(caps_response.len() <= 24 * 1024);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
     assert_eq!(u64_field(&caps, "protocol_version"), 1);
     let ops: Vec<&str> = array_field(&caps, "operations")
@@ -268,6 +268,74 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert!(schemas
         .iter()
         .any(|schema| schema.field("name").and_then(JsonValue::as_str) == Some("apply")));
+    assert!(schemas.iter().any(|schema| {
+        schema.field("name").and_then(JsonValue::as_str) == Some("capability_authorization")
+    }));
+    assert!(schemas.iter().any(|schema| {
+        schema.field("name").and_then(JsonValue::as_str) == Some("capability_confirmation_level")
+    }));
+    // Freeze: exactly six operations, no extras; apply/rollback require both
+    // expected session and expected generation; validate checks are optional.
+    for op in array_field(&caps, "operations") {
+        let name = str_field(op, "name");
+        let requires_session = bool_field(op, "requires_expected_session");
+        assert_eq!(
+            requires_session,
+            name == "apply" || name == "rollback",
+            "requires_expected_session mismatch for {name}"
+        );
+    }
+    let authorization = caps.field("authorization").expect("authorization");
+    assert_eq!(
+        str_field(authorization, "model"),
+        "local_same_uid_private_socket_cli_trust_only"
+    );
+    assert_eq!(
+        str_field(authorization, "delegated_agent_permissions"),
+        "none_not_implemented"
+    );
+    assert_eq!(
+        str_field(authorization, "scoped_agent_permissions"),
+        "none_not_implemented"
+    );
+    assert_eq!(
+        str_field(authorization, "agent_identity"),
+        "not_supported_local_same_uid_only"
+    );
+    let permissions = array_field(&caps, "permissions");
+    assert!(permissions
+        .iter()
+        .any(|perm| perm.as_str() == Some("local_same_uid_private_socket_cli_trust_only")));
+    assert!(permissions
+        .iter()
+        .any(|perm| perm.as_str() == Some("no_delegated_or_scoped_agent_permissions")));
+    let unsupported = array_field(&caps, "unsupported");
+    for claim in ["delegated_agent_permissions", "scoped_agent_permissions"] {
+        assert!(
+            unsupported.iter().any(|item| item.as_str() == Some(claim)),
+            "authorization must explicitly mark {claim} unsupported"
+        );
+    }
+    let confirmations = array_field(&caps, "confirmation_levels");
+    let confirmation_names: Vec<&str> = confirmations
+        .iter()
+        .map(|entry| str_field(entry, "name"))
+        .collect();
+    assert_eq!(
+        confirmation_names,
+        vec![
+            "accepted",
+            "presented_worker_confirmed",
+            "scanout_kernel_confirmed"
+        ]
+    );
+    assert!(bool_field(&confirmations[0], "available"));
+    assert!(bool_field(&confirmations[1], "available"));
+    assert!(!bool_field(&confirmations[2], "available"));
+    assert_eq!(
+        str_field(&confirmations[2], "evidence"),
+        "not_available_software_headless_worker"
+    );
 
     let (cli_ok, cli_raw, cli_caps) = cli_json(&["capabilities"], &sess.runtime_dir);
     assert!(cli_ok);
@@ -515,6 +583,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             target_workspace: 2,
         },
         expected_generation: Some(g0),
+        expected_session_id: Some(session_id.clone()),
     };
     let validate = sess.control_cmd(&validate_cmd);
     assert!(bool_field(&validate, "valid"));
@@ -542,6 +611,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             "2",
             "--expected-generation",
             &g0.to_string(),
+            "--expected-session",
+            &session_id,
         ],
         &sess.runtime_dir,
     );
@@ -554,6 +625,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             action_json,
             "--expected-generation",
             &g0.to_string(),
+            "--expected-session",
+            &session_id,
         ],
         &sess.runtime_dir,
     );
@@ -566,6 +639,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             target_workspace: 2,
         },
         expected_generation: Some(g0 - 1),
+        expected_session_id: Some(session_id.clone()),
     });
     assert!(!bool_field(&validate_stale, "valid"));
     assert!(!bool_field(&validate_stale, "would_apply"));
@@ -588,6 +662,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             target_workspace: 2,
         },
         expected_generation: g0 - 1,
+        expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&stale_apply, "ok"));
     assert_eq!(str_field(&stale_apply, "error"), "stale_generation");
@@ -602,6 +677,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             "2",
             "--expected-generation",
             &(g0 - 1).to_string(),
+            "--expected-session",
+            &session_id,
         ],
         &sess.runtime_dir,
     );
@@ -615,6 +692,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             target_workspace: 2,
         },
         expected_generation: g0,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply, "ok"));
     let txn1 = u64_field(&apply, "txn");
@@ -628,6 +706,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         u64_field(&validate, "predicted_scene_generation")
     );
     assert!(!bool_field(&apply, "presented_verified"));
+    assert_eq!(str_field(&apply, "confirmation_level"), "accepted");
+    assert!(!bool_field(&apply, "scanout_kernel_confirmed"));
     assert!(bool_field(&apply, "reversible"));
     assert_eq!(u64_field(&apply, "history_stored"), 1);
     // Cover the CLI append path too (a later rollback is invoked via CLI).
@@ -710,6 +790,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         str_field(&applied_event, "action"),
         "layout.move_focused_window"
     );
+    assert_eq!(str_field(&applied_event, "session_id"), session_id);
+    assert_eq!(str_field(&applied_event, "confirmation_level"), "accepted");
     let presented_event = wait_event(
         &sess,
         seq_before,
@@ -724,6 +806,11 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert_eq!(
         str_field(&presented_event, "action"),
         "layout.move_focused_window"
+    );
+    assert_eq!(str_field(&presented_event, "session_id"), session_id);
+    assert_eq!(
+        str_field(&presented_event, "confirmation_level"),
+        "presented_worker_confirmed"
     );
     let rejected_event = wait_event(
         &sess,
@@ -773,6 +860,11 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         "restored moved-scene output",
     );
     let workspace_recovered = inspect_workspace(&sess);
+    assert_eq!(
+        str_field(&workspace_recovered, "authority_session_id"),
+        session_id,
+        "authority session id must survive worker recovery"
+    );
     assert_eq!(str_field(&workspace_recovered, "focus"), key_a);
     assert_eq!(
         u64_field(window_by_key(&workspace_recovered, &key_b), "workspace"),
@@ -788,6 +880,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let stale_rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn1,
         expected_generation: g_recovered - 1,
+        expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&stale_rollback, "ok"));
     assert_eq!(str_field(&stale_rollback, "error"), "stale_generation");
@@ -799,6 +892,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             &txn1.to_string(),
             "--expected-generation",
             &g_recovered.to_string(),
+            "--expected-session",
+            &session_id,
         ],
         &sess.runtime_dir,
     );
@@ -859,12 +954,14 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let repeat = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn1,
         expected_generation: g_restored,
+        expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&repeat, "ok"));
     assert_eq!(str_field(&repeat, "error"), "already_rolled_back");
     let rollback_of_rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn2,
         expected_generation: g_restored,
+        expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&rollback_of_rollback, "ok"));
     assert_eq!(
@@ -879,6 +976,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             target_workspace: 3,
         },
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply3, "ok"));
     let txn3 = u64_field(&apply3, "txn");
@@ -890,6 +988,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             target_workspace: 2,
         },
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply4, "ok"));
     let txn4 = u64_field(&apply4, "txn");
@@ -899,6 +998,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let superseded = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn3,
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&superseded, "ok"));
     assert_eq!(str_field(&superseded, "error"), "transaction_superseded");
@@ -907,6 +1007,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let rollback4 = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn4,
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&rollback4, "ok"));
     let txn5 = u64_field(&rollback4, "txn");
@@ -918,6 +1019,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             target_workspace: 3,
         },
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply6, "ok"));
     let txn6 = u64_field(&apply6, "txn");
@@ -934,6 +1036,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let gone = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn6,
         expected_generation: g,
+        expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&gone, "ok"));
     assert_eq!(str_field(&gone, "error"), "window_gone");
@@ -968,7 +1071,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         ("{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_generation\":0}", "unsupported_action"),
         ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":4}}", "invalid_target"),
         ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":1}}", "ok"),
-        ("{\"op\":\"rollback\",\"txn\":9999,\"expected_generation\":0}", "stale_generation"),
+        ("{\"op\":\"rollback\",\"txn\":9999,\"expected_generation\":0}", "invalid_request"),
+        ("{\"op\":\"apply\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":2},\"expected_generation\":0}", "invalid_request"),
         ("{\"op\":\"bogus\"}", "invalid_request"),
         ("{\"op\":\"events\",\"op\":\"events\"}", "invalid_request"),
         ("not json at all", "invalid_request"),
@@ -1017,11 +1121,13 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     plain.wait_epoch_running(1, T);
     let workspace = inspect_workspace(&plain);
     let g = u64_field(&workspace, "authority_state_generation");
+    let plain_session = str_field(&workspace, "authority_session_id").to_string();
     let apply = plain.control_cmd(&ControlCommand::Apply {
         action: ControlAction::MoveFocusedWindow {
             target_workspace: 2,
         },
         expected_generation: g,
+        expected_session_id: plain_session.clone(),
     });
     assert!(!bool_field(&apply, "ok"));
     assert_eq!(str_field(&apply, "error"), "wm_disabled");
@@ -1030,6 +1136,7 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
             target_workspace: 2,
         },
         expected_generation: Some(g),
+        expected_session_id: Some(plain_session.clone()),
     });
     assert!(!bool_field(&validate, "valid"));
     assert!(array_field(&validate, "validation_errors")
@@ -1038,6 +1145,7 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     let rollback = plain.control_cmd(&ControlCommand::Rollback {
         txn: 1,
         expected_generation: g,
+        expected_session_id: plain_session,
     });
     assert!(!bool_field(&rollback, "ok"));
     assert_eq!(str_field(&rollback, "error"), "wm_disabled");
@@ -1098,13 +1206,16 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     assert!(bool_field(&policies, "locked"));
     assert_eq!(str_field(&policies, "lock_phase"), "locked");
     assert_eq!(u64_field(&policies, "lock_outputs_secure_verified"), 1);
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let locked_workspace = inspect_workspace(&sess);
+    let g = u64_field(&locked_workspace, "authority_state_generation");
+    let locked_session = str_field(&locked_workspace, "authority_session_id").to_string();
     let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
     let locked_apply = sess.control_cmd(&ControlCommand::Apply {
         action: ControlAction::MoveFocusedWindow {
             target_workspace: 2,
         },
         expected_generation: g,
+        expected_session_id: locked_session.clone(),
     });
     assert!(!bool_field(&locked_apply, "ok"));
     assert_eq!(str_field(&locked_apply, "error"), "locked");
@@ -1113,6 +1224,7 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
             target_workspace: 2,
         },
         expected_generation: Some(g),
+        expected_session_id: Some(locked_session.clone()),
     });
     assert!(!bool_field(&locked_validate, "valid"));
     assert!(array_field(&locked_validate, "validation_errors")
@@ -1121,6 +1233,7 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     let locked_rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn: 1,
         expected_generation: g,
+        expected_session_id: locked_session.clone(),
     });
     assert!(!bool_field(&locked_rollback, "ok"));
     assert_eq!(str_field(&locked_rollback, "error"), "locked");
@@ -1151,12 +1264,15 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     );
 
     wait_quiet(&sess, "post-unlock quiet");
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let unlock_workspace = inspect_workspace(&sess);
+    let g = u64_field(&unlock_workspace, "authority_state_generation");
+    let unlock_session = str_field(&unlock_workspace, "authority_session_id").to_string();
     let unlocked_apply = sess.control_cmd(&ControlCommand::Apply {
         action: ControlAction::MoveFocusedWindow {
             target_workspace: 2,
         },
         expected_generation: g,
+        expected_session_id: unlock_session.clone(),
     });
     assert!(
         bool_field(&unlocked_apply, "ok"),
@@ -1169,6 +1285,7 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     let missing = sess.control_cmd(&ControlCommand::Rollback {
         txn: 999,
         expected_generation: g,
+        expected_session_id: unlock_session.clone(),
     });
     assert!(!bool_field(&missing, "ok"));
     assert_eq!(str_field(&missing, "error"), "transaction_not_found");
@@ -1176,10 +1293,347 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     let ok_rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn,
         expected_generation: g,
+        expected_session_id: unlock_session,
     });
     assert!(
         bool_field(&ok_rollback, "ok"),
         "rollback after unlock: {ok_rollback:?}"
     );
+    sess.quit();
+}
+
+#[test]
+fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "session-a quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let expected_a = expected_single_a();
+    sess.wait_output_raw(1, &expected_a, T, "a output");
+    wait_quiet(&sess, "session-a single quiet");
+    let workspace = inspect_workspace(&sess);
+    let session_a = str_field(&workspace, "authority_session_id").to_string();
+    let g = u64_field(&workspace, "authority_state_generation");
+    let key_a = str_field(&array_field(&workspace, "windows")[0], "key").to_string();
+    let visible_surface = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Surface {
+            surface: pikes::core::control::parse_surface_ref(&key_a).expect("surface a"),
+            explain: true,
+        },
+    });
+    let visible_explain = visible_surface.field("explain").expect("explain");
+    assert!(bool_field(visible_explain, "presented_worker_confirmed"));
+    assert!(!bool_field(visible_explain, "kernel_scanout_verified"));
+    assert_eq!(
+        str_field(visible_explain, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert!(array_field(visible_explain, "decision_codes")
+        .iter()
+        .any(|code| code.as_str() == Some("presented_worker_confirmed")));
+    let wrong = "ffffffffffffffff".to_string();
+    assert_ne!(session_a, wrong);
+
+    // Validate accepts an optional expected session/generation and rejects a
+    // mismatched session as a closed validation error without mutation.
+    let action = ControlAction::MoveFocusedWindow {
+        target_workspace: 2,
+    };
+    let validate_optional = sess.control_cmd(&ControlCommand::Validate {
+        action,
+        expected_generation: Some(g),
+        expected_session_id: None,
+    });
+    assert!(bool_field(&validate_optional, "valid"));
+    let validate_wrong = sess.control_cmd(&ControlCommand::Validate {
+        action,
+        expected_generation: Some(g),
+        expected_session_id: Some(wrong.clone()),
+    });
+    assert!(!bool_field(&validate_wrong, "valid"));
+    let errors: Vec<&str> = array_field(&validate_wrong, "validation_errors")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(errors.contains(&"stale_session"));
+    assert!(validate_wrong.field("delta").is_none());
+    assert_eq!(inspect_workspace(&sess), workspace);
+
+    // Wrong session rejects apply/rollback explicitly with no state or
+    // generation change and records bounded rejected events.
+    let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+    let wrong_apply = sess.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_generation: g,
+        expected_session_id: wrong.clone(),
+    });
+    assert!(!bool_field(&wrong_apply, "ok"));
+    assert_eq!(str_field(&wrong_apply, "error"), "stale_session");
+    assert_eq!(str_field(&wrong_apply, "authority_session_id"), session_a);
+    assert_eq!(inspect_workspace(&sess), workspace);
+    let wrong_rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn: 1,
+        expected_generation: g,
+        expected_session_id: wrong.clone(),
+    });
+    assert!(!bool_field(&wrong_rollback, "ok"));
+    assert_eq!(str_field(&wrong_rollback, "error"), "stale_session");
+    assert_eq!(inspect_workspace(&sess), workspace);
+    let rejected = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction")
+                && event.field("outcome").and_then(JsonValue::as_str) == Some("rejected")
+        },
+        "stale session rejected event",
+    );
+    assert_eq!(str_field(&rejected, "session_id"), session_a);
+    assert!(rejected.field("confirmation_level").is_none());
+
+    // Correct session+generation applies; inspect/explain use the same
+    // confirmation vocabulary and never claim kernel scanout on software.
+    let apply = sess.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_generation: g,
+        expected_session_id: session_a.clone(),
+    });
+    assert!(bool_field(&apply, "ok"));
+    let txn_a = u64_field(&apply, "txn");
+    assert_eq!(txn_a, 1);
+    assert_eq!(str_field(&apply, "confirmation_level"), "accepted");
+    assert!(!bool_field(&apply, "scanout_kernel_confirmed"));
+    wait_quiet(&sess, "session-a moved quiet");
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    assert_eq!(
+        str_field(&scene, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert!(!bool_field(&scene, "kernel_scanout_confirmed"));
+    let surface = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Surface {
+            surface: pikes::core::control::parse_surface_ref(&key_a).expect("surface a"),
+            explain: true,
+        },
+    });
+    let explain = surface.field("explain").expect("explain");
+    assert!(!bool_field(explain, "presented_worker_confirmed"));
+    assert!(!bool_field(explain, "kernel_scanout_verified"));
+    assert_eq!(str_field(explain, "confirmation_level"), "unavailable");
+    assert!(array_field(explain, "unavailable")
+        .iter()
+        .any(|code| code.as_str() == Some("scanout_kernel_confirmed")));
+    let events_a = events_since(&sess, seq);
+    assert_eq!(str_field(&events_a, "authority_session_id"), session_a);
+    for event in array_field(&events_a, "events") {
+        assert_eq!(str_field(event, "session_id"), session_a);
+        if let Some(level) = event
+            .field("confirmation_level")
+            .and_then(JsonValue::as_str)
+        {
+            assert_ne!(level, "scanout_kernel_confirmed");
+        }
+    }
+    sess.quit();
+
+    // Fresh authority restart changes the session id: old-session preconditions
+    // and old transaction ids are not portable.
+    let mut fresh = SessionProc::launch_wm(1000, 3000, None);
+    fresh.wait_epoch_running(1, T);
+    wait_quiet(&fresh, "fresh authority quiet");
+    let mut f = WmFixtureClient::connect(&fresh.socket_path, true).expect("connect f");
+    f.commit_solid(COL_B, 320, 240, T).expect("f commit");
+    let expected_b = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_B,
+    }]);
+    fresh.wait_output_raw(1, &expected_b, T, "fresh output");
+    wait_quiet(&fresh, "fresh single quiet");
+    let fresh_workspace = inspect_workspace(&fresh);
+    let session_b = str_field(&fresh_workspace, "authority_session_id").to_string();
+    assert_ne!(session_a, session_b);
+    let g_b = u64_field(&fresh_workspace, "authority_state_generation");
+    let old_session_apply = fresh.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_generation: g_b,
+        expected_session_id: session_a.clone(),
+    });
+    assert!(!bool_field(&old_session_apply, "ok"));
+    assert_eq!(str_field(&old_session_apply, "error"), "stale_session");
+    let old_session_rollback = fresh.control_cmd(&ControlCommand::Rollback {
+        txn: txn_a,
+        expected_generation: g_b,
+        expected_session_id: session_a.clone(),
+    });
+    assert!(!bool_field(&old_session_rollback, "ok"));
+    assert_eq!(str_field(&old_session_rollback, "error"), "stale_session");
+    let nonportable = fresh.control_cmd(&ControlCommand::Rollback {
+        txn: txn_a,
+        expected_generation: g_b,
+        expected_session_id: session_b.clone(),
+    });
+    assert!(!bool_field(&nonportable, "ok"));
+    assert_eq!(str_field(&nonportable, "error"), "transaction_not_found");
+    assert_eq!(inspect_workspace(&fresh), fresh_workspace);
+    let fresh_apply = fresh.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_generation: g_b,
+        expected_session_id: session_b.clone(),
+    });
+    assert!(bool_field(&fresh_apply, "ok"));
+    let fresh_txn = u64_field(&fresh_apply, "txn");
+    assert_eq!(fresh_txn, 1);
+    let fresh_workspace = inspect_workspace(&fresh);
+    let g_fresh = u64_field(&fresh_workspace, "authority_state_generation");
+    let stale_old_session_rollback = fresh.control_cmd(&ControlCommand::Rollback {
+        txn: fresh_txn,
+        expected_generation: g_fresh,
+        expected_session_id: session_a,
+    });
+    assert!(!bool_field(&stale_old_session_rollback, "ok"));
+    assert_eq!(
+        str_field(&stale_old_session_rollback, "error"),
+        "stale_session"
+    );
+    fresh.quit();
+}
+
+#[test]
+fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "paused test initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let expected_a = expected_single_a();
+    sess.wait_output_raw(1, &expected_a, T, "paused test a output");
+    wait_quiet(&sess, "paused test single quiet");
+    let workspace = inspect_workspace(&sess);
+    let session_id = str_field(&workspace, "authority_session_id").to_string();
+    let key_a = str_field(&array_field(&workspace, "windows")[0], "key").to_string();
+
+    // Park a replacement worker at its recv boundary so the next presentation
+    // cannot be acknowledged while the transaction is accepted.
+    let epoch_before = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+        },
+        T,
+        "paused-worker recovery",
+    );
+    let stopped_epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    sess.wait_output_raw(stopped_epoch, &expected_a, T, "paused worker restored");
+    wait_quiet(&sess, "paused worker quiet");
+    let workspace = inspect_workspace(&sess);
+    let g = u64_field(&workspace, "authority_state_generation");
+    let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+    let action = ControlAction::MoveFocusedWindow {
+        target_workspace: 2,
+    };
+    let apply = sess.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_generation: g,
+        expected_session_id: session_id.clone(),
+    });
+    assert!(bool_field(&apply, "ok"), "paused apply: {apply:?}");
+    let txn = u64_field(&apply, "txn");
+    let scene_generation = u64_field(&apply, "scene_generation");
+    assert!(!bool_field(&apply, "presented_verified"));
+    assert_eq!(str_field(&apply, "confirmation_level"), "accepted");
+    assert!(!bool_field(&apply, "scanout_kernel_confirmed"));
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "worker should be paused at recv");
+    let applied = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction")
+                && event.field("outcome").and_then(JsonValue::as_str) == Some("applied")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)
+        },
+        "paused applied event",
+    );
+    assert_eq!(str_field(&applied, "confirmation_level"), "accepted");
+    assert_eq!(str_field(&applied, "session_id"), session_id);
+    let before_release = events_since(&sess, seq);
+    for event in array_field(&before_release, "events") {
+        assert!(
+            !(event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)),
+            "presentation must not be claimed while the worker is paused: {event:?}"
+        );
+        assert_ne!(
+            event
+                .field("confirmation_level")
+                .and_then(JsonValue::as_str),
+            Some("scanout_kernel_confirmed")
+        );
+    }
+    let scene_before = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    assert_eq!(
+        str_field(&scene_before, "confirmation_level"),
+        "unavailable"
+    );
+    assert!(!bool_field(&scene_before, "kernel_scanout_confirmed"));
+    let pre_ack_workspace = inspect_workspace(&sess);
+    let moved_window = window_by_key(&pre_ack_workspace, &key_a);
+    assert_eq!(u64_field(moved_window, "workspace"), 2);
+    assert!(matches!(
+        pre_ack_workspace.field("focus"),
+        Some(JsonValue::Null)
+    ));
+    sess.release_fault();
+    let presented = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)
+                && event.field("scene_generation").and_then(JsonValue::as_u64)
+                    == Some(scene_generation)
+        },
+        "presented after release",
+    );
+    assert_eq!(
+        str_field(&presented, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert_eq!(str_field(&presented, "session_id"), session_id);
+    wait_quiet(&sess, "paused test post-release quiet");
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    assert_eq!(
+        str_field(&scene, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert!(!bool_field(&scene, "kernel_scanout_confirmed"));
+    let all_events = events_since(&sess, 0);
+    for event in array_field(&all_events, "events") {
+        assert_ne!(
+            event
+                .field("confirmation_level")
+                .and_then(JsonValue::as_str),
+            Some("scanout_kernel_confirmed")
+        );
+    }
     sess.quit();
 }

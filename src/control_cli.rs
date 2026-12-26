@@ -9,10 +9,11 @@
 use std::path::PathBuf;
 
 use pikes::core::control::{
-    parse_action_json, parse_surface_ref, render_capabilities, validate_response_envelope,
-    ControlAction, ControlCommand, ControlErrorCode, InspectTarget, JsonValue, SurfaceRef,
+    parse_action_json, parse_surface_ref, validate_response_envelope, ControlAction,
+    ControlCommand, ControlErrorCode, InspectTarget, JsonValue, SurfaceRef,
     MAX_CONTROL_REQUEST_BYTES,
 };
+use pikes::core::control_presentation::render_capabilities;
 use pikes::ctl;
 
 pub struct CliOutput {
@@ -26,6 +27,7 @@ struct Flags {
     explain: bool,
     since: Option<u64>,
     expected_generation: Option<u64>,
+    expected_session: Option<String>,
     to_workspace: Option<u64>,
     action_json: Option<String>,
     positionals: Vec<String>,
@@ -35,6 +37,13 @@ fn parse_u64_arg(flag: &str, value: &str) -> Result<u64, String> {
     value
         .parse::<u64>()
         .map_err(|_| format!("invalid {flag}: expected unsigned integer"))
+}
+
+fn parse_session_arg(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.len() > 64 || !value.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("invalid --expected-session: expected 1..=64 alphanumeric bytes".to_string());
+    }
+    Ok(value.to_string())
 }
 
 fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, String> {
@@ -58,6 +67,7 @@ fn parse_flags(
         explain: false,
         since: None,
         expected_generation: None,
+        expected_session: None,
         to_workspace: None,
         action_json: None,
         positionals: Vec::new(),
@@ -78,6 +88,10 @@ fn parse_flags(
             "--expected-generation" if allow_expected => {
                 let value = take_value(args, &mut i, "--expected-generation")?;
                 flags.expected_generation = Some(parse_u64_arg("--expected-generation", &value)?);
+            }
+            "--expected-session" if allow_expected => {
+                let value = take_value(args, &mut i, "--expected-session")?;
+                flags.expected_session = Some(parse_session_arg(&value)?);
             }
             "--to-workspace" | "--target-workspace" if allow_to_workspace => {
                 let flag = arg;
@@ -268,6 +282,30 @@ fn print_capabilities_human(value: &JsonValue) -> String {
             ));
         }
     }
+    if let Some(authorization) = value.field("authorization") {
+        lines.push(format!(
+            "authorization model={} delegated_agent_permissions={} scoped_agent_permissions={}",
+            field_str(authorization, "model").unwrap_or("-"),
+            field_str(authorization, "delegated_agent_permissions").unwrap_or("-"),
+            field_str(authorization, "scoped_agent_permissions").unwrap_or("-"),
+        ));
+    }
+    if let Some(levels) = value
+        .field("confirmation_levels")
+        .and_then(JsonValue::as_array)
+    {
+        for level in levels {
+            lines.push(format!(
+                "confirmation_level name={} available={} source={}",
+                field_str(level, "name").unwrap_or("-"),
+                level
+                    .field("available")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                field_str(level, "source").unwrap_or("-"),
+            ));
+        }
+    }
     if let Some(unsupported) = value
         .field("unsupported_actions")
         .and_then(JsonValue::as_array)
@@ -329,6 +367,8 @@ fn print_events_human(value: &JsonValue) -> String {
                 "from",
                 "to",
                 "reason",
+                "session_id",
+                "confirmation_level",
             ] {
                 if let Some(val) = event.field(key) {
                     if let Some(text) = scalar_text(val) {
@@ -408,10 +448,15 @@ fn print_inspect_human(value: &JsonValue) -> String {
             })
             .unwrap_or_default();
         lines.push(format!(
-            "explain hidden_reason={} present_verified={} decision_codes={} unavailable={}",
+            "explain hidden_reason={} present_verified={} confirmation_level={} kernel_scanout_verified={} decision_codes={} unavailable={}",
             field_str(explain, "hidden_reason").unwrap_or("-"),
             explain
                 .field("present_verified")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            field_str(explain, "confirmation_level").unwrap_or("unavailable"),
+            explain
+                .field("kernel_scanout_verified")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
             codes,
@@ -475,7 +520,7 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
         }
     } else {
         lines.push(format!(
-            "ok=true op={op} txn={} status={} committed_generation={} scene_generation={} presented_verified={} reversible={}",
+            "ok=true op={op} txn={} status={} committed_generation={} scene_generation={} confirmation_level={} scanout_kernel_confirmed={} presented_verified={} reversible={}",
             value.field("txn").and_then(JsonValue::as_u64).unwrap_or(0),
             field_str(value, "status").unwrap_or("-"),
             value
@@ -486,6 +531,11 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
                 .field("scene_generation")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
+            field_str(value, "confirmation_level").unwrap_or("accepted"),
+            value
+                .field("scanout_kernel_confirmed")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
             value
                 .field("presented_verified")
                 .and_then(JsonValue::as_bool)
@@ -597,6 +647,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
                 ControlCommand::Validate {
                     action,
                     expected_generation: flags.expected_generation,
+                    expected_session_id: flags.expected_session.clone(),
                 },
                 flags,
             )
@@ -607,10 +658,15 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             let expected_generation = flags
                 .expected_generation
                 .ok_or_else(|| "--expected-generation G required for apply".to_string())?;
+            let expected_session_id = flags
+                .expected_session
+                .clone()
+                .ok_or_else(|| "--expected-session ID required for apply".to_string())?;
             (
                 ControlCommand::Apply {
                     action,
                     expected_generation,
+                    expected_session_id,
                 },
                 flags,
             )
@@ -624,10 +680,15 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             let expected_generation = flags
                 .expected_generation
                 .ok_or_else(|| "--expected-generation G required for rollback".to_string())?;
+            let expected_session_id = flags
+                .expected_session
+                .clone()
+                .ok_or_else(|| "--expected-session ID required for rollback".to_string())?;
             (
                 ControlCommand::Rollback {
                     txn,
                     expected_generation,
+                    expected_session_id,
                 },
                 flags,
             )

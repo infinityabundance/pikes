@@ -48,10 +48,16 @@ Diagnose (`status`, `journal`, `omarchy-state`, canonical 76-field `diagnose`
 + `--schema` and the schema-consuming external journal export lab fixture) and
 the P1 canonical six-operation local control protocol vertical slice
 (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback` with one
-reversible `layout.move_focused_window` action and bounded rollback history;
-`docs/contracts.md` §32/§33/§34, D58/D59/D62/D63). The optional Propose/model/
-LLM stage, general config transactions and an agent proposal engine are NOT
-IMPLEMENTED.
+reversible `layout.move_focused_window` action, bounded rollback history,
+session-bound mutations, explicit local same-UID trust only with no delegated
+agent permissions, and honest `accepted`/`presented_worker_confirmed`/
+`scanout_kernel_confirmed` confirmation levels; `docs/contracts.md`
+§32/§33/§34, D58/D59/D62/D63/D66). Permanent architecture regression budgets
+(production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
+dependencies, binary size, control-plane interference) are documented in
+`docs/architecture-budget.md` and gated by `./lab/run budget`/`footprint` and
+`tests/architecture_budget.rs` (D67). The optional Propose/model/LLM stage,
+general config transactions and an agent proposal engine are NOT IMPLEMENTED.
 
 **Current milestone: M0 vertical slice plus M1 headless synthetic seat/input,
 M1.1 real terminal app court, M1.2 minimal opt-in keyboard WM court, M1.3
@@ -258,19 +264,44 @@ This is not a daily-driver compositor yet.
   `events --since N` is a bounded poll-only journal history with dropped/
   missed/resync/has-more and applied vs presented-verified milestones;
   `validate` is a pure dry-run with predicted WM delta + generation;
-  `apply layout.move_focused_window --to-workspace N --expected-generation G`
-  is a generation-checked atomic D42 WM transaction (`stale_generation`/
-  `locked`/`wm_disabled`/`busy`/`deferred` reject with no state change);
-  `rollback TXN --expected-generation G` applies the atomic inverse when the
-  transaction is reversible, not superseded, window alive and session
-  unlocked, with a bounded 16-record history and explicit errors. Journal/
-  events record applied/rolled_back/rejected and exact worker scene-ack
-  `presented_verified` milestones. No LLM/model/inference/network/arbitrary
-  command execution; production-only (no lab-hooks); only one reversible
-  layout action slice. `./lab/run control-plane-court` **2/2** (real foot +
-  deterministic fixtures, worker recovery, byte-exact rollback pixels, stalled
-  reader fairness, hostile/bounded requests) and `tests/control_plane.rs`
-  default tests pass.
+  `capabilities` also exposes the local same-UID private-socket CLI trust
+  boundary (no delegated/scoped agent permissions implemented/advertised),
+  frozen six operations and `confirmation_levels` (`accepted`,
+  `presented_worker_confirmed` available; `scanout_kernel_confirmed`
+  unavailable/never emitted on software headless);
+  `apply layout.move_focused_window --to-workspace N --expected-session ID
+  --expected-generation G` is a session-and-generation-checked atomic D42 WM
+  transaction (`stale_session`/`stale_generation`/`locked`/`wm_disabled`/
+  `busy`/`deferred` reject with no state change);
+  `rollback TXN --expected-session ID --expected-generation G` applies the
+  atomic inverse when the transaction is reversible, not superseded, window
+  alive and session unlocked, with a bounded 16-record history that is not
+  portable across authority sessions and explicit errors. Journal/events
+  include `session_id`/`confirmation_level`, distinguish applied/rolled_back
+  (`accepted`) from exact worker scene-ack `presented_worker_confirmed`
+  milestones, and never claim kernel scanout. No LLM/model/inference/network/
+  arbitrary command execution; production-only (no lab-hooks); only one
+  reversible layout action slice. `./lab/run control-plane-court` **2/2**
+  (real foot + deterministic fixtures, worker recovery, byte-exact rollback
+  pixels, stalled reader fairness, hostile/bounded requests) and
+  `tests/control_plane.rs` 4 default tests pass.
+- **Permanent architecture budgets and presentation extraction** (`lab/budgets.env`,
+  `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs`,
+  `docs/architecture-budget.md`, `./lab/run budget`/`footprint`, D67):
+  executable regression gates for trusted production SLOC (24,856 SLOC/33
+  files; total ≤26,500, per-module ≤6,000, focused control budgets), authority
+  ready RSS (3,716–3,720 KiB vs 6,144 KiB budget), 400 ms idle CPU/context
+  switches (observed 0/0), steady-state arena allocations/copying (minflt 0,
+  one slot per frame, zero retiring slots, exact snapshot volume), dependency
+  count (64 normal/70 all/125 lock packages), binary size (27,994,552 B
+  unstripped / 2,825,112 B stripped vs 30,000,000/3,145,728 B budgets) and
+  release control-plane interference (2 sustained readers; concurrent frame
+  p99 within conservative 5×+50 ms bound; synthetic-key dispatch within
+  250 ms). Prose/schema descriptions and capabilities rendering live in
+  presentation-only `src/core/control_presentation.rs`; typed validation and
+  canonical JSON stay in the authority. These are lab regression bounds, not
+  hardware or real-time guarantees; the single `pikes` binary did not shrink
+  from extraction (stripped +18,744 B for required protocol fields).
 - **Read-only structured diagnostic control plane + external journal export
   fixture** (`ctl diagnose` / `pikes diagnose --runtime-dir DIR`, `pikes
   diagnose --schema`, `lab/journal_export.sh`, `tests/diagnose.rs`,

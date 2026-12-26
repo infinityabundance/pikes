@@ -9,18 +9,20 @@
 
 use super::*;
 use crate::core::control::{
-    parse_request_json, render_capabilities, render_error_json, simulate_action, wm_layout_equal,
-    ActionSimulation, ControlAction, ControlActionCode, ControlErrorCode, ControlRollbackOutcome,
+    parse_request_json, render_error_json, simulate_action, wm_layout_equal, ActionSimulation,
+    ConfirmationLevel, ControlAction, ControlActionCode, ControlErrorCode, ControlRollbackOutcome,
     ControlTransactionOutcome, InspectTarget, SchemaBuilder, APPLY_SCHEMA, CONTROL_PROTOCOL,
     CONTROL_PROTOCOL_VERSION, DELTA_SCHEMA, DELTA_WINDOW_SCHEMA, DELTA_WORKSPACE_SCHEMA,
     EVENTS_SCHEMA, EVENT_RECORD_SCHEMA, INSPECT_METRICS_SCHEMA, INSPECT_POLICIES_SCHEMA,
     INSPECT_RECOVERY_SCHEMA, INSPECT_RENDERER_SCHEMA, INSPECT_RESOURCES_SCHEMA,
-    INSPECT_SCENE_SCHEMA, INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, MAX_CAPABILITIES_BYTES,
-    MAX_CONTROL_RESPONSE_BYTES, MAX_EVENTS_BYTES, MAX_EVENT_RECORDS, MAX_INSPECT_BYTES,
-    MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED, MAX_TRANSACTION_HISTORY,
-    MAX_WINDOWS_REPORTED, RECT_SCHEMA, ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA,
-    VALIDATE_SCHEMA, WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
+    INSPECT_SCENE_SCHEMA, INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA,
+    KERNEL_SCANOUT_EVIDENCE_AVAILABLE, MAX_CAPABILITIES_BYTES, MAX_CONTROL_RESPONSE_BYTES,
+    MAX_EVENTS_BYTES, MAX_EVENT_RECORDS, MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES,
+    MAX_SCENE_LAYERS_REPORTED, MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, RECT_SCHEMA,
+    ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA,
+    WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
 };
+use crate::core::control_presentation::render_capabilities;
 use crate::core::journal::{
     failure_code_label, fallback_reason_label, lock_event_label, presenter_mode_label,
     wm_scene_outcome_label, JournalEvent, JournalKind, JournalRecord,
@@ -168,6 +170,7 @@ impl SessionState {
                 self.control_error(command.op_label(), ControlErrorCode::Unauthorized, None)
             );
         }
+        let op_label = command.op_label();
         let (response, bound) = match command {
             crate::core::control::ControlCommand::Capabilities => {
                 (render_capabilities(), MAX_CAPABILITIES_BYTES)
@@ -181,26 +184,33 @@ impl SessionState {
             crate::core::control::ControlCommand::Validate {
                 action,
                 expected_generation,
+                expected_session_id,
             } => (
-                self.control_render_validate(action, expected_generation),
+                self.control_render_validate(
+                    action,
+                    expected_generation,
+                    expected_session_id.as_deref(),
+                ),
                 MAX_MUTATION_RESPONSE_BYTES,
             ),
             crate::core::control::ControlCommand::Apply {
                 action,
                 expected_generation,
+                expected_session_id,
             } => (
-                self.control_render_apply(action, expected_generation),
+                self.control_render_apply(action, expected_generation, &expected_session_id),
                 MAX_MUTATION_RESPONSE_BYTES,
             ),
             crate::core::control::ControlCommand::Rollback {
                 txn,
                 expected_generation,
+                expected_session_id,
             } => (
-                self.control_render_rollback(txn, expected_generation),
+                self.control_render_rollback(txn, expected_generation, &expected_session_id),
                 MAX_MUTATION_RESPONSE_BYTES,
             ),
         };
-        self.control_bound_response(response, bound, command.op_label())
+        self.control_bound_response(response, bound, op_label)
     }
 
     // -----------------------------------------------------------------------
@@ -372,6 +382,21 @@ impl SessionState {
         b.label("target", "scene");
         b.u64("scene_generation", self.core.scene_generation);
         b.u64("scene_acked_generation", self.core.scene_acked_generation);
+        let presented_worker_confirmed = self.core.phase == WorkerPhase::Running
+            && self.core.scene_generation > 0
+            && self.core.scene_acked_generation >= self.core.scene_generation;
+        b.label(
+            "confirmation_level",
+            if presented_worker_confirmed {
+                ConfirmationLevel::PresentedWorkerConfirmed.label()
+            } else {
+                "unavailable"
+            },
+        );
+        b.bool(
+            "kernel_scanout_confirmed",
+            KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
+        );
         b.u64("presented_seq", self.core.presented_seq);
         b.bool("locked", self.control_locked());
         b.u64("visible_count", layers.len() as u64);
@@ -822,12 +847,14 @@ impl SessionState {
         }
         if present_verified {
             codes.push("present_verified");
+            codes.push("presented_worker_confirmed");
         }
         codes.push("focus_reason");
         let unavailable = [
             "client_pixel_content",
             "layer_opacity_occlusion",
             "worker_internal_frame_state",
+            "scanout_kernel_confirmed",
         ];
         let mut rect_json = None;
         if tile_verified {
@@ -862,6 +889,16 @@ impl SessionState {
         b.bool("stacking_verified", stacking_verified);
         b.u64("stack_index", u64::from(stack_index.unwrap_or(0)));
         b.bool("present_verified", present_verified);
+        b.bool("presented_worker_confirmed", present_verified);
+        b.bool("kernel_scanout_verified", KERNEL_SCANOUT_EVIDENCE_AVAILABLE);
+        b.label(
+            "confirmation_level",
+            if present_verified {
+                ConfirmationLevel::PresentedWorkerConfirmed.label()
+            } else {
+                "unavailable"
+            },
+        );
         b.u64("scene_generation", self.core.scene_generation);
         b.u64("scene_acked_generation", self.core.scene_acked_generation);
         b.array_labels("unavailable", &unavailable);
@@ -877,11 +914,13 @@ impl SessionState {
         b.u64("seq", record.seq);
         b.u64("epoch", record.epoch);
         b.u64("generation", record.state_generation);
+        b.label("session_id", &self.authority_session_id);
         b.label("kind", record.kind.label());
         b.u64("a", record.a);
         b.u64("b", record.b);
         b.u64("c", record.c);
         b.u64("d", record.d);
+        let mut confirmation = None;
         match record.kind {
             JournalKind::ControlTransaction => {
                 let action = ControlActionCode::from_code(record.a)
@@ -893,6 +932,9 @@ impl SessionState {
                 b.label("action", action);
                 b.label("outcome", outcome);
                 b.u64("txn", record.c);
+                if outcome == "applied" {
+                    confirmation = Some(ConfirmationLevel::Accepted.label());
+                }
             }
             JournalKind::ControlRollback => {
                 let outcome = ControlRollbackOutcome::from_code(record.a)
@@ -901,6 +943,9 @@ impl SessionState {
                 b.label("outcome", outcome);
                 b.u64("target_txn", record.b);
                 b.u64("new_txn", record.c);
+                if outcome == "rolled_back" {
+                    confirmation = Some(ConfirmationLevel::Accepted.label());
+                }
             }
             JournalKind::ControlTransactionPresented => {
                 let action = ControlActionCode::from_code(record.c)
@@ -909,6 +954,7 @@ impl SessionState {
                 b.label("action", action);
                 b.u64("txn", record.a);
                 b.u64("scene_generation", record.b);
+                confirmation = Some(ConfirmationLevel::PresentedWorkerConfirmed.label());
             }
             JournalKind::SessionLock => {
                 b.label("event", lock_event_label(record.a));
@@ -927,6 +973,9 @@ impl SessionState {
                 b.label("reason", failure_code_label(record.a));
             }
             _ => {}
+        }
+        if let Some(level) = confirmation {
+            b.label("confirmation_level", level);
         }
         b.finish()
     }
@@ -1091,6 +1140,7 @@ impl SessionState {
         &self,
         action: ControlAction,
         expected_generation: Option<u64>,
+        expected_session_id: Option<&str>,
     ) -> String {
         let mut errors: Vec<&'static str> = Vec::new();
         if !self.config.wm_enabled {
@@ -1101,6 +1151,11 @@ impl SessionState {
         }
         if self.pending_target.is_some() {
             errors.push(ControlErrorCode::Busy.code());
+        }
+        if let Some(expected) = expected_session_id {
+            if expected != self.authority_session_id {
+                errors.push(ControlErrorCode::StaleSession.code());
+            }
         }
         if let Some(expected) = expected_generation {
             if expected != self.state_generation {
@@ -1170,6 +1225,9 @@ impl SessionState {
         b.u64("current_generation", self.state_generation);
         if let Some(expected) = expected_generation {
             b.u64("expected_generation", expected);
+        }
+        if let Some(expected) = expected_session_id {
+            b.label("expected_session_id", expected);
         }
         if let Some(predicted) = predicted_generation {
             b.u64("predicted_generation", predicted);
@@ -1308,7 +1366,12 @@ impl SessionState {
         self.control_error("apply", code, Some(expected_generation))
     }
 
-    fn control_render_apply(&mut self, action: ControlAction, expected_generation: u64) -> String {
+    fn control_render_apply(
+        &mut self,
+        action: ControlAction,
+        expected_generation: u64,
+        expected_session_id: &str,
+    ) -> String {
         if !self.config.wm_enabled {
             return self.control_reject_apply(
                 action,
@@ -1325,6 +1388,13 @@ impl SessionState {
         }
         if self.pending_target.is_some() {
             return self.control_reject_apply(action, ControlErrorCode::Busy, expected_generation);
+        }
+        if expected_session_id != self.authority_session_id {
+            return self.control_reject_apply(
+                action,
+                ControlErrorCode::StaleSession,
+                expected_generation,
+            );
         }
         if expected_generation != self.state_generation {
             return self.control_reject_apply(
@@ -1412,6 +1482,18 @@ impl SessionState {
         b.raw("action", "object", &action.render_json());
         b.u64("committed_generation", committed_generation);
         b.u64("scene_generation", scene_generation);
+        b.label(
+            "confirmation_level",
+            if presented_verified {
+                ConfirmationLevel::PresentedWorkerConfirmed.label()
+            } else {
+                ConfirmationLevel::Accepted.label()
+            },
+        );
+        b.bool(
+            "scanout_kernel_confirmed",
+            KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
+        );
         b.bool("presented_verified", presented_verified);
         b.bool("reversible", true);
         b.u64("history_capacity", MAX_TRANSACTION_HISTORY as u64);
@@ -1443,7 +1525,12 @@ impl SessionState {
         self.control_error("rollback", code, Some(expected_generation))
     }
 
-    fn control_render_rollback(&mut self, target_txn: u64, expected_generation: u64) -> String {
+    fn control_render_rollback(
+        &mut self,
+        target_txn: u64,
+        expected_generation: u64,
+        expected_session_id: &str,
+    ) -> String {
         if !self.config.wm_enabled {
             return self.control_reject_rollback(
                 target_txn,
@@ -1462,6 +1549,13 @@ impl SessionState {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::Busy,
+                expected_generation,
+            );
+        }
+        if expected_session_id != self.authority_session_id {
+            return self.control_reject_rollback(
+                target_txn,
+                ControlErrorCode::StaleSession,
                 expected_generation,
             );
         }
@@ -1604,6 +1698,18 @@ impl SessionState {
         b.label("status", "rolled_back");
         b.u64("committed_generation", committed_generation);
         b.u64("scene_generation", scene_generation);
+        b.label(
+            "confirmation_level",
+            if presented_verified {
+                ConfirmationLevel::PresentedWorkerConfirmed.label()
+            } else {
+                ConfirmationLevel::Accepted.label()
+            },
+        );
+        b.bool(
+            "scanout_kernel_confirmed",
+            KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
+        );
         b.bool("presented_verified", presented_verified);
         b.bool("reversible", false);
         b.u64("history_capacity", MAX_TRANSACTION_HISTORY as u64);

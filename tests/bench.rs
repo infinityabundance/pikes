@@ -31,14 +31,16 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use common::{
     expected_empty_output, expected_output, expected_solid_scene, fixture_pixels, parse_wm_layout,
-    FixtureClient, PipelinedClient, SessionProc, SolidLayer, WmPipelinedClient, FIXTURE_HEIGHT,
-    FIXTURE_WIDTH,
+    FixtureClient, PipelinedClient, SessionProc, SolidLayer, WmFixtureClient, WmPipelinedClient,
+    FIXTURE_HEIGHT, FIXTURE_WIDTH,
 };
 use pikes::arena::{SlotAllocator, ARENA_PAGE};
 use pikes::backend::software::{compose_views_into, layer_rect, FrameComposer, LayerView};
@@ -60,6 +62,25 @@ const T: Duration = Duration::from_secs(10);
 const SNAPSHOT_BYTES: usize = (FIXTURE_WIDTH * FIXTURE_HEIGHT * 4) as usize;
 const OUTPUT_FRAME_BYTES: usize = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize + 64;
 const FRAME_CYCLE: u32 = 250;
+
+fn budget_value(key: &str) -> u64 {
+    let text = include_str!("../lab/budgets.env");
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once('=') {
+            if name.trim() == key {
+                return value
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or_else(|_| panic!("invalid budget {key}"));
+            }
+        }
+    }
+    panic!("missing budget {key}");
+}
 
 fn frame_for(i: usize) -> u32 {
     (i as u32 % FRAME_CYCLE) + 1
@@ -825,6 +846,23 @@ fn monolithic_vs_split_worker_same_backend() {
     );
     assert_eq!(split_copy.arena_free_bytes, 0);
     assert_eq!(split_mapped.arena_free_bytes, 0);
+    let arena_minflt_budget = budget_value("STEADY_STATE_MINFLT_ARENA_BUDGET");
+    assert!(
+        split_arena.server_minflt <= arena_minflt_budget,
+        "steady-state arena minflt={} exceeds budget {arena_minflt_budget}",
+        split_arena.server_minflt
+    );
+    println!(
+        "bench: steady_state_allocation_budget profile={} arena_minflt={} arena_minflt_budget={} arena_allocations={} expected_arena_slots={} arena_retiring_slots={} snapshot_bytes={} expected_snapshot_bytes={} PASS",
+        profile_name(),
+        split_arena.server_minflt,
+        arena_minflt_budget,
+        split_arena.arena_allocations,
+        WARMUP + FRAMES,
+        split_arena.arena_retiring_slots,
+        split_arena.snapshot_bytes,
+        FRAMES * SNAPSHOT_BYTES
+    );
     let best_ratio = copy_ratio.min(mapped_ratio).min(arena_ratio);
     let best_pct = copy_pct.min(mapped_pct).min(arena_pct);
     if best_ratio <= 1.05 {
@@ -1693,6 +1731,36 @@ fn workload5_static_desktop_idle() {
             m.window.client_cpu_ns
         );
     }
+    let idle_cpu_budget = budget_value("IDLE_CPU_NS_BUDGET");
+    let idle_ctx_budget = budget_value("IDLE_CTX_SWITCH_BUDGET");
+    let mono_ctx = mono.window.server_vol + mono.window.server_nonvol;
+    let split_ctx = split.window.server_vol + split.window.server_nonvol;
+    let idle_ok = mono.window.server_cpu_ns <= idle_cpu_budget
+        && split.window.server_cpu_ns <= idle_cpu_budget
+        && mono_ctx <= idle_ctx_budget
+        && split_ctx <= idle_ctx_budget;
+    println!(
+        "bench: idle_cpu_budget profile={} interval_ms={} cpu_budget_ns={} ctx_budget={} mono_cpu_ns={} split_cpu_ns={} mono_ctx={} split_ctx={} budget={}",
+        profile_name(),
+        mono.interval_ms,
+        idle_cpu_budget,
+        idle_ctx_budget,
+        mono.window.server_cpu_ns,
+        split.window.server_cpu_ns,
+        mono_ctx,
+        split_ctx,
+        if idle_ok { "PASS" } else { "FAIL" }
+    );
+    assert!(
+        idle_ok,
+        "idle CPU/context-switch budget failed: mono(cpu={},ctx={}) split(cpu={},ctx={}) budgets({},{})",
+        mono.window.server_cpu_ns,
+        mono_ctx,
+        split.window.server_cpu_ns,
+        split_ctx,
+        idle_cpu_budget,
+        idle_ctx_budget
+    );
     println!(
         "bench: workload5_static_desktop_idle_compare mono_server_worker_cpu_ns={} split_server_worker_cpu_ns={} mono_cpu_us_per_sec={:.1} split_cpu_us_per_sec={:.1} mono_ctx_switches={} split_ctx_switches={} mono_rss_kib={} split_authority_plus_worker_rss_kib={}",
         mono.window.server_cpu_ns,
@@ -4196,4 +4264,194 @@ fn workload14_wm_static_multi_window_idle() {
     }
     compare_wm_idle("workload14_wm_static_multi_window_idle", &mono, &arena);
     compare_wm_idle("workload14_wm_static_multi_window_idle", &mono, &copy);
+}
+
+#[test]
+fn control_plane_interference_bound() {
+    // Conservative lab regression gate: sustained concurrent control-plane
+    // reads (inspect/events/validate) must not stall frame presentation or
+    // input dispatch beyond the documented budget. Not a hard real-time claim.
+    let mut sess = SessionProc::launch_wm_with_transport("arena");
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("wm fixture client");
+    let initial = [0x10, 0x20, 0x30, 0xFF];
+    client
+        .commit_solid(initial, 320, 240, T)
+        .expect("initial solid commit");
+    let initial_expected = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: initial,
+    }]);
+    sess.wait_output_raw(1, &initial_expected, T, "initial interference output");
+    sess.wait_status(wm_status_quiescent, T, "interference initial quiescent");
+    let worker_pid = sess.worker_pid();
+    let keycode = 45u32;
+
+    let observe_frame = |sess: &SessionProc, color: [u8; 4]| {
+        let expected = expected_solid_scene(&[SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color,
+        }]);
+        let deadline = Instant::now() + T;
+        loop {
+            if let Some((header, pixels)) = sess.read_output() {
+                if header.epoch >= 1 && pixels == expected {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout observing expected output frame"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let measure_frames = |sess: &SessionProc, client: &mut WmFixtureClient, offset: u32| {
+        let frames = if cfg!(debug_assertions) { 12 } else { 60 };
+        let mut latencies = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let seed = offset + i as u32;
+            let color = [
+                ((seed * 7 + 31) % 200 + 20) as u8,
+                ((seed * 3 + 17) % 200 + 20) as u8,
+                ((seed * 11 + 43) % 200 + 20) as u8,
+                0xFF,
+            ];
+            let start = Instant::now();
+            client
+                .commit_solid(color, 320, 240, T)
+                .expect("measured solid commit");
+            observe_frame(sess, color);
+            latencies.push(start.elapsed().as_nanos() as u64);
+        }
+        latencies
+    };
+    let measure_input = |sess: &SessionProc, client: &mut WmFixtureClient| {
+        let samples = if cfg!(debug_assertions) { 3 } else { 5 };
+        let mut latencies = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let before = client.key_count();
+            let start = Instant::now();
+            let response = sess.ctl(&format!("synthetic-key {keycode} pressed"));
+            assert!(response.starts_with("ok"), "synthetic key: {response:?}");
+            client
+                .wait_key_count(before + 1, T)
+                .expect("key press dispatch");
+            latencies.push(start.elapsed().as_nanos() as u64);
+            let response = sess.ctl(&format!("synthetic-key {keycode} released"));
+            assert!(response.starts_with("ok"), "synthetic key: {response:?}");
+            client
+                .wait_key_count(before + 2, T)
+                .expect("key release dispatch");
+        }
+        latencies
+    };
+
+    // Baseline: same session/backend/workload with no control-plane readers.
+    let base_frames = measure_frames(&sess, &mut client, 0);
+    let base_input = measure_input(&sess, &mut client);
+
+    // Sustained concurrent inspect/events/validate reads over the private socket.
+    let stop = Arc::new(AtomicBool::new(false));
+    let ok_requests = Arc::new(AtomicU64::new(0));
+    let err_requests = Arc::new(AtomicU64::new(0));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let runtime_dir = sess.runtime_dir.clone();
+        let stop = Arc::clone(&stop);
+        let ok_requests = Arc::clone(&ok_requests);
+        let err_requests = Arc::clone(&err_requests);
+        readers.push(std::thread::spawn(move || {
+            let requests = [
+                "{\"op\":\"inspect\",\"target\":\"workspace\"}",
+                "{\"op\":\"inspect\",\"target\":\"scene\"}",
+                "{\"op\":\"inspect\",\"target\":\"metrics\"}",
+                "{\"op\":\"events\",\"since\":0}",
+                "{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":2}}",
+            ];
+            let mut index = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let request = requests[index % requests.len()];
+                index = index.wrapping_add(1);
+                match pikes::ctl::control_request(&runtime_dir, request) {
+                    Ok(response) if response.starts_with('{') => {
+                        ok_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        err_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+    let concurrent_frames = measure_frames(&sess, &mut client, 10_000);
+    let concurrent_input = measure_input(&sess, &mut client);
+    stop.store(true, Ordering::Relaxed);
+    for reader in readers {
+        reader.join().expect("control reader thread");
+    }
+    let ok_requests = ok_requests.load(Ordering::Relaxed);
+    let err_requests = err_requests.load(Ordering::Relaxed);
+    assert!(ok_requests > 0, "no concurrent control requests succeeded");
+    assert_eq!(
+        sess.worker_pid(),
+        worker_pid,
+        "worker changed under control reads"
+    );
+    sess.wait_status(wm_status_quiescent, T, "interference final quiescent");
+    let status = sess.status();
+    assert_eq!(status["accepted_connections"], "1");
+    assert_eq!(status["active_connections"], "1");
+    assert_eq!(status["rejected_commits"], "0");
+    assert_eq!(status["stale_rejected"], "0");
+    assert_eq!(status["duplicates_ignored"], "0");
+
+    let base_lat = stats_us(&base_frames);
+    let concurrent_lat = stats_us(&concurrent_frames);
+    let base_input_lat = stats_us(&base_input);
+    let concurrent_input_lat = stats_us(&concurrent_input);
+    let multiplier = budget_value("INTERFERENCE_P99_MULTIPLIER") as f64;
+    let add_ns = budget_value("INTERFERENCE_ADD_NS") as f64;
+    let allowed_p99_ns = base_lat.p99_us * 1000.0 * multiplier + add_ns;
+    let concurrent_p99_ns = concurrent_lat.p99_us * 1000.0;
+    let input_limit_ns = budget_value("INPUT_DISPATCH_MAX_NS") as f64;
+    let concurrent_input_p99_ns = concurrent_input_lat.p99_us * 1000.0;
+    let bounded = concurrent_p99_ns <= allowed_p99_ns
+        && concurrent_input_p99_ns <= input_limit_ns
+        && concurrent_lat.p50_us <= base_lat.p50_us * multiplier + add_ns / 1000.0;
+    println!(
+        "bench: control_plane_interference profile={} frames_per_phase={} readers=2 requests_ok={} requests_err={} base_frame_p50_us={:.1} base_frame_p99_us={:.1} concurrent_frame_p50_us={:.1} concurrent_frame_p99_us={:.1} allowed_p99_us={:.1} base_input_p99_us={:.1} concurrent_input_p99_us={:.1} input_limit_us={:.1} budget={}",
+        profile_name(),
+        base_frames.len(),
+        ok_requests,
+        err_requests,
+        base_lat.p50_us,
+        base_lat.p99_us,
+        concurrent_lat.p50_us,
+        concurrent_lat.p99_us,
+        allowed_p99_ns / 1000.0,
+        base_input_lat.p99_us,
+        concurrent_input_lat.p99_us,
+        input_limit_ns / 1000.0,
+        if bounded { "PASS" } else { "FAIL" }
+    );
+    assert!(
+        bounded,
+        "control-plane interference exceeded conservative lab budget: frame p99 {:.1}us (allowed {:.1}us), input p99 {:.1}us (allowed {:.1}us)",
+        concurrent_lat.p99_us,
+        allowed_p99_ns / 1000.0,
+        concurrent_input_lat.p99_us,
+        input_limit_ns / 1000.0
+    );
+    sess.quit();
 }

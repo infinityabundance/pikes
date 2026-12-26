@@ -829,7 +829,30 @@ cmd_footprint() {
                 printf "prod_diagnose_export=%s\n" "$EXPORT_OK"
                 printf "authority_baseline_rss_kib=%s\n" "$RSS_KIB"
             } > "$OUT/footprint.txt"
-            cat "$OUT/footprint.txt"'
+            . /pikes/lab/budgets.env
+            BUDGET_OK=yes
+            _check() {
+                _name="$1"; _value="$2"; _limit="$3"
+                if [ "$_value" -le "$_limit" ]; then _st=yes; else _st=no; BUDGET_OK=no; fi
+                printf "budget_%s=%s value=%s limit=%s\n" "$_name" "$_st" "$_value" "$_limit" >> "$OUT/footprint.txt"
+            }
+            _check unstripped_bytes "$UNSTRIPPED" "$BINARY_UNSTRIPPED_BYTES_BUDGET"
+            _check stripped_bytes "$STRIPPED" "$BINARY_STRIPPED_BYTES_BUDGET"
+            _check deps_normal_unique "$DEPS_NORMAL" "$DEPS_NORMAL_BUDGET"
+            _check deps_all_unique "$DEPS_ALL" "$DEPS_ALL_BUDGET"
+            _check authority_baseline_rss_kib "$RSS_KIB" "$AUTHORITY_READY_RSS_KIB_BUDGET"
+            printf "budget_verdict=%s\n" "$BUDGET_OK" >> "$OUT/footprint.txt"
+            cat "$OUT/footprint.txt"
+            [ "$BUDGET_OK" = yes ] || exit 1'
+}
+
+cmd_budget() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    [ -f "$ROOT/lab/budgets.env" ] || die "no lab/budgets.env"
+    _out="$(artifact_dir budget)"
+    run_bounded "budget" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_BUILD_TIMEOUT" "$_out" "ro" -- \
+        sh /pikes/lab/budget.sh
 }
 
 cmd_faults() {
@@ -1818,6 +1841,7 @@ case "$cmd" in
     fetch)   cmd_fetch "$@" ;;
     build)   cmd_build "$@" ;;
     footprint) cmd_footprint "$@" ;;
+    budget)  cmd_budget "$@" ;;
     test)    cmd_test "$@" ;;
     faults)  cmd_faults "$@" ;;
     app-court) cmd_app_court "$@" ;;
@@ -1858,6 +1882,11 @@ commands:
   build       cargo build --locked --offline inside the bounded container
   footprint   release default (no lab-hooks) build: unstripped/stripped size,
               ldd, dependency counts, hook-string/command absence, RSS baseline
+              and permanent binary/dependency/RSS budget checks
+  budget      permanent architecture regression gate: source SLOC/per-module
+              budgets, dependency counts, release binary size, authority ready
+              RSS/idle CPU/context switches, steady-state allocation and
+              control-plane interference benches (conservative lab bounds)
   test        cargo test --locked --offline --features lab-hooks (lab tests
               need synthetic/fault hooks; production build has none)
   faults      run the fault-injection court inside the bounded container

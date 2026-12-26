@@ -26,8 +26,9 @@ pub const CONTROL_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
 /// Hard bound on any control response (matches the authority response cap).
 pub const MAX_CONTROL_RESPONSE_BYTES: usize = 32 * 1024;
-/// Bound for the self-describing capabilities response.
-pub const MAX_CAPABILITIES_BYTES: usize = 16 * 1024;
+/// Bound for the self-describing capabilities response (schema descriptors,
+/// authorization/confirmation vocabulary and documentation tables).
+pub const MAX_CAPABILITIES_BYTES: usize = 24 * 1024;
 /// Bound for any bounded inspect snapshot.
 pub const MAX_INSPECT_BYTES: usize = 32 * 1024;
 /// Bound for the bounded event history response.
@@ -55,9 +56,9 @@ pub struct OperationDef {
     pub permission: &'static str,
     pub read_only: bool,
     pub requires_expected_generation: bool,
+    pub requires_expected_session: bool,
     pub response_bound_bytes: usize,
     pub transport: &'static str,
-    pub description: &'static str,
 }
 
 pub const OPERATIONS: &[OperationDef] = &[
@@ -66,54 +67,54 @@ pub const OPERATIONS: &[OperationDef] = &[
         permission: "read",
         read_only: true,
         requires_expected_generation: false,
+        requires_expected_session: false,
         response_bound_bytes: MAX_CAPABILITIES_BYTES,
         transport: "local-unix-ctl-socket",
-        description: "self-describing protocol, schemas, actions, permissions, constraints and bounds",
     },
     OperationDef {
         name: "inspect",
         permission: "read",
         read_only: true,
         requires_expected_generation: false,
+        requires_expected_session: false,
         response_bound_bytes: MAX_INSPECT_BYTES,
         transport: "local-unix-ctl-socket",
-        description: "single-generation atomic snapshot of one authority target",
     },
     OperationDef {
         name: "events",
         permission: "read",
         read_only: true,
         requires_expected_generation: false,
+        requires_expected_session: false,
         response_bound_bytes: MAX_EVENTS_BYTES,
         transport: "local-unix-ctl-socket",
-        description: "bounded monotonic journal-backed transition history with since and dropped/resync fields",
     },
     OperationDef {
         name: "validate",
         permission: "read",
         read_only: true,
         requires_expected_generation: false,
+        requires_expected_session: false,
         response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
         transport: "local-unix-ctl-socket",
-        description: "side-effect-free dry-run of a closed typed action against current state",
     },
     OperationDef {
         name: "apply",
         permission: "authorize_mutate",
         read_only: false,
         requires_expected_generation: true,
+        requires_expected_session: true,
         response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
         transport: "local-unix-ctl-socket",
-        description: "generation-checked atomic closed action through the existing WM transaction path",
     },
     OperationDef {
         name: "rollback",
         permission: "authorize_mutate",
         read_only: false,
         requires_expected_generation: true,
+        requires_expected_session: true,
         response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
         transport: "local-unix-ctl-socket",
-        description: "generation-checked atomic inverse of a bounded reversible transaction",
     },
 ];
 
@@ -125,10 +126,10 @@ pub struct ActionDef {
     pub target_workspace_min: u64,
     pub target_workspace_max: u64,
     pub requires_expected_generation: bool,
+    pub requires_expected_session: bool,
     pub requires_wm: bool,
     pub requires_unlocked: bool,
     pub reverse_action: &'static str,
-    pub description: &'static str,
 }
 
 pub const ACTIONS: &[ActionDef] = &[ActionDef {
@@ -138,78 +139,42 @@ pub const ACTIONS: &[ActionDef] = &[ActionDef {
     target_workspace_min: 1,
     target_workspace_max: 3,
     requires_expected_generation: true,
+    requires_expected_session: true,
     requires_wm: true,
     requires_unlocked: true,
     reverse_action: "rollback",
-    description: "move the focused window of the current workspace to another workspace (deterministic tail order/focus)",
 }];
 
-pub const UNSUPPORTED_ACTIONS: &[&str] = &[
-    "config.set",
-    "presenter.set_preference",
-    "lock.takeover",
-    "input.inject",
-    "layout.swap_focused",
-    "arbitrary_command",
-];
+/// Closed confirmation vocabulary. A producer must never claim a stronger
+/// level than the evidence it actually holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmationLevel {
+    Accepted,
+    PresentedWorkerConfirmed,
+    ScanoutKernelConfirmed,
+}
 
-pub const PERMISSIONS: &[&str] = &[
-    "read:same_uid_private_runtime_dir_0700_ctl_socket",
-    "mutate:same_uid_private_socket_plus_wm_enabled_unlocked_expected_generation",
-    "no_network_transport",
-    "no_arbitrary_command_execution",
-    "no_model_or_inference_in_core",
-];
+impl ConfirmationLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::PresentedWorkerConfirmed => "presented_worker_confirmed",
+            Self::ScanoutKernelConfirmed => "scanout_kernel_confirmed",
+        }
+    }
 
-pub const CONSTRAINTS: &[&str] = &[
-    "layout_actions_require_wm_enabled",
-    "mutations_require_unlocked_session",
-    "mutations_require_exact_expected_generation",
-    "apply_rejects_busy_or_deferred_admission_without_state_change",
-    "rollback_requires_committed_reversible_transaction_not_superseded",
-    "rollback_requires_moved_window_alive_and_unchanged_wm_layout",
-    "rollback_actions_are_irreversible",
-    "event_history_is_poll_based_snapshot_no_per_watcher_stream",
-    "untrusted_desktop_metadata_is_bounded_json_escaped_and_not_journaled",
-    "no_pixels_clipboard_keys_credentials_environment_or_paths",
-];
+    pub const ALL: &'static [ConfirmationLevel] = &[
+        Self::Accepted,
+        Self::PresentedWorkerConfirmed,
+        Self::ScanoutKernelConfirmed,
+    ];
+}
 
-pub const UNSUPPORTED: &[&str] = &[
-    "llm_inference",
-    "network_transport",
-    "arbitrary_command_execution",
-    "general_config_transactions",
-    "agent_proposal_engine",
-    "lock_takeover_via_control_protocol",
-    "input_injection_via_control_protocol",
-    "pixel_or_clipboard_access",
-    "shell_evaluation",
-];
-
-pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
-    ("counter", "authority_state_generation"),
-    ("property", "monotonic_saturating_counter"),
-    (
-        "inspect",
-        "every_inspect_snapshot_is_stamped_with_one_authority_generation",
-    ),
-    (
-        "precondition",
-        "apply_and_rollback_require_exact_expected_generation_matching_current_generation",
-    ),
-    (
-        "stale_error",
-        "stale_generation_on_mismatch_with_no_state_change",
-    ),
-    (
-        "validate_prediction",
-        "predicted_generation_is_current_plus_one_when_action_would_commit",
-    ),
-    (
-        "presentation",
-        "applied_and_presented_verified_are_distinct_milestones",
-    ),
-];
+/// True only if this checkout has a real kernel scanout/fence completion path
+/// feeding the control plane. The software headless worker has none; a future
+/// DRM/guest worker would need explicit kernel fence/scanout completion
+/// evidence before this can become true.
+pub const KERNEL_SCANOUT_EVIDENCE_AVAILABLE: bool = false;
 
 /// Closed error codes. Adding a code is a schema change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +190,7 @@ pub enum ControlErrorCode {
     Busy,
     Deferred,
     StaleGeneration,
+    StaleSession,
     NoFocusedWindow,
     SameWorkspace,
     TransactionNotFound,
@@ -251,6 +217,7 @@ impl ControlErrorCode {
             Self::Busy => "busy",
             Self::Deferred => "deferred",
             Self::StaleGeneration => "stale_generation",
+            Self::StaleSession => "stale_session",
             Self::NoFocusedWindow => "no_focused_window",
             Self::SameWorkspace => "same_workspace",
             Self::TransactionNotFound => "transaction_not_found",
@@ -276,6 +243,7 @@ impl ControlErrorCode {
         Self::Busy,
         Self::Deferred,
         Self::StaleGeneration,
+        Self::StaleSession,
         Self::NoFocusedWindow,
         Self::SameWorkspace,
         Self::TransactionNotFound,
@@ -447,7 +415,7 @@ impl InspectTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
     Capabilities,
     Inspect {
@@ -459,14 +427,17 @@ pub enum ControlCommand {
     Validate {
         action: ControlAction,
         expected_generation: Option<u64>,
+        expected_session_id: Option<String>,
     },
     Apply {
         action: ControlAction,
         expected_generation: u64,
+        expected_session_id: String,
     },
     Rollback {
         txn: u64,
         expected_generation: u64,
+        expected_session_id: String,
     },
 }
 
@@ -516,29 +487,40 @@ impl ControlCommand {
             Self::Validate {
                 action,
                 expected_generation,
+                expected_session_id,
             } => {
                 out.push_str(",\"action\":");
                 out.push_str(&action.render_json());
                 if let Some(expected) = expected_generation {
                     let _ = write!(out, ",\"expected_generation\":{expected}");
                 }
+                if let Some(session) = expected_session_id {
+                    out.push_str(",\"expected_session_id\":");
+                    push_json_string(&mut out, session);
+                }
             }
             Self::Apply {
                 action,
                 expected_generation,
+                expected_session_id,
             } => {
                 out.push_str(",\"action\":");
                 out.push_str(&action.render_json());
                 let _ = write!(out, ",\"expected_generation\":{expected_generation}");
+                out.push_str(",\"expected_session_id\":");
+                push_json_string(&mut out, expected_session_id);
             }
             Self::Rollback {
                 txn,
                 expected_generation,
+                expected_session_id,
             } => {
                 let _ = write!(
                     out,
                     ",\"txn\":{txn},\"expected_generation\":{expected_generation}"
                 );
+                out.push_str(",\"expected_session_id\":");
+                push_json_string(&mut out, expected_session_id);
             }
         }
         out.push('}');
@@ -608,6 +590,7 @@ pub const CAPABILITY_OPERATION_SCHEMA: SchemaDef = SchemaDef {
         f("permission", "label"),
         f("read_only", "bool"),
         f("requires_expected_generation", "bool"),
+        f("requires_expected_session", "bool"),
         f("response_bound_bytes", "u64"),
         f("transport", "label"),
         fm("description", "text", 256),
@@ -623,6 +606,7 @@ pub const CAPABILITY_ACTION_SCHEMA: SchemaDef = SchemaDef {
         f("target_workspace_min", "u64"),
         f("target_workspace_max", "u64"),
         f("requires_expected_generation", "bool"),
+        f("requires_expected_session", "bool"),
         f("requires_wm", "bool"),
         f("requires_unlocked", "bool"),
         f("reverse_action", "label"),
@@ -651,11 +635,38 @@ pub const CAPABILITY_GENERATION_SCHEMA: SchemaDef = SchemaDef {
     fields: &[
         f("counter", "label"),
         f("property", "label"),
+        f("session_counter", "label"),
         f("inspect", "label"),
         f("precondition", "label"),
+        f("session_precondition", "label"),
+        f("validate_check", "label"),
         f("stale_error", "label"),
+        f("stale_session_error", "label"),
         f("validate_prediction", "label"),
         f("presentation", "label"),
+    ],
+};
+
+pub const CAPABILITY_AUTHORIZATION_SCHEMA: SchemaDef = SchemaDef {
+    name: "capability_authorization",
+    fields: &[
+        f("model", "label"),
+        f("peer_authentication", "label"),
+        f("delegated_agent_permissions", "label"),
+        f("scoped_agent_permissions", "label"),
+        f("agent_identity", "label"),
+        fm("note", "text", 256),
+    ],
+};
+
+pub const CAPABILITY_CONFIRMATION_SCHEMA: SchemaDef = SchemaDef {
+    name: "capability_confirmation_level",
+    fields: &[
+        f("name", "label"),
+        f("source", "label"),
+        f("available", "bool"),
+        f("evidence", "label"),
+        fm("note", "text", 256),
     ],
 };
 
@@ -675,9 +686,11 @@ pub const CAPABILITIES_SCHEMA: SchemaDef = SchemaDef {
         f("actions", "array"),
         f("unsupported_actions", "array"),
         f("permissions", "array"),
+        f("authorization", "object"),
         f("constraints", "array"),
         f("limits", "object"),
         f("generation", "object"),
+        f("confirmation_levels", "array"),
         f("schemas", "array"),
         f("unsupported", "array"),
     ],
@@ -782,6 +795,8 @@ pub const INSPECT_SCENE_SCHEMA: SchemaDef = SchemaDef {
         f("target", "label"),
         f("scene_generation", "u64"),
         f("scene_acked_generation", "u64"),
+        f("confirmation_level", "label"),
+        f("kernel_scanout_confirmed", "bool"),
         f("presented_seq", "u64"),
         f("locked", "bool"),
         f("visible_count", "u64"),
@@ -998,6 +1013,9 @@ pub const SURFACE_EXPLAIN_SCHEMA: SchemaDef = SchemaDef {
         f("stacking_verified", "bool"),
         f("stack_index", "u64"),
         f("present_verified", "bool"),
+        f("presented_worker_confirmed", "bool"),
+        f("kernel_scanout_verified", "bool"),
+        f("confirmation_level", "label"),
         f("scene_generation", "u64"),
         f("scene_acked_generation", "u64"),
         f("unavailable", "array"),
@@ -1047,6 +1065,7 @@ pub const EVENT_RECORD_SCHEMA: SchemaDef = SchemaDef {
         f("seq", "u64"),
         f("epoch", "u64"),
         f("generation", "u64"),
+        f("session_id", "label"),
         f("kind", "label"),
         f("a", "u64"),
         f("b", "u64"),
@@ -1062,6 +1081,7 @@ pub const EVENT_RECORD_SCHEMA: SchemaDef = SchemaDef {
         fo("to", "label"),
         fo("reason", "label"),
         fo("new_txn", "u64"),
+        fo("confirmation_level", "label"),
     ],
 };
 
@@ -1151,6 +1171,7 @@ pub const VALIDATE_SCHEMA: SchemaDef = SchemaDef {
         f("would_apply", "bool"),
         f("current_generation", "u64"),
         fo("expected_generation", "u64"),
+        fo("expected_session_id", "label"),
         fo("predicted_generation", "u64"),
         fo("predicted_scene_generation", "u64"),
         f("action", "object"),
@@ -1173,6 +1194,8 @@ pub const APPLY_SCHEMA: SchemaDef = SchemaDef {
         f("action", "object"),
         f("committed_generation", "u64"),
         f("scene_generation", "u64"),
+        f("confirmation_level", "label"),
+        f("scanout_kernel_confirmed", "bool"),
         f("presented_verified", "bool"),
         f("reversible", "bool"),
         f("history_capacity", "u64"),
@@ -1195,6 +1218,8 @@ pub const ROLLBACK_SCHEMA: SchemaDef = SchemaDef {
         f("status", "label"),
         f("committed_generation", "u64"),
         f("scene_generation", "u64"),
+        f("confirmation_level", "label"),
+        f("scanout_kernel_confirmed", "bool"),
         f("presented_verified", "bool"),
         f("reversible", "bool"),
         f("history_capacity", "u64"),
@@ -1225,6 +1250,8 @@ pub const SCHEMAS: &[&SchemaDef] = &[
     &CAPABILITY_ACTION_SCHEMA,
     &CAPABILITY_LIMITS_SCHEMA,
     &CAPABILITY_GENERATION_SCHEMA,
+    &CAPABILITY_AUTHORIZATION_SCHEMA,
+    &CAPABILITY_CONFIRMATION_SCHEMA,
     &CAPABILITY_SCHEMA_SCHEMA,
     &RECT_SCHEMA,
     &WORKSPACE_ENTRY_SCHEMA,
@@ -1463,138 +1490,6 @@ impl SchemaBuilder {
         self.out.push('}');
         Ok(self.out)
     }
-}
-
-// ---------------------------------------------------------------------------
-// Canonical capabilities renderer.
-// ---------------------------------------------------------------------------
-
-pub fn render_capabilities() -> String {
-    let mut operation_items = Vec::new();
-    for op in OPERATIONS {
-        let mut b = SchemaBuilder::new(&CAPABILITY_OPERATION_SCHEMA);
-        b.label("name", op.name);
-        b.label("permission", op.permission);
-        b.bool("read_only", op.read_only);
-        b.bool(
-            "requires_expected_generation",
-            op.requires_expected_generation,
-        );
-        b.u64("response_bound_bytes", op.response_bound_bytes as u64);
-        b.label("transport", op.transport);
-        b.text("description", op.description);
-        if let Ok(item) = b.finish() {
-            operation_items.push(item);
-        }
-    }
-    let mut action_items = Vec::new();
-    for action in ACTIONS {
-        let mut b = SchemaBuilder::new(&CAPABILITY_ACTION_SCHEMA);
-        b.label("name", action.name);
-        b.label("permission", action.permission);
-        b.bool("reversible", action.reversible);
-        b.u64("target_workspace_min", action.target_workspace_min);
-        b.u64("target_workspace_max", action.target_workspace_max);
-        b.bool(
-            "requires_expected_generation",
-            action.requires_expected_generation,
-        );
-        b.bool("requires_wm", action.requires_wm);
-        b.bool("requires_unlocked", action.requires_unlocked);
-        b.label("reverse_action", action.reverse_action);
-        b.text("description", action.description);
-        if let Ok(item) = b.finish() {
-            action_items.push(item);
-        }
-    }
-    let mut limits = SchemaBuilder::new(&CAPABILITY_LIMITS_SCHEMA);
-    limits.u64("max_request_bytes", MAX_CONTROL_REQUEST_BYTES as u64);
-    limits.u64("max_response_bytes", MAX_CONTROL_RESPONSE_BYTES as u64);
-    limits.u64("max_capabilities_bytes", MAX_CAPABILITIES_BYTES as u64);
-    limits.u64("max_inspect_bytes", MAX_INSPECT_BYTES as u64);
-    limits.u64("max_events_bytes", MAX_EVENTS_BYTES as u64);
-    limits.u64(
-        "max_mutation_response_bytes",
-        MAX_MUTATION_RESPONSE_BYTES as u64,
-    );
-    limits.u64("max_event_records", MAX_EVENT_RECORDS as u64);
-    limits.u64("max_transaction_history", MAX_TRANSACTION_HISTORY as u64);
-    limits.u64("max_scene_layers", MAX_SCENE_LAYERS_REPORTED as u64);
-    limits.u64("max_windows", MAX_WINDOWS_REPORTED as u64);
-    let limits_json = limits.finish().unwrap_or_else(|_| "{}".to_string());
-    let mut generation = SchemaBuilder::new(&CAPABILITY_GENERATION_SCHEMA);
-    for &(key, value) in GENERATION_SEMANTICS {
-        match key {
-            "counter" => {
-                generation.label("counter", value);
-            }
-            "property" => {
-                generation.label("property", value);
-            }
-            "inspect" => {
-                generation.label("inspect", value);
-            }
-            "precondition" => {
-                generation.label("precondition", value);
-            }
-            "stale_error" => {
-                generation.label("stale_error", value);
-            }
-            "validate_prediction" => {
-                generation.label("validate_prediction", value);
-            }
-            "presentation" => {
-                generation.label("presentation", value);
-            }
-            _ => {}
-        }
-    }
-    let generation_json = generation.finish().unwrap_or_else(|_| "{}".to_string());
-    let mut schema_items = Vec::new();
-    for schema in SCHEMAS {
-        let mut descriptors = Vec::new();
-        for field in schema.fields {
-            descriptors.push(format!(
-                "{}:{}:{}:{}",
-                field.name,
-                field.kind,
-                u8::from(field.required),
-                field.max
-            ));
-        }
-        let mut b = SchemaBuilder::new(&CAPABILITY_SCHEMA_SCHEMA);
-        b.label("name", schema.name);
-        b.array_labels(
-            "fields",
-            &descriptors.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
-        if let Ok(item) = b.finish() {
-            schema_items.push(item);
-        }
-    }
-    let unsupported_actions: Vec<&str> = UNSUPPORTED_ACTIONS.to_vec();
-    let permissions: Vec<&str> = PERMISSIONS.to_vec();
-    let constraints: Vec<&str> = CONSTRAINTS.to_vec();
-    let unsupported: Vec<&str> = UNSUPPORTED.to_vec();
-    let mut b = SchemaBuilder::new(&CAPABILITIES_SCHEMA);
-    b.bool("ok", true);
-    b.label("protocol", CONTROL_PROTOCOL);
-    b.u64("protocol_version", u64::from(CONTROL_PROTOCOL_VERSION));
-    b.label("op", "capabilities");
-    b.array_objects("operations", &operation_items);
-    b.array_objects("actions", &action_items);
-    b.array_labels("unsupported_actions", &unsupported_actions);
-    b.array_labels("permissions", &permissions);
-    b.array_labels("constraints", &constraints);
-    b.raw("limits", "object", &limits_json);
-    b.raw("generation", "object", &generation_json);
-    b.array_objects("schemas", &schema_items);
-    b.array_labels("unsupported", &unsupported);
-    b.finish().unwrap_or_else(|_| {
-        format!(
-            "{{\"ok\":false,\"protocol\":\"{CONTROL_PROTOCOL}\",\"protocol_version\":{CONTROL_PROTOCOL_VERSION},\"op\":\"capabilities\",\"error\":\"internal_error\"}}"
-        )
-    })
 }
 
 /// Canonical bounded error response.
@@ -2051,6 +1946,17 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
     }
 }
 
+fn parse_session_id_value(value: &JsonValue) -> Result<String, ControlErrorCode> {
+    let session = value.as_str().ok_or(ControlErrorCode::InvalidRequest)?;
+    if session.is_empty()
+        || session.len() > 64
+        || !session.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(ControlErrorCode::InvalidRequest);
+    }
+    Ok(session.to_string())
+}
+
 /// Parse a standalone action JSON object (CLI `validate`/`apply` input).
 pub fn parse_action_json(input: &str) -> Result<ControlAction, ControlErrorCode> {
     let value =
@@ -2190,7 +2096,13 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
         "validate" => {
             if check_keys(
                 &value,
-                &["protocol_version", "op", "action", "expected_generation"],
+                &[
+                    "protocol_version",
+                    "op",
+                    "action",
+                    "expected_generation",
+                    "expected_session_id",
+                ],
             )
             .is_err()
             {
@@ -2207,15 +2119,26 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 ),
                 None => None,
             };
+            let expected_session_id = match value.field("expected_session_id") {
+                Some(v) => Some(parse_session_id_value(v).map_err(&err)?),
+                None => None,
+            };
             Ok(ControlCommand::Validate {
                 action,
                 expected_generation,
+                expected_session_id,
             })
         }
         "apply" => {
             if check_keys(
                 &value,
-                &["protocol_version", "op", "action", "expected_generation"],
+                &[
+                    "protocol_version",
+                    "op",
+                    "action",
+                    "expected_generation",
+                    "expected_session_id",
+                ],
             )
             .is_err()
             {
@@ -2229,15 +2152,28 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("expected_generation")
                 .and_then(JsonValue::as_u64)
                 .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
+            let expected_session_id = value
+                .field("expected_session_id")
+                .map(parse_session_id_value)
+                .transpose()
+                .map_err(&err)?
+                .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
             Ok(ControlCommand::Apply {
                 action,
                 expected_generation,
+                expected_session_id,
             })
         }
         "rollback" => {
             if check_keys(
                 &value,
-                &["protocol_version", "op", "txn", "expected_generation"],
+                &[
+                    "protocol_version",
+                    "op",
+                    "txn",
+                    "expected_generation",
+                    "expected_session_id",
+                ],
             )
             .is_err()
             {
@@ -2251,9 +2187,16 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("expected_generation")
                 .and_then(JsonValue::as_u64)
                 .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
+            let expected_session_id = value
+                .field("expected_session_id")
+                .map(parse_session_id_value)
+                .transpose()
+                .map_err(&err)?
+                .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
             Ok(ControlCommand::Rollback {
                 txn,
                 expected_generation,
+                expected_session_id,
             })
         }
         _ => Err(err(ControlErrorCode::InvalidRequest)),
@@ -2374,6 +2317,7 @@ pub fn wm_layout_equal(a: &Wm, b: &Wm) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::control_presentation::render_capabilities;
     use crate::core::wm::Wm;
 
     #[test]
@@ -2444,16 +2388,51 @@ mod tests {
             .and_then(JsonValue::as_array)
             .unwrap();
         assert!(schemas.len() >= 20);
+        let authorization = value.field("authorization").expect("authorization");
+        assert_eq!(
+            authorization.field("model").and_then(JsonValue::as_str),
+            Some("local_same_uid_private_socket_cli_trust_only")
+        );
+        assert_eq!(
+            authorization
+                .field("delegated_agent_permissions")
+                .and_then(JsonValue::as_str),
+            Some("none_not_implemented")
+        );
+        let confirmations = value
+            .field("confirmation_levels")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        let confirmation_names: Vec<&str> = confirmations
+            .iter()
+            .filter_map(|entry| entry.field("name").and_then(JsonValue::as_str))
+            .collect();
+        assert_eq!(
+            confirmation_names,
+            vec![
+                "accepted",
+                "presented_worker_confirmed",
+                "scanout_kernel_confirmed"
+            ]
+        );
+        assert_eq!(
+            confirmations[2]
+                .field("available")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
     }
 
     #[test]
     fn request_and_action_parsing_is_closed_and_bounded() {
+        let session = "0123456789abcdef".to_string();
         let cmd = parse_request_json(
             &ControlCommand::Apply {
                 action: ControlAction::MoveFocusedWindow {
                     target_workspace: 2,
                 },
                 expected_generation: 7,
+                expected_session_id: session.clone(),
             }
             .render_request_json(),
         )
@@ -2464,7 +2443,8 @@ mod tests {
                 action: ControlAction::MoveFocusedWindow {
                     target_workspace: 2
                 },
-                expected_generation: 7
+                expected_generation: 7,
+                expected_session_id: session,
             }
         );
         let inspect = parse_request_json(
@@ -2536,6 +2516,16 @@ mod tests {
             Ok(ControlAction::MoveFocusedWindow {
                 target_workspace: 2
             })
+        );
+        let missing_session = r#"{"op":"apply","action":{"action":"layout.move_focused_window","target_workspace":2},"expected_generation":1}"#;
+        assert_eq!(
+            parse_request_json(missing_session).unwrap_err().code,
+            ControlErrorCode::InvalidRequest
+        );
+        let bad_session = r#"{"op":"apply","action":{"action":"layout.move_focused_window","target_workspace":2},"expected_generation":1,"expected_session_id":"bad session"}"#;
+        assert_eq!(
+            parse_request_json(bad_session).unwrap_err().code,
+            ControlErrorCode::InvalidRequest
         );
     }
 

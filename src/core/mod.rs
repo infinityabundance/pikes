@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 pub mod control;
+pub mod control_presentation;
 pub mod diagnose;
 pub mod input;
 pub mod journal;
