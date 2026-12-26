@@ -5,6 +5,7 @@
 //! produces a bounded set of effects; the session authority executes them.
 #![deny(unsafe_code)]
 
+pub mod diagnose;
 pub mod input;
 pub mod journal;
 pub mod layer;

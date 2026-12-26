@@ -1,36 +1,55 @@
-# Pikes ↔ Omarchy Quattro compatibility profile (version-pinned, Stage 1 freeze)
+# Pikes ↔ Omarchy Quattro compatibility contracts (laboratory vs target)
 
-- **Profile version:** `pikes-omarchy-profile/1` (frozen by D58, this tree).
+> **Drop-in compatibility is a target until achieved.** This document
+> establishes two separate contracts: the **Laboratory profile** (what the
+> current checkout actually implements and tests in the bounded lab today) and
+> the **Target compatibility profile** (what must work for release against the
+> pinned Omarchy Quattro release and stock acceptance tests). Excluding a
+> feature from the Pikes core does **not** exclude it from Pikes entirely;
+> compatibility translation, Quickshell integration and visual effects belong
+> to the external compatibility adapter or replaceable renderer, not to the
+> persistent authority.
+
+- **Contracts:** `pikes-omarchy-lab-profile/1` (Part A, this tree) and
+  `pikes-omarchy-target-profile/1` (Part B, release requirement), split by D61
+  from the single Stage 1 `pikes-omarchy-profile/1` freeze (D58). All Part A
+  facts from `profile/1` are retained; Part B is the release requirement and
+  is currently **OPEN / NOT MET**.
 - **Target:** Omarchy Quattro `v4.6.3`, commit
   `470ba00c2fc246eaa5903863d9a81c48225687e1` (`lab/omarchy.lock`).
 - **Hyprland version target observed:** `extra/hyprland 0.57.2-5` is queryable
   in the pinned Arch snapshot's sync database (`lab/image.lock`), **not
   installed and NOT RUN** (see `docs/contracts.md` §30, D60). This profile
   makes no compatibility assumption beyond that observed package revision and
-  does not claim Hyprland execution, IPC emulation or drop-in session support.
+  does not claim Hyprland execution, IPC emulation or drop-in session support
+  today.
 - **Pinned lab environment:** image
   `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`
   (`sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356`;
   Arch snapshot `2026/12/20`; Rust `1.100.1`; `quickshell 0.3.2-1`,
   `waybar 0.16.0-3`, `foot 1.29.0-2`; no Python).
-- **Scope of this profile:** what the current checkout **actually implements,
-  tests and excludes** for the audited `docs/compatibility.md` surfaces. The
-  source audit of the pinned Omarchy fixture remains `docs/compatibility.md`.
-  Statuses below are bounded-lab evidence only; software/headless presentation
-  and synthetic input are not hardware/physical claims.
+- **Scope:** Part A statuses are bounded-lab evidence only; software/headless
+  presentation and synthetic input are not hardware/physical claims. The
+  observed Omarchy surface audit remains `docs/compatibility.md`.
 
-## 1. Included surfaces (supported subset, with explicit limits)
+# Part A — Laboratory profile (`pikes-omarchy-lab-profile/1`, implemented today)
 
-### 1.1 Wayland application protocols
+What the current checkout **actually implements, tests and excludes** at HEAD
+`e2afe4e` plus this change (D61/D62). This profile is deliberately minimal and
+closed: adding a supported protocol/command/event surface, relaxing an
+exclusion or claiming an open gate requires a new decision, focused tests/courts
+and updated evidence.
 
-| Surface | Current status (`profile/1`) | Evidence / limit |
+## A.1 Wayland application protocols
+
+| Surface | Current status (lab profile) | Evidence / limit |
 |---|---|---|
 | `wl_compositor` v5, `wl_surface`, `wl_shm` (`ARGB8888`/`XRGB8888`), `wl_output` | **SUPPORTED subset** | One fixed headless `HEADLESS-1` 320×240 scale 1 output; SHM only; max 4096×4096/snapshot, bounded aggregate snapshot budget. No GPU/DRM/scanout. |
 | `xdg_wm_base` v1 toplevel subset | **SUPPORTED subset** | Toplevel only; configures/acks, tile-size/`activated`, unmap/remap with fresh configure/ack, toplevel-only scene role. `get_popup` rejected with `invalid_surface_state`; no CSD (`xdg-decoration` absent); no roleless/cursor/subsurface composition. |
 | `wl_seat` v5 keyboard + pointer | **SUPPORTED subset (synthetic)** | Authority-owned focus/serials/held state; static minimal keymap; no `wl_touch`, no physical devices; synthetic input only via private `ctl.sock` lab hooks (`lab-hooks` build). Guest uinput/evdev broker is a **guest-only fixture** (D50/§26), not a production seat manager. |
 | `zwlr_layer_shell_v1` v4 | **SUPPORTED subset** | Panel/background/bottom/top/overlay, `set_layer`, `destroy`, `on_demand`, top/left/right/left-right/top-sides anchors; no v5 exclusive-edge, no popups/popup grabs, no IME/input-method, no output selection/removal/`closed`. |
 | `zxdg_output_manager_v1` v3 | **SUPPORTED subset** | Output name/metadata for real `waybar` detection; single fixed output. |
-| `ext_session_lock_manager_v1` v1, `ext_session_lock_v1` v1, `ext_session_lock_surface_v1` v1 | **SUPPORTED fail-closed subset** | Authority-owned `Unlocked`/`Engaging`/`Locked`/`Lost`, opaque secure blank, per-output committed evidence, input isolation, fail-closed client-loss, trusted-locker executable/channel policy, delegated-auth one-shot takeover. No PAM/credentials in authority; no multi-output. |
+| `ext_session_lock_manager_v1` v1, `ext_session_lock_v1` v1, `ext_session_lock_surface_v1` v1 | **SUPPORTED fail-closed subset** | Authority-owned `Unlocked`/`Engaging`/`Locked`/`Lost`, opaque secure blank, per-output committed evidence plus separate verified-secure presentation evidence (D62), input isolation, fail-closed client-loss, trusted-locker executable/channel policy, delegated-auth one-shot takeover. No PAM/credentials in authority; no multi-output. |
 | `wl_data_device_manager` v3 object graph | **PARTIAL — object graph only** | `wl_data_source`/`wl_data_device` exist so real `foot` initializes; **no selection/primary offers, data transfer, DnD or clipboard contents**. |
 | `wl_subcompositor` v1 | **PRESENCE ONLY** | Global exists from Smithay state; synchronized subsurface composition is not implemented. |
 
@@ -44,9 +63,9 @@
 metadata, `wl_touch`, xdg-output beyond the single v3 subset, and **Xwayland
 (`NOT IMPLEMENTED`)**.
 
-### 1.2 Essential keybindings, workspaces, tiling and focus
+## A.2 Minimal keyboard WM (not full keybindings)
 
-| Surface | Current status (`profile/1`) | Evidence / limit |
+| Surface | Current status (lab profile) | Evidence / limit |
 |---|---|---|
 | Fixed workspaces | **SUPPORTED subset (opt-in `--wm`)** | Exactly 3 workspaces (`WORKSPACE_COUNT=3`), deterministic switching and hidden-workspace scene retention. |
 | Tiling | **SUPPORTED minimal subset (opt-in `--wm`)** | Deterministic gapless non-overlapping equal columns; last window absorbs remainder; tile clipping metadata; no floating/gaps/layout algorithms. |
@@ -54,9 +73,9 @@ metadata, `wl_touch`, xdg-output beyond the single v3 subset, and **Xwayland
 | xdg configure/ack enforcement | **SUPPORTED** | Initial ack required before buffer commit; `unconfigured_buffer`/`invalid_serial`; serial monotonicity across unmap/remap; atomic all-or-nothing scene transactions with bounded coalesced deferred target. |
 | Configurable keybindings / Hyprland bind syntax / mousebinds / layouts / floating / gaps / tags / special workspaces | **NOT IMPLEMENTED** | No user WM config parser or Hyprland config execution; `--wm` is not the default session mode and Pikes is not a production WM. |
 
-### 1.3 Window-rule and monitor subset
+## A.3 Minimal monitor, theme and layer subset
 
-| Surface | Current status (`profile/1`) | Evidence / limit |
+| Surface | Current status (lab profile) | Evidence / limit |
 |---|---|---|
 | Monitor | **FIXED SINGLE OUTPUT** | `HEADLESS-1`, 320×240, scale 1, `Pikes`/`Software Headless`; software/headless (and pinned software-GL `llvmpipe` accelerated fallback path). No hardware GPU/DRM/KMS/physical scanout. |
 | Monitor configuration / mode / transform / fractional scale / VRR / hotplug / multi-monitor | **NOT IMPLEMENTED** | No Hyprland monitor rules, no `wl_output` mode/scale control, no `xdg-output` beyond v3 subset. |
@@ -64,7 +83,7 @@ metadata, `wl_touch`, xdg-output beyond the single v3 subset, and **Xwayland
 | Theme | **SUPPORTED minimal subset** | Bounded parser reads only `background`, `foreground`, `accent` exact `#RRGGBB` keys from a pinned `colors.toml` via `--theme PATH`; default background fallback; no assets/fonts/icons, no live theme switching, no theme engine. |
 | Layer placement/stacking | **SUPPORTED minimal subset** | Explicit background < bottom < regular toplevels < top < overlay stacking; single-edge exclusive zones, per-edge max and usable-area clamp; bounded `zwlr_layer_shell_v1` v4 subset. |
 
-### 1.4 Hyprland IPC queries/commands/events (translated only where needed)
+## A.4 Native adapter / control protocol (not Hyprland IPC)
 
 **Important:** the current adapter uses a **Pikes-native closed protocol**, not
 Hyprland IPC emulation. It does not create `.socket.sock`/`.socket2.sock`, does
@@ -72,91 +91,60 @@ not speak `hyprctl` request/response syntax, does not serve `Quickshell.Hyprland
 and does not implement Hyprland dispatch/event compatibility. Compatibility
 translation is limited to the closed typed surface below.
 
-| Surface | Current status (`profile/1`) | Actual protocol / limit |
+| Surface | Current status (lab profile) | Actual protocol / limit |
 |---|---|---|
-| Authority control queries | **SUPPORTED read-only** (`status`, `diagnose`, `journal`, `omarchy-state`) | Private mode-0600 `<runtime>/ctl.sock`, newline `key=value`, bounded (`status` ≤32 KiB response cap; `omarchy-state` ≤16 KiB; `diagnose` ≤4 KiB closed fields; `journal` ≤16 KiB/64 records). |
+| Authority control queries | **SUPPORTED read-only** (`status`, `diagnose`, `journal`, `omarchy-state`) | Private mode-0600 `<runtime>/ctl.sock`, newline `key=value`, bounded (`status` ≤32 KiB response cap; `omarchy-state` ≤16 KiB; `diagnose` ≤4 KiB closed schema; `journal` ≤16 KiB/64 records). |
 | Authority typed commands | **SUPPORTED closed set** (`omarchy-workspace 1..3`, `omarchy-focus next|prev`, `lock-takeover-challenge`, `lock-takeover-authorize NONCE`, `quit`) | Requires `--wm` and `Unlocked` for workspace/focus; invalid/extra arguments, out-of-range workspace, `--wm` disabled or non-`Unlocked` lock state return explicit `err ...`. Unknown commands return `err unknown command` (lab hooks absent in production). |
-| Shell-facing adapter protocol | **SUPPORTED closed newline JSON** | `pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms 20..1000] [--log PATH] | --workspace N | --focus next|prev)` emits `{"type":"state",...}`, `{"type":"event","name":...}`, `{"type":"error","message":...}`. Closed event names: `wm_changed`, `workspace_changed`, `focus_changed`, `windows_changed`, `lock_changed`, `theme_changed`, `panel_changed`. State fields: version, wm, workspace/workspaceCount/workspaces, focus, windows (bounded, title/app_id bounded), locked/lockPhase, theme{source,background,foreground,accent}, usableArea, layersMapped, windowsTotal, truncated. |
-| Hyprland IPC queries (`hyprctl monitors/workspaces/clients/devices/activewindow`, JSON queries) | **NOT EMULATED** | No Hyprland IPC socket, no `hyprctl` shim, no general query/command dispatcher; unsupported queries simply have no compatible endpoint. |
+| Shell-facing adapter protocol | **SUPPORTED closed newline JSON** | `pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms 20..1000] [--log PATH] | --workspace N | --focus next|prev)` emits `{"type":"state",...}`, `{"type":"event","name":...}`, `{"type":"error","message":...}`. Closed event names: `wm_changed`, `workspace_changed`, `focus_changed`, `windows_changed`, `lock_changed`, `theme_changed`, `panel_changed`. |
+| Hyprland IPC queries (`hyprctl monitors/workspaces/clients/devices/activewindow`, JSON queries) | **NOT EMULATED** | No Hyprland IPC socket, no `hyprctl` shim, no general query/command dispatcher; unsupported queries have no compatible endpoint. |
 | Hyprland IPC commands (`dispatch`, `keyword`, `reload`, `setcursor`, etc.) | **NOT EMULATED** | Only the closed typed `omarchy-workspace`/`omarchy-focus` commands exist. No arbitrary command execution, Lua evaluation, shell/path lookup or Hyprland keyword application in the authority. |
 | Hyprland events (`.socket2.sock`) | **NOT EMULATED** | No Hyprland event socket or event-name compatibility; only the closed Pikes adapter diff events above. |
 | Omarchy shell IPC targets (`omarchy-shell` `shell`/plugin targets/`applyTheme`) | **NOT IMPLEMENTED** | No `omarchy-shell` Unix-socket framing, no plugin IPC targets, no `applyTheme`, no Quickshell plugin host. |
 
-### 1.5 Omarchy shell and plugins preserved through tested integration
+## A.5 Omarchy shell and plugins in the lab
 
-| Surface | Current status (`profile/1`) | Evidence / limit |
+| Surface | Current status (lab profile) | Evidence / limit |
 |---|---|---|
 | Omarchy shell / plugin preservation | **OPEN — NOT MET** | Only a **Pikes-authored minimal Quickshell 0.3.2 QML slice** (`lab/omarchy-slice/shell.qml`: one top layer-shell `PanelWindow`, three workspace blocks, focus label, lock/status chip, typed adapter process/`SplitParser`, `MouseArea` workspace clicks) is tested (`./lab/run omarchy-court` 1/1). The fixture `/usr/share/omarchy/shell/**`, plugins, `omarchy-shell` IPC, `Quickshell.Hyprland`, PAM lock UI, notification/tray/OSD/clipboard/idle plugins are **NOT RUN and NOT SUPPORTED**. |
 | Real applications under Pikes | **PARTIAL, narrow** | Real unmodified `foot 1.29.0-2` (terminal app + PTY input) and `waybar 0.16.0-3` (layer-shell panel) pass their courts; real `quickshell 0.3.2-1` runs only the Pikes-authored slice. No broad application compatibility claim. |
 
-## 2. Excluded (out of profile, by design)
+## A.6 Unsupported operations fail explicitly (lab profile contract)
 
-- **Hyprland C++ plugin ABI** (no plugin loading, binary or source ABI
-  compatibility, no C++ headers/static plugin hooks).
-- **Arbitrary Hyprland Lua execution in the core** (no Lua runtime in the
-  authority/core/worker, no config script evaluation, no `hyprland.lua` or
-  `default/hypr/*.lua` execution).
-- **Hyprland visual effects** (blur, shadows, rounding, animations, opacity,
-  dimming, screencopy effects, decorations).
-- **Complete historical config compatibility** (no import/parse of arbitrary
-  historical Hyprland configs, exec-once/exec rules, environment, monitor
-  rules, plugin configuration or Hyprland version quirks).
-- **Xwayland, portals, real session/login/seat management** (not in profile).
-
-## 3. Unsupported operations fail explicitly (no pretend compatibility)
-
-Contract requirement for `profile/1`: any operation outside this profile must
-fail with an **explicit bounded error**; unsupported operations must never
-return a success-shaped response, silently no-op a compatibility request,
-pretend to have executed a Hyprland command/query, or open an emulation socket.
-
-Current behavior (verified in the code/tests):
+Any operation outside the lab profile must fail with an **explicit bounded
+error**; unsupported operations must never return a success-shaped response,
+silently no-op a compatibility request, pretend to have executed a Hyprland
+command/query, or open an emulation socket. Verified behavior:
 
 | Layer | Explicit failure behavior |
 |---|---|
 | Authority `ctl.sock` | Unknown command → `err unknown command\n`; malformed/extra args and invalid/out-of-range workspace/focus → `err usage: ...` / `err invalid ...` / `err workspace out of range`; `--wm` disabled or locked state → `err wm disabled` / `err locked`; oversized line → `err control line too long`; oversized response → `err response too large`; all bounded by nonblocking per-iteration budgets, idle/lifetime deadlines and max 8 pending connections. |
-| `pikes session` / worker CLI | Unknown flags/arguments are rejected with an explicit `unknown ... argument` error and nonzero exit (`lab-hooks` flags reject as unknown in production builds). |
+| `pikes session` / worker CLI | Unknown flags/arguments rejected with explicit `unknown ... argument` and nonzero exit (`lab-hooks` flags reject as unknown in production builds). |
 | Wayland protocols | Unsupported `xdg_surface.get_popup` posts `xdg_wm_base` error `invalid_surface_state`; unsupported surfaces (roleless/cursor/subsurface) complete/release callbacks without composing; no protocol success is fabricated for unimplemented roles. |
 | Native adapter | Malformed/unknown/inconsistent authority state is rejected (bounded response validation; `{"type":"error",...}` or nonzero exit); `--workspace`/`--focus` validation failure returns the authority `err` response and nonzero exit; no arbitrary command/path/shell execution. |
-| `diagnose` / export | Extra arguments → `err usage: diagnose\n`; export adapter rejects unknown/duplicate/malformed fields, forbidden value characters, missing framing, non-numeric numeric fields, unsupported version, oversized input/output with nonzero exit and no record. |
+| `diagnose` / export | Extra arguments → `err usage: diagnose\n`; `pikes diagnose --schema` is standalone bounded schema output; export fixture requires `--schema PATH`, rejects unknown/duplicate/malformed fields, forbidden value characters, missing framing, non-numeric numeric fields, missing required fields, schema/version mismatch, oversized input/output with nonzero exit and no record. |
 | Hyprland IPC compatibility | No Hyprland IPC/socket endpoint exists; a caller expecting `hyprctl`/`.socket.sock`/`.socket2.sock` or `omarchy-shell` gets no compatible server and cannot be silently satisfied. |
 
-## 4. Acceptance criterion and gates open
+## A.7 Laboratory exclusions / deliberate limits
 
-**Acceptance criterion ("actual Omarchy shell and supported workflows"):**
-**OPEN / NOT MET today.** The version-pinned profile is frozen, and the
-implemented subset has reproducible lab evidence, but the actual Omarchy
-Quickshell shell and its supported workflows are not preserved/executed under
-Pikes.
+- **Hyprland C++ plugin ABI** — permanently excluded from both profiles (no
+  plugin loading, binary or source ABI compatibility, C++ headers/static hooks).
+- **Unrestricted Lua in the core/authority/worker** — no Lua runtime in the
+  persistent authority; no `hyprland.lua`/`default/hypr/*.lua` execution in
+  core. (Target profile B requires only a validated Lua subset actually needed
+  by pinned Omarchy, translated by the **external adapter**; not implemented.)
+- **No complete historical Hyprland config compatibility in the lab** — no
+  import/parse of arbitrary historical configs, exec-once/exec rules,
+  environment, monitor rules, plugin configuration or Hyprland version quirks.
+- **No real Omarchy shell/plugins, Hyprland IPC/`hyprctl`/event socket
+  emulation, Xwayland, portals, PAM/login/seat/logind/VT, physical GPU/DRM/
+  input, multi-output/hotplug, clipboard/IME or visual effects** in the lab.
+- **Not production-ready:** `--wm` is opt-in and minimal; default session mode
+  is unmanaged stacked toplevels; software/headless and pinned llvmpipe
+  fallback only.
 
-Gates open:
+## A.8 Laboratory evidence mapping
 
-1. **G4 / actual Omarchy shell:** run fixture `/usr/share/omarchy/shell/**` and
-   its plugins against Pikes; audit actual IPC calls/events/globals; preserve
-   shell workflows. Current coverage is only the Pikes-authored minimal QML
-   slice.
-2. **Wayland app surface completeness:** popups, subsurfaces, CSD/titlebars,
-   clipboard/primary transfer, IME/text-input, foreign-toplevel, idle-notify,
-   screencopy/capture, portals, fractional scale/viewporter, multi-output/
-   hotplug, touch.
-3. **Xwayland:** not implemented.
-4. **Production session/auth:** real PAM/login/seat manager/logind/seatd/VT;
-   authority delegates auth but no production integration exists.
-5. **Real Hyprland execution/fallback:** contract-only supervisor; package
-   queryable at pinned snapshot, not installed/run; gate OPEN (D60/§30).
-6. **GPU/physical validation:** no hardware GPU/DRM/KMS/scanout; only headless
-   software and bounded llvmpipe software-GL fallback evidence.
-7. **Control-plane transactions:** Propose/Validate/Apply/rollback typed
-   transaction interface and model-optional diagnostic process are **NOT
-   IMPLEMENTED** (`docs/control-plane.md`); only read-only Observe/Diagnose
-   paths exist.
-8. **Complete historical config / Hyprland plugin ABI / Lua / visual effects:**
-   permanently excluded from `profile/1` (a future profile revision would need
-   its own decision and courts).
-
-## 5. Current evidence mapping
-
-| Capability (profile section) | Current implementation | Evidence (courts / records / commits) |
+| Capability (lab section) | Current implementation | Evidence (courts / records / commits) |
 |---|---|---|
 | Persistent authority + replaceable worker + recovery | `src/core`, `src/session`, software worker | 100,000 recovery campaign `69490ae`; faults 101/101 copy+arena; `docs/contracts.md` §1–§11, §31; `docs/evidence.md` |
 | Synthetic seat/input, focus, static keymap, control fairness | `src/core/input.rs`, `src/session/wayland.rs`, hooks (lab only) | `d8c9fa6` (M1 seat/input), `274d3b8` (D34/D35), `tests/input.rs`/`tests/input_source.rs`, `docs/contracts.md` §17 |
@@ -168,16 +156,146 @@ Gates open:
 | Accelerated→software presenter fallback | `src/core/presenter.rs`, bounded llvmpipe path | `3405a85` (D51/D54), `./lab/run fallback-court` 7/7, §27 |
 | Native Omarchy adapter + minimal Quickshell slice | `src/omarchy.rs`, `lab/omarchy-slice/shell.qml` | `9b0bc15` (M1.5), `./lab/run omarchy-court` 1/1, §28 |
 | Pre-RC trust/budget/boundary/footprint | `src/session/input_source.rs`, `tests/authority_boundary.rs`, `docs/architecture-budget.md` | `5f08960` (D53–D55), `./lab/run footprint`, §29 |
-| Simplified session supervisor (reauth after session start, non-destructive health, retirement proof, production fallback env) | `src/core/session_supervisor.rs`, `src/supervisor.rs`, POSIX sh fixture | D60 (this change), `./lab/run session-fallback-court` 7/7 (contract-only), §30 |
-| Read-only diagnostic control plane + journal export adapter | `ctl diagnose`/`pikes diagnose`, `lab/journal_export.sh`, `tests/diagnose.rs` | D58/D59 (this change), `docs/contracts.md` §32, `docs/evidence.md` record; open gates above |
+| Simplified session supervisor | `src/core/session_supervisor.rs`, `src/supervisor.rs`, POSIX sh fixture | D60, `./lab/run session-fallback-court` 7/7 (contract-only), §30 |
+| Read-only diagnostic control plane + schema + journal export fixture | `src/core/diagnose.rs` (canonical schema), `ctl diagnose`/`pikes diagnose`, `pikes diagnose --schema`, `lab/journal_export.sh`, `tests/diagnose.rs` | D58/D59 + D62 (this change), `docs/contracts.md` §32/§33, `docs/evidence.md` record; open gates in Part B |
 
-## 6. Profile change policy
+# Part B — Target compatibility profile (`pikes-omarchy-target-profile/1`, release requirement)
 
-- `profile/1` is closed: adding a supported protocol/command/event surface,
-  relaxing an exclusion, or claiming an open gate requires a new decision,
-  focused tests/courts and an updated evidence mapping (no silent expansion).
-- Fail-closed and bounded-error behavior is part of the profile; an
-  unsupported operation must remain an explicit error until a profile revision
-  implements and tests it.
-- This document is descriptive of the bounded lab; it is not a
-  production-readiness, Hyprland-emulation or security-certification claim.
+**Status: OPEN / NOT MET.** Drop-in compatibility is a target until achieved.
+This section is the release requirement for Omarchy Quattro; it is not a claim
+about the current lab implementation.
+
+## B.1 Release requirement and target workflows
+
+Release target: **Omarchy Quattro `v4.6.3` commit
+`470ba00c2fc246eaa5903863d9a81c48225687e1`** runs its stock acceptance tests
+and supported workflows on Pikes with the pinned Omarchy/Hyprland surface,
+themes and dotfiles, and an existing user Hyprland configuration translated
+through a validated compatibility adapter. Required target workflows:
+
+1. **Stock Omarchy acceptance tests** pass against Pikes (upstream acceptance
+   tests are observed to use a nested headless Hyprland and disposable VM; the
+   Pikes lab remains Python-free and does not embed Python — acceptance
+   execution is an explicit release gate, not silently skipped or stubbed).
+2. **Essential keybindings, workspaces, tiling and focus** behave as Omarchy
+   users expect: workspace switching, tiling/layout behavior, focus and swap
+   shortcuts, and configurable keybindings/mousebinds through validated
+   translation.
+3. **Required window rules and monitor config subset:** the pinned Omarchy
+   configuration's window rules (workspace assignment, floating, layer rules,
+   opacity/corner radius where required) and monitor configuration subset
+   (outputs/modes/scale/transform) are applied through validated translation;
+   unsupported rules fail explicitly rather than being silently ignored.
+4. **Hyprland IPC queries/commands/events translated only for supported
+   workflows:** `hyprctl` queries/commands and `.socket.sock`/`.socket2.sock`
+   events actually observed in the pinned Omarchy shell/plugins are served by
+   the external adapter with explicit bounded errors for unsupported
+   queries/commands; no pretend compatibility.
+5. **Omarchy shell and Quickshell integration:** fixture
+   `/usr/share/omarchy/shell/**`, plugins, `omarchy-shell` IPC targets,
+   `Quickshell.Hyprland` integration, notification/tray/OSD/idle/lock UI paths
+   used by the pinned release work unmodified through the adapter/renderer
+   split.
+6. **Themes and dotfiles preserved:** pinned themes (`colors.toml`, assets,
+   fonts/icons) and user dotfiles are preserved and applied; no erasure of
+   user environment/config by authority/fallback paths.
+7. **Existing user Hyprland config compatibility via validated translation:**
+   the pinned Omarchy configuration plus common user configs are parsed by the
+   external compatibility adapter into a validated typed configuration; an
+   unsupported key/rule/command is reported explicitly and never silently
+   coerced or executed as arbitrary code.
+8. **Validated Lua configuration subset required by the pinned Omarchy
+   release:** the pinned release's actually required Lua configuration subset
+   is inventoried and translated by the **external adapter** only. Unrestricted
+   Lua is never embedded in or evaluated by the Pikes core/authority/worker.
+9. **Visual effects evaluated against genuine compatibility requirement and
+   performance budget:** animations, rounding, blur and related essential
+   effects are owned by the replaceable renderer/presenter (or adapter-provided
+   parameters), not the persistent authority; each effect is accepted only if
+   required for compatibility and measured within the performance budget.
+   They are not blanket-excluded from Pikes.
+10. **Wayland application surface completeness needed by stock Omarchy apps
+    and shell:** popups/grabs, subsurfaces, CSD/decoration, clipboard/primary
+    transfer and DnD, IME/text-input, foreign-toplevel management,
+    idle-notify, screencopy/capture, portals, fractional scale/viewporter,
+    multi-output/hotplug and touch as actually required by the pinned release.
+11. **Xwayland** for stock applications/configurations that require it.
+12. **Real Hyprland fallback/rollback execution** from the separate session
+    supervisor, preserving the existing Hyprland login option and not touching
+    live host login/configuration automatically.
+13. **Production session/auth | physical platform:** real PAM/login trusted
+    locker integration, seat manager/logind/seatd/VT, physical input and
+    GPU/DRM/KMS/scanout are separate release gates; they are not satisfied by
+    the lab software/synthetic fixtures.
+
+## B.2 Architecture split (target ownership boundary)
+
+| Component | Owns | Must not own / must not do |
+|---|---|---|
+| **External compatibility adapter** (separate process(es), off the presentation/input hot path) | Validated translation of Hyprland configuration (including only the validated Lua subset actually required by the pinned Omarchy release, never unrestricted Lua in core), `hyprctl`/HTTP/IPC query/command/event translation for supported workflows, Quickshell/`omarchy-shell` integration, theme/dotfile translation, unsupported-operation explicit errors | No persistent scene/epoch/security/lock ownership; no arbitrary shell/command execution; never blocks input/presentation; no unrestricted Lua/QML runtime in the authority; cannot bypass authority validation or retire client resources |
+| **Pikes core / session authority** (razor-thin, Rust-native, persistent) | Typed scene state, protocol semantics, security/lock truth, client connections and ownership, epochs/outstanding uses/resource retirement, deterministic recovery, bounded control-plane observation | **Hyprland/QML/Lua-aware-free:** no Hyprland config parser, no QML/Quickshell engine, no Lua runtime, no `hyprctl` emulation, no arbitrary command execution, no visual-effect logic in the persistent authority |
+| **Replaceable renderer / presenter** (killable/replaceable process) | Composition, presentation/scanout, essential visual effects (animations, rounding, blur, opacity/shadows as required by compatibility budgets), completion evidence for its epoch | No authority state (scene/focus/lock/security/epochs); failure must be recoverable without client reconnect; effects must not force extra full-frame copies solely for recovery or violate measured performance budgets |
+| **Permanently excluded** | — | **Hyprland C++ plugin ABI** (no plugin loading, binary/source ABI compatibility, C++ headers or static plugin hooks) is outside both profiles and outside Pikes |
+
+Excluding a capability from the core is an ownership decision, not a blanket
+exclusion from Pikes: config translation, IPC translation, Quickshell
+integration and visual effects are realized outside the persistent authority.
+
+## B.3 Acceptance matrix (target workflow → required target behavior → current lab status → evidence/gate)
+
+| Target workflow | Required target behavior | Current lab status | Evidence / court / gate |
+|---|---|---|---|
+| Omarchy Quattro pin | `v4.6.3` commit `470ba00c2fc246eaa5903863d9a81c48225687e1` as acceptance baseline | Pin recorded; fixture sparse; Hyprland package observed only | `lab/omarchy.lock`, `docs/compatibility.md`; PARTIAL (pin only) |
+| Stock Omarchy acceptance tests | Upstream acceptance workflows pass against Pikes on pinned release | **OPEN** — not run; upstream tests rely on Python/Node; Pikes lab is Python-free | No acceptance court; gate OPEN |
+| Essential keybindings/workspaces/tiling/focus | Configurable Hyprland-compatible keybindings/mousebinds, workspaces, tiling/layout/focus workflows | **OPEN** — only fixed opt-in `--wm` (3 workspaces, equal columns, fixed Alt shortcuts) | `tests/wm.rs`, `tests/wm_court.rs`, `./lab/run wm-court` 2/2 (lab slice only); gate OPEN |
+| Window rules and monitor config subset | Pinned Omarchy/user required window rules and monitor config subset applied through validated translation | **OPEN** — not implemented (no window rules/monitor config) | No court; gate OPEN |
+| Hyprland config translation | External adapter parses/validates pinned Omarchy/user config; unsupported keys fail explicitly | **OPEN** — no config parser/translator | `docs/compatibility.md` audit; gate OPEN |
+| Validated Lua config subset | External adapter translates only the validated Lua subset actually required by pinned Omarchy; never unrestricted Lua in core | **OPEN** — no Lua subset inventory/translator implemented; core remains Lua-free | Gate OPEN (requires pinned-release inventory + adapter translation court) |
+| Existing user config compatibility | Validated translation of common user Hyprland configs; unsupported operations explicit errors | **OPEN** — not implemented | Gate OPEN |
+| Hyprland IPC queries/commands/events | External adapter serves observed `hyprctl` queries/commands and `.socket.sock`/`.socket2.sock` events for supported workflows | **OPEN** — only Pikes-native closed adapter protocol; no Hyprland IPC/`hyprctl`/event socket | `./lab/run omarchy-court` 1/1 (Pikes slice only); gate OPEN |
+| Omarchy shell / Quickshell integration | Fixture `/usr/share/omarchy/shell/**`, plugins, `omarchy-shell` IPC, `Quickshell.Hyprland` work unmodified | **OPEN** — only Pikes-authored minimal QML slice (`lab/omarchy-slice/shell.qml`); fixture shell/plugins NOT RUN | `./lab/run omarchy-court` 1/1 (slice), D52; **gate G4 OPEN** |
+| Themes/dotfiles preserved | Pinned Omarchy themes/assets/fonts/icons and user dotfiles preserved and applied | **OPEN** — only 3-key `colors.toml` parser (`background`/`foreground`/`accent`), no assets/fonts/icons/live apply | `tests/layer_shell.rs`, `./lab/run layer-court` 2/2 (minimal); gate OPEN |
+| Wayland app protocol completeness | Popups/subsurfaces/CSD/clipboard+primary/DnD/IME/foreign-toplevel/idle/capture/portals/fractional-scale/multi-output/touch as required | **OPEN** — only Part A subset implemented | Part A.1; gates OPEN |
+| Xwayland | Stock X11 applications integrated | **OPEN** — not implemented | Gate OPEN |
+| Visual effects (animations/rounding/blur/opacity/shadows) | Renderer/presenter-owned effects accepted where required by compatibility and within performance budgets; not core state | **OPEN** — not implemented; **not excluded from Pikes**; ownership is renderer/presenter/adapter only | No visual court/budget claim; gate OPEN |
+| Real Hyprland execution/fallback | Supervisor starts/stops real Hyprland fallback safely with fresh-auth startup proof, reauth after session start, retirement proof, preserved env | **OPEN / NOT RUN** — contract-only POSIX sh fixture; Hyprland package observed only | `./lab/run session-fallback-court` 7/7 contract; D60/§30; gate OPEN |
+| Omarchy lock plugin / PAM lock UI | Real Omarchy lock UI works over fail-closed lock protocol and trusted auth | **OPEN** — only Pikes `ext-session-lock-v1` subset + test locker; no PAM UI/plugin | `tests/session_lock.rs`, `./lab/run lock-court` 4/4 (subset); gate OPEN |
+| Production PAM/login/seat/logind/VT/physical input | Real session/auth/seat lifecycle and physical devices | **OPEN** — not implemented; guest seat/uinput fixture is synthetic | D50/§26; gates OPEN |
+| GPU/DRM/KMS/physical scanout | Hardware presentation and physical output evidence | **OPEN** — headless software + pinned llvmpipe software-GL fallback only; guest VKMS is synthetic guest evidence | `docs/evidence.md`; gates OPEN |
+| Hyprland C++ plugin ABI | — | **EXCLUDED (permanent, not a target)** | Both profiles exclude plugin loading/ABI |
+| Drop-in compatibility acceptance | Omarchy v4.6.3 workflows/shell/config/themes preserved on Pikes | **OPEN / NOT MET** | **Drop-in compatibility is a target until achieved.** |
+
+## B.4 Gates open and non-claims
+
+The target acceptance criterion ("actual Omarchy shell and supported workflows
+plus stock acceptance tests") is **OPEN / NOT MET**. Open gates are the open
+rows above plus: Wayland app surface completeness; Xwayland; production
+PAM/login/seat/logind/VT; real Hyprland execution; GPU/physical validation;
+Hyprland config/Lua-subset/IPC translation; Quickshell/fixture shell/plugins;
+themes/dotfiles; visual effects; and the control-plane
+Propose/Validate/Apply/rollback contract (`docs/control-plane.md`, not
+implemented; only read-only Observe/Diagnose exists).
+
+Honest non-claims for this tree: **no actual Omarchy shell/fixture plugins/
+`omarchy-shell` IPC/`Quickshell.Hyprland` integration; no Hyprland config
+translation including Lua subset; no `hyprctl`/Hyprland IPC/event socket
+emulation; no Xwayland; no visual effects; real Hyprland NOT RUN; no PAM/
+seat/logind/VT/physical input; no physical GPU/DRM/KMS/scanout; no model/LLM
+inference or provider integration; no Propose/Validate/Apply transaction
+framework; no claim of inventing compositor crash recovery (Arcan 2017 prior
+art); no automotive/safety-critical certification.** Drop-in compatibility is
+a target until achieved.
+
+## B.5 Profile change policy
+
+- Both contracts are closed and versioned. Adding a supported surface,
+  relaxing an exclusion, or changing Part A/Part B requires a new decision,
+  focused tests/courts and updated evidence mapping in `docs/evidence.md`.
+- Excluding a capability from the core does not exclude it from Pikes: it must
+  be placed in the external compatibility adapter or replaceable
+  renderer/presenter with explicit ownership, bounds and performance budget.
+- Fail-closed/explicit bounded errors for unsupported operations are part of
+  both profiles; compatibility must never be faked.
+- Part A describes the bounded lab only; Part B is a release requirement and
+  is not a production-readiness, Hyprland-emulation or security-certification
+  claim until its gates have fresh evidence.

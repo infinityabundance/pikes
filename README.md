@@ -6,6 +6,21 @@
 Hyprland drop-in compatibility, replaceable rendering and deterministic
 recovery.**
 
+**Development status: drop-in compatibility is a target until achieved.**
+The current checkout is a bounded, headless laboratory implementation; the
+release requirement for Omarchy Quattro (stock acceptance tests, supported
+Hyprland workflows/config/IPC translation, Omarchy shell/Quickshell
+integration, themes/dotfiles and visual effects) is the **Target compatibility
+profile** in `docs/compatibility-profile.md` and remains **OPEN / NOT MET**.
+The separate **Laboratory profile** there records what is implemented and
+tested today. Excluding a feature from the Pikes core does not exclude it from
+Pikes: Hyprland config (including only the validated Lua subset required by
+pinned Omarchy, never unrestricted Lua in core), `hyprctl`/IPC/event sockets
+and Quickshell integration belong to an external compatibility adapter, and
+composition/essential visual effects (animations, rounding, blur) belong to
+the replaceable renderer/presenter — not the persistent authority. The
+Hyprland C++ plugin ABI is permanently excluded.
+
 Pikes is an independent native-Rust display system being developed for Omarchy
 Quattro. The positioning above is the target direction, not a claim of
 completed Hyprland compatibility or real Hyprland fallback execution: there is
@@ -21,15 +36,18 @@ scene state and worker epochs) while a separately killable **presentation
 worker** composes and presents frames. Clients keep their Wayland connection
 and do not reconnect when the worker fails and is replaced.
 
-Stage 1 architecture/positioning/control-plane documents: the version-pinned
-Omarchy/Hyprland compatibility profile and open gates are in
-`docs/compatibility-profile.md`; positioning, prior art and layer ownership
-are in `docs/positioning.md`; the native typed Observe/Diagnose/Propose/
-Validate/Apply capability contract (only read-only Observe/Diagnose
-implemented today) is in `docs/control-plane.md`. The first executable
-control-plane piece is the bounded, redacted read-only `diagnose` record and
-its external POSIX sh+awk journal export adapter (`docs/contracts.md` §32,
-D58/D59).
+Stage 1 architecture/positioning/control-plane documents: the **Laboratory vs
+Target compatibility contracts** (`pikes-omarchy-lab-profile/1` and
+`pikes-omarchy-target-profile/1`, including the acceptance matrix and open
+gates) are in `docs/compatibility-profile.md`; positioning, prior art and
+layer ownership (including the external compatibility adapter boundary and
+renderer-owned visual effects) are in `docs/positioning.md`; the native typed
+Observe/Diagnose/Propose/Validate/Apply capability contract (only read-only
+Observe/Diagnose implemented today) is in `docs/control-plane.md`. The first
+executable control-plane piece is the bounded, redacted read-only `diagnose`
+record, its canonical machine-readable schema (`pikes diagnose --schema`) and
+its external POSIX sh+awk lab journal export fixture (`docs/contracts.md`
+§32/§33, D58/D59/D62).
 
 **Current milestone: M0 vertical slice plus M1 headless synthetic seat/input,
 M1.1 real terminal app court, M1.2 minimal opt-in keyboard WM court, M1.3
@@ -219,23 +237,30 @@ This is not a daily-driver compositor yet.
 ## What works now (executed in the bounded Docker lab)
 
 - **Read-only structured diagnostic control plane + external journal export
-  adapter** (`ctl diagnose` / `pikes diagnose --runtime-dir DIR`,
-  `lab/journal_export.sh`, `tests/diagnose.rs`, `docs/contracts.md` §32, D59):
-  production default builds return a deterministic, closed-schema, ASCII
-  diagnostic record bounded to `MAX_DIAGNOSE_BYTES = 4096` (73 fields:
-  fault/recovery classification, opaque epoch/presenter identity without raw
-  PIDs, worker epoch/scene generation/last-presented counters, outstanding
-  resource-ownership counts, configured identifiers only, recovery duration
-  counters and truthful lock summary) over the existing nonblocking bounded
-  `ctl.sock` path. Client metadata/titles/app_id, input keycodes/commands,
-  pixels, clipboard, credentials, env, paths and error text are omitted
-  (redacted by construction). The external `lab/journal_export.sh` POSIX
-  sh+awk adapter consumes bounded `diagnose` output and emits one compact
-  allowlisted JSON line with input/output byte caps and strict validation;
-  hostile/unknown/malformed/oversized input is rejected without shell
-  evaluation. `./lab/run footprint` proves the default no-lab-hooks release
-  binary includes `diagnose` and adapter export while hook strings stay
-  absent; no LLM/inference, daemon or systemd dependency exists.
+  fixture** (`ctl diagnose` / `pikes diagnose --runtime-dir DIR`, `pikes
+  diagnose --schema`, `lab/journal_export.sh`, `tests/diagnose.rs`,
+  `docs/contracts.md` §32/§33, D59/D62): production default builds return a
+  deterministic, closed-schema, ASCII diagnostic record bounded to
+  `MAX_DIAGNOSE_BYTES = 4096` (76 fields from the single canonical Rust schema
+  in `src/core/diagnose.rs`: fault/recovery classification, opaque
+  session/authority/epoch/presenter identity without raw paths/PIDs,
+  `authority_session_id`, monotonic `authority_state_generation` covering
+  accepted authoritative state transitions, worker epoch/scene
+  generation/last-presented counters, outstanding resource-ownership counts,
+  configured identifiers only, recovery duration counters and separate
+  `lock_outputs_committed` vs `lock_outputs_secure_verified` evidence) over the
+  existing nonblocking bounded `ctl.sock` path. Client metadata/titles/app_id,
+  input keycodes/commands, pixels, clipboard, credentials, env, paths and
+  error text are omitted (redacted by construction). `pikes diagnose --schema`
+  emits the bounded machine-readable canonical schema; the external
+  `lab/journal_export.sh` POSIX sh+awk **lab fixture** (not a production
+  protocol) derives its allowlist/numeric/required/JSON projection from that
+  schema via `--schema PATH` (no duplicated field list), enforces input/output
+  byte caps and strict validation, and rejects hostile/unknown/malformed/
+  oversized/schema-mismatched input without shell evaluation. `./lab/run
+  footprint` proves the default no-lab-hooks release binary includes `diagnose`
+  and schema/export support while hook strings stay absent; no LLM/inference,
+  daemon or systemd dependency exists.
 - **P0 simplified session supervisor / emergency fallback contract** (`pikes
   session-supervisor`, argv0 alias `pikes-session`, `src/core/session_supervisor.rs`,
   `src/supervisor.rs`, `docs/contracts.md` §30, D60): separate bounded process
@@ -912,7 +937,8 @@ This is not a daily-driver compositor yet.
 - No diagnostic/model process, model/inference runtime or Propose/Validate/
   Apply+Verify control-plane transaction (`docs/control-plane.md`); the only
   implemented pieces are read-only Observe/Diagnose (`status`, `omarchy-state`,
-  redacted `journal`, bounded `diagnose` and the external export adapter). The
+  redacted `journal`, bounded canonical-schema `diagnose`/`--schema` and the
+  schema-consuming external lab export fixture). The
   bounded journal is in-memory observational metadata only; it has no durable
   incident history, no real system-journal integration, no LLM/HTTP/network
   integration and no authority-validated action enum yet.
@@ -1192,25 +1218,28 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   authority, covered by default tests + bounded integrated 1000/1000 smoke).
   Full evidence in `docs/evidence.md`.
 
-## Stage 1 architecture freeze and diagnostic control-plane status (D58–D59)
+## Stage 1 architecture freeze and diagnostic control-plane status (D58–D59; contracts superseded by D61–D62 below)
 
 - **Version-pinned compatibility profile:** `docs/compatibility-profile.md`
-  (`pikes-omarchy-profile/1`) pins Omarchy Quattro `v4.6.3` commit
-  `470ba00c2fc246eaa5903863d9a81c48225687e1` (observed Hyprland package
-  `extra/hyprland 0.57.2-5` queryable at the pinned snapshot, not installed/
-  run) and freezes included/excluded surfaces: Wayland protocol subset
-  (toplevel-only xdg-shell, bounded layer-shell v4, fail-closed session-lock
-  v1, synthetic seat/input, data-device object graph only; popups/subsurfaces/
-  CSD/clipboard/Xwayland/IME/foreign-toplevel/idle/capture/portal/multi-output/
-  fractional-scale not implemented), fixed opt-in `--wm` tiling/workspaces/
-  focus shortcuts, fixed single headless output with no Hyprland monitor/window
-  rules, Pikes-native closed adapter/IPC protocol (not Hyprland IPC/`hyprctl`/
-  `.socket2.sock`/`omarchy-shell` emulation), only the Pikes-authored minimal
-  Quickshell slice, permanent exclusions (Hyprland C++ plugin ABI, arbitrary
-  Lua in core, visual effects, complete historical config compatibility),
-  explicit bounded-error requirements for unsupported operations, current
-  evidence mapping and open gates. Acceptance criterion “actual Omarchy shell
-  and supported workflows” is **OPEN / NOT MET**.
+  was split by D61 into the **Laboratory profile**
+  (`pikes-omarchy-lab-profile/1`, Part A: what this checkout implements/tests/
+  excludes today, retaining all D58 facts) and the **Target compatibility
+  profile** (`pikes-omarchy-target-profile/1`, Part B: release requirement
+  for Omarchy Quattro `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`, with an acceptance matrix whose
+  unimplemented rows are honestly OPEN). Both pin the observed Hyprland
+  package `extra/hyprland 0.57.2-5` (queryable at the pinned snapshot, not
+  installed/run). The target architecture separates an external compatibility
+  adapter (Hyprland config incl. validated required Lua subset, `hyprctl`/IPC/
+  event translation, Quickshell integration, themes/dotfiles), razor-thin
+  Hyprland/QML/Lua-aware-free core (typed scene/protocol/security/ownership/
+  recovery), and replaceable renderer/presenter owning composition/presentation
+  and essential visual effects (animations/rounding/blur evaluated against
+  compatibility+performance budgets; **not** persistent authority and **not**
+  blanket-excluded from Pikes). Hyprland C++ plugin ABI remains permanently
+  excluded. Acceptance criterion “actual Omarchy shell and supported
+  workflows” is **OPEN / NOT MET**; **drop-in compatibility is a target until
+  achieved**.
 - **Positioning/prior art:** `docs/positioning.md` adopts the reviewer
   positioning statement verbatim, acknowledges Arcan 2017 “Crash-Resilient
   Wayland Compositing” prior art, states the narrower architectural/measured
@@ -1227,30 +1256,74 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   authorization for higher-risk changes; no arbitrary commands/pixels/
   keystrokes/clipboard/credentials/memory, lock disabling or buffer-retirement
   bypass; zero LLM inference/deps in core/frame path and no extra idle wakeups.
-- **Diagnose/export implementation:** production `ctl diagnose` / `pikes
-  diagnose --runtime-dir DIR` returns the bounded closed 73-field redacted
-  record (≤4096 bytes) and `lab/journal_export.sh` exports one compact JSON
-  line with input/output caps and strict injection-safe validation; tests are
-  in `tests/diagnose.rs` (5 default tests) with boundary/footprint assertions.
+- **Diagnose/export implementation:** D62 supersedes the original 73-field
+  form with a single canonical 76-field typed schema in
+  `src/core/diagnose.rs` rendered through a validating builder; production
+  `ctl diagnose` / `pikes diagnose --runtime-dir DIR` returns the bounded
+  closed redacted record (≤4096 bytes; sample 1815 bytes) with opaque
+  `authority_session_id`, monotonic `authority_state_generation` and separate
+  `lock_outputs_committed`/`lock_outputs_secure_verified`; `pikes diagnose
+  --schema` emits the bounded machine-readable schema; the external
+  `lab/journal_export.sh` lab fixture (not a production protocol) requires
+  `--schema PATH` and derives all field lists from it; `tests/diagnose.rs` has
+  **7** default tests with boundary/footprint assertions.
+- **Historical D58/D59 validation (superseded by D61–D62 fresh validation
+  below):** doctor PASS (`doctor-1798295058`), fmt-fix/fmt/clippy PASS, test
+  241 passed + 19 ignored (`test-1798295361`), faults 101/101 copy+arena,
+  courts green, integrated smoke 1000/1000 (`faults-extended-1798295281`),
+  footprint `footprint-1798295401` (26,601,312/2,486,160 bytes, 1714-byte
+  diagnose); bench/full 100k/guest courts NOT RUN with the reasons in
+  `docs/evidence.md`.
+
+## Target compatibility contract and diagnose refinements status (D61–D62)
+
+- **Laboratory vs Target contracts:** `docs/compatibility-profile.md` now
+  contains Part A Laboratory profile (implemented/tested today, with evidence
+  mapping and explicit failures/limits) and Part B Target compatibility
+  profile (release requirement, architecture ownership boundary and acceptance
+  matrix with honest OPEN rows for stock Omarchy acceptance tests, supported
+  Hyprland workflows/config/validated Lua subset, `hyprctl`/IPC/event
+  translation, Quickshell/shell/plugins, themes/dotfiles, visual effects,
+  Xwayland, real Hyprland execution, PAM/seat/logind and physical
+  GPU/input/scanout). Drop-in compatibility is a target until achieved.
+- **Diagnose/session/state/lock/schema refinements:** `src/core/diagnose.rs`
+  is the single canonical 76-field schema (version/order/kinds/required/
+  exported/bounds) rendered through a fail-closed validating builder; add
+  standalone `pikes diagnose --schema`; `lab/journal_export.sh` is a lab
+  fixture requiring `--schema PATH` with no duplicated field list. Status and
+  diagnose report opaque per-session `authority_session_id` and monotonic
+  `authority_state_generation`; committed lock surfaces
+  (`lock_outputs_committed`) are distinct from verified secure presentation
+  (`lock_outputs_secure_verified`, the exact `locked` gate predicate), tested
+  in engaging/locked/recovery/lost states. No new dependencies/daemon/model/
+  LLM; no actual Omarchy shell/fixture plugins, Hyprland config/Lua/IPC
+  translation, visual effects, Xwayland, real Hyprland execution, PAM/seat/
+  logind, physical GPU/input or Propose/Validate/Apply transaction.
 - **Fresh validation (bounded lab, this tree, artifacts `lab/artifacts/`):**
-  doctor PASS (`doctor-1798295058`); fmt-fix/fmt/clippy PASS and feature
-  `lab-hooks,accelerated-gl` clippy PASS (`fmt-fix-1798295342`,
-  `fmt-1798295344`, `clippy-1798295345`, `shell-1798295346`); test **241
-  passed + 19 ignored** (`test-1798295361`); faults **101/101 copy + 101/101
-  arena** (`faults-1798295204`); app/wm/layer courts 2/2 each
-  (`app-court-1798295213`, `wm-court-1798295213`, `layer-court-1798295214`),
-  lock 4/4 (`lock-court-1798295215`), fallback 7/7
-  (`fallback-court-1798295225`), omarchy 1/1 (`omarchy-court-1798295244`),
-  session-fallback 7/7 (`session-fallback-court-1798295246`); bounded
-  integrated extended smoke **1000/1000** debug
-  (`faults-extended-1798295281`); footprint
-  (`footprint-1798295401`): default release unstripped **26,601,312 bytes** /
-  stripped **2,486,160 bytes**, 64 normal / 70 all-edge crates, hook strings
-  absent, `prod_diagnose=yes` (1714 bytes), `prod_diagnose_export=yes`, ready
-  RSS 3568 KiB. `bench` and full 100k NOT RUN (steady-state hot path/recovery
-  state machines unchanged; diagnose/export read-only off-path); short guest
-  `drm-session-court` NOT RUN (control/status-only change, no shared IPC/
-  recovery/protocol material change).
+  doctor PASS (`doctor-1798302472`); fmt-fix/fmt/clippy PASS
+  (`fmt-fix-1798302486`, `fmt-1798302488`, `fmt-1798302867`,
+  `clippy-1798302489`, `clippy-1798302868`) and feature
+  `lock-fixture,lab-hooks,accelerated-gl` clippy PASS (`shell-1798302710`);
+  test **242 passed + 0 failed + 19 ignored** (`test-1798302640`; lib 105 incl.
+  2 canonical diagnose unit tests, `tests/diagnose.rs` 7); faults **101/101
+  copy + 101/101 arena** (`faults-1798302730`); app/wm/layer courts 2/2 each
+  (`app-court-1798302738`, `wm-court-1798302739`, `layer-court-1798302739`),
+  lock 4/4 (`lock-court-1798302740`), fallback 7/7
+  (`fallback-court-1798302751`), omarchy 1/1 (`omarchy-court-1798302771`),
+  session-fallback 7/7 contract (`session-fallback-court-1798302773`);
+  bounded integrated smoke **1000/1000** debug, wall 12,551 ms, peak
+  541,130,752 B, `oom_kill=0`, `forbidden_frames_total=0`
+  (`faults-extended-1798302790`); short guest `drm-session-court --count 2`
+  **PASS** (`drm-session-court-1798302848`, synthetic guest VKMS/writeback
+  oracle only, not physical GPU/R2/R3); footprint (`footprint-1798302826`):
+  unstripped **26,645,712 bytes** / stripped **2,492,712 bytes** (2.38 MiB),
+  64 normal / 70 all-edge crates, hook strings absent,
+  `prod_diagnose=yes` (1815 bytes), `prod_diagnose_schema=yes`,
+  `prod_diagnose_export=yes`, ready RSS 3520 KiB. `bench` and full 100k NOT
+  RUN (no steady-state frame/composition/renderer/input-dispatch hot-path or
+  recovery state-machine change; single O(1) authority state counter bump and
+  off-path read-only diagnose/status changes); real Hyprland / actual Omarchy
+  shell / Xwayland / PAM / physical GPU **NOT RUN (gates OPEN)**.
 
 ## Lab usage
 
@@ -1260,7 +1333,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose tests with --features lab-hooks (241 passed + 19 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose tests with --features lab-hooks (242 passed + 19 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
@@ -1446,7 +1519,7 @@ tests/
   omarchy_adapter.rs     # M1.5 default-suite adapter state/commands/watch/fail-closed tests
   omarchy_court.rs       # ignored M1.5 real Quickshell slice + adapter + two foot + lock worker-kill recovery court (run via ./lab/run omarchy-court)
   session_supervisor.rs  # default-suite supervisor regressions (reauth after session start, fresh-auth startup fallback/env, retirement fail-closed, fallback failure, argv0 alias)
-  diagnose.rs            # default-suite bounded/redacted `diagnose` schema, lock truth, recovery counters, stalled-ctl responsiveness and export-adapter tests
+  diagnose.rs            # default-suite canonical `diagnose` schema/alignment, session id/state generation, committed-vs-verified lock evidence, recovery counters, stalled-ctl responsiveness and schema-driven export-fixture tests
   session_fallback_court.rs # ignored P0 contract court: fresh-auth startup fallback/env, reauth after lock/session start, missed probe preservation, retirement proof, fallback failure, authorized hung termination (run via ./lab/run session-fallback-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery headless, WM-enabled and integrated new-path suites (suites, shards, duration cap, receipts)
@@ -1454,7 +1527,7 @@ tests/
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock
   session-supervisor-fixture.sh # P0 POSIX sh contract fixture: fallback-* and stubborn process-group survivor authority (NOT real Hyprland, no host effect)
-  journal_export.sh      # external bounded/redacted POSIX sh+awk diagnose->JSON journal export adapter (offline-tested, not a daemon)
+  journal_export.sh      # external bounded/redacted POSIX sh+awk diagnose->JSON lab export fixture consuming `pikes diagnose --schema` (offline-tested, not a daemon, not a production protocol)
   omarchy-slice/shell.qml # M1.5 Pikes-authored minimal real Quickshell QML bar slice
 docs/
   upstreams.md           # pinned sources, observed facts vs hypotheses
@@ -1463,7 +1536,7 @@ docs/
   evidence.md            # commands, results, artifacts, known losses
   architecture-budget.md # architectural budgets, module line map, stripped/unstripped footprint
   compatibility.md       # audited Omarchy v4.6.3 integration matrix
-  compatibility-profile.md # version-pinned included/excluded compatibility profile, evidence mapping, open gates
+  compatibility-profile.md # Laboratory vs Target compatibility contracts, architecture ownership boundary, acceptance matrix, evidence mapping, open gates
   positioning.md         # positioning statement, Arcan prior art, layer ownership, AI/control-plane boundaries
   control-plane.md       # native typed Observe/Diagnose/Propose/Validate/Apply capability contract (only Observe/Diagnose implemented)
   smithay-seam.md        # source audit: DRM/exporter/seat seam for accelerated worker

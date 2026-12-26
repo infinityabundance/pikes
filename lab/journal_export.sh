@@ -1,21 +1,20 @@
 #!/bin/sh
-# Pikes external journal export adapter (bounded, read-only, POSIX sh + awk).
+# Pikes lab journal export fixture (bounded, read-only, POSIX sh + awk).
 #
-# Consumes the authority's bounded redacted `diagnose` output (from `pikes ctl
-# diagnose` / `pikes diagnose`) and emits one compact JSON record per run.
-# Runs entirely outside the authority and presentation path; it is never a
-# daemon and has no systemd/D-Bus dependency. A production integration may pipe
-# its stdout into a log shipper or `systemd-cat` wrapper without changing Pikes.
+# LAB FIXTURE, NOT A PRODUCTION PROTOCOL: this script consumes the authority's
+# bounded redacted `diagnose` output (`pikes ctl diagnose` / `pikes diagnose`)
+# and emits one compact JSON record per run. It is exercised offline in the
+# bounded lab only; it is never a daemon and has no systemd/D-Bus dependency.
 #
-# Every input line must be `ok`, `end`, or an allowlisted `key=value` pair with
-# a plain `[A-Za-z0-9_.-]+` value; numeric fields must be unsigned decimals.
-# Unknown/duplicate/malformed fields, forbidden value characters, oversized
-# input or oversized output are rejected with a nonzero exit and no record.
+# Every field list (allowlist, numeric set, required set and JSON projection)
+# is derived from the canonical Rust schema emitted by `pikes diagnose --schema`
+# and passed with `--schema PATH`. There is no second hardcoded field list
+# here; schema or input malformation fails with a nonzero exit and no record.
 # Values are treated strictly as data and never evaluated by the shell.
 set -eu
 
 usage() {
-    printf '%s\n' "usage: journal-export.sh [--input PATH] [--output PATH] [--max-input-bytes N] [--max-output-bytes N]"
+    printf '%s\n' "usage: journal-export.sh --schema PATH [--input PATH] [--output PATH] [--max-input-bytes N] [--max-output-bytes N]"
 }
 
 die() {
@@ -23,12 +22,16 @@ die() {
     exit 2
 }
 
+schema=""
 input=""
 output=""
 max_input=8192
 max_output=4096
 while [ $# -gt 0 ]; do
     case "$1" in
+        --schema)
+            [ $# -ge 2 ] || die "--schema requires a path"
+            schema="$2"; shift 2 ;;
         --input)
             [ $# -ge 2 ] || die "--input requires a path"
             input="$2"; shift 2 ;;
@@ -48,6 +51,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+[ -n "$schema" ] || die "--schema PATH is required (from pikes diagnose --schema)"
+[ -r "$schema" ] || die "schema not readable: $schema"
 case "$max_input" in ''|*[!0-9]*) die "--max-input-bytes must be numeric" ;; esac
 case "$max_output" in ''|*[!0-9]*) die "--max-output-bytes must be numeric" ;; esac
 [ "$max_input" -ge 1 ] || die "--max-input-bytes must be >= 1"
@@ -57,15 +62,97 @@ if [ -n "$input" ] && [ ! -r "$input" ]; then
 fi
 
 AWK_PROGRAM='
+function schema_fail(message) {
+    print "journal-export: schema " message > "/dev/stderr"
+    schema_error = 1
+}
+
 BEGIN {
     max_in = max_in + 0
     max_out = max_out + 0
-    n_allowed = split("diagnose_version scope redaction component_authority presentation_mode worker_presenter worker_phase worker_epoch worker_output_epoch worker_retired worker_retired_cap worker_restarts worker_consecutive_failures worker_spawns worker_spawn_refusals fault_last_class recovery_in_progress recovery_last_event recovery_last_event_seq recovery_last_event_gen recovery_last_event_epoch recovery_last_detect_us recovery_last_recover_us recovery_restore_watermark recovery_presenter_transitions recovery_presenter_failures recovery_fallback_used recovery_fallback_reason recovery_fallback_epoch presented_seq scene_generation scene_acked_generation scene_pending restoring outstanding_in_flight outstanding_pending_callbacks outstanding_pending_removes outstanding_pending_scene_callbacks outstanding_snapshots live_snapshot_bytes retiring_arena_slots arena_bytes arena_free_bytes arena_allocations arena_reuses reader_epoch_entries accepted_connections active_connections commits rejected_commits stale_rejected duplicates_ignored lock_phase locked lock_owner_present lock_surfaces lock_outputs lock_outputs_secure lock_rejected_requests config_wm config_snapshot_transport config_snapshot_budget_bytes config_input_source_enabled config_input_source_policy config_input_source_trusted_sources config_trusted_locker_policy config_trusted_lockers config_theme_source journal_capacity journal_total journal_stored journal_dropped journal_last_seq", order_allowed, " ")
-    for (i = 1; i <= n_allowed; i++) allowed[order_allowed[i]] = 1
-    n_numeric = split("diagnose_version worker_epoch worker_output_epoch worker_retired worker_retired_cap worker_restarts worker_consecutive_failures worker_spawns worker_spawn_refusals recovery_in_progress recovery_last_event_seq recovery_last_event_gen recovery_last_event_epoch recovery_last_detect_us recovery_last_recover_us recovery_restore_watermark recovery_presenter_transitions recovery_presenter_failures recovery_fallback_used recovery_fallback_epoch presented_seq scene_generation scene_acked_generation scene_pending restoring outstanding_in_flight outstanding_pending_callbacks outstanding_pending_removes outstanding_pending_scene_callbacks outstanding_snapshots live_snapshot_bytes retiring_arena_slots arena_bytes arena_free_bytes arena_allocations arena_reuses reader_epoch_entries accepted_connections active_connections commits rejected_commits stale_rejected duplicates_ignored locked lock_owner_present lock_surfaces lock_outputs lock_outputs_secure lock_rejected_requests config_wm config_snapshot_budget_bytes config_input_source_enabled config_input_source_trusted_sources config_trusted_lockers journal_capacity journal_total journal_stored journal_dropped journal_last_seq", order_numeric, " ")
-    for (i = 1; i <= n_numeric; i++) numeric[order_numeric[i]] = 1
-    n_required = split("diagnose_version scope redaction presentation_mode worker_presenter worker_epoch worker_phase presented_seq scene_generation scene_acked_generation lock_phase locked config_wm config_theme_source journal_total journal_stored journal_dropped", order_required, " ")
-    n_selected = split("diagnose_version scope redaction presentation_mode worker_presenter worker_phase worker_epoch worker_output_epoch fault_last_class recovery_in_progress recovery_last_event recovery_last_event_seq recovery_last_detect_us recovery_last_recover_us recovery_fallback_used recovery_fallback_reason presented_seq scene_generation scene_acked_generation outstanding_in_flight outstanding_pending_callbacks outstanding_snapshots live_snapshot_bytes retiring_arena_slots reader_epoch_entries worker_retired lock_phase locked lock_outputs_secure config_wm config_snapshot_transport config_input_source_policy config_trusted_locker_policy config_theme_source journal_capacity journal_total journal_stored journal_dropped journal_last_seq", order_selected, " ")
+    schema_ok = 0
+    schema_end = 0
+    schema_error = 0
+    schema_fields = 0
+    field_count_declared = ""
+    expected_version = ""
+    version_field = ""
+    n_allowed = 0
+    n_required = 0
+    n_selected = 0
+    while ((getline sline < schema_path) > 0) {
+        if (sline == "ok") { schema_ok = 1; continue }
+        if (sline == "end") { schema_end = 1; continue }
+        if (sline == "") continue
+        eq = index(sline, "=")
+        if (eq == 0) { schema_fail("malformed line"); continue }
+        sk = substr(sline, 1, eq - 1)
+        sv = substr(sline, eq + 1)
+        if (sk == "schema_version") {
+            if (sv != "1") schema_fail("unsupported version")
+        } else if (sk == "diagnose_version") {
+            expected_version = sv
+        } else if (sk == "max_diagnose_bytes") {
+            if (sv !~ /^[0-9]+$/) schema_fail("invalid max bytes")
+        } else if (sk == "version_field") {
+            version_field = sv
+        } else if (sk == "field_count") {
+            if (sv !~ /^[0-9]+$/) { schema_fail("invalid field count"); continue }
+            field_count_declared = sv + 0
+        } else if (sk == "field") {
+            n = split(sv, parts, ":")
+            if (n != 4) { schema_fail("malformed field"); continue }
+            name = parts[1]
+            kind = parts[2]
+            req = parts[3]
+            exp_flag = parts[4]
+            if (name == "" || (name in allowed)) {
+                schema_fail("invalid or duplicate field")
+                continue
+            }
+            if (kind != "numeric" && kind != "label") {
+                schema_fail("invalid field kind")
+                continue
+            }
+            if ((req != "0" && req != "1") || (exp_flag != "0" && exp_flag != "1")) {
+                schema_fail("invalid field flags")
+                continue
+            }
+            n_allowed++
+            order_allowed[n_allowed] = name
+            allowed[name] = 1
+            if (kind == "numeric") numeric[name] = 1
+            if (req == "1") {
+                n_required++
+                order_required[n_required] = name
+            }
+            if (exp_flag == "1") {
+                n_selected++
+                order_selected[n_selected] = name
+            }
+            schema_fields++
+        } else {
+            schema_fail("unknown key")
+        }
+    }
+    close(schema_path)
+    if (schema_error) exit 2
+    if (!schema_ok || !schema_end) {
+        print "journal-export: schema missing ok/end framing" > "/dev/stderr"
+        exit 2
+    }
+    if (expected_version == "" || (expected_version !~ /^[0-9]+$/)) {
+        print "journal-export: schema missing diagnose version" > "/dev/stderr"
+        exit 2
+    }
+    if (version_field == "" || !(version_field in allowed)) {
+        print "journal-export: schema missing version field" > "/dev/stderr"
+        exit 2
+    }
+    if (field_count_declared == "" || field_count_declared != schema_fields) {
+        print "journal-export: schema field count mismatch" > "/dev/stderr"
+        exit 2
+    }
     total_in = 0
     error = 0
     seen_ok = 0
@@ -101,6 +188,7 @@ function fail(code, message) {
 }
 
 END {
+    if (schema_error) { exit 2 }
     if (error) { exit error }
     if (!seen_ok || !seen_end) {
         print "journal-export: missing ok/end framing" > "/dev/stderr"
@@ -112,7 +200,7 @@ END {
             exit 2
         }
     }
-    if (val["diagnose_version"] != "1") {
+    if (val[version_field] != expected_version) {
         print "journal-export: unsupported diagnose version" > "/dev/stderr"
         exit 2
     }
@@ -137,9 +225,9 @@ END {
 
 run_awk() {
     if [ -n "$input" ]; then
-        awk -v max_in="$max_input" -v max_out="$max_output" "$AWK_PROGRAM" "$input"
+        awk -v schema_path="$schema" -v max_in="$max_input" -v max_out="$max_output" "$AWK_PROGRAM" "$input"
     else
-        awk -v max_in="$max_input" -v max_out="$max_output" "$AWK_PROGRAM"
+        awk -v schema_path="$schema" -v max_in="$max_input" -v max_out="$max_output" "$AWK_PROGRAM"
     fi
 }
 

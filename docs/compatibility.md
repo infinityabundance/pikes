@@ -1,10 +1,12 @@
 # Pikes ↔ Omarchy Quattro integration compatibility (M0 audit)
 
-> **Version-pinned profile:** the frozen included/excluded surface tables,
-> current evidence mapping and open gates for this pin are in
-> `docs/compatibility-profile.md` (`pikes-omarchy-profile/1`, D58). This
-> document remains the source audit of observed Omarchy calls/protocols/
-> integration points.
+> **Version-pinned compatibility contracts:** the separate **Laboratory
+> profile** (`pikes-omarchy-lab-profile/1`, what is implemented/tested today)
+> and **Target compatibility profile** (`pikes-omarchy-target-profile/1`,
+> release requirement, acceptance matrix and open gates; **drop-in
+> compatibility is a target until achieved**) are in
+> `docs/compatibility-profile.md` (D58/D61). This document remains the source
+> audit of observed Omarchy calls/protocols/integration points.
 
 - **Omarchy pin:** tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1` (`lab/omarchy.lock`).
 - **Fixture path in lab:** `/usr/share/omarchy`.

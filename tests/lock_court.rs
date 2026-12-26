@@ -704,7 +704,8 @@ fn lock_court_real_panel_terminal_lock_input_and_unlock_restore() {
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
                 && s.get("locked").is_some_and(|v| v == "1")
-                && s.get("lock_outputs_secure").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
                 && s.get("keyboard_focus") == s.get("lock_surface_keys")
         },
         T,
@@ -992,7 +993,8 @@ fn lock_court_process_client_sigkill_loss_and_worker_recovery() {
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
                 && s.get("locked").is_some_and(|v| v == "1")
-                && s.get("lock_outputs_secure").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
                 && s.get("keyboard_focus") == s.get("lock_surface_keys")
         },
         T,
@@ -1924,7 +1926,8 @@ fn wait_status_locked(sess: &SessionProc, what: &str) -> BTreeMap<String, String
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
                 && s.get("locked").is_some_and(|v| v == "1")
-                && s.get("lock_outputs_secure").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
                 && s.get("keyboard_focus") == s.get("lock_surface_keys")
         },
         T,

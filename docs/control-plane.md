@@ -10,8 +10,8 @@ work with any model offline.
 
 | Stage | Purpose | Current status in this checkout |
 |---|---|---|
-| **Observe** | Read bounded authority-owned state and counters without side effects | **IMPLEMENTED (read-only):** private `ctl.sock` commands `status` (≤32 KiB response cap), `omarchy-state` (≤16 KiB bounded key/hex snapshot), redacted `journal` (≤64 records / ≤16 KiB), and `diagnose` (≤4 KiB closed/redacted record, D59). `pikes omarchy-adapter --once/--watch` exposes the closed shell-facing state/event projection. |
-| **Diagnose** | Produce bounded structured fault/recovery records from existing counters/journal; external export adapter off the presentation path | **IMPLEMENTED (read-only):** `ctl diagnose` / `pikes diagnose --runtime-dir DIR` returns a fixed closed field set of fault/recovery classification, component/epoch/scene/last-presentation counters, outstanding resource ownership counts, configured driver/option identifiers, recovery action/outcome, duration counters, lock/presenter summary. `lab/journal_export.sh` converts it to one bounded JSON record outside the authority. |
+| **Observe** | Read bounded authority-owned state and counters without side effects | **IMPLEMENTED (read-only):** private `ctl.sock` commands `status` (≤32 KiB response cap, incl. `authority_session_id` and `authority_state_generation`), `omarchy-state` (≤16 KiB bounded key/hex snapshot), redacted `journal` (≤64 records / ≤16 KiB), and `diagnose` (≤4 KiB closed/redacted record from the canonical 76-field schema in `src/core/diagnose.rs`, D59/D62). `pikes omarchy-adapter --once/--watch` exposes the closed shell-facing state/event projection. |
+| **Diagnose** | Produce bounded structured fault/recovery records from existing counters/journal; external export fixture off the presentation path | **IMPLEMENTED (read-only):** `ctl diagnose` / `pikes diagnose --runtime-dir DIR` returns a fixed canonical-schema closed field set of fault/recovery classification, opaque `authority_session_id`, monotonic `authority_state_generation`, component/epoch/scene/last-presentation counters, outstanding resource ownership counts, configured identifiers, recovery action/outcome, duration counters, and separate lock committed vs verified-secure evidence. `pikes diagnose --schema` emits the bounded machine-readable canonical schema. `lab/journal_export.sh` is an offline lab fixture (not a production protocol) that derives its validation/selection from `--schema PATH` and converts one bounded JSON record outside the authority. |
 | **Propose** | Optional external diagnostic process/model reads bounded redacted evidence and returns a typed proposal | **NOT IMPLEMENTED — open gate.** No diagnostic/model process, proposal schema implementation, model runtime or provider integration exists. |
 | **Validate** | Authority checks proposal schema, evidence IDs, scope, preconditions and expected state generation against current state | **NOT IMPLEMENTED — open gate.** Deterministic recovery itself does not depend on this stage. |
 | **Apply + Verify** | Generation-checked atomic apply, bounded outcome record, rollback/failure record, verification of resulting state | **NOT IMPLEMENTED — open gate.** No typed transaction interface or config apply/rollback exists yet. |
@@ -101,10 +101,14 @@ framework:
 - `diagnose` and the journal are bounded and redacted: no client title/app_id
   or content, no input keycodes/patterns, no pixels/screenshots, no clipboard,
   no credentials, no environment, no file paths from untrusted input, no raw
-  PIDs (stable opaque/redacted epoch/component labels and counters only).
-- The external journal export adapter is not a daemon in the authority/core,
-  has no systemd dependency in the lab, has bounded input/output sizes and
-  rejects forbidden/malformed fields rather than logging them.
+  PIDs (stable opaque/redacted session/epoch/component labels and counters
+  only; `authority_session_id` is an opaque diagnostic digest, never an auth
+  token).
+- The external journal export fixture is not a daemon in the authority/core,
+  has no systemd dependency in the lab, has no independently maintained field
+  list (it consumes the canonical `--schema` output), has bounded input/output
+  sizes and rejects forbidden/malformed/schema-mismatched fields rather than
+  logging them.
 - The authority retains sole ownership of validation/application and cannot be
   asked through the diagnostic interface to execute arbitrary commands,
   inject input, read pixels/clipboard, disable locks or bypass retirement.
@@ -114,5 +118,6 @@ framework:
 Propose/Validate/Apply transactions, model integration, external config apply,
 authorization flows for adaptive actions, and a production systemd/journal
 pipeline are **NOT IMPLEMENTED** in this checkout. The current external
-adapter is offline-tested only; it is not integrated into a real Omarchy
-system journal.
+export fixture is offline-tested only and is a lab fixture consuming the
+canonical diagnose schema, not a production protocol or real Omarchy system
+journal integration.

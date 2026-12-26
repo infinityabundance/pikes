@@ -253,7 +253,8 @@ fn session_lock_basic_flow_locked_frame_and_unlock_restores_scene() {
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
                 && s.get("locked").is_some_and(|v| v == "1")
-                && s.get("lock_outputs_secure").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
         },
         T,
         "lock confirmed",
@@ -846,7 +847,7 @@ fn session_lock_precedence_retains_layer_and_tiled_wm_scene_and_focus() {
     let st = wait_quiet(&sess, "post-unlock quiet");
     assert_eq!(st["lock_surfaces"], "0");
     assert_eq!(st["lock_content_layers"], "0");
-    assert_eq!(st["lock_outputs_secure"], "0");
+    assert_eq!(st["lock_outputs_secure_verified"], "0");
     assert_eq!(parse_layer_layout(&st).unwrap().len(), 2);
     assert_eq!(parse_wm_layout(&st).unwrap().len(), 2);
     assert_eq!(st["keyboard_focus"], focus_before);
@@ -1138,7 +1139,8 @@ fn session_lock_surface_destroy_falls_back_to_secure_blank_and_still_unlocks() {
             s.get("lock_phase").is_some_and(|v| v == "locked")
                 && s.get("locked").is_some_and(|v| v == "1")
                 && s.get("lock_surfaces").is_some_and(|v| v == "0")
-                && s.get("lock_outputs_secure").is_some_and(|v| v == "0")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "0")
         },
         T,
         "locked with solid fallback",

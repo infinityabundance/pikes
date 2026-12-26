@@ -14,7 +14,7 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR | pikes diagnose --schema"
     );
     #[cfg(feature = "lab-hooks")]
     eprintln!(
@@ -892,11 +892,16 @@ fn run_drm_wb_probe_command(args: &[String]) -> Result<(), String> {
 }
 
 fn run_diagnose_command(args: &[String]) -> Result<String, String> {
+    if args.len() == 1 && args[0] == "--schema" {
+        return Ok(pikes::core::diagnose::render_schema());
+    }
     let mut runtime_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--runtime-dir" {
             runtime_dir = Some(PathBuf::from(take_value(args, &mut i, "--runtime-dir")?));
+        } else if args[i] == "--schema" {
+            return Err("--schema cannot be combined with --runtime-dir".to_string());
         } else {
             return Err(format!("unknown diagnose argument: {}", args[i]));
         }

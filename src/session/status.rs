@@ -256,8 +256,6 @@ impl SessionState {
     /// clipboard, paths, credentials, environment or PIDs are ever emitted.
     /// Total payload is bounded by `MAX_DIAGNOSE_BYTES`.
     pub(super) fn diagnose_text(&self) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::new();
         let presentation_mode = if self.config.in_process_presenter {
             "in-process"
         } else {
@@ -322,176 +320,151 @@ impl SessionState {
                 ),
                 None => (0, 0, 0, 0),
             };
-        let lock_outputs_secure = self
-            .lock_outputs
-            .values()
-            .filter(|output| output.committed)
-            .count();
-        let _ = writeln!(out, "diagnose_version=1");
-        let _ = writeln!(out, "scope=session-authority");
-        let _ = writeln!(out, "redaction=closed-numeric-labels");
-        let _ = writeln!(out, "component_authority=pikes-session");
-        let _ = writeln!(out, "presentation_mode={presentation_mode}");
-        let _ = writeln!(out, "worker_presenter={}", self.presenter.current().label());
-        let _ = writeln!(out, "worker_phase={phase}");
-        let _ = writeln!(out, "worker_epoch={}", self.core.epoch.0);
-        let _ = writeln!(out, "worker_output_epoch={}", self.output_epoch);
-        let _ = writeln!(out, "worker_retired={}", self.worker.retired.len());
-        let _ = writeln!(out, "worker_retired_cap={MAX_RETIRED_WORKERS}");
-        let _ = writeln!(out, "worker_restarts={}", self.core.restart_attempts);
-        let _ = writeln!(
-            out,
-            "worker_consecutive_failures={}",
-            self.core.consecutive_failures
+        use crate::core::diagnose::{DiagnoseBuilder, DIAGNOSE_VERSION};
+        let lock_outputs_committed = self.lock_outputs_committed();
+        let lock_outputs_secure_verified = self.lock_outputs_secure_verified();
+        let mut b = DiagnoseBuilder::new();
+        b.numeric("diagnose_version", u64::from(DIAGNOSE_VERSION));
+        b.label("scope", "session-authority");
+        b.label("redaction", "closed-numeric-labels");
+        b.label("component_authority", "pikes-session");
+        b.label("authority_session_id", &self.authority_session_id);
+        b.numeric("authority_state_generation", self.state_generation);
+        b.label("presentation_mode", presentation_mode);
+        b.label("worker_presenter", self.presenter.current().label());
+        b.label("worker_phase", phase);
+        b.numeric("worker_epoch", self.core.epoch.0);
+        b.numeric("worker_output_epoch", self.output_epoch);
+        b.numeric("worker_retired", self.worker.retired.len() as u64);
+        b.numeric("worker_retired_cap", MAX_RETIRED_WORKERS as u64);
+        b.numeric("worker_restarts", u64::from(self.core.restart_attempts));
+        b.numeric(
+            "worker_consecutive_failures",
+            u64::from(self.core.consecutive_failures),
         );
-        let _ = writeln!(out, "worker_spawns={}", self.workers_spawned);
-        let _ = writeln!(out, "worker_spawn_refusals={}", self.spawn_refusals);
-        let _ = writeln!(out, "fault_last_class={fault_class}");
-        let _ = writeln!(
-            out,
-            "recovery_in_progress={}",
-            u8::from(self.core.restore_in_progress())
+        b.numeric("worker_spawns", self.workers_spawned);
+        b.numeric("worker_spawn_refusals", self.spawn_refusals);
+        b.label("fault_last_class", fault_class);
+        b.numeric(
+            "recovery_in_progress",
+            u64::from(self.core.restore_in_progress()),
         );
-        let _ = writeln!(out, "recovery_last_event={event_label}");
-        let _ = writeln!(out, "recovery_last_event_seq={event_seq}");
-        let _ = writeln!(out, "recovery_last_event_gen={event_gen}");
-        let _ = writeln!(out, "recovery_last_event_epoch={event_epoch}");
-        let _ = writeln!(out, "recovery_last_detect_us={}", self.last_detect_us);
-        let _ = writeln!(out, "recovery_last_recover_us={}", self.last_recover_us);
-        let _ = writeln!(
-            out,
-            "recovery_restore_watermark={}",
-            self.core.restore_watermark().unwrap_or(0)
+        b.label("recovery_last_event", event_label);
+        b.numeric("recovery_last_event_seq", event_seq);
+        b.numeric("recovery_last_event_gen", event_gen);
+        b.numeric("recovery_last_event_epoch", event_epoch);
+        b.numeric("recovery_last_detect_us", self.last_detect_us);
+        b.numeric("recovery_last_recover_us", self.last_recover_us);
+        b.numeric(
+            "recovery_restore_watermark",
+            self.core.restore_watermark().unwrap_or(0),
         );
-        let _ = writeln!(
-            out,
-            "recovery_presenter_transitions={}",
-            self.presenter.transitions()
+        b.numeric(
+            "recovery_presenter_transitions",
+            u64::from(self.presenter.transitions()),
         );
-        let _ = writeln!(
-            out,
-            "recovery_presenter_failures={}",
-            self.presenter.preferred_failures()
+        b.numeric(
+            "recovery_presenter_failures",
+            self.presenter.preferred_failures(),
         );
-        let _ = writeln!(
-            out,
-            "recovery_fallback_used={}",
-            u8::from(self.presenter.fallback_used())
+        b.numeric(
+            "recovery_fallback_used",
+            u64::from(self.presenter.fallback_used()),
         );
-        let _ = writeln!(out, "recovery_fallback_reason={fallback_reason}");
-        let _ = writeln!(
-            out,
-            "recovery_fallback_epoch={}",
-            self.presenter.fallback_epoch().unwrap_or(0)
+        b.label("recovery_fallback_reason", fallback_reason);
+        b.numeric(
+            "recovery_fallback_epoch",
+            self.presenter.fallback_epoch().unwrap_or(0),
         );
-        let _ = writeln!(out, "presented_seq={}", self.core.presented_seq);
-        let _ = writeln!(out, "scene_generation={}", self.core.scene_generation);
-        let _ = writeln!(
-            out,
-            "scene_acked_generation={}",
-            self.core.scene_acked_generation
+        b.numeric("presented_seq", self.core.presented_seq);
+        b.numeric("scene_generation", self.core.scene_generation);
+        b.numeric("scene_acked_generation", self.core.scene_acked_generation);
+        b.numeric("scene_pending", u64::from(self.core.scene_pending()));
+        b.numeric("restoring", u64::from(self.core.restore_in_progress()));
+        b.numeric("outstanding_in_flight", self.core.in_flight_len() as u64);
+        b.numeric(
+            "outstanding_pending_callbacks",
+            self.core.pending_callbacks() as u64,
         );
-        let _ = writeln!(out, "scene_pending={}", u8::from(self.core.scene_pending()));
-        let _ = writeln!(
-            out,
-            "restoring={}",
-            u8::from(self.core.restore_in_progress())
+        b.numeric(
+            "outstanding_pending_removes",
+            self.core.pending_removes() as u64,
         );
-        let _ = writeln!(out, "outstanding_in_flight={}", self.core.in_flight_len());
-        let _ = writeln!(
-            out,
-            "outstanding_pending_callbacks={}",
-            self.core.pending_callbacks()
+        b.numeric(
+            "outstanding_pending_scene_callbacks",
+            self.core.pending_scene_callbacks() as u64,
         );
-        let _ = writeln!(
-            out,
-            "outstanding_pending_removes={}",
-            self.core.pending_removes()
+        b.numeric("outstanding_snapshots", self.snapshots.len() as u64);
+        b.numeric("live_snapshot_bytes", self.live_snapshot_bytes());
+        b.numeric("retiring_arena_slots", self.arena_retire.len() as u64);
+        b.numeric("arena_bytes", arena_bytes as u64);
+        b.numeric("arena_free_bytes", arena_free_bytes as u64);
+        b.numeric("arena_allocations", arena_allocations);
+        b.numeric("arena_reuses", arena_reuses);
+        b.numeric("reader_epoch_entries", reader_epoch_entries as u64);
+        b.numeric("accepted_connections", self.core.accepted_total);
+        b.numeric("active_connections", self.core.active.len() as u64);
+        b.numeric("commits", self.core.commits);
+        b.numeric("rejected_commits", self.rejected_commits);
+        b.numeric("stale_rejected", self.core.stale_rejected);
+        b.numeric("duplicates_ignored", self.core.duplicates_ignored);
+        b.label("lock_phase", self.lock_phase.label());
+        b.numeric(
+            "locked",
+            u64::from(self.lock_phase != SessionLockPhase::Unlocked),
         );
-        let _ = writeln!(
-            out,
-            "outstanding_pending_scene_callbacks={}",
-            self.core.pending_scene_callbacks()
+        b.numeric(
+            "lock_owner_present",
+            u64::from(self.lock_owner_connection.is_some()),
         );
-        let _ = writeln!(out, "outstanding_snapshots={}", self.snapshots.len());
-        let _ = writeln!(out, "live_snapshot_bytes={}", self.live_snapshot_bytes());
-        let _ = writeln!(out, "retiring_arena_slots={}", self.arena_retire.len());
-        let _ = writeln!(out, "arena_bytes={arena_bytes}");
-        let _ = writeln!(out, "arena_free_bytes={arena_free_bytes}");
-        let _ = writeln!(out, "arena_allocations={arena_allocations}");
-        let _ = writeln!(out, "arena_reuses={arena_reuses}");
-        let _ = writeln!(out, "reader_epoch_entries={reader_epoch_entries}");
-        let _ = writeln!(out, "accepted_connections={}", self.core.accepted_total);
-        let _ = writeln!(out, "active_connections={}", self.core.active.len());
-        let _ = writeln!(out, "commits={}", self.core.commits);
-        let _ = writeln!(out, "rejected_commits={}", self.rejected_commits);
-        let _ = writeln!(out, "stale_rejected={}", self.core.stale_rejected);
-        let _ = writeln!(out, "duplicates_ignored={}", self.core.duplicates_ignored);
-        let _ = writeln!(out, "lock_phase={}", self.lock_phase.label());
-        let _ = writeln!(
-            out,
-            "locked={}",
-            u8::from(self.lock_phase != SessionLockPhase::Unlocked)
+        b.numeric("lock_surfaces", self.lock_surface_records.len() as u64);
+        b.numeric("lock_outputs", self.lock_outputs.len() as u64);
+        b.numeric("lock_outputs_committed", lock_outputs_committed as u64);
+        b.numeric(
+            "lock_outputs_secure_verified",
+            lock_outputs_secure_verified as u64,
         );
-        let _ = writeln!(
-            out,
-            "lock_owner_present={}",
-            u8::from(self.lock_owner_connection.is_some())
+        b.numeric("lock_rejected_requests", self.lock_rejected_requests);
+        b.numeric("config_wm", u64::from(self.config.wm_enabled));
+        b.label("config_snapshot_transport", snapshot_transport);
+        b.numeric(
+            "config_snapshot_budget_bytes",
+            self.config.snapshot_budget_bytes,
         );
-        let _ = writeln!(out, "lock_surfaces={}", self.lock_surface_records.len());
-        let _ = writeln!(out, "lock_outputs={}", self.lock_outputs.len());
-        let _ = writeln!(out, "lock_outputs_secure={lock_outputs_secure}");
-        let _ = writeln!(
-            out,
-            "lock_rejected_requests={}",
-            self.lock_rejected_requests
+        b.numeric(
+            "config_input_source_enabled",
+            u64::from(self.config.input_source_enabled),
         );
-        let _ = writeln!(out, "config_wm={}", u8::from(self.config.wm_enabled));
-        let _ = writeln!(out, "config_snapshot_transport={snapshot_transport}");
-        let _ = writeln!(
-            out,
-            "config_snapshot_budget_bytes={}",
-            self.config.snapshot_budget_bytes
+        b.label(
+            "config_input_source_policy",
+            self.input_source_policy_label(),
         );
-        let _ = writeln!(
-            out,
-            "config_input_source_enabled={}",
-            u8::from(self.config.input_source_enabled)
+        b.numeric(
+            "config_input_source_trusted_sources",
+            self.config.trusted_input_sources.len() as u64,
         );
-        let _ = writeln!(
-            out,
-            "config_input_source_policy={}",
-            self.input_source_policy_label()
-        );
-        let _ = writeln!(
-            out,
-            "config_input_source_trusted_sources={}",
-            self.config.trusted_input_sources.len()
-        );
-        let _ = writeln!(
-            out,
-            "config_trusted_locker_policy={}",
+        b.label(
+            "config_trusted_locker_policy",
             if self.config.trusted_lockers.is_empty() {
                 "none"
             } else {
                 "configured"
-            }
+            },
         );
-        let _ = writeln!(
-            out,
-            "config_trusted_lockers={}",
-            self.config.trusted_lockers.len()
+        b.numeric(
+            "config_trusted_lockers",
+            self.config.trusted_lockers.len() as u64,
         );
-        let _ = writeln!(out, "config_theme_source={theme_source}");
-        let _ = writeln!(out, "journal_capacity={}", self.journal.capacity());
-        let _ = writeln!(out, "journal_total={}", self.journal.total_recorded());
-        let _ = writeln!(out, "journal_stored={}", self.journal.len());
-        let _ = writeln!(out, "journal_dropped={}", self.journal.dropped());
-        let _ = writeln!(
-            out,
-            "journal_last_seq={}",
-            self.journal.newest_stored_seq().unwrap_or(0)
+        b.label("config_theme_source", theme_source);
+        b.numeric("journal_capacity", self.journal.capacity() as u64);
+        b.numeric("journal_total", self.journal.total_recorded());
+        b.numeric("journal_stored", self.journal.len() as u64);
+        b.numeric("journal_dropped", self.journal.dropped());
+        b.numeric(
+            "journal_last_seq",
+            self.journal.newest_stored_seq().unwrap_or(0),
         );
+        let out = b.finish();
         debug_assert!(out.len() <= MAX_DIAGNOSE_BYTES);
         out
     }
@@ -576,6 +549,14 @@ impl SessionState {
             WorkerPhase::Degraded => "degraded",
         };
         out.push_str(&format!("phase={phase}\n"));
+        out.push_str(&format!(
+            "authority_session_id={}\n",
+            self.authority_session_id
+        ));
+        out.push_str(&format!(
+            "authority_state_generation={}\n",
+            self.state_generation
+        ));
         out.push_str(&format!(
             "presenter={}\n",
             if self.config.in_process_presenter {
@@ -927,11 +908,12 @@ impl SessionState {
         ));
         out.push_str(&format!("lock_outputs={}\n", self.lock_outputs.len()));
         out.push_str(&format!(
-            "lock_outputs_secure={}\n",
-            self.lock_outputs
-                .values()
-                .filter(|output| output.committed)
-                .count()
+            "lock_outputs_committed={}\n",
+            self.lock_outputs_committed()
+        ));
+        out.push_str(&format!(
+            "lock_outputs_secure_verified={}\n",
+            self.lock_outputs_secure_verified()
         ));
         out.push_str(&format!(
             "lock_content_layers={}\n",

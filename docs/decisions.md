@@ -4573,3 +4573,150 @@ integration or model is implemented.
   changes (re-run default tests + all 7 contract scenarios); the supervisor
   acquires authority state carryover or becomes a session manager (reject or
   require a new decision).
+
+## D61 — Split compatibility contracts: Laboratory profile vs Target compatibility profile and architecture ownership boundary
+
+- **Context:** reviewer finding: `docs/compatibility-profile.md` accurately
+  documented the laboratory implementation, but its single blended
+  included/excluded list conflated what is implemented today with the release
+  target and blanket-excluded visual effects/config compatibility from Pikes
+  instead of from the persistent core.
+- **Decision:** split into two explicit contracts in
+  `docs/compatibility-profile.md`: `pikes-omarchy-lab-profile/1` (Part A,
+  implemented/tested today at HEAD `e2afe4e` + this change; retains all Stage 1
+  facts, evidence mapping, explicit failures and limitations) and
+  `pikes-omarchy-target-profile/1` (Part B, release requirement for Omarchy
+  Quattro `v4.6.3` commit `470ba00c2fc246eaa5903863d9a81c48225687e1`; stock
+  Omarchy acceptance tests, supported Hyprland workflows, essential
+  keybindings/workspaces/tiling/focus, required window-rule/monitor subset,
+  Hyprland IPC/`hyprctl`/event translation only for supported workflows,
+  Omarchy shell/Quickshell integration, themes/dotfiles preserved, existing
+  user config via validated translation, validated Lua subset required by the
+  pinned release via external adapter, Xwayland where required, real Hyprland
+  fallback execution, production auth/seat/physical gates). Add an acceptance
+  matrix table (target workflow → required target behavior → current lab
+  status → evidence/court/gate) with honest OPEN statuses for every
+  unimplemented target row. State prominently in README, profile and
+  positioning: **drop-in compatibility is a target until achieved**.
+- **Architecture ownership boundary:** separate external **compatibility
+  adapter** process(es) own validated Hyprland config translation (including
+  only the validated Lua subset actually required by the pinned Omarchy
+  release, never unrestricted Lua in core), `hyprctl`/IPC/event-socket
+  translation, Quickshell/`omarchy-shell` integration, theme/dotfile
+  translation and explicit bounded errors, with no scene/epoch/security
+  ownership and never on input/presentation hot paths. **Pikes core/session
+  authority** remains razor-thin and Hyprland/QML/Lua-aware-free (typed scene
+  state, protocol semantics, security/lock truth, ownership, epochs, bounded
+  recovery). **Replaceable renderer/presenter** owns composition, presentation
+  and essential visual effects (animations, rounding, blur, opacity/shadows)
+  evaluated against genuine compatibility requirements and performance
+  budgets; visual effects are not persistent authority state and are **not
+  blanket-excluded from Pikes**. **Hyprland C++ plugin ABI remains permanently
+  excluded** (no plugin loading/binary or source ABI/C++ headers/static
+  hooks). Excluding a feature from core does not exclude it from Pikes.
+- **Alternatives rejected:** keeping one blended profile (rejected: conflates
+  lab status with release target and implies exclusions from Pikes instead of
+  from core); claiming target compatibility from the lab slice/minimal
+  Quickshell court (rejected: actual fixture shell/plugins/config/IPC/Xwayland/
+  real Hyprland are NOT RUN/OPEN); implementing a Hyprland config/Lua/IPC/
+  Quickshell adapter or visual effects now (rejected: scope is contract
+  separation; no pinned-release Lua-subset inventory or compatibility courts
+  yet); moving Hyprland/QML/Lua coupling into the core to simplify the adapter
+  (rejected: violates core ownership/failure-isolation invariant); claiming
+  plugin ABI support (rejected: permanent exclusion).
+- **Risk / honest limits:** documentation/contracts only; no target
+  compatibility row is claimed met; no config/Lua/IPC/Quickshell translation,
+  visual effects, Xwayland, real Hyprland execution, PAM/seat/logind, physical
+  GPU/input or actual Omarchy shell/plugins are implemented; upstream stock
+  acceptance tests remain unexecuted (Python/Node-dependent upstream harness;
+  Pikes lab remains Python-free); no model/LLM or Propose/Validate/Apply
+  transaction.
+- **Acceptance / reverse if:** fresh fmt/clippy/default tests/courts/footprint
+  confirm no regression (see `docs/evidence.md` D61/D62 record). Changing
+  Part A/Part B surfaces, exclusions or acceptance matrix rows requires a new
+  decision and updated courts/evidence; any target compatibility claim without
+  fresh courts/stock acceptance evidence must be rejected.
+
+## D62 — Diagnose refinements: authority session identity/state generation, separate committed vs verified-secure lock evidence, canonical typed schema and schema-driven lab exporter
+
+- **Context:** reviewer findings on D59 diagnose: (1) report current authority
+  state generation/session identity, not only scene generations/historical
+  journal records; (2) distinguish committed lock surfaces from verified
+  secure presentation (`lock_outputs_secure` counted committed outputs);
+  (3) keep one canonical typed schema shared by CLI and external adapters so
+  the POSIX exporter does not become an independently maintained production
+  protocol.
+- **Canonical schema:** add pure `src/core/diagnose.rs` as the single source
+  of truth (`DIAGNOSE_FIELDS`: 76 ordered descriptors with name, kind
+  `numeric|label`, required, exported; version 1; `MAX_DIAGNOSE_BYTES = 4096`
+  including 8 framing bytes, `render_schema()`). Authority `diagnose_text`
+  renders through `DiagnoseBuilder`, which validates exact field name/order/
+  kind/value charset and complete coverage, failing closed to a fixed bounded
+  fallback instead of panicking. Add standalone read-only `pikes diagnose
+  --schema` emitting the bounded machine-readable schema
+  (`schema_version`/`diagnose_version`/`max_diagnose_bytes`/`version_field`/
+  `field_count`/`field=name:kind:required:exported`). Rewrite
+  `lab/journal_export.sh` as an explicitly documented lab fixture requiring
+  `--schema PATH`; it derives allowlist/numeric/required/version/JSON
+  projection from the schema with no duplicated field list. `tests/diagnose.rs`
+  asserts runtime diagnose names/order/kinds equal the canonical schema and
+  derives adapter tests from schema metadata.
+- **Session identity:** add `authority_session_id` to authority state,
+  status and diagnose: stable per-session opaque 16-lowercase-hex FNV-1a digest
+  of private runtime path, authority PID and start time, computed once. Raw
+  path/PID/time are never emitted; documented as diagnostic correlation only,
+  never an authentication token/capability/credential.
+- **Authority state generation:** expose existing monotonic `state_generation`
+  as `authority_state_generation` in status and diagnose (journal uses the
+  same counter). Define precisely: starts at 0 for initial startup-configured
+  state (including theme/background); O(1) saturating bump on every accepted
+  authoritative transition at apply points — core reducer events (connections/
+  worker lifecycle/presentation acks/outstanding ownership), accepted WM/layer/
+  scene targets (now always bumped on accepted target even when only focus/
+  workspace/layer metadata changed), retained/hidden commits and unmanaged
+  removals, lock phases/owner/surface registration/ack/commit/destroy/locked/
+  loss/unlock/takeover/challenges and lock-scene generation changes, layer
+  registry insertion/removal and accepted state updates, input focus/routing/
+  held keys/buttons/modifiers/pointer change, presenter fallback via failure
+  event. Pending uncommitted client protocol staging is not separately
+  counted; no live theme mutation API (configured theme is baseline 0). Fix
+  missing bumps found during audit (`lock_surface_ack_configure`, lock surface
+  drop/`LockScene` changes, locked layer state updates, layer surface creation/
+  removal in locked path, WM accepted target without scene-generation change).
+- **Lock evidence split:** replace committed-only `lock_outputs_secure` with
+  explicit `lock_outputs_committed` (outputs with committed matching lock
+  surface) and `lock_outputs_secure_verified` (authoritative evidence of
+  secure presentation for current worker epoch/output). Define one shared
+  per-output predicate in `src/session/mod.rs`: lock phase Engaging or Locked,
+  worker phase Running, `lock_required_generation > 0`,
+  `scene_acked_generation >= lock_required_generation` (current epoch
+  acknowledged/presented lock scene), committed lock surface with live
+  protocol surface record. `maybe_confirm_lock` uses the same predicate so
+  `locked` protocol event/phase occurs only with verified evidence. Status and
+  diagnose report both counters; `locked=1` keeps meaning lock active/retained
+  (`lock_phase != unlocked`) while verified counter never overstates in
+  engaging/recovery/lost. Update all court/default tests from the old name.
+- **Alternatives rejected:** keeping `lock_outputs_secure` as committed count
+  (rejected: overstates verified security); separate per-viewer field lists/
+  hardcoded exporter allowlist (rejected: drift and implicit production
+  protocol); generating schema by a framework/derive macro or new crate
+  (rejected: no new deps, small static table sufficient); computing session id
+  from raw PID/path emitted directly (rejected: redaction); bumping state
+  generation only in scene path (rejected: misses WM focus/workspace, lock,
+  layer, input routing authoritative changes); per-frame/render-path work
+  (rejected: O(1) authority state counter only, off render hot path).
+- **Risk / honest limits:** read-only diagnostics + authority state counter/
+  lock-evidence refactor only; no model/LLM/Propose/Validate/Apply, no real
+  Omarchy shell/config/IPC/Quickshell/visual effects/Xwayland/Hyprland/PAM/
+  seat/logind/physical GPU/input claims. Exporter remains an offline lab
+  fixture, not a production protocol or system journal integration. Full 100k
+  and bench remain separate gates (no steady-state frame/composition/IPC/
+  recovery state-machine change; state bump is an O(1) authority counter and
+  diagnose/export are explicit off-path reads).
+- **Acceptance / reverse if:** fresh bounded-lab fmt/clippy/test/faults/courts/
+  bounded integrated smoke/footprint pass with 7 diagnose tests and updated
+  lock-evidence tests; evidence recorded in `docs/evidence.md`. Reverse if any
+  diagnose field/order/kind/bound changes, schema/exporter drift appears, raw
+  PID/path/credential enters diagnose/status, lock verified predicate diverges
+  from the `locked` gate or overstates recovery/lost, or an authoritative apply
+  point changes state without bumping `authority_state_generation`.

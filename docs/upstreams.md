@@ -533,8 +533,9 @@ confirmed-unlocked unrecoverable authority while locked/uncertain sessions
 return to trusted authentication. No Arcan code or runtime is used, and no
 compatibility with Arcan/Arcan's shmif or Hyprland is claimed. The current
 positioning statement, layer ownership and claim scope are recorded in
-`docs/positioning.md`; the version-pinned compatibility profile is
-`docs/compatibility-profile.md`.
+`docs/positioning.md`; the version-pinned Laboratory and Target compatibility
+contracts are in `docs/compatibility-profile.md` (drop-in compatibility is a
+target until achieved; D61).
 
 ## 4. Omarchy Quattro v4.6.3
 

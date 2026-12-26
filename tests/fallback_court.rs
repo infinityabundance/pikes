@@ -1676,7 +1676,8 @@ fn fallback_court_locked_fallback_and_unlock() {
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
                 && s.get("locked").is_some_and(|v| v == "1")
-                && s.get("lock_outputs_secure").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
                 && s.get("keyboard_focus") == s.get("lock_surface_keys")
         },
         T,
@@ -1731,7 +1732,7 @@ fn fallback_court_locked_fallback_and_unlock() {
     let epoch = epoch_fallback;
     assert_eq!(fallback["lock_phase"], "locked");
     assert_eq!(fallback["locked"], "1");
-    assert_eq!(fallback["lock_outputs_secure"], "1");
+    assert_eq!(fallback["lock_outputs_secure_verified"], "1");
     assert_eq!(fallback["keyboard_focus"], lock_keys);
     assert_eq!(fallback["pointer_focus"], lock_keys);
     assert_connection_retained(&fallback, "2", &lock_ids);
@@ -2015,7 +2016,8 @@ fn fallback_court_lock_engagement_failure_fail_closed() {
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
                 && s.get("locked").is_some_and(|v| v == "1")
-                && s.get("lock_outputs_secure").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
                 && s.get("keyboard_focus") == s.get("lock_surface_keys")
         },
         T,

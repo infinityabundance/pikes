@@ -2857,10 +2857,13 @@ full 100k campaign).
     at least at `lock_required_generation`
     (`scene_acked_generation >= lock_required_generation`); and (c) every
     relevant output slot 0..`LOCK_OUTPUT_COUNT` has a live lock surface whose
-    matching buffer was committed (`lock_outputs_secure == 1`). Thus a
-    `locked` event always follows a presented secure frame for every output;
-    before that the output shows only the opaque secure blank or committed
-    lock content, never ordinary scene pixels. A `get_lock_surface` for the
+    matching buffer was committed and whose secure presentation is verified
+    for the current epoch (`lock_outputs_committed == 1` and
+    `lock_outputs_secure_verified == 1`; D62 defines the shared per-output
+    evidence predicate in `src/session/mod.rs`). Thus a `locked` event always
+    follows a presented secure frame for every output; before that the output
+    shows only the opaque secure blank or committed lock content, never
+    ordinary scene pixels. A `get_lock_surface` for the
     already-used output/lock object after loss is rejected; a second
     `ext_session_lock_manager.lock` while Engaging/Locked/Lost immediately
     receives `finished` once, leaves the original lock untouched, and
@@ -4032,9 +4035,13 @@ no nested/physical session evidence.
   lifetime 5 s deadlines, 32 KiB response cap, 512-byte command line); no
   waits, sleeps or blocking IO are added to the authority.
 - **Closed schema (version 1, `diagnose_version=1`), all `key=value` ASCII
-  lines bounded by `MAX_DIAGNOSE_BYTES = 4096` including framing; fixed 73
-  fields:** identity/redaction (`diagnose_version`, `scope=session-authority`,
-  `redaction=closed-numeric-labels`, `component_authority=pikes-session`);
+  lines bounded by `MAX_DIAGNOSE_BYTES = 4096` including framing; fixed 76
+  fields from the single canonical typed table in `src/core/diagnose.rs`
+  (rendered through a validating builder; emitted machine-readably by
+  `pikes diagnose --schema`, D62):** identity/redaction (`diagnose_version`,
+  `scope=session-authority`, `redaction=closed-numeric-labels`,
+  `component_authority=pikes-session`, opaque per-session
+  `authority_session_id`, monotonic `authority_state_generation`);
   worker/presenter (`presentation_mode`, `worker_presenter`, `worker_phase`,
   `worker_epoch`, `worker_output_epoch`, `worker_retired`, `worker_retired_cap`,
   `worker_restarts`, `worker_consecutive_failures`, `worker_spawns`,
@@ -4052,7 +4059,8 @@ no nested/physical session evidence.
   connections/scene counters (`accepted_connections`, `active_connections`,
   `commits`, `rejected_commits`, `stale_rejected`, `duplicates_ignored`); lock
   (`lock_phase`, `locked`, `lock_owner_present`, `lock_surfaces`, `lock_outputs`,
-  `lock_outputs_secure`, `lock_rejected_requests`); configured identifiers
+  `lock_outputs_committed`, `lock_outputs_secure_verified`,
+  `lock_rejected_requests`); configured identifiers
   (`config_wm`, `config_snapshot_transport`, `config_snapshot_budget_bytes`,
   `config_input_source_enabled/policy/trusted_sources`,
   `config_trusted_locker_policy/lockers`, `config_theme_source`); bounded
@@ -4064,37 +4072,52 @@ no nested/physical session evidence.
   credentials, no environment, no runtime/output/file paths, no raw PIDs and
   no `last_worker_error` text. Worker identity is reported as a stable opaque
   epoch/component/presenter label plus bounded numeric counters, not a PID.
-  Locked sessions report `lock_phase`/`locked`/lock output evidence truthfully
-  without lock-surface or ordinary client content. Client metadata is treated
-  as untrusted; it is omitted entirely rather than conditionally logged.
-- **External journal export adapter (`lab/journal_export.sh`, POSIX sh +
-  awk):** reads bounded `diagnose` output from stdin or `--input PATH` and
-  writes one compact JSON line (`{"type":"pikes.diagnose",...}`; fixed
-  allowlisted subset of the schema, numeric fields unquoted, string labels
-  quoted) to stdout or atomically via a temporary file to `--output PATH`.
-  Options `--max-input-bytes` (default 8192) and `--max-output-bytes` (default
-  4096) bound input/output. Every line must be `ok`, `end`, or an allowlisted
-  `key=value` with `[A-Za-z0-9_.-]+` value; numeric fields must be unsigned
-  decimals; missing `ok`/`end` framing or required fields, unknown/duplicate/
-  malformed fields, invalid characters, unsupported version or oversize
-  input/output fail with nonzero exit and no record. Values are data only
-  (never evaluated by the shell); hostile values/unknown fields cannot create
-  files or inject shell commands. The adapter runs entirely outside the
-  authority/presentation path, is not a daemon, needs no systemd, and is
-  offline-tested only (a production Omarchy/system-journal integration could
-  pipe its stdout to a log shipper/`systemd-cat` wrapper; not implemented).
-- **Tests (default suite, `tests/diagnose.rs`):** closed schema and size bound;
-  determinism; redaction with hostile client title/app_id and synthetic input;
-  CLI `pikes diagnose` read-only behavior and unknown-arg rejection; locked
-  session truth without content; recovery/epoch/generation/counter agreement
-  with `status`; serving and client presentation progress under six stalled
-  partial-line control readers (near the 8-connection bound); export adapter
-  stdin/file modes, output bound, input bound, hostile-value and unknown-field
-  rejection without shell execution. `tests/authority_boundary.rs` additionally
-  asserts unconditional production dispatch for `diagnose` and absence of lab
-  hook literals; `./lab/run footprint` checks the production default release
-  binary serves `diagnose`, exports it through the adapter, and still contains
-  no hook strings.
+  `authority_session_id` is a 16-hex FNV-1a digest of private runtime path,
+  authority PID and start time (stable per session, diagnostic correlation
+  only, never an authentication token/credential). Locked sessions report
+  `lock_phase`/`locked` and separate committed vs verified-secure lock
+  evidence truthfully without lock-surface or ordinary client content. Client
+  metadata is treated as untrusted; it is omitted entirely rather than
+  conditionally logged.
+- **External journal export fixture (`lab/journal_export.sh`, POSIX sh +
+  awk; lab fixture, not a production protocol, D62):** reads bounded
+  `diagnose` output from stdin or `--input PATH` and writes one compact JSON
+  line (`{"type":"pikes.diagnose",...}`; fixed allowlisted subset derived
+  from the canonical schema, numeric fields unquoted, string labels quoted) to
+  stdout or atomically via a temporary file to `--output PATH`. It requires
+  `--schema PATH` (the output of `pikes diagnose --schema`); its allowlist,
+  numeric set, required set, version check and JSON projection all derive
+  from that schema — there is no independent hardcoded field list. Options
+  `--max-input-bytes` (default 8192) and `--max-output-bytes` (default 4096)
+  bound input/output. Every input line must be `ok`, `end`, or an allowlisted
+  schema field with `[A-Za-z0-9_.-]+` value; numeric fields must be unsigned
+  decimals; malformed/oversized schema, missing `ok`/`end` framing or required
+  fields, unknown/duplicate/malformed fields, invalid characters, unsupported
+  version or oversize input/output fail with nonzero exit and no record.
+  Values are data only (never evaluated by the shell); hostile values/unknown
+  fields cannot create files or inject shell commands. The adapter runs
+  entirely outside the authority/presentation path, is not a daemon, needs no
+  systemd, and is offline-tested only (a production Omarchy/system-journal
+  integration could pipe its stdout to a log shipper/`systemd-cat` wrapper; not
+  implemented).
+- **Tests (default suite, `tests/diagnose.rs`):** canonical machine-readable
+  schema/bounds/version/standalone `--schema` rejection; runtime field
+  names/order/kinds exact alignment with the canonical schema; determinism;
+  redaction with hostile client title/app_id and synthetic input; session
+  identity and authority state-generation agreement/progression; CLI `pikes
+  diagnose` read-only behavior and unknown-arg rejection; locked session truth
+  without content; distinct committed-vs-verified-secure lock evidence in
+  engaging/locked/recovery/lost states and the `locked` event gate;
+  recovery/epoch/generation/counter agreement with `status`; serving and
+  client presentation progress under six stalled partial-line control readers
+  (near the 8-connection bound); export fixture schema-required,
+  stdin/file modes, output bound, input bound, schema-derived missing/
+  non-numeric/malformed-schema rejection, hostile-value and unknown-field
+  rejection without shell execution. `tests/authority_boundary.rs`
+  additionally asserts unconditional production dispatch for `diagnose` and
+  absence of lab hook literals; `./lab/run footprint` checks the production
+  default release binary serves `diagnose`, emits `--schema`, exports it
+  through the fixture, and still contains no hook strings.
 - **Honest non-claims:** no model/LLM or inference; no Propose/Validate/Apply
   transaction; no real system journal integration; no actual Omarchy shell,
   Xwayland, real Hyprland execution, production PAM/seat/logind, GPU/physical
@@ -4107,3 +4130,112 @@ no nested/physical session evidence.
   output (must move outside authority/core and re-prove nonblocking/redaction);
   or Propose/Validate/Apply transactions are introduced (must record a new
   decision and focused missing/stalled/malformed-evidence courts).
+
+## 33. Compatibility contracts (laboratory vs target) and diagnose refinements (D61/D62)
+
+- **Two compatibility contracts (D61):** `docs/compatibility-profile.md` now
+  separates `pikes-omarchy-lab-profile/1` (Part A: what this checkout actually
+  implements/tests/excludes today, retaining the Stage 1 `profile/1` facts and
+  evidence mapping) from `pikes-omarchy-target-profile/1` (Part B: release
+  requirement for Omarchy Quattro `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`, stock Omarchy acceptance tests,
+  supported Hyprland workflows, required window-rule/monitor subset, Hyprland
+  IPC/`hyprctl`/event translation only for supported workflows, Quickshell/
+  Omarchy shell integration, themes/dotfiles preservation, existing user
+  config via validated translation, and visual effects against compatibility+
+  performance budgets). The target acceptance matrix is explicitly **OPEN /
+  NOT MET**; **drop-in compatibility is a target until achieved** (also
+  prominent in README and profile).
+- **Architecture ownership boundary (D61):** external compatibility adapter
+  (separate process, off hot path) owns Hyprland config translation including
+  only the validated Lua subset actually required by the pinned Omarchy
+  release (never unrestricted Lua in core), `hyprctl`/IPC/event sockets and
+  Quickshell/`omarchy-shell` integration, themes/dotfiles translation and
+  explicit bounded errors for unsupported operations, without scene/epoch/
+  security ownership. Pikes core/session authority stays Hyprland/QML/Lua-aware-
+  free (typed scene state, protocol semantics, security, ownership, recovery).
+  Replaceable renderer/presenter owns composition, presentation and essential
+  visual effects (animations/rounding/blur evaluated against compatibility and
+  performance budgets; not persistent authority state, not blanket-excluded
+  from Pikes). **Hyprland C++ plugin ABI remains permanently excluded** from
+  both profiles. Excluding a feature from core does not exclude it from Pikes.
+- **Canonical diagnose schema (D62):** the single source of truth is
+  `src/core/diagnose.rs` (`DIAGNOSE_FIELDS`, version 1, 76 ordered field
+  descriptors: name, kind `numeric|label`, `required`, `exported`; bounds
+  `MAX_DIAGNOSE_BYTES = 4096` including 8-byte framing). The authority
+  formatter renders through `DiagnoseBuilder`, which validates exact field
+  order/name/kind/value charset and complete coverage (internal mismatch fails
+  closed to a fixed bounded fallback rather than panicking). `pikes diagnose
+  --schema` emits the bounded machine-readable schema
+  (`ok`/`schema_version`/`diagnose_version`/`max_diagnose_bytes`/
+  `version_field`/`field_count`/`field=name:kind:required:exported`/`end`);
+  it is standalone and rejects combination with runtime arguments. The lab
+  `lab/journal_export.sh` fixture requires `--schema PATH` and derives its
+  allowlist/numeric/required/version/JSON projection from it; it has no
+  independent field list and is documented as an offline lab fixture, not a
+  production protocol. `tests/diagnose.rs` asserts runtime record names/order/
+  kinds equal the canonical schema exactly and schema-derived adapter
+  behavior.
+- **Authority session identity (D62):** `authority_session_id` is a stable
+  per-session opaque 16-lowercase-hex digest (FNV-1a over private runtime path,
+  authority PID and start time), computed once at authority construction and
+  reported identically by `status` and `diagnose`. Raw path/PID/time are never
+  emitted; the id is a diagnostic correlation label only and is **not** an
+  authentication token, capability or credential.
+- **Authority state generation (D62):** `authority_state_generation` is a
+  single monotonic saturating counter exposed in `status` and `diagnose`
+  (journal `state_generation` uses the same counter). It starts at `0` for the
+  initial authority state after startup configuration (including configured
+  theme/background) and increments on each accepted authoritative transition
+  at the apply points: core reducer events (connections, worker lifecycle/
+  presentation acknowledgements, outstanding ownership/retirement), accepted
+  WM/layer/scene targets (including WM focus/workspace or layer-metadata-only
+  accepted transactions where derived `scene_generation` may not change),
+  retained/hidden commits and unmanaged removals, lock protocol/state
+  transitions (request/engage, lock surface registration/ack/commit/destroy,
+  `locked` confirmation, loss, unlock, takeover/challenge/authorization, lock
+  scene generation changes), layer registry insertion/removal and accepted
+  state updates, input focus/routing/held key/button/modifier/pointer changes,
+  and presenter fallback transitions through the worker-failure event. Client
+  side pending protocol staging that has not been applied/committed is not
+  separately counted; there is no live theme-mutation API (initial theme is
+  part of generation 0). The bump is one O(1) integer increment off the
+  frame-rendering path; it is not a performance claim and bench is NOT RUN.
+- **Lock evidence split (D62):** `lock_outputs_committed` counts outputs with
+  a committed matching lock surface (protocol evidence only).
+  `lock_outputs_secure_verified` counts outputs where authoritative evidence
+  confirms secure presentation for the current worker epoch: lock phase is
+  `Engaging` or `Locked`, worker phase is `Running`, a lock scene at or beyond
+  `lock_required_generation` (> 0) has been acknowledged/presented by the
+  current epoch (`scene_acked_generation >= lock_required_generation`), and the
+  output has a committed lock surface with a live protocol lock-surface
+  record. The same per-output predicate is used by `maybe_confirm_lock`, so
+  the `locked` event/phase is sent only when every output is verified. Truthful
+  cases tested: engaging with committed surface but no presentation ack
+  (committed 1, verified 0, no `locked` event); locked (both 1, matching the
+  `locked` gate); worker recovery while restoring (phase locked, committed 1,
+  verified 0 until replacement epoch presents restored lock scene); lost after
+  client disconnect (fail-closed `locked=1`/phase lost, committed 0, verified
+  0). The old ambiguous committed-only `lock_outputs_secure` status/diagnose
+  name is removed. `locked=1` in status/diagnose continues to mean the lock is
+  active/retained (`lock_phase != unlocked`), while `lock_phase=locked` and the
+  `locked` protocol event require verified evidence.
+- **Tests and honest non-claims:** `tests/diagnose.rs` grows to 7 default
+  tests (canonical `--schema`, schema/redaction/determinism/session-id/
+  state-generation, locked truth, committed-vs-verified including engaging/
+  recovery/lost, recovery counters, stalled-ctl responsiveness, schema-driven
+  adapter bounds/injection); `src/core/diagnose.rs` adds pure unit tests. No
+  new crate/dependency, no model/LLM, no Propose/Validate/Apply transaction,
+  no actual Omarchy shell/fixture plugin, Hyprland config/Lua translation,
+  `hyprctl`/IPC/event emulation, Xwayland, visual effects, PAM/seat/logind/
+  physical input, GPU/DRM/physical scanout or real Hyprland execution is
+  implemented or claimed; full 100k and bench are separate gates.
+- **Reverse if:** compatibility target/lab surfaces or exclusions change
+  (requires new decision/courts and acceptance-matrix update); diagnose schema
+  version/fields/order/bounds change (update canonical table, `--schema`,
+  adapter fixture, tests, §32/§33, decisions/evidence); any raw PID/path/
+  credential or non-schema field is admitted; `lock_outputs_secure_verified`
+  diverges from the `locked` event gate or overstates in recovery/lost; the
+  exporter gains an independent field list, persistence or production protocol
+  status; or authority state generation stops covering an authoritative apply
+  point.

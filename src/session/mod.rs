@@ -126,7 +126,7 @@ const MAX_WM_STATUS_BYTES: usize = 4096;
 /// Upper bound for the native Omarchy adapter state response.
 const MAX_OMARCHY_STATE_BYTES: usize = 16 * 1024;
 /// Upper bound for the redacted structured diagnostic record (`diagnose`).
-pub const MAX_DIAGNOSE_BYTES: usize = 4096;
+pub use crate::core::diagnose::MAX_DIAGNOSE_BYTES;
 /// Bounded xdg_toplevel title/app_id labels retained by the authority for
 /// display to the native adapter (control characters stripped).
 pub(crate) const MAX_TITLE_BYTES: usize = 128;
@@ -1011,6 +1011,8 @@ pub struct SessionState {
     input_source_disconnects: u64,
     journal: Journal,
     state_generation: u64,
+    /// Stable opaque per-session diagnostic identity (never an auth token).
+    authority_session_id: String,
     quitting: bool,
     rejected_commits: u64,
     last_worker_error: String,
@@ -1069,6 +1071,41 @@ impl SessionState {
 
     fn bump_state_generation(&mut self) {
         self.state_generation = self.state_generation.saturating_add(1);
+    }
+
+    /// Outputs with a committed matching lock surface (protocol evidence only;
+    /// this does not assert that a secure lock frame has been presented).
+    pub(super) fn lock_outputs_committed(&self) -> usize {
+        self.lock_outputs
+            .values()
+            .filter(|output| output.committed)
+            .count()
+    }
+
+    /// Authoritative secure-presentation evidence for one output: the lock is
+    /// active (Engaging/Locked), the current worker epoch is Running, a lock
+    /// scene at or beyond `lock_required_generation` has been acknowledged/
+    /// presented by that epoch, and this output has a committed lock surface
+    /// with a live protocol surface record. This is the exact per-output
+    /// predicate of the `locked` event gate.
+    fn lock_output_secure_verified(&self, output: &LockOutputRecord) -> bool {
+        matches!(
+            self.lock_phase,
+            SessionLockPhase::Engaging | SessionLockPhase::Locked
+        ) && output.committed
+            && self.core.phase == WorkerPhase::Running
+            && self.lock_required_generation > 0
+            && self.core.scene_acked_generation >= self.lock_required_generation
+            && self.lock_surface_records.contains_key(&output.surface_id)
+    }
+
+    /// Outputs whose secure lock presentation is verified by authoritative
+    /// evidence for the current worker epoch (never the committed-only count).
+    pub(super) fn lock_outputs_secure_verified(&self) -> usize {
+        self.lock_outputs
+            .values()
+            .filter(|output| self.lock_output_secure_verified(output))
+            .count()
     }
 
     #[cfg(feature = "lab-hooks")]
@@ -1359,10 +1396,13 @@ impl SessionState {
                         }
                     }
                 }
+                // Every accepted WM/layer/scene target is an authoritative
+                // state transition, even when only WM focus/workspace or layer
+                // metadata changed without a derived scene-generation change.
+                self.bump_state_generation();
                 if self.core.scene_generation != before_generation
                     || self.core.scene_coalesced > before_coalesced
                 {
-                    self.bump_state_generation();
                     self.wm_note_scene_journal(
                         WmSceneOutcome::Accepted,
                         before_generation,
@@ -3764,7 +3804,11 @@ impl SessionState {
         let Some(record) = self.lock_surface_records.get_mut(surface_id) else {
             return Ok(());
         };
-        record.handshake.ack_configure(serial)
+        let result = record.handshake.ack_configure(serial);
+        if result.is_ok() {
+            self.bump_state_generation();
+        }
+        result
     }
 
     pub(super) fn lock_surface_protocol_error(
@@ -4019,10 +4063,7 @@ impl SessionState {
             let Some(output) = self.lock_outputs.get(&slot) else {
                 return;
             };
-            if !output.committed {
-                return;
-            }
-            if !self.lock_surface_records.contains_key(&output.surface_id) {
+            if !self.lock_output_secure_verified(output) {
                 return;
             }
         }
@@ -4144,6 +4185,7 @@ impl SessionState {
             }) {
                 Ok(effects) => {
                     self.lock_required_generation = self.core.scene_generation;
+                    self.bump_state_generation();
                     self.apply_effects(effects, 0);
                 }
                 Err(err) => self.set_last_error(format!("lock scene removal rejected: {err:?}")),
@@ -4185,6 +4227,7 @@ impl SessionState {
             }) {
                 Ok(effects) => {
                     self.lock_required_generation = self.core.scene_generation;
+                    self.bump_state_generation();
                     self.apply_effects(effects, 0);
                 }
                 Err(err) => self.set_last_error(format!("lock scene removal rejected: {err:?}")),
@@ -4379,10 +4422,10 @@ impl SessionState {
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             self.layer_stack.set_state(key, state);
             self.layer_stack.set_mapped(key, mapped);
+            self.bump_state_generation();
             if removal {
                 if self.core.scene.contains_key(&key) {
                     if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
-                        self.bump_state_generation();
                         self.apply_effects(effects, 0);
                     }
                 }
@@ -4534,10 +4577,11 @@ impl SessionState {
 
     fn drop_layer_key(&mut self, key: SurfaceKey) {
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
-            self.layer_stack.remove(key);
+            if self.layer_stack.remove(key).is_some() {
+                self.bump_state_generation();
+            }
             if self.core.scene.contains_key(&key) {
                 if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
-                    self.bump_state_generation();
                     self.apply_effects(effects, 0);
                 }
             }
@@ -5731,6 +5775,30 @@ fn load_theme_colors(path: &Path) -> Option<ThemeColors> {
     parse_omarchy_colors(text)
 }
 
+/// Stable opaque per-session diagnostic identity. Deterministically derived
+/// from the private runtime path, authority PID and start time via one-way
+/// FNV-1a hashing; only the 16-hex digest is exposed. It is a correlation
+/// label for diagnose/status, never an authentication token or credential.
+fn new_authority_session_id(runtime_dir: &Path) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(runtime_dir.as_os_str().as_encoded_bytes());
+    mix(&std::process::id().to_le_bytes());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    mix(&nanos.to_le_bytes());
+    format!("{hash:016x}")
+}
+
 fn new_presenter_policy(config: &SessionConfig) -> PresenterFallback {
     #[cfg(feature = "lab-hooks")]
     if let Some((max_failures, window_ms)) = config.test_presenter_failure_budget {
@@ -5994,6 +6062,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         input_source_disconnects: 0,
         journal: Journal::new(),
         state_generation: 0,
+        authority_session_id: new_authority_session_id(&config.runtime_dir),
         quitting: false,
         rejected_commits: 0,
         last_worker_error: String::new(),
@@ -6452,6 +6521,7 @@ mod tests {
             input_source_disconnects: 0,
             journal: Journal::new(),
             state_generation: 0,
+            authority_session_id: new_authority_session_id(&runtime_dir),
             quitting: false,
             rejected_commits: 0,
             last_worker_error: String::new(),

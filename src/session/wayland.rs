@@ -1523,6 +1523,7 @@ impl Dispatch<ZwlrLayerShellV1, LayerShellData, SessionState> for SessionState {
                         mapped: false,
                     },
                 );
+                state.bump_state_generation();
             }
             zwlr_layer_shell_v1::Request::Destroy => {}
             _ => {}

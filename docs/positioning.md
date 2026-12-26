@@ -7,10 +7,12 @@
 
 This is the target direction and engineering positioning for Pikes, not a
 claim that Hyprland drop-in compatibility or real Hyprland fallback execution
-is complete today. The current checkout implements the bounded subset recorded
-in `docs/contracts.md`, `docs/compatibility-profile.md` and
-`docs/evidence.md`; unsupported operations fail explicitly and open gates are
-listed there.
+is complete today. **Drop-in compatibility is a target until achieved.** The
+current checkout implements the bounded laboratory subset recorded in
+`docs/contracts.md`, the Laboratory part of `docs/compatibility-profile.md`
+and `docs/evidence.md`; the Target compatibility contract there is the release
+requirement and remains open. Unsupported operations fail explicitly and open
+gates are listed there.
 
 Pikes is being developed for **Omarchy Quattro as its first flagship
 integration**. Existing applications connect over Wayland. Pikes is an
@@ -42,10 +44,10 @@ reconnection-free clients as a general concept, or full Hyprland compatibility.
 
 | Layer | Responsibility | Current status / location |
 |---|---|---|
-| **Pikes core + session authority** | Deterministic, renderer-neutral reducer and authority-owned protocol objects, committed scene, input focus, lock state, epochs, bounded resources and recovery | Implemented bounded subset: `src/core/` (pure, `#![deny(unsafe_code)]`), `src/session/`, `src/arena.rs`, `src/ipc.rs`, `src/output.rs`; headless software output only |
-| **Presenters / workers** | Replaceable processes that import authorized resources and compose/scan out frames, reporting completion evidence for their epoch | Implemented: software worker (`src/backend/software.rs`, `worker.rs`); bounded llvmpipe software-GL accelerated worker/fallback (`accelerated-gl`, `src/backend/gles_worker.rs`, D51); guest DRM/seat courts are synthetic guest evidence, not production/physical |
-| **Omarchy adapter** | Production-neutral translation between a bounded Pikes state/command surface and a shell-facing closed JSON protocol | Implemented minimal closed adapter (`src/omarchy.rs`, `pikes omarchy-adapter`) and Pikes-authored minimal Quickshell 0.3.2 slice (`lab/omarchy-slice/shell.qml`); **not** Hyprland IPC emulation or the fixture Omarchy shell |
-| **Hyprland fallback / session supervisor** | Separate emergency session-supervisor contract with fresh-session fallback/rollback and fail-closed locked/uncertain auth-required policy, preserving the existing Hyprland login option | Contract-only implemented (`src/core/session_supervisor.rs`, `src/supervisor.rs`, `./lab/run session-fallback-court` 7/7); **real Hyprland NOT RUN** (D56/§30), gate OPEN |
+| **Pikes core + session authority** (razor-thin) | Deterministic, renderer-neutral typed scene state, protocol semantics, security/lock truth, ownership, epochs, bounded resources and recovery. **Hyprland/QML/Lua-aware-free:** no Hyprland config parser, QML/Quickshell engine, Lua runtime, `hyprctl` emulation or visual-effect logic in the persistent authority | Implemented bounded subset: `src/core/` (pure, `#![deny(unsafe_code)]`), `src/session/`, `src/arena.rs`, `src/ipc.rs`, `src/output.rs`; headless software output only |
+| **Replaceable renderer / presenters / workers** | Replaceable processes that import authorized resources, compose or scan out frames, own composition/presentation and **essential visual effects** (animations, rounding, blur, opacity/shadows where required by compatibility and within performance budgets; not blanket-excluded from Pikes, never persistent authority state), reporting completion evidence for their epoch | Implemented: software worker (`src/backend/software.rs`, `worker.rs`); bounded llvmpipe software-GL accelerated worker/fallback (`accelerated-gl`, `src/backend/gles_worker.rs`, D51); visual effects are **NOT IMPLEMENTED**; guest DRM/seat courts are synthetic guest evidence, not production/physical |
+| **Compatibility adapter (external; target boundary)** | Separate-process validated translation for Hyprland configuration (including only the validated Lua subset actually required by pinned Omarchy, never unrestricted Lua in core), `hyprctl`/IPC/event sockets for supported workflows, Quickshell/`omarchy-shell` integration, themes/dotfiles translation and explicit bounded errors for unsupported operations. Owns no scene/epoch/security state and never blocks input/presentation | Only the minimal Pikes-native closed adapter (`src/omarchy.rs`, `pikes omarchy-adapter`) and Pikes-authored minimal Quickshell 0.3.2 slice (`lab/omarchy-slice/shell.qml`) exist today; **no Hyprland config/Lua translation, `hyprctl`/IPC/event socket emulation, `omarchy-shell` IPC or fixture Omarchy shell** — target gates OPEN |
+| **Hyprland fallback / session supervisor** | Separate emergency session-supervisor contract with fresh-session fallback/rollback and fail-closed locked/uncertain auth-required policy, preserving the existing Hyprland login option | Contract-only implemented (`src/core/session_supervisor.rs`, `src/supervisor.rs`, `./lab/run session-fallback-court` 7/7); **real Hyprland NOT RUN** (D60/§30), gate OPEN |
 | **Optional future diagnostic LLM/model** | Read bounded, redacted incident metadata and return bounded typed proposals; authority owns validation/application; optional and not permanently running | **Not implemented**; only read-only Observe/Diagnose observability exists today (`docs/control-plane.md`); no model code or dependencies in core |
 
 ## Principles
@@ -75,11 +77,10 @@ reconnection-free clients as a general concept, or full Hyprland compatibility.
 
 ## Honest non-claims
 
-- No actual Omarchy shell/plugin integration or real Hyprland execution yet.
+- No actual Omarchy shell/plugin integration, Hyprland config/Lua-subset/`hyprctl`/IPC/event-socket translation, Quickshell/fixture shell support, visual effects or real Hyprland execution yet; **drop-in compatibility is a target until achieved**.
+- Hyprland C++ plugin ABI is permanently excluded; unrestricted Lua stays out of the core (validated required Lua subset belongs to the external adapter when implemented).
 - No Xwayland, portals, production PAM/login/seat/logind/VT, physical
   input/GPU/DRM/KMS/scanout, multi-output/hotplug or clipboard/IME transfer.
-- No model/LLM runtime, Propose/Validate/Apply transaction framework or
-  external model provider; no `docs/control-plane.md` transaction capability
-  implemented yet beyond read-only Observe/Diagnose.
+- No model/LLM runtime or inference, Propose/Validate/Apply transaction framework or external provider integration; no `docs/control-plane.md` transaction capability implemented yet beyond read-only Observe/Diagnose.
 - No claim of inventing compositor crash recovery (Arcan 2017 prior art).
 - No safety-critical or production-readiness certification.

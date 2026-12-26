@@ -7621,7 +7621,7 @@ fn run_integrated_lock_cycles(range: Range<u64>, deadline: &Deadline, court: &mu
         let engaging = fast_wait_status(&sess, "lock engaging", T, |s| {
             field(s, "lock_phase") == "engaging"
                 && field(s, "locked") == "1"
-                && field_u64(s, "lock_outputs_secure") == 0
+                && field_u64(s, "lock_outputs_secure_verified") == 0
         });
         let _ = engaging;
         int_wait_output_pixels(
@@ -7638,7 +7638,7 @@ fn run_integrated_lock_cycles(range: Range<u64>, deadline: &Deadline, court: &mu
         let locked = fast_wait_status(&sess, "lock locked", T, |s| {
             field(s, "lock_phase") == "locked"
                 && field(s, "locked") == "1"
-                && field_u64(s, "lock_outputs_secure") == 1
+                && field_u64(s, "lock_outputs_secure_verified") == 1
                 && field_u64(s, "lock_content_layers") == 1
         });
         assert_eq!(field_u64(&locked, "lock_surfaces"), 1);
@@ -7707,7 +7707,7 @@ fn run_integrated_lock_cycles(range: Range<u64>, deadline: &Deadline, court: &mu
                 let st = wait_running_epoch(&sess, next, "lock idle kill recovery");
                 assert_eq!(field(&st, "lock_phase"), "locked");
                 assert_eq!(field(&st, "locked"), "1");
-                assert_eq!(field_u64(&st, "lock_outputs_secure"), 1);
+                assert_eq!(field_u64(&st, "lock_outputs_secure_verified"), 1);
                 assert!(field(&st, "active_connection_ids").contains(&ordinary_id));
                 let pid = field_u64(&st, "worker_pid") as u32;
                 assert_ne!(pid, current_pid, "lock idle replacement pid");
@@ -7846,7 +7846,7 @@ fn run_integrated_lock_cycles(range: Range<u64>, deadline: &Deadline, court: &mu
             field(s, "lock_phase") == "unlocked"
                 && field_u64(s, "lock_surfaces") == 0
                 && field_u64(s, "lock_content_layers") == 0
-                && field_u64(s, "lock_outputs_secure") == 0
+                && field_u64(s, "lock_outputs_secure_verified") == 0
         });
         assert!(field(&unlocked, "active_connection_ids").contains(&ordinary_id));
         drop(lock);

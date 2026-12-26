@@ -793,8 +793,13 @@ cmd_footprint() {
                 DIAG_OK=yes
             fi
             DIAG_BYTES=$(wc -c < /tmp/prod-diag.out | tr -d " ")
+            "$BIN" diagnose --schema > /tmp/prod-schema.out 2>&1 || true
+            SCHEMA_OK=no
+            if grep -q "^ok" /tmp/prod-schema.out && grep -q "^schema_version=1$" /tmp/prod-schema.out && grep -q "^field_count=76$" /tmp/prod-schema.out; then
+                SCHEMA_OK=yes
+            fi
             EXPORT_OK=no
-            if [ "$DIAG_OK" = yes ] && sh /pikes/lab/journal_export.sh --input /tmp/prod-diag.out --output /tmp/prod-diag.json; then
+            if [ "$DIAG_OK" = yes ] && [ "$SCHEMA_OK" = yes ] && sh /pikes/lab/journal_export.sh --schema /tmp/prod-schema.out --input /tmp/prod-diag.out --output /tmp/prod-diag.json; then
                 if grep -q "\"type\":\"pikes.diagnose\"" /tmp/prod-diag.json && [ "$(wc -c < /tmp/prod-diag.json)" -le 4096 ]; then
                     EXPORT_OK=yes
                 fi
@@ -820,6 +825,7 @@ cmd_footprint() {
                 printf "prod_ctl_hook_response=%s\n" "$CTL_RESPONSE"
                 printf "prod_diagnose=%s\n" "$DIAG_OK"
                 printf "prod_diagnose_bytes=%s\n" "$DIAG_BYTES"
+                printf "prod_diagnose_schema=%s\n" "$SCHEMA_OK"
                 printf "prod_diagnose_export=%s\n" "$EXPORT_OK"
                 printf "authority_baseline_rss_kib=%s\n" "$RSS_KIB"
             } > "$OUT/footprint.txt"

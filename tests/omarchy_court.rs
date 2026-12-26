@@ -1472,7 +1472,8 @@ fn real_quickshell_omarchy_slice_desktop_recovery_and_lock() {
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
                 && s.get("locked").is_some_and(|v| v == "1")
-                && s.get("lock_outputs_secure").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
                 && s.get("keyboard_focus") == s.get("lock_surface_keys")
         },
         T,

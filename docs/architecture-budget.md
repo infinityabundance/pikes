@@ -16,24 +16,24 @@ GPU integration.
 | Idle wakeups | Timer wakeups only for real deadlines (pending spawn, stall, quarantine reap, control idle/lifetime, input pending handshake); presenter policy work occurs only on failure and verified-restoration transitions, never per frame | `next_timeout` computes earliest deadline; `monotonic_ms()` sampled on transitions/status only; `on_worker_failed`/`on_worker_running` transition calls |
 | Production hook compile-out | Synthetic input/fault-injection commands and test-only flags are not compiled into default/production builds; no hook strings in the production binary | `Cargo.toml` `default = []`, non-default `lab-hooks`; `tests/authority_boundary.rs::lab_hooks_are_feature_gated_and_absent_from_production_dispatch`; `./lab/run footprint` checks `grep -aqF` against the default release binary |
 | Protocol adapters and fixtures compartmentalized | Authority orchestration stays in `src/session/mod.rs`; control protocol/status/input-source/lock-auth/trust/hooks/snapshot/in-process composition are focused modules; shell adapter is separate `pikes omarchy-adapter`; replaceable workers/fixtures stay under `src/backend` behind non-default features | `authority_modularization_budget_is_bounded` requires `src/session/mod.rs <= 7000` lines and focused modules present |
-| Session authority module size | `src/session/mod.rs` target budget ≤ 7000 lines (regression guard) | `tests/authority_boundary.rs::authority_modularization_budget_is_bounded` (current 6740 lines; was 9065) |
+| Session authority module size | `src/session/mod.rs` target budget ≤ 7000 lines (regression guard) | `tests/authority_boundary.rs::authority_modularization_budget_is_bounded` (current 6825 lines; was 9065) |
 | Session-supervisor policy purity and process separation | Pure decision state in `src/core/session_supervisor.rs` (`#![deny(unsafe_code)]`, no clocks/IO/process handles/Vec, fixed 64-entry receipt ring, no failure ring/freshness/rollback); separate `src/supervisor.rs` process with no authority protocol linkage (`crate::session`, `wayland_server`, `smithay`, `sh -c`, `unsafe`) | `tests/authority_boundary.rs::session_supervisor_policy_is_pure_and_process_separate`; 10 default pure unit tests |
 | Fallback isolation, reauth latch, retirement proof and environment | Authority gets fresh 0700 runtime+home and cleared env; production fallback preserves user env/config/home/themes with fresh session runtime and stripped stale compositor vars (`WAYLAND_DISPLAY` never inherited); one startup fallback only with explicit fresh-auth proof before any session begun and proven process-group retirement (children reaped, bounded `/proc` pgrp check); after session start termination fails closed `reauthentication_required`; missed probes preserve session | `tests/session_supervisor.rs` 6 default process regressions; `tests/session_fallback_court.rs` 7/7 contract scenarios (env/fd/runtime, between-poll lock death, missed probe, stubborn grandchild retirement, fallback failure bounded, authorized hung termination); `lab/session-supervisor-fixture.sh` is contract-only |
-| Read-only diagnostic control plane bounds | `diagnose` payload ≤ `MAX_DIAGNOSE_BYTES = 4096` (73 fixed closed fields, ASCII numeric/closed labels only), deterministic/redacted (no titles/app_id/content/input/pixels/clipboard/credentials/env/paths/PIDs/error text), existing nonblocking 32 KiB control path; client caps 64 KiB general/8 KiB diagnose; external `lab/journal_export.sh` is POSIX sh+awk outside authority, default input ≤8192/output ≤4096 bytes, rejects unknown/malformed/oversized/hostile values, never a daemon/systemd dependency | `tests/diagnose.rs` (5 default tests: schema/bounds/determinism/redaction, locked truth, recovery counters, stalled-control responsiveness, adapter offline bounds/injection); `tests/authority_boundary.rs` unconditional production-dispatch assertions; `./lab/run footprint` production `diagnose`/export checks |
+| Read-only diagnostic control plane bounds | `diagnose` payload ≤ `MAX_DIAGNOSE_BYTES = 4096` (76 ordered closed fields from single canonical `src/core/diagnose.rs` schema rendered through a validating builder; ASCII numeric/closed labels only; includes opaque `authority_session_id`, monotonic `authority_state_generation`, separate `lock_outputs_committed` vs `lock_outputs_secure_verified`), deterministic/redacted (no titles/app_id/content/input/pixels/clipboard/credentials/env/paths/PIDs/error text), existing nonblocking 32 KiB control path; client caps 64 KiB general/8 KiB diagnose; `pikes diagnose --schema` bounded machine-readable canonical schema; external `lab/journal_export.sh` is POSIX sh+awk **lab fixture** (not production protocol) requiring `--schema PATH` with no duplicated field list, default input ≤8192/output ≤4096 bytes, rejects schema/unknown/malformed/oversized/hostile values, never a daemon/systemd dependency | `tests/diagnose.rs` (7 default tests: canonical schema/bounds, schema alignment/session-id/state-generation/redaction/determinism, locked truth, committed-vs-verified lock evidence across engaging/recovery/lost, recovery counters, stalled-control responsiveness, schema-derived adapter bounds/injection); `src/core/diagnose.rs` pure unit tests; `tests/authority_boundary.rs` unconditional production-dispatch assertions; `./lab/run footprint` production `diagnose`/`--schema`/export checks |
 
 ## Module extraction map (`src/session/`)
 
 | Module | Responsibility | Lines |
 |---|---|---:|
-| `mod.rs` | Authority event loop orchestration, Wayland state glue, worker supervision, snapshot retention | 6740 |
+| `mod.rs` | Authority event loop orchestration, Wayland state glue, worker supervision, snapshot retention; authority session id, state generation and shared lock-evidence predicate | 6825 |
 | `wayland.rs` | Smithay/Wayland protocol handlers | 1992 |
-| `status.rs` | Bounded status/Omarchy-state/journal/layout/diagnose text formatting | 1085 |
+| `status.rs` | Bounded status/Omarchy-state/journal/layout/diagnose text formatting (diagnose rendered through canonical `core::diagnose::DiagnoseBuilder`) | 1067 |
 | `input_source.rs` | Private input-source protocol parser, trusted-broker policy, bounded pending handshake and atomic D34 swap | 664 |
 | `hooks.rs` | Lab-only (`lab-hooks`) synthetic input and fault-injection control dispatch/types | 403 |
 | `in_process.rs` | Benchmark-only in-process presenter composition | 339 |
 | `lock_auth.rs` | Trusted-locker identity/takeover authorization helpers | 261 |
 | `snapshot.rs` | Authority snapshot acquisition (copy/mapped/arena/in-memory) | 190 |
-| `control.rs` | Private control-socket production command dispatch (incl. read-only `diagnose`) | 103 |
+| `control.rs` | Private control-socket production command dispatch (incl. read-only `diagnose`) | 107 |
 | `trust.rs` | Shared trusted-executable `/proc/<pid>/exe` identity check | 89 |
 
 Before extraction: `src/session/mod.rs` was 9065 lines. No behavior or public
@@ -44,6 +44,7 @@ API was changed by extraction.
 | Module | Responsibility | Lines |
 |---|---|---:|
 | `src/core/session_supervisor.rs` | Pure deterministic supervisor decision/receipt state (no IO/clocks/process; health states, session-start reauth latch, fresh-auth startup fallback, retirement gate) | 761 (incl. 10 unit tests) |
+| `src/core/diagnose.rs` | Canonical typed diagnose schema (76 fields/version/bounds/kinds/required/exported), validating builder, bounded `--schema` renderer | 326 (incl. 2 unit tests) |
 | `src/supervisor.rs` | Separate `pikes session-supervisor` / `pikes-session` process: fresh authority env / production fallback env, non-destructive probes, process-group retirement proof, receipt writer | 991 |
 | `tests/session_fallback_court.rs` | Ignored executable 7-scenario contract court (POSIX sh fixture fallback) | 980 |
 | `tests/session_supervisor.rs` | Default-suite deterministic supervisor regressions (reauth after session start, startup fallback proof/env, retirement fail-closed, fallback failure bounded, argv0 alias) | 528 |
@@ -57,23 +58,24 @@ with `debug = 1` as retained in `Cargo.toml`; a copy is stripped with
 
 | Measurement | Value |
 |---|---|
-| Unstripped release binary (`debug = 1`) | **26,601,880 bytes** (25.37 MiB) |
-| Stripped deployment copy (`strip`) | **2,481,416 bytes** (2.37 MiB) |
-| Strip savings | 24,120,464 bytes |
+| Unstripped release binary (`debug = 1`) | **26,645,712 bytes** (25.41 MiB) |
+| Stripped deployment copy (`strip`) | **2,492,712 bytes** (2.38 MiB) |
+| Strip savings | 24,153,000 bytes |
 | Dynamic libraries (`ldd`) | `linux-vdso.so.1`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` only |
 | Unique Rust crates (`cargo tree --edges normal`, name-only) | 64 |
 | Unique Rust crates (`cargo tree --edges all`, name-only) | 70 |
 | Production hook strings (`grep -aqF` for synthetic/fault commands incl. `test-session-exit-after-status`, `test-session-stall-status-after`) | absent |
 | Production hook CLI flags (`--test-presenter-fail`, `--test-session-exit-after-status`) | both rejected as unknown session arguments |
 | Production ctl hook (`synthetic-key`) | `err unknown command` |
-| Production read-only `diagnose` | `prod_diagnose=yes`, payload 1714 bytes (`≤4096`) |
-| Production export adapter on `diagnose` output | `prod_diagnose_export=yes` (`lab/journal_export.sh`) |
+| Production read-only `diagnose` | `prod_diagnose=yes`, payload **1815 bytes** (`≤4096`) |
+| Production read-only canonical schema | `prod_diagnose_schema=yes` (`pikes diagnose --schema`, 76 fields) |
+| Production export fixture on `diagnose` + schema output | `prod_diagnose_export=yes` (`lab/journal_export.sh --schema ...`; lab fixture, not production protocol) |
 | Production supervisor fail-closed check (`--authority /bin/false`) | exit 3, `outcome=auth_required`, `last_lock_state=unknown` |
-| Authority baseline RSS (ready, worker running, no clients) | 3392 KiB (`VmRSS`) |
+| Authority baseline RSS (ready, worker running, no clients) | 3520 KiB (`VmRSS`) |
 
-Fresh measurement `footprint-1798301665` (supersedes `footprint-1798295401`
-and earlier 26,544,136/2,471,384 bytes; D55 historical numbers retained in
-evidence).
+Fresh measurement `footprint-1798302826` (D61/D62; supersedes
+`footprint-1798301665` and earlier 26,601,312/2,486,160 etc.; historical
+numbers retained in evidence).
 Release debug information is deliberately retained for the lab (`debug = 1`);
 stripping is a deployment step (`./lab/run footprint` demonstrates it) rather
 than a change to the lab release profile.
@@ -91,5 +93,10 @@ unprivileged container); no full Hyprland compatibility/emulator; no runtime
 LLM/model integration; no actual Omarchy shell or Xwayland; no production
 journal integration and no Propose/Validate/Apply control-plane transaction
 (`docs/control-plane.md`, `docs/compatibility-profile.md`); guest DRM/seat
-courts are synthetic QEMU TCG fixtures. See `docs/contracts.md` §30/§32,
-`docs/decisions.md` D56/D58/D59, `docs/evidence.md` and `README.md`.
+courts are synthetic QEMU TCG fixtures. Drop-in compatibility is a target
+until achieved: the Laboratory profile is implemented/tested today, the
+Target compatibility profile (stock Omarchy acceptance tests, Hyprland config/
+validated Lua subset/`hyprctl`/IPC/event translation via an external adapter,
+Quickshell integration, renderer-owned visual effects) remains OPEN. See
+`docs/contracts.md` §30/§32/§33, `docs/decisions.md` D56/D58/D59/D61/D62,
+`docs/evidence.md` and `README.md`.
