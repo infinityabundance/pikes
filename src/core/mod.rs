@@ -7,6 +7,8 @@
 
 pub mod input;
 pub mod journal;
+pub mod layer;
+pub mod theme;
 pub mod wm;
 
 use std::collections::{BTreeMap, BTreeSet};

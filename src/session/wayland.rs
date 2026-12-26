@@ -13,17 +13,24 @@ use std::os::unix::fs::FileExt;
 
 use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
 use smithay::output::Output;
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::{
+    self, ZwlrLayerShellV1,
+};
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_surface_v1::{
+    self, ZwlrLayerSurfaceV1,
+};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{
     wl_buffer, wl_data_device, wl_data_device_manager, wl_data_source, wl_keyboard, wl_output,
     wl_pointer, wl_seat, wl_surface, wl_touch,
 };
 use smithay::reexports::wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    give_role, CompositorClientState, CompositorHandler, CompositorState,
+    get_role, give_role, with_states, CompositorClientState, CompositorHandler, CompositorState,
+    SurfaceAttributes,
 };
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::shm::{ShmHandler, ShmState};
@@ -32,11 +39,15 @@ use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
-use super::{PikesClientData, SessionState, XdgSurfaceRecord};
+use super::{LayerSurfaceRecord, PikesClientData, SessionState, XdgSurfaceRecord};
 use crate::core::input::{InputDelta, InputRect, InputResult, InputState, Modifiers};
 use crate::core::journal::{JournalEvent, SeatEventKind};
+use crate::core::layer::{
+    Anchor, KeyboardInteractivity, LayerKind, LayerState, Margins, MAX_EXCLUSIVE_ZONE,
+    MAX_LAYER_SURFACES, MAX_MARGIN, MAX_NAMESPACE_LEN,
+};
 use crate::core::wm::match_keybinding;
-use crate::core::{ConnectionId, Layer, SurfaceKey};
+use crate::core::{ConnectionId, Layer, SurfaceKey, MAX_SURFACE_DIM};
 
 /// Advertised `wl_seat` version. Version 5 covers `wl_seat.name` (v2),
 /// `wl_seat.release` (v5), `wl_keyboard.release` (v3), `wl_keyboard.repeat_info`
@@ -49,6 +60,12 @@ pub(super) const SEAT_VERSION: u32 = 5;
 /// object graph (data source, data device) so clients initialize; selection and
 /// drag-and-drop data transfer are NOT implemented and no offers are emitted.
 pub(super) const DATA_DEVICE_MANAGER_VERSION: u32 = 3;
+
+/// Advertised `zwlr_layer_shell_v1` version. Version 4 covers background /
+/// bottom / top / overlay layers, `set_layer` (since 2), `destroy` (since 3)
+/// and `on_demand` keyboard interactivity (since 4). Version 5
+/// (`set_exclusive_edge`) is intentionally not advertised.
+pub(super) const LAYER_SHELL_VERSION: u32 = 4;
 
 /// Synthetic single-seat identifier, not backed by a physical device.
 const SEAT_NAME: &str = "pikes-seat0";
@@ -358,6 +375,10 @@ pub(super) fn create_data_device_manager_global(dh: &DisplayHandle) {
         DATA_DEVICE_MANAGER_VERSION,
         (),
     );
+}
+
+pub(super) fn create_layer_shell_global(dh: &DisplayHandle) {
+    let _ = dh.create_global::<SessionState, ZwlrLayerShellV1, ()>(LAYER_SHELL_VERSION, ());
 }
 
 impl CompositorHandler for SessionState {
@@ -934,10 +955,14 @@ impl SessionState {
             }
             self.bump_state_generation();
             if pressed {
-                if let Some(command) = match_keybinding(keycode, self.input.modifiers().depressed) {
-                    self.wm.consume_key(keycode);
-                    self.wm_handle_command(command);
-                    return Ok(InputResult::Consumed);
+                if !self.input.keyboard_focus_is_layer() {
+                    if let Some(command) =
+                        match_keybinding(keycode, self.input.modifiers().depressed)
+                    {
+                        self.wm.consume_key(keycode);
+                        self.wm_handle_command(command);
+                        return Ok(InputResult::Consumed);
+                    }
                 }
             } else if self.wm.release_consumed(keycode) {
                 return Ok(InputResult::Consumed);
@@ -1020,6 +1045,10 @@ impl SessionState {
         button: u32,
         pressed: bool,
     ) -> Result<InputResult, String> {
+        if pressed {
+            let delta = self.input.click_focus();
+            self.apply_input_delta(delta);
+        }
         let result = if pressed {
             self.input.press_button(button)
         } else {
@@ -1318,6 +1347,325 @@ impl std::fmt::Debug for XdgSurfaceData {
 impl std::fmt::Debug for XdgToplevelData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("XdgToplevelData")
+    }
+}
+
+/*
+ * Minimal zwlr_layer_shell_v1 v4 subset (no popups, no exclusive-edge v5).
+ */
+
+pub struct LayerShellData;
+
+pub struct LayerSurfaceData {
+    pub wl_surface: wl_surface::WlSurface,
+    pub shell: ZwlrLayerShellV1,
+}
+
+impl std::fmt::Debug for LayerShellData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LayerShellData")
+    }
+}
+
+impl std::fmt::Debug for LayerSurfaceData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LayerSurfaceData")
+    }
+}
+
+impl GlobalDispatch<ZwlrLayerShellV1, (), SessionState> for SessionState {
+    fn bind(
+        _state: &mut SessionState,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwlrLayerShellV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        data_init.init(resource, LayerShellData);
+    }
+}
+
+fn layer_from_wenum(value: WEnum<zwlr_layer_shell_v1::Layer>) -> Option<LayerKind> {
+    match value {
+        WEnum::Value(zwlr_layer_shell_v1::Layer::Background) => Some(LayerKind::Background),
+        WEnum::Value(zwlr_layer_shell_v1::Layer::Bottom) => Some(LayerKind::Bottom),
+        WEnum::Value(zwlr_layer_shell_v1::Layer::Top) => Some(LayerKind::Top),
+        WEnum::Value(zwlr_layer_shell_v1::Layer::Overlay) => Some(LayerKind::Overlay),
+        WEnum::Value(_) | WEnum::Unknown(_) => None,
+    }
+}
+
+impl Dispatch<ZwlrLayerShellV1, LayerShellData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        shell: &ZwlrLayerShellV1,
+        request: zwlr_layer_shell_v1::Request,
+        _data: &LayerShellData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            zwlr_layer_shell_v1::Request::GetLayerSurface {
+                id,
+                surface,
+                output: _,
+                layer,
+                namespace,
+            } => {
+                let Some(kind) = layer_from_wenum(layer) else {
+                    shell.post_error(zwlr_layer_shell_v1::Error::InvalidLayer, "invalid layer");
+                    return;
+                };
+                let has_buffer = with_states(&surface, |states| {
+                    let mut cache = states.cached_state.get::<SurfaceAttributes>();
+                    matches!(
+                        cache.pending().buffer,
+                        Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
+                    ) || matches!(
+                        cache.current().buffer,
+                        Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
+                    )
+                });
+                let committed = state
+                    .surface_keys
+                    .get(&surface.id())
+                    .is_some_and(|key| state.committed_surfaces.contains(key));
+                if has_buffer || committed {
+                    shell.post_error(
+                        zwlr_layer_shell_v1::Error::AlreadyConstructed,
+                        "wl_surface already has a buffer attached or committed",
+                    );
+                    return;
+                }
+                if get_role(&surface).is_some()
+                    || give_role(&surface, "zwlr_layer_surface_v1").is_err()
+                {
+                    shell.post_error(
+                        zwlr_layer_shell_v1::Error::Role,
+                        "surface already has a role",
+                    );
+                    return;
+                }
+                let layer_surface = data_init.init(
+                    id,
+                    LayerSurfaceData {
+                        wl_surface: surface.clone(),
+                        shell: shell.clone(),
+                    },
+                );
+                if namespace.len() > MAX_NAMESPACE_LEN {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "layer surface namespace too long",
+                    );
+                    return;
+                }
+                if state.layer_records.len() >= MAX_LAYER_SURFACES {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "layer surface limit reached",
+                    );
+                    return;
+                }
+                let Some(key) = state.surface_keys.get(&surface.id()).copied() else {
+                    return;
+                };
+                let initial = LayerState {
+                    layer: kind,
+                    ..LayerState::default()
+                };
+                if state.layer_stack.insert(key, &namespace, initial).is_err() {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "layer surface limit reached",
+                    );
+                    return;
+                }
+                state.layer_records.insert(
+                    surface.id(),
+                    LayerSurfaceRecord {
+                        layer_surface,
+                        initial_layer: kind,
+                        pending: initial,
+                        applied: initial,
+                        serial: 0,
+                        acked_serial: None,
+                        initial_configure_sent: false,
+                        configured: false,
+                        configured_size: None,
+                        mapped: false,
+                    },
+                );
+            }
+            zwlr_layer_shell_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        layer_surface: &ZwlrLayerSurfaceV1,
+        request: zwlr_layer_surface_v1::Request,
+        data: &LayerSurfaceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        let surface_id = data.wl_surface.id();
+        match request {
+            zwlr_layer_surface_v1::Request::SetSize { width, height } => {
+                if width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSize,
+                        "requested size over limit",
+                    );
+                    return;
+                }
+                if let Some(record) = state.layer_records.get_mut(&surface_id) {
+                    record.pending.width = width;
+                    record.pending.height = height;
+                }
+            }
+            zwlr_layer_surface_v1::Request::SetAnchor { anchor } => {
+                let parsed = match anchor {
+                    WEnum::Value(anchor) => Anchor::from_bits(anchor.bits()),
+                    WEnum::Unknown(value) => Anchor::from_bits(value),
+                };
+                match parsed {
+                    Some(anchor) => {
+                        if let Some(record) = state.layer_records.get_mut(&surface_id) {
+                            record.pending.anchor = anchor;
+                        }
+                    }
+                    None => {
+                        layer_surface.post_error(
+                            zwlr_layer_surface_v1::Error::InvalidAnchor,
+                            "invalid anchor bitfield",
+                        );
+                    }
+                }
+            }
+            zwlr_layer_surface_v1::Request::SetExclusiveZone { zone } => {
+                if !(-1..=MAX_EXCLUSIVE_ZONE).contains(&zone) {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSize,
+                        "exclusive zone out of range",
+                    );
+                    return;
+                }
+                if let Some(record) = state.layer_records.get_mut(&surface_id) {
+                    record.pending.exclusive_zone = zone;
+                }
+            }
+            zwlr_layer_surface_v1::Request::SetMargin {
+                top,
+                right,
+                bottom,
+                left,
+            } => {
+                for margin in [top, right, bottom, left] {
+                    if !(-MAX_MARGIN..=MAX_MARGIN).contains(&margin) {
+                        layer_surface.post_error(
+                            zwlr_layer_surface_v1::Error::InvalidSize,
+                            "margin out of range",
+                        );
+                        return;
+                    }
+                }
+                if let Some(record) = state.layer_records.get_mut(&surface_id) {
+                    record.pending.margin = Margins {
+                        top,
+                        right,
+                        bottom,
+                        left,
+                    };
+                }
+            }
+            zwlr_layer_surface_v1::Request::SetKeyboardInteractivity {
+                keyboard_interactivity,
+            } => {
+                let parsed = match keyboard_interactivity {
+                    WEnum::Value(zwlr_layer_surface_v1::KeyboardInteractivity::None) => {
+                        Some(KeyboardInteractivity::None)
+                    }
+                    WEnum::Value(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive) => {
+                        Some(KeyboardInteractivity::Exclusive)
+                    }
+                    WEnum::Value(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand)
+                        if layer_surface.version() >= 4 =>
+                    {
+                        Some(KeyboardInteractivity::OnDemand)
+                    }
+                    WEnum::Value(_) | WEnum::Unknown(_) => None,
+                };
+                match parsed {
+                    Some(parsed) => {
+                        if let Some(record) = state.layer_records.get_mut(&surface_id) {
+                            record.pending.keyboard_interactivity = parsed;
+                        }
+                    }
+                    None => {
+                        layer_surface.post_error(
+                            zwlr_layer_surface_v1::Error::InvalidKeyboardInteractivity,
+                            "invalid keyboard interactivity",
+                        );
+                    }
+                }
+            }
+            zwlr_layer_surface_v1::Request::SetLayer { layer } => {
+                let Some(parsed) = layer_from_wenum(layer) else {
+                    data.shell
+                        .post_error(zwlr_layer_shell_v1::Error::InvalidLayer, "invalid layer");
+                    return;
+                };
+                if let Some(record) = state.layer_records.get_mut(&surface_id) {
+                    record.pending.layer = parsed;
+                }
+            }
+            zwlr_layer_surface_v1::Request::GetPopup { popup: _ } => {
+                layer_surface.post_error(
+                    zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                    "popups are not supported by the Pikes layer-shell subset",
+                );
+            }
+            zwlr_layer_surface_v1::Request::AckConfigure { serial } => {
+                let Some(record) = state.layer_records.get_mut(&surface_id) else {
+                    return;
+                };
+                let valid = serial != 0
+                    && record.initial_configure_sent
+                    && serial <= record.serial
+                    && record.acked_serial.is_none_or(|acked| serial > acked);
+                if valid {
+                    record.acked_serial = Some(serial);
+                    record.configured = true;
+                } else {
+                    if let Some(record) = state.layer_records.get(&surface_id) {
+                        record.layer_surface.post_error(
+                            zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                            "invalid configure serial",
+                        );
+                    }
+                }
+            }
+            zwlr_layer_surface_v1::Request::Destroy => {
+                state.remove_layer_record_by_surface_id(&surface_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _resource: &ZwlrLayerSurfaceV1,
+        data: &LayerSurfaceData,
+    ) {
+        state.remove_layer_record_by_surface_id(&data.wl_surface.id());
     }
 }
 

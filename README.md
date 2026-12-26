@@ -10,8 +10,9 @@ and presents frames. Clients keep their Wayland connection and do not
 reconnect when the worker fails and is replaced.
 
 **Current milestone: M0 vertical slice plus M1 headless synthetic seat/input,
-M1.1 real terminal app court, M1.2 minimal opt-in keyboard WM court, M2
-Steps 0/(a), a bounded M2(c) guest seam experiment, and M2 pre-work.**
+M1.1 real terminal app court, M1.2 minimal opt-in keyboard WM court, M1.3
+minimal real layer-shell panel/theme court, M2 Steps 0/(a), a bounded M2(c)
+guest seam experiment, and M2 pre-work.**
 M2 Step 0 added the pinned accelerated lab image and a non-default,
 compile-only Smithay seam probe (`c8b68d2`). M2 step (a) (`333e6d4`) adds a
 non-default, feature-gated **software-GL worker contract experiment**
@@ -66,8 +67,8 @@ workaround (no DRM ownership moved into the production authority/core), and
 the VKMS writeback-window kernel limitation remains unfixed and is not solved
 by D38/D39/D43. The working tree also adds the
 **M1.1 real terminal application court** (`./lab/run app-court`, D40): one real,
-unmodified Wayland terminal (`foot 1.29.0-2` + DejaVu Sans Mono, pinned in image
-`pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app`) runs under the production
+unmodified Wayland terminal (`foot 1.29.0-2` + DejaVu Sans Mono, pinned in the
+current `-m3-layer` image) runs under the production
 authority on the headless software output, receives synthetic `wl_keyboard`
 input through a real PTY to `/bin/sh`, and keeps its terminal process,
 connection identity, focus and exact displayed pixels across idle and active
@@ -97,12 +98,30 @@ configure/ack, and worker layers are stored/composed in authority order
 (verified against the tests-only scalar oracle) rather than sorted by surface
 id. This is **minimal keyboard tiling/focus/workspaces
 only and opt-in**: no floating layout, gaps setting, user keybinding config,
-full WM config, layer-shell/panel, lock/seat/login, physical GPU/input,
-multi-output or broad WM/Hyprland/Quickshell compatibility. There is still no
-hardware GPU/DRM/EGL presentation, physical seat/input, session-lock, Xwayland,
-Omarchy shell integration or diagnostic/model process. The Omarchy integration
-matrix in `docs/compatibility.md` is almost entirely `NOT IMPLEMENTED`; gate
-G4 is open. This is not a daily-driver compositor yet.
+full WM config, lock/seat/login, physical GPU/input, multi-output or broad
+WM/Hyprland/Quickshell compatibility. The working tree also adds **M1.3
+minimal real layer-shell panel, exclusive zones, explicit stacking, Omarchy
+theme colors and worker-crash survival** (`./lab/run layer-court`, D46): the
+production authority advertises `zwlr_layer_shell_v1` v4 (minimal panel
+subset, no popups/IME/v5) and `zxdg_output_manager_v1` v3; real unmodified
+`waybar 0.16.0-3` configured from pinned Omarchy tokyo-night `colors.toml`
+maps on a 24 px top exclusive zone, reserves usable area `(0,24,320,216)`,
+renders exact theme-colored panel/root pixels, stacks in explicit authority
+order (background < bottom < regular < top < overlay, stable insertion order
+within a layer), routes pointer/keyboard by layer interactivity, persists
+across WM workspaces, and survives idle + active presentation-worker kills
+byte-exactly with a real unmodified `foot` terminal below it (2/2 court,
+unchanged panel/foot PIDs/connections, post-recovery PTY proofs `ef`/`gh`).
+`--theme PATH` reads only three exact `#RRGGBB` keys via a bounded parser and
+`lab/theme_panel_config.sh` is a POSIX `sh`+`awk` fixture adapter. This is a
+**minimal layer-shell panel subset only**: no popups/popup grabs, IME/
+input-method, v5 exclusive-edge, output selection/removal/`closed`,
+subsurface/CSD composition, GTK/Quickshell shell, full Omarchy session/theme
+engine or multi-output/hotplug. There is still no hardware GPU/DRM/EGL
+presentation, physical seat/input, session-lock, Xwayland, Omarchy shell
+integration or diagnostic/model process. The Omarchy integration matrix in
+`docs/compatibility.md` is almost entirely `NOT IMPLEMENTED`; gate G4 is open.
+This is not a daily-driver compositor yet.
 
 ## What works now (executed in the bounded Docker lab)
 
@@ -162,8 +181,8 @@ G4 is open. This is not a daily-driver compositor yet.
   includes 10 focused `app_protocol` tests without foot (data-device manager
   v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard, raw
   xdg-shell configure/ack state-machine tests, and D45 unmap/remap identity
-  with fresh remap configure/ack and consumed-watermark checks), 149 passed + 5 ignored in
-  total; `app-court` 2/2, FD 12/12, RSS delta ≤4 KiB. One terminal only — no
+  with fresh remap configure/ack and consumed-watermark checks), 161 passed + 7 ignored in
+  total (including M1.3 `layer_shell` tests); `app-court` 2/2, FD 12/12, RSS delta ≤4 KiB. One terminal only — no
   broad app compatibility, no clipboard transfer, no popups/subsurface
   composition/CSD, no GPU/seat/lock.
 - **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
@@ -194,7 +213,8 @@ G4 is open. This is not a daily-driver compositor yet.
   `./lab/run test` includes 12 focused `wm` tests (including the D44
   consumed-key pending-candidate regression and D45 unmap/remap-under-
   saturation/recovery plus reuse/damage counters) and 10 `app_protocol` tests
-  (149 passed + 5 ignored total); the extended court's new 100,000-recovery
+  (161 passed + 7 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
+  `layer_court` tests); the extended court's new 100,000-recovery
   WM suite (`./lab/run faults-extended --suite wm`, D44) passes
   100,000/100,000 across seven WM courts/four shards (32 sessions, 625.99 s
   test wall, 0 failed invariants; `docs/evidence.md`). D45 (IPC v4) keeps
@@ -213,6 +233,37 @@ G4 is open. This is not a daily-driver compositor yet.
   move/swap/destroy/close re-tiling and idle+active worker-kill recovery with
   byte-exact restored pixels, unchanged connection IDs/PIDs/focus/order and
   post-recovery proofs `ef`/`g`. Opt-in minimal WM only — not a production WM.
+- **M1.3 real layer-shell panel and theme court** (`./lab/run layer-court`,
+  `tests/layer_shell.rs`, `tests/layer_court.rs`, `src/core/layer.rs`,
+  `src/core/theme.rs`, D46): production authority advertises
+  `zwlr_layer_shell_v1` v4 (`background`/`bottom`/`top`/`overlay`,
+  `set_layer`, `destroy`, `on_demand`; no v5/popups/IME) and
+  `zxdg_output_manager_v1` v3. Minimal layer-shell state/geometry/struts/
+  configure-ack/error handling lives in pure `core/layer.rs` plus
+  `session/wayland.rs`; explicit stacking integrates into IPC v4
+  `LayerMeta.stack`/worker order as background < bottom < regular < top <
+  overlay with stable insertion order inside a layer. Positive exclusive
+  zones reserve only for normative single-edge anchors, combine by edge max,
+  clamp to the 320×240 output, and drive atomic usable-area WM retiling via
+  D42 `PendingTarget` (panel changes deferred/coalesced under backpressure).
+  The pinned `-m3-layer` image adds real unmodified `waybar 0.16.0-3`
+  (`gtk-layer-shell 0.10.1-1`; `yambar` unavailable at snapshot);
+  `lab/theme_panel_config.sh` emits deterministic static waybar config/style
+  from the pinned Omarchy `themes/tokyo-night/colors.toml` (`#1a1b26`,
+  `#a9b1d6`, `#7aa2f7`), and `pikes session --theme PATH` derives the root
+  background from the same bounded three-key parser. Scenario 1 checks the
+  real 320×24 top panel, exact theme background/accent/foreground pixel
+  regions, usable `(0,24,320,216)`, a real foot terminal tiled below, exact
+  workspace-2 theme root, idle+active worker kill byte-exact restoration,
+  unchanged PIDs/connections, post-recovery input proofs `ef`/`gh` and panel
+  click/liveness; scenario 2 byte-checks an independent scalar full-output
+  oracle across background/bottom (opposite-id insertion order)/regular/
+  top(real panel + opposite-id)/overlay, damage recomposition, workspace
+  layer retention, and exclusive/on-demand/none pointer-keyboard routing.
+  Both ignored by default; `./lab/run layer-court` 2/2. Non-claims: one real
+  panel + one real terminal, headless software only; no GTK/Quickshell shell,
+  full Omarchy theme/session, popups/IME/input-method, multi-output/hotplug,
+  physical GPU/seat/logind/lock, broad app or Hyprland compatibility.
 - Bounded structured diagnostic journal (`src/core/journal.rs`, contract
   `docs/contracts.md` §18, decision D33): a closed typed event enum records
   redacted recovery/fault/supervision lifecycle metadata (client connect/
@@ -549,21 +600,24 @@ G4 is open. This is not a daily-driver compositor yet.
 - No **physical** seat, keyboard/pointer input, hotplug, touch/tablet,
   relative-pointer, grabs, key repeat timers, full XKB layout/compose database,
   cursor rendering, clipboard/primary selection/DnD data transfer, popups,
-  subsurface/CSD composition or layer-shell. M1.1 advertises only a minimal
-  `wl_data_device_manager` v3 object graph and a static basic-US keymap subset;
-  only the unmodified `foot` terminal is tested as a real application, so no
-  broad app compatibility is claimed. The M1 `wl_seat` v5 is synthetic/headless
+  subsurface/CSD composition or full layer-shell. M1.1 advertises only a
+  minimal `wl_data_device_manager` v3 object graph and a static basic-US
+  keymap subset; M1.3 adds only the minimal layer-shell panel subset, three-
+  color theme/root background and static waybar adapter. Only unmodified
+  `foot` and `waybar` are tested as real applications, so no broad app
+  compatibility is claimed. The M1 `wl_seat` v5 is synthetic/headless
   only, with a minimal deterministic focus policy and private-control-socket
   test injection; it does not claim evdev/libinput/udev/logind/seatd,
   login/session integration, lock state, or nested/physical presentation.
 - **No broad window management**: M1.2 `--wm` is an opt-in minimal keyboard
   tiling/focus/workspace layer (fixed 3 workspaces, equal columns, fixed Alt
   shortcuts). There is no floating layout, gaps setting, user keybinding or WM
-  configuration protocol, multi-output/hotplug, layer-shell/panel, window
-  rules, focus/urgency stacks or Hyprland/Quickshell compatibility. WM tiles
-  remain non-overlapping; overlapping explicit stacking order is covered only by
-  software/scalar unit and integration tests (there is no layer-shell input
-  yet). The default session mode remains unmanaged stacked toplevels.
+  configuration protocol, multi-output/hotplug, full layer-shell/popups/IME,
+  window rules, focus/urgency stacks or Hyprland/Quickshell compatibility. WM
+  regular tiles remain non-overlapping; explicit overlapping layer stacking is
+  now exercised by M1.3 real waybar + deterministic layer clients and verified
+  against the independent scalar oracle. The default session mode remains
+  unmanaged stacked toplevels.
 - No session-lock, idle, portals/capture/screen-sharing or Xwayland.
 - No Omarchy Quickshell/Hyprland IPC adapter (`./lab/run omarchy` reports SKIP;
   the fixture is sparse and upstream tests rely on Python/Node).
@@ -690,9 +744,10 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm tests (149 passed + 5 ignored; foot app court, WM court and extended court ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell tests (161 passed + 7 ignored; court/extended targets ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
+./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default) or WM-enabled suite (release; receipts)
@@ -714,7 +769,8 @@ host. There is no Python anywhere.
 ```
 
 Session/worker options include `--wm` (opt-in minimal keyboard tiling/focus/
-workspace mode; default unmanaged), `--snapshot-transport copy|mapped|arena`
+workspace mode; default unmanaged), `--theme PATH` (bounded three-key Omarchy
+`colors.toml` root background; worker `--background RRGGBB|#RRGGBB`), `--snapshot-transport copy|mapped|arena`
 (default `copy`), `--presenter software|accelerated|guest` (default `software`;
 `accelerated` requires the non-default `accelerated-gl` feature and `guest`
 the non-default `drm-session-court` feature with `--snapshot-transport copy`),
@@ -747,7 +803,11 @@ unmodified `foot` terminals tiled/focused/workspace-switched, deterministic
 solid clients for exact pixel oracles, pointer tile hit-testing, destroy/close
 re-tiling and idle+active worker-kill layout/workspace/focus preservation;
 artifacts under `lab/artifacts/wm-court-*`, timeout
-`PIKES_WM_COURT_TIMEOUT=300`), and
+`PIKES_WM_COURT_TIMEOUT=300`), `./lab/run layer-court` runs the bounded offline
+M1.3 real waybar + foot layer-shell/theme court (exclusive zone, stacking
+scalar oracle, pointer/keyboard interactivity, workspace retention and idle+
+active worker-kill byte-exact recovery; artifacts under
+`lab/artifacts/layer-court-*`, timeout `PIKES_LAYER_COURT_TIMEOUT=360`), and
 `./lab/run faults` runs the seeded court on copy and arena. `./lab/run faults-extended` runs deterministic contiguous
 shards (`--shard S --shards N`) for `--suite headless` (default; 100,000
 headless recoveries) or `--suite wm` (100,000 WM-enabled recoveries across the
@@ -774,6 +834,8 @@ src/
   core/mod.rs            # pure deterministic reducer (deny unsafe)
   core/input.rs          # pure authority-owned synthetic seat/input focus/serials (deny unsafe)
   core/wm.rs             # pure deterministic M1.2 tiling/focus/workspace/keybinding state (deny unsafe)
+  core/layer.rs          # pure M1.3 layer-shell state/geometry/struts/order/stacking (deny unsafe)
+  core/theme.rs          # bounded three-key Omarchy colors.toml parser (deny unsafe)
   arena.rs               # authority-owned persistent snapshot arena
   ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing (reused buffers)
   output.rs              # headless frame file with torn-frame detection
@@ -801,6 +863,8 @@ tests/
   app_terminal.rs        # ignored M1.1 unmodified foot terminal court (run via ./lab/run app-court)
   wm.rs                  # M1.2 minimal WM tiling/focus/workspace/configures/recovery integration tests
   wm_court.rs            # ignored M1.2 real-foot WM + worker-kill recovery court (run via ./lab/run wm-court)
+  layer_shell.rs         # M1.3 deterministic SHM layer-shell protocol/stacking/zones/input/backpressure tests
+  layer_court.rs         # ignored M1.3 real waybar + foot theme/stacking/input/worker-kill court (run via ./lab/run layer-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery headless + WM-enabled suites (suites, shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing

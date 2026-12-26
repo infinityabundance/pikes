@@ -48,6 +48,9 @@ drm-session-court = ["drm-court", "dep:libc", "dep:wayland-client"]
 
 [dev-dependencies]
 wayland-client = "=0.31.14"
+# Real layer-shell client fixture for default-suite/court protocol tests.
+# Same pinned version already present in Cargo.lock (smithay transitive dep).
+wayland-protocols-wlr = { version = "=0.3.8", features = ["client"] }
 
 [profile.dev]
 debug = 1

@@ -97,29 +97,41 @@ pub fn layout_workspace(
     output_width: u32,
     output_height: u32,
 ) -> Vec<(SurfaceKey, TileRect)> {
+    layout_workspace_in_area(order, TileRect::new(0, 0, output_width, output_height))
+}
+
+/// Deterministic non-overlapping column layout for one workspace inside a
+/// usable output area (e.g. excluding layer-shell exclusive zones). A single
+/// window fills the whole area; for N >= 2 windows columns are laid out from
+/// `area.x`/`area.y` with the last window absorbing the integer remainder.
+pub fn layout_workspace_in_area(
+    order: &[SurfaceKey],
+    area: TileRect,
+) -> Vec<(SurfaceKey, TileRect)> {
     let n = order.len();
-    if n == 0 || output_width == 0 || output_height == 0 {
+    if n == 0 || area.width == 0 || area.height == 0 {
         return order
             .iter()
             .map(|key| (*key, TileRect::default()))
             .collect();
     }
     if n == 1 {
-        return vec![(order[0], TileRect::new(0, 0, output_width, output_height))];
+        return vec![(order[0], area)];
     }
     let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
-    let base = output_width / n_u32;
+    let base = area.width / n_u32;
     let mut out = Vec::with_capacity(n);
     for (index, key) in order.iter().enumerate() {
         let index_u32 = u32::try_from(index).unwrap_or(u32::MAX);
-        let x = i64::from(base) * i64::from(index_u32);
+        let offset = i64::from(base) * i64::from(index_u32);
+        let x = i64::from(area.x) + offset;
         let x = x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let width = if index == n - 1 {
-            output_width.saturating_sub(base.saturating_mul(n_u32 - 1))
+            area.width.saturating_sub(base.saturating_mul(n_u32 - 1))
         } else {
             base
         };
-        out.push((*key, TileRect::new(x, 0, width, output_height)));
+        out.push((*key, TileRect::new(x, area.y, width, area.height)));
     }
     out
 }
@@ -247,9 +259,14 @@ impl Wm {
         output_width: u32,
         output_height: u32,
     ) -> Option<TileRect> {
+        self.tile_for_area(surface, TileRect::new(0, 0, output_width, output_height))
+    }
+
+    /// Tile rectangle of a tracked window inside an explicit usable area.
+    pub fn tile_for_area(&self, surface: SurfaceKey, area: TileRect) -> Option<TileRect> {
         let workspace = *self.windows.get(&surface)?;
         let order = &self.workspaces.get(workspace)?.order;
-        layout_workspace(order, output_width, output_height)
+        layout_workspace_in_area(order, area)
             .into_iter()
             .find_map(|(key, rect)| (key == surface).then_some(rect))
     }
@@ -261,8 +278,13 @@ impl Wm {
         output_width: u32,
         output_height: u32,
     ) -> Vec<(SurfaceKey, TileRect)> {
+        self.layout_in_area(workspace, TileRect::new(0, 0, output_width, output_height))
+    }
+
+    /// Current layout of one workspace inside an explicit usable area.
+    pub fn layout_in_area(&self, workspace: usize, area: TileRect) -> Vec<(SurfaceKey, TileRect)> {
         let entries = self.workspace_windows(workspace);
-        layout_workspace(entries, output_width, output_height)
+        layout_workspace_in_area(entries, area)
     }
 
     /// Whether a window is part of the current workspace's presented scene.

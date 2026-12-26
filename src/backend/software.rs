@@ -43,11 +43,21 @@ pub fn ensure_frame_buffer(buf: &mut Vec<u8>, width: u32, height: u32) {
 /// Compose layers in the given order (bottom to top) into an XRGB8888 frame.
 /// Layers are clipped to the output; malformed layer buffers are ignored.
 pub fn compose_views(width: u32, height: u32, layers: &[LayerView<'_>]) -> Vec<u8> {
+    compose_views_with_background(width, height, layers, BACKGROUND)
+}
+
+/// Compose layers over an explicit XRGB background color.
+pub fn compose_views_with_background(
+    width: u32,
+    height: u32,
+    layers: &[LayerView<'_>],
+    background: [u8; 4],
+) -> Vec<u8> {
     let out_len = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
     let mut out = vec![0u8; out_len];
-    let ok = compose_views_into(&mut out, width, height, layers);
+    let ok = compose_views_into_with_background(&mut out, width, height, layers, background);
     debug_assert!(ok);
     out
 }
@@ -195,15 +205,35 @@ pub fn covered_by_opaque_layer(higher: &[LayerView<'_>], damage: Rect) -> bool {
 /// delegates to [`compose_views_into`]; the incremental path clears and
 /// recomposites only the clipped damage rect. Both must produce byte-identical
 /// frames for a consistent damage history.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FrameComposer {
     pub buffer: Vec<u8>,
     pub initialized: bool,
+    pub background: [u8; 4],
+}
+
+impl Default for FrameComposer {
+    fn default() -> Self {
+        Self {
+            buffer: Vec::new(),
+            initialized: false,
+            background: BACKGROUND,
+        }
+    }
 }
 
 impl FrameComposer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// New composer with an explicit XRGB background color (theme root).
+    pub fn with_background(background: [u8; 4]) -> Self {
+        Self {
+            buffer: Vec::new(),
+            initialized: false,
+            background,
+        }
     }
 
     /// Invalidate composition history; the next update must be full-frame.
@@ -214,7 +244,13 @@ impl FrameComposer {
     /// Fill the whole output with background and composite all layers in order.
     pub fn full(&mut self, width: u32, height: u32, layers: &[LayerView<'_>]) -> bool {
         ensure_frame_buffer(&mut self.buffer, width, height);
-        let ok = compose_views_into(&mut self.buffer, width, height, layers);
+        let ok = compose_views_into_with_background(
+            &mut self.buffer,
+            width,
+            height,
+            layers,
+            self.background,
+        );
         if ok {
             self.initialized = true;
         }
@@ -234,15 +270,22 @@ impl FrameComposer {
             return self.full(width, height, layers);
         }
         ensure_frame_buffer(&mut self.buffer, width, height);
-        compose_damage_into(&mut self.buffer, width, height, layers, damage)
+        compose_damage_into_with_background(
+            &mut self.buffer,
+            width,
+            height,
+            layers,
+            damage,
+            self.background,
+        )
     }
 }
 
 /// Fill the background inside a half-open output rectangle.
-fn fill_background_rect(out: &mut [u8], width: u32, region: Rect) {
+fn fill_background_rect(out: &mut [u8], width: u32, region: Rect, background: [u8; 4]) {
     let mut pattern = [0u8; 16];
     for chunk in pattern.as_chunks_mut::<4>().0 {
-        chunk.copy_from_slice(&BACKGROUND);
+        chunk.copy_from_slice(&background);
     }
     let row_len = (region.x1 - region.x0) as usize * 4;
     for oy in region.y0..region.y1 {
@@ -254,7 +297,7 @@ fn fill_background_rect(out: &mut [u8], width: u32, region: Rect) {
             i += 16;
         }
         while i + 4 <= row_len {
-            row[i..i + 4].copy_from_slice(&BACKGROUND);
+            row[i..i + 4].copy_from_slice(&background);
             i += 4;
         }
     }
@@ -295,6 +338,18 @@ pub fn compose_damage_into(
     layers: &[LayerView<'_>],
     damage: Rect,
 ) -> bool {
+    compose_damage_into_with_background(out, width, height, layers, damage, BACKGROUND)
+}
+
+/// Render damage over an explicit XRGB background color.
+pub fn compose_damage_into_with_background(
+    out: &mut [u8],
+    width: u32,
+    height: u32,
+    layers: &[LayerView<'_>],
+    damage: Rect,
+    background: [u8; 4],
+) -> bool {
     let out_len = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
@@ -312,7 +367,7 @@ pub fn compose_damage_into(
         .iter()
         .any(|layer| opaque_layer_rect(layer).is_some_and(|rect| rect.contains(region)));
     if !opaque_covers_region {
-        fill_background_rect(out, width, region);
+        fill_background_rect(out, width, region, background);
     }
     for layer in layers {
         composite_layer_in_region(out, width, height, layer, region);
@@ -397,6 +452,19 @@ pub fn compose_views_into(
     height: u32,
     layers: &[LayerView<'_>],
 ) -> bool {
+    compose_views_into_with_background(out, width, height, layers, BACKGROUND)
+}
+
+/// Compose into a caller-owned reusable frame buffer over an explicit XRGB
+/// background color. Returns false if `out` does not have exactly
+/// `width*height*4` bytes.
+pub fn compose_views_into_with_background(
+    out: &mut [u8],
+    width: u32,
+    height: u32,
+    layers: &[LayerView<'_>],
+    background: [u8; 4],
+) -> bool {
     let out_len = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
@@ -414,6 +482,7 @@ pub fn compose_views_into(
             x1: out_w,
             y1: out_h,
         },
+        background,
     );
 
     for layer in layers {

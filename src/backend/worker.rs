@@ -60,6 +60,9 @@ pub struct WorkerOptions {
     pub arena_fd: Option<RawFd>,
     pub fault: Option<String>,
     pub fault_marker: Option<PathBuf>,
+    /// XRGB output background/root clear color derived from the pinned theme
+    /// (default `BACKGROUND` when no valid theme is configured).
+    pub background: [u8; 4],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1207,7 +1210,7 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
         layers: Vec::new(),
         import_mapped: opts.import_mapped,
         arena,
-        composer: FrameComposer::new(),
+        composer: FrameComposer::with_background(opts.background),
         recv_buf: Vec::new(),
         send_buf: Vec::new(),
         frame_seq: 0,

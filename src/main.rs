@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use pikes::backend::software::BACKGROUND;
 use pikes::backend::worker::{run_worker, WorkerOptions};
+use pikes::core::theme::{parse_hex_rgb, rgb_to_xrgb_bytes};
 use pikes::ctl;
 use pikes::session::{
     run_session, OutputFault, OutputFaultStage, PresenterMode, SessionConfig, SnapshotTransport,
@@ -174,6 +176,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut in_process_presenter = false;
     let mut output_fault: Option<OutputFault> = None;
     let mut wm_enabled = false;
+    let mut theme_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -225,6 +228,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
             }
             "--bench-in-process-presenter" => in_process_presenter = true,
             "--wm" => wm_enabled = true,
+            "--theme" => theme_path = Some(PathBuf::from(take_value(args, &mut i, "--theme")?)),
             other => return Err(format!("unknown session argument: {other}")),
         }
         i += 1;
@@ -258,6 +262,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     config.worker_fault = worker_fault;
     config.output_fault = output_fault;
     config.wm_enabled = wm_enabled;
+    config.theme_path = theme_path;
     run_session(config)
 }
 
@@ -294,6 +299,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     let mut presenter = "software".to_string();
     let mut fault: Option<String> = None;
     let mut fault_marker: Option<PathBuf> = None;
+    let mut background = BACKGROUND;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -337,6 +343,17 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
             "--fault-marker" => {
                 fault_marker = Some(PathBuf::from(take_value(args, &mut i, "--fault-marker")?))
             }
+            "--background" => {
+                let raw = take_value(args, &mut i, "--background")?;
+                let normalized = if raw.starts_with('#') {
+                    raw.clone()
+                } else {
+                    format!("#{raw}")
+                };
+                let rgb = parse_hex_rgb(&normalized)
+                    .ok_or_else(|| format!("invalid --background (expected RRGGBB): {raw}"))?;
+                background = rgb_to_xrgb_bytes(rgb);
+            }
             other => return Err(format!("unknown worker argument: {other}")),
         }
         i += 1;
@@ -349,6 +366,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
         arena_fd,
         fault,
         fault_marker,
+        background,
     };
     match presenter.as_str() {
         "software" => run_worker(options),

@@ -3177,3 +3177,112 @@ integration or model is implemented.
   superseding-ack proof). Keep unmap/destroy separated, the normative
   remap configure/ack checks, explicit authority stacking order and the
   independent scalar oracle in any replacement.
+
+## D46 — M1.3 real layer-shell panel subset, exclusive zones, explicit layer stacking, minimal Omarchy theme integration and worker-crash survival court
+
+- **Decision:** add a deliberately minimal `zwlr_layer_shell_v1` v4 /
+  `zwlr_layer_surface_v1` implementation to the production authority
+  (`src/core/layer.rs` pure state, `src/session/wayland.rs` protocol wiring,
+  `src/session/mod.rs` scene/registry/layout integration), with no popups,
+  no v5 exclusive-edge, no IME/input-method and a single fixed output. Add an
+  opt-in authority `--theme PATH` root background derived from pinned Omarchy
+  `colors.toml` (bounded three-key parser, no shell/general TOML), and a
+  POSIX `sh`+`awk` `lab/theme_panel_config.sh` adapter that emits a static
+  waybar config/style from the same file. Pin a real unmodified panel in the
+  lab image: **`waybar 0.16.0-3`** (with `gtk-layer-shell 0.10.1-1`, `gtk3
+  1:3.24.52-2`, `gtkmm3 3.24.11-1`); `yambar` is not available at the pinned
+  Arch snapshot (`target not found: yambar`). New pinned image tag
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-layer`, id
+  `sha256:dced8cf0dcd063f1942be61738844e3da0339fbf002bcddc7e28955370289d9b`,
+  `packages_sha256`
+  `9ba7d0e91799abb7aa1d38d474563ddcbd999fac109cf5fbea11555d4f75b338`, 334
+  packages, no python). Add `tests/layer_shell.rs` (5 default tests) and
+  ignored `tests/layer_court.rs` (`./lab/run layer-court`, timeout 360 s).
+- **Why:** the milestone acceptance requires a real unmodified layer-shell
+  panel, exclusive zones, correct stacking, theme integration and survival of
+  renderer-worker crashes without faking a panel with an internal toy. Waybar
+  is the lightest real panel available at the pinned snapshot (still GTK3),
+  and one real panel plus one real `foot` terminal exercises the full
+  authority/worker/client path. `waybar` requires `zxdg_output_manager_v1` in
+  addition to `wl_output`, `wl_compositor`, `wl_subcompositor`, `wl_shm`,
+  `xdg_wm_base`, `wl_seat`, `wl_data_device_manager` and
+  `zwlr_layer_shell_v1`; Smithay's `OutputManagerState::new_with_xdg_output`
+  supplies the xdg-output global without changing the output ownership model.
+  Layer surfaces fit the D45 explicit order model naturally: authority order
+  background < bottom < regular < top < overlay, with stable insertion order
+  inside a layer, and the existing complete-scene/D42 transaction path keeps
+  panel changes, exclusive-zone retiling, unmap/remap and worker recovery
+  atomic. A static theme adapter and static waybar modules keep rendered
+  pixels deterministic across worker kills; the tiny colors parser is enough
+  to make root and panel derive from the same pinned Omarchy file without
+  importing a theme engine, shell evaluation or Quickshell/Hyprland adapter.
+- **Alternatives:** `yambar` (rejected: absent from the pinned Arch snapshot);
+  a Pikes-internal toy layer-shell client as the panel (rejected: does not
+  satisfy a real panel; deterministic SHM layer clients are used only for
+  protocol/oracle tests); `waybar` with clock/script modules (rejected for the
+  court: timer-driven pixels race pre/post-kill byte equality; static custom
+  modules give exact theme background/accent/foreground regions); advertising
+  `zwlr_layer_shell_v1` v5 and implementing `set_exclusive_edge` (rejected:
+  not needed by the real panel path; validate/document v4 subset instead);
+  adding `wlr-layer-shell` via a new production crate (rejected:
+  `smithay::reexports::wayland_protocols_wlr` already provides server types;
+  only a client dev-dependency already present in `Cargo.lock` is added);
+  supporting popups/IME/input-method/layer output selection (rejected for
+  this milestone: no observed panel use case, out of scope); re-tiling only
+  on the next regular commit (rejected: violates atomic panel/zone -> layout
+  transaction expectations and D42); allowing a null-buffer attach to count
+  as a buffer in `get_layer_surface`/initial commit (rejected: real GTK/
+  gtk-layer-shell attaches NULL in its initial handshake; wlroots treats
+  that as bufferless); general TOML/theme database or shell-sourced theme
+  files (rejected: broad, non-deterministic and unnecessary).
+- **Risk / honest limits:** headless software SHM only; one fixed output, no
+  output removal/hotplug so `zwlr_layer_surface_v1.closed` is never emitted
+  and the output argument is accepted but not routed; no popups/popup grabs,
+  no `zwlr_layer_shell_v1` v5, no IME/input-method, no exclusive-edge,
+  no subsurface composition/CSD, no input grabs, no relative/keyboard
+  configuration protocol. `on_demand` focus is click-driven (not
+  compositor-chosen hover focus); zero/-1 exclusive-zone surfaces are not
+  repositioned around other zones. The layer shell is a minimal panel subset,
+  not a general desktop shell; waybar brings GTK3/gtkmm dependencies (heavier
+  than yambar would have been) and emits non-fatal portal/system-bus warnings
+  in the private lab environment. Theme support reads only three exact hex
+  colors from `colors.toml`; foreground/accent are used as static module
+  backgrounds with background-colored text (not OCR/text-color  checks
+  beyond exact generated CSS; no theme assets/shell theme engine). Panel
+  pixels are verified by exact byte regions and an independent scalar oracle
+  that reuses the independently captured panel band, not a glyph oracle. The
+  court uses synthetic `ctl.sock` input only, no physical input/seat/logind/
+  lock, no GPU/DRM/physical scanout, no multi-output/hotplug, no broad app or
+  Hyprland/Quickshell compatibility, and no diagnostic/model process. The
+  full 100,000-recovery extended campaign was **NOT RUN** (layer-shell adds
+  no new worker-recovery state machine; D42/D45 scene/IPC/recovery paths
+  changed only by ordered layer inclusion/background compositing); bounded
+  1000-recovery WM smoke and a short guest `drm-session-court --count 2` ran.
+- **Acceptance (fresh bounded-lab artifacts in `docs/evidence.md`):**
+  `doctor` PASS with rebuilt image (`doctor-1798245635`); `fmt-fix`/`fmt`/
+  `clippy` PASS; `test` **161 passed + 7 ignored** (`test-1798245672`, includes
+  5 `layer_shell` tests and 8 authority boundary tests); `faults` 101/101
+  copy+arena (`faults-1798245704`); `app-court` 2/2 (`app-court-1798245709`);
+  `wm-court` 2/2 (`wm-court-1798245714`); `layer-court` **2/2** real
+  waybar+foot (`layer-court-1798245714`, exact theme panel/root pixels,
+  stacking scalar oracle, input routing, idle+active worker kill byte-exact
+  restoration, unchanged connections/PIDs, post-recovery proofs `ef`/`gh`);
+  explicit authority boundary 8/8 (`shell-1798245710`); `seam` PASS
+  (`seam-1798245718`); `gl-seam` 5/5 + 101 GL recoveries
+  (`gl-seam-1798245736`); bounded WM extended smoke 1000/1000
+  (`faults-extended-1798245782`); short synthetic guest `drm-session-court
+  --count 2 --max-seconds 60` PASS (`drm-session-court-1798245797`, QEMU
+  TCG/VKMS only, not physical GPU); `bench` 8/8 (`bench-1798245809`,
+  informational split budget FAIL 29.7% unchanged, no new performance claim;
+  unmanaged bench does not exercise layer-shell/WM scene paths).
+- **Reverse if:** waybar/gtk-layer-shell needs popups, output selection,
+  v5 exclusive-edge, IME or keyboard grabs for an observed real panel use
+  case (add only that bounded subset with protocol/error tests and a real
+  panel court first); panel pixel equality becomes non-deterministic from
+  theme/panel timers (keep court fixtures static or add a bounded deterministic
+  dynamic update check with explicit deltas); layer-shell surfaces require
+  worker-side work beyond ordered scene layers (extend Scene/Present with
+  proven ownership, never move authority scene/state into the worker); or
+  the theme adapter grows beyond exact `#RRGGBB` keys (introduce a bounded
+  validated file contract rather than executing shell/TOML). Keep the
+  authority thin/renderer-free and the worker replaceable.

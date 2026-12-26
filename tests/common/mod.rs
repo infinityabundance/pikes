@@ -28,6 +28,7 @@ use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, Que
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 pub const FIXTURE_WIDTH: u32 = 160;
 pub const FIXTURE_HEIGHT: u32 = 120;
@@ -120,6 +121,14 @@ pub fn expected_solid_scene(layers: &[SolidLayer]) -> Vec<u8> {
     out
 }
 
+/// One `zwlr_layer_surface_v1.configure` event observed by a client fixture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerConfigureRecord {
+    pub serial: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Parsed `wm_layout` status entry (see docs/contracts.md §21).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WmLayoutEntry {
@@ -189,6 +198,127 @@ pub fn parse_wm_layout(status: &BTreeMap<String, String>) -> Result<Vec<WmLayout
     Ok(out)
 }
 
+/// Parsed `layer_layout` status entry (see docs/contracts.md §23).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerLayoutEntry {
+    pub connection: u64,
+    pub surface: u64,
+    pub order: u64,
+    pub layer: u32,
+    pub anchors: u32,
+    pub req_w: u32,
+    pub req_h: u32,
+    pub exclusive_zone: i32,
+    pub margin_top: i32,
+    pub margin_right: i32,
+    pub margin_bottom: i32,
+    pub margin_left: i32,
+    pub keyboard: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub mapped: bool,
+    pub initial_configured: bool,
+    pub configured: bool,
+    pub serial: u32,
+    pub acked_serial: Option<u32>,
+    pub namespace_len: usize,
+}
+
+impl LayerLayoutEntry {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.connection, self.surface)
+    }
+}
+
+pub fn parse_layer_layout(
+    status: &BTreeMap<String, String>,
+) -> Result<Vec<LayerLayoutEntry>, String> {
+    let raw = status
+        .get("layer_layout")
+        .ok_or_else(|| "missing layer_layout status".to_string())?;
+    if raw == "-" || raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in raw.split(';') {
+        let fields: Vec<&str> = entry.split(':').collect();
+        if fields.len() != 23 {
+            return Err(format!("malformed layer_layout entry {entry:?}"));
+        }
+        let parse_u = |idx: usize| -> Result<u64, String> {
+            fields[idx]
+                .parse::<u64>()
+                .map_err(|_| format!("bad layer_layout field {idx} in {entry:?}"))
+        };
+        let parse_i = |idx: usize| -> Result<i32, String> {
+            fields[idx]
+                .parse::<i32>()
+                .map_err(|_| format!("bad layer_layout field {idx} in {entry:?}"))
+        };
+        let flag = |idx: usize| -> Result<bool, String> { Ok(parse_u(idx)? != 0) };
+        out.push(LayerLayoutEntry {
+            connection: parse_u(0)?,
+            surface: parse_u(1)?,
+            order: parse_u(2)?,
+            layer: parse_u(3)? as u32,
+            anchors: parse_u(4)? as u32,
+            req_w: parse_u(5)? as u32,
+            req_h: parse_u(6)? as u32,
+            exclusive_zone: parse_i(7)?,
+            margin_top: parse_i(8)?,
+            margin_right: parse_i(9)?,
+            margin_bottom: parse_i(10)?,
+            margin_left: parse_i(11)?,
+            keyboard: parse_u(12)? as u32,
+            x: parse_i(13)?,
+            y: parse_i(14)?,
+            width: parse_u(15)? as u32,
+            height: parse_u(16)? as u32,
+            mapped: flag(17)?,
+            initial_configured: flag(18)?,
+            configured: flag(19)?,
+            serial: parse_u(20)? as u32,
+            acked_serial: if fields[21] == "-" {
+                None
+            } else {
+                Some(
+                    fields[21]
+                        .parse::<u32>()
+                        .map_err(|_| format!("bad acked serial in {entry:?}"))?,
+                )
+            },
+            namespace_len: parse_u(22)? as usize,
+        });
+    }
+    Ok(out)
+}
+
+/// Parse `usable_area=x,y,w,h` from status.
+pub fn parse_usable_area(
+    status: &BTreeMap<String, String>,
+) -> Result<(i32, i32, u32, u32), String> {
+    let raw = status
+        .get("usable_area")
+        .ok_or_else(|| "missing usable_area status".to_string())?;
+    let fields: Vec<&str> = raw.split(',').collect();
+    if fields.len() != 4 {
+        return Err(format!("malformed usable_area {raw:?}"));
+    }
+    let parse_i = |idx: usize| -> Result<i32, String> {
+        fields[idx]
+            .parse::<i32>()
+            .map_err(|_| format!("bad usable_area field {idx}"))
+    };
+    let parse_u = |idx: usize| -> Result<u32, String> {
+        fields[idx]
+            .parse::<u32>()
+            .map_err(|_| format!("bad usable_area field {idx}"))
+    };
+    Ok((parse_i(0)?, parse_i(1)?, parse_u(2)?, parse_u(3)?))
+}
+
 /// wl_shm pool/buffer geometry supplied by hostile-input tests.
 #[derive(Clone, Copy, Debug)]
 pub struct BufferSpec {
@@ -248,6 +378,7 @@ struct LaunchSpec<'a> {
     output_fault: Option<&'a str>,
     presenter: Option<&'a str>,
     wm: bool,
+    theme_path: Option<&'a Path>,
 }
 
 impl<'a> LaunchSpec<'a> {
@@ -262,6 +393,7 @@ impl<'a> LaunchSpec<'a> {
             output_fault: None,
             presenter: None,
             wm: false,
+            theme_path: None,
         }
     }
 }
@@ -287,6 +419,15 @@ impl SessionProc {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
         spec.worker_fault = worker_fault;
         spec.wm = true;
+        Self::launch_internal(spec)
+    }
+
+    /// Launch the M1.2/M1.3 authority WM with an Omarchy `colors.toml` theme
+    /// file for the output background.
+    pub fn launch_wm_with_theme(theme_path: &Path) -> Self {
+        let mut spec = LaunchSpec::new(1000, 3000);
+        spec.wm = true;
+        spec.theme_path = Some(theme_path);
         Self::launch_internal(spec)
     }
 
@@ -384,6 +525,7 @@ impl SessionProc {
             output_fault,
             presenter,
             wm,
+            theme_path,
         } = spec;
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -427,6 +569,9 @@ impl SessionProc {
         }
         if wm {
             cmd.arg("--wm");
+        }
+        if let Some(theme_path) = theme_path {
+            cmd.arg("--theme").arg(theme_path);
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -808,6 +953,8 @@ struct ClientState {
     pointer_buttons: Vec<PointerButtonRecord>,
     pointer_axes: Vec<PointerAxisRecord>,
     pointer_frames: u32,
+    layer_configures: Vec<LayerConfigureRecord>,
+    layer_closed: u32,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -895,6 +1042,45 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
             xdg_surface.ack_configure(serial);
             state.configured = true;
             state.configure_count = state.configure_count.saturating_add(1);
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zwlr_layer_shell_v1::ZwlrLayerShellV1,
+        _event: zwlr_layer_shell_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => state.layer_configures.push(LayerConfigureRecord {
+                serial,
+                width,
+                height,
+            }),
+            zwlr_layer_surface_v1::Event::Closed => {
+                state.layer_closed = state.layer_closed.saturating_add(1);
+            }
+            _ => {}
         }
     }
 }
@@ -2127,6 +2313,552 @@ impl WmFixtureClient {
             "remap initial configure",
         )?;
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+}
+
+/// Real Wayland layer-shell SHM client fixture for the M1.3 protocol and
+/// stacking tests. It creates one `zwlr_layer_surface_v1` on a wl_surface and
+/// never reconnects; configures are recorded raw unless the caller uses the
+/// convenience acknowledge helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureLayer {
+    Background,
+    Bottom,
+    Top,
+    Overlay,
+}
+
+impl FixtureLayer {
+    fn to_client(self) -> zwlr_layer_shell_v1::Layer {
+        match self {
+            Self::Background => zwlr_layer_shell_v1::Layer::Background,
+            Self::Bottom => zwlr_layer_shell_v1::Layer::Bottom,
+            Self::Top => zwlr_layer_shell_v1::Layer::Top,
+            Self::Overlay => zwlr_layer_shell_v1::Layer::Overlay,
+        }
+    }
+
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Background => 0,
+            Self::Bottom => 1,
+            Self::Top => 2,
+            Self::Overlay => 3,
+        }
+    }
+}
+
+fn client_anchor_from_bits(bits: u32) -> zwlr_layer_surface_v1::Anchor {
+    let mut anchor = zwlr_layer_surface_v1::Anchor::empty();
+    if bits & 1 != 0 {
+        anchor |= zwlr_layer_surface_v1::Anchor::Top;
+    }
+    if bits & 2 != 0 {
+        anchor |= zwlr_layer_surface_v1::Anchor::Bottom;
+    }
+    if bits & 4 != 0 {
+        anchor |= zwlr_layer_surface_v1::Anchor::Left;
+    }
+    if bits & 8 != 0 {
+        anchor |= zwlr_layer_surface_v1::Anchor::Right;
+    }
+    anchor
+}
+
+pub struct LayerFixtureClient {
+    conn: Connection,
+    event_queue: EventQueue<ClientState>,
+    state: ClientState,
+    qh: QueueHandle<ClientState>,
+    compositor: wl_compositor::WlCompositor,
+    shm: wl_shm::WlShm,
+    layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
+    surface: wl_surface::WlSurface,
+    layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
+    file: File,
+    pool: wl_shm_pool::WlShmPool,
+    buffers: Vec<wl_buffer::WlBuffer>,
+    next_frame: u64,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    extra_surfaces: Vec<wl_surface::WlSurface>,
+}
+
+impl LayerFixtureClient {
+    pub fn connect(
+        socket_path: &Path,
+        layer: FixtureLayer,
+        namespace: &str,
+        with_seat: bool,
+    ) -> Result<Self, String> {
+        let mut client = Self::connect_deferred(socket_path, with_seat)?;
+        client.get_layer(layer, namespace);
+        client.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(client)
+    }
+
+    /// Connect and create a wl_surface without requesting a layer role yet
+    /// (used to create two surfaces then insert them in reverse order).
+    pub fn connect_deferred(socket_path: &Path, with_seat: bool) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, event_queue) =
+            registry_queue_init::<ClientState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let state = ClientState::default();
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 4..=4, ())
+            .map_err(|e| format!("bind compositor: {e:?}"))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind shm: {e:?}"))?;
+        let layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = globals
+            .bind(&qh, 1..=4, ())
+            .map_err(|e| format!("bind zwlr_layer_shell_v1: {e:?}"))?;
+        let (seat, keyboard, pointer) = if with_seat {
+            let seat: wl_seat::WlSeat = globals
+                .bind(&qh, 5..=5, ())
+                .map_err(|e| format!("bind wl_seat: {e:?}"))?;
+            let keyboard = seat.get_keyboard(&qh, ());
+            let pointer = seat.get_pointer(&qh, ());
+            (Some(seat), Some(keyboard), Some(pointer))
+        } else {
+            (None, None, None)
+        };
+        let surface = compositor.create_surface(&qh, ());
+        let file = make_memfd(
+            "pikes-layer-client-shm",
+            u64::from(OUTPUT_WIDTH) * u64::from(OUTPUT_HEIGHT) * 4,
+        );
+        let pool_size = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as i32;
+        let pool = shm.create_pool(file.as_fd(), pool_size, &qh, ());
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(Self {
+            conn,
+            event_queue,
+            state,
+            qh,
+            compositor,
+            shm,
+            layer_shell,
+            surface,
+            layer_surface: None,
+            file,
+            pool,
+            buffers: Vec::new(),
+            next_frame: 0,
+            seat,
+            keyboard,
+            pointer,
+            extra_surfaces: Vec::new(),
+        })
+    }
+
+    /// Issue a second `get_layer_surface` for the already-roled wl_surface.
+    pub fn request_second_layer_surface(&mut self) {
+        let _ = self.layer_shell.get_layer_surface(
+            &self.surface,
+            None,
+            zwlr_layer_shell_v1::Layer::Top,
+            "dup".to_string(),
+            &self.qh,
+            (),
+        );
+        let _ = self.conn.flush();
+    }
+
+    /// Attach/commit a buffer and then request a layer surface on that
+    /// already-constructing wl_surface (must raise already_constructed).
+    pub fn request_layer_on_committed_surface(&mut self) -> Result<(), String> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let buffer = self
+            .pool
+            .create_buffer(0, 8, 8, 32, wl_shm::Format::Xrgb8888, &self.qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let _ = self.layer_shell.get_layer_surface(
+            &surface,
+            None,
+            zwlr_layer_shell_v1::Layer::Top,
+            "buffered".to_string(),
+            &self.qh,
+            (),
+        );
+        self.extra_surfaces.push(surface);
+        self.buffers.push(buffer);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_wl_surface_first(&mut self) -> Result<(), String> {
+        self.surface.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn surface_id(&self) -> u32 {
+        self.surface.id().protocol_id()
+    }
+
+    pub fn layer_shell(&self) -> &zwlr_layer_shell_v1::ZwlrLayerShellV1 {
+        &self.layer_shell
+    }
+
+    pub fn surface(&self) -> &wl_surface::WlSurface {
+        &self.surface
+    }
+
+    /// Request the layer role on this client's existing wl_surface.
+    pub fn get_layer(&mut self, layer: FixtureLayer, namespace: &str) {
+        let layer_surface = self.layer_shell.get_layer_surface(
+            &self.surface,
+            None,
+            layer.to_client(),
+            namespace.to_string(),
+            &self.qh,
+            (),
+        );
+        self.layer_surface = Some(layer_surface);
+    }
+
+    pub fn flush(&self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn ls(&self) -> &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1 {
+        self.layer_surface
+            .as_ref()
+            .expect("layer surface role not created")
+    }
+
+    pub fn layer_surface(&self) -> &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1 {
+        self.ls()
+    }
+
+    pub fn set_size(&self, width: u32, height: u32) {
+        self.ls().set_size(width, height);
+    }
+
+    pub fn set_anchor(&self, bits: u32) {
+        self.ls().set_anchor(client_anchor_from_bits(bits));
+    }
+
+    pub fn set_exclusive_zone(&self, zone: i32) {
+        self.ls().set_exclusive_zone(zone);
+    }
+
+    pub fn set_margin(&self, top: i32, right: i32, bottom: i32, left: i32) {
+        self.ls().set_margin(top, right, bottom, left);
+    }
+
+    pub fn set_keyboard_interactivity(&self, value: u32) {
+        let value = match value {
+            0 => zwlr_layer_surface_v1::KeyboardInteractivity::None,
+            1 => zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+            _ => zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand,
+        };
+        self.ls().set_keyboard_interactivity(value);
+    }
+
+    pub fn set_layer(&self, layer: FixtureLayer) {
+        self.ls().set_layer(layer.to_client());
+    }
+
+    pub fn configure_count(&self) -> usize {
+        self.state.layer_configures.len()
+    }
+
+    pub fn configures(&self) -> &[LayerConfigureRecord] {
+        &self.state.layer_configures
+    }
+
+    pub fn last_configure(&self) -> Option<LayerConfigureRecord> {
+        self.state.layer_configures.last().copied()
+    }
+
+    pub fn layer_closed_count(&self) -> u32 {
+        self.state.layer_closed
+    }
+
+    pub fn key_events(&self) -> &[KeyRecord] {
+        &self.state.key_events
+    }
+
+    pub fn keyboard_enters(&self) -> &[KeyboardEnterRecord] {
+        &self.state.keyboard_enters
+    }
+
+    pub fn keyboard_leaves(&self) -> &[KeyboardLeaveRecord] {
+        &self.state.keyboard_leaves
+    }
+
+    pub fn pointer_enters(&self) -> &[PointerEnterRecord] {
+        &self.state.pointer_enters
+    }
+
+    pub fn pointer_leaves(&self) -> &[PointerLeaveRecord] {
+        &self.state.pointer_leaves
+    }
+
+    pub fn pointer_buttons(&self) -> &[PointerButtonRecord] {
+        &self.state.pointer_buttons
+    }
+
+    pub fn modifier_events(&self) -> &[ModifierRecord] {
+        &self.state.modifier_events
+    }
+
+    pub fn wait_seat_capabilities(&mut self, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "layer seat capabilities", |s| {
+            s.seat_capabilities.is_some()
+        })
+    }
+
+    pub fn wait_key_count(&mut self, count: usize, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "layer key count", |s| s.key_events.len() >= count)
+    }
+
+    pub fn wait_keyboard_enter_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "layer keyboard enter count", |s| {
+            s.keyboard_enters.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_enter_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "layer pointer enter count", |s| {
+            s.pointer_enters.len() >= count
+        })
+    }
+
+    fn pump_state_until<F: FnMut(&ClientState) -> bool>(
+        &mut self,
+        timeout: Duration,
+        what: &str,
+        condition: F,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            condition,
+            timeout,
+            what,
+        )
+    }
+
+    pub fn pump(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let ms = remaining.as_millis().min(10) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms.max(1) * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bufferless commit used for the initial layer-shell handshake (or a
+    /// state-only update). Does not wait for the configure event.
+    pub fn commit_bufferless(&mut self) -> Result<(), String> {
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn wait_configure_count(&mut self, count: usize, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "layer configure", |s| {
+            s.layer_configures.len() >= count
+        })
+    }
+
+    pub fn ack_configure(&mut self, serial: u32) -> Result<(), String> {
+        self.ls().ack_configure(serial);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    /// Complete the initial bufferless commit/configure/ack handshake.
+    pub fn handshake(&mut self, timeout: Duration) -> Result<LayerConfigureRecord, String> {
+        let before = self.state.layer_configures.len();
+        self.commit_bufferless()?;
+        self.wait_configure_count(before + 1, timeout)?;
+        let configure = self
+            .state
+            .layer_configures
+            .last()
+            .copied()
+            .ok_or_else(|| "missing layer configure".to_string())?;
+        self.ack_configure(configure.serial)?;
+        Ok(configure)
+    }
+
+    fn write_solid(&self, color: [u8; 4], width: u32, height: u32) -> Result<(), String> {
+        let need = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "solid size overflow".to_string())?;
+        let max = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize;
+        if width == 0 || height == 0 || need > max {
+            return Err(format!("invalid solid geometry {width}x{height}"));
+        }
+        let pixels = solid_pixels(color, width, height);
+        self.file
+            .write_all_at(&pixels, 0)
+            .map_err(|e| format!("write solid: {e}"))
+    }
+
+    pub fn overwrite_backing(&self, color: [u8; 4], width: u32, height: u32) -> Result<(), String> {
+        self.write_solid(color, width, height)
+    }
+
+    /// Commit a solid buffer frame (creating a fresh pool buffer) without
+    /// waiting for callback/release. Returns `(seq, released_before)`.
+    pub fn begin_solid(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<(u64, u64), String> {
+        self.write_solid(color, width, height)?;
+        let buffer = self.pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Xrgb8888,
+            &self.qh,
+            (),
+        );
+        self.buffers.push(buffer.clone());
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let released_before = self.state.released;
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage(0, 0, width as i32, height as i32);
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok((seq, released_before))
+    }
+
+    pub fn wait_callback_and_release(
+        &mut self,
+        seq: u64,
+        released_before: u64,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "layer callback", |s| {
+            s.callbacks_done.contains(&seq)
+        })?;
+        self.pump_state_until(timeout, "layer release", |s| s.released > released_before)?;
+        Ok(())
+    }
+
+    /// Commit a solid buffer frame (creating a fresh pool buffer) and wait for
+    /// the authority's callback and buffer release.
+    pub fn commit_solid(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let (seq, released_before) = self.begin_solid(color, width, height)?;
+        self.wait_callback_and_release(seq, released_before, timeout)?;
+        Ok(seq)
+    }
+
+    /// State-only commit (no buffer attached, already mapped) that flushes the
+    /// request and waits for the authority to deliver any new configure.
+    pub fn state_only_commit(&mut self) -> Result<(), String> {
+        self.commit_bufferless()
+    }
+
+    /// Unmap by attaching a null buffer and committing, keeping protocol
+    /// objects alive for remap.
+    pub fn unmap(&mut self) -> Result<(), String> {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_layer_surface(&mut self) -> Result<(), String> {
+        if let Some(layer_surface) = self.layer_surface.take() {
+            layer_surface.destroy();
+        }
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_surface(&mut self) -> Result<(), String> {
+        if let Some(layer_surface) = self.layer_surface.take() {
+            layer_surface.destroy();
+        }
+        self.surface.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn wait_protocol_error(&mut self, timeout: Duration) -> Option<(u32, String)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(err) = self.conn.protocol_error() {
+                return Some((err.code, err.message));
+            }
+            let _ = self.event_queue.dispatch_pending(&mut self.state);
+            if let Some(err) = self.conn.protocol_error() {
+                return Some((err.code, err.message));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(
+                fd,
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 5_000_000,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
     }
 }
 

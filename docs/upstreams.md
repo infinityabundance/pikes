@@ -17,12 +17,12 @@ lab's pinned Cargo cache (`lab/.state/cargo/registry/src/...`).
 |---|---|---|
 | Base image | `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334` | `lab/manifest.env`, `lab/image.lock` |
 | Arch package snapshot | `2026/12/20` | `lab/image.lock` |
-| Lab image (current, M1.1 real terminal app) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-app`, id `sha256:05d39d50f63fc21fb35ba9cf4e63b6f3259ec482776db999ad61e8ebf743e254` | `lab/image.lock`; `./lab/run doctor` PASS; supersedes historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
-| Package manifest (current, M1.1 real terminal app) | 231 packages, sha256 `d40badec86a55ca65b7aefe5f2a575ad8154bc5e617a4364ac69842fe4ebc333`; **no python**, no `llvm-lit`; adds QEMU `11.1.4-1` and M1.1 `foot 1.29.0-2`, `ttf-dejavu 2.37+18+g9b5d1b2f-8` (+ transitive `fcft`, `fontconfig`, `freetype2`, `graphite`, `harfbuzz`, `libutf8proc`) | `lab/image-packages.lock`; historical 223-package `-m2-drm` manifest sha256 `b56d0248c590beffeab73aa1f5ea4b40143e46d5c7c17b1fc4ff1fc85d16d38c`, M2 Step 0 190-package `a1b3ff37…` and 168-package `7bd97da8…` are superseded |
+| Lab image (current, M1.3 real layer-shell panel + terminal) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-layer`, id `sha256:dced8cf0dcd063f1942be61738844e3da0339fbf002bcddc7e28955370289d9b` | `lab/image.lock`; `./lab/run doctor` PASS (`doctor-1798245635`), built `image-1798245575`; supersedes M1.1 `-m3-app` (`sha256:05d39d50…`), historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
+| Package manifest (current, M1.3 real layer-shell panel + terminal) | 334 packages, sha256 `9ba7d0e91799abb7aa1d38d474563ddcbd999fac109cf5fbea11555d4f75b338`; **no python**, no `llvm-lit`; includes QEMU `11.1.4-1`, M1.1 `foot 1.29.0-2`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`/`fcft`/`fontconfig`, and M1.3 `waybar 0.16.0-3` + `gtk-layer-shell 0.10.1-1` + `gtk3 1:3.24.52-2`/`gtkmm3 3.24.11-1`/`jsoncpp 1.9.8-1` (+ GTK/cairo/pango/dconf etc. transitive stack) | `lab/image-packages.lock`; M1.1 231-package `-m3-app` manifest sha256 `d40badec86a55ca65b7aefe5f2a575ad8154bc5e617a4364ac69842fe4ebc333`, 223-package `-m2-drm` `b56d0248c590beffeab73aa1f5ea4b40143e46d5c7c17b1fc4ff1fc85d16d38c`, M2 Step 0 190-package `a1b3ff37…` and 168-package `7bd97da8…` are superseded |
 | Rust toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Arch `rust 1:1.100.1-2`; `cargo-clippy` and `rustfmt` present; **no python**, no node | `./lab/run doctor` PASS |
 | Omarchy source | tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1`, `https://github.com/omacom/omarchy.git` | `lab/omarchy.lock`, `lab/manifest.env`, `./lab/run doctor` PASS |
 | Omarchy fixture root | `/usr/share/omarchy`, sparse checkout of `/bin/ /default/ /config/ /shell/ /test/ /docs/ /agents/ /migrations/ /manual/ /themes/*/colors.toml` | `lab/manifest.env`; **not** a full shell install (see `docs/compatibility.md`) |
-| Key image packages | `wayland 1.26.0-1`, `wayland-protocols 1.50-1`, `libxkbcommon 1.13.3-1`, `gcc 16.2.1+r23+gd564253eb6c8-1`, `glibc 2.44+r95+ga19add984c22-1`, `gawk 5.4.2-1`, `bash 5.3.20-1`; M2 additions `mesa 1:26.3.2-1`, `libdrm 2.4.134-1`, `seatd 0.9.3-1`, `systemd-libs 262.2-1`, `libglvnd 1.7.1-1`, `libinput 1.33.1-1`; M2-drm additions `qemu-system-x86 11.1.4-1`, `qemu-img 11.1.4-1`, `qemu-hw-display-virtio-gpu 11.1.4-1`, `qemu-hw-display-virtio-gpu-pci 11.1.4-1`, `cpio 2.15-3`; M1.1 additions `foot 1.29.0-2`, `fcft 3.3.3-1`, `fontconfig 2:2.18.4-1`, `freetype2 2.15.0-1`, `graphite 1:1.3.15-1`, `harfbuzz 15.2.0-1`, `libutf8proc 2.12.0-1`, `ttf-dejavu 2.37+18+g9b5d1b2f-8` | `lab/image-packages.lock` |
+| Key image packages | `wayland 1.26.0-1`, `wayland-protocols 1.50-1`, `libxkbcommon 1.13.3-1`, `gcc 16.2.1+r23+gd564253eb6c8-1`, `glibc 2.44+r95+ga19add984c22-1`, `gawk 5.4.2-1`, `bash 5.3.20-1`; M2 additions `mesa 1:26.3.2-1`, `libdrm 2.4.134-1`, `seatd 0.9.3-1`, `systemd-libs 262.2-1`, `libglvnd 1.7.1-1`, `libinput 1.33.1-1`; M2-drm additions `qemu-system-x86 11.1.4-1`, `qemu-img 11.1.4-1`, `qemu-hw-display-virtio-gpu 11.1.4-1`, `qemu-hw-display-virtio-gpu-pci 11.1.4-1`, `cpio 2.15-3`; M1.1 additions `foot 1.29.0-2`, `fcft 3.3.3-1`, `fontconfig 2:2.18.4-1`, `freetype2 2.15.0-1`, `graphite 1:1.3.15-1`, `harfbuzz 15.2.0-1`, `libutf8proc 2.12.0-1`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`; M1.3 additions `waybar 0.16.0-3`, `gtk-layer-shell 0.10.1-1`, `gtk3 1:3.24.52-2`, `gtkmm3 3.24.11-1`, `jsoncpp 1.9.8-1` (+ GTK/cairo/pango/dconf/dbusmenu etc. transitive) | `lab/image-packages.lock` |
 | Docker | `Docker version 29.1.5, build 0e6fee6`; host cgroup v2 controllers `cpuset cpu io memory hugetlb pids rdma misc dmem` | `./lab/run doctor` |
 
 **Superseded/historical image record:** the earlier `pikes-lab-omarchy:4.6.3-arch2026-12-20`
@@ -36,8 +36,9 @@ libseat, libudev and libinput. The M2 Step 0 image
 packages) is also historical (records `c8b68d2` through `d56f290`/`333e6d4`,
 QEMU absent), and the M2-drm image `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-drm`
 (id `sha256:2091d47b…`, 223 packages, QEMU guest toolchain) is historical for
-the guest records; the current `-m3-app` image adds the M1.1 `foot` terminal and
-DejaVu font packages listed below.
+the guest records; the M1.1 `-m3-app` image added the `foot` terminal and DejaVu
+font packages, and the current `-m3-layer` image adds the M1.3 real panel
+`waybar`/GTK3 stack listed below.
 
 ### M2 Step 0 accelerated inputs and seam probe (`c8b68d2`)
 
@@ -283,6 +284,80 @@ DejaVu font packages listed below.
   multi-layout, clipboard transfer, popups or subsurface composition is
   claimed.
 
+### M1.3 real layer-shell panel and Omarchy theme inputs (`waybar`)
+
+- **Image pin:** `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-layer`, id
+  `sha256:dced8cf0dcd063f1942be61738844e3da0339fbf002bcddc7e28955370289d9b`,
+  base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  Arch snapshot `2026/12/20`, Rust `1.100.1`, Omarchy `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1` unchanged, 334 packages,
+  `packages_sha256`
+  `9ba7d0e91799abb7aa1d38d474563ddcbd999fac109cf5fbea11555d4f75b338`
+  (built via `./lab/run image`, artifact `image-1798245575`; no python, no
+  `llvm-lit`). `PIKES_PACKAGES` appends `waybar`; `yambar` was checked first
+  and is **not present at the pinned Arch snapshot** (`error: target not found:
+  yambar`), so the real unmodified panel fallback is `waybar 0.16.0-3`
+  (banner `Waybar v0.16.0`; observed version and banner in `lab/image.lock`
+  and verified by `./lab/run doctor`). Transitive panel stack observed in
+  `lab/image-packages.lock`: `gtk-layer-shell 0.10.1-1`, `gtk3 1:3.24.52-2`,
+  `gtkmm3 3.24.11-1`, `jsoncpp 1.9.8-1`, plus GTK/cairo/pango/gdk-pixbuf/
+  dconf/dbusmenu/playerctl/libpulse etc.; existing `ttf-dejavu
+  2.37+18+g9b5d1b2f-8`, `fontconfig 2:18.4-1`, `fcft 3.3.3-1` cover text
+  rendering. Waybar's non-fatal private-lab warnings (no D-Bus portal/system
+  bus machine-id) are expected; `waybar --version` emits a timestamped log
+  line to stdout before `Waybar v0.16.0`, so lab capture extracts the stable
+  `Waybar` line.
+- **Observed waybar startup requirements (lab probe):** in addition to the
+  existing `wl_compositor`, `wl_subcompositor` (Smithay), `wl_shm`,
+  `xdg_wm_base`, `wl_seat`, `wl_data_device_manager`, `wl_output` and the new
+  `zwlr_layer_shell_v1`, waybar's output detection requires
+  `zxdg_output_manager_v1` (bound at v2/v3; Smithay
+  `OutputManagerState::new_with_xdg_output::<SessionState>` advertises v3,
+  logical position/size, name and description). It creates a top layer
+  surface with namespace `waybar`, attaches NULL then commits bufferless for
+  the initial configure handshake, sets keyboard interactivity `none`, some
+  exclusive zone, anchor top|left|right, zero margins and size `0×24`. The
+  authority accepts `attach(nil)` as bufferless and treats layer state as
+  double-buffered on commit.
+- **Protocol XML:** pinned in Cargo cache
+  `wayland-protocols-wlr-0.3.8/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml`
+  (interface highest version 5). Pikes advertises `zwlr_layer_shell_v1` **v4**
+  only and implements only the documented minimal subset (`get_layer_surface`,
+  `set_size`, `set_anchor`, `set_margin`, `set_exclusive_zone`,
+  `set_keyboard_interactivity`, `set_layer`, `ack_configure`, `destroy`;
+  rejects `get_popup`; no `set_exclusive_edge`/v5, no popups, no IME).
+  `src/session/wayland.rs` imports server types through
+  `smithay::reexports::wayland_protocols_wlr`; `tests/common/mod.rs` and
+  `tests/layer_shell.rs` use the same pinned 0.3.8 crate as a client dev-
+  dependency (already in `Cargo.lock`, offline cached).
+- **Pinned Omarchy theme input:** actual sparse fixture file
+  `/usr/share/omarchy/themes/tokyo-night/colors.toml` (not synthesized):
+  `background = "#1a1b26"`, `foreground = "#a9b1d6"`, `accent = "#7aa2f7"`.
+  Authority `--theme PATH` uses the bounded three-key parser
+  (`src/core/theme.rs`, ≤64 KiB/1024 lines, exact `#RRGGBB`; no shell/TOML
+  engine; fallback default on missing/malformed) and passes the derived XRGB
+  background to `pikes worker --background`; `lab/theme_panel_config.sh` is
+  the POSIX `sh`+`awk` fixture adapter generating static waybar config/style
+  from the identical three keys. No full theme database, asset, font/icon
+  engine, shell theme IPC or Quickshell/Hyprland compatibility is claimed.
+- **Observed layer/theme lab facts:** real waybar panel and real unmodified
+  `foot 1.29.0-2` coexist on the single fixed 320×240 headless output: top
+  panel maps at `(0,0,320,24)` with exclusive zone 24 and usable area
+  `(0,24,320,216)`; `foot` tiles at `(0,24,320,216)`; exact theme pixel
+  regions: center top band `x=100..220,y=0..24` = `#1a1b26`, ≥200 accent
+  `#7aa2f7` pixels in `x=0..80,y=0..24`, ≥200 foreground `#a9b1d6` pixels in
+  `x=250..320,y=0..24`; workspace-2 empty area all exact root `#1a1b26`.
+  Idle and active (`restore_pause`) worker SIGKILL restore byte-exact panel +
+  terminal frames with unchanged panel/foot PIDs and both accepted
+  connections; post-recovery typed PTY proofs `ef`/`gh`; clean teardown. See
+  `docs/evidence.md` and `docs/contracts.md` §23.
+- **Non-claims:** waybar is the only real layer-shell panel tested and foot the
+  only real terminal; no GTK shell, Quickshell/Hyprland IPC, popups/IME/
+  input-method, layer-shell v5/exclusive-edge, output selection/removal/
+  `closed`, multi-output/hotplug, physical GPU/DRM/seat/logind/lock, broad app
+  or theme compatibility. Guest DRM courts remain synthetic virtual-kernel
+  evidence; the full 100k extended campaign was not rerun for this increment.
+
 ### Cargo dependencies (all locked in `Cargo.lock`)
 
 | Crate | Version | Checksum (sha256 prefix) | Notes |
@@ -291,6 +366,7 @@ DejaVu font packages listed below.
 | `wayland-server` | 0.31.14 | `0dde9c29be0f723a573977de51ee455bf3dfa03652730a74f9dd3b337e374d75` | server API |
 | `wayland-protocols` | 0.32.8 | `779075454e1e9a521794fed15886323ea0feda3f8b0fc1390f5398141310422a` | server + client features (client only for tests) |
 | `wayland-client` | 0.31.14 | `645c7c96bb74690c3189b5c9cb4ca1627062bb23693a4fad9d8c3de958260144` | dev-dependency |
+| `wayland-protocols-wlr` | 0.3.8 | already in `Cargo.lock` (Smithay transitive) | M1.3 dev-dependency with `features = ["client"]` for real layer-shell test fixtures; production server types via `smithay::reexports::wayland_protocols_wlr`, cached offline; no new production crate |
 | `wayland-backend` | 0.3.17 | `38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078` | pure-Rust backend; `use_system_lib` is not enabled in `Cargo.toml` |
 | `wayland-sys` | 0.31.11 | `d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be` | present through `wayland-protocols`/`smithay`; see hypothesis H2 |
 | `rustix` | 1.1.7 | `78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51` | features: fs, mm, net, pipe, process, event, time, system |
@@ -313,6 +389,7 @@ Protocol XML revisions vendored in `wayland-protocols-0.32.8/protocols/`
 | `stable/presentation-time/presentation-time.xml` | `wp_presentation` v2 | NOT IMPLEMENTED |
 | `stable/viewporter/viewporter.xml` | `wp_viewporter` v1 | NOT IMPLEMENTED |
 | `staging/ext-idle-notify/ext-idle-notify-v1.xml` | `ext_idle_notifier_v1` v2 | NOT IMPLEMENTED |
+| `wayland-protocols-wlr-0.3.8/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml` | `zwlr_layer_shell_v1` v5 in XML | M1.3 advertises only **v4** minimal panel subset; v5 `set_exclusive_edge`/popups/IME NOT IMPLEMENTED |
 | `staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml` | `ext_foreign_toplevel_list_v1` v1 | NOT IMPLEMENTED |
 
 Wayland core protocol sources are generated by `wayland-client`/`wayland-server`

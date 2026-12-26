@@ -2466,3 +2466,211 @@ full 100k campaign).
   distinction between scheduled-kill avoidance, guest-only keeper validation of
   pure pending-writeback termination, the still-wedging writeback-disable
   edge, and the upstream-open kernel limitation.
+
+## 23. M1.3 layer-shell panel subset, exclusive zones, stacking, Omarchy theme integration and renderer-crash survival (`layer-court`)
+
+- **Scope and non-claims:** Pikes implements a deliberately small
+  `zwlr_layer_shell_v1` / `zwlr_layer_surface_v1` subset so one real,
+  unmodified panel (`waybar 0.16.0-3` on the pinned `-m3-layer` image) can map
+  on the headless software output. This is not a full layer-shell
+  implementation: there are no popups (rejected), popup grabs, IME/
+  input-method, exclusive-edge v5, output-specific layer surfaces, layer
+  output removal/hotplug, subsurface composition or panel-side configuration
+  protocol. Layer surfaces are compositor-owned scene layers only; the
+  authority remains renderer-free and the worker stays replaceable. Omarchy
+  integration is limited to reading three exact `#RRGGBB` colors from a pinned
+  `themes/<name>/colors.toml` for the panel adapter and authority root
+  background; there is no general TOML parser, shell evaluation, theme
+  database, shell IPC, GTK shell or Quickshell/Hyprland compatibility claim.
+  All tests are headless software SHM with synthetic `ctl.sock` input; no
+  physical GPU/seat/logind/lock or multi-output/hotplug is claimed.
+- **Advertised protocol version and global:** the authority advertises
+  `zwlr_layer_shell_v1` version **4** (not 5), which covers the four layers,
+  `set_layer` (since 2), `destroy` (since 3) and `keyboard_interactivity`
+  `on_demand` (since 4). `set_exclusive_edge` (since 5) is not advertised and
+  is rejected as an unknown request by wayland-server. The global is created
+  only in the production session authority (`src/session/wayland.rs`); the
+  pure state is `src/core/layer.rs` (`#![deny(unsafe_code)]`). The pinned
+  protocol XML is `wayland-protocols-wlr 0.3.8`
+  `wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml` (highest version
+  in that XML is 5; Pikes intentionally advertises 4). Production server
+  types come via Smithay's reexport; `wayland-protocols-wlr = 0.3.8` is only
+  a client-enabled dev-dependency (already in `Cargo.lock`, cached offline).
+  The fixed single output `HEADLESS-1` is advertised with
+  `zxdg_output_manager_v1` v3 in addition to `wl_output` v4 (required by the
+  real waybar output detector); `get_layer_surface` accepts the output
+  argument (including NULL) but there is only one output, so no output
+  removal or `closed` event path exists in this milestone.
+- **Requests honoured and error mapping:**
+  - `zwlr_layer_shell_v1.get_layer_surface(id, surface, output, layer,
+    namespace)`: validates `layer` (`invalid_layer` 1 for unknown), rejects a
+    surface that already has a role (`role` 0), rejects a surface with a
+    non-null buffer pending/current or any prior wl_surface commit
+    (`already_constructed` 2; attaching a null buffer is treated as
+    bufferless, matching GTK/gtk-layer-shell), rejects namespaces longer than
+    `MAX_NAMESPACE_LEN=64` bytes and a 17th simultaneous layer surface
+    (`invalid_surface_state` 0 on the layer surface), then gives the
+    `zwlr_layer_surface_v1` role and records stable authority insertion order
+    (`LayerRegistry::insert`) and default state (background layer, no anchors,
+    size 0×0, zone 0, zero margins, keyboard `none`). `destroy` (v3) is a
+    clean no-op; client disconnect and wl_surface destruction retire the role
+    through Smithay destructor ordering regardless of destroy order.
+  - `zwlr_layer_surface_v1`: `set_size` (width/height each ≤
+    `MAX_SURFACE_DIM=4096`, else `invalid_size` 1); `set_anchor` (bitfield only
+    bits 0..3, else `invalid_anchor` 2); `set_exclusive_zone` (-1..=4096, else
+    `invalid_size` 1; -1 = do not reserve and do not move, 0 = neutral,
+    positive = reserve); `set_margin` (each component -4096..=4096, else
+    `invalid_size` 1); `set_keyboard_interactivity` (`none` 0, `exclusive` 1,
+    `on_demand` 2 since v4, else `invalid_keyboard_interactivity` 3);
+    `set_layer` (v2; invalid value raises shell `invalid_layer`);
+    `ack_configure`; `destroy`; `get_popup` is rejected with layer-surface
+    `invalid_surface_state` and no popup object is created. All requests are
+    applied to double-buffered `LayerState` on the owning `wl_surface.commit`;
+    invalid request values post a protocol error to the offending object only
+    and do not panic or touch accepted scene state. Per-session protocol
+    objects are bounded (≤ `MAX_LAYERS=16` layer surfaces; existing seat/
+    surface bounds unchanged).
+- **Configure/ack state machine:** after `get_layer_surface` the first
+  `wl_surface.commit` must be bufferless. A null-buffer attach (`attach(nil)`)
+  counts as bufferless for the initial handshake (real GTK panels do this).
+  The authority computes geometry/assigned size from the pending state and
+  sends `configure(serial, width, height)` with a non-zero monotonic serial
+  (incremented/wrapped skipping 0). The client must call `ack_configure` with
+  a serial that was sent, is > the last acknowledged serial and ≤ the latest
+  sent serial; zero/unknown/duplicate/stale acks post `invalid_surface_state`.
+  A buffer commit is accepted only after the initial configure and an ack of
+  the **latest** sent serial (`old_acked == Some(old_serial)`); a non-null
+  buffer before the initial configure/ack posts `invalid_surface_state`.
+  Subsequent state-only commits that change applied layer state or assigned
+  geometry send a new configure with a new serial; unchanged commits do not.
+  Geometry assignment follows the layer-shell rules in `core/layer.rs`:
+  zero size requires both opposite anchors (`invalid_size` otherwise),
+  margins apply only on anchored edges, two opposite anchors center an
+  explicit size or span available space for zero size, one anchor aligns to
+  that edge (+margin), no anchors center; coordinates are output-clamped and
+  checked. A null-buffer commit on a **mapped** surface unmaps it and resets
+  its configure state/geometry to post-role defaults while preserving
+  protocol identity, registry insertion order and monotonic serial/acked
+  watermark; null attach before mapping is only a state commit. Remap
+  requires a fresh bufferless commit → configure(serial) → ack → buffer
+  commit. Unmapped/covered layer commits follow existing release/callback
+  rules; fully covered updates still release the buffer and complete
+  callbacks without publishing a worker frame (existing D45 skip).
+- **Layers, explicit stacking and input focus:** scene stacking order is
+  background < bottom < regular toplevels/WM windows < top < overlay. Within a
+  layer, mapped surfaces keep stable **authority insertion order** assigned
+  at `get_layer_surface` (never surface protocol ids; opposite-id insertion
+  is verified against the independent scalar oracle). The ordered layer
+  vector is integrated into the existing explicit authority order / IPC v4
+  `LayerMeta.stack` bottom→top order and worker/GL/guest composition, so the
+  existing full/damage recomposition and unchanged-layer reuse rules apply.
+  Layer surfaces are not WM windows: they are excluded from `wm_layout`,
+  tiling, workspace membership, focus-cycle shortcuts and `wm_focus`; they
+  persist across WM workspace switches with their exclusive zones. Pointer
+  hit-testing is top-to-bottom overlay > top > regular toplevels > bottom >
+  background with stable in-layer order; `pointer_focus` follows the topmost
+  mapped surface under the pointer. Keyboard focus follows layer
+  interactivity: a mapped top/overlay surface with `exclusive` takes keyboard
+  focus away from regular toplevels; `on_demand` becomes focused on pointer
+  click; `none` never takes keyboard focus. While a layer owns keyboard
+  focus, key/modifier delivery goes to that layer and WM bound shortcuts are
+  not consumed; removing/unmapping the layer restores regular WM focus and
+  sends enter/leave. Physical held-key/modifier state remains authority-level
+  (D34) and input routing/status remains responsive while the worker stalls.
+- **Exclusive zones and usable area / atomic layout:** a positive
+  `exclusive_zone` reserves space only when its anchors deduce exactly one
+  edge by the normative rule: exactly one of top/bottom with 0 or 2
+  horizontal anchors, or exactly one of left/right with 0 or 2 vertical
+  anchors (i.e. an edge panel or an edge panel spanning both perpendicular
+  edges). It reserves `zone + margin_on_that_edge` (clamped ≥0 and to the
+  output axis); per edge, multiple mapped surfaces combine by **max**, not
+  sum; opposite edges clamp deterministically so usable area never leaves
+  the output (`usable_area = x,y,w,h` status; a fully reserved axis yields
+  zero extent). Zero and -1 zones reserve nothing; this minimal subset does
+  **not** reposition non-reserving (`0`/`-1`) layer surfaces around other
+  zones. WM tiling uses the usable area for regular windows: a single window
+  fills the usable rect (e.g. 320×216 below a 24 px top panel); multiple
+  windows tile columns inside it. Mapping, state/zone/size change, unmap or
+  destroy of a reserving panel recomputes struts/usable area and re-tiles
+  affected regular windows atomically in the same D42 WM/scene transaction
+  (one scene generation/message/frame); under backpressure the whole target
+  is deferred/coalesced in the single bounded pending target without partial
+  zone/layout/output/configures, and converges when budget frees. Workspace
+  switches keep layer registry, mapped surfaces and zones; hidden-workspace
+  regular windows remain hidden/retained under the zone. If no regular window
+  is affected, the output stays unchanged.
+- **Omarchy theme contract (minimal):** authority option `pikes session
+  --theme PATH` (and `pikes worker --background RRGGBB|#RRGGBB`) reads at most
+  `MAX_THEME_BYTES=64 KiB`/1024 lines of a pinned `colors.toml` directly (no
+  shell, no arbitrary command, no general TOML parser): simple `key =
+  "value"` lines; `#` full-line comments, `[section]` headers and unknown
+  keys ignored; `background`, `foreground` and `accent` must each be exact
+  `#RRGGBB`; malformed/oversized/missing input falls back to the existing
+  default background and status reports `theme_source=default` /
+  `theme_background=default`. On success status reports `theme_source=file`
+  and six-digit `theme_background`, and the authority passes the derived
+  XRGB background to the replaceable worker so root/empty-workspace and panel
+  pixels share the theme. `lab/theme_panel_config.sh COLORS_TOML OUTDIR
+  [HEIGHT]` is a POSIX `sh`+`awk` fixture adapter (no Python, no evaluation)
+  reading the same three keys, validating hex and emitting a deterministic
+  waybar `config.json` + `style.css`: one top bar (default height 24), static
+  left/right custom modules (no clock/scripts/interval updates so pixels do
+  not race recovery), window background = theme background, left module
+  background = theme accent with background-colored text, right module
+  background = theme foreground with background-colored text. The court reads
+  the actual pinned `/usr/share/omarchy/themes/tokyo-night/colors.toml`
+  (`#1a1b26`, `#a9b1d6`, `#7aa2f7`) and checks generated CSS contains those
+  exact hex values. Pixel checks compare exact XRGB bytes: top-band center
+  background region `x=100..220,y=0..24` all `#1a1b26`, ≥200 exact accent
+  pixels in `x=0..80,y=0..24`, ≥200 exact foreground pixels in
+  `x=250..320,y=0..24`; workspace-2 empty area `y=24..240` all exact theme
+  background (authority `--theme` root); no OCR or glyph oracle is used.
+- **Layer court (`tests/layer_court.rs`, `./lab/run layer-court`):** ignored
+  in the default suite; timeout `PIKES_LAYER_COURT_TIMEOUT=360`, offline,
+  private runtime/home, artifacts under `lab/artifacts/layer-court-*` with
+  summaries `layer-court-panel-terminal-recovery.txt` and
+  `layer-court-panel-stacking-input.txt` (plus console/cgroup metrics).
+  Scenario 1 (`real_panel_terminal_theme_recovery_and_panel_liveness`): real
+  unmodified waybar panel (actual theme adapter config) maps with
+  configure/ack (`layer=top`, anchors top|left|right, size 0×24, exclusive
+  zone 24, namespace `waybar`, configured/acked), reserves `usable_area=0,24,
+  320,216`; real unmodified foot terminal tiles at `(0,24,320,216)` with
+  configure 320×216; exact theme panel/root pixels as above; workspace switch
+  to 2 keeps panel/zone/mapped state and exact theme root; switch back
+  re-tiles; idle SIGKILL and active `restore_pause` SIGKILL of the
+  presentation worker restore byte-exact pre-kill pixels (panel+theme+tiled
+  terminal, FNV-1a hashes recorded), same epoch progression/new worker PID,
+  accepted/active connections and connection ids unchanged (2 connections,
+  panel+terminal, no reconnect), panel/terminal PIDs unchanged, panel layer
+  serial/acked/mapped/geometry unchanged, no stale/duplicate/rejected
+  completions; post-recovery synthetic typing reaches the focused foot PTY
+  (proof `ef`, then `gh` after active recovery) and the panel band remains
+  byte-identical; synthetic pointer over the panel selects the panel layer
+  with keyboard focus still on the terminal, synthetic click leaves it
+  mapped/rendered/alive; bound FD growth ≤+16 and authority RSS growth
+  ≤+32 MiB; clean teardown verifies panel/terminal/children/authority/worker
+  PIDs gone and each scenario <90 s. Scenario 2
+  (`real_panel_stacking_oracle_workspaces_and_input_routing`): real waybar
+  panel plus deterministic layer-shell SHM clients for background, two bottom
+  surfaces and two top surfaces created in opposite-id deferred order, a
+  regular `xdg_toplevel`, overlay, an exclusive-keyboard top client and an
+  on-demand top client; independent scalar oracle composes the authority
+  order background < bottom(early above late) < regular < panel(top, inserted
+  first) < top(late then early) < overlay and byte-compares full output,
+  including a content-only top update verified with `worker_damage_recomposes`
+  and workspace-2 hiding regular windows while layers/panel persist; pointer
+  routing to panel/on-demand/regular and keyboard routing (exclusive takes
+  focus, receives key/modifiers, WM shortcut not consumed; unmap restores
+  window focus; on-demand click takes focus; window click restores) are
+  exercised against the real panel. Bounds: ignored by default; invoked only
+  through `./lab/run layer-court`; no artificial sleep loop; no host devices.
+- **Default-suite coverage:** `tests/layer_shell.rs` (5 deterministic SHM
+  tests, no panel binary) covers handshake/configure/ack/error matrix and
+  lifecycle/destroy ordering/disconnect cleanup, stacking pixel oracle with
+  opposite-id order/damage/covered commit, exclusive-zone retiling/clamping/
+  workspace retention, keyboard interactivity/pointer/focus restoration, and
+  panel change under in-flight backpressure (atomic defer/coalesce/retry);
+  `src/core/layer.rs` and `src/core/theme.rs` carry pure geometry/strut/order/
+  bounds and bounded theme parser unit tests; `src/core/input.rs` adds layer
+  hit-testing/focus tests. Existing app-court, wm-court and D45 paths remain
+  green.
