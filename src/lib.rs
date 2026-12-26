@@ -15,5 +15,6 @@ pub mod backend;
 pub mod core;
 pub mod ctl;
 pub mod ipc;
+pub mod omarchy;
 pub mod output;
 pub mod session;

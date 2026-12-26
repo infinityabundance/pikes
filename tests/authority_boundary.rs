@@ -128,6 +128,20 @@ fn authority_modules_reference_no_renderer_or_drm_types() {
 }
 
 #[test]
+fn omarchy_adapter_is_production_neutral_and_executes_nothing() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest.join("src/omarchy.rs");
+    assert_no_forbidden_tokens(&path);
+    let source = fs::read_to_string(&path).expect("read src/omarchy.rs");
+    for token in ["Command::new", "std::process", "unsafe", "sh -c"] {
+        assert!(
+            !source.contains(token),
+            "src/omarchy.rs must stay a typed control-socket adapter without {token:?}"
+        );
+    }
+}
+
+#[test]
 fn accelerated_probe_is_cfg_gated_and_only_under_backend() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend_mod =

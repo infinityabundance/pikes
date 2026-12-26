@@ -3837,3 +3837,97 @@ integration or model is implemented.
   prove repeated switch safety); time-window failure criteria become necessary
   (requires deterministic clock policy outside pure core); or presenter
   selection becomes part of a public protocol/config surface.
+
+## D52 — M1.5 native Omarchy adapter, real Quickshell slice and end-to-end desktop recovery court
+
+- **Decision:** add the smallest native adapter and real Quickshell shell slice
+  that lets a recognizable Omarchy-style desktop (theme-colored bar with
+  workspace/focus/lock state + real terminals) run under Pikes and survive
+  presentation-worker kills, without building a Hyprland emulator or desktop
+  environment. The pinned Arch snapshot **does** contain `quickshell 0.3.2-1`
+  (QML dir `/usr/lib/qt6/qml/Quickshell`, depends on Qt6 6.12.1 base/
+  declarative/wayland/svg, libpipewire, polkit/PAM libraries, jemalloc/
+  cpptrace; no Python dependency), so the lab image `pikes-lab-omarchy:4.6.3-
+  arch2026-12-20-m1.5-quickshell` (id
+  `sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356`,
+  358 packages, manifest sha256
+  `6211d54da216e8d03b68b70bc39cf00be726f9770865f53c580e8f9b8c553c2e`, no
+  python) adds `quickshell` to the existing manifest; no Qt/Quickshell source
+  build was attempted and no Cargo crates were added. Real Quickshell runs the
+  Pikes-authored minimal QML slice `lab/omarchy-slice/shell.qml`; the fixture
+  `shell/shell.qml` and plugin/IPC framework are **not** run or claimed.
+- **Native adapter scope (`src/omarchy.rs`, `pikes omarchy-adapter`):** a
+  separate production-neutral process (no renderer/DRM/EGL/GBM/seat tokens, no
+  process spawn/exec, no unsafe) that reads only a bounded authority
+  `omarchy-state` `key=value` snapshot and submits only typed
+  `omarchy-workspace N` / `omarchy-focus next|prev` commands through the
+  existing private `ctl.sock`. The authority validates ranges, extra args,
+  `--wm` and unlocked state, hex-encodes bounded xdg title/app_id (128/64-byte
+  capped, control-stripped), exposes all three parsed Omarchy theme colors
+  (background/foreground/accent), and keeps all state/scene/lock/epoch
+  ownership. The shell-facing interface is a newline-delimited JSON
+  state/event/error protocol (closed event names, JSON escaping, 64 KiB/512
+  line/4096-byte/32-window/32-workspace bounds; strict response validation;
+  optional bounded 256 KiB event log off by default). It is deliberately **not**
+  Hyprland IPC, `.socket.sock`/`.socket2.sock`, `hyprctl`, `omarchy-shell` socket
+  framing or a general command dispatcher. Commands are rejected while
+  `locked`/non-`Unlocked` and reported truthfully; lock state remains
+  authority-owned/fail-closed.
+- **Shell slice (real Quickshell 0.3.2, software Qt backend):** one
+  `ShellRoot` + `PanelWindow` per screen, layer-shell namespace
+  `pikes-omarchy-slice`, top/left/right anchored, 24 px exclusive zone, theme
+  background, three 28x24 workspace blocks (active accent fill, inactive
+  background + foreground underline), focus label (`appId:title`,
+  `LOCKED:phase`, or `no-focus`), and a solid foreground status chip. It
+  parses adapter stdout with `SplitParser`; workspace clicks call
+  `Quickshell.execDetached` with the typed adapter `--workspace` command. No
+  plugins, services, Hyprland import, D-Bus/PAM, tray, notifications or assets.
+  The pinned package emits a non-fatal Qt version warning (built against
+  6.12.0, snapshot Qt 6.12.1); the real process still mapped/rendered and the
+  warning is recorded honestly as a package-state observation.
+- **Why this matters:** the adapter and shell are ordinary clients (the
+  adapter is not even a Wayland connection). The persistent authority still
+  owns scene, focus, workspace, layers, theme, lock and epochs; the worker only
+  renders. Killing the worker therefore leaves the real Quickshell process,
+  its spawned adapter process, both real foot processes and every Wayland
+  connection id unchanged, and restoration remains byte-exact for panel +
+  terminals + lock.
+- **Court (`./lab/run omarchy-court`, `tests/omarchy_court.rs`, feature
+  `lock-fixture`, `#[ignore]`, offline/bounded, artifacts
+  `lab/artifacts/omarchy-court-*`):** one scenario proves panel
+  layer/exclusive-zone/usable-area/namespace/theme pixels; adapter state +
+  diff events; two real `foot` terminals with distinct titles/app_id; focus
+  switching via real Alt+h shortcut and adapter `--focus next` with byte-exact
+  panel-band equality on return; adapter `--workspace 2`; a real synthetic
+  pointer click on the Quickshell workspace block switching back via QML
+  `MouseArea` -> adapter; PTY proofs `cd` (t1) and `ab,ef,gh,ij,kl,mn` (t2);
+  idle worker SIGKILL, active `restore_pause` + replacement SIGKILL, lock +
+  worker SIGKILL while locked, and unlock all restore exact desktop/lock
+  frames with unchanged shell/adapter/foot PIDs and connections `1,2,3`
+  (`1,2,3,4` while locked), truthful locked adapter state with commands
+  rejected, and continued typing (newest `omarchy-court-1798258057`: PASS,
+  968 ms, shell pid 17, adapter pid 23, 10 state/17 event lines, FD 21->23,
+  RSS 7528->8012 KiB). Fresh validation: image `image-1798257119`; doctor
+  `doctor-1798257998`; fmt-fix/fmt/clippy PASS; test **208 passed + 12
+  ignored** (`test-1798258023`); faults 101/101 copy + 101/101 arena
+  (`faults-1798258051`); app/wm/layer/lock courts 2/2, 2/2, 2/2, 4/4 and
+  fallback-court 6/6; bounded extended smokes headless/WM **1000/1000** each
+  (`faults-extended-1798258061`, `faults-extended-1798258071`); short guest
+  synthetic `drm-session-court --count 2 --max-seconds 60` PASS
+  (`drm-session-court-1798258084`, QEMU TCG/VKMS only, not physical).
+  `authority_boundary` is now 11/11 (adds adapter neutrality/no-exec check).
+  `seam`/`gl-seam` NOT RUN (shared composer/worker code unchanged); full
+  100,000-recovery campaign and `bench` NOT RUN (recovery state machines and
+  steady-state hot path unchanged; bounded smokes/courts cover this diff).
+- **Non-claims:** no complete Omarchy/Hyprland emulation or Hyprland IPC,
+  no fixture shell/plugin/`omarchy-shell` IPC/`applyTheme`/lock-plugin/PAM,
+  no live theme switch or assets, no hardware GPU/DRM/scanout, no physical
+  input/seatd/logind/libseat/VT/lock-auth UI, no multi-output or portal/
+  clipboard/idle/notifications/XWayland; software headless 320x240 lab only.
+- **Reverse if:** the fixture shell/plugin host itself must run (requires a
+  Hyprland-compatible backend or a much larger audited adapter/protocol
+  surface and explicit versioned contract), a general Hyprland IPC/`hyprctl`/
+  `Quickshell.Hyprland` interface is needed (must not fake compatibility),
+  production PAM/authentication or physical seat/GPU integration is attempted
+  (separate gates), or the adapter protocol grows beyond the closed observed
+  subset (re-audit bounds/ownership and update §28/D52).

@@ -2156,6 +2156,16 @@ impl WmFixtureClient {
         self.surface.id().protocol_id()
     }
 
+    pub fn set_title(&mut self, title: &str) {
+        self._toplevel.set_title(title.to_string());
+        let _ = self.conn.flush();
+    }
+
+    pub fn set_app_id(&mut self, app_id: &str) {
+        self._toplevel.set_app_id(app_id.to_string());
+        let _ = self.conn.flush();
+    }
+
     pub fn toplevel_configures(&self) -> &[ToplevelConfigureRecord] {
         &self.state.toplevel_configures
     }

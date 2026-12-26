@@ -68,7 +68,7 @@ use crate::core::presenter::{
     FallbackReason, PresenterFallback, PresenterOutcome, FALLBACK_MAX_CONSECUTIVE_FAILURES,
 };
 use crate::core::theme::{
-    parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex, MAX_THEME_BYTES,
+    parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex, ThemeColors, MAX_THEME_BYTES,
 };
 use crate::core::wm::{TileRect, Wm, WmCommand, WORKSPACE_COUNT};
 use crate::core::{
@@ -109,6 +109,12 @@ const TAKEOVER_TTL: Duration = Duration::from_secs(5);
 const XDG_TOPLEVEL_STATE_ACTIVATED: u8 = 4;
 /// Upper bound for the one-line status layout description.
 const MAX_WM_STATUS_BYTES: usize = 4096;
+/// Upper bound for the native Omarchy adapter state response.
+const MAX_OMARCHY_STATE_BYTES: usize = 16 * 1024;
+/// Bounded xdg_toplevel title/app_id labels retained by the authority for
+/// display to the native adapter (control characters stripped).
+pub(crate) const MAX_TITLE_BYTES: usize = 128;
+pub(crate) const MAX_APP_ID_BYTES: usize = 64;
 
 /// Bounds for the nonblocking private control socket. Accepted connections are
 /// served incrementally from the event loop; a slow or stalled control reader
@@ -563,6 +569,36 @@ pub(crate) struct XdgSurfaceRecord {
     pub configured_size: Option<(u32, u32)>,
     /// Last configured activated state sent by the minimal WM path.
     pub configured_active: bool,
+    /// Bounded, control-free xdg_toplevel title (M1.5 adapter display).
+    pub title: String,
+    /// Bounded, control-free xdg_toplevel app_id (M1.5 adapter display).
+    pub app_id: String,
+}
+
+/// Bound a client-supplied label for authority storage: drop control
+/// characters (no terminal/log injection) and truncate on a UTF-8 boundary to
+/// at most `max_bytes`.
+pub(super) fn bounded_label(input: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in input.chars() {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn hex_encode(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len() * 2);
+    for byte in input.as_bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// Authority-owned layer-shell protocol surface state (minimal
@@ -1068,9 +1104,12 @@ pub struct SessionState {
     /// removals, layer state changes and same-surface layer commits coalesce
     /// into it instead of queueing.
     pending_target: Option<PendingTarget>,
-    /// Theme background hex configured from a pinned Omarchy colors.toml, or
-    /// `None` when the default background is in use.
+    /// Theme colors configured from a pinned Omarchy colors.toml, or `None`
+    /// when the default background is in use. Only the three bounded hex
+    /// values parsed by `core::theme` are retained.
     theme_background: Option<String>,
+    theme_foreground: Option<String>,
+    theme_accent: Option<String>,
     wm_commands: u64,
     wm_tx_accepted: u64,
     wm_tx_deferred: u64,
@@ -1742,6 +1781,127 @@ impl SessionState {
         } else {
             text
         }
+    }
+
+    /// Bounded authority state snapshot for the native Omarchy adapter.
+    ///
+    /// Every value is authority-owned and either numeric, a validated label or
+    /// hex-encoded text; untrusted client strings never appear raw. Lines are
+    /// key=value and the whole response is capped at `MAX_OMARCHY_STATE_BYTES`.
+    fn omarchy_state_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "v=1");
+        let _ = writeln!(out, "wm={}", u8::from(self.config.wm_enabled));
+        let current = self.wm.current_workspace();
+        let _ = writeln!(out, "workspace={}", current + 1);
+        let _ = writeln!(out, "workspace_count={WORKSPACE_COUNT}");
+        for workspace in 0..WORKSPACE_COUNT {
+            let _ = writeln!(
+                out,
+                "workspace_entry={},{},{}",
+                workspace + 1,
+                u8::from(workspace == current),
+                self.wm.workspace_windows(workspace).len()
+            );
+        }
+        let focus = self.wm.focused();
+        let focus_key = focus
+            .map(|key| format!("{}:{}", key.connection.0, key.surface))
+            .unwrap_or_else(|| "-".to_string());
+        let (focus_app, focus_title) = focus.map(|key| self.window_labels(key)).unwrap_or_default();
+        let _ = writeln!(out, "focus_key={focus_key}");
+        let _ = writeln!(out, "focus_app_hex={}", hex_encode(&focus_app));
+        let _ = writeln!(out, "focus_title_hex={}", hex_encode(&focus_title));
+        let _ = writeln!(
+            out,
+            "locked={}",
+            u8::from(self.lock_phase != SessionLockPhase::Unlocked)
+        );
+        let _ = writeln!(out, "lock_phase={}", self.lock_phase.label());
+        let _ = writeln!(
+            out,
+            "theme_source={}",
+            if self.theme_background.is_some() {
+                "file"
+            } else {
+                "default"
+            }
+        );
+        let _ = writeln!(
+            out,
+            "theme_background={}",
+            self.theme_background.as_deref().unwrap_or("-")
+        );
+        let _ = writeln!(
+            out,
+            "theme_foreground={}",
+            self.theme_foreground.as_deref().unwrap_or("-")
+        );
+        let _ = writeln!(
+            out,
+            "theme_accent={}",
+            self.theme_accent.as_deref().unwrap_or("-")
+        );
+        let area = self.usable_area_for(&self.layer_stack);
+        let _ = writeln!(
+            out,
+            "usable_area={},{},{},{}",
+            area.x, area.y, area.width, area.height
+        );
+        let _ = writeln!(out, "layers_mapped={}", self.layer_stack.mapped_count());
+        let mut total = 0usize;
+        let mut emitted = 0usize;
+        let mut truncated = false;
+        for workspace in 0..WORKSPACE_COUNT {
+            let order = self.wm.workspace_windows(workspace);
+            let layout = self.wm.layout_in_area(workspace, area);
+            for (index, key) in order.iter().enumerate() {
+                total += 1;
+                if emitted >= MAX_LAYERS {
+                    truncated = true;
+                    continue;
+                }
+                let tile = layout.get(index).map(|(_, tile)| *tile).unwrap_or_default();
+                let (app_id, title) = self.window_labels(*key);
+                let focused = self.wm.focused_in(workspace) == Some(*key);
+                let visible = workspace == current && !tile.is_empty();
+                let line = format!(
+                    "window={}:{},{},{},{},{},{},{},{},{},{}\n",
+                    key.connection.0,
+                    key.surface,
+                    workspace + 1,
+                    tile.x,
+                    tile.y,
+                    tile.width,
+                    tile.height,
+                    u8::from(focused),
+                    u8::from(visible),
+                    hex_encode(&app_id),
+                    hex_encode(&title)
+                );
+                if out.len() + line.len() > MAX_OMARCHY_STATE_BYTES {
+                    truncated = true;
+                    continue;
+                }
+                out.push_str(&line);
+                emitted += 1;
+            }
+        }
+        let _ = writeln!(out, "windows_total={total}");
+        let _ = writeln!(out, "windows_emitted={emitted}");
+        let _ = writeln!(out, "truncated={}", u8::from(truncated));
+        out
+    }
+
+    fn window_labels(&self, key: SurfaceKey) -> (String, String) {
+        let Some(surface) = self.surfaces.get(&key) else {
+            return (String::new(), String::new());
+        };
+        let Some(record) = self.xdg_records.get(&surface.id()) else {
+            return (String::new(), String::new());
+        };
+        (record.app_id.clone(), record.title.clone())
     }
 
     fn journal_text(&self) -> String {
@@ -7325,6 +7485,14 @@ impl SessionState {
             self.theme_background.as_deref().unwrap_or("default")
         ));
         out.push_str(&format!(
+            "theme_foreground={}\n",
+            self.theme_foreground.as_deref().unwrap_or("-")
+        ));
+        out.push_str(&format!(
+            "theme_accent={}\n",
+            self.theme_accent.as_deref().unwrap_or("-")
+        ));
+        out.push_str(&format!(
             "theme_source={}\n",
             if self.theme_background.is_some() {
                 "file"
@@ -7400,6 +7568,53 @@ impl SessionState {
         let mut parts = command.split_whitespace();
         match parts.next() {
             Some("status") => format!("ok\n{}end\n", self.status_text()),
+            Some("omarchy-state") => {
+                if parts.next().is_some() {
+                    return "err usage: omarchy-state\n".to_string();
+                }
+                format!("ok\n{}end\n", self.omarchy_state_text())
+            }
+            Some("omarchy-workspace") => {
+                let value = parts.next();
+                let extra = parts.next();
+                let (Some(value), None) = (value, extra) else {
+                    return "err usage: omarchy-workspace N\n".to_string();
+                };
+                let Ok(workspace) = value.parse::<usize>() else {
+                    return "err invalid workspace\n".to_string();
+                };
+                if workspace == 0 || workspace > WORKSPACE_COUNT {
+                    return "err workspace out of range\n".to_string();
+                }
+                if !self.config.wm_enabled {
+                    return "err wm disabled\n".to_string();
+                }
+                if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+                    return "err locked\n".to_string();
+                }
+                self.wm_handle_command(WmCommand::SwitchWorkspace(workspace - 1));
+                format!("ok wm-workspace {workspace}\n")
+            }
+            Some("omarchy-focus") => {
+                let direction = parts.next();
+                let extra = parts.next();
+                let (Some(direction), None) = (direction, extra) else {
+                    return "err usage: omarchy-focus next|prev\n".to_string();
+                };
+                let command = match direction {
+                    "next" => WmCommand::FocusNext,
+                    "prev" => WmCommand::FocusPrev,
+                    _ => return "err invalid focus direction\n".to_string(),
+                };
+                if !self.config.wm_enabled {
+                    return "err wm disabled\n".to_string();
+                }
+                if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+                    return "err locked\n".to_string();
+                }
+                self.wm_handle_command(command);
+                format!("ok wm-focus {direction}\n")
+            }
             Some("journal") => {
                 if parts.next().is_some() {
                     return "err usage: journal\n".to_string();
@@ -7854,7 +8069,7 @@ fn publish_output_symlink(
 /// Read a pinned Omarchy `colors.toml` with a strict byte cap and deterministic
 /// parsing. Missing, oversized or malformed input returns `None` (default
 /// background fallback); no shell evaluation or external command is used.
-fn load_theme_background(path: &Path) -> Option<[u8; 4]> {
+fn load_theme_colors(path: &Path) -> Option<ThemeColors> {
     let file = File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take((MAX_THEME_BYTES + 1) as u64)
@@ -7864,8 +8079,7 @@ fn load_theme_background(path: &Path) -> Option<[u8; 4]> {
         return None;
     }
     let text = std::str::from_utf8(&bytes).ok()?;
-    let colors = parse_omarchy_colors(text)?;
-    Some(rgb_to_xrgb_bytes(colors.background))
+    parse_omarchy_colors(text)
 }
 
 /// Run the session authority event loop until `quit` or a fatal setup error.
@@ -7885,10 +8099,15 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
         .collect();
     let mut theme_background = None;
+    let mut theme_foreground = None;
+    let mut theme_accent = None;
     if let Some(path) = config.theme_path.clone() {
-        if let Some(background) = load_theme_background(&path) {
+        if let Some(colors) = load_theme_colors(&path) {
+            let background = rgb_to_xrgb_bytes(colors.background);
             config.background = background;
             theme_background = Some(xrgb_bytes_to_hex(background));
+            theme_foreground = Some(xrgb_bytes_to_hex(rgb_to_xrgb_bytes(colors.foreground)));
+            theme_accent = Some(xrgb_bytes_to_hex(rgb_to_xrgb_bytes(colors.accent)));
         }
     }
     fs::create_dir_all(&config.runtime_dir).map_err(|e| format!("create runtime dir: {e}"))?;
@@ -8058,6 +8277,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         wm: Wm::new(),
         pending_target: None,
         theme_background,
+        theme_foreground,
+        theme_accent,
         wm_commands: 0,
         wm_tx_accepted: 0,
         wm_tx_deferred: 0,
@@ -8507,6 +8728,8 @@ mod tests {
             wm: Wm::new(),
             pending_target: None,
             theme_background: None,
+            theme_foreground: None,
+            theme_accent: None,
             wm_commands: 0,
             wm_tx_accepted: 0,
             wm_tx_deferred: 0,

@@ -72,7 +72,7 @@ the VKMS writeback-window kernel limitation remains unfixed and is not solved
 by D38/D39/D43. The working tree also adds the
 **M1.1 real terminal application court** (`./lab/run app-court`, D40): one real,
 unmodified Wayland terminal (`foot 1.29.0-2` + DejaVu Sans Mono, pinned in the
-current `-m3-layer` image) runs under the production
+current `-m1.5-quickshell` image) runs under the production
 authority on the headless software output, receives synthetic `wl_keyboard`
 input through a real PTY to `/bin/sh`, and keeps its terminal process,
 connection identity, focus and exact displayed pixels across idle and active
@@ -165,11 +165,28 @@ host/physical device. This is a **bounded fail-closed lock subset only**: no
 PAM implementation or credential handling in the authority (delegated to the
 trusted locker; the fixture credential file is test-only), no physical input,
 no production seatd/logind/libseat/VT switching or seat manager, no
-multi-output evidence or GPU/DRM/physical presentation. There is still no
-hardware GPU/DRM/EGL presentation, physical seat/input, session-lock beyond
-the M1.4 subset, Xwayland, Omarchy shell integration or diagnostic/model
-process. The Omarchy integration matrix in
-`docs/compatibility.md` is almost entirely `NOT IMPLEMENTED`; gate G4 is open.
+multi-output evidence or GPU/DRM/physical presentation. The working tree also
+adds **M1.5 native Omarchy adapter + real Quickshell 0.3.2 shell slice +
+end-to-end desktop recovery court** (`./lab/run omarchy-court`, D52/§28):
+pinned Arch `quickshell 0.3.2-1` (Qt6 runtime/QML modules + PAM/polkit
+libraries, no Python) runs the Pikes-authored minimal QML bar slice
+`lab/omarchy-slice/shell.qml` as a top layer-shell panel with exact theme
+colors from the pinned `colors.toml`; the separate production-neutral
+`pikes omarchy-adapter` process translates a bounded authority
+`omarchy-state` snapshot (workspace/focus/app_id/title/lock/three colors)
+into a newline-JSON state/event protocol and submits only typed
+`omarchy-workspace`/`omarchy-focus` ctl commands (rejected while locked or
+without `--wm`). `./lab/run omarchy-court` (1/1) runs real Quickshell +
+adapter + two real unmodified foot terminals + lock fixture and proves
+workspace/focus/theme pixels, QML pointer-click workspace switch, PTY typing,
+and byte-exact desktop/lock restoration across idle/active/locked worker
+kills with unchanged Quickshell/adapter/foot PIDs and connection ids. This is
+only the closed adapter subset and one Pikes-authored slice: the fixture
+`shell/shell.qml`/plugins/`omarchy-shell` IPC/`Quickshell.Hyprland`/Hyprland
+IPC/PAM lock UI/theme assets/portals/idle/notifications/Xwayland, physical
+GPU/input/seatd/logind/VT, and most of the `docs/compatibility.md` matrix
+remain `NOT IMPLEMENTED`; gate G4 remains open. There is still no hardware
+GPU/DRM/EGL presentation, physical seat/input, or diagnostic/model process.
 This is not a daily-driver compositor yet.
 
 ## What works now (executed in the bounded Docker lab)
@@ -538,6 +555,40 @@ This is not a daily-driver compositor yet.
   software-GL only (no hardware/DRM/physical/R2/R3), no automatic re-promotion,
   no Hyprland fallback, no guest fallback target; full 100k/bench NOT RUN
   (bounded 1000/1000 headless+WM shards and 101x2 faults ran).
+- **M1.5 native Omarchy adapter and real Quickshell shell slice**
+  (`./lab/run omarchy-court`, `tests/omarchy_adapter.rs`,
+  `tests/omarchy_court.rs`, `src/omarchy.rs`, `lab/omarchy-slice/shell.qml`,
+  D52/§28): image `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`
+  (358 packages, no Python) adds pinned `quickshell 0.3.2-1` + Qt6 6.12.1
+  runtime/QML modules + PAM/polkit libraries. Authority adds bounded
+  `title`/`app_id` display labels, `theme_foreground`/`theme_accent` status
+  fields, and closed ctl commands `omarchy-state`, `omarchy-workspace N`,
+  `omarchy-focus next|prev` (validated, `--wm`+unlocked gated, no arbitrary
+  execution). The separate native adapter process is production-neutral (no
+  renderer/DRM/EGL/GBM/seat tokens, no process spawn, no unsafe): bounded
+  state parse/JSON escape + diff events (`wm/workspace/focus/windows/lock/
+  theme/panel`), `--once`/`--watch`/`--workspace`/`--focus`, optional bounded
+  event log off by default. The real Quickshell process runs a minimal
+  `ShellRoot`/`PanelWindow` slice (namespace `pikes-omarchy-slice`, top, 24 px
+  exclusive zone, usable `(0,24,320,216)`) rendering three workspace blocks,
+  focus/lock label and status chip in exact theme colors, parsing adapter
+  stdout and switching workspace from QML `MouseArea` -> `execDetached`
+  adapter. The 1/1 court runs real Quickshell + adapter + two real unmodified
+  `foot 1.29.0-2` terminals (titles `pikes-t1`/`pikes-t2`, app_id
+  `pikes.foot`) + lock fixture: Alt+h and adapter focus switch with byte-exact
+  panel band equality, adapter workspace 2 + exact root theme, real pointer
+  click workspace switch, PTY proofs `cd`/`ab,ef,gh,ij,kl,mn`, idle SIGKILL,
+  active `restore_pause`+kill, locked SIGKILL and unlock byte-exact restore
+  with unchanged shell/adapter/foot PIDs and connections `1,2,3`
+  (`1,2,3,4` locked), truthful locked state with adapter commands rejected,
+  FD 21->23, RSS 7528->8012 KiB, elapsed ~1 s (newest
+  `omarchy-court-1798258057`). Honest limits: Pikes-authored minimal slice only
+  (not fixture `shell/shell.qml`/plugins), no Hyprland IPC/`Quickshell.Hyprland`/
+  `omarchy-shell` IPC/PAM lock UI/theme assets/live theme apply/portals/idle/
+  notifications/Xwayland/multi-output/physical GPU/input; Quickshell emits a
+  non-fatal Qt 6.12.0-vs-6.12.1 package warning. Image `image-1798257119`;
+  doctor `doctor-1798257998`; default suite now **208 passed + 12 ignored**
+  (`test-1798258023`); authority boundary 11/11.
 - Integrated guest session court (working tree, **non-default feature
   `drm-session-court`**, D36, `docs/contracts.md` §19): joins the existing
   components inside the bounded QEMU TCG guest: a separate real
@@ -767,8 +818,17 @@ This is not a daily-driver compositor yet.
   manager; the §26 guest-only uinput/evdev seat fixture is not a production
   seat manager or host/physical device); no idle, portals/capture/screen-sharing
   or Xwayland.
-- No Omarchy Quickshell/Hyprland IPC adapter (`./lab/run omarchy` reports SKIP;
-  the fixture is sparse and upstream tests rely on Python/Node).
+- No full Omarchy shell/Hyprland integration: M1.5 provides only the bounded
+  native adapter subset (`omarchy-state`/workspace/focus) and the
+  Pikes-authored minimal QML slice in real Quickshell 0.3.2 (`./lab/run
+  omarchy-court`); the fixture `shell/shell.qml`, plugin host/registry,
+  `omarchy-shell` Unix-socket IPC (`ping`/`applyTheme`/bar widgets/plugin
+  targets), `Quickshell.Hyprland`/Hyprland `.socket*`/`hyprctl`/Lua dispatch,
+  lock plugin/PAM UI, theme `shell.toml`/assets/live apply, portals, idle,
+  notifications, tray, clipboard transfer, IME, Xwayland, multi-output/
+  fractional scaling and physical GPU/DRM/input/seatd/logind/VT remain
+  unimplemented. The fixture is sparse and upstream tests rely on Python/Node;
+  gate G4 remains open.
 - No diagnostic/model process and no diagnostic IPC/model proposal path
   (architecture invariant: none is required to render, recover or shut down).
   The bounded journal is in-memory observational metadata only; it has no disk
@@ -911,11 +971,36 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   WM debug (`faults-extended-1798256674`); the full 100,000/100,000 campaign
   is **NOT RUN** after the supervisor state-machine change (separate gate).
   Short guest synthetic `drm-session-court --count 2` passes
+  `./lab/run drm-session-court --count 2` passes
   (`drm-session-court-1798256695`, QEMU TCG/VKMS only, not physical).
   `./lab/run bench` is NOT RUN (steady-state hot path unchanged). A
   **shared-memory IPC ring is NOT INTRODUCED**; copy remains the default
   transport and no hardware acceleration/GPU/DRM/physical/scanout evidence is
   claimed.
+- **Suite status (fresh verification for M1.5):** `./lab/run image` built
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell` id
+  `sha256:6d8af236…` (358 packages, `packages_sha256 6211d54d…`, no python;
+  `image-1798257119`); `./lab/run doctor` PASS (`doctor-1798257998`);
+  `fmt-fix`/`fmt`/`clippy` PASS (`fmt-fix-1798257998`, `fmt-1798257999`,
+  `clippy-1798258000`); `./lab/run test` passes **208 passed + 12 ignored**
+  (89 lib incl. 5 adapter unit tests, 11 authority_boundary incl. adapter
+  neutrality/no-exec check, 3 new `omarchy_adapter`, existing app/WM/layer/
+  lock/fallback/hostile/etc.; 23 s, peak 76,451,840 B, `oom_kill=0`;
+  `test-1798258023`). `./lab/run faults` passes **101/101 copy + 101/101
+  arena** (`faults-1798258051`); `app-court` 2/2
+  (`app-court-1798258053`), `wm-court` 2/2 (`wm-court-1798258054`),
+  `layer-court` 2/2 (`layer-court-1798258055`), `lock-court` 4/4
+  (`lock-court-1798258055`), `fallback-court` 6/6
+  (`fallback-court-1798258058`), new `omarchy-court` **1/1 PASS**
+  (`omarchy-court-1798258057`, ~1 s, 968 ms inner, real Quickshell 0.3.2 +
+  adapter + two real foot + lock fixture). Bounded extended smokes pass
+  **1000/1000** headless debug (`faults-extended-1798258061`, 9,732 ms) and
+  **1000/1000** WM debug (`faults-extended-1798258071`, 12,494 ms); short
+  synthetic guest `drm-session-court --count 2 --max-seconds 60` PASS
+  (`drm-session-court-1798258084`, QEMU TCG/VKMS only, not physical).
+  `seam`/`gl-seam` NOT RUN (shared composer/worker code unchanged); full
+  100,000 recovery campaigns and `bench` NOT RUN (recovery state machines and
+  steady-state hot path unchanged; bounded smokes/courts cover the diff).
 
 ## Lab usage
 
@@ -925,12 +1010,14 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback tests (199 passed + 11 ignored; court/extended targets ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter tests (208 passed + 12 ignored; court/extended targets ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
 ./lab/run lock-court  # M1.4 fail-closed ext-session-lock court: real foot/waybar lock/input/unlock, lock-client SIGKILL, worker kills/stale/duplicate/saturation, authenticated takeover/quarantine fence (feature lock-fixture)
 ./lab/run fallback-court  # D51 bounded accelerated-to-software presenter fallback court: real foot/waybar under accelerated-gl (llvmpipe), startup/runtime/lock/lock-engagement fallback, connection/scene/input/lock preservation (non-default accelerated-gl)
+./lab/run omarchy-court  # M1.5 native Omarchy adapter + real Quickshell 0.3.2 QML shell slice + two real foot terminals + lock fixture: theme/focus/workspace pixels, pointer-click workspace switch, idle/active/locked worker kills, unchanged PIDs/connections (feature lock-fixture)
+./lab/run omarchy    # alias for omarchy-court
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
@@ -947,7 +1034,6 @@ host. There is no Python anywhere.
 ./lab/run drm-smithay-seam  # guest-only offline Smithay DRM stack seam experiment (feature drm-smithay-seam)
 ./lab/run drm-session-court [--seed N] [--count N] [--max-seconds N] [--fault-matrix] [--keeper-pending]  # integrated guest session court (feature drm-session-court)
 ./lab/run drm-wb-crash [--case ID]  # deterministic VKMS writeback pending-job boundary guest fixture (18 fixed cases incl. 5 keeper-source cases; feature drm-session-court)
-./lab/run omarchy    # SKIP: no pinned shell fixture court at M0
 ./lab/run shell -- sh -c '...'   # read-only command inside the bounded container
 ./lab/run clean [--image] [--target] [--cargo]
 ```
@@ -1003,7 +1089,14 @@ deterministic lock client, real `pikes lock-client` process SIGKILL, worker
 kills at acquisition/locked/unlock/client-loss, stale/duplicate completions,
 saturation/backpressure and byte-exact restore; artifacts under
 `lab/artifacts/lock-court-*` with inner `lock-court-*.txt` summaries, timeout
-`PIKES_LOCK_COURT_TIMEOUT=480`), `./lab/run seat-court` runs the bounded
+`PIKES_LOCK_COURT_TIMEOUT=480`), `./lab/run omarchy-court` (alias `omarchy`)
+runs the bounded offline M1.5 native adapter + real Quickshell 0.3.2 QML slice
+court (real Quickshell layer-shell panel, two real unmodified foot terminals,
+adapter process, theme/focus/workspace pixels, QML pointer-click workspace
+switch, idle/active/locked worker kills + unlock byte-exact restore and
+unchanged PIDs/connections; offline, `lock-fixture` feature, artifacts under
+`lab/artifacts/omarchy-court-*` with inner summary/JSONL/quickshell logs,
+timeout `PIKES_OMARCHY_COURT_TIMEOUT=720`), `./lab/run seat-court` runs the bounded
 offline M1.4 guest-only seat broker and virtual-device kernel input court with
 the non-default `seat-court` feature (QEMU TCG guest: `/dev/uinput` virtual
 keyboard/pointer → real guest evdev → seat broker → neutral authority
@@ -1034,8 +1127,9 @@ written under `lab/artifacts/<run>/` (gitignored).
 ```text
 Cargo.toml Cargo.lock
 src/
-  lib.rs, main.rs        # session / worker / ctl process modes
+  lib.rs, main.rs        # session / worker / omarchy-adapter / ctl process modes
   lock_fixture.rs        # non-default lock-fixture test client (`pikes lock-client`)
+  omarchy.rs             # M1.5 production-neutral native adapter (bounded state JSON/events + typed commands)
   core/mod.rs            # pure deterministic reducer (deny unsafe)
   core/input.rs          # pure authority-owned synthetic seat/input focus/serials (deny unsafe)
   core/wm.rs             # pure deterministic M1.2 tiling/focus/workspace/keybinding state (deny unsafe)
@@ -1061,7 +1155,7 @@ src/
   backend/seat_client.rs # guest-only deterministic SHM wl_seat proof client (non-default seat-court)
   backend/seat_court.rs  # guest-only seat/input court coordinator: stacking, WM, lock isolation, recovery (non-default seat-court)
   session/mod.rs         # authority event loop, supervision, snapshots, outbound queue
-  session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 + synthetic wl_seat v5 subset
+  session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 + synthetic wl_seat v5 subset + bounded title/app_id
   ctl.rs                 # private control socket client
 tests/
   common/mod.rs          # real wayland-client fixtures (incl. pipelined multi-buffer) + session helpers
@@ -1080,11 +1174,14 @@ tests/
   input_source.rs        # M1.4 default-suite neutral authority input-source IPC protocol/state/lock/focus/isolation tests
   fallback.rs            # D51 default-suite presenter fallback/status/hook/parser tests (no accelerated feature)
   fallback_court.rs      # ignored D51 feature-gated real foot/waybar accelerated-to-software fallback court (run via ./lab/run fallback-court)
+  omarchy_adapter.rs     # M1.5 default-suite adapter state/commands/watch/fail-closed tests
+  omarchy_court.rs       # ignored M1.5 real Quickshell slice + adapter + two foot + lock worker-kill recovery court (run via ./lab/run omarchy-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery headless + WM-enabled suites (suites, shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock
+  omarchy-slice/shell.qml # M1.5 Pikes-authored minimal real Quickshell QML bar slice
 docs/
   upstreams.md           # pinned sources, observed facts vs hypotheses
   decisions.md           # numbered decisions, risks, reversal conditions

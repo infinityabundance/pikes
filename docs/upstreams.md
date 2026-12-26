@@ -17,12 +17,12 @@ lab's pinned Cargo cache (`lab/.state/cargo/registry/src/...`).
 |---|---|---|
 | Base image | `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334` | `lab/manifest.env`, `lab/image.lock` |
 | Arch package snapshot | `2026/12/20` | `lab/image.lock` |
-| Lab image (current, M1.3 real layer-shell panel + terminal) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m3-layer`, id `sha256:dced8cf0dcd063f1942be61738844e3da0339fbf002bcddc7e28955370289d9b` | `lab/image.lock`; `./lab/run doctor` PASS (`doctor-1798245635`), built `image-1798245575`; supersedes M1.1 `-m3-app` (`sha256:05d39d50…`), historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
-| Package manifest (current, M1.3 real layer-shell panel + terminal) | 334 packages, sha256 `9ba7d0e91799abb7aa1d38d474563ddcbd999fac109cf5fbea11555d4f75b338`; **no python**, no `llvm-lit`; includes QEMU `11.1.4-1`, M1.1 `foot 1.29.0-2`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`/`fcft`/`fontconfig`, and M1.3 `waybar 0.16.0-3` + `gtk-layer-shell 0.10.1-1` + `gtk3 1:3.24.52-2`/`gtkmm3 3.24.11-1`/`jsoncpp 1.9.8-1` (+ GTK/cairo/pango/dconf etc. transitive stack) | `lab/image-packages.lock`; M1.1 231-package `-m3-app` manifest sha256 `d40badec86a55ca65b7aefe5f2a575ad8154bc5e617a4364ac69842fe4ebc333`, 223-package `-m2-drm` `b56d0248c590beffeab73aa1f5ea4b40143e46d5c7c17b1fc4ff1fc85d16d38c`, M2 Step 0 190-package `a1b3ff37…` and 168-package `7bd97da8…` are superseded |
+| Lab image (current, M1.5 native Omarchy adapter + real Quickshell slice) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`, id `sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356` | `lab/image.lock`; `./lab/run doctor` PASS (`doctor-1798257998`), built `image-1798257119`; supersedes M1.3 `-m3-layer` (`sha256:dced8cf0…`), M1.1 `-m3-app` (`sha256:05d39d50…`), historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
+| Package manifest (current, M1.5) | 358 packages, sha256 `6211d54da216e8d03b68b70bc39cf00be726f9770865f53c580e8f9b8c553c2e`; **no python**, no `llvm-lit`; includes QEMU `11.1.4-1`, M1.1 `foot 1.29.0-2`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`/`fcft`/`fontconfig`, M1.3 `waybar 0.16.0-3` + `gtk-layer-shell 0.10.1-1` + GTK stack, and M1.5 `quickshell 0.3.2-1` + Qt `qt6-base 6.12.1-2`/`qt6-declarative 6.12.1-1`/`qt6-wayland 6.12.1-1`/`qt6-svg 6.12.1-1` + `pam 1.7.3-1`/`polkit 128-2` (+ Qt6/QML, cpptrace/jemalloc/libpipewire/xcb transitive closure) | `lab/image-packages.lock`; M1.3 334-package `-m3-layer` manifest sha256 `9ba7d0e9…`, M1.1 231-package `-m3-app` `d40badec…`, 223-package `-m2-drm` `b56d0248…`, M2 Step 0 190-package `a1b3ff37…` and 168-package `7bd97da8…` are superseded |
 | Rust toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Arch `rust 1:1.100.1-2`; `cargo-clippy` and `rustfmt` present; **no python**, no node | `./lab/run doctor` PASS |
 | Omarchy source | tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1`, `https://github.com/omacom/omarchy.git` | `lab/omarchy.lock`, `lab/manifest.env`, `./lab/run doctor` PASS |
 | Omarchy fixture root | `/usr/share/omarchy`, sparse checkout of `/bin/ /default/ /config/ /shell/ /test/ /docs/ /agents/ /migrations/ /manual/ /themes/*/colors.toml` | `lab/manifest.env`; **not** a full shell install (see `docs/compatibility.md`) |
-| Key image packages | `wayland 1.26.0-1`, `wayland-protocols 1.50-1`, `libxkbcommon 1.13.3-1`, `gcc 16.2.1+r23+gd564253eb6c8-1`, `glibc 2.44+r95+ga19add984c22-1`, `gawk 5.4.2-1`, `bash 5.3.20-1`; M2 additions `mesa 1:26.3.2-1`, `libdrm 2.4.134-1`, `seatd 0.9.3-1`, `systemd-libs 262.2-1`, `libglvnd 1.7.1-1`, `libinput 1.33.1-1`; M2-drm additions `qemu-system-x86 11.1.4-1`, `qemu-img 11.1.4-1`, `qemu-hw-display-virtio-gpu 11.1.4-1`, `qemu-hw-display-virtio-gpu-pci 11.1.4-1`, `cpio 2.15-3`; M1.1 additions `foot 1.29.0-2`, `fcft 3.3.3-1`, `fontconfig 2:2.18.4-1`, `freetype2 2.15.0-1`, `graphite 1:1.3.15-1`, `harfbuzz 15.2.0-1`, `libutf8proc 2.12.0-1`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`; M1.3 additions `waybar 0.16.0-3`, `gtk-layer-shell 0.10.1-1`, `gtk3 1:3.24.52-2`, `gtkmm3 3.24.11-1`, `jsoncpp 1.9.8-1` (+ GTK/cairo/pango/dconf/dbusmenu etc. transitive) | `lab/image-packages.lock` |
+| Key image packages | `wayland 1.26.0-1`, `wayland-protocols 1.50-1`, `libxkbcommon 1.13.3-1`, `gcc 16.2.1+r23+gd564253eb6c8-1`, `glibc 2.44+r95+ga19add984c22-1`, `gawk 5.4.2-1`, `bash 5.3.20-1`; M2 additions `mesa 1:26.3.2-1`, `libdrm 2.4.134-1`, `seatd 0.9.3-1`, `systemd-libs 262.2-1`, `libglvnd 1.7.1-1`, `libinput 1.33.1-1`; M2-drm additions `qemu-system-x86 11.1.4-1`, `qemu-img 11.1.4-1`, `qemu-hw-display-virtio-gpu 11.1.4-1`, `qemu-hw-display-virtio-gpu-pci 11.1.4-1`, `cpio 2.15-3`; M1.1 additions `foot 1.29.0-2`, `fcft 3.3.3-1`, `fontconfig 2:2.18.4-1`, `freetype2 2.15.0-1`, `graphite 1:1.3.15-1`, `harfbuzz 15.2.0-1`, `libutf8proc 2.12.0-1`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`; M1.3 additions `waybar 0.16.0-3`, `gtk-layer-shell 0.10.1-1`, `gtk3 1:3.24.52-2`, `gtkmm3 3.24.11-1`, `jsoncpp 1.9.8-1` (+ GTK/cairo/pango/dconf/dbusmenu etc. transitive); M1.5 additions `quickshell 0.3.2-1`, `qt6-base 6.12.1-2`, `qt6-declarative 6.12.1-1`, `qt6-wayland 6.12.1-1`, `qt6-svg 6.12.1-1`, `qt6-translations 6.12.1-1`, `pam 1.7.3-1`, `polkit 128-2`, `libpipewire 1:1.6.12-1`, `cpptrace 1.0.4-2`, `jemalloc 1:5.4.0-1`, `libxcb 1.17.0-1` (+ Qt6/xcb/jemalloc/polkit transitive) | `lab/image-packages.lock` |
 | Docker | `Docker version 29.1.5, build 0e6fee6`; host cgroup v2 controllers `cpuset cpu io memory hugetlb pids rdma misc dmem` | `./lab/run doctor` |
 
 **Superseded/historical image record:** the earlier `pikes-lab-omarchy:4.6.3-arch2026-12-20`
@@ -37,8 +37,9 @@ packages) is also historical (records `c8b68d2` through `d56f290`/`333e6d4`,
 QEMU absent), and the M2-drm image `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-drm`
 (id `sha256:2091d47b…`, 223 packages, QEMU guest toolchain) is historical for
 the guest records; the M1.1 `-m3-app` image added the `foot` terminal and DejaVu
-font packages, and the current `-m3-layer` image adds the M1.3 real panel
-`waybar`/GTK3 stack listed below.
+font packages, the M1.3 `-m3-layer` image added the real panel `waybar`/GTK3
+stack, and the current `-m1.5-quickshell` image adds `quickshell 0.3.2-1` and
+its Qt6/QML/PAM/polkit runtime closure listed below.
 
 ### M2 Step 0 accelerated inputs and seam probe (`c8b68d2`)
 
@@ -365,12 +366,58 @@ font packages, and the current `-m3-layer` image adds the M1.3 real panel
   terminal frames with unchanged panel/foot PIDs and both accepted
   connections; post-recovery typed PTY proofs `ef`/`gh`; clean teardown. See
   `docs/evidence.md` and `docs/contracts.md` §23.
-- **Non-claims:** waybar is the only real layer-shell panel tested and foot the
-  only real terminal; no GTK shell, Quickshell/Hyprland IPC, popups/IME/
-  input-method, layer-shell v5/exclusive-edge, output selection/removal/
-  `closed`, multi-output/hotplug, physical GPU/DRM/seat/logind/lock, broad app
-  or theme compatibility. Guest DRM courts remain synthetic virtual-kernel
-  evidence; the full 100k extended campaign was not rerun for this increment.
+- **Non-claims:** waybar is the only real layer-shell panel tested at M1.3 and
+  foot the only real terminal at that milestone; no GTK shell, Quickshell/
+  Hyprland IPC, popups/IME/input-method, layer-shell v5/exclusive-edge, output
+  selection/removal/`closed`, multi-output/hotplug, physical GPU/DRM/seat/
+  logind/lock, broad app or theme compatibility. Guest DRM courts remain
+  synthetic virtual-kernel evidence; the full 100k extended campaign was not
+  rerun for this increment.
+
+### M1.5 native Omarchy adapter and real Quickshell shell slice inputs (`quickshell 0.3.2-1`)
+
+- **Image pin:** `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`, id
+  `sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356`,
+  base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  Arch snapshot `2026/12/20`, Rust `1.100.1`, Omarchy `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1` unchanged, 358 packages,
+  `packages_sha256`
+  `6211d54da216e8d03b68b70bc39cf00be726f9770865f53c580e8f9b8c553c2e`
+  (built artifact `image-1798257119`; **no python**, no `llvm-lit`).
+  `PIKES_PACKAGES` appends `quickshell`; pacman resolves the pinned Qt6/QML/
+  PAM/polkit closure at the snapshot (no Qt or Quickshell source build, no new
+  Cargo crate/`Cargo.lock` change).
+- **Observed package/CLI facts:** `quickshell 0.3.2-1`,
+  `quickshell --version` first line `Quickshell 0.3.2 (revision , distributed
+  by Arch Linux)`; QML modules at `/usr/lib/qt6/qml/Quickshell` (including
+  `Io` with `Process`/`SplitParser`/`FileView`, `Wayland` with
+  `WlrLayershell`/`WlrLayer`/`WlrKeyboardFocus`, `ShellRoot`, `Variants`);
+  `qt6-base 6.12.1-2`, `qt6-declarative 6.12.1-1`, `qt6-wayland 6.12.1-1`,
+  `qt6-svg 6.12.1-1`, `qt6-translations 6.12.1-1`, `pam 1.7.3-1`,
+  `polkit 128-2`, `libpipewire 1:1.6.12-1`, `cpptrace 1.0.4-2`, `jemalloc
+  1:5.4.0-1`, `libxcb 1.17.0-1` (+ xcb/qml/transitive packages) observed in
+  `lab/image-packages.lock`; version/banner/QML dir recorded in
+  `lab/image.lock` and checked by `./lab/run doctor`. At runtime Quickshell
+  prints one non-fatal warning: `Quickshell was built against Qt 6.12.0 but
+  the system has updated to Qt 6.12.1 without rebuilding the package`; the
+  process still ran and rendered the slice in the court. This is reported
+  honestly as the pinned package state, not patched or hidden.
+- **Observed lab minimum for real Quickshell slice:** running
+  `quickshell -p lab/omarchy-slice` with `QT_QPA_PLATFORM=wayland`,
+  `QT_QUICK_BACKEND=software`, private `HOME`/XDG dirs and no session bus maps
+  a real layer-shell panel (`namespace=pikes-omarchy-slice`, top, anchors
+  top|left|right, 320x24, exclusive zone 24, usable area `(0,24,320,216)`) on
+  the existing Pikes globals (`wl_compositor`, `wl_shm`, `xdg_wm_base`,
+  `wl_seat`, `wl_output`, `zwlr_layer_shell_v1` v4, `zxdg_output_manager_v1`,
+  minimal data-device object graph); no new Wayland globals were required.
+  The slice reads real authority state via `pikes omarchy-adapter --watch` and
+  switches workspace via QML `MouseArea` -> `Quickshell.execDetached` adapter
+  command; it is not the fixture `shell/shell.qml` or its plugin/IPC system.
+  See `docs/contracts.md` §28, D52 and `docs/evidence.md`.
+- **Non-claims:** one Pikes-authored minimal QML bar slice, one fixed headless
+  software output, no full Omarchy shell/plugin/`omarchy-shell` IPC/Hyprland
+  IPC/PAM UI/physical GPU/input/seat/portal/clipboard/idle/notifications/
+  XWayland compatibility.
 
 ### Cargo dependencies (all locked in `Cargo.lock`)
 
@@ -480,7 +527,11 @@ observed facts that constrain later gates:
 - Upstream tests (`test/all`, `test/cli`, `test/shell`, `test/headless`) use a
   nested headless Hyprland and disposable VM acceptance; they rely on Python
   and Node. Pikes does not execute those tests in its Python-free image at M0;
-  `./lab/run omarchy` reports SKIP and gate G4 remains open.
+  gate G4 remains open for the full fixture shell/plugin/Hyprland integration.
+  At M1.5 `./lab/run omarchy` is now an alias for `./lab/run omarchy-court`,
+  which runs a Pikes-authored minimal real-Quickshell 0.3.2 QML slice + native
+  adapter + real foot terminals; this does not claim fixture `shell.qml`,
+  plugin, `omarchy-shell` IPC or Hyprland compatibility.
 
 ## 5. Hypotheses (not yet proven)
 

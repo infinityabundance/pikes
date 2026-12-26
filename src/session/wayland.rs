@@ -47,7 +47,8 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{
-    LayerSurfaceRecord, LockRequestDecision, PikesClientData, SessionState, XdgSurfaceRecord,
+    bounded_label, LayerSurfaceRecord, LockRequestDecision, PikesClientData, SessionState,
+    XdgSurfaceRecord, MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
 };
 use crate::core::input::{InputDelta, InputRect, InputResult, InputState, Modifiers};
 use crate::core::journal::{JournalEvent, SeatEventKind};
@@ -1253,6 +1254,8 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                         configured: false,
                         configured_size: None,
                         configured_active: false,
+                        title: String::new(),
+                        app_id: String::new(),
                     },
                 );
             }
@@ -1329,17 +1332,27 @@ impl Dispatch<XdgToplevel, XdgToplevelData, SessionState> for SessionState {
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, SessionState>,
     ) {
-        // Title, app_id, window menu, move/resize and state requests are
-        // accepted but not acted on in M0. Destruction removes the record and
-        // drops any input focus/geometry association for that surface.
-        if matches!(
-            request,
-            wayland_protocols::xdg::shell::server::xdg_toplevel::Request::Destroy
-        ) {
-            state.xdg_records.remove(&data.wl_surface.id());
-            if let Some(key) = state.surface_keys.get(&data.wl_surface.id()).copied() {
-                state.on_xdg_toplevel_destroy(key);
+        // Title and app_id are stored as bounded, control-free labels for the
+        // native Omarchy adapter (display only; never executed). Window menu,
+        // move/resize and state requests remain accepted but not acted on.
+        match request {
+            wayland_protocols::xdg::shell::server::xdg_toplevel::Request::SetTitle { title } => {
+                if let Some(record) = state.xdg_records.get_mut(&data.wl_surface.id()) {
+                    record.title = bounded_label(&title, MAX_TITLE_BYTES);
+                }
             }
+            wayland_protocols::xdg::shell::server::xdg_toplevel::Request::SetAppId { app_id } => {
+                if let Some(record) = state.xdg_records.get_mut(&data.wl_surface.id()) {
+                    record.app_id = bounded_label(&app_id, MAX_APP_ID_BYTES);
+                }
+            }
+            wayland_protocols::xdg::shell::server::xdg_toplevel::Request::Destroy => {
+                state.xdg_records.remove(&data.wl_surface.id());
+                if let Some(key) = state.surface_keys.get(&data.wl_surface.id()).copied() {
+                    state.on_xdg_toplevel_destroy(key);
+                }
+            }
+            _ => {}
         }
     }
 }

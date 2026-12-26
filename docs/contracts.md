@@ -3410,3 +3410,137 @@ no nested/physical session evidence.
   100,000-recovery campaign is NOT RUN after this supervisor state-machine
   change; bounded 1000/1000 headless and WM debug shards plus 101x2 faults ran
   instead. No full physical/lock-auth/session login claim is made.
+
+## 28. M1.5 native Omarchy adapter, real Quickshell slice and end-to-end desktop recovery court (`./lab/run omarchy-court`, D52)
+
+- **Scope and honest non-claims:** this is the smallest native adapter and real
+  Quickshell shell slice that demonstrates an Omarchy-style desktop continuing
+  after the Pikes presentation worker is killed. It is **not** a complete
+  Omarchy or Hyprland emulator, not the fixture `shell/shell.qml`/plugin host,
+  not Hyprland `.socket.sock`/`.socket2.sock` or `Quickshell.Hyprland`
+  compatibility, and not the Omarchy shell IPC target set (`omarchy-shell`
+  `shell`/plugin targets/`applyTheme` remain unimplemented). Real Quickshell
+  0.3.2 runs a Pikes-authored minimal QML bar slice against the production
+  authority; `waybar` remains covered by the separate M1.3 layer court. There
+  is no production PAM/auth UI, no physical GPU/DRM/KMS/scanout, no physical
+  input/seat/logind/VT, no multi-output/hotplug, no XWayland, no idle/
+  notifications/tray/portal/clipboard transfer, and the lab is the fixed
+  320x240 headless software output only. Every claim below is software-headless
+  lab evidence.
+- **Authority additions (bounded, deterministic, renderer-neutral):**
+  - `--theme PATH` now retains all three keys already parsed by the bounded
+    `core::theme` parser: `background`, `foreground`, `accent`. Status exposes
+    `theme_background`, `theme_foreground`, `theme_accent` and `theme_source`
+    (`file|default`); missing/malformed/oversized input keeps the existing
+    default background and reports `-` for unavailable colors. No new parser,
+    theme engine, asset/font/icon database or shell evaluation is added.
+  - `xdg_toplevel.set_title`/`set_app_id` are stored as bounded display labels
+    (max 128/64 UTF-8 bytes, truncated on a char boundary, control characters
+    stripped) in the authority's `XdgSurfaceRecord`; they survive unmap/remap
+    and are cleared on toplevel destroy/connection removal. They are display
+    metadata only: never executed, never used for policy/routing and never
+    emitted raw in status/logs (the adapter state hex-encodes them).
+  - Closed private `ctl.sock` commands (existing nonblocking queue bounds,
+    deadlines and 32 KiB response cap still apply):
+    `omarchy-state` (read-only bounded snapshot), `omarchy-workspace N`
+    (`1..=WORKSPACE_COUNT`, requires `--wm` and unlocked; submits the existing
+    authority-owned `WmCommand::SwitchWorkspace`) and `omarchy-focus next|prev`
+    (requires `--wm` and unlocked; submits the existing `FocusNext`/`FocusPrev`).
+    Commands fail closed with explicit `err` for invalid/extra arguments,
+    out-of-range workspace, `--wm` disabled, `core.lock_active()` or any
+    non-`Unlocked` lock phase. No arbitrary command execution or shell/path
+    lookup exists in the authority; the authority still owns all state,
+    scene, focus, lock, epochs and security decisions.
+  - `omarchy-state` is a deterministic `key=value` snapshot capped at
+    `MAX_OMARCHY_STATE_BYTES=16 KiB`: protocol version 1, `wm`, active workspace
+    and count, one `workspace_entry=id,active,windows` per workspace, focused
+    surface key plus hex `focus_app_hex`/`focus_title_hex`, truthful `locked`
+    and `lock_phase`, theme source/three hex colors, usable area, mapped layer
+    count, per-window bounded records
+    `window=key,workspace,x,y,width,height,focused,visible,app_hex,title_hex`
+    (at most `MAX_LAYERS`), and `windows_total`/`windows_emitted`/`truncated`.
+    All untrusted strings are hex-encoded; all numbers/keys are validated.
+- **Native adapter process (`src/omarchy.rs`, `pikes omarchy-adapter`):**
+  separate production-neutral process (`authority_boundary` 11/11 asserts no
+  renderer/DRM/EGL/GBM/seat tokens, no `Command`/process spawn, no `unsafe` in
+  this module). CLI: `--runtime-dir DIR (--once | --watch [--interval-ms N]
+  [--log PATH] | --workspace N | --focus next|prev)`. `--once` prints one
+  state line; `--watch` polls the authority at `20..=1000 ms` (default 100),
+  emits the initial state then on changes ordered diff events and the new
+  state; `--workspace`/`--focus` construct only the closed typed authority
+  commands (`omarchy-workspace N`, `omarchy-focus next|prev`) and return the
+  authority `ok`/`err`. It owns no scene/security/epoch state and opens no
+  network/session bus. Validation bounds: response <=64 KiB, <=512 lines,
+  <=4096 bytes/line, <=32 workspaces, <=32 displayed windows, bounded surface
+  keys/numbers, hex text decoded strictly as UTF-8 with no control characters,
+  contiguous workspace ids with exactly one active id matching the active
+  workspace, `locked` consistent with `lock_phase`, required fields present,
+  focus key present in a focused visible window unless truncated, and window
+  totals consistent with `truncated`. Malformed/unknown responses are rejected;
+  unknown bounded keys are ignored for forward compatibility. The shell-facing
+  protocol is newline-delimited JSON: `{"type":"state",...}` (version,
+  wm, workspace, workspaceCount, workspaces, focus, windows, locked,
+  lockPhase, theme{source,background,foreground,accent}, usableArea,
+  layersMapped, windowsTotal, truncated), `{"type":"event","name":...}`
+  (closed names `wm_changed`, `workspace_changed`, `focus_changed`,
+  `windows_changed`, `lock_changed`, `theme_changed`, `panel_changed`) and
+  `{"type":"error","message":...}`. Strings are JSON-escaped; title/app_id
+  are bounded and never raw. `--log PATH` is an optional bounded
+  (truncate-on-start, 256 KiB cap) court/receipt log; it is off by default and
+  is not on the presentation/input path. `--watch` exits cleanly on broken
+  stdout; polling is bounded and single-process per shell.
+- **Real Quickshell slice (`lab/omarchy-slice/shell.qml`):** a real Quickshell
+  0.3.2 process (Qt6 Wayland client, software Qt Quick backend
+  `QT_QPA_PLATFORM=wayland`, `QT_QUICK_BACKEND=software`, private HOME/XDG
+  dirs, network none) loads a minimal `ShellRoot` with one `PanelWindow` per
+  `Quickshell.screens` entry: namespace `pikes-omarchy-slice`, layer `Top`,
+  keyboard focus `None`, top/left/right anchors, 24 px height, exclusive zone
+  24 (usable area `(0,24,320,216)`). Layout is deterministic for pixel checks:
+  three 28x24 workspace blocks (active = exact theme accent fill with
+  background-colored number; inactive = exact background with a 2 px
+  foreground underline and foreground number), a left-aligned focus label
+  (`appId:title`, `LOCKED:<phase>` while locked, `no-focus` otherwise) in exact
+  theme foreground, and a 24x24 solid theme foreground status chip (`O`/`L` in
+  background). Colors come only from adapter state (the same three Omarchy
+  `colors.toml` keys). The QML `Process` runs `pikes omarchy-adapter --watch`
+  and parses stdout with `SplitParser`; each workspace block has a `MouseArea`
+  that invokes `Quickshell.execDetached` with the adapter binary and
+  `--workspace N` through the same typed command path. On unexpected adapter
+  exit it retries once after a fixed 200 ms timer (bounded; no loop storm). No
+  plugin framework, services, Hyprland import, D-Bus/PAM, notifications, tray,
+  wallpaper or fixture `shell.qml` is included. Observed non-fatal package
+  warning: Quickshell 0.3.2 was built against Qt 6.12.0 while the pinned
+  snapshot ships Qt 6.12.1; the slice ran and rendered in the court and the
+  warning is recorded honestly, not hidden.
+- **End-to-end court (`tests/omarchy_court.rs`, `#[ignore]`, run by
+  `./lab/run omarchy-court` with the non-default `lock-fixture` feature,
+  offline bounded container, timeout `PIKES_OMARCHY_COURT_TIMEOUT=720`, inner
+  elapsed bound 180 s, artifacts `lab/artifacts/omarchy-court-*` plus inner
+  `omarchy-court-*.txt`/adapter JSONL/quickshell logs):** one scenario launches
+  the production authority with `--wm --theme /usr/share/omarchy/themes/tokyo-night/colors.toml`,
+  the real Quickshell slice, its spawned real adapter process, two real
+  unmodified `foot 1.29.0-2` terminals (`-T pikes-t1`/`-T pikes-t2`, `-a
+  pikes.foot`) with PTY fixture scripts, and a real `ext-session-lock-v1`
+  fixture client. Checks: panel layer/namespace/exclusive-zone/usable-area/
+  theme pixel structure; adapter initial state and diff events; foot tiles
+  `160x216` at `y=24`; panel pixel changes per focus/workspace and byte-exact
+  equality when focus returns; adapter `--focus`/`--workspace` commands; a real
+  synthetic pointer click on the Quickshell workspace block driving
+  QML `MouseArea` -> `execDetached` adapter -> authority workspace switch;
+  PTY proofs; then idle worker SIGKILL, active `restore_pause` + replacement
+  SIGKILL, lock + worker SIGKILL while locked, and unlock: restored desktop/
+  lock frames byte-exact, shell/adapter/foot PIDs, adapter process PID and all
+  Wayland connection ids unchanged, adapter state consistent and lock
+  truthful with commands rejected while locked, terminal typing continues, and
+  bounded FD/RSS with clean teardown of every process. Default-suite coverage
+  without Quickshell: `src/omarchy.rs` 5 unit tests, `tests/omarchy_adapter.rs`
+  3 tests (state/commands, bounded watch/event log, fail-closed without
+  `--wm`), `tests/authority_boundary.rs` 11/11.
+- **Honest limits:** only the closed adapter subset and this Pikes-authored
+  minimal QML slice are supported; no general Hyprland IPC/Quickshell.Hyprland
+  emulation, no Omarchy shell plugin/IPC/`applyTheme`/lock-plugin/PAM flows, no
+  theme assets/fonts/icons or live theme switching, no Wayland titlebar/
+  decoration/popups/subsurfaces/IME, no multi-output or fractional scaling, no
+  physical GPU/input/seatd/logind/VT, no production lock authentication UI; the
+  Qt package version warning above is a pinned-image observation, not resolved
+  by rebuilding.

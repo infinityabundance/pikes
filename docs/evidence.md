@@ -4484,3 +4484,133 @@ storage are now implemented).
   by D49 tests rather than a dedicated fallback court; full 100,000 campaign
   and bench are NOT RUN (reasons above); no physical seat/input, production
   seat manager, PAM/credential handling or Omarchy/Hyprland fallback.
+
+## Record: working tree on `3405a85` (M1.5 native Omarchy adapter, real Quickshell 0.3.2 shell slice and end-to-end desktop recovery court)
+
+- **Scope:** real Quickshell 0.3.2-1 installed in the pinned lab image (Arch
+  snapshot 2026/12/20) running the Pikes-authored minimal QML slice
+  `lab/omarchy-slice/shell.qml`, plus the native `pikes omarchy-adapter`
+  process, two real unmodified `foot 1.29.0-2` terminals and the production
+  Pikes authority with `--wm --theme` and fail-closed session lock. This is
+  **not** a full Omarchy/Hyprland emulator or the fixture `shell/shell.qml`
+  plugin host; see `docs/contracts.md` §28 and D52 for the exact supported
+  subset and non-claims.
+- **Image/package pin (fresh):** `./lab/run image` built
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell` id
+  `sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356`,
+  artifact `image-1798257119`; 358 packages (`packages_sha256`
+  `6211d54da216e8d03b68b70bc39cf00be726f9770865f53c580e8f9b8c553c2e`), **no
+  python** (package check 0 matches); added `quickshell 0.3.2-1` (banner
+  `Quickshell 0.3.2 (revision , distributed by Arch Linux)`, QML dir
+  `/usr/lib/qt6/qml/Quickshell`), Qt `qt6-base 6.12.1-2`,
+  `qt6-declarative 6.12.1-1`, `qt6-wayland 6.12.1-1`, `qt6-svg 6.12.1-1`,
+  `pam 1.7.3-1`, `polkit 128-2` (+ pipewire/xcb/jemalloc/cpptrace transitive
+  package closure; no new Cargo crates, `Cargo.lock` unchanged). Omarchy
+  fixture and commit unchanged (`v4.6.3`, `470ba00c…`). `./lab/run doctor`
+  PASS (`doctor-1798257998`) verifies the new tag/id, quickshell
+  version/banner/QML dir, no python, foot/waybar/Omarchy fixture and all
+  isolation/cgroup checks.
+- **What changed:** `src/omarchy.rs` (new typed bounded adapter + JSON
+  state/event protocol + unit tests), `src/main.rs`/`src/lib.rs`
+  (`omarchy-adapter` subcommand), `src/session/mod.rs` (three theme colors,
+  bounded xdg title/app_id, `omarchy-state`/`omarchy-workspace`/`omarchy-focus`
+  ctl commands, status fields), `src/session/wayland.rs` (bounded
+  set_title/set_app_id), `tests/common/mod.rs` (WmFixtureClient
+  set_title/set_app_id), `tests/omarchy_adapter.rs` (3 default tests),
+  `tests/omarchy_court.rs` (ignored end-to-end court),
+  `tests/authority_boundary.rs` (11th adapter neutrality/no-exec check),
+  `lab/omarchy-slice/shell.qml`, `lab/manifest.env`, `lab/run`
+  (`omarchy-court`, `omarchy` alias, doctor quickshell checks),
+  `lab/image.lock`, `lab/image-packages.lock`, docs. No authority boundary
+  violation: new authority code stays renderer/DRM/EGL/GBM/seat-neutral and
+  non-blocking; the adapter process has no renderer tokens, no `Command`/
+  process spawn and no `unsafe`.
+- **Executed commands and results (all inside bounded Docker lab, offline
+  execution, serialized so shared Cargo target is not raced):**
+
+| Command | Result | Notes / artifact |
+|---|---|---|
+| `./lab/run image` | **PASS** | `m1.5-quickshell`, id `sha256:6d8af236…`, 358 pkgs, 0 python; `image-1798257119` |
+| `./lab/run doctor` | **PASS** | image id/pins, `quickshell=0.3.2-1`, QML=yes, no python, isolation/cgroup; `doctor-1798257998` |
+| `./lab/run fmt-fix` / `fmt` / `clippy` | **PASS** | `fmt-fix-1798257998`, `fmt-1798257999`, `clippy-1798258000` |
+| `./lab/run test` | **PASS** | **208 passed + 12 ignored** (89 lib incl. 5 adapter unit tests, 10 app_protocol, 11 authority_boundary incl. new adapter check, 14 bench, 4 fallback, 1 faults, 8 hostile, 7 input, 5 input_source, 22 integration, 4 journal, 5 layer_shell, 3 omarchy_adapter, 13 session_lock, 12 wm; 23 s, peak 76,451,840 B, `oom_kill=0`); `test-1798258023` |
+| `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena** (`faults-1798258051`) |
+| `./lab/run app-court` | **PASS** | 2/2 (`app-court-1798258053`) |
+| `./lab/run wm-court` | **PASS** | 2/2 (`wm-court-1798258054`) |
+| `./lab/run layer-court` | **PASS** | 2/2 (`layer-court-1798258055`) |
+| `./lab/run lock-court` | **PASS** | 4/4 (`lock-court-1798258055`) |
+| `./lab/run omarchy-court` | **PASS** | 1/1 end-to-end (see below; `omarchy-court-1798258057`) |
+| `./lab/run fallback-court` | **PASS** | 6/6 (`fallback-court-1798258058`, release accelerated-gl) |
+| `./lab/run faults-extended --shard 0 --shards 100 --debug` | **PASS** | bounded headless smoke **1000/1000**, wall 9,732 ms, peak 30,666,752 B, `oom_kill=0`; `faults-extended-1798258061` |
+| `./lab/run faults-extended --suite wm --shard 0 --shards 100 --debug` | **PASS** | bounded WM smoke **1000/1000**, wall 12,494 ms, peak 34,291,712 B, `oom_kill=0`; `faults-extended-1798258071` |
+| `./lab/run drm-session-court --count 2 --max-seconds 60` | **PASS** | short synthetic QEMU TCG/VKMS guest court (not physical GPU/R2/R3): seed 20261225, 2 recoveries, 5 verified frames, oracle exact 640x480, guest wall 5 s, container 6 s; `drm-session-court-1798258084` |
+| `./lab/run seam` / `gl-seam` / `bench` | **NOT RUN** | shared composer/worker and steady-state hot path unchanged; reason recorded in D52/§28 |
+| full 100,000-recovery headless/WM campaigns | **NOT RUN** | recovery state machines/ownership not materially changed (only bounded title/theme state + ctl/adapter); 101x2 faults + 1000/1000 headless & WM smokes + new courts ran; full campaign remains a separate gate |
+
+  *(Note: an intermediate parallel invocation of `drm-session-court` during
+  this session failed at guest probe because two concurrent Cargo builds shared
+  `/lab/target`; the serialized rerun above passed. Heavy lab jobs must stay
+  serialized as AGENTS.md requires.)*
+- **End-to-end court evidence (`omarchy-court-1798258057`, inner
+  `omarchy-court-quickshell-desktop-recovery.txt`, adapter JSONL and
+  quickshell out/log copied into the artifact directory):**
+  - shell process = real `quickshell` (`Quickshell 0.3.2 (revision ,
+    distributed by Arch Linux)`), `shell_pid=17`, QML slice
+    `lab/omarchy-slice/shell.qml`; adapter process = `pikes omarchy-adapter
+    --watch`, `adapter_pid=23`, protocol 1; `10` state lines and `17` diff
+    event lines in the bounded adapter log.
+  - real panel layer: namespace `pikes-omarchy-slice` (len 19), key `1:2`,
+    layer top, anchors top|left|right, `0,0,320,24`, exclusive zone 24,
+    usable area `(0,24,320,216)`; theme from pinned
+    `/usr/share/omarchy/themes/tokyo-night/colors.toml` (`#1a1b26` background,
+    `#a9b1d6` foreground, `#7aa2f7` accent). Exact theme band + active
+    workspace accent block + status chip foreground + empty root background
+    verified. Panel band hashes: empty `0x8d6287e72ac30a4e`, t1 focus
+    `0x49a9d679dfb1dd11`, t2 focus `0x5f4fc048fc11280b`, workspace 2
+    `0x638044680358f0c5`; returning focus via Alt+h or adapter `--focus next`
+    returned the exact earlier band bytes.
+  - two real unmodified `foot 1.29.0-2` terminals (`-T pikes-t1`/`pikes-t2`,
+    `-a pikes.foot`) tiled 160x216 at y=24; adapter reflected `appId=pikes.foot`,
+    titles, focus and both windows; PTY proofs: t1 `cd`; t2
+    `ab,ef,gh,ij,kl,mn` across initial typing, focus switching, workspace
+    switch, Quickshell pointer click, idle/active/locked worker kills and
+    unlock. A real synthetic pointer click on the Quickshell workspace block
+    routed pointer focus to panel key `1:2`, switched workspace through QML
+    `MouseArea` -> `Quickshell.execDetached` -> adapter -> authority, and
+    restored focus to t2 with exact panel band.
+  - connections `1,2,3` (Quickshell + two foot) unchanged across idle and
+    active worker kills; `1,2,3,4` with lock fixture during lock; shell pid 17,
+    adapter pid 23 and foot pids 24/47 unchanged (no reconnect/restart);
+    adapter state consistent and lock truthful; adapter workspace/focus
+    commands rejected while locked (`err locked`).
+  - recovery matrix: idle worker SIGKILL epoch 1->2 restored exact pre-kill
+    desktop bytes (`0xb39127e6726be74b`); active `restore_pause` paused epoch 3
+    + replacement SIGKILL epoch 4 restored exact previous frame
+    (`0x3581000d573e4e60`); lock client full-screen scene
+    (`0xc1f6817258a23325`) exact and restored after worker kill epoch 4->5;
+    unlock restored exact pre-lock desktop bytes and panel band; post-recovery
+    typing worked at every stage; panel band byte-identical after terminal
+    typing. `idle_detect_us=0` (kill observed immediately), `idle_recover_us=
+    2285`, `active_detect_us=2402`, `active_recover_us=27243`; authority FD
+    baseline 21 -> max 23, RSS baseline 7528 -> max 8012 KiB; elapsed 968 ms;
+    clean teardown reaped shell, adapter, both foot processes and authority/
+    worker.
+- **Human-readable demonstration summary:** with real Quickshell 0.3.2 and
+  two real terminals connected, killing the compositor's presentation worker
+  (idle, paused mid-restoration, or while the session was locked) left the
+  shell, adapter, terminal PIDs and every Wayland connection unchanged; the
+  first recovered frame matched the pre-kill desktop (or lock) byte-for-byte;
+  workspace/focus/theme/lock state stayed consistent in the adapter and
+  Quickshell panel; and typing continued in the same PTY after every recovery
+  and after unlock.
+- **Honest remaining gaps / unverified:** the slice is a Pikes-authored
+  minimal QML bar, not the fixture Omarchy `shell.qml`/plugins; adapter supports
+  only the closed state/workspace/focus subset (no close/drag/exec/Hyprland IPC);
+  no `omarchy-shell` IPC/`applyTheme`/lock plugin/PAM UI/notifications/tray/
+  portal/idle/capture/wallpaper; no live theme switch or theme assets; no
+  hardware GPU/DRM/KMS/scanout, physical input/seatd/logind/VT or production
+  seat manager; no multi-output/fractional scaling; Quickshell package prints
+  a non-fatal Qt 6.12.0-vs-6.12.1 build warning (pinned-image observation);
+  `seam`/`gl-seam`/`bench`, full 100k campaigns and heavyweight guest DRM
+  courts (`drm-court`/`drm-smithay-seam`/`drm-wb-crash`) NOT RUN for reasons
+  above.
