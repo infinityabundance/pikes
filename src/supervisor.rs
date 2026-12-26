@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 use rustix::process::{kill_process_group, Pid, Signal};
 
 use crate::core::session_supervisor::{
-    AuthReason, AuthoritativeLockState, CompletionReason, SessionSupervisor, SupervisorDecision,
-    SupervisorPhase,
+    AdmissionState, AuthReason, AuthoritativeLockState, CompletionReason, ObservedAdmission,
+    SessionSupervisor, SupervisorDecision, SupervisorPhase,
 };
 
 pub const EXIT_OK: u8 = 0;
@@ -65,6 +65,13 @@ const FALLBACK_HEALTH_GRACE_MS: u64 = 500;
 const RETIREMENT_TIMEOUT_MS: u64 = 500;
 const MIN_UNRESPONSIVE_TERMINATE_MS: u64 = 100;
 const MAX_UNRESPONSIVE_TERMINATE_MS: u64 = 600_000;
+/// Private deterministic startup admission gate (contracts §30, D64).
+const ADMISSION_GATE_DIR_ENV: &str = "PIKES_ADMISSION_GATE_DIR";
+const ADMISSION_MARKER_PRE: &str = "pre_admission";
+const ADMISSION_MARKER_ADMIT: &str = "admit";
+const ADMISSION_MARKER_ADMITTED: &str = "admitted";
+const MAX_ADMISSION_MARKER_BYTES: u64 = 64;
+const PROC_ROOT: &str = "/proc";
 
 fn usage() -> String {
     "usage: pikes session-supervisor --runtime-root DIR [--receipt PATH] \
@@ -345,6 +352,7 @@ fn spawn_child(
     args: &[String],
     session: &FreshSession,
     production_fallback: bool,
+    admission_gate_dir: Option<&Path>,
 ) -> Result<Child, String> {
     let log = OpenOptions::new()
         .create(true)
@@ -378,6 +386,9 @@ fn spawn_child(
         cmd.env("LANG", "C");
         cmd.env("LC_ALL", "C");
     }
+    if let Some(dir) = admission_gate_dir {
+        cmd.env(ADMISSION_GATE_DIR_ENV, dir);
+    }
     cmd.current_dir(&session.home_dir);
     for arg in args {
         cmd.arg(expand_arg(arg, session)?);
@@ -393,22 +404,31 @@ fn spawn_child(
         .map_err(|e| format!("spawn {}: {e}", program.display()))
 }
 
-fn probe_status(run_dir: &Path, timeout_ms: u64) -> Result<AuthoritativeLockState, String> {
+struct StatusObservation {
+    lock_state: AuthoritativeLockState,
+    admission: ObservedAdmission,
+}
+
+/// Distinguish an unavailable control endpoint (authority still starting,
+/// stopped or stalled) from a malformed/contradictory response. A malformed
+/// response makes admission state ambiguous and permanently blocks fallback.
+enum ProbeFailure {
+    Unavailable,
+    Malformed,
+}
+
+fn probe_status(run_dir: &Path, timeout_ms: u64) -> Result<StatusObservation, ProbeFailure> {
     let mut stream =
-        UnixStream::connect(run_dir.join("ctl.sock")).map_err(|e| format!("connect ctl: {e}"))?;
+        UnixStream::connect(run_dir.join("ctl.sock")).map_err(|_| ProbeFailure::Unavailable)?;
     let timeout = Duration::from_millis(timeout_ms.max(1));
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| format!("set read timeout: {e}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|e| format!("set write timeout: {e}"))?;
-    stream
-        .write_all(b"status\n")
-        .map_err(|e| format!("write status: {e}"))?;
-    stream
-        .shutdown(Shutdown::Write)
-        .map_err(|e| format!("shutdown status: {e}"))?;
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return Err(ProbeFailure::Unavailable);
+    }
+    if stream.write_all(b"status\n").is_err() || stream.shutdown(Shutdown::Write).is_err() {
+        return Err(ProbeFailure::Unavailable);
+    }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -417,24 +437,41 @@ fn probe_status(run_dir: &Path, timeout_ms: u64) -> Result<AuthoritativeLockStat
             Ok(n) if buf.len().saturating_add(n) <= MAX_PROBE_BYTES => {
                 buf.extend_from_slice(&chunk[..n])
             }
-            Ok(_) => return Err("status response exceeds bound".to_string()),
+            Ok(_) => return Err(ProbeFailure::Malformed),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("read status: {e}")),
+            Err(_) => return Err(ProbeFailure::Unavailable),
         }
+    }
+    // An empty response is an unavailable/stalled control endpoint (health
+    // observation only), not a malformed admission/status record.
+    if buf.is_empty() {
+        return Err(ProbeFailure::Unavailable);
     }
     let text = String::from_utf8_lossy(&buf);
     if !text.starts_with("ok\n") || !text.trim_end().ends_with("end") {
-        return Err("malformed status response".to_string());
+        return Err(ProbeFailure::Malformed);
     }
     let lock_state = text
         .lines()
         .find_map(|line| line.strip_prefix("lock_phase="))
         .map(AuthoritativeLockState::from_label);
-    match lock_state {
-        Some(AuthoritativeLockState::Unknown) => Err("unknown lock_phase".to_string()),
-        Some(state) => Ok(state),
-        None => Err("missing lock_phase".to_string()),
-    }
+    let lock_state = match lock_state {
+        Some(AuthoritativeLockState::Unknown) => return Err(ProbeFailure::Malformed),
+        Some(state) => state,
+        None => return Err(ProbeFailure::Malformed),
+    };
+    let admission = match text
+        .lines()
+        .find_map(|line| line.strip_prefix("admission="))
+    {
+        Some("pre_admission") => ObservedAdmission::PreAdmission,
+        Some("admitted") => ObservedAdmission::Admitted,
+        _ => return Err(ProbeFailure::Malformed),
+    };
+    Ok(StatusObservation {
+        lock_state,
+        admission,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -448,6 +485,8 @@ struct Managed {
     pgid: u32,
     kind: ManagedKind,
     session: FreshSession,
+    gate_dir: Option<PathBuf>,
+    gate_admit_sent: bool,
     started_at_ms: u64,
     next_probe_ms: u64,
     status_observed: bool,
@@ -459,6 +498,7 @@ struct Managed {
 struct Retirement {
     proven: bool,
     survivors: u32,
+    proc_unknown: bool,
 }
 
 impl Retirement {
@@ -466,44 +506,95 @@ impl Retirement {
         Self {
             proven: true,
             survivors: 0,
+            proc_unknown: false,
         }
     }
     fn unproven(survivors: u32) -> Self {
         Self {
             proven: false,
             survivors,
+            proc_unknown: false,
+        }
+    }
+    fn unknown() -> Self {
+        Self {
+            proven: false,
+            survivors: 0,
+            proc_unknown: true,
         }
     }
 }
 
-/// Count live (non-zombie) processes in the process group. Bounded `/proc`
-/// snapshot; never signals anything.
-fn process_group_members(pgid: u32) -> u32 {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return 0;
+/// Result of a bounded process-group scan. Any unreadable, unparseable or
+/// uncertain `/proc` state fails closed as `Unknown` rather than counting zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PgidScan {
+    Zero,
+    Members(u32),
+    Unknown,
+}
+
+/// Scan live (non-zombie) processes in the process group using an injectable
+/// proc root (production `/proc`). Only definitively vanished entries
+/// (`NotFound` on the stat read) are tolerated; permission/I/O errors and
+/// unparseable stat records return `Unknown` (fail closed).
+fn process_group_members_in(proc_root: &Path, pgid: u32) -> PgidScan {
+    let entries = match fs::read_dir(proc_root) {
+        Ok(entries) => entries,
+        Err(_) => return PgidScan::Unknown,
     };
-    let mut count = 0;
-    for entry in entries.flatten() {
+    let mut count = 0u32;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return PgidScan::Unknown,
+        };
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
+        let Some(name) = name.to_str() else {
+            continue;
+        };
         if !name.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(stat) = fs::read_to_string(format!("/proc/{name}/stat")) else {
-            continue;
+        let stat_path = proc_root.join(name).join("stat");
+        let stat = match fs::read_to_string(&stat_path) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return PgidScan::Unknown,
         };
         let Some((_, rest)) = stat.rsplit_once(')') else {
-            continue;
+            return PgidScan::Unknown;
         };
         let mut fields = rest.split_whitespace();
-        let state = fields.next();
-        let _ = fields.next();
-        let pgrp = fields.next().and_then(|v| v.parse::<u32>().ok());
-        if !matches!(state, Some("Z") | Some("X")) && pgrp == Some(pgid) {
-            count += 1;
+        let Some(state) = fields.next() else {
+            return PgidScan::Unknown;
+        };
+        if fields.next().is_none() {
+            return PgidScan::Unknown;
+        }
+        let Some(pgrp) = fields.next().and_then(|v| v.parse::<u32>().ok()) else {
+            return PgidScan::Unknown;
+        };
+        if matches!(state, "Z" | "X") {
+            continue;
+        }
+        if pgrp == pgid {
+            count = count.saturating_add(1);
         }
     }
-    count
+    if count == 0 {
+        PgidScan::Zero
+    } else {
+        PgidScan::Members(count)
+    }
+}
+
+fn group_member_count(proc_root: &Path, pgid: u32) -> Option<u32> {
+    match process_group_members_in(proc_root, pgid) {
+        PgidScan::Zero => Some(0),
+        PgidScan::Members(n) => Some(n),
+        PgidScan::Unknown => None,
+    }
 }
 
 fn reap_if_exited(managed: &mut Managed) {
@@ -513,40 +604,49 @@ fn reap_if_exited(managed: &mut Managed) {
 }
 
 /// Bounded retirement proof: direct child reaped and no live process remains
-/// in its process group (covers child/grandchild workers).
-fn prove_retirement(managed: &mut Managed, timeout_ms: u64) -> Retirement {
+/// in its process group (covers child/grandchild workers). Any `/proc`
+/// uncertainty fails closed as unproven.
+fn prove_retirement_in(managed: &mut Managed, timeout_ms: u64, proc_root: &Path) -> Retirement {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let mut last_members: u32;
     loop {
         if !managed.reaped {
             match managed.child.try_wait() {
                 Ok(Some(_)) => managed.reaped = true,
                 Ok(None) => {}
-                Err(_) => return Retirement::unproven(process_group_members(managed.pgid).max(1)),
+                Err(_) => return Retirement::unknown(),
             }
         }
-        let members = process_group_members(managed.pgid);
-        if managed.reaped && members == 0 {
-            return Retirement::proven();
+        match process_group_members_in(proc_root, managed.pgid) {
+            PgidScan::Unknown => return Retirement::unknown(),
+            PgidScan::Zero if managed.reaped => return Retirement::proven(),
+            PgidScan::Zero => last_members = 0,
+            PgidScan::Members(n) => last_members = n,
         }
         if Instant::now() >= deadline {
-            return Retirement::unproven(members.max(u32::from(!managed.reaped)));
+            return Retirement::unproven(last_members.max(u32::from(!managed.reaped)).max(1));
         }
         thread::sleep(Duration::from_millis(5));
     }
 }
 
+fn prove_retirement(managed: &mut Managed, timeout_ms: u64) -> Retirement {
+    prove_retirement_in(managed, timeout_ms, Path::new(PROC_ROOT))
+}
+
 /// Explicitly authorized process-group termination (terminal teardown or the
 /// configured hung-termination path): bounded TERM then KILL, then proof.
 fn terminate_managed_authorized(managed: &mut Managed, timeout_ms: u64) -> Retirement {
+    let proc_root = Path::new(PROC_ROOT);
     let Some(pgid) = Pid::from_raw(managed.pgid as i32) else {
         return Retirement::unproven(1);
     };
-    if !managed.reaped || process_group_members(managed.pgid) > 0 {
+    if !managed.reaped || group_member_count(proc_root, managed.pgid) != Some(0) {
         let _ = kill_process_group(pgid, Signal::TERM);
         let grace_deadline = Instant::now() + Duration::from_millis((timeout_ms / 2).clamp(5, 200));
         loop {
             reap_if_exited(managed);
-            if managed.reaped && process_group_members(managed.pgid) == 0 {
+            if managed.reaped && group_member_count(proc_root, managed.pgid) == Some(0) {
                 return Retirement::proven();
             }
             if Instant::now() >= grace_deadline {
@@ -597,6 +697,7 @@ fn receipt_text(
          outcome={outcome}\n\
          exit_code={exit_code}\n\
          phase={}\n\
+         admission={}\n\
          health={}\n\
          session_begun={}\n\
          freshly_authenticated_startup={}\n\
@@ -610,14 +711,17 @@ fn receipt_text(
          probe_interval_ms={}\n\
          retirement_check={}\n\
          retirement_survivors={}\n\
+         retirement_proc_unknown={}\n\
          cleanup_retirement={}\n\
          cleanup_survivors={}\n\
+         cleanup_proc_unknown={}\n\
          last_authority_runtime_dir={}\n\
          fallback_runtime_dir={}\n\
          transitions={}\n\
          receipt_entries={}\n\
          now_ms={now_ms}\n",
         sup.phase.label(),
+        sup.admission.label(),
         sup.health.label(),
         u8::from(sup.session_begun),
         u8::from(sup.freshly_authenticated_startup),
@@ -630,8 +734,10 @@ fn receipt_text(
         config.probe_interval_ms,
         proof_label(paths.retirement_check, "not_required"),
         paths.retirement_check.map(|r| r.survivors).unwrap_or(0),
+        u8::from(paths.retirement_check.is_some_and(|r| r.proc_unknown)),
         proof_label(paths.cleanup, "none"),
         paths.cleanup.map(|r| r.survivors).unwrap_or(0),
+        u8::from(paths.cleanup.is_some_and(|r| r.proc_unknown)),
         dir_or_dash(paths.authority_dir.as_ref()),
         dir_or_dash(paths.fallback_dir.as_ref()),
         sup.transitions,
@@ -693,6 +799,98 @@ fn record_io_error(root: &Path, message: &str) {
     }
 }
 
+fn write_gate_marker(dir: &Path, name: &str, content: &str) -> Result<(), String> {
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    fs::write(&tmp, content).map_err(|e| format!("write gate marker {name}: {e}"))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("gate marker permissions {name}: {e}"))?;
+    fs::rename(&tmp, dir.join(name)).map_err(|e| format!("publish gate marker {name}: {e}"))
+}
+
+fn read_gate_marker(dir: &Path, name: &str, expected: &str) -> Result<bool, String> {
+    let path = dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(format!("gate marker {name} is not a regular file"));
+            }
+            if meta.len() > MAX_ADMISSION_MARKER_BYTES {
+                return Err(format!("gate marker {name} exceeds bound"));
+            }
+            let content = match fs::read_to_string(&path) {
+                Ok(content) => content,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(format!("read gate marker {name}: {e}")),
+            };
+            if content.trim() != expected {
+                return Err(format!("malformed gate marker {name}"));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("stat gate marker {name}: {e}")),
+    }
+}
+
+fn release_authority_gate(m: &mut Managed, sup: &mut SessionSupervisor, now_ms: u64) {
+    if m.gate_admit_sent || sup.admission != AdmissionState::PreAdmission {
+        return;
+    }
+    let Some(dir) = m.gate_dir.clone() else {
+        return;
+    };
+    match write_gate_marker(&dir, ADMISSION_MARKER_ADMIT, "admit\n") {
+        Ok(()) => {
+            m.gate_admit_sent = true;
+            sup.on_admission_release_sent(now_ms);
+        }
+        Err(_) => {
+            sup.on_admission_ambiguous(now_ms);
+        }
+    }
+}
+
+/// Observe private gate markers. `allow_release` is false when the child exit
+/// has already been observed so a dying authority is never released post hoc.
+fn observe_authority_gate(
+    m: &mut Managed,
+    sup: &mut SessionSupervisor,
+    now_ms: u64,
+    allow_release: bool,
+) {
+    let Some(dir) = m.gate_dir.clone() else {
+        return;
+    };
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => {
+            sup.on_admission_ambiguous(now_ms);
+            return;
+        }
+    }
+    match read_gate_marker(&dir, ADMISSION_MARKER_PRE, "pre_admission") {
+        Ok(true) => {
+            sup.on_admission_pre_admission(now_ms);
+        }
+        Ok(false) => {}
+        Err(_) => {
+            sup.on_admission_ambiguous(now_ms);
+        }
+    }
+    if allow_release {
+        release_authority_gate(m, sup, now_ms);
+    }
+    match read_gate_marker(&dir, ADMISSION_MARKER_ADMITTED, "admitted") {
+        Ok(true) => {
+            sup.on_admission_admitted(now_ms);
+        }
+        Ok(false) => {}
+        Err(_) => {
+            sup.on_admission_ambiguous(now_ms);
+        }
+    }
+}
+
 fn spawn_managed(
     config: &Config,
     paths: &mut TrackedPaths,
@@ -718,7 +916,15 @@ fn spawn_managed(
         ),
     };
     let session = create_session(&config.runtime_root, &label, isolated)?;
-    let child = spawn_child(program, args, &session, !isolated)?;
+    let gate_dir = match kind {
+        ManagedKind::Authority => {
+            let dir = session.run_dir.join("gate");
+            create_private_dir(&dir)?;
+            Some(dir)
+        }
+        ManagedKind::Fallback => None,
+    };
+    let child = spawn_child(program, args, &session, !isolated, gate_dir.as_deref())?;
     let pgid = child.id();
     write_pid_file(&config.runtime_root, &label, pgid);
     match kind {
@@ -730,8 +936,12 @@ fn spawn_managed(
         pgid,
         kind,
         session,
+        gate_dir,
+        gate_admit_sent: false,
         started_at_ms: now_ms,
-        next_probe_ms: now_ms,
+        // Delay the first status probe by one full interval; admission is
+        // proven deterministically via the gate, never by probe timing.
+        next_probe_ms: now_ms.saturating_add(config.probe_interval_ms),
         status_observed: false,
         fallback_healthy: false,
         reaped: false,
@@ -751,6 +961,11 @@ fn poll_managed(
                 m.reaped = true;
                 let clean = status.success();
                 let now = elapsed_ms(start);
+                if matches!(m.kind, ManagedKind::Authority) {
+                    // Drain gate markers already written before classifying the
+                    // death, but never release admission post hoc.
+                    observe_authority_gate(m, sup, now, false);
+                }
                 return Some(match m.kind {
                     ManagedKind::Authority => sup.on_authority_terminated(clean, now),
                     ManagedKind::Fallback => {
@@ -769,19 +984,35 @@ fn poll_managed(
     let now = elapsed_ms(start);
     match m.kind {
         ManagedKind::Authority => {
+            observe_authority_gate(m, sup, now, true);
             if now < m.next_probe_ms {
                 return None;
             }
             m.next_probe_ms = now.saturating_add(config.probe_interval_ms);
             match probe_status(&m.session.run_dir, config.probe_timeout_ms) {
-                Ok(lock_state) => {
+                Ok(obs) => {
                     m.status_observed = true;
-                    let decision = sup.on_authority_status(lock_state, elapsed_ms(start));
+                    let decision =
+                        sup.on_authority_status(obs.lock_state, obs.admission, elapsed_ms(start));
                     if decision != SupervisorDecision::Continue {
                         return Some(decision);
                     }
+                    if sup.admission == AdmissionState::PreAdmission {
+                        release_authority_gate(m, sup, elapsed_ms(start));
+                    }
                 }
-                Err(_) => {
+                Err(ProbeFailure::Malformed) => {
+                    sup.on_admission_ambiguous(elapsed_ms(start));
+                    if m.status_observed
+                        || now >= m.started_at_ms.saturating_add(AUTHORITY_START_TIMEOUT_MS)
+                    {
+                        let decision = sup.on_probe_miss(elapsed_ms(start));
+                        if decision != SupervisorDecision::Continue {
+                            return Some(decision);
+                        }
+                    }
+                }
+                Err(ProbeFailure::Unavailable) => {
                     if m.status_observed
                         || now >= m.started_at_ms.saturating_add(AUTHORITY_START_TIMEOUT_MS)
                     {
@@ -819,11 +1050,13 @@ fn poll_managed(
 /// running managed process group and record bounded retirement proof.
 fn finalize_managed(managed: &mut Option<Managed>, paths: &mut TrackedPaths) {
     if let Some(m) = managed.as_mut() {
-        paths.cleanup = Some(if !m.reaped || process_group_members(m.pgid) > 0 {
-            terminate_managed_authorized(m, RETIREMENT_TIMEOUT_MS)
-        } else {
-            Retirement::proven()
-        });
+        paths.cleanup = Some(
+            if !m.reaped || group_member_count(Path::new(PROC_ROOT), m.pgid) != Some(0) {
+                terminate_managed_authorized(m, RETIREMENT_TIMEOUT_MS)
+            } else {
+                Retirement::proven()
+            },
+        );
     }
     *managed = None;
 }
@@ -988,4 +1221,155 @@ pub fn parse_receipt(text: &str) -> BTreeMap<String, String> {
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FAKE_PROC: AtomicU64 = AtomicU64::new(1);
+
+    fn fake_proc_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pikes-fake-proc-{}-{}-{}",
+            std::process::id(),
+            name,
+            NEXT_FAKE_PROC.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create fake proc root");
+        dir
+    }
+
+    fn write_proc_entry(root: &Path, pid: &str, stat: Option<&str>) {
+        let entry = root.join(pid);
+        fs::create_dir_all(&entry).expect("create fake pid dir");
+        if let Some(stat) = stat {
+            fs::write(entry.join("stat"), stat).expect("write fake stat");
+        }
+    }
+
+    fn fake_stat(pid: u32, state: &str, pgrp: u32) -> String {
+        format!("{pid} (pikes-test) {state} 1 {pgrp} 1 0 0")
+    }
+
+    fn managed_for_test(proc_root: &Path, pgid: u32) -> Managed {
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn test child");
+        let session = FreshSession {
+            run_dir: proc_root.to_path_buf(),
+            home_dir: proc_root.to_path_buf(),
+            log_path: proc_root.join("log"),
+        };
+        Managed {
+            child,
+            pgid,
+            kind: ManagedKind::Authority,
+            session,
+            gate_dir: None,
+            gate_admit_sent: false,
+            started_at_ms: 0,
+            next_probe_ms: 0,
+            status_observed: false,
+            fallback_healthy: false,
+            reaped: false,
+        }
+    }
+
+    #[test]
+    fn unreadable_or_missing_proc_root_fails_closed_unknown() {
+        let base = fake_proc_root("missing-parent");
+        let missing = base.join("does-not-exist");
+        assert_eq!(process_group_members_in(&missing, 42), PgidScan::Unknown);
+        assert_eq!(group_member_count(&missing, 42), None);
+        let file = base.join("regular-file");
+        fs::write(&file, "not a procfs").expect("write regular file");
+        assert_eq!(process_group_members_in(&file, 42), PgidScan::Unknown);
+        let mut managed = managed_for_test(&base, 42);
+        let result = prove_retirement_in(&mut managed, 20, &missing);
+        assert!(!result.proven);
+        assert!(result.proc_unknown);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unreadable_or_unparseable_member_stat_fails_closed_unknown() {
+        let root = fake_proc_root("unreadable");
+        write_proc_entry(&root, "100", Some(&fake_stat(100, "S", 42)));
+        // A directory where stat is expected produces a non-NotFound I/O error.
+        fs::create_dir_all(root.join("101").join("stat")).expect("stat dir error fixture");
+        assert_eq!(process_group_members_in(&root, 42), PgidScan::Unknown);
+        let _ = fs::remove_dir_all(&root);
+
+        let root = fake_proc_root("unparseable");
+        write_proc_entry(&root, "100", Some("garbage without parens"));
+        assert_eq!(process_group_members_in(&root, 42), PgidScan::Unknown);
+        let root2 = fake_proc_root("unparseable-pgrp");
+        write_proc_entry(&root2, "100", Some("100 (pikes) S 1 not-a-pgrp 1"));
+        assert_eq!(process_group_members_in(&root2, 42), PgidScan::Unknown);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn unrelated_pgid_members_and_zombies_are_excluded() {
+        let root = fake_proc_root("counts");
+        write_proc_entry(&root, "100", Some(&fake_stat(100, "S", 99)));
+        write_proc_entry(&root, "101", Some(&fake_stat(101, "S", 42)));
+        write_proc_entry(&root, "102", Some(&fake_stat(102, "Z", 42)));
+        write_proc_entry(&root, "103", Some(&fake_stat(103, "X", 42)));
+        write_proc_entry(&root, "104", Some(&fake_stat(104, "R", 42)));
+        write_proc_entry(&root, "self", Some(&fake_stat(1, "S", 42)));
+        assert_eq!(process_group_members_in(&root, 42), PgidScan::Members(2));
+        assert_eq!(process_group_members_in(&root, 99), PgidScan::Members(1));
+        assert_eq!(process_group_members_in(&root, 7), PgidScan::Zero);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vanished_proc_entry_is_tolerated_but_errors_are_not() {
+        let root = fake_proc_root("vanished");
+        // Entry observed in the directory listing whose stat vanished before
+        // read: NotFound is tolerated like a process that exited mid-scan.
+        write_proc_entry(&root, "200", None);
+        assert_eq!(process_group_members_in(&root, 42), PgidScan::Zero);
+        write_proc_entry(&root, "201", Some(&fake_stat(201, "S", 42)));
+        assert_eq!(process_group_members_in(&root, 42), PgidScan::Members(1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_live_members_and_reaped_child_is_proven() {
+        let root = fake_proc_root("proven");
+        let mut managed = managed_for_test(&root, 42);
+        // The real child may or may not be reaped yet; prove_retirement_in
+        // reaps it via try_wait and then requires a known-zero process group.
+        let result = prove_retirement_in(&mut managed, 500, &root);
+        assert!(result.proven, "empty fake proc + reaped child must prove");
+        assert!(!result.proc_unknown);
+        assert_eq!(result.survivors, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_member_in_pgid_blocks_retirement_proof() {
+        let root = fake_proc_root("survivor");
+        write_proc_entry(&root, "300", Some(&fake_stat(300, "S", 42)));
+        let mut managed = managed_for_test(&root, 42);
+        let result = prove_retirement_in(&mut managed, 30, &root);
+        assert!(!result.proven);
+        assert!(!result.proc_unknown);
+        assert_eq!(result.survivors, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

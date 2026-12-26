@@ -3710,7 +3710,7 @@ no nested/physical session evidence.
   LLM/model integration; synthetic QEMU TCG guest courts are labelled
   separately.
 
-## 30. Simplified P0 session-supervisor: reauth after session start, non-destructive health, proven retirement, production fallback environment (`./lab/run session-fallback-court`, D60)
+## 30. Simplified P0 session-supervisor: deterministic startup admission boundary, reauth after admission, non-destructive health, fail-closed proven retirement, production fallback environment (`./lab/run session-fallback-court`, D60/D64/D65)
 
 - **Scope and non-claims:** Pikes provides a separate, bounded
   session-supervisor process and pure policy for authority lifecycle
@@ -3734,6 +3734,38 @@ no nested/physical session evidence.
   process separation (no `crate::session`, `wayland_server`, `smithay`, `sh -c`
   or `unsafe` in the glue). `src/main.rs` routes both names; production/default
   builds compile the supervisor without lab hooks.
+- **Deterministic startup admission boundary (D64):** the supervisor creates a
+  private gate directory (`<fresh-runtime-dir>/gate`, mode 0700) before
+  spawning an authority and passes its path via the cleared child environment
+  `PIKES_ADMISSION_GATE_DIR` (never argv, so arbitrary `--authority` commands
+  are unaffected). Marker files are small regular files (mode 0600) with exact
+  contents: the authority (a) validates the gate dir, (b) performs only
+  private pre-admission setup (creates the 0700 runtime dir, output state,
+  display globals and the private `ctl.sock`), (c) atomically publishes
+  `pre_admission` **without creating any client-facing listener** (no Wayland
+  socket, no `wayland-0-lock` trusted-locker socket, no `input.sock`), and
+  (d) enters its event loop polling only the private control channel and a
+  bounded 10 ms admission timer. It never uses blocking sleeps. Status exposes
+  truthful `admission=pre_admission|admitted`. Only after the supervisor
+  observes `pre_admission` and atomically publishes `admit` does the
+  authority bind the client-facing listeners, spawn its initial worker, write
+  `ready`, and atomically publish `admitted`; the supervisor releases only
+  after that confirmation path and never writes `admit` after observing child
+  exit. Pre-admission connection attempts to Wayland/trusted-locker/input
+  sockets fail (the sockets do not exist/are not listening); no other
+  client-accepting path exists. The gate prevents accidental/racy admission
+  and is not a same-uid security sandbox (the runtime/gate dirs are owned by
+  the same user). A malformed/unreadable/missing gate marker fails closed: the
+  authority exits without binding client listeners and the supervisor records
+  admission as ambiguous. **Standalone/direct compatibility:** launching
+  `pikes session` without `PIKES_ADMISSION_GATE_DIR` is immediately admitted
+  (`admission=admitted`) and uses the identical listener/worker/ready order as
+  before, so all existing courts/tools and guest/DRM launches keep working;
+  production supervisor launches always supply the gate. The admission state
+  machine is pure/deterministic in `core::session_supervisor`
+  (`Unknown`/`PreAdmission`/`Releasing`/`Admitted`/`Ambiguous`): `session_begun`
+  now latches at deterministic admission release/admission evidence, never
+  from a status poll.
 - **Removed complexity (D60):** the previous failure ring/window,
   `UNLOCKED_FRESHNESS_MS` cached-unlocked eligibility, confirmed-unlocked
   restarts, 3-failure threshold, locked/engaging/lost/unknown status gates,
@@ -3772,45 +3804,71 @@ no nested/physical session evidence.
   authority process group after N ms continuously unresponsive, then report
   `auth_required` / `authorized_termination` (exit 3). Without that explicit
   flag the session is preserved indefinitely and only reported.
-- **Session-start latch, reauthentication and lock regression:** the first
-  valid status response latches `session_begun=1` (single authority attempt,
-  no restarts). A clean exit after a begun session completes with
-  `outcome=authority_exited_clean` (exit 0). Any other authority termination
-  after a begun session is `ConfirmedTerminated` → trusted reauthentication
-  required: `outcome=auth_required`, `auth_reason=reauthentication_required`,
-  `reauthentication_required=1`, exit 3, no restart and no fallback. This
-  holds even if the last observed state was `unlocked`, if the supervisor
-  holds the freshly-authenticated startup flag, or if lock acquisition occurred
-  between supervisor polls (the deterministic between-polls regression);
-  cached unlocked state is never proof of an unlocked session.
-- **Freshly-authenticated startup fallback:** a single fallback attempt is
-  allowed ONLY when all hold: the supervisor was launched with the explicit
-  `--freshly-authenticated-startup` proof (trusted session/login manager
-  context; env spoofing ignored), `session_begun` is still false (no authority
-  status/readiness ever existed for this session), a fallback command is
-  configured, and previous process-group retirement is proven. Otherwise
-  startup failure fails closed (`auth_reason=startup_unproven` or
-  `fallback_not_configured`, exit 3, no fallback). Once a Pikes session has
-  begun, failures are `reauthentication_required`; the startup proof cannot
-  bypass it, so automatic login cannot skip required reauthentication. One
-  fallback attempt only (`FALLBACK_MAX_ATTEMPTS = 1`); fallback failure, early
-  exit or health timeout fails closed with `auth_required`/`fallback_failed`,
-  exit 3, no rollback and no loop.
-- **Safe retirement before replacement:** every authority and fallback child
-  is spawned in its own process group (`process_group(0)`); authority worker
-  children inherit it. The direct child is reaped with `try_wait` (`waitpid`).
-  Before any replacement/fallback launch the supervisor runs a bounded
-  (500 ms) retirement proof using `/proc/<pid>/stat` process-group inspection
-  excluding zombies: it requires the direct child reaped AND zero live
-  processes in that process group (children/grandchildren included). If
-  survivors remain, retirement is unproven: `health=pending_retirement`,
-  `retirement_check=unproven`, `auth_reason=retirement_unproven`, exit 3, and
-  no replacement/fallback is launched (never competing for seat/DRM). Process-
-  group termination happens only through explicitly authorized paths: terminal
-  supervisor teardown (bounded SIGTERM then SIGKILL of the dedicated group,
-  then bounded retirement proof; recorded in `cleanup_retirement`) and the
-  optional `--authorized-terminate-unresponsive-ms` path. No new resource
-  manager is implemented.
+- **Session-start latch, reauthentication and lock regression:** the
+  deterministic admission boundary, not a status poll, latches
+  `session_begun=1`: release to the authority (`admission=releasing`) and
+  confirmed admission (`admission=admitted`) set the latch, single authority
+  attempt, no restarts. Status observations update health/readiness and
+  diagnostic lock state only. A clean exit after a confirmed admitted session
+  completes with `outcome=authority_exited_clean` (exit 0). Any other authority
+  termination after admission is `ConfirmedTerminated` → trusted
+  reauthentication required: `outcome=auth_required`,
+  `auth_reason=reauthentication_required`, `reauthentication_required=1`,
+  exit 3, no restart and no fallback. This holds even if the last observed
+  state was `unlocked`, if no status poll ever occurred (client connection or
+  trusted-locker acquisition after admission then death before any status
+  poll), if the supervisor holds the freshly-authenticated startup flag, or if
+  lock acquisition occurred between supervisor polls; cached unlocked state is
+  never proof of an unlocked session. Death after release but before the
+  `admitted` acknowledgement, or with unknown/malformed/contradictory
+  admission evidence, is ambiguous and fails closed to
+  `auth_required`/`auth_reason=admission_ambiguous` with no fallback.
+- **Freshly-authenticated startup fallback and ambiguity rules:** a single
+  fallback attempt is allowed ONLY when ALL hold: (1) the supervisor was
+  launched with the explicit `--freshly-authenticated-startup` proof (trusted
+  session/login manager context; env spoofing ignored), (2) the authority
+  conclusively died in the confirmed pre-admission state (`admission=pre_admission`,
+  `session_begun=0`, no release ever sent; explicit pre-admission gate/status
+  confirmation with no contradiction), (3) a fallback command is configured,
+  (4) fallback attempts remain, and (5) previous process-group retirement is
+  proven. Otherwise startup failure fails closed: missing fresh proof →
+  `startup_unproven`; not configured → `fallback_not_configured`; death before
+  confirming pre-admission, during release/after `admit` before `admitted`
+  acknowledgement, after admission, or with unknown/malformed/unreadable
+  control/status/gate state → `auth_required`/`admission_ambiguous` (or
+  `reauthentication_required` once admitted), exit 3, no fallback. Once any
+  ambiguity is observed it never clears. Once admission was released/admitted,
+  failures are never a startup fallback; the startup proof cannot bypass
+  required reauthentication. One fallback attempt only
+  (`FALLBACK_MAX_ATTEMPTS = 1`); fallback failure, early exit or health timeout
+  fails closed with `auth_required`/`fallback_failed`, exit 3, no rollback and
+  no loop.
+- **Safe retirement before replacement (fail-closed `/proc`, D65):** every
+  authority and fallback child is spawned in its own process group
+  (`process_group(0)`); authority worker children inherit it. The direct child
+  is reaped with `try_wait` (`waitpid`). Before any replacement/fallback launch
+  the supervisor runs a bounded (500 ms) retirement proof using `/proc/<pid>/stat`
+  process-group inspection excluding zombies: it requires the direct child
+  reaped AND zero live processes in that process group (children/grandchildren
+  included). The scan is fail-closed: an unreadable/missing proc root
+  (`read_dir` failure), a directory-entry read error, or any unreadable or
+  unparseable member `stat` (including permission/I/O errors) yields
+  `Unknown`/unproven rather than zero; only definitively vanished entries
+  (`NotFound` on the stat read) are tolerated, and a reaping error fails closed.
+  The proc root is injectable for unit tests (production `/proc`); fake-root
+  unit tests cover nonexistent/unreadable roots, unreadable/unparseable stat,
+  unrelated-PGID/zombie exclusion, vanished entries, live members blocking
+  proof, and zero-live-members + reaped proving. If survivors remain or `/proc`
+  is uncertain, retirement is unproven:
+  `health=pending_retirement`, `retirement_check=unproven`,
+  `retirement_proc_unknown=1` for an uncertain scan,
+  `auth_reason=retirement_unproven`, exit 3, and no replacement/fallback is
+  launched (never competing for seat/DRM). Process-group termination happens
+  only through explicitly authorized paths: terminal supervisor teardown
+  (bounded SIGTERM then SIGKILL of the dedicated group, then bounded retirement
+  proof; recorded in `cleanup_retirement`) and the optional
+  `--authorized-terminate-unresponsive-ms` path. No new resource manager is
+  implemented.
 - **Environment policy:** the authority receives `env_clear()` plus fresh
   private runtime/home paths (`authority-1`, `home-authority-1` with
   `config`/`cache`/`data`/`tmp`, mode 0700), `PATH=/usr/bin:/bin`, `LANG`/
@@ -3830,49 +3888,65 @@ no nested/physical session evidence.
   a fixed-capacity ring (`RECEIPT_CAPACITY = 64`, oldest overwritten) in pure
   policy and written atomically (mode 0600) on transitions/exit. Fields:
   `receipt_version=1`, `outcome` (`running|auth_required|authority_exited_clean|
-  fallback_exited_clean`), `exit_code` (`pending|0|3`), `phase`, `health`,
+  fallback_exited_clean`), `exit_code` (`pending|0|3`), `phase`,
+  `admission` (`unknown|pre_admission|releasing|admitted|ambiguous`), `health`,
   `session_begun`, `freshly_authenticated_startup`, `fallback_configured`,
   `fallback_attempts`, `fallback_used`, `fallback_healthy`, `last_lock_state`,
   `last_auth_reason`, `reauthentication_required`, `probe_interval_ms`,
-  `retirement_check`, `retirement_survivors`, `cleanup_retirement`,
-  `cleanup_survivors`, `last_authority_runtime_dir`, `fallback_runtime_dir`,
-  `transitions`, `receipt_entries`, `now_ms` and `transition_<i>=kind=...
-  attempt=... health=... lock_state=... auth_reason=... completion=...
-  now_ms=...`. Child PID files and spawn-error log stay under the private
+  `retirement_check`, `retirement_survivors`, `retirement_proc_unknown`,
+  `cleanup_retirement`, `cleanup_survivors`, `cleanup_proc_unknown`,
+  `last_authority_runtime_dir`, `fallback_runtime_dir`, `transitions`,
+  `receipt_entries`, `now_ms` and `transition_<i>=kind=... attempt=...
+  health=... lock_state=... auth_reason=... completion=... now_ms=...`. Child PID files and spawn-error log stay under the private
   runtime root. The receipt is outside the authority hot path.
 - **Executable contract court (`./lab/run session-fallback-court`, artifacts
   `lab/artifacts/session-fallback-court-*`):** `tests/session_fallback_court.rs`
   (features `lock-fixture,lab-hooks`, `#[ignore]` default) runs 7 deterministic
   labeled contract scenarios with a POSIX sh fixture:
-  1. healthy authority → monitor, healthy/unlocked status, no fallback, clean
-     `ctl quit` shutdown (`authority_exited_clean`);
-  2. freshly-authenticated startup fallback (no Pikes session begun) with
-     production env preservation/cleanup proof (HOME/config/theme retained,
+  1. healthy authority → gate pre-admission/release/admitted evidence,
+     monitor, healthy/unlocked status, no fallback, clean `ctl quit` shutdown
+     (`authority_exited_clean`);
+  2. freshly-authenticated pre-admission death fallback with production env
+     preservation/cleanup proof (HOME/config/theme retained,
      `WAYLAND_DISPLAY`/`HYPRLAND_*`/`PIKES_*`/`DISPLAY` stripped, fresh
-     `XDG_RUNTIME_DIR`, no stale socket) and refusal without the explicit
-     startup proof (env spoof ignored);
+     `XDG_RUNTIME_DIR`, no stale socket), refusal without the explicit startup
+     proof (env spoof ignored), and refusal of an unconfirmed/ambiguous death
+     (`admission_ambiguous`, no fallback);
   3. authority locks and dies between supervisor polls (5 s probe interval) →
      `auth_required`/`reauthentication_required`, no restart, no fallback;
-  4. missed probes preserve the session (`health_unresponsive` →
+  4. a real Wayland client connection after admission then authority death
+     before any status poll → `auth_required`/`reauthentication_required`,
+     `admission=admitted`, `last_lock_state=unknown`, no fallback;
+  5. trusted-locker connection/acquisition after admission then authority death
+     before any status poll → `auth_required`/`reauthentication_required`, no
+     fallback;
+  6. missed probes preserve the session (`health_unresponsive` →
      `health_degraded`), authority process alive, clean `ctl quit` still
      completes cleanly; no fallback;
-  5. authority exits leaving a stubborn grandchild in its process group →
-     retirement unproven blocks fallback (`retirement_unproven`,
-     `pending_retirement`, exit 3), authorized terminal cleanup bounded-retires
-     the group (`cleanup_retirement=proven`) and no survivor remains;
-  6. fallback start failure and health timeout fail closed bounded
+  7. confirmed pre-admission authority exits leaving a stubborn grandchild in
+     its process group → retirement unproven blocks fallback
+     (`retirement_unproven`, `pending_retirement`, exit 3), authorized terminal
+     cleanup bounded-retires the group (`cleanup_retirement=proven`) and no
+     survivor remains;
+  8. fallback start failure and health timeout fail closed bounded
      (`fallback_failed`, one attempt, no rollback/loop);
-  7. explicitly authorized termination of a stalled authority fails closed
+  9. explicitly authorized termination of a stalled authority fails closed
      (`authorized_termination`, `confirmed_terminated`, cleanup proven, no
      replacement).
   Lab-only authority hooks `--test-session-exit-after-status` and
   `--test-session-stall-status-after` are non-default `lab-hooks`, compiled
-  out of production and verified absent by footprint/boundary checks.
-  Default-suite tests: 10 pure policy unit tests plus 6 `tests/session_supervisor.rs`
-  process regressions (startup refusal incl. env spoof, fresh-auth startup
-  fallback + env preservation, authority death after session start needs
-  reauth, surviving child retirement fail-closed + cleanup, fallback failure
-  bounded no rollback, argv0 alias) and one static boundary guard.
+  out of production and verified absent by footprint/boundary checks. The
+  pre-admission fixture mode `authority-pre-admission-exit` writes only the
+  deterministic gate confirmation and exits; it never opens sockets.
+  Default-suite tests: 14 pure policy unit tests + 6 fail-closed `/proc`
+  unit tests (fake proc roots) + 8 `tests/session_supervisor.rs` process
+  regressions (unconfirmed death ambiguous, confirmed pre-admission no-proof
+  refusal, fresh-auth pre-admission fallback + env preservation, authority
+  death after session start/admission needs reauth, client connection after
+  admission before status poll needs reauth, surviving child retirement
+  fail-closed + cleanup, fallback failure bounded no rollback, argv0 alias,
+  and pre-admission authority refuses Wayland/trusted-locker/input listeners
+  until admitted) plus one static boundary guard.
 - **Exact definition: contract test vs real Hyprland:** the court is a
   **labeled contract test** using `lab/session-supervisor-fixture.sh` (POSIX sh,
   no Python, sockets, devices or host effect). It proves supervisor policy,
@@ -3894,8 +3968,11 @@ no nested/physical session evidence.
   authorized seat/DRM environment (label separately, never inferred from this
   fixture court); the supervisor gains state carryover or authority IPC (must
   re-prove fresh-session isolation and that recovery stays outside the frame/
-  input path); or health/retirement thresholds change (re-run pure unit tests
-  and all 7 court scenarios).
+  input path); the admission gate markers/order or fallback eligibility/
+  ambiguity rules change (must keep pre-admission client listeners absent and
+  re-run default tests plus all 9 court scenarios); `/proc` retirement scan
+  semantics change (must keep unknown/unreadable fail-closed with fake-root
+  unit coverage); or health/retirement thresholds change.
 
 ## 31. Integrated 100,000-recovery extended suite contract (`--suite integrated`, D57)
 

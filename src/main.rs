@@ -469,6 +469,11 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     config.trusted_lockers = trusted_lockers;
     config.trusted_input_sources = trusted_input_sources;
     config.input_source_enabled = input_source_enabled;
+    if let Some(dir) = std::env::var_os("PIKES_ADMISSION_GATE_DIR") {
+        if !dir.is_empty() {
+            config.admission_gate_dir = Some(PathBuf::from(dir));
+        }
+    }
     run_session(config)
 }
 

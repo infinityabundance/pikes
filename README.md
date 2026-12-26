@@ -298,19 +298,27 @@ This is not a daily-driver compositor yet.
   daemon or systemd dependency exists.
 - **P0 simplified session supervisor / emergency fallback contract** (`pikes
   session-supervisor`, argv0 alias `pikes-session`, `src/core/session_supervisor.rs`,
-  `src/supervisor.rs`, `docs/contracts.md` §30, D60): separate bounded process
-  (not in authority/frame/input path) launching one fresh Pikes authority in a
-  fresh 0700 runtime/home with cleared env, monitoring readiness/health via the
-  control socket without killing on missed probes. The first valid status
+  `src/supervisor.rs`, `src/session/admission.rs`, `docs/contracts.md` §30,
+  D60/D64/D65): separate bounded process (not in authority/frame/input path)
+  launching one fresh Pikes authority in a fresh 0700 runtime/home with cleared
+  env, monitoring readiness/health via the control socket without killing on
+  missed probes. A private supervisor-created admission gate
+  (`PIKES_ADMISSION_GATE_DIR`, exact markers `pre_admission`/`admit`/`admitted`)
+  keeps all client-facing listeners (Wayland, trusted-locker, input-source)
+  absent until deterministic release; status reports truthful
+  `admission=pre_admission|admitted`; standalone launches without the gate are
+  admitted immediately. The verified admission boundary (not a status poll)
   latches a begun session; later authority termination requires trusted
   reauthentication (`auth_required`/`reauthentication_required`, exit 3, no
   restart/fallback), independent of cached lock state. One startup fallback is
-  allowed only with explicit freshly-authenticated startup proof before any
-  session begun and after proven process-group retirement (children/
+  allowed only with explicit freshly-authenticated startup proof, confirmed
+  pre-admission death (unknown/malformed/contrary admission evidence is
+  ambiguous and never falls back), and fail-closed proven process-group
+  retirement (unreadable/unparseable `/proc` is unknown/unproven, children/
   grandchildren); fallback failure fails closed (no rollback/loop). Production
   fallback preserves user config/home/themes and strips stale compositor env/
   sockets (including `WAYLAND_DISPLAY`). `./lab/run session-fallback-court`
-  **7/7** is explicitly a **labeled contract test** with a POSIX sh fixture
+  **9/9** is explicitly a **labeled contract test** with a POSIX sh fixture
   (`lab/session-supervisor-fixture.sh`). **Real Hyprland execution is NOT RUN**
   (blocked by missing DRM/input/seat/logind/VT in the unprivileged lab and an
   uninstalled dependency closure; `extra/hyprland 0.57.2-5` is queryable at the

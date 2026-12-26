@@ -662,6 +662,9 @@ fn session_supervisor_policy_is_pure_and_process_separate() {
         "HealthState",
         "AuthReason",
         "SupervisorDecision",
+        "AdmissionState",
+        "admission_pre_admission",
+        "admission_ambiguous",
     ] {
         assert!(
             policy.contains(needle),
@@ -695,6 +698,10 @@ fn session_supervisor_policy_is_pure_and_process_separate() {
         "kill_process_group",
         "try_wait()",
         "is_stale_compositor_env",
+        "PIKES_ADMISSION_GATE_DIR",
+        "process_group_members_in",
+        "PgidScan::Unknown",
+        "pre_admission",
     ] {
         assert!(
             supervisor.contains(needle),

@@ -4817,3 +4817,103 @@ integration or model is implemented.
   byte-exact restoration/supersession/window/lock checks, `presented_verified`
   is claimed without exact ack evidence, production requires lab hooks, or
   control operations move onto input/presentation/frame hot paths.
+
+## D64 — Deterministic startup admission boundary for the session supervisor (closing the pre-observation fallback P0)
+
+- **Context:** reviewer P0 on D60: `session_begun` was latched on the first
+  successful status observation, but the authority could already accept
+  Wayland/trusted-locker connections before that observation. An authority
+  dying in that interval could still be classified as a startup failure and
+  receive a startup fallback. Absence of observed session activity is not
+  proof that a session never began, and faster polling is not a fix.
+- **Decision:** introduce an explicit deterministic admission boundary
+  between supervisor and authority (no polling observation): the supervisor
+  creates a private 0700 `<fresh-runtime-dir>/gate` directory and passes its
+  path via cleared child environment `PIKES_ADMISSION_GATE_DIR`; exact-content
+  marker files (`pre_admission`, supervisor-written `admit`, authority-written
+  `admitted`) form the handshake. The authority performs only private
+  pre-admission setup (0700 runtime dir, output state, display globals,
+  private `ctl.sock`), publishes `pre_admission` without creating any
+  client-facing listener (Wayland, trusted-locker, input-source sockets do not
+  exist yet), and polls the gate in its event loop with a bounded 10 ms timer
+  (no blocking sleeps). Only after the supervisor observes `pre_admission` and
+  publishes `admit` does the authority bind client listeners, spawn the worker,
+  write `ready`, and publish `admitted`. The supervisor never writes `admit`
+  after observing child exit. Status reports truthful
+  `admission=pre_admission|admitted`; the receipt records
+  `admission=unknown|pre_admission|releasing|admitted|ambiguous`.
+- **Standalone compatibility:** direct `pikes session` launches without the
+  gate env are immediately admitted (`admission=admitted`) with the same
+  listener/worker/ready order as before; production supervisor launches always
+  supply the gate. Existing guest/DRM and tool launches keep working (the
+  short guest court launches the authority standalone and passes). Arbitrary
+  `--authority` commands are unaffected because the gate path is environment-
+  only. The gate prevents accidental/racy admission; same-uid processes can
+  still access same-uid runtime dirs, so this is not a same-uid sandbox.
+- **Pure policy and latch:** `SessionSupervisor` gains deterministic
+  `AdmissionState` (`Unknown`, `PreAdmission`, `Releasing`, `Admitted`,
+  `Ambiguous`) and admission transitions `admission_pre_admission`,
+  `admission_released`, `admission_admitted`, `admission_ambiguous`.
+  `session_begun` now latches only from verified admission release/admitted
+  evidence, never from a status poll. Startup fallback is eligible ONLY when
+  the authority conclusively died in `PreAdmission` with `session_begun=0`,
+  the explicit `--freshly-authenticated-startup` argv proof, a configured
+  fallback, attempts remaining, and proven retirement. Death before confirming
+  pre-admission, during release (`Releasing`), after admission, or with any
+  unknown/malformed/unreadable/contradictory gate/status evidence fails closed
+  to `auth_required` (`admission_ambiguous` or `reauthentication_required`),
+  never startup fallback; ambiguity is sticky. A clean exit completes cleanly
+  only after confirmed admission. The first status probe is delayed by one
+  interval after spawn so admission is proven by the gate, not probe timing.
+- **Regressions added:** 14 pure policy unit tests (admission matrix: unknown,
+  malformed, release-before-ack, admitted-without-status, pre-admission
+  proof/retirement); 8 `tests/session_supervisor.rs` process tests incl. a
+  direct gated-authority test proving `wayland-0`/`wayland-0-lock`/`input.sock`
+  refuse connections before admission (and connect after admit) and a real
+  authority death after admission before any status poll requiring reauth;
+  `tests/session_fallback_court.rs` extended to 9 scenarios (added real
+  Wayland client after admission + death before status poll, trusted-locker
+  acquisition after admission + death before status poll, unconfirmed
+  ambiguity refusal; existing fixture scenarios use confirmed pre-admission).
+- **Validation:** see D65/evidence record; all courts/default tests/bounded
+  integrated smoke/guest court/footprint green. Line counts:
+  `src/core/session_supervisor.rs` 761→1,034 (incl. tests),
+  `src/supervisor.rs` 991→1,375 (incl. new proc/gate unit tests),
+  `src/session/mod.rs` 6,889→6,881 (net extraction), new
+  `src/session/admission.rs` 222.
+- **Honest non-claims:** contract fixture only; real Hyprland execution NOT
+  RUN; no login/PAM/seat lifecycle, no physical GPU/DRM; gate is a private-dir
+  marker protocol, not a same-uid sandbox.
+- **Reverse if:** admission marker order/contents or fallback eligibility rules
+  change; client-facing listeners become creatable/accepting pre-admission;
+  standalone launches require a gate; or ambiguity can ever authorize fallback.
+
+## D65 — Fail-closed `/proc` process-group retirement proof
+
+- **Context:** reviewer P0 on D60: `process_group_members` returned 0 when
+  `/proc` could not be read, and silently skipped unreadable/unparseable member
+  stat entries. An unreadable process list was treated as empty, allowing an
+  unproven retirement to look proven.
+- **Decision:** replace the count with a fail-closed tri-state scan
+  (`Zero`/`Members(n)`/`Unknown`) over an injectable proc root (production
+  `/proc`). `read_dir` failure, directory-entry errors, and any unreadable or
+  unparseable member `stat` (permission/I/O errors, missing fields, bad pgrp)
+  return `Unknown`; only definitively vanished entries (`NotFound` on the stat
+  read) are tolerated. `prove_retirement_in` returns `Retirement::unknown()`
+  immediately on `Unknown` or reaping error, requires direct-child reap plus
+  known-zero members to prove, and otherwise returns unproven survivors.
+  Receipt adds `retirement_proc_unknown` and `cleanup_proc_unknown`.
+  `finalize_managed`/`terminate_managed_authorized` fail closed when member
+  count is unknown (authorized teardown still bounded TERM/KILL then proof).
+- **Unit tests (fake proc roots):** nonexistent/regular-file root → unknown;
+  stat as directory (I/O error) → unknown; garbage/missing-pgrp stat → unknown;
+  unrelated PGID and zombie/X states excluded with correct live counts;
+  vanished stat (NotFound) tolerated; empty root + reaped child → proven; live
+  member blocks proof with survivor count 1. Labels honest: real unreadable
+  `/proc` is covered at unit level with fake roots; integration covers real
+  `/proc` survivor/cleanup paths.
+- **Honest non-claims:** no new resource manager; unit fixtures substitute for
+  a kernel-unreadable `/proc` in the bounded container.
+- **Reverse if:** proc scan tolerance widens beyond `NotFound`, unknown is
+  treated as zero, or retirement can be proven without a known-zero live
+  member scan and reaped direct child.

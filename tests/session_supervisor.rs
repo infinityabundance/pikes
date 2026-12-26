@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pikes::ctl;
 use pikes::supervisor::{parse_receipt, EXIT_AUTH_REQUIRED, EXIT_OK};
 use rustix::process::{kill_process, Pid, Signal};
 
@@ -75,6 +77,15 @@ fn base_args() -> Vec<String> {
     add_flag(&mut args, "--probe-timeout-ms", "500");
     add_flag(&mut args, "--fallback-start-timeout-ms", "2000");
     args
+}
+
+fn pre_admission_authority_fixture(args: &mut Vec<String>, extra: &[&str]) {
+    add_flag(args, "--authority", "/bin/sh");
+    add_flag(args, "--authority-arg", &fixture_script().to_string_lossy());
+    add_flag(args, "--authority-arg", "authority-pre-admission-exit");
+    for value in extra {
+        add_flag(args, "--authority-arg", value);
+    }
 }
 
 fn spawn_supervisor(
@@ -197,6 +208,8 @@ fn group_members(pgid: u32) -> u32 {
 
 #[test]
 fn startup_failure_without_fresh_auth_proof_is_fail_closed() {
+    // Unconfirmed pre-admission state is ambiguous: never startup fallback,
+    // even with the fresh-auth proof flag and fallback configured.
     for (name, authority) in [
         ("false", "/bin/false"),
         ("true", "/bin/true"),
@@ -206,16 +219,10 @@ fn startup_failure_without_fresh_auth_proof_is_fail_closed() {
         let proof_dir = root.path().join("proof");
         fs::create_dir_all(&proof_dir).expect("proof dir");
         let mut args = base_args();
+        args.push("--freshly-authenticated-startup".to_string());
         add_flag(&mut args, "--authority", authority);
         fallback_fixture(&mut args, "fallback-healthy", &proof_dir, &[]);
-        // A spoofed environment variable must never replace the explicit
-        // trusted-context startup proof.
-        let mut child = spawn_supervisor(
-            root.path(),
-            &args,
-            &[("PIKES_FRESHLY_AUTHENTICATED", "1")],
-            &[],
-        );
+        let mut child = spawn_supervisor(root.path(), &args, &[], &[]);
         let status = wait_exit(&mut child, Duration::from_secs(10));
         assert_eq!(status.code(), Some(i32::from(EXIT_AUTH_REQUIRED)));
         let text = fs::read_to_string(root.path().join("supervisor-receipt.txt")).expect("receipt");
@@ -226,17 +233,52 @@ fn startup_failure_without_fresh_auth_proof_is_fail_closed() {
         );
         assert_eq!(
             map.get("last_auth_reason").map(String::as_str),
-            Some("startup_unproven")
+            Some("admission_ambiguous")
         );
-        assert_eq!(
-            map.get("freshly_authenticated_startup").map(String::as_str),
-            Some("0")
-        );
+        assert_eq!(map.get("admission").map(String::as_str), Some("ambiguous"));
         assert_eq!(map.get("session_begun").map(String::as_str), Some("0"));
         assert_eq!(map.get("fallback_used").map(String::as_str), Some("0"));
         assert!(!root.path().join("fallback-1").exists());
         assert!(!proof_dir.join("fallback-ran.txt").exists());
     }
+    // Confirmed pre-admission death still requires the explicit fresh-auth
+    // proof; env spoofing never replaces the argv proof.
+    let root = Root::new("unproven");
+    let proof_dir = root.path().join("proof");
+    fs::create_dir_all(&proof_dir).expect("proof dir");
+    let mut args = base_args();
+    pre_admission_authority_fixture(&mut args, &[]);
+    fallback_fixture(&mut args, "fallback-healthy", &proof_dir, &[]);
+    let mut child = spawn_supervisor(
+        root.path(),
+        &args,
+        &[("PIKES_FRESHLY_AUTHENTICATED", "1")],
+        &[],
+    );
+    let status = wait_exit(&mut child, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(i32::from(EXIT_AUTH_REQUIRED)));
+    let text = fs::read_to_string(root.path().join("supervisor-receipt.txt")).expect("receipt");
+    let map = parse_receipt(&text);
+    assert_eq!(
+        map.get("outcome").map(String::as_str),
+        Some("auth_required")
+    );
+    assert_eq!(
+        map.get("last_auth_reason").map(String::as_str),
+        Some("startup_unproven")
+    );
+    assert_eq!(
+        map.get("admission").map(String::as_str),
+        Some("pre_admission")
+    );
+    assert_eq!(
+        map.get("freshly_authenticated_startup").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(map.get("session_begun").map(String::as_str), Some("0"));
+    assert_eq!(map.get("fallback_used").map(String::as_str), Some("0"));
+    assert!(!root.path().join("fallback-1").exists());
+    assert!(!proof_dir.join("fallback-ran.txt").exists());
 }
 
 #[test]
@@ -253,7 +295,7 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
     fs::create_dir_all(&proof_dir).expect("proof dir");
     let mut args = base_args();
     args.push("--freshly-authenticated-startup".to_string());
-    add_flag(&mut args, "--authority", "/bin/false");
+    pre_admission_authority_fixture(&mut args, &[]);
     fallback_fixture(
         &mut args,
         "fallback-healthy",
@@ -369,6 +411,7 @@ fn authority_death_after_session_begun_requires_reauth_even_with_startup_proof()
         |m| {
             m.get("phase").map(String::as_str) == Some("authority_running")
                 && m.get("health").map(String::as_str) == Some("healthy")
+                && m.get("admission").map(String::as_str) == Some("admitted")
                 && m.get("session_begun").map(String::as_str) == Some("1")
         },
         Duration::from_secs(10),
@@ -395,6 +438,7 @@ fn authority_death_after_session_begun_requires_reauth_even_with_startup_proof()
         map.get("health").map(String::as_str),
         Some("confirmed_terminated")
     );
+    assert_eq!(map.get("admission").map(String::as_str), Some("admitted"));
     assert_eq!(map.get("session_begun").map(String::as_str), Some("1"));
     assert_eq!(map.get("fallback_used").map(String::as_str), Some("0"));
     assert!(!root.path().join("fallback-1").exists());
@@ -477,7 +521,7 @@ fn fallback_failure_is_bounded_auth_required_no_rollback() {
     fs::create_dir_all(&proof_dir).expect("proof dir");
     let mut args = base_args();
     args.push("--freshly-authenticated-startup".to_string());
-    add_flag(&mut args, "--authority", "/bin/false");
+    pre_admission_authority_fixture(&mut args, &[]);
     fallback_fixture(&mut args, "fallback-fail-exit", &proof_dir, &[]);
     add_flag(&mut args, "--fallback-ready-file", "ready");
     let mut child = spawn_supervisor(root.path(), &args, &[], &[]);
@@ -520,6 +564,147 @@ fn argv0_alias_pikes_session_routes_to_supervisor() {
     let map = parse_receipt(&text);
     assert_eq!(
         map.get("last_auth_reason").map(String::as_str),
-        Some("startup_unproven")
+        Some("admission_ambiguous")
     );
+}
+
+#[test]
+fn client_connection_after_admission_then_death_before_status_requires_reauth() {
+    let root = Root::new("client-death");
+    let proof_dir = root.path().join("proof");
+    fs::create_dir_all(&proof_dir).expect("proof dir");
+    let mut args = base_args();
+    add_flag(&mut args, "--probe-interval-ms", "5000");
+    args.push("--freshly-authenticated-startup".to_string());
+    add_flag(&mut args, "--authority", env!("CARGO_BIN_EXE_pikes"));
+    add_flag(&mut args, "--authority-arg", "session");
+    add_flag(&mut args, "--authority-arg", "--runtime-dir");
+    add_flag(&mut args, "--authority-arg", "{runtime-dir}");
+    fallback_fixture(
+        &mut args,
+        "fallback-healthy",
+        &proof_dir,
+        &["--lifetime-ms", "150"],
+    );
+    add_flag(&mut args, "--fallback-ready-file", "ready");
+    let mut child = spawn_supervisor(root.path(), &args, &[], &[]);
+    wait_receipt(
+        root.path(),
+        |m| {
+            m.get("admission").map(String::as_str) == Some("admitted")
+                && m.get("session_begun").map(String::as_str) == Some("1")
+                && m.get("last_lock_state").map(String::as_str) == Some("unknown")
+        },
+        Duration::from_secs(10),
+    );
+    // Connect through the admitted Wayland listener before any status poll.
+    let stream = UnixStream::connect(root.path().join("authority-1").join("wayland-0"))
+        .expect("admitted wayland listener accepts connection");
+    drop(stream);
+    let pid = read_pid_file(root.path(), "authority-1");
+    kill_process(Pid::from_raw(pid as i32).expect("pid"), Signal::KILL).expect("kill authority");
+    let status = wait_exit(&mut child, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(i32::from(EXIT_AUTH_REQUIRED)));
+    let text = fs::read_to_string(root.path().join("supervisor-receipt.txt")).expect("receipt");
+    let map = parse_receipt(&text);
+    assert_eq!(
+        map.get("outcome").map(String::as_str),
+        Some("auth_required")
+    );
+    assert_eq!(
+        map.get("last_auth_reason").map(String::as_str),
+        Some("reauthentication_required")
+    );
+    assert_eq!(map.get("admission").map(String::as_str), Some("admitted"));
+    assert_eq!(map.get("session_begun").map(String::as_str), Some("1"));
+    assert_eq!(
+        map.get("last_lock_state").map(String::as_str),
+        Some("unknown"),
+        "this regression must kill before any status poll"
+    );
+    assert_eq!(map.get("fallback_used").map(String::as_str), Some("0"));
+    assert!(!root.path().join("fallback-1").exists());
+    assert!(!root.path().join("authority-2").exists());
+    assert!(!proof_dir.join("fallback-ran.txt").exists());
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[test]
+fn pre_admission_authority_refuses_client_listeners_until_admitted() {
+    let root = Root::new("gate-listeners");
+    let run_dir = root.path().join("run");
+    let gate_dir = root.path().join("gate");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&gate_dir)
+        .expect("gate dir");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes"));
+    cmd.arg("session")
+        .arg("--runtime-dir")
+        .arg(&run_dir)
+        .arg("--input-source")
+        .env("PIKES_ADMISSION_GATE_DIR", &gate_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = KillOnDrop(cmd.spawn().expect("spawn gated authority"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(status) = ctl::status(&run_dir) {
+            if status.get("admission").map(String::as_str) == Some("pre_admission") {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "authority never reported pre_admission"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !run_dir.join("ready").exists(),
+        "ready marker must not exist pre-admission"
+    );
+    for name in ["wayland-0", "wayland-0-lock", "input.sock"] {
+        assert!(
+            UnixStream::connect(run_dir.join(name)).is_err(),
+            "pre-admission client-facing listener {name} must not exist"
+        );
+    }
+    fs::write(gate_dir.join("admit"), "admit\n").expect("write admit marker");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(status) = ctl::status(&run_dir) {
+            if status.get("admission").map(String::as_str) == Some("admitted")
+                && run_dir.join("ready").exists()
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "authority never admitted after gate release"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    for name in ["wayland-0", "wayland-0-lock", "input.sock"] {
+        assert!(
+            UnixStream::connect(run_dir.join(name)).is_ok(),
+            "admitted listener {name} must be connectable"
+        );
+    }
+    let response = ctl::ctl_request(&run_dir, "quit").expect("ctl quit");
+    assert!(response.starts_with("ok"), "ctl quit failed: {response}");
+    let status = wait_exit(&mut child.0, Duration::from_secs(5));
+    assert_eq!(status.code(), Some(0));
 }

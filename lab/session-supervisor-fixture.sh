@@ -17,6 +17,7 @@ child_seconds=5
 marker=""
 runtime_dir=""
 pikes_bin=""
+exit_code=1
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -42,6 +43,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --pikes)
             pikes_bin="$2"
+            shift 2
+            ;;
+        --exit-code)
+            exit_code="$2"
             shift 2
             ;;
         *)
@@ -75,7 +80,26 @@ write_proof() {
     mv "$target.tmp" "$target"
 }
 
+mark_pre_admission() {
+    if [ -z "${PIKES_ADMISSION_GATE_DIR:-}" ] || [ ! -d "$PIKES_ADMISSION_GATE_DIR" ]; then
+        printf 'fixture: admission gate dir missing\n' >&2
+        exit 65
+    fi
+    tmp="$PIKES_ADMISSION_GATE_DIR/.pre_admission.tmp.$$"
+    printf 'pre_admission\n' > "$tmp"
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$PIKES_ADMISSION_GATE_DIR/pre_admission"
+}
+
 case "$mode" in
+    authority-pre-admission-exit)
+        # Deterministic pre-admission authority fixture: confirms the private
+        # supervisor gate (no client-facing listener ever exists) and exits
+        # without admitting a session. Real authority listeners are never
+        # opened by this POSIX sh fixture.
+        mark_pre_admission
+        exit "$exit_code"
+        ;;
     fallback-healthy)
         if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
             printf 'fixture: fresh XDG_RUNTIME_DIR missing\n' >&2
@@ -117,10 +141,11 @@ case "$mode" in
         exit 0
         ;;
     authority-leave-survivor)
-        # Authority fixture: spawn a stubborn grandchild in the same process
-        # group and exit before any Pikes authority socket/status exists. The
-        # supervisor must detect the surviving process group before launching
-        # any startup fallback (fail closed pending retirement).
+        # Authority fixture: confirm pre-admission (no client-facing listener
+        # existed), spawn a stubborn grandchild in the same process group and
+        # exit. The supervisor must detect the surviving process group before
+        # launching any startup fallback (fail closed pending retirement).
+        mark_pre_admission
         /bin/sh -c "trap '' TERM; sleep $child_seconds; sleep $child_seconds" &
         child_pid=$!
         if [ -n "$proof_dir" ]; then

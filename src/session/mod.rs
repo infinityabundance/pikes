@@ -1,6 +1,7 @@
 //! Session authority: owns Wayland connections, protocol state, committed
 //! scene snapshots, worker epochs and recovery. Never renders frames.
 
+mod admission;
 mod control;
 mod control_plane;
 #[cfg(feature = "lab-hooks")]
@@ -12,6 +13,7 @@ mod snapshot;
 mod status;
 mod trust;
 mod wayland;
+use admission::AdmissionPhase;
 #[cfg(feature = "lab-hooks")]
 pub use hooks::{
     OutputFault, OutputFaultStage, TestPresenterFail, TestPresenterFailKind, TestStatusExit,
@@ -259,6 +261,10 @@ pub struct SessionConfig {
     /// Bind the optional private `input.sock` input-source IPC. Default off:
     /// the synthetic `ctl.sock` hooks remain the only default lab input path.
     pub input_source_enabled: bool,
+    /// Supervisor-created private admission gate directory (see
+    /// `session::admission`). `None` means standalone/direct startup, admitted
+    /// immediately without client-facing listener gating.
+    pub admission_gate_dir: Option<PathBuf>,
     /// Lab-only bounded presenter failure injection.
     #[cfg(feature = "lab-hooks")]
     pub test_presenter_fail: Option<TestPresenterFail>,
@@ -301,6 +307,7 @@ impl SessionConfig {
             #[cfg(feature = "lab-hooks")]
             test_quarantine_hold: None,
             input_source_enabled: false,
+            admission_gate_dir: None,
             #[cfg(feature = "lab-hooks")]
             test_presenter_fail: None,
             #[cfg(feature = "lab-hooks")]
@@ -1027,6 +1034,12 @@ pub struct SessionState {
     /// Software worker spawns performed after a presenter fallback.
     fallback_spawns: u64,
     ctl_listener: UnixListener,
+    /// Client-facing listeners exist only after deterministic admission
+    /// release (or immediately on standalone startup without a gate).
+    wayland_listener: Option<ListeningSocket>,
+    trusted_listener: Option<ListeningSocket>,
+    admission_phase: AdmissionPhase,
+    admission_gate_dir: Option<PathBuf>,
     control_pending: Vec<ControlConnection>,
     /// Other pending control connections while `service_control` holds the
     /// pending list locally (excludes the connection being serviced) so status
@@ -5400,6 +5413,9 @@ impl SessionState {
         if let Some(deadline) = self.input_source_next_deadline() {
             consider(deadline);
         }
+        if self.admission_phase == AdmissionPhase::PreAdmission {
+            consider(now + admission::ADMISSION_POLL_INTERVAL);
+        }
         best.map(|b| b.saturating_duration_since(now))
     }
 
@@ -5892,6 +5908,9 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     fs::create_dir_all(&config.runtime_dir).map_err(|e| format!("create runtime dir: {e}"))?;
     fs::set_permissions(&config.runtime_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod runtime dir: {e}"))?;
+    if let Some(dir) = config.admission_gate_dir.as_deref() {
+        admission::validate_gate_dir(dir)?;
+    }
 
     let output_path = config.runtime_dir.join("headless-0.frame");
     let initial_output_epoch = 1u64;
@@ -5914,48 +5933,15 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         initial_output_epoch,
     )?;
 
-    let wayland_path = config.runtime_dir.join(&config.socket_name);
-    let _ = fs::remove_file(&wayland_path);
-    let listener = ListeningSocket::bind_absolute(wayland_path)
-        .map_err(|e| format!("bind wayland socket: {e}"))?;
-
-    // Private trusted-locker channel: separate socket with restrictive
-    // permissions (runtime dir is 0700). Connections here are only eligible for
-    // session-lock authorization when their peer executable also matches the
-    // configured trusted-locker allowlist and same-uid policy (fail-closed).
-    let lock_socket_path = config
-        .runtime_dir
-        .join(format!("{}-lock", config.socket_name));
-    let _ = fs::remove_file(&lock_socket_path);
-    let trusted_listener = ListeningSocket::bind_absolute(lock_socket_path.clone())
-        .map_err(|e| format!("bind trusted-locker socket: {e}"))?;
-    let _ = fs::set_permissions(&lock_socket_path, fs::Permissions::from_mode(0o600));
-
+    // Only the private control channel exists before admission; client-facing
+    // Wayland/trusted-locker/input-source listeners are bound in
+    // `activate_session` after the deterministic admission handshake.
     let ctl_path = config.runtime_dir.join("ctl.sock");
     let _ = fs::remove_file(&ctl_path);
     let ctl_listener = UnixListener::bind(&ctl_path).map_err(|e| format!("bind ctl: {e}"))?;
     ctl_listener
         .set_nonblocking(true)
         .map_err(|e| format!("ctl nonblocking: {e}"))?;
-
-    // Optional private input-source IPC: same runtime directory (0700) and a
-    // 0600 socket. Peer credentials and the configured `--trusted-input-source`
-    // executable allowlist are verified before a pending handshake can replace
-    // the active source (fail-closed when no allowlist is configured). No
-    // device node is ever opened by the authority.
-    let input_source_listener = if config.input_source_enabled {
-        let input_path = config.runtime_dir.join("input.sock");
-        let _ = fs::remove_file(&input_path);
-        let listener =
-            UnixListener::bind(&input_path).map_err(|e| format!("bind input source: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("input source nonblocking: {e}"))?;
-        let _ = fs::set_permissions(&input_path, fs::Permissions::from_mode(0o600));
-        Some(listener)
-    } else {
-        None
-    };
 
     let mut display = Display::<SessionState>::new().map_err(|e| format!("display: {e}"))?;
     let dh = display.handle();
@@ -6095,11 +6081,15 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         presenter: new_presenter_policy(&config),
         fallback_spawns: 0,
         ctl_listener,
+        wayland_listener: None,
+        trusted_listener: None,
+        admission_phase: AdmissionPhase::Admitted,
+        admission_gate_dir: config.admission_gate_dir.clone(),
         control_pending: Vec::new(),
         control_in_service: 0,
         control_accepted: 0,
         control_reaped: 0,
-        input_source_listener,
+        input_source_listener: None,
         input_source: None,
         input_source_pending: Vec::new(),
         input_source_accepted: 0,
@@ -6146,29 +6136,17 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         worker_last_composed_pixels: 0,
     };
 
-    // Initial worker attempt or benchmark-only in-process presenter.
-    let initial_epoch = state.core.epoch;
-    if state.config.in_process_presenter {
-        state.start_in_process_presenter();
-    } else if let Err(msg) = state.spawn_worker(initial_epoch) {
-        state.set_last_error(msg);
-        state.record_journal_at(
-            initial_epoch.0,
-            JournalEvent::WorkerSpawnFailed {
-                reason: failure_code(FailureReason::SpawnFailed),
-            },
-        );
-        state.handle_worker_failure(initial_epoch, FailureReason::SpawnFailed, 0);
-    }
-
-    fs::write(
-        config.runtime_dir.join("ready"),
-        format!("pid={}\n", std::process::id()),
-    )
-    .map_err(|e| format!("write ready marker: {e}"))?;
-
     let loop_result: Result<(), String> = (|| {
+        state.init_admission()?;
+        if state.admission_phase == AdmissionPhase::Admitted {
+            state.activate_session()?;
+        }
         while !state.quitting {
+            if state.admission_phase == AdmissionPhase::PreAdmission
+                && state.admission_admit_requested()?
+            {
+                state.activate_session()?;
+            }
             state.drain_worker_outbound();
             let now = Instant::now();
             #[cfg(feature = "lab-hooks")]
@@ -6186,10 +6164,14 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                 let mut pfds: Vec<PollFd<'_>> = Vec::new();
                 pfds.push(PollFd::new(&display, PollFlags::IN));
                 targets.push(PollTarget::Display);
-                pfds.push(PollFd::new(&listener, PollFlags::IN));
-                targets.push(PollTarget::WaylandAccept);
-                pfds.push(PollFd::new(&trusted_listener, PollFlags::IN));
-                targets.push(PollTarget::TrustedLockerAccept);
+                if let Some(listener) = state.wayland_listener.as_ref() {
+                    pfds.push(PollFd::new(listener, PollFlags::IN));
+                    targets.push(PollTarget::WaylandAccept);
+                }
+                if let Some(listener) = state.trusted_listener.as_ref() {
+                    pfds.push(PollFd::new(listener, PollFlags::IN));
+                    targets.push(PollTarget::TrustedLockerAccept);
+                }
                 pfds.push(PollFd::new(&state.ctl_listener, PollFlags::IN));
                 targets.push(PollTarget::Control);
                 if let Some(listener) = state.input_source_listener.as_ref() {
@@ -6249,10 +6231,16 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                         Err(e) => state.set_last_error(format!("dispatch: {e}")),
                     },
                     PollTarget::WaylandAccept => {
-                        state.accepted_connection(&listener, false, &mut display);
+                        if let Some(listener) = state.wayland_listener.take() {
+                            state.accepted_connection(&listener, false, &mut display);
+                            state.wayland_listener = Some(listener);
+                        }
                     }
                     PollTarget::TrustedLockerAccept => {
-                        state.accepted_connection(&trusted_listener, true, &mut display);
+                        if let Some(listener) = state.trusted_listener.take() {
+                            state.accepted_connection(&listener, true, &mut display);
+                            state.trusted_listener = Some(listener);
+                        }
                     }
                     PollTarget::Control => {
                         state.handle_control(Instant::now());
@@ -6563,6 +6551,10 @@ mod tests {
             presenter: new_presenter_policy(&config),
             fallback_spawns: 0,
             ctl_listener,
+            wayland_listener: None,
+            trusted_listener: None,
+            admission_phase: AdmissionPhase::Admitted,
+            admission_gate_dir: None,
             control_pending: Vec::new(),
             control_in_service: 0,
             control_accepted: 0,

@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::LockFixtureClient;
+use common::{FixtureClient, LockFixtureClient};
 use pikes::ctl;
 use pikes::supervisor::{parse_receipt, EXIT_AUTH_REQUIRED, EXIT_OK};
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
@@ -74,6 +74,15 @@ fn authority_pikes(args: &mut Vec<String>, extra: &[&str]) {
     add_flag(args, "--authority-arg", "session");
     add_flag(args, "--authority-arg", "--runtime-dir");
     add_flag(args, "--authority-arg", "{runtime-dir}");
+    for value in extra {
+        add_flag(args, "--authority-arg", value);
+    }
+}
+
+fn pre_admission_authority_fixture(args: &mut Vec<String>, extra: &[&str]) {
+    add_flag(args, "--authority", "/bin/sh");
+    add_flag(args, "--authority-arg", &fixture_script().to_string_lossy());
+    add_flag(args, "--authority-arg", "authority-pre-admission-exit");
     for value in extra {
         add_flag(args, "--authority-arg", value);
     }
@@ -411,6 +420,7 @@ fn session_fallback_court_healthy_authority_no_fallback() {
         |m| {
             m.get("phase").map(String::as_str) == Some("authority_running")
                 && m.get("health").map(String::as_str) == Some("healthy")
+                && m.get("admission").map(String::as_str) == Some("admitted")
                 && m.get("session_begun").map(String::as_str) == Some("1")
                 && m.get("last_lock_state").map(String::as_str) == Some("unlocked")
         },
@@ -492,7 +502,7 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
     let stale_runtime_s = stale_runtime.to_string_lossy().into_owned();
     let mut args = base_supervisor_args();
     args.push("--freshly-authenticated-startup".to_string());
-    add_flag(&mut args, "--authority", "/bin/false");
+    pre_admission_authority_fixture(&mut args, &[]);
     fallback_fixture(
         &mut args,
         "fallback-healthy",
@@ -527,6 +537,10 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
         Some("1")
     );
     assert_eq!(receipt.get("session_begun").map(String::as_str), Some("0"));
+    assert_eq!(
+        receipt.get("admission").map(String::as_str),
+        Some("pre_admission")
+    );
     assert_eq!(
         receipt.get("retirement_check").map(String::as_str),
         Some("proven")
@@ -633,7 +647,7 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
     // Refused: without explicit fresh-auth startup proof (even with env spoof).
     let mut refused = SupervisorRun::new("startup-refused");
     let mut refused_args = base_supervisor_args();
-    add_flag(&mut refused_args, "--authority", "/bin/false");
+    pre_admission_authority_fixture(&mut refused_args, &[]);
     fallback_fixture(
         &mut refused_args,
         "fallback-healthy",
@@ -661,9 +675,54 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
         refused_receipt.get("fallback_used").map(String::as_str),
         Some("0")
     );
+    assert_eq!(
+        refused_receipt.get("admission").map(String::as_str),
+        Some("pre_admission")
+    );
     assert!(!refused.dir("fallback-1").exists());
     assert!(proof_files(&refused.proof_dir).is_empty());
     self_assert_bounded_transitions(&refused_receipt);
+
+    // Refused: unconfirmed pre-admission death is ambiguous, never fallback.
+    let mut ambiguous = SupervisorRun::new("startup-ambiguous");
+    let mut ambiguous_args = base_supervisor_args();
+    ambiguous_args.push("--freshly-authenticated-startup".to_string());
+    add_flag(&mut ambiguous_args, "--authority", "/bin/false");
+    fallback_fixture(
+        &mut ambiguous_args,
+        "fallback-healthy",
+        &ambiguous.proof_dir,
+        &["--lifetime-ms", "150"],
+    );
+    ambiguous.spawn(&ambiguous_args);
+    let ambiguous_receipt = ambiguous.final_receipt(T, EXIT_AUTH_REQUIRED);
+    assert_eq!(
+        ambiguous_receipt.get("outcome").map(String::as_str),
+        Some("auth_required")
+    );
+    assert_eq!(
+        ambiguous_receipt
+            .get("last_auth_reason")
+            .map(String::as_str),
+        Some("admission_ambiguous")
+    );
+    assert_eq!(
+        ambiguous_receipt.get("admission").map(String::as_str),
+        Some("ambiguous")
+    );
+    assert_eq!(
+        ambiguous_receipt.get("fallback_used").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        ambiguous_receipt
+            .get("retirement_check")
+            .map(String::as_str),
+        Some("not_required")
+    );
+    assert!(!ambiguous.dir("fallback-1").exists());
+    assert!(proof_files(&ambiguous.proof_dir).is_empty());
+    self_assert_bounded_transitions(&ambiguous_receipt);
 
     summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
     summary.push_str(&raw);
@@ -701,6 +760,7 @@ fn session_fallback_court_authority_death_after_lock_requires_reauth() {
     run.wait_receipt(
         |m| {
             m.get("phase").map(String::as_str) == Some("authority_running")
+                && m.get("admission").map(String::as_str) == Some("admitted")
                 && m.get("session_begun").map(String::as_str) == Some("1")
                 && m.get("last_lock_state").map(String::as_str) == Some("unlocked")
         },
@@ -754,6 +814,7 @@ fn session_fallback_court_missed_probe_preserves_session() {
         |m| {
             m.get("phase").map(String::as_str) == Some("authority_running")
                 && m.get("health").map(String::as_str) == Some("healthy")
+                && m.get("admission").map(String::as_str) == Some("admitted")
                 && m.get("session_begun").map(String::as_str) == Some("1")
         },
         T,
@@ -918,7 +979,7 @@ fn session_fallback_court_fallback_failure_bounded_auth_no_loop() {
         for (flag, value) in extra_supervisor {
             add_flag(&mut args, flag, value);
         }
-        add_flag(&mut args, "--authority", "/bin/false");
+        pre_admission_authority_fixture(&mut args, &[]);
         fallback_fixture(&mut args, mode, &run.proof_dir, &extra);
         add_flag(&mut args, "--fallback-ready-file", "ready");
         run.spawn(&args);
@@ -975,6 +1036,7 @@ fn session_fallback_court_authorized_hung_termination_fail_closed() {
     run.wait_receipt(
         |m| {
             m.get("phase").map(String::as_str) == Some("authority_running")
+                && m.get("admission").map(String::as_str) == Some("admitted")
                 && m.get("session_begun").map(String::as_str) == Some("1")
         },
         T,
@@ -1015,4 +1077,105 @@ fn session_fallback_court_authorized_hung_termination_fail_closed() {
     summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
     summary.push_str(&raw);
     write_artifact("authorized-hung", &summary);
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_client_after_admission_death_before_status_poll() {
+    let started = Instant::now();
+    let mut run = SupervisorRun::new("client-after-admit");
+    let mut args = base_supervisor_args();
+    add_flag(&mut args, "--probe-interval-ms", "5000");
+    args.push("--freshly-authenticated-startup".to_string());
+    authority_pikes(&mut args, &[]);
+    fallback_fixture(
+        &mut args,
+        "fallback-healthy",
+        &run.proof_dir,
+        &["--lifetime-ms", "200"],
+    );
+    add_flag(&mut args, "--fallback-ready-file", "ready");
+    run.spawn(&args);
+    run.wait_receipt(
+        |m| {
+            m.get("admission").map(String::as_str) == Some("admitted")
+                && m.get("session_begun").map(String::as_str) == Some("1")
+                && m.get("last_lock_state").map(String::as_str) == Some("unknown")
+        },
+        T,
+        "admitted authority before any status poll",
+    );
+    let wayland_path = run.dir("authority-1").join("wayland-0");
+    let client =
+        FixtureClient::connect(&wayland_path).expect("real wayland client after admission");
+    drop(client);
+    let pid = read_pid_file(&run.root, "authority-1");
+    kill_process(Pid::from_raw(pid as i32).expect("pid"), Signal::KILL).expect("kill authority");
+    let receipt = run.final_receipt(T, EXIT_AUTH_REQUIRED);
+    assert_reauth_fail_closed(&run, &receipt, false);
+    assert_eq!(
+        receipt.get("admission").map(String::as_str),
+        Some("admitted")
+    );
+    assert_eq!(
+        receipt.get("last_lock_state").map(String::as_str),
+        Some("unknown"),
+        "death must occur before any status poll"
+    );
+    self_assert_bounded_transitions(&receipt);
+    let raw = run.receipt_raw();
+    assert!(raw.contains("kind=admission_admitted"), "{raw}");
+    let mut summary = String::new();
+    summary.push_str("scenario=client-after-admission-death-before-status-poll\n");
+    summary.push_str("court_kind=contract-test fixture_job=real-wayland-client-connection\n");
+    summary.push_str("status_polled_before_death=no\n");
+    summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
+    summary.push_str(&raw);
+    write_artifact("client-after-admission", &summary);
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_trusted_locker_after_admission_death_before_status_poll() {
+    let started = Instant::now();
+    let mut run = SupervisorRun::new("locker-after-admit");
+    let args = args_with_trusted_lock(&run);
+    run.spawn(&args);
+    run.wait_receipt(
+        |m| {
+            m.get("admission").map(String::as_str) == Some("admitted")
+                && m.get("session_begun").map(String::as_str) == Some("1")
+                && m.get("last_lock_state").map(String::as_str) == Some("unknown")
+        },
+        T,
+        "admitted authority before any status poll",
+    );
+    let lock_socket = run.dir("authority-1").join("wayland-0-lock");
+    let mut lock = LockFixtureClient::connect(&lock_socket, true).expect("lock fixture client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    let pid = read_pid_file(&run.root, "authority-1");
+    kill_process(Pid::from_raw(pid as i32).expect("pid"), Signal::KILL).expect("kill authority");
+    let receipt = run.final_receipt(T, EXIT_AUTH_REQUIRED);
+    assert_reauth_fail_closed(&run, &receipt, false);
+    assert_eq!(
+        receipt.get("admission").map(String::as_str),
+        Some("admitted")
+    );
+    assert_eq!(
+        receipt.get("last_lock_state").map(String::as_str),
+        Some("unknown"),
+        "locker acquisition must be protected without any status poll"
+    );
+    self_assert_bounded_transitions(&receipt);
+    let raw = run.receipt_raw();
+    assert!(raw.contains("kind=admission_admitted"), "{raw}");
+    let mut summary = String::new();
+    summary.push_str("scenario=trusted-locker-after-admission-death-before-status-poll\n");
+    summary.push_str("court_kind=contract-test fixture_job=trusted-locker-acquisition\n");
+    summary.push_str("status_polled_before_death=no\n");
+    summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
+    summary.push_str(&raw);
+    write_artifact("locker-after-admission", &summary);
 }

@@ -19,7 +19,7 @@
   `470ba00c2fc246eaa5903863d9a81c48225687e1` (`lab/omarchy.lock`).
 - **Hyprland version target observed:** `extra/hyprland 0.57.2-5` is queryable
   in the pinned Arch snapshot's sync database (`lab/image.lock`), **not
-  installed and NOT RUN** (see `docs/contracts.md` §30, D60). This profile
+  not installed and NOT RUN** (see `docs/contracts.md` §30, D60/D64/D65). This profile
   makes no compatibility assumption beyond that observed package revision and
   does not claim Hyprland execution, IPC emulation or drop-in session support
   today.
@@ -158,7 +158,7 @@ command/query, or open an emulation socket. Verified behavior:
 | Accelerated→software presenter fallback | `src/core/presenter.rs`, bounded llvmpipe path | `3405a85` (D51/D54), `./lab/run fallback-court` 7/7, §27 |
 | Native Omarchy adapter + minimal Quickshell slice | `src/omarchy.rs`, `lab/omarchy-slice/shell.qml` | `9b0bc15` (M1.5), `./lab/run omarchy-court` 1/1, §28 |
 | Pre-RC trust/budget/boundary/footprint | `src/session/input_source.rs`, `tests/authority_boundary.rs`, `docs/architecture-budget.md` | `5f08960` (D53–D55), `./lab/run footprint`, §29 |
-| Simplified session supervisor | `src/core/session_supervisor.rs`, `src/supervisor.rs`, POSIX sh fixture | D60, `./lab/run session-fallback-court` 7/7 (contract-only), §30 |
+| Simplified session supervisor (deterministic admission gate, fail-closed `/proc` retirement) | `src/core/session_supervisor.rs`, `src/supervisor.rs`, `src/session/admission.rs`, POSIX sh fixture | D60/D64/D65, `./lab/run session-fallback-court` 9/9 (contract-only), §30 |
 | Read-only diagnostic control plane + schema + journal export fixture | `src/core/diagnose.rs` (canonical schema), `ctl diagnose`/`pikes diagnose`, `pikes diagnose --schema`, `lab/journal_export.sh`, `tests/diagnose.rs` | D58/D59 + D62, `docs/contracts.md` §32/§33, `docs/evidence.md` records; open gates in Part B |
 | Canonical six-operation control protocol + reversible layout transaction slice | `src/core/control.rs` (canonical schema/JSON), `src/session/control_plane.rs`, `src/control_cli.rs`, `pikes capabilities|inspect|events|validate|apply|rollback`, `tests/control_plane.rs`, `tests/control_plane_court.rs` | D63, `docs/contracts.md` §34, `docs/control-plane.md`, `./lab/run control-plane-court` 2/2, `docs/evidence.md` record; only one reversible layout action slice implemented |
 
@@ -261,7 +261,7 @@ integration and visual effects are realized outside the persistent authority.
 | Wayland app protocol completeness | Popups/subsurfaces/CSD/clipboard+primary/DnD/IME/foreign-toplevel/idle/capture/portals/fractional-scale/multi-output/touch as required | **OPEN** — only Part A subset implemented | Part A.1; gates OPEN |
 | Xwayland | Stock X11 applications integrated | **OPEN** — not implemented | Gate OPEN |
 | Visual effects (animations/rounding/blur/opacity/shadows) | Renderer/presenter-owned effects accepted where required by compatibility and within performance budgets; not core state | **OPEN** — not implemented; **not excluded from Pikes**; ownership is renderer/presenter/adapter only | No visual court/budget claim; gate OPEN |
-| Real Hyprland execution/fallback | Supervisor starts/stops real Hyprland fallback safely with fresh-auth startup proof, reauth after session start, retirement proof, preserved env | **OPEN / NOT RUN** — contract-only POSIX sh fixture; Hyprland package observed only | `./lab/run session-fallback-court` 7/7 contract; D60/§30; gate OPEN |
+| Real Hyprland execution/fallback | Supervisor starts/stops real Hyprland fallback safely with fresh-auth startup proof, deterministic pre-admission proof, reauth after admission, fail-closed retirement proof, preserved env | **OPEN / NOT RUN** — contract-only POSIX sh fixture; Hyprland package observed only | `./lab/run session-fallback-court` 9/9 contract; D60/D64/D65/§30; gate OPEN |
 | Omarchy lock plugin / PAM lock UI | Real Omarchy lock UI works over fail-closed lock protocol and trusted auth | **OPEN** — only Pikes `ext-session-lock-v1` subset + test locker; no PAM UI/plugin | `tests/session_lock.rs`, `./lab/run lock-court` 4/4 (subset); gate OPEN |
 | Production PAM/login/seat/logind/VT/physical input | Real session/auth/seat lifecycle and physical devices | **OPEN** — not implemented; guest seat/uinput fixture is synthetic | D50/§26; gates OPEN |
 | GPU/DRM/KMS/physical scanout | Hardware presentation and physical output evidence | **OPEN** — headless software + pinned llvmpipe software-GL fallback only; guest VKMS is synthetic guest evidence | `docs/evidence.md`; gates OPEN |

@@ -549,6 +549,7 @@ impl SessionState {
             WorkerPhase::Degraded => "degraded",
         };
         out.push_str(&format!("phase={phase}\n"));
+        out.push_str(&format!("admission={}\n", self.admission_label()));
         out.push_str(&format!(
             "authority_session_id={}\n",
             self.authority_session_id

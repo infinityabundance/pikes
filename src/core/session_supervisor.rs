@@ -9,13 +9,17 @@
 //!   updates `Starting`/`TemporarilyUnresponsive`/`Degraded` and preserves the
 //!   session. It never kills, signals, restarts or launches a fallback.
 //! - Observed lock state is diagnostic only; decisions never trust cached
-//!   lock state or freshness. Once a Pikes session has begun (first valid
-//!   status) an authority termination requires trusted reauthentication: no
-//!   automatic restart and no automatic fallback.
-//! - One startup fallback is allowed only with the explicit
-//!   freshly-authenticated startup proof, before any Pikes session has begun,
-//!   and after retirement of the previous process group is proven. Fallback
-//!   failure fails closed; there is no rollback or unbounded retry.
+//!   lock state or freshness. The session-start latch reflects the verified
+//!   deterministic admission boundary, not a status poll: once admission has
+//!   been released/admitted an authority termination requires trusted
+//!   reauthentication, with no automatic restart and no automatic fallback.
+//! - One startup fallback is allowed ONLY when the authority conclusively died
+//!   in the confirmed pre-admission state (no client-facing listener existed),
+//!   with the explicit freshly-authenticated startup proof, a configured
+//!   fallback, and proven previous process-group retirement. Unknown,
+//!   malformed, contradictory or post-release admission state is ambiguous and
+//!   fails closed to `auth_required`. Fallback failure fails closed; there is
+//!   no rollback or unbounded retry.
 //! - A separately configured termination path may terminate a genuinely hung
 //!   authority (`with_unresponsive_termination`); by default it never fires.
 #![deny(unsafe_code)]
@@ -23,6 +27,38 @@
 pub const DEGRADED_AFTER_MISSES: u32 = 3;
 pub const FALLBACK_MAX_ATTEMPTS: u32 = 1;
 pub const RECEIPT_CAPACITY: usize = 64;
+
+/// Deterministic startup admission state tracked from the private gate and
+/// authoritative status observations. Only `PreAdmission` can ever permit a
+/// startup fallback; `Unknown`, `Releasing`, `Admitted` and `Ambiguous` all
+/// fail closed to `auth_required`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionState {
+    Unknown,
+    PreAdmission,
+    Releasing,
+    Admitted,
+    Ambiguous,
+}
+
+impl AdmissionState {
+    pub fn label(self) -> &'static str {
+        [
+            "unknown",
+            "pre_admission",
+            "releasing",
+            "admitted",
+            "ambiguous",
+        ][self as usize]
+    }
+}
+
+/// Truthful admission observation reported by authority status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedAdmission {
+    PreAdmission,
+    Admitted,
+}
 
 /// Diagnostic lock state observed from status. Never used for decisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +138,7 @@ impl SupervisorPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthReason {
     StartupUnproven,
+    AdmissionAmbiguous,
     ReauthenticationRequired,
     FallbackNotConfigured,
     FallbackFailed,
@@ -113,6 +150,7 @@ impl AuthReason {
     pub fn label(self) -> &'static str {
         [
             "startup_unproven",
+            "admission_ambiguous",
             "reauthentication_required",
             "fallback_not_configured",
             "fallback_failed",
@@ -149,6 +187,10 @@ pub enum SupervisorDecision {
 pub enum TransitionKind {
     SupervisorStart,
     AuthorityStart,
+    AdmissionPreAdmission,
+    AdmissionReleased,
+    AdmissionAdmitted,
+    AdmissionAmbiguous,
     AuthorityReady,
     HealthUnresponsive,
     HealthDegraded,
@@ -170,6 +212,10 @@ impl TransitionKind {
         [
             "supervisor_start",
             "authority_start",
+            "admission_pre_admission",
+            "admission_released",
+            "admission_admitted",
+            "admission_ambiguous",
             "authority_ready",
             "health_unresponsive",
             "health_degraded",
@@ -215,6 +261,7 @@ pub struct SessionSupervisor {
     pub(crate) phase: SupervisorPhase,
     pub(crate) freshly_authenticated_startup: bool,
     pub(crate) fallback_configured: bool,
+    pub(crate) admission: AdmissionState,
     pub(crate) session_begun: bool,
     pub(crate) health: HealthState,
     pub(crate) fallback_attempts: u32,
@@ -225,6 +272,7 @@ pub struct SessionSupervisor {
     pub(crate) receipt: [TransitionRecord; RECEIPT_CAPACITY],
     pub(crate) receipt_len: usize,
     pub(crate) transitions: u64,
+    status_seen: bool,
     misses: u32,
     unresponsive_since_ms: Option<u64>,
     unresponsive_terminate_after_ms: Option<u64>,
@@ -241,6 +289,7 @@ impl SessionSupervisor {
             phase: SupervisorPhase::Idle,
             freshly_authenticated_startup,
             fallback_configured,
+            admission: AdmissionState::Unknown,
             session_begun: false,
             health: HealthState::Starting,
             fallback_attempts: 0,
@@ -251,6 +300,7 @@ impl SessionSupervisor {
             receipt: [EMPTY_TRANSITION; RECEIPT_CAPACITY],
             receipt_len: 0,
             transitions: 0,
+            status_seen: false,
             misses: 0,
             unresponsive_since_ms: None,
             unresponsive_terminate_after_ms: None,
@@ -321,30 +371,111 @@ impl SessionSupervisor {
         SupervisorDecision::StartAuthority { attempt: 1 }
     }
 
-    /// Valid status observation. The first valid status latches the session as
-    /// begun. `Unknown` is treated as a probe error (session preserved).
+    fn authority_active(&self) -> bool {
+        self.phase == SupervisorPhase::AuthorityStarting
+            || self.phase == SupervisorPhase::AuthorityRunning
+    }
+
+    /// Explicit pre-admission confirmation (gate marker or truthful status).
+    /// Only `Unknown` can become `PreAdmission`; ambiguity never clears.
+    pub fn on_admission_pre_admission(&mut self, now_ms: u64) -> SupervisorDecision {
+        if !self.authority_active() {
+            return SupervisorDecision::Continue;
+        }
+        if self.admission == AdmissionState::Unknown {
+            self.admission = AdmissionState::PreAdmission;
+            self.record(TransitionKind::AdmissionPreAdmission, None, None, now_ms);
+        }
+        SupervisorDecision::Continue
+    }
+
+    /// Supervisor released admission (wrote the private gate admit token).
+    /// From this point client-facing listeners may exist; latch the session.
+    pub fn on_admission_release_sent(&mut self, now_ms: u64) -> SupervisorDecision {
+        if !self.authority_active() {
+            return SupervisorDecision::Continue;
+        }
+        if self.admission == AdmissionState::PreAdmission {
+            self.admission = AdmissionState::Releasing;
+            self.session_begun = true;
+            self.record(TransitionKind::AdmissionReleased, None, None, now_ms);
+        }
+        SupervisorDecision::Continue
+    }
+
+    /// Authority confirmed it bound client-facing listeners (`admitted`).
+    /// An admitted observation without a confirmed release, or after
+    /// ambiguity, is contradictory: latch the session and fail closed.
+    pub fn on_admission_admitted(&mut self, now_ms: u64) -> SupervisorDecision {
+        if !self.authority_active() {
+            return SupervisorDecision::Continue;
+        }
+        match self.admission {
+            AdmissionState::Releasing | AdmissionState::Admitted => {
+                if self.admission != AdmissionState::Admitted {
+                    self.admission = AdmissionState::Admitted;
+                    self.session_begun = true;
+                    self.record(TransitionKind::AdmissionAdmitted, None, None, now_ms);
+                }
+            }
+            AdmissionState::PreAdmission | AdmissionState::Unknown | AdmissionState::Ambiguous => {
+                self.session_begun = true;
+                self.on_admission_ambiguous(now_ms);
+            }
+        }
+        SupervisorDecision::Continue
+    }
+
+    /// Malformed/unreadable/contradictory admission evidence. Never clears.
+    pub fn on_admission_ambiguous(&mut self, now_ms: u64) -> SupervisorDecision {
+        if !self.authority_active() {
+            return SupervisorDecision::Continue;
+        }
+        if self.admission != AdmissionState::Ambiguous {
+            self.admission = AdmissionState::Ambiguous;
+            self.record(TransitionKind::AdmissionAmbiguous, None, None, now_ms);
+        }
+        SupervisorDecision::Continue
+    }
+
+    /// Valid status observation. Health/readiness only: the session-start latch
+    /// reflects the deterministic admission boundary, never a status poll.
+    /// `Unknown` lock state is treated as a probe error (session preserved).
     pub fn on_authority_status(
         &mut self,
         lock_state: AuthoritativeLockState,
+        admission: ObservedAdmission,
         now_ms: u64,
     ) -> SupervisorDecision {
-        if self.phase != SupervisorPhase::AuthorityStarting
-            && self.phase != SupervisorPhase::AuthorityRunning
-        {
+        if !self.authority_active() {
             return SupervisorDecision::Continue;
         }
         if lock_state == AuthoritativeLockState::Unknown {
             return self.on_probe_miss(now_ms);
         }
-        let was_running = self.session_begun;
+        match admission {
+            ObservedAdmission::PreAdmission => {
+                if self.admission == AdmissionState::Admitted {
+                    // Contradiction: status claims pre-admission after the
+                    // authority already confirmed admitted listeners.
+                    self.on_admission_ambiguous(now_ms);
+                } else {
+                    self.on_admission_pre_admission(now_ms);
+                }
+            }
+            ObservedAdmission::Admitted => {
+                self.on_admission_admitted(now_ms);
+            }
+        }
+        let first_status = !self.status_seen;
         let was_healthy = self.health == HealthState::Healthy;
-        self.session_begun = true;
+        self.status_seen = true;
         self.health = HealthState::Healthy;
         self.misses = 0;
         self.unresponsive_since_ms = None;
         self.phase = SupervisorPhase::AuthorityRunning;
         self.last_lock_state = lock_state;
-        if !was_running {
+        if first_status {
             self.record(TransitionKind::AuthorityReady, None, None, now_ms);
         } else if !was_healthy {
             self.record(TransitionKind::HealthRecovered, None, None, now_ms);
@@ -401,36 +532,48 @@ impl SessionSupervisor {
         self.enter_auth(AuthReason::AuthorizedTermination, now_ms)
     }
 
-    /// Process exit/wait status proven. Only a clean exit after a begun
-    /// session completes cleanly; all other deaths require reauthentication,
-    /// except an eligible startup fallback after retirement proof.
+    /// Process exit/wait status proven. Only a clean exit after a confirmed
+    /// admitted session completes cleanly; all other deaths require trusted
+    /// reauthentication, except an eligible startup fallback after retirement
+    /// proof that is conclusively limited to the confirmed pre-admission state.
     pub fn on_authority_terminated(&mut self, clean: bool, now_ms: u64) -> SupervisorDecision {
-        if self.phase != SupervisorPhase::AuthorityStarting
-            && self.phase != SupervisorPhase::AuthorityRunning
-        {
+        if !self.authority_active() {
             return SupervisorDecision::Continue;
         }
         self.health = HealthState::ConfirmedTerminated;
-        if clean && self.session_begun {
+        if clean && self.session_begun && self.admission == AdmissionState::Admitted {
             self.record(TransitionKind::AuthorityCleanExit, None, None, now_ms);
             return self.enter_complete(CompletionReason::AuthorityExited, now_ms);
         }
         self.record(TransitionKind::AuthorityTerminated, None, None, now_ms);
-        if self.session_begun {
-            return self.enter_auth(AuthReason::ReauthenticationRequired, now_ms);
+        match self.admission {
+            AdmissionState::Admitted => {
+                self.enter_auth(AuthReason::ReauthenticationRequired, now_ms)
+            }
+            AdmissionState::PreAdmission => {
+                if self.session_begun {
+                    // Defensive: never fall back if any release evidence exists.
+                    return self.enter_auth(AuthReason::AdmissionAmbiguous, now_ms);
+                }
+                if !self.freshly_authenticated_startup {
+                    return self.enter_auth(AuthReason::StartupUnproven, now_ms);
+                }
+                if !self.fallback_configured {
+                    return self.enter_auth(AuthReason::FallbackNotConfigured, now_ms);
+                }
+                if self.fallback_attempts >= FALLBACK_MAX_ATTEMPTS {
+                    return self.enter_auth(AuthReason::FallbackFailed, now_ms);
+                }
+                self.phase = SupervisorPhase::PendingRetirement;
+                self.health = HealthState::PendingRetirement;
+                SupervisorDecision::VerifyRetirement
+            }
+            AdmissionState::Unknown | AdmissionState::Ambiguous => {
+                self.admission = AdmissionState::Ambiguous;
+                self.enter_auth(AuthReason::AdmissionAmbiguous, now_ms)
+            }
+            AdmissionState::Releasing => self.enter_auth(AuthReason::AdmissionAmbiguous, now_ms),
         }
-        if !self.freshly_authenticated_startup {
-            return self.enter_auth(AuthReason::StartupUnproven, now_ms);
-        }
-        if !self.fallback_configured {
-            return self.enter_auth(AuthReason::FallbackNotConfigured, now_ms);
-        }
-        if self.fallback_attempts >= FALLBACK_MAX_ATTEMPTS {
-            return self.enter_auth(AuthReason::FallbackFailed, now_ms);
-        }
-        self.phase = SupervisorPhase::PendingRetirement;
-        self.health = HealthState::PendingRetirement;
-        SupervisorDecision::VerifyRetirement
     }
 
     pub fn on_retirement_proven(&mut self, now_ms: u64) -> SupervisorDecision {
@@ -502,10 +645,33 @@ mod tests {
         (sup, 1)
     }
 
-    fn ready(fresh: bool, fallback: bool) -> (SessionSupervisor, u64) {
+    fn pre_admission(fresh: bool, fallback: bool) -> (SessionSupervisor, u64) {
         let (mut sup, t) = started(fresh, fallback);
         assert_eq!(
-            sup.on_authority_status(UNLOCKED, t),
+            sup.on_admission_pre_admission(t),
+            SupervisorDecision::Continue
+        );
+        assert_eq!(sup.admission, AdmissionState::PreAdmission);
+        (sup, t + 1)
+    }
+
+    fn admitted(fresh: bool, fallback: bool) -> (SessionSupervisor, u64) {
+        let (mut sup, t) = pre_admission(fresh, fallback);
+        assert_eq!(
+            sup.on_admission_release_sent(t),
+            SupervisorDecision::Continue
+        );
+        assert_eq!(
+            sup.on_admission_admitted(t + 1),
+            SupervisorDecision::Continue
+        );
+        (sup, t + 2)
+    }
+
+    fn ready(fresh: bool, fallback: bool) -> (SessionSupervisor, u64) {
+        let (mut sup, t) = admitted(fresh, fallback);
+        assert_eq!(
+            sup.on_authority_status(UNLOCKED, ObservedAdmission::Admitted, t),
             SupervisorDecision::Continue
         );
         (sup, t + 10)
@@ -543,7 +709,7 @@ mod tests {
         assert!(sup.transitions >= base + 2);
         // Session remains alive and recovers to Healthy on a later probe.
         assert_eq!(
-            sup.on_authority_status(LOCKED, t + 10),
+            sup.on_authority_status(LOCKED, ObservedAdmission::Admitted, t + 10),
             SupervisorDecision::Continue
         );
         assert_eq!(sup.health, HealthState::Healthy);
@@ -566,9 +732,9 @@ mod tests {
 
     #[test]
     fn locked_session_death_requires_reauth_without_restart_or_fallback() {
-        let (mut sup, t) = started(true, true);
+        let (mut sup, t) = ready(true, true);
         assert_eq!(
-            sup.on_authority_status(LOCKED, t),
+            sup.on_authority_status(LOCKED, ObservedAdmission::Admitted, t),
             SupervisorDecision::Continue
         );
         assert_eq!(
@@ -582,14 +748,14 @@ mod tests {
 
     #[test]
     fn startup_fallback_requires_fresh_auth_proof_and_no_session_begun() {
-        let (mut sup, t) = started(false, true);
+        let (mut sup, t) = pre_admission(false, true);
         assert_eq!(
             sup.on_authority_terminated(false, t),
             SupervisorDecision::AuthRequired {
                 reason: AuthReason::StartupUnproven
             }
         );
-        let (mut sup, t) = started(true, true);
+        let (mut sup, t) = pre_admission(true, true);
         assert_eq!(
             sup.on_authority_terminated(false, t),
             SupervisorDecision::VerifyRetirement
@@ -602,7 +768,7 @@ mod tests {
         );
         assert_eq!(sup.fallback_attempts, 1);
 
-        let (mut sup, t) = started(true, false);
+        let (mut sup, t) = pre_admission(true, false);
         assert_eq!(
             sup.on_authority_terminated(false, t),
             SupervisorDecision::AuthRequired {
@@ -622,7 +788,7 @@ mod tests {
 
     #[test]
     fn retirement_unproven_fails_closed_pending_retirement() {
-        let (mut sup, t) = started(true, true);
+        let (mut sup, t) = pre_admission(true, true);
         assert_eq!(
             sup.on_authority_terminated(false, t),
             SupervisorDecision::VerifyRetirement
@@ -639,7 +805,7 @@ mod tests {
 
     #[test]
     fn fallback_clean_exit_completes_and_failure_is_bounded_auth() {
-        let (mut sup, t) = started(true, true);
+        let (mut sup, t) = pre_admission(true, true);
         assert_eq!(
             sup.on_authority_terminated(true, t),
             SupervisorDecision::VerifyRetirement
@@ -657,7 +823,7 @@ mod tests {
             }
         );
         for fail_at_health in [false, true] {
-            let (mut sup, t) = started(true, true);
+            let (mut sup, t) = pre_admission(true, true);
             assert_eq!(
                 sup.on_authority_terminated(false, t),
                 SupervisorDecision::VerifyRetirement
@@ -692,7 +858,7 @@ mod tests {
 
         let mut sup = SessionSupervisor::new(true, true).with_unresponsive_termination(Some(500));
         let _ = sup.start(0);
-        let _ = sup.on_authority_status(UNLOCKED, 1);
+        let _ = sup.on_authority_status(UNLOCKED, ObservedAdmission::PreAdmission, 1);
         assert_eq!(sup.on_probe_miss(10), SupervisorDecision::Continue);
         assert_eq!(sup.on_probe_miss(300), SupervisorDecision::Continue);
         assert_eq!(
@@ -715,7 +881,7 @@ mod tests {
         let (base_transitions, base_len) = (sup.transitions, sup.receipt_len);
         for _ in 0..200 {
             assert_eq!(
-                sup.on_authority_status(UNLOCKED, t),
+                sup.on_authority_status(UNLOCKED, ObservedAdmission::Admitted, t),
                 SupervisorDecision::Continue
             );
             t += 1;
@@ -725,7 +891,10 @@ mod tests {
         let entries = &sup.receipt[..sup.receipt_len];
         assert_eq!(entries[0].kind, TransitionKind::SupervisorStart);
         assert_eq!(entries[1].kind, TransitionKind::AuthorityStart);
-        assert_eq!(entries[2].kind, TransitionKind::AuthorityReady);
+        assert_eq!(entries[2].kind, TransitionKind::AdmissionPreAdmission);
+        assert_eq!(entries[3].kind, TransitionKind::AdmissionReleased);
+        assert_eq!(entries[4].kind, TransitionKind::AdmissionAdmitted);
+        assert_eq!(entries[5].kind, TransitionKind::AuthorityReady);
 
         let (mut sup, mut t) = ready(true, true);
         for _ in 0..(RECEIPT_CAPACITY + 10) {
@@ -733,11 +902,115 @@ mod tests {
             let _ = sup.on_probe_miss(t);
             t += 1;
             if sup.health == HealthState::TemporarilyUnresponsive {
-                let _ = sup.on_authority_status(UNLOCKED, t);
+                let _ = sup.on_authority_status(UNLOCKED, ObservedAdmission::Admitted, t);
             }
         }
         assert!(sup.receipt_len <= RECEIPT_CAPACITY);
         assert!(sup.transitions >= RECEIPT_CAPACITY as u64);
+    }
+
+    #[test]
+    fn unconfirmed_or_ambiguous_admission_death_never_falls_back() {
+        // Died before any pre-admission confirmation: never startup fallback.
+        for clean in [false, true] {
+            let (mut sup, t) = started(true, true);
+            assert_eq!(
+                sup.on_authority_terminated(clean, t),
+                SupervisorDecision::AuthRequired {
+                    reason: AuthReason::AdmissionAmbiguous
+                }
+            );
+            assert_eq!(sup.fallback_attempts, 0);
+            assert!(!sup.session_begun);
+        }
+        // Malformed/contradictory admission evidence is sticky.
+        let (mut sup, t) = pre_admission(true, true);
+        assert_eq!(sup.on_admission_ambiguous(t), SupervisorDecision::Continue);
+        assert_eq!(
+            sup.on_admission_pre_admission(t + 1),
+            SupervisorDecision::Continue
+        );
+        assert_eq!(sup.admission, AdmissionState::Ambiguous);
+        assert_eq!(
+            sup.on_authority_terminated(false, t + 2),
+            SupervisorDecision::AuthRequired {
+                reason: AuthReason::AdmissionAmbiguous
+            }
+        );
+        // Status claiming admitted without a confirmed release is ambiguous.
+        let (mut sup, t) = started(true, true);
+        assert_eq!(
+            sup.on_authority_status(UNLOCKED, ObservedAdmission::Admitted, t),
+            SupervisorDecision::Continue
+        );
+        assert_eq!(sup.admission, AdmissionState::Ambiguous);
+        assert!(sup.session_begun);
+        assert_eq!(
+            sup.on_authority_terminated(false, t + 1),
+            SupervisorDecision::AuthRequired {
+                reason: AuthReason::AdmissionAmbiguous
+            }
+        );
+    }
+
+    #[test]
+    fn confirmed_pre_admission_death_requires_proof_and_retirement() {
+        let (mut sup, t) = pre_admission(true, true);
+        assert!(!sup.session_begun);
+        assert_eq!(
+            sup.on_authority_terminated(false, t),
+            SupervisorDecision::VerifyRetirement
+        );
+        assert_eq!(
+            sup.on_retirement_unproven(t + 1),
+            SupervisorDecision::AuthRequired {
+                reason: AuthReason::RetirementUnproven
+            }
+        );
+    }
+
+    #[test]
+    fn release_before_admitted_ack_is_ambiguous_and_never_falls_back() {
+        let (mut sup, t) = pre_admission(true, true);
+        assert_eq!(
+            sup.on_admission_release_sent(t),
+            SupervisorDecision::Continue
+        );
+        assert_eq!(sup.admission, AdmissionState::Releasing);
+        assert!(sup.session_begun);
+        for clean in [false, true] {
+            let (mut sup, t) = {
+                let (mut sup, t) = pre_admission(true, true);
+                let _ = sup.on_admission_release_sent(t);
+                (sup, t)
+            };
+            assert_eq!(
+                sup.on_authority_terminated(clean, t + 1),
+                SupervisorDecision::AuthRequired {
+                    reason: AuthReason::AdmissionAmbiguous
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_death_without_any_status_poll_requires_reauth() {
+        let (mut sup, t) = admitted(true, true);
+        assert!(sup.session_begun);
+        assert_eq!(
+            sup.on_authority_terminated(false, t),
+            SupervisorDecision::AuthRequired {
+                reason: AuthReason::ReauthenticationRequired
+            }
+        );
+        assert_eq!(sup.fallback_attempts, 0);
+        let (mut sup, t) = admitted(true, true);
+        assert_eq!(
+            sup.on_authority_terminated(true, t),
+            SupervisorDecision::Complete {
+                reason: CompletionReason::AuthorityExited
+            }
+        );
     }
 
     #[test]
@@ -747,7 +1020,7 @@ mod tests {
         let _ = sup.on_retirement_unproven(t + 1);
         assert_eq!(sup.phase, SupervisorPhase::AuthRequired);
         assert_eq!(
-            sup.on_authority_status(UNLOCKED, t + 2),
+            sup.on_authority_status(UNLOCKED, ObservedAdmission::Admitted, t + 2),
             SupervisorDecision::Continue
         );
         assert_eq!(

@@ -5482,3 +5482,91 @@ storage are now implemented).
   and further versioned control actions/general configuration transactions
   (`docs/control-plane.md`). Bench, full 100k, and `faults-extended` long
   campaign remain separate gates.
+
+## Record: deterministic session-supervisor admission boundary and fail-closed `/proc` retirement proof (D64/D65, working tree on `325c328`)
+
+- **Scope of change:** localized supervisor/admission hardening only. Added
+  the private deterministic startup admission gate (supervisor-created 0700
+  `<fresh-runtime-dir>/gate`, env `PIKES_ADMISSION_GATE_DIR`, exact markers
+  `pre_admission`/`admit`/`admitted`, status `admission=pre_admission|admitted`,
+  authority pre-admission phase with no client-facing listeners, deferred
+  listener/worker/ready activation, pure `AdmissionState` policy with sticky
+  ambiguity, admission-based `session_begun` latch, one-interval delayed first
+  status probe) and fail-closed injectable `/proc` process-group retirement
+  scan (`PgidScan::{Zero,Members,Unknown}`, fake-proc-root unit tests). Live
+  validation was performed only inside the bounded Docker lab (4 GiB/0 swap/
+  2 CPU/256 PID, offline, uid 1000); no host commands/tests. No Python.
+- **Admission / death / listener matrix (all fresh artifacts):**
+
+  | Case | Mechanism / observed result | Evidence |
+  |---|---|---|
+  | Pre-admission authority has no client listeners | Direct gated authority reported `admission=pre_admission`; `wayland-0`, `wayland-0-lock`, `input.sock` connections failed and `ready` was absent; after `admit` marker all three connected, `ready` existed and status was `admission=admitted` | default `tests/session_supervisor.rs::pre_admission_authority_refuses_client_listeners_until_admitted` (`test-1798309545`) |
+  | Confirmed pre-admission death + fresh auth + proven retirement → startup fallback | Fixture confirms `pre_admission` (no sockets) then exits; receipt `admission=pre_admission`, `session_begun=0`, `retirement_check=proven`, `fallback_used=1`, `outcome=fallback_exited_clean` (env/theme/stale-env proof unchanged) | `session-fallback-court-1798309586` startup-fresh scenario; default env test (`test-1798309545`) |
+  | Confirmed pre-admission death without fresh auth proof → refused | `auth_required`/`startup_unproven`, `admission=pre_admission`, `fallback_used=0`, env spoof ignored | court startup-refused + default test (`test-1798309545`) |
+  | Unconfirmed / ambiguous pre-admission death → never fallback | `/bin/false` with fresh auth + fallback: `auth_required`/`admission_ambiguous`, `admission=ambiguous`, `session_begun=0`, `retirement_check=not_required`, `fallback_used=0` | court startup-ambiguous + default startup refusal (`test-1798309545`) |
+  | Client connects after admission, death before any status poll | Real Wayland client (`FixtureClient`) connected after `admission=admitted`; killed before delayed first status probe (`last_lock_state=unknown`); `auth_required`/`reauthentication_required`, `session_begun=1`, no fallback | court client-after-admission + default `UnixStream` client regression (`session-fallback-court-1798309586`, `test-1798309545`) |
+  | Trusted-locker acquisition after admission, death before any status poll | Trusted locker connected to `wayland-0-lock`, locked/committed and observed `locked`; killed before first status probe; `auth_required`/`reauthentication_required`, `last_lock_state=unknown`, no fallback | court locker-after-admission (`session-fallback-court-1798309586`) |
+  | Lock acquired between polls after admitted status → reauth | Existing between-polls regression now begins from confirmed `admission=admitted`; `auth_required`/`reauthentication_required`, no fallback | court death-after-lock (`session-fallback-court-1798309586`) |
+  | Death during release before `admitted` ack; admitted without status; status admitted without release; malformed ambiguity sticky | Pure policy regressions fail closed (`admission_ambiguous` or `reauthentication_required`), no fallback | 14 pure policy unit tests incl. 4 new admission tests (`test-1798309545`) |
+
+- **Fail-closed `/proc` retirement matrix (fake proc roots + real `/proc` integration):**
+
+  | Case | Result | Evidence |
+  |---|---|---|
+  | Nonexistent or regular-file proc root | `PgidScan::Unknown` → `prove_retirement_in` unproven with `proc_unknown=true` | unit `unreadable_or_missing_proc_root_fails_closed_unknown` (`test-1798309545`) |
+  | Unreadable I/O error on member stat (directory where stat expected) | `PgidScan::Unknown` (not zero) | unit `unreadable_or_unparseable_member_stat_fails_closed_unknown` |
+  | Unparseable stat / missing pgrp | `PgidScan::Unknown` | same unit |
+  | Unrelated PGID, zombies (`Z`), dead (`X`) excluded; live target counted | `Members(2)` target, `Members(1)` other, `Zero` absent | unit `unrelated_pgid_members_and_zombies_are_excluded` |
+  | Vanished member stat (`NotFound`) | tolerated; zero/remaining live counts correct | unit `vanished_proc_entry_is_tolerated_but_errors_are_not` |
+  | Empty root + reaped child | `proven=true`, `proc_unknown=false`, survivors 0 | unit `zero_live_members_and_reaped_child_is_proven` |
+  | Live PGID member blocks proof | unproven survivors 1 | unit `live_member_in_pgid_blocks_retirement_proof` |
+  | Real `/proc` stubborn grandchild | `retirement_check=unproven`, `retirement_survivors=2`, `retirement_proc_unknown=0`, `last_auth_reason=retirement_unproven`, cleanup bounded-retired group (`cleanup_retirement=proven`, survivor absent) | court surviving-child (`session-fallback-court-1798309586`) |
+  | Unreadable real `/proc` | **unit-level fake-root fixture only** (cannot be simulated as unprivileged uid in the container; `/proc` remains readable) | 6 unit tests in `src/supervisor.rs` (`test-1798309545`) |
+
+- **Commands and results (fresh bounded lab; all `oom_kill=0`, `timed_out=no`):**
+
+  | Command | Result | Notes / artifact |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | image pin/rustc 1.100.1/no python/limits/isolation; `doctor-1798309238` (4 s, peak 8,523,776 B) |
+  | `./lab/run fmt-fix` / `fmt` | **PASS** | `fmt-fix-1798309541`, `fmt-1798309542` |
+  | `./lab/run clippy` (default no features) | **PASS** | all-targets `-D warnings`; `clippy-1798309421` (6 s, peak 469,168,128 B) |
+  | feature clippy `--all-targets --features lock-fixture,lab-hooks,accelerated-gl` via lab shell | **PASS** | `shell-1798309429` (6 s, peak 478,330,880 B) |
+  | `./lab/run test` (`--features lab-hooks`) | **PASS** | **261 passed + 0 failed + 21 ignored** (`test-1798309545`, 39 s, peak 1,023,672,320 B): lib **120** (incl. 14 supervisor policy + 6 fake-proc unit tests), authority_boundary 14, session_supervisor **8**, session_fallback_court 9 ignored, all prior suites unchanged |
+  | `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena** (`faults-1798309438`, 4 s, peak 394,448,896 B) |
+  | `./lab/run app-court` / `wm-court` / `layer-court` / `lock-court` | **PASS** | 2/2, 2/2, 2/2, 4/4 (`app-court-1798309445`, `wm-court-1798309448`, `layer-court-1798309451`, `lock-court-1798309454`) |
+  | `./lab/run fallback-court` / `omarchy-court` / `control-plane-court` | **PASS** | 7/7, 1/1, 2/2 (`fallback-court-1798309460`, `omarchy-court-1798309482`, `control-plane-court-1798309485`) |
+  | `./lab/run session-fallback-court` | **PASS** | **9/9** labeled contract court (`session-fallback-court-1798309586`, 8 s, peak 274,587,648 B; artifacts per scenario incl. `client-after-admission`, `locker-after-admission`, `startup-fresh-fallback`, `surviving-child`, `missed-probe`, `authorized-hung`, `death-after-lock`, `fallback-failure-bounded`, `healthy-authority`; real Hyprland NOT RUN) |
+  | `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded integrated smoke **1000/1000**, wall 12,512 ms, container 17 s, peak 547,336,192 B, `forbidden_frames_total=0` (`faults-extended-1798309502`) — run because shared authority startup/listener/control code changed |
+  | `./lab/run drm-session-court --count 2 --max-seconds 60` | **PASS** | synthetic QEMU TCG/VKMS guest court (not physical GPU/R2/R3): seed 20261225, recoveries 2, verified_frames 5, oracle exact 640x480, guest_wall 6 s/build 7 s, binary sha256 `c1a0095f71fee948b607ee2db2f40d7a5447a92deed0cd72ef7305ef99a3e133`, FD growth 0, RSS growth +176 KiB (`drm-session-court-1798309523`, 14 s, peak 689,168,384 B); launches authority standalone without the admission gate, confirming backwards compatibility |
+  | `./lab/run footprint` | **PASS** | default no-features release (`debug=1`): unstripped **27,933,464 B** (26.64 MiB), stripped **2,806,368 B** (2.68 MiB), saved **25,127,096**; deps **64 normal / 70 all-edge**; all hook strings ABSENT; hook flags rejected unknown; production supervisor `--authority /bin/false` exit 3 / `outcome=auth_required` / `last_lock_state=unknown`; diagnose 1815 B, schema/export yes; ready baseline RSS **3812 KiB** (`footprint-1798309488`, 10 s, peak 554,950,656 B) |
+  | `./lab/run bench` | **NOT RUN** | Admission gate and `/proc` scan are startup/retirement-only; no steady-state frame/composition/renderer/input/IPC hot-path code changed. No performance claim. |
+  | full 100,000-recovery headless/WM campaigns | **NOT RUN** | Authority startup/listener creation and supervisor retirement code changed; bounded integrated 1000/1000 smoke, 101x2 faults, all courts and short synthetic guest court cover the diff; full campaign remains a separate gate. |
+
+- **Line counts:** `src/core/session_supervisor.rs` 761→**1,034**
+  (production 631 + 14 unit tests 402), `src/supervisor.rs` 991→**1,375**
+  (production 1,225 + 6 fake-proc unit tests 149) = **2,409** total
+  (production 1,856 + tests 551; previous total 1,752 without supervisor unit
+  tests; +657 includes admission gate/fail-closed proc proof and expanded
+  deterministic tests). New `src/session/admission.rs` **222**;
+  `src/session/mod.rs` 6,889→**6,881** (net, budget 7,000);
+  `tests/session_supervisor.rs` 525→**710**; `tests/session_fallback_court.rs`
+  1,018→**1,181** (9 scenarios); `lab/session-supervisor-fixture.sh`
+  137→**162**.
+- **What this proves:** inside the bounded lab, a gated authority cannot expose
+  Wayland/trusted-locker/input listeners before deterministic admission;
+  status reports truthful pre-admission/admitted state; startup fallback is
+  eligible only for confirmed pre-admission death with fresh-auth proof and
+  proven retirement; any unconfirmed/ambiguous/release/admitted death fails
+  closed to reauthentication; and `/proc` uncertainty fails retirement closed
+  as unproven. Existing courts and standalone authority launches remain green.
+- **Honest non-claims / remaining unverified:** labeled POSIX sh contract
+  fixture only; **real Hyprland execution NOT RUN** (gate OPEN); no login/PAM/
+  seat/logind/VT lifecycle implementation; no physical GPU/DRM/KMS/scanout
+  (guest VKMS/writeback is synthetic TCG evidence only); the admission gate is
+  a same-uid private-directory marker protocol (not a same-uid sandbox; a
+  same-uid process with access to the runtime dir could write markers, and a
+  hostile process still cannot connect to client-facing listeners because they
+  do not exist pre-admission); real unreadable `/proc` is unit-fixture only
+  because the unprivileged container `/proc` stays readable; no login/session
+  manager or Hyprland compatibility layer; full 100k and bench NOT RUN as
+  above.
