@@ -17,17 +17,24 @@
 //!   bounded `/proc` process-group inspection. Process-group termination is
 //!   only the explicitly authorized terminal teardown or
 //!   `--authorized-terminate-unresponsive-ms` path;
-//! - production environment policy (default, D70) applies to BOTH authority
-//!   and fallback: the normal user environment/config/home/themes/session
-//!   services are preserved, stale compositor variables (`WAYLAND_*`,
-//!   `HYPRLAND_*`, `PIKES_*`, `DISPLAY`/`XAUTHORITY`, stale desktop/token vars)
-//!   are stripped, and each generation gets a private 0700 runtime
-//!   subdirectory under `$XDG_RUNTIME_DIR/pikes/<label>` exported as that
-//!   child's `XDG_RUNTIME_DIR`. `--isolated-test-env` selects the cleared
-//!   environment + private home/runtime fixture only for bounded lab courts.
+//! - production environment policy (default, D70/D74) applies to BOTH
+//!   authority and fallback: the user's real session `XDG_RUNTIME_DIR`, HOME,
+//!   config/home/themes, D-Bus and PipeWire are preserved unchanged; stale
+//!   compositor variables (`WAYLAND_*`, `HYPRLAND_*`, `PIKES_*`, `DISPLAY`/
+//!   `XAUTHORITY`, stale desktop/token vars) are stripped. Pikes' internal
+//!   runtime namespace is a unique, atomically created 0700 per-launch
+//!   directory under `--runtime-root` holding logs, pid files, gate, receipts
+//!   and per-generation child runtime subdirs; the child gets its private
+//!   runtime path via `{runtime-dir}` and an absolute `WAYLAND_DISPLAY` while
+//!   `XDG_RUNTIME_DIR` stays the user's. Prior `l-*` dirs are never reused or
+//!   deleted (retention belongs to the session manager). `--isolated-test-env`
+//!   selects the cleared environment + private home/runtime fixture only for
+//!   bounded lab courts.
 //!
 //! Honest scope: contract/lab supervisor only; no login manager/PAM/seat
-//! lifecycle, no host changes and no real Hyprland execution in this lab.
+//! lifecycle, no host changes and no real Hyprland execution in this lab. A
+//! caller-provided `--freshly-authenticated-startup` flag is a trusted-context
+//! assertion, not a production authentication mechanism.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -38,6 +45,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -88,7 +96,8 @@ fn usage() -> String {
 
 struct Config {
     runtime_root: PathBuf,
-    receipt_path: PathBuf,
+    launch_dir: PathBuf,
+    receipt_path: Option<PathBuf>,
     freshly_authenticated_startup: bool,
     authority_program: PathBuf,
     authority_args: Vec<String>,
@@ -238,11 +247,15 @@ impl Config {
         if !runtime_root.is_absolute() {
             return Err("--runtime-root must be an absolute path".to_string());
         }
-        let receipt_path =
-            receipt_path.unwrap_or_else(|| runtime_root.join("supervisor-receipt.txt"));
-        if !receipt_path.is_absolute() {
-            return Err("--receipt must be an absolute path".to_string());
-        }
+        let receipt_path = match receipt_path {
+            Some(path) => {
+                if !path.is_absolute() {
+                    return Err("--receipt must be an absolute path".to_string());
+                }
+                Some(path)
+            }
+            None => None,
+        };
         let authority_program = authority_program.unwrap_or_else(|| current_exe.clone());
         validate_program_path("--authority", &authority_program)?;
         if authority_args.is_empty() && authority_program == current_exe {
@@ -258,6 +271,7 @@ impl Config {
         }
         Ok(Self {
             runtime_root,
+            launch_dir: PathBuf::new(),
             receipt_path,
             freshly_authenticated_startup,
             authority_program,
@@ -284,78 +298,98 @@ struct FreshSession {
     log_path: PathBuf,
 }
 
-fn create_private_dir(path: &Path) -> Result<(), String> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| format!("create fresh dir {}: {e}", path.display()))
-}
-
-fn ensure_private_root(path: &Path) -> Result<(), String> {
+fn prepare_private_dir(path: &Path, allow_existing: bool) -> Result<(), String> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(e) if allow_existing && e.kind() == std::io::ErrorKind::AlreadyExists => {
             let meta = fs::symlink_metadata(path)
                 .map_err(|e| format!("stat runtime root {}: {e}", path.display()))?;
             if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
                 return Err(format!(
-                    "production runtime root {} is not a private directory",
+                    "runtime root {} is not a private directory",
                     path.display()
                 ));
             }
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))
                 .map_err(|e| format!("runtime root permissions {}: {e}", path.display()))
         }
-        Err(e) => Err(format!("create runtime root {}: {e}", path.display())),
+        Err(e) => Err(format!("create private dir {}: {e}", path.display())),
     }
 }
 
-/// Fresh private generation runtime dir/log. Production policy (D70) creates
-/// `$XDG_RUNTIME_DIR/pikes/<label>` (0700) and preserves the user's HOME;
-/// `--isolated-test-env` creates a private authority home under the test root.
+static NEXT_LAUNCH_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn launch_nonce() -> u64 {
+    let mut buf = [0u8; 8];
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut buf).is_ok() {
+            return u64::from_le_bytes(buf);
+        }
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+        ^ (u64::from(std::process::id()) << 32)
+}
+
+/// Atomically create a unique private 0700 per-launch namespace under the
+/// Pikes-owned runtime root (logs, receipt, pids, gate, child runtime dirs).
+/// Repeated/concurrent launches and stale entries cannot collide; sibling or
+/// unrelated directories are never deleted or reused.
+fn create_launch_dir(root: &Path) -> Result<PathBuf, String> {
+    for attempt in 0..32u32 {
+        let token =
+            (launch_nonce() ^ u64::from(attempt) ^ NEXT_LAUNCH_DIR.fetch_add(1, Ordering::Relaxed))
+                & 0xffff_ffff_ffff;
+        let dir = root.join(format!("l-{token:012x}"));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create per-launch runtime dir: {e}")),
+        }
+    }
+    Err("could not create unique per-launch runtime directory".to_string())
+}
+
+/// Fresh private generation runtime dir/log inside the unique per-launch
+/// namespace. Production policy (D70/D74) preserves the user's HOME and
+/// XDG_RUNTIME_DIR for the child environment; the private runtime dir is
+/// passed to the child explicitly via `{runtime-dir}`. `--isolated-test-env`
+/// additionally creates a private fixture home under the launch dir.
 fn create_session(
-    root: &Path,
+    launch_dir: &Path,
     label: &str,
     isolated_test_env: bool,
 ) -> Result<FreshSession, String> {
-    let log_path = root.join(format!("{label}.log"));
+    let log_path = launch_dir.join(format!("{label}.log"));
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&log_path)
         .map_err(|e| format!("create fresh log {}: {e}", log_path.display()))?;
-    if isolated_test_env {
-        let run_dir = root.join(label);
-        let home = root.join(format!("home-{label}"));
-        create_private_dir(&run_dir)?;
-        create_private_dir(&home)?;
+    let run_dir = launch_dir.join(label);
+    prepare_private_dir(&run_dir, false)?;
+    let home_dir = if isolated_test_env {
+        let home = launch_dir.join(format!("home-{label}"));
+        prepare_private_dir(&home, false)?;
         for sub in ["config", "cache", "data", "tmp"] {
-            create_private_dir(&home.join(sub))?;
+            prepare_private_dir(&home.join(sub), false)?;
         }
-        return Ok(FreshSession {
-            run_dir,
-            home_dir: home,
-            log_path,
-        });
-    }
-    let runtime_base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_dir())
-        .ok_or_else(|| {
-            "production environment policy requires an existing absolute XDG_RUNTIME_DIR"
-                .to_string()
-        })?;
-    let home_dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_dir())
-        .ok_or_else(|| {
-            "production environment policy requires an existing absolute HOME".to_string()
-        })?;
-    let pikes_root = runtime_base.join("pikes");
-    ensure_private_root(&pikes_root)?;
-    let run_dir = pikes_root.join(label);
-    create_private_dir(&run_dir)?;
+        home
+    } else {
+        for name in ["XDG_RUNTIME_DIR", "HOME"] {
+            let valid = std::env::var_os(name)
+                .map(PathBuf::from)
+                .is_some_and(|path| path.is_absolute() && path.is_dir());
+            if !valid {
+                return Err(format!(
+                    "production environment policy requires an existing absolute {name}"
+                ));
+            }
+        }
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    };
     Ok(FreshSession {
         run_dir,
         home_dir,
@@ -375,7 +409,10 @@ fn expand_arg(raw: &str, session: &FreshSession) -> Result<String, String> {
     Ok(expanded)
 }
 
-/// Stale compositor/session variables removed from the production fallback.
+/// Stale compositor/session variables removed from the child environment.
+/// `XDG_RUNTIME_DIR` is deliberately preserved (the user's real session
+/// runtime dir); stale `WAYLAND_DISPLAY` is replaced by an absolute path into
+/// the child's own private runtime namespace.
 fn is_stale_compositor_env(key: &str) -> bool {
     matches!(
         key,
@@ -383,7 +420,6 @@ fn is_stale_compositor_env(key: &str) -> bool {
             | "WAYLAND_SOCKET"
             | "DISPLAY"
             | "XAUTHORITY"
-            | "XDG_RUNTIME_DIR"
             | "XDG_CURRENT_DESKTOP"
             | "XDG_SESSION_DESKTOP"
             | "SWAYSOCK"
@@ -395,20 +431,12 @@ fn is_stale_compositor_env(key: &str) -> bool {
         || key.starts_with("PIKES_")
 }
 
-fn spawn_child(
-    program: &Path,
-    args: &[String],
+fn apply_env_policy(
+    cmd: &mut Command,
     session: &FreshSession,
     isolated_test_env: bool,
-    set_wayland_display: bool,
-    admission_gate_dir: Option<&Path>,
-) -> Result<Child, String> {
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&session.log_path)
-        .map_err(|e| format!("open log: {e}"))?;
-    let mut cmd = Command::new(program);
+    wayland_display: Option<&Path>,
+) {
     cmd.env_clear();
     if isolated_test_env {
         cmd.env("PATH", "/usr/bin:/bin");
@@ -420,25 +448,41 @@ fn spawn_child(
         cmd.env("TMPDIR", session.home_dir.join("tmp"));
         cmd.env("LANG", "C");
         cmd.env("LC_ALL", "C");
-    } else {
-        let mut has_path = false;
-        for (key, value) in std::env::vars_os() {
-            let key_text = key.to_string_lossy();
-            if is_stale_compositor_env(&key_text) {
-                continue;
-            }
-            has_path |= key_text == "PATH";
-            cmd.env(&key, &value);
-        }
-        if !has_path {
-            cmd.env("PATH", "/usr/bin:/bin");
-        }
-        cmd.env("XDG_RUNTIME_DIR", &session.run_dir);
-        cmd.env("HOME", &session.home_dir);
-        if set_wayland_display {
-            cmd.env("WAYLAND_DISPLAY", "wayland-0");
-        }
+        return;
     }
+    let mut has_path = false;
+    for (key, value) in std::env::vars_os() {
+        let key_text = key.to_string_lossy();
+        if is_stale_compositor_env(&key_text) {
+            continue;
+        }
+        has_path |= key_text == "PATH";
+        cmd.env(&key, &value);
+    }
+    if !has_path {
+        cmd.env("PATH", "/usr/bin:/bin");
+    }
+    cmd.env("HOME", &session.home_dir);
+    if let Some(display) = wayland_display {
+        cmd.env("WAYLAND_DISPLAY", display);
+    }
+}
+
+fn spawn_child(
+    program: &Path,
+    args: &[String],
+    session: &FreshSession,
+    isolated_test_env: bool,
+    wayland_display: Option<&Path>,
+    admission_gate_dir: Option<&Path>,
+) -> Result<Child, String> {
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&session.log_path)
+        .map_err(|e| format!("open log: {e}"))?;
+    let mut cmd = Command::new(program);
+    apply_env_policy(&mut cmd, session, isolated_test_env, wayland_display);
     if let Some(dir) = admission_gate_dir {
         cmd.env(ADMISSION_GATE_DIR_ENV, dir);
     }
@@ -555,21 +599,21 @@ struct Retirement {
 }
 
 impl Retirement {
-    fn proven() -> Self {
+    const fn proven() -> Self {
         Self {
             proven: true,
             survivors: 0,
             proc_unknown: false,
         }
     }
-    fn unproven(survivors: u32) -> Self {
+    const fn unproven(survivors: u32) -> Self {
         Self {
             proven: false,
             survivors,
             proc_unknown: false,
         }
     }
-    fn unknown() -> Self {
+    const fn unknown() -> Self {
         Self {
             proven: false,
             survivors: 0,
@@ -768,9 +812,10 @@ fn receipt_text(
          cleanup_retirement={}\n\
          cleanup_survivors={}\n\
          cleanup_proc_unknown={}\n\
+         env_policy={}\n\
+         launch_dir={}\n\
          last_authority_runtime_dir={}\n\
          fallback_runtime_dir={}\n\
-         env_policy={}\n\
          transitions={}\n\
          receipt_entries={}\n\
          now_ms={now_ms}\n",
@@ -792,13 +837,14 @@ fn receipt_text(
         proof_label(paths.cleanup, "none"),
         paths.cleanup.map(|r| r.survivors).unwrap_or(0),
         u8::from(paths.cleanup.is_some_and(|r| r.proc_unknown)),
-        dir_or_dash(paths.authority_dir.as_ref()),
-        dir_or_dash(paths.fallback_dir.as_ref()),
         if config.isolated_test_env {
             "isolated_test_fixture"
         } else {
             "production"
         },
+        config.launch_dir.display(),
+        dir_or_dash(paths.authority_dir.as_ref()),
+        dir_or_dash(paths.fallback_dir.as_ref()),
         sup.transitions,
         sup.receipt_len,
     );
@@ -826,22 +872,22 @@ fn write_receipt(
     now_ms: u64,
 ) -> Result<(), String> {
     let text = receipt_text(sup, config, paths, outcome, exit_code, now_ms);
-    let dir = config
+    let receipt_path = config
         .receipt_path
+        .as_deref()
+        .ok_or_else(|| "receipt path not resolved".to_string())?;
+    let dir = receipt_path
         .parent()
         .ok_or_else(|| "receipt path has no parent".to_string())?;
-    let tmp = dir.join(format!(
-        ".{}.tmp",
-        config
-            .receipt_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("receipt")
-    ));
+    let name = receipt_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("receipt");
+    let tmp = dir.join(format!(".{name}.tmp"));
     fs::write(&tmp, text).map_err(|e| format!("write receipt tmp: {e}"))?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("receipt permissions: {e}"))?;
-    fs::rename(&tmp, &config.receipt_path).map_err(|e| format!("publish receipt: {e}"))
+    fs::rename(&tmp, receipt_path).map_err(|e| format!("publish receipt: {e}"))
 }
 
 fn write_pid_file(root: &Path, label: &str, pid: u32) {
@@ -972,26 +1018,29 @@ fn spawn_managed(
             &config.fallback_args,
         ),
     };
-    let session = create_session(&config.runtime_root, &label, config.isolated_test_env)?;
+    let session = create_session(&config.launch_dir, &label, config.isolated_test_env)?;
     let gate_dir = match kind {
         ManagedKind::Authority => {
             let dir = session.run_dir.join("gate");
-            create_private_dir(&dir)?;
+            prepare_private_dir(&dir, false)?;
             Some(dir)
         }
         ManagedKind::Fallback => None,
     };
-    let set_wayland_display = matches!(kind, ManagedKind::Authority) && !config.isolated_test_env;
+    // The child's Wayland socket lives in this generation's private runtime
+    // dir and is exposed as absolute WAYLAND_DISPLAY while the user's
+    // XDG_RUNTIME_DIR stays inherited. Isolated fixture keeps cleared layout.
+    let wayland_display = (!config.isolated_test_env).then(|| session.run_dir.join("wayland-0"));
     let child = spawn_child(
         program,
         args,
         &session,
         config.isolated_test_env,
-        set_wayland_display,
+        wayland_display.as_deref(),
         gate_dir.as_deref(),
     )?;
     let pgid = child.id();
-    write_pid_file(&config.runtime_root, &label, pgid);
+    write_pid_file(&config.launch_dir, &label, pgid);
     match kind {
         ManagedKind::Authority => paths.authority_dir = Some(session.run_dir.clone()),
         ManagedKind::Fallback => paths.fallback_dir = Some(session.run_dir.clone()),
@@ -1054,6 +1103,8 @@ fn poll_managed(
                 return None;
             }
             m.next_probe_ms = now.saturating_add(config.probe_interval_ms);
+            let timeout_ready = m.status_observed
+                || now >= m.started_at_ms.saturating_add(AUTHORITY_START_TIMEOUT_MS);
             match probe_status(&m.session.run_dir, config.probe_timeout_ms) {
                 Ok(obs) => {
                     m.status_observed = true;
@@ -1066,21 +1117,11 @@ fn poll_managed(
                         release_authority_gate(m, sup, elapsed_ms(start));
                     }
                 }
-                Err(ProbeFailure::Malformed) => {
-                    sup.on_admission_ambiguous(elapsed_ms(start));
-                    if m.status_observed
-                        || now >= m.started_at_ms.saturating_add(AUTHORITY_START_TIMEOUT_MS)
-                    {
-                        let decision = sup.on_probe_miss(elapsed_ms(start));
-                        if decision != SupervisorDecision::Continue {
-                            return Some(decision);
-                        }
+                Err(failure) => {
+                    if matches!(failure, ProbeFailure::Malformed) {
+                        sup.on_admission_ambiguous(elapsed_ms(start));
                     }
-                }
-                Err(ProbeFailure::Unavailable) => {
-                    if m.status_observed
-                        || now >= m.started_at_ms.saturating_add(AUTHORITY_START_TIMEOUT_MS)
-                    {
+                    if timeout_ready {
                         let decision = sup.on_probe_miss(elapsed_ms(start));
                         if decision != SupervisorDecision::Continue {
                             return Some(decision);
@@ -1139,20 +1180,11 @@ fn finish(
 }
 
 pub fn run_cli(args: &[String]) -> Result<u8, String> {
-    let config = Config::parse(args)?;
-    match fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&config.runtime_root)
-    {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !config.runtime_root.is_dir() {
-                return Err("--runtime-root exists and is not a directory".to_string());
-            }
-            fs::set_permissions(&config.runtime_root, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("runtime root permissions: {e}"))?;
-        }
-        Err(e) => return Err(format!("create runtime root: {e}")),
+    let mut config = Config::parse(args)?;
+    prepare_private_dir(&config.runtime_root, true)?;
+    config.launch_dir = create_launch_dir(&config.runtime_root)?;
+    if config.receipt_path.is_none() {
+        config.receipt_path = Some(config.launch_dir.join("supervisor-receipt.txt"));
     }
     let start = Instant::now();
     let mut sup = SessionSupervisor::new(
@@ -1181,10 +1213,10 @@ pub fn run_cli(args: &[String]) -> Result<u8, String> {
                     }
                     Err(e) => {
                         record_io_error(
-                            &config.runtime_root,
+                            &config.launch_dir,
                             &format!("authority spawn failed: {e}"),
                         );
-                        decision = sup.on_authority_terminated(false, elapsed_ms(start));
+                        decision = sup.on_authority_spawn_failed(elapsed_ms(start));
                         continue 'outer;
                     }
                 }
@@ -1216,10 +1248,7 @@ pub fn run_cli(args: &[String]) -> Result<u8, String> {
                         decision = SupervisorDecision::Continue;
                     }
                     Err(e) => {
-                        record_io_error(
-                            &config.runtime_root,
-                            &format!("fallback spawn failed: {e}"),
-                        );
+                        record_io_error(&config.launch_dir, &format!("fallback spawn failed: {e}"));
                         decision = sup.on_fallback_failure(elapsed_ms(start));
                         continue 'outer;
                     }

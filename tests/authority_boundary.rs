@@ -663,6 +663,8 @@ fn session_supervisor_policy_is_pure_and_process_separate() {
         "AuthReason",
         "SupervisorDecision",
         "AdmissionState",
+        "SpawnFailed",
+        "spawn_failed",
         "admission_pre_admission",
         "admission_ambiguous",
     ] {
@@ -698,6 +700,9 @@ fn session_supervisor_policy_is_pure_and_process_separate() {
         "kill_process_group",
         "try_wait()",
         "is_stale_compositor_env",
+        "WAYLAND_DISPLAY",
+        "create_launch_dir",
+        "on_authority_spawn_failed",
         "PIKES_ADMISSION_GATE_DIR",
         "process_group_members_in",
         "PgidScan::Unknown",
@@ -714,6 +719,7 @@ fn session_supervisor_policy_is_pure_and_process_separate() {
         "smithay",
         "sh -c",
         "unsafe {",
+        "XDG_RUNTIME_DIR/pikes",
     ] {
         assert!(
             !supervisor.contains(forbidden),

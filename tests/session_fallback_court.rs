@@ -22,6 +22,10 @@
 //!    rollback, no loop).
 //! 7. explicitly authorized termination of a genuinely hung authority fails
 //!    closed with `authorized_termination` and no replacement.
+//! 8. spawn-failed startup taxonomy (no authority process created) permits a
+//!    configured fallback only with trusted fresh-auth proof; refusal cases.
+//! 9. repeated/concurrent production launches create unique private per-launch
+//!    namespaces while preserving the user's XDG_RUNTIME_DIR and services.
 //!
 //! `#[ignore]` in the default suite; run with
 //! `./lab/run session-fallback-court` (offline, bounded, pinned image).
@@ -89,6 +93,8 @@ fn pre_admission_authority_fixture(args: &mut Vec<String>, extra: &[&str]) {
     add_flag(args, "--authority", "/bin/sh");
     add_flag(args, "--authority-arg", &fixture_script().to_string_lossy());
     add_flag(args, "--authority-arg", "authority-pre-admission-exit");
+    add_flag(args, "--authority-arg", "--runtime-dir");
+    add_flag(args, "--authority-arg", "{runtime-dir}");
     for value in extra {
         add_flag(args, "--authority-arg", value);
     }
@@ -98,6 +104,8 @@ fn fallback_fixture(args: &mut Vec<String>, mode: &str, proof_dir: &Path, extra:
     add_flag(args, "--fallback", "/bin/sh");
     add_flag(args, "--fallback-arg", &fixture_script().to_string_lossy());
     add_flag(args, "--fallback-arg", mode);
+    add_flag(args, "--fallback-arg", "--runtime-dir");
+    add_flag(args, "--fallback-arg", "{runtime-dir}");
     add_flag(args, "--fallback-arg", "--proof-dir");
     add_flag(args, "--fallback-arg", &proof_dir.to_string_lossy());
     for value in extra {
@@ -135,8 +143,55 @@ fn proof_map(path: &Path) -> (BTreeMap<String, String>, String) {
     (map, proof)
 }
 
+fn launch_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_dir()
+                        && path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("l-"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.sort();
+    dirs
+}
+
+fn only_launch_dir(root: &Path) -> PathBuf {
+    let dirs = launch_dirs(root);
+    assert_eq!(
+        dirs.len(),
+        1,
+        "expected exactly one per-launch dir under {}: {dirs:?}",
+        root.display()
+    );
+    dirs.into_iter().next().expect("launch dir")
+}
+
+fn wait_child_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child did not exit within {timeout:?}");
+            }
+            Err(e) => panic!("try_wait child: {e}"),
+        }
+    }
+}
+
 fn read_pid_file(root: &Path, label: &str) -> u32 {
-    let path = root.join(format!("{label}.pid"));
+    let path = only_launch_dir(root).join(format!("{label}.pid"));
     let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     text.lines()
         .find_map(|line| line.trim().strip_prefix("pid="))
@@ -176,24 +231,28 @@ fn group_members(pgid: u32) -> u32 {
 }
 
 fn cleanup_root_processes(root: &Path) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("pid") {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
+    let mut pid_dirs = vec![root.to_path_buf()];
+    pid_dirs.extend(launch_dirs(root));
+    for dir in pid_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        for line in text.lines() {
-            if let Some(value) = line.trim().strip_prefix("pid=") {
-                if let Ok(raw) = value.trim().parse::<i32>() {
-                    if raw > 1 {
-                        if let Some(pid) = Pid::from_raw(raw) {
-                            let _ = kill_process_group(pid, Signal::KILL);
-                            let _ = kill_process(pid, Signal::KILL);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("pid") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in text.lines() {
+                if let Some(value) = line.trim().strip_prefix("pid=") {
+                    if let Ok(raw) = value.trim().parse::<i32>() {
+                        if raw > 1 {
+                            if let Some(pid) = Pid::from_raw(raw) {
+                                let _ = kill_process_group(pid, Signal::KILL);
+                                let _ = kill_process(pid, Signal::KILL);
+                            }
                         }
                     }
                 }
@@ -218,7 +277,6 @@ fn write_artifact(name: &str, summary: &str) {
 struct SupervisorRun {
     root: PathBuf,
     proof_dir: PathBuf,
-    receipt_path: PathBuf,
     child: Option<Child>,
 }
 
@@ -244,7 +302,6 @@ impl SupervisorRun {
             .create(&proof_dir)
             .expect("create proof dir");
         Self {
-            receipt_path: root.join("supervisor-receipt.txt"),
             root,
             proof_dir,
             child: None,
@@ -275,7 +332,12 @@ impl SupervisorRun {
     }
 
     fn receipt_raw(&self) -> String {
-        fs::read_to_string(&self.receipt_path).unwrap_or_default()
+        for dir in launch_dirs(&self.root) {
+            if let Ok(raw) = fs::read_to_string(dir.join("supervisor-receipt.txt")) {
+                return raw;
+            }
+        }
+        String::new()
     }
 
     fn receipt_map(&self) -> BTreeMap<String, String> {
@@ -343,7 +405,7 @@ impl SupervisorRun {
     }
 
     fn dir(&self, label: &str) -> PathBuf {
-        self.root.join(label)
+        only_launch_dir(&self.root).join(label)
     }
 }
 
@@ -587,19 +649,27 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
         receipt.get("env_policy").map(String::as_str),
         Some("production")
     );
-    let generation_root = stale_runtime.join("pikes");
-    let authority_dir = generation_root.join("authority-1");
-    let fallback_dir = generation_root.join("fallback-1");
+    let launch_dir = only_launch_dir(&run.root);
+    let authority_dir = launch_dir.join("authority-1");
+    let fallback_dir = launch_dir.join("fallback-1");
     assert!(fallback_dir.is_dir());
     assert!(authority_dir.is_dir());
     assert_ne!(authority_dir, fallback_dir);
+    assert_eq!(
+        receipt.get("launch_dir").map(String::as_str),
+        Some(launch_dir.to_string_lossy().as_ref())
+    );
     assert_eq!(
         receipt
             .get("last_authority_runtime_dir")
             .map(String::as_str),
         Some(authority_dir.to_string_lossy().as_ref())
     );
-    for dir in [&generation_root, &authority_dir, &fallback_dir] {
+    assert_eq!(
+        receipt.get("fallback_runtime_dir").map(String::as_str),
+        Some(fallback_dir.to_string_lossy().as_ref())
+    );
+    for dir in [&launch_dir, &authority_dir, &fallback_dir] {
         let mode = fs::metadata(dir).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "{} must be private 0700", dir.display());
     }
@@ -612,11 +682,16 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
     );
     assert_eq!(
         proof.get("XDG_RUNTIME_DIR").map(String::as_str),
-        Some(fallback_dir.to_string_lossy().as_ref())
+        Some(stale_runtime_s.as_str()),
+        "user XDG_RUNTIME_DIR must stay preserved for applications/services"
     );
-    assert_ne!(
-        proof.get("XDG_RUNTIME_DIR").map(String::as_str),
-        Some(stale_runtime_s.as_str())
+    assert_eq!(
+        proof.get("WAYLAND_DISPLAY").map(String::as_str),
+        Some(fallback_dir.join("wayland-0").to_string_lossy().as_ref())
+    );
+    assert!(
+        !stale_runtime.join("pikes").exists(),
+        "no deterministic runtime subdirs in the user runtime dir"
     );
     assert_eq!(proof.get("HOME").map(String::as_str), Some(home_s.as_str()));
     assert_eq!(
@@ -646,7 +721,6 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
     assert_eq!(proof.get("cwd").map(String::as_str), Some(home_s.as_str()));
     assert_eq!(proof.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
     for stale in [
-        "WAYLAND_DISPLAY",
         "WAYLAND_SOCKET",
         "DISPLAY",
         "XAUTHORITY",
@@ -667,8 +741,10 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
         "preserved HOME theme/config must be visible to fallback"
     );
     assert!(
-        stale_runtime.join("wayland-99").exists() && !fallback_dir.join("wayland-99").exists(),
-        "stale compositor socket must stay outside the generation runtime dir"
+        stale_runtime.join("wayland-99").exists()
+            && !fallback_dir.join("wayland-99").exists()
+            && !authority_dir.join("wayland-99").exists(),
+        "stale compositor socket must stay outside the private namespace"
     );
     let entries = runtime_entries(&fallback_dir);
     assert!(entries.contains(&"ready".to_string()));
@@ -1245,4 +1321,191 @@ fn session_fallback_court_trusted_locker_after_admission_death_before_status_pol
     summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
     summary.push_str(&raw);
     write_artifact("locker-after-admission", &summary);
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_spawn_failed_startup_fallback() {
+    let started = Instant::now();
+    let mut summary = String::new();
+    summary.push_str("scenario=spawn-failed-startup-fallback\n");
+    summary.push_str("court_kind=contract-test fixture_job=posix-sh-fallback\n");
+    summary.push_str("real_hyprland=NOT_RUN\n");
+
+    let mut run = SupervisorRun::new("spawn-failed-ok");
+    let mut args = isolated_supervisor_args();
+    args.push("--freshly-authenticated-startup".to_string());
+    add_flag(&mut args, "--authority", "/nonexistent/pikes-authority");
+    fallback_fixture(
+        &mut args,
+        "fallback-healthy",
+        &run.proof_dir,
+        &["--lifetime-ms", "200"],
+    );
+    add_flag(&mut args, "--fallback-ready-file", "ready");
+    run.spawn(&args);
+    let receipt = run.final_receipt(RUN_TIMEOUT, EXIT_OK);
+    assert_eq!(
+        receipt.get("outcome").map(String::as_str),
+        Some("fallback_exited_clean")
+    );
+    assert_eq!(
+        receipt.get("admission").map(String::as_str),
+        Some("spawn_failed")
+    );
+    assert_eq!(receipt.get("session_begun").map(String::as_str), Some("0"));
+    assert_eq!(
+        receipt.get("retirement_check").map(String::as_str),
+        Some("proven")
+    );
+    assert_eq!(
+        receipt.get("fallback_attempts").map(String::as_str),
+        Some("1")
+    );
+    assert!(run.proof_dir.join("fallback-ran.txt").is_file());
+    assert!(!run.dir("authority-2").exists());
+    self_assert_bounded_transitions(&receipt);
+    let raw = run.receipt_raw();
+    assert!(raw.contains("kind=authority_terminated"), "{raw}");
+    assert!(raw.contains("admission=spawn_failed"), "{raw}");
+    summary.push_str(&raw);
+
+    let mut refused = SupervisorRun::new("spawn-failed-unproven");
+    let mut args = isolated_supervisor_args();
+    add_flag(&mut args, "--authority", "/nonexistent/pikes-authority");
+    fallback_fixture(
+        &mut args,
+        "fallback-healthy",
+        &refused.proof_dir,
+        &["--lifetime-ms", "200"],
+    );
+    refused.spawn(&args);
+    let refused_receipt = refused.final_receipt(T, EXIT_AUTH_REQUIRED);
+    assert_eq!(
+        refused_receipt.get("last_auth_reason").map(String::as_str),
+        Some("startup_unproven")
+    );
+    assert_eq!(
+        refused_receipt.get("admission").map(String::as_str),
+        Some("spawn_failed")
+    );
+    assert_eq!(
+        refused_receipt.get("fallback_used").map(String::as_str),
+        Some("0")
+    );
+    assert!(proof_files(&refused.proof_dir).is_empty());
+    self_assert_bounded_transitions(&refused_receipt);
+
+    let mut nofallback = SupervisorRun::new("spawn-failed-nofallback");
+    let mut args = isolated_supervisor_args();
+    args.push("--freshly-authenticated-startup".to_string());
+    add_flag(&mut args, "--authority", "/nonexistent/pikes-authority");
+    nofallback.spawn(&args);
+    let nf_receipt = nofallback.final_receipt(T, EXIT_AUTH_REQUIRED);
+    assert_eq!(
+        nf_receipt.get("last_auth_reason").map(String::as_str),
+        Some("fallback_not_configured")
+    );
+    assert_eq!(
+        nf_receipt.get("fallback_used").map(String::as_str),
+        Some("0")
+    );
+    summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
+    write_artifact("spawn-failed", &summary);
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_unique_per_launch_runtime_namespace() {
+    let started = Instant::now();
+    let mut summary = String::new();
+    summary.push_str("scenario=unique-per-launch-runtime-namespace\n");
+    summary.push_str("court_kind=contract-test fixture_job=concurrent-supervisors\n");
+    let run = SupervisorRun::new("runtime-namespace");
+    let home = run.root.join("user-home");
+    let user_runtime = run.root.join("user-runtime");
+    fs::create_dir_all(&home).expect("user home");
+    fs::create_dir_all(&user_runtime).expect("user runtime dir");
+    fs::write(user_runtime.join("pipewire-0"), "").expect("existing user service");
+    let home_s = home.to_string_lossy().into_owned();
+    let runtime_s = user_runtime.to_string_lossy().into_owned();
+    let mut args = base_supervisor_args();
+    add_flag(&mut args, "--authority", "/bin/false");
+    let spawn = |root: &Path| -> Child {
+        Command::new(pikes_bin())
+            .arg("session-supervisor")
+            .arg("--runtime-root")
+            .arg(root)
+            .args(&args)
+            .env("HOME", &home_s)
+            .env("XDG_RUNTIME_DIR", &runtime_s)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn concurrent supervisor")
+    };
+    let mut first = spawn(&run.root);
+    let mut second = spawn(&run.root);
+    assert_eq!(
+        wait_child_exit(&mut first, T).code(),
+        Some(i32::from(EXIT_AUTH_REQUIRED))
+    );
+    assert_eq!(
+        wait_child_exit(&mut second, T).code(),
+        Some(i32::from(EXIT_AUTH_REQUIRED))
+    );
+    let dirs = launch_dirs(&run.root);
+    assert_eq!(
+        dirs.len(),
+        2,
+        "concurrent launches need distinct namespaces"
+    );
+    let mut launch_ids = Vec::new();
+    let mut runtime_ids = Vec::new();
+    for dir in &dirs {
+        assert_eq!(
+            fs::metadata(dir).expect("metadata").permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(dir.join("authority-1").is_dir());
+        assert!(dir.join("authority-1.log").is_file());
+        assert!(dir.join("authority-1.pid").is_file());
+        let map = parse_receipt(
+            &fs::read_to_string(dir.join("supervisor-receipt.txt")).expect("receipt"),
+        );
+        assert_eq!(
+            map.get("launch_dir").map(String::as_str),
+            Some(dir.to_string_lossy().as_ref())
+        );
+        launch_ids.push(map.get("launch_dir").cloned().unwrap_or_default());
+        runtime_ids.push(
+            map.get("last_authority_runtime_dir")
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    assert_ne!(launch_ids[0], launch_ids[1]);
+    assert_ne!(runtime_ids[0], runtime_ids[1]);
+    let mut third = spawn(&run.root);
+    assert_eq!(
+        wait_child_exit(&mut third, T).code(),
+        Some(i32::from(EXIT_AUTH_REQUIRED))
+    );
+    assert_eq!(launch_dirs(&run.root).len(), 3);
+    assert!(!user_runtime.join("pikes").exists());
+    assert!(user_runtime.join("pipewire-0").exists());
+    let entries = runtime_entries(&user_runtime);
+    assert_eq!(entries, vec!["pipewire-0".to_string()]);
+    summary.push_str(&format!(
+        "launch_dirs={}\nuser_runtime_entries={}\nwall_ms={}\n",
+        launch_dirs(&run.root)
+            .iter()
+            .map(|d| d.file_name().unwrap().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(","),
+        entries.join(","),
+        started.elapsed().as_millis()
+    ));
+    write_artifact("runtime-namespace", &summary);
 }

@@ -67,7 +67,7 @@ write_proof() {
         printf 'pid=%s\n' "$$"
         printf 'ppid=%s\n' "$PPID"
         printf 'pgrp=%s\n' "$(awk '{print $5}' "/proc/$$/stat" 2>/dev/null || printf '?')"
-        printf 'runtime_dir=%s\n' "${XDG_RUNTIME_DIR:-}"
+        printf 'runtime_dir=%s\n' "${runtime_dir:-}"
         printf 'home=%s\n' "${HOME:-}"
         printf 'cwd=%s\n' "$(pwd)"
         env | LC_ALL=C sort | sed 's/^/env:/'
@@ -104,19 +104,19 @@ case "$mode" in
         exit "$exit_code"
         ;;
     fallback-healthy)
-        if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
-            printf 'fixture: fresh XDG_RUNTIME_DIR missing\n' >&2
+        if [ -z "$runtime_dir" ] || [ ! -d "$runtime_dir" ]; then
+            printf 'fixture: fresh private runtime dir missing\n' >&2
             exit 65
         fi
         # Record the user session artifacts visible through preserved HOME/config.
         if [ -n "${HOME:-}" ] && [ -f "$HOME/theme-marker" ]; then
-            printf 'theme_marker=present\n' > "$XDG_RUNTIME_DIR/theme-seen"
+            printf 'theme_marker=present\n' > "$runtime_dir/theme-seen"
         fi
         if [ -n "$proof_dir" ]; then
             write_proof "$proof_dir/fallback-ran.txt"
         fi
-        : > "$XDG_RUNTIME_DIR/ready"
-        : > "$XDG_RUNTIME_DIR/fixture-session"
+        : > "$runtime_dir/ready"
+        : > "$runtime_dir/fixture-session"
         steps=$(( lifetime_ms / 50 ))
         i=0
         while [ "$i" -lt "$steps" ]; do

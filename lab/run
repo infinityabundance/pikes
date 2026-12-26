@@ -771,8 +771,12 @@ cmd_footprint() {
             else
                 SUP_RC=$?
             fi
-            SUP_OUTCOME=$(awk -F= "\$1 == \"outcome\" { print \$2 }" /tmp/prod-sup/supervisor-receipt.txt 2>/dev/null || true)
-            SUP_LOCK=$(awk -F= "\$1 == \"last_lock_state\" { print \$2 }" /tmp/prod-sup/supervisor-receipt.txt 2>/dev/null || true)
+            SUP_RECEIPT=""
+            for _r in /tmp/prod-sup/l-*/supervisor-receipt.txt; do
+                if [ -f "$_r" ]; then SUP_RECEIPT="$_r"; break; fi
+            done
+            SUP_OUTCOME=$(awk -F= "\$1 == \"outcome\" { print \$2 }" "$SUP_RECEIPT" 2>/dev/null || true)
+            SUP_LOCK=$(awk -F= "\$1 == \"last_lock_state\" { print \$2 }" "$SUP_RECEIPT" 2>/dev/null || true)
             rm -rf /tmp/prod-run
             mkdir -p /tmp/prod-run
             "$BIN" session --runtime-dir /tmp/prod-run --worker-stall-ms 1000 --worker-retire-grace-ms 3000 > /tmp/prod-session.log 2>&1 &

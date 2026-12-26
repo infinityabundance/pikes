@@ -3710,7 +3710,7 @@ no nested/physical session evidence.
   LLM/model integration; synthetic QEMU TCG guest courts are labelled
   separately.
 
-## 30. Simplified P0 session-supervisor: deterministic startup admission boundary, reauth after admission, non-destructive health, fail-closed proven retirement, production fallback environment (`./lab/run session-fallback-court`, D60/D64/D65)
+## 30. Simplified P0 session-supervisor: deterministic startup admission boundary, reauth after admission, non-destructive health, fail-closed proven retirement, unique per-launch runtime ownership, preserved user session environment and safe startup-fallback taxonomy (`./lab/run session-fallback-court`, D60/D64/D65/D70/D74/D75)
 
 - **Scope and non-claims:** Pikes provides a separate, bounded
   session-supervisor process and pure policy for authority lifecycle
@@ -3727,7 +3727,14 @@ no nested/physical session evidence.
   RUN**; see the explicit contract-test vs real-Hyprland definition below.
   (A separate bounded differential compatibility court now runs the real
   pinned Hyprland 0.57.2 reference only inside the synthetic QEMU TCG guest;
-  see §35/D68. It does not change this supervisor contract.)
+  see §35/D68. It does not change this supervisor contract.) The supervisor
+  preserves the user's existing `XDG_RUNTIME_DIR`/HOME/config/D-Bus/PipeWire
+  for applications and keeps Pikes-owned sockets, state, logs and receipts in
+  a unique atomically created private per-launch namespace (D74).
+  `--freshly-authenticated-startup` is a trusted-context assertion supplied by
+  a production login/session manager, **not** an authentication mechanism
+  implemented by Pikes; passing the argv flag alone is not production
+  authentication, and Pikes implements no PAM/login/VT/seat lifecycle.
 - **Process modes and separation:** `pikes session-supervisor --runtime-root DIR`
   (also argv0 alias `pikes-session`) runs the IO glue in a separate process;
   pure policy lives in `src/core/session_supervisor.rs` (`#![deny(unsafe_code)]`,
@@ -3737,8 +3744,20 @@ no nested/physical session evidence.
   process separation (no `crate::session`, `wayland_server`, `smithay`, `sh -c`
   or `unsafe` in the glue). `src/main.rs` routes both names; production/default
   builds compile the supervisor without lab hooks.
-- **Deterministic startup admission boundary (D64):** the supervisor creates a
-  private gate directory (`<fresh-runtime-dir>/gate`, mode 0700) before
+- **Simplified responsibilities (D75):** the supervisor has four
+  responsibilities only: (1) establish a unique authenticated session
+  namespace and child environment; (2) enforce the deterministic startup
+  admission boundary; (3) observe process health and prove retirement; and
+  (4) terminate safely or permit an eligible fallback. Environment/runtime
+  policy is one small helper and duplicated branches/tests were consolidated.
+  Current lines: `src/core/session_supervisor.rs` 1,076 raw (production SLOC
+  556 + 13 inline policy tests), `src/supervisor.rs` 1,469 raw (production SLOC
+  1,184 + 6 fake-`/proc` unit tests), total 2,545 raw / 1,740 production SLOC;
+  `src/session/mod.rs` remains 6,963 raw.
+- **Deterministic startup admission boundary (D64/D74):** the supervisor creates
+  a unique private per-launch namespace (D74: atomically created `l-<12hex>`
+  0700 directory under `--runtime-root`) and a private gate directory
+  (`<launch-dir>/authority-1/gate`, mode 0700) before
   spawning an authority and passes its path via the cleared child environment
   `PIKES_ADMISSION_GATE_DIR` (never argv, so arbitrary `--authority` commands
   are unaffected). Marker files are small regular files (mode 0600) with exact
@@ -3766,34 +3785,43 @@ no nested/physical session evidence.
   before, so all existing courts/tools and guest/DRM launches keep working;
   production supervisor launches always supply the gate. The admission state
   machine is pure/deterministic in `core::session_supervisor`
-  (`Unknown`/`PreAdmission`/`Releasing`/`Admitted`/`Ambiguous`): `session_begun`
-  now latches at deterministic admission release/admission evidence, never
-  from a status poll.
-- **Removed complexity (D60):** the previous failure ring/window,
-  `UNLOCKED_FRESHNESS_MS` cached-unlocked eligibility, confirmed-unlocked
-  restarts, 3-failure threshold, locked/engaging/lost/unknown status gates,
-  authority roles, rollback command/attempts and `--rollback*` flags are gone.
-  Lock state is diagnostic only; no restart/fallback decision uses cached lock
-  state or observation freshness. The two supervisor files dropped from 2,225
-  to 1,752 lines while adding process-group retirement proof, health states
-  and the production fallback environment policy.
+  (`Unknown`/`PreAdmission`/`Releasing`/`Admitted`/`Ambiguous`/`SpawnFailed`):
+  `session_begun` now latches at deterministic admission release/admission
+  evidence, never from a status poll.
+- **Removed/consolidated complexity (D60/D74/D75):** the previous failure
+  ring/window, `UNLOCKED_FRESHNESS_MS` cached-unlocked eligibility,
+  confirmed-unlocked restarts, 3-failure threshold, locked/engaging/lost/
+  unknown status gates, authority roles, rollback command/attempts and
+  `--rollback*` flags are gone. Lock state is diagnostic only; no restart/
+  fallback decision uses cached lock state or observation freshness. The two
+  supervisor files dropped from 2,225 to 1,752 lines in D60; D64/D65/D70 added
+  admission, retirement and environment policy, and D74/D75 add the unique
+  per-launch namespace and `SpawnFailed` while consolidating shared helpers
+  and removing duplicate tests/branches (current raw/SLOC above; production
+  SLOC grew +28 total over D73 while adding both required behaviors).
 - **CLI and bounded configuration:** required `--runtime-root DIR` (absolute,
-  mode 0700), optional `--receipt PATH` (default
-  `<runtime-root>/supervisor-receipt.txt`), explicit
-  `--freshly-authenticated-startup` trusted-context proof flag (never read
-  from environment), `--authority PATH` + bounded `--authority-arg ARG`
-  (`MAX_CMD_ARGS = 16`, each ≤512 bytes, `{runtime-dir}`/`{home-dir}`
-  placeholders, absolute executables only, no shell evaluation), optional
-  `--fallback PATH` + `--fallback-arg`, `--fallback-ready-file NAME` (simple
-  relative filename), explicit `--isolated-test-env` (lab fixture mode only;
-  cleared environment/private home/runtime under `--runtime-root`), and bounded
-  range-checked overrides
-  `--probe-interval-ms`, `--probe-timeout-ms`, `--fallback-start-timeout-ms`,
-  `--authorized-terminate-unresponsive-ms`. Defaults: authority start timeout
-  10 s, probe interval 200 ms, probe timeout 1 s, fallback start timeout 10 s,
-  fallback health grace 500 ms, retirement proof timeout 500 ms. The default
-  authority is the current binary's `session` mode with a fresh runtime
-  directory.
+  Pikes-owned base; supervisor creates a unique atomically created 0700
+  per-launch directory `l-<12hex>` under it holding logs, pid files, receipt,
+  errors, gate and per-generation runtime subdirs; repeated/concurrent
+  launches and stale entries never collide; old/sibling/unrelated dirs are
+  never deleted or reused and retention belongs to the session manager),
+  optional `--receipt PATH` (explicit path is caller-owned; default
+  `<launch-dir>/supervisor-receipt.txt`), explicit
+  `--freshly-authenticated-startup` trusted-context assertion flag (never read
+  from environment; production login/session manager must authenticate the
+  session — argv alone is not authentication), `--authority PATH` + bounded
+  `--authority-arg ARG` (`MAX_CMD_ARGS = 16`, each ≤512 bytes,
+  `{runtime-dir}`/`{home-dir}` placeholders, absolute executables only, no
+  shell evaluation), optional `--fallback PATH` + `--fallback-arg`,
+  `--fallback-ready-file NAME` (simple relative filename), explicit
+  `--isolated-test-env` (lab fixture mode only; cleared environment/private
+  home/runtime under the per-launch directory), and bounded range-checked
+  overrides `--probe-interval-ms`, `--probe-timeout-ms`,
+  `--fallback-start-timeout-ms`, `--authorized-terminate-unresponsive-ms`.
+  Defaults: authority start timeout 10 s, probe interval 200 ms, probe timeout
+  1 s, fallback start timeout 10 s, fallback health grace 500 ms, retirement
+  proof timeout 500 ms. The default authority is the current binary's
+  `session` mode with a fresh private runtime directory.
 - **Health state semantics (pure deterministic state):** states `Starting`,
   `Healthy`, `TemporarilyUnresponsive` (missed/error probe), `Degraded`
   (≥ `DEGRADED_AFTER_MISSES = 3` consecutive misses), `ConfirmedTerminated`
@@ -3828,26 +3856,34 @@ no nested/physical session evidence.
   `admitted` acknowledgement, or with unknown/malformed/contradictory
   admission evidence, is ambiguous and fails closed to
   `auth_required`/`auth_reason=admission_ambiguous` with no fallback.
-- **Freshly-authenticated startup fallback and ambiguity rules:** a single
-  fallback attempt is allowed ONLY when ALL hold: (1) the supervisor was
-  launched with the explicit `--freshly-authenticated-startup` proof (trusted
-  session/login manager context; env spoofing ignored), (2) the authority
-  conclusively died in the confirmed pre-admission state (`admission=pre_admission`,
-  `session_begun=0`, no release ever sent; explicit pre-admission gate/status
-  confirmation with no contradiction), (3) a fallback command is configured,
-  (4) fallback attempts remain, and (5) previous process-group retirement is
-  proven. Otherwise startup failure fails closed: missing fresh proof →
-  `startup_unproven`; not configured → `fallback_not_configured`; death before
-  confirming pre-admission, during release/after `admit` before `admitted`
-  acknowledgement, after admission, or with unknown/malformed/unreadable
-  control/status/gate state → `auth_required`/`admission_ambiguous` (or
-  `reauthentication_required` once admitted), exit 3, no fallback. Once any
-  ambiguity is observed it never clears. Once admission was released/admitted,
-  failures are never a startup fallback; the startup proof cannot bypass
-  required reauthentication. One fallback attempt only
-  (`FALLBACK_MAX_ATTEMPTS = 1`); fallback failure, early exit or health timeout
-  fails closed with `auth_required`/`fallback_failed`, exit 3, no rollback and
-  no loop.
+- **Startup fallback taxonomy (D75; explicit `SpawnFailed` vs `Unknown`):**
+  a single fallback attempt is allowed ONLY with the explicit
+  `--freshly-authenticated-startup` trusted-context assertion (env spoofing
+  ignored), a configured fallback, attempts remaining, and one of exactly two
+  pre-session outcomes: **(a) `SpawnFailed`** — the authority executable could
+  not be spawned (no process created; distinct from `Unknown`; retirement is
+  trivially proven because no child exists), or **(b) confirmed pre-admission
+  death** — `admission=pre_admission`, `session_begun=0`, no release ever sent,
+  explicit gate/status confirmation without contradiction, and previous
+  process-group retirement proven. `Unknown` is **not** broadened. The complete
+  case matrix:
+
+  | Outcome | Fallback | Result / reason |
+  |---|---|---|
+  | `SpawnFailed` (no process started) | permitted | fresh-auth + configured + attempts remain + trivial retirement → fallback; missing proof → `startup_unproven`; not configured → `fallback_not_configured`; pre-existing admission evidence → `auth_required`/`admission_ambiguous` |
+  | Confirmed pre-admission unreleased exit | permitted | retirement proof required; then fallback; missing fresh proof/fallback as above |
+  | Admission released (`Releasing`) or `Admitted` (incl. death before any status poll) | never | `auth_required` (`admission_ambiguous` while releasing, `reauthentication_required` once admitted), exit 3 |
+  | `Unknown`/uncertain/malformed/unreadable/contradictory admission evidence | never | `auth_required`/`admission_ambiguous`, exit 3; ambiguity is sticky |
+  | Running authority crash after session begun | never | `auth_required`/`reauthentication_required`, exit 3 |
+  | Renderer/worker crash | n/a | recovered inside the existing authority session by worker-epoch recovery; not a supervisor fallback |
+
+  One fallback attempt only (`FALLBACK_MAX_ATTEMPTS = 1`); fallback failure,
+  early exit or health timeout fails closed with
+  `auth_required`/`fallback_failed`, exit 3, no rollback and no loop. The
+  trusted launcher must still establish fresh authentication: a
+  caller-provided `--freshly-authenticated-startup` flag alone is not a
+  production authentication mechanism; production login/session managers own
+  authentication and only assert this verified context.
 - **Safe retirement before replacement (fail-closed `/proc`, D65):** every
   authority and fallback child is spawned in its own process group
   (`process_group(0)`); authority worker children inherit it. The direct child
@@ -3874,65 +3910,80 @@ no nested/physical session evidence.
   proof; recorded in `cleanup_retirement`) and the optional
   `--authorized-terminate-unresponsive-ms` path. No new resource manager is
   implemented.
-- **Environment policy (production default, D70):** both the managed
-  authority and the production fallback inherit the real desktop session
-  environment so existing configuration, themes and services work: `HOME`,
-  `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME`,
-  `DBUS_SESSION_BUS_ADDRESS`, `PIPEWIRE_REMOTE`/related user PipeWire vars,
-  locale (`LANG`/`LC_*`), `PATH` and other user variables are preserved. The
-  supervisor requires an existing absolute `XDG_RUNTIME_DIR` and `HOME`, creates
-  its own private 0700 root `$XDG_RUNTIME_DIR/pikes` and a generation-specific
-  0700 runtime **subdirectory** `$XDG_RUNTIME_DIR/pikes/<authority-1|fallback-1>`
-  (placeholder `{runtime-dir}`), and exports that subdirectory as the child's
-  `XDG_RUNTIME_DIR`; it never replaces the whole user runtime directory or
-  home. Stale compositor/session variables that would misdirect clients are
-  removed for both: `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `WAYLAND_*`,
-  `HYPRLAND_*`, `PIKES_*`, `DISPLAY`, `XAUTHORITY`, `XDG_CURRENT_DESKTOP`,
-  `XDG_SESSION_DESKTOP`, `SWAYSOCK`, `I3SOCK`, `DESKTOP_STARTUP_ID`,
-  `XDG_ACTIVATION_TOKEN`. The managed authority is additionally given
-  `WAYLAND_DISPLAY=wayland-0` for its own socket in that runtime subdir; the
-  fallback gets no inherited `WAYLAND_DISPLAY` and creates its own socket.
-  Stale sockets from the old runtime dir are absent. The admission gate lives
-  inside the private generation subdir (`<runtime-dir>/gate`). No authority
-  runtime/socket/fd/state is passed. The receipt records
-  `env_policy=production|isolated_test_fixture`.
+- **Runtime ownership and environment policy (production default, D70/D74):**
+
+  | Resource | Owner / contract |
+  |---|---|
+  | `XDG_RUNTIME_DIR` | existing authenticated Linux user session; preserved unchanged in the inherited environment for applications, D-Bus and PipeWire |
+  | Pikes sockets/state | unique, atomically created 0700 per-launch directory `l-<12hex>` under the Pikes-owned `--runtime-root` (bounded `/dev/urandom` nonce + atomic create retry; time/pid/counter fallback); per-generation subdirs `<launch>/authority-1`, `<launch>/fallback-1`; passed explicitly via `{runtime-dir}` |
+  | Logs, pid files, gate, receipt, errors | inside the same unique per-launch namespace (unique on repeated/concurrent launches; stale entries are inert and never reused) |
+  | PipeWire/D-Bus | existing user services (`DBUS_SESSION_BUS_ADDRESS`, `PIPEWIRE_*`, user `XDG_RUNTIME_DIR` preserved) |
+  | Wayland socket | current compositor session: the generation's private `<runtime-dir>/wayland-0`, exposed to clients as an **absolute** `WAYLAND_DISPLAY` while `XDG_RUNTIME_DIR` remains the user's |
+  | Recovery journal/logs | bounded Pikes-owned storage in the per-launch directory; prior/sibling/unrelated directories are never deleted or reused; retention is the session manager's responsibility |
+
+  Both the managed authority and the production fallback inherit the real
+  desktop session environment: `HOME`, `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/
+  `XDG_CACHE_HOME`/`XDG_STATE_HOME`, `DBUS_SESSION_BUS_ADDRESS`,
+  `PIPEWIRE_REMOTE`/related user PipeWire vars, locale (`LANG`/`LC_*`), `PATH`,
+  the user's real `XDG_RUNTIME_DIR` and other user variables. The supervisor
+  validates that `XDG_RUNTIME_DIR` and `HOME` exist as absolute directories,
+  creates one unique private 0700 per-launch directory per invocation, and
+  gives each generation a distinct 0700 runtime subdir passed via
+  `{runtime-dir}` (never as `XDG_RUNTIME_DIR`); logs, pid files, gate, receipt,
+  errors and child runtime subdirs all live inside that per-launch namespace.
+  Stale compositor/session variables are stripped for both: `WAYLAND_DISPLAY`,
+  `WAYLAND_SOCKET`, `WAYLAND_*`, `HYPRLAND_*`, `PIKES_*`, `DISPLAY`,
+  `XAUTHORITY`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`, `SWAYSOCK`,
+  `I3SOCK`, `DESKTOP_STARTUP_ID`, `XDG_ACTIVATION_TOKEN` (`XDG_RUNTIME_DIR` is
+  NOT stripped). Both authority and fallback are given an absolute
+  `WAYLAND_DISPLAY=<their private runtime dir>/wayland-0`; stale sockets from
+  the old runtime dir are absent, there is no deterministic
+  `$XDG_RUNTIME_DIR/pikes/<authority-1|fallback-1>` subdir, and the admission
+  gate lives at `<launch>/authority-1/gate`. No authority runtime/socket/fd/
+  state is passed to the fallback. The receipt records
+  `env_policy=production|isolated_test_fixture`, `launch_dir`,
+  `last_authority_runtime_dir` and `fallback_runtime_dir`.
 - **Isolated test-fixture environment:** `--isolated-test-env` is an explicit
   non-default lab mode used by Docker courts/tests: the supervisor passes
-  `env_clear()` plus private paths under `--runtime-root`
-  (`<root>/<label>`, `<root>/home-<label>` with `config`/`cache`/`data`/`tmp`,
-  mode 0700), `PATH=/usr/bin:/bin`, `LANG`/`LC_ALL=C`, private cwd and log.
-  Default production policy does not require this flag and is tested
-  separately.
+  `env_clear()` plus private paths under the unique per-launch directory
+  (`<launch>/<label>`, `<launch>/home-<label>` with `config`/`cache`/`data`/
+  `tmp`, mode 0700), `XDG_RUNTIME_DIR=<launch>/<label>`,
+  `PATH=/usr/bin:/bin`, `LANG`/`LC_ALL=C`, private cwd and log. Default
+  production policy does not require this flag and is tested separately.
 - **Bounded structured receipt/journal:** every transition/decision is kept in
   a fixed-capacity ring (`RECEIPT_CAPACITY = 64`, oldest overwritten) in pure
   policy and written atomically (mode 0600) on transitions/exit. Fields:
   `receipt_version=1`, `outcome` (`running|auth_required|authority_exited_clean|
   fallback_exited_clean`), `exit_code` (`pending|0|3`), `phase`,
-  `admission` (`unknown|pre_admission|releasing|admitted|ambiguous`), `health`,
+  `admission` (`unknown|pre_admission|releasing|admitted|ambiguous|spawn_failed`),
+  `health`,
   `session_begun`, `freshly_authenticated_startup`, `fallback_configured`,
   `fallback_attempts`, `fallback_used`, `fallback_healthy`, `last_lock_state`,
   `last_auth_reason`, `reauthentication_required`, `probe_interval_ms`,
   `retirement_check`, `retirement_survivors`, `retirement_proc_unknown`,
   `cleanup_retirement`, `cleanup_survivors`, `cleanup_proc_unknown`,
-  `env_policy` (`production|isolated_test_fixture`),
+  `env_policy` (`production|isolated_test_fixture`), `launch_dir`,
   `last_authority_runtime_dir`, `fallback_runtime_dir`, `transitions`,
   `receipt_entries`, `now_ms` and `transition_<i>=kind=... attempt=...
-  health=... lock_state=... auth_reason=... completion=... now_ms=...`. Child PID files and spawn-error log stay under the private
-  runtime root. The receipt is outside the authority hot path.
+  health=... lock_state=... auth_reason=... completion=... now_ms=...`. Child
+  PID files, logs and spawn-error log stay inside the unique per-launch
+  namespace. The receipt is outside the authority hot path.
 - **Executable contract court (`./lab/run session-fallback-court`, artifacts
   `lab/artifacts/session-fallback-court-*`):** `tests/session_fallback_court.rs`
-  (features `lock-fixture,lab-hooks`, `#[ignore]` default) runs 9 deterministic
+  (features `lock-fixture,lab-hooks`, `#[ignore]` default) runs 11 deterministic
   labeled contract scenarios with a POSIX sh fixture:
   1. healthy authority → gate pre-admission/release/admitted evidence,
      monitor, healthy/unlocked status, no fallback, clean `ctl quit` shutdown
      (`authority_exited_clean`);
   2. freshly-authenticated pre-admission death fallback with production env
-     preservation/cleanup proof (HOME/config/theme retained,
-     `XDG_RUNTIME_DIR/pikes/fallback-1` 0700 subdir, `WAYLAND_DISPLAY`/
-     `HYPRLAND_*`/`PIKES_*`/`DISPLAY` stripped, no stale socket), refusal
-     without the explicit startup
-     proof (env spoof ignored), and refusal of an unconfirmed/ambiguous death
-     (`admission_ambiguous`, no fallback);
+     preservation/cleanup proof (HOME/config/theme retained; user
+     `XDG_RUNTIME_DIR` preserved unchanged; private 0700 per-launch dir under
+     `--runtime-root` with 0700 `authority-1`/`fallback-1` subdirs and unique
+     logs; `WAYLAND_DISPLAY` absolute into the child's private namespace;
+     stale `HYPRLAND_*`/`PIKES_*`/`DISPLAY`/old `WAYLAND_DISPLAY` stripped; no
+     stale socket; no `$XDG_RUNTIME_DIR/pikes`), refusal without the explicit
+     startup proof (env spoof ignored), and refusal of an
+     unconfirmed/ambiguous death (`admission_ambiguous`, no fallback);
   3. authority locks and dies between supervisor polls (5 s probe interval) →
      `auth_required`/`reauthentication_required`, no restart, no fallback;
   4. a real Wayland client connection after admission then authority death
@@ -3953,22 +4004,37 @@ no nested/physical session evidence.
      (`fallback_failed`, one attempt, no rollback/loop);
   9. explicitly authorized termination of a stalled authority fails closed
      (`authorized_termination`, `confirmed_terminated`, cleanup proven, no
-     replacement).
+     replacement);
+  10. spawn-failed startup taxonomy (`authority` executable missing, no
+      process created): configured fallback permitted only with explicit
+      fresh-auth proof (trivial retirement proof, `admission=spawn_failed`),
+      refused without proof (`startup_unproven`) or fallback
+      (`fallback_not_configured`), no rollback;
+  11. repeated/concurrent production launches with the same `--runtime-root`
+      and user `XDG_RUNTIME_DIR` create distinct private 0700 per-launch
+      namespaces/logs/receipts, preserve the user runtime dir and its existing
+      services unchanged, and ignore stale sibling entries.
   Lab-only authority hooks `--test-session-exit-after-status` and
   `--test-session-stall-status-after` are non-default `lab-hooks`, compiled
   out of production and verified absent by footprint/boundary checks. The
   pre-admission fixture mode `authority-pre-admission-exit` writes only the
   deterministic gate confirmation and exits; it never opens sockets.
-  Default-suite tests: 14 pure policy unit tests + 6 fail-closed `/proc`
-  unit tests (fake proc roots) + 10 `tests/session_supervisor.rs` process
-  regressions (unconfirmed death ambiguous, confirmed pre-admission no-proof
-  refusal, fresh-auth pre-admission fallback + env preservation, production
-  env preservation/stripping + generation subdir isolation, isolated-test-env
-  fixture mode, authority death after session start/admission needs reauth,
-  client connection after admission before status poll needs reauth, surviving
-  child retirement fail-closed + cleanup, fallback failure bounded no rollback,
-  argv0 alias, and pre-admission authority refuses Wayland/trusted-locker/
-  input listeners until admitted) plus one static boundary guard.
+  Default-suite tests: 13 pure policy unit tests (incl. the five-case startup
+  taxonomy: spawn-failed permitted, confirmed pre-admission permitted after
+  retirement proof, releasing/admitted fail closed, unknown/ambiguous fail
+  closed, running crash requires reauth) + 6 fail-closed `/proc` unit tests
+  (fake proc roots) + 13 `tests/session_supervisor.rs` process regressions
+  (unconfirmed death ambiguous, spawn-failed fallback/refusal, confirmed
+  pre-admission no-proof refusal, fresh-auth pre-admission fallback + env
+  preservation, production env preservation/stripping + unique per-launch
+  namespace, repeated/concurrent production launch uniqueness, isolated-test-
+  env fixture mode, production authority absolute `WAYLAND_DISPLAY` resolution
+  with preserved user `XDG_RUNTIME_DIR`, authority death after session start/
+  admission needs reauth, client connection after admission before status poll
+  needs reauth, surviving child retirement fail-closed + cleanup, fallback
+  failure bounded no rollback, argv0 alias, and pre-admission authority refuses
+  Wayland/trusted-locker/input listeners until admitted) plus one static
+  boundary guard.
 - **Exact definition: contract test vs real Hyprland:** the court is a
   **labeled contract test** using `lab/session-supervisor-fixture.sh` (POSIX sh,
   no Python, sockets, devices or host effect). It proves supervisor policy,
@@ -3992,9 +4058,11 @@ no nested/physical session evidence.
   re-prove fresh-session isolation and that recovery stays outside the frame/
   input path); the admission gate markers/order or fallback eligibility/
   ambiguity rules change (must keep pre-admission client listeners absent and
-  re-run default tests plus all 9 court scenarios); `/proc` retirement scan
+  re-run default tests plus all 11 court scenarios); `/proc` retirement scan
   semantics change (must keep unknown/unreadable fail-closed with fake-root
-  unit coverage); or health/retirement thresholds change.
+  unit coverage); the per-launch runtime namespace, preserved user
+  `XDG_RUNTIME_DIR` or absolute `WAYLAND_DISPLAY` policy changes; or
+  health/retirement thresholds change.
 
 ## 31. Integrated 100,000-recovery extended suite contract (`--suite integrated`, D57)
 

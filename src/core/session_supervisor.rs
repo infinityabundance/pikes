@@ -15,11 +15,11 @@
 //!   reauthentication, with no automatic restart and no automatic fallback.
 //! - One startup fallback is allowed ONLY when the authority conclusively died
 //!   in the confirmed pre-admission state (no client-facing listener existed),
-//!   with the explicit freshly-authenticated startup proof, a configured
-//!   fallback, and proven previous process-group retirement. Unknown,
-//!   malformed, contradictory or post-release admission state is ambiguous and
-//!   fails closed to `auth_required`. Fallback failure fails closed; there is
-//!   no rollback or unbounded retry.
+//!   or failed to spawn at all (`SpawnFailed`, no child exists), with the
+//!   explicit freshly-authenticated startup proof, a configured fallback, and
+//!   proven previous process-group retirement (trivial on spawn failure).
+//!   `Unknown`, malformed, contradictory or post-release admission state fails
+//!   closed to `auth_required`. Fallback failure fails closed; no rollback/retry.
 //! - A separately configured termination path may terminate a genuinely hung
 //!   authority (`with_unresponsive_termination`); by default it never fires.
 #![deny(unsafe_code)]
@@ -39,6 +39,9 @@ pub enum AdmissionState {
     Releasing,
     Admitted,
     Ambiguous,
+    /// The authority executable could not be spawned (no process created),
+    /// distinct from `Unknown` uncertainty about an authority that did start.
+    SpawnFailed,
 }
 
 impl AdmissionState {
@@ -49,6 +52,7 @@ impl AdmissionState {
             "releasing",
             "admitted",
             "ambiguous",
+            "spawn_failed",
         ][self as usize]
     }
 }
@@ -360,6 +364,23 @@ impl SessionSupervisor {
         SupervisorDecision::Complete { reason }
     }
 
+    /// Shared startup-fallback gate for the only two states where no client can
+    /// have seen a session: confirmed pre-admission death and spawn failure.
+    fn enter_startup_fallback(&mut self, now_ms: u64) -> SupervisorDecision {
+        if !self.freshly_authenticated_startup {
+            return self.enter_auth(AuthReason::StartupUnproven, now_ms);
+        }
+        if !self.fallback_configured {
+            return self.enter_auth(AuthReason::FallbackNotConfigured, now_ms);
+        }
+        if self.fallback_attempts >= FALLBACK_MAX_ATTEMPTS {
+            return self.enter_auth(AuthReason::FallbackFailed, now_ms);
+        }
+        self.phase = SupervisorPhase::PendingRetirement;
+        self.health = HealthState::PendingRetirement;
+        SupervisorDecision::VerifyRetirement
+    }
+
     pub fn start(&mut self, now_ms: u64) -> SupervisorDecision {
         if self.phase != SupervisorPhase::Idle {
             return SupervisorDecision::Continue;
@@ -418,7 +439,10 @@ impl SessionSupervisor {
                     self.record(TransitionKind::AdmissionAdmitted, None, None, now_ms);
                 }
             }
-            AdmissionState::PreAdmission | AdmissionState::Unknown | AdmissionState::Ambiguous => {
+            AdmissionState::PreAdmission
+            | AdmissionState::Unknown
+            | AdmissionState::Ambiguous
+            | AdmissionState::SpawnFailed => {
                 self.session_begun = true;
                 self.on_admission_ambiguous(now_ms);
             }
@@ -532,10 +556,28 @@ impl SessionSupervisor {
         self.enter_auth(AuthReason::AuthorizedTermination, now_ms)
     }
 
+    /// The authority executable could not be spawned (no child exists).
+    /// Distinct from `Unknown`: no listener/session could have existed, so a
+    /// configured startup fallback stays eligible under the normal fresh-auth
+    /// rules, while any pre-existing admission evidence still fails closed.
+    pub fn on_authority_spawn_failed(&mut self, now_ms: u64) -> SupervisorDecision {
+        if !self.authority_active() {
+            return SupervisorDecision::Continue;
+        }
+        self.health = HealthState::ConfirmedTerminated;
+        if self.admission != AdmissionState::Unknown || self.session_begun {
+            self.record(TransitionKind::AuthorityTerminated, None, None, now_ms);
+            return self.enter_auth(AuthReason::AdmissionAmbiguous, now_ms);
+        }
+        self.admission = AdmissionState::SpawnFailed;
+        self.record(TransitionKind::AuthorityTerminated, None, None, now_ms);
+        self.enter_startup_fallback(now_ms)
+    }
+
     /// Process exit/wait status proven. Only a clean exit after a confirmed
     /// admitted session completes cleanly; all other deaths require trusted
     /// reauthentication, except an eligible startup fallback after retirement
-    /// proof that is conclusively limited to the confirmed pre-admission state.
+    /// proof limited to confirmed pre-admission death or spawn failure.
     pub fn on_authority_terminated(&mut self, clean: bool, now_ms: u64) -> SupervisorDecision {
         if !self.authority_active() {
             return SupervisorDecision::Continue;
@@ -555,20 +597,9 @@ impl SessionSupervisor {
                     // Defensive: never fall back if any release evidence exists.
                     return self.enter_auth(AuthReason::AdmissionAmbiguous, now_ms);
                 }
-                if !self.freshly_authenticated_startup {
-                    return self.enter_auth(AuthReason::StartupUnproven, now_ms);
-                }
-                if !self.fallback_configured {
-                    return self.enter_auth(AuthReason::FallbackNotConfigured, now_ms);
-                }
-                if self.fallback_attempts >= FALLBACK_MAX_ATTEMPTS {
-                    return self.enter_auth(AuthReason::FallbackFailed, now_ms);
-                }
-                self.phase = SupervisorPhase::PendingRetirement;
-                self.health = HealthState::PendingRetirement;
-                SupervisorDecision::VerifyRetirement
+                self.enter_startup_fallback(now_ms)
             }
-            AdmissionState::Unknown | AdmissionState::Ambiguous => {
+            AdmissionState::Unknown | AdmissionState::Ambiguous | AdmissionState::SpawnFailed => {
                 self.admission = AdmissionState::Ambiguous;
                 self.enter_auth(AuthReason::AdmissionAmbiguous, now_ms)
             }
@@ -728,10 +759,7 @@ mod tests {
         assert_eq!(sup.phase, SupervisorPhase::AuthRequired);
         assert_eq!(sup.health, HealthState::ConfirmedTerminated);
         assert_eq!(sup.fallback_attempts, 0);
-    }
-
-    #[test]
-    fn locked_session_death_requires_reauth_without_restart_or_fallback() {
+        // Observed locked state is diagnostic only: identical fail-closed result.
         let (mut sup, t) = ready(true, true);
         assert_eq!(
             sup.on_authority_status(LOCKED, ObservedAdmission::Admitted, t),
@@ -954,36 +982,50 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_pre_admission_death_requires_proof_and_retirement() {
-        let (mut sup, t) = pre_admission(true, true);
-        assert!(!sup.session_begun);
+    fn spawn_failed_is_distinct_from_unknown_and_permits_startup_fallback() {
+        let (mut sup, t) = started(true, true);
         assert_eq!(
-            sup.on_authority_terminated(false, t),
+            sup.on_authority_spawn_failed(t),
             SupervisorDecision::VerifyRetirement
         );
+        assert_eq!(sup.admission, AdmissionState::SpawnFailed);
+        assert_eq!(sup.admission.label(), "spawn_failed");
+        assert!(!sup.session_begun);
         assert_eq!(
-            sup.on_retirement_unproven(t + 1),
+            sup.on_retirement_proven(t + 1),
+            SupervisorDecision::StartFallback { attempt: 1 }
+        );
+        for (fresh, fallback, reason) in [
+            (false, true, AuthReason::StartupUnproven),
+            (true, false, AuthReason::FallbackNotConfigured),
+        ] {
+            let (mut sup, t) = started(fresh, fallback);
+            assert_eq!(
+                sup.on_authority_spawn_failed(t),
+                SupervisorDecision::AuthRequired { reason }
+            );
+        }
+        // Spawn failure never overrides pre-existing admission evidence.
+        let (mut sup, t) = pre_admission(true, true);
+        assert_eq!(
+            sup.on_authority_spawn_failed(t),
             SupervisorDecision::AuthRequired {
-                reason: AuthReason::RetirementUnproven
+                reason: AuthReason::AdmissionAmbiguous
             }
         );
+        assert_eq!(sup.admission, AdmissionState::PreAdmission);
     }
 
     #[test]
     fn release_before_admitted_ack_is_ambiguous_and_never_falls_back() {
-        let (mut sup, t) = pre_admission(true, true);
-        assert_eq!(
-            sup.on_admission_release_sent(t),
-            SupervisorDecision::Continue
-        );
-        assert_eq!(sup.admission, AdmissionState::Releasing);
-        assert!(sup.session_begun);
         for clean in [false, true] {
-            let (mut sup, t) = {
-                let (mut sup, t) = pre_admission(true, true);
-                let _ = sup.on_admission_release_sent(t);
-                (sup, t)
-            };
+            let (mut sup, t) = pre_admission(true, true);
+            assert_eq!(
+                sup.on_admission_release_sent(t),
+                SupervisorDecision::Continue
+            );
+            assert_eq!(sup.admission, AdmissionState::Releasing);
+            assert!(sup.session_begun);
             assert_eq!(
                 sup.on_authority_terminated(clean, t + 1),
                 SupervisorDecision::AuthRequired {

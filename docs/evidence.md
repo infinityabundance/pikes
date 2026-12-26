@@ -6208,3 +6208,95 @@ storage are now implemented).
   into the frame oracle; bounded integrated 1000/1000, guest
   `drm-session-court --count 2` and full 100k are NOT RUN because no production
   authority/worker/IPC/state-machine code changed; no AI/model feature added.
+
+## D74/D75 fresh validation record — unique per-launch runtime ownership, preserved user session environment and safe startup-fallback taxonomy
+
+- **Change scope:** supervisor-only (D74/D75): unique atomically created 0700
+  per-launch runtime namespace `l-<12hex>` under `--runtime-root` holding
+  per-generation private runtime subdirs, gate, logs, pid files, spawn-error
+  log and default receipt; production children preserve the real user
+  `XDG_RUNTIME_DIR`/HOME/config/D-Bus/PipeWire and receive an absolute
+  `WAYLAND_DISPLAY=<runtime-dir>/wayland-0`; explicit `AdmissionState::
+  SpawnFailed` distinct from `Unknown` with unchanged fail-closed outcomes for
+  released/admitted/unknown/running-crash; consolidated env/runtime helpers and
+  removed/folded duplicate policy tests. No authority/worker/IPC/admission
+  code (`src/session/**`) changed; `src/session/mod.rs` remains 6,963 raw.
+  No new dependency (64 normal / 70 all / 125 lock packages).
+- **Runtime/env ownership evidence (default `tests/session_supervisor.rs` 13 + court 11/11):**
+  - Repeated/concurrent production launches sharing one `--runtime-root` and
+    one user `XDG_RUNTIME_DIR` create distinct `l-*` 0700 dirs, distinct
+    `authority-1`/`fallback-1` 0700 runtime subdirs, distinct `authority-1.log`
+    / `.pid` / receipts/`launch_dir`; a third sequential launch after stale
+    `authority-1`/`stale.txt` created gets another distinct namespace and
+    leaves stale entries untouched; user runtime dir keeps only its
+    pre-existing service (no `$XDG_RUNTIME_DIR/pikes`, no deterministic
+    `authority-1`). Artifacts: `session-fallback-court-runtime-namespace.txt`
+    (`launch_dirs=l-1a640477fac3,l-35c856f0bd6e,l-a19d993bfd32`,
+    `user_runtime_entries=pipewire-0`), test
+    `repeated_and_concurrent_production_launches_use_unique_private_namespaces`.
+  - Production env proof (authority fixture + fallback fixture + real
+    authority): user `XDG_RUNTIME_DIR` preserved unchanged (not replaced by the
+    private dir), HOME/XDG config-data-cache-state/DBus/PipeWire/locale/cwd
+    preserved, internal `{runtime-dir}` private under the unique launch dir,
+    `WAYLAND_DISPLAY` absolute into the child's private generation namespace
+    (stale `wayland-99`/`HYPRLAND_*`/`PIKES_*`/`DISPLAY`/`XAUTHORITY`/desktop/
+    session/startup vars stripped), no `$XDG_RUNTIME_DIR/pikes`; real authority
+    `/proc/<pid>/environ` check confirms user `XDG_RUNTIME_DIR`, absolute
+    `WAYLAND_DISPLAY`, live socket connect and clean exit. Isolated fixture mode
+    still clears env and uses private `<launch>/<label>` runtime/home.
+- **Startup-fallback taxonomy matrix (pure policy 13 + `session_supervisor` 13 + court 11/11):**
+
+  | Case | Observed result | Evidence |
+  |---|---|---|
+  | `SpawnFailed` (authority missing, no process) + fresh-auth + fallback | fallback runs once, `admission=spawn_failed`, `session_begun=0`, `retirement_check=proven`, exit 0 `fallback_exited_clean`; without fresh proof `startup_unproven`; without fallback `fallback_not_configured`; pre-existing admission evidence fails `admission_ambiguous` | test `spawn_failure_allows_startup_fallback_with_fresh_proof_and_config`; policy `spawn_failed_is_distinct_from_unknown_and_permits_startup_fallback`; court `session-fallback-court-spawn-failed.txt` |
+  | Confirmed pre-admission unreleased exit + fresh-auth + fallback | fallback only after retirement proof; `retirement_unproven` blocks when survivor remains | existing tests + court `surviving-child`, `startup-fresh-fallback` |
+  | Releasing / Admitted / death-before-status / locker-before-status | `auth_required` (`admission_ambiguous` while releasing; `reauthentication_required` once admitted), exit 3, no fallback | policy release/admitted tests; court `death-after-lock`, `client-after-admission`, `locker-after-admission` |
+  | `Unknown` / malformed / ambiguous evidence | `auth_required`/`admission_ambiguous`, ambiguity sticky, no fallback | policy `unconfirmed_or_ambiguous_admission_death_never_falls_back`; court startup-ambiguous refusal |
+  | Running authority crash after session begun | `auth_required`/`reauthentication_required`, no restart/fallback | test `authority_death_after_session_begun_requires_reauth_even_with_startup_proof`; court `death-after-lock` |
+  | Renderer/worker crash | recovered inside existing authority session by worker-epoch recovery; not a supervisor fallback | default tests/faults/courts unchanged |
+
+- **Commands actually run (fresh bounded Docker lab artifacts under `lab/artifacts/`):**
+
+  | Command | Result | Key evidence |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | uid/gid 1000, 4 GiB, swap 0, 2 CPUs, 256 PIDs, no caps, no network, image/rustc/omarchy pins match (`doctor-1798320027`) |
+  | `./lab/run fmt-fix` / `./lab/run fmt` | **PASS** | `fmt-fix-1798320162`, `fmt-1798320180` |
+  | `./lab/run clippy`; feature clippy `--features lock-fixture,lab-hooks,accelerated-gl` | **PASS** | default `clippy-1798320181`; feature `shell-1798320188` |
+  | `./lab/run test` (`--features lab-hooks`) | **PASS** | **272 passed + 0 failed + 27 ignored** (44 s, peak 1,422,213,120 B, `oom_kill=0`): lib 119 incl. 13 policy + 6 fake-`/proc`, authority_boundary 14, session_supervisor **13**, session_fallback_court 11 ignored (`test-1798320196`) |
+  | `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena** (`faults-1798320245`) |
+  | `./lab/run app-court` / `wm-court` / `layer-court` / `lock-court` | **PASS** | 2/2, 2/2, 2/2, 4/4 (`app-court-1798320250`, `wm-court-1798320251`, `layer-court-1798320252`, `lock-court-1798320252`) |
+  | `./lab/run fallback-court` / `omarchy-court` / `control-plane-court` | **PASS** | 7/7, 1/1, 3/3 (`fallback-court-1798320257`, `omarchy-court-1798320278`, `control-plane-court-1798320280`) |
+  | `./lab/run session-fallback-court` | **PASS** | **11/11** labeled contract court (`session-fallback-court-1798320282`, 9 s, peak 204,435,456 B; artifacts: `healthy-authority`, `startup-fresh-fallback`, `death-after-lock`, `client-after-admission`, `locker-after-admission`, `missed-probe`, `surviving-child`, `fallback-failure-bounded`, `authorized-hung`, `spawn-failed`, `runtime-namespace`; real Hyprland NOT RUN) |
+  | `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded integrated smoke **1000/1000** (`status=PASS`, 7 courts, wall 12,448 ms, container 17 s, peak 575,205,376 B, `oom_kill=0`, `forbidden_frames_total=0`; `faults-extended-1798320343`) |
+  | `./lab/run drm-session-court --count 2` | **PASS (TCG)** | synthetic virtual-kernel VKMS+virtio-gpu writeback oracle, seed 20261225, count 2, recoveries 2, verified frames 5, oracle exact, not physical GPU/R2/R3; label `guest_qemu_tcg_not_native` (`drm-session-court-1798320365`, guest wall 5 s, peak 588,566,528 B) |
+  | `./lab/run budget` | **PASS** | `budget_verdict=PASS` (`budget-1798320297`, 32 s, peak 824,803,328 B): 34 files, **25,333 / 26,500 SLOC**; `session/mod.rs` 5,662 SLOC / 6,963 raw; `supervisor.rs` 1,184 SLOC / 1,469 raw; deps 64/70/125; unstripped **28,010,200 B** / stripped **2,837,544 B**; ready RSS **3,720 KiB**; idle **0 ns / 0 switches**; arena minflt 0, 5,200 slots, 0 retiring, 384,000,000 snapshot bytes; outer interference 613 ok/0 err, base frame p50/p99 122.8/257.8 µs → concurrent 185.0/398.7 µs (allowed 51,288.9 µs), input p99 54.5→84.0 µs (limit 250,000 µs) PASS; perf court PASS |
+  | `./lab/run footprint` | **PASS** | default no-features release: unstripped **28,010,200 B**, stripped **2,837,544 B**, savings **25,172,656 B**; deps 64/70; all hook strings ABSENT; hook flags rejected; production supervisor `/bin/false` exit 3 / `outcome=auth_required` / `last_lock_state=unknown`; diagnose 1815 B + schema/export yes; baseline RSS **3,816 KiB** (`footprint-1798320334`, peak 67,063,808 B) |
+  | `./lab/run bench` | **NOT RUN** | control-plane/authority hot path unchanged; `budget-1798320297` already ran the outer interference bound, arena/idle budgets and the 5-trial perf court PASS; full bench remains separate |
+  | full 100,000-recovery campaigns | **NOT RUN** | recovery/epoch/fencing/worker IPC/admission state machines unchanged; bounded integrated 1000/1000 smoke, 101×2 faults, all courts and short synthetic guest court cover the diff; full campaign remains its own gate |
+
+- **Line counts before → after:** `src/core/session_supervisor.rs` 1,034 →
+  **1,076** raw (production SLOC 535 → **556**; 13 inline tests);
+  `src/supervisor.rs` 1,440 → **1,469** raw (production SLOC 1,177 → **1,184**;
+  6 fake-`/proc` unit tests). Combined raw 2,474 → **2,545**; production SLOC
+  1,712 → **1,740** (+28 total; consolidation removed the old
+  `create_private_dir`/`ensure_private_root` duplication, merged probe error
+  arms, shared the startup-fallback gate and dropped/folded two duplicate
+  policy tests). `tests/session_supervisor.rs` 920 → **1,214**;
+  `tests/session_fallback_court.rs` 1,248 → **1,510**;
+  `lab/session-supervisor-fixture.sh` stays **165** lines;
+  `lab/run` 2,332 → **2,336** (footprint receipt discovery under `l-*`).
+- **What this proves / honest non-claims:** inside the bounded offline
+  unprivileged lab, repeated/concurrent supervisors sharing a runtime root and
+  real user runtime dir produce unique private 0700 namespaces with unique
+  logs/receipts, preserve the user's `XDG_RUNTIME_DIR`/HOME/config/D-Bus/
+  PipeWire, expose a resolvable absolute `WAYLAND_DISPLAY`, and classify
+  startup failure with explicit `SpawnFailed` vs `Unknown` (fallback only for
+  spawn failure or confirmed pre-admission death with trusted fresh-auth proof
+  and retirement proof). Explicitly NOT claimed: real Hyprland supervisor
+  fallback execution (contract fixture only; gate OPEN); `--freshly-
+  authenticated-startup` is a trusted-context assertion, not production
+  authentication; no PAM/login/VT/seat/logind/DRM/physical-GPU or session-
+  manager implementation; a future real fallback compositor must honor the
+  provided `{runtime-dir}`/absolute `WAYLAND_DISPLAY` contract (unverified for
+  Hyprland); no stale launch-dir pruning (documented external retention);
+  unique names avoid collisions and are not a same-uid security sandbox.

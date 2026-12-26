@@ -5591,3 +5591,131 @@ integration or model is implemented.
   the perf court becomes flaky, hides noise/errors or is dropped from the
   budget gate; or any D35/event-loop fairness change is made without updated
   ablation, contract and court evidence.
+
+## D74 — Runtime ownership: unique atomically created per-launch namespace and preserved user session environment
+
+- **Context:** reviewer P0 on D70: the supervisor used deterministic
+  `$XDG_RUNTIME_DIR/pikes/<authority-1|fallback-1>` names and required fresh
+  directory creation, so a subsequent or concurrent launch failed/collided;
+  it also exported the private generation subdir as the child's
+  `XDG_RUNTIME_DIR`, replacing the authenticated user session runtime directory
+  for applications/D-Bus/PipeWire; logs, pid files and receipts in the shared
+  `--runtime-root` would collide once directories became unique.
+- **Decision:** `--runtime-root` is the Pikes-owned base. Each supervisor
+  invocation atomically creates one unique private 0700 per-launch namespace
+  `l-<12hex>` under it (bounded `/dev/urandom` nonce; atomic create retry with
+  time/pid/counter fallback). Everything Pikes owns for that launch lives
+  inside it: per-generation 0700 runtime subdirs `<launch>/authority-1` and
+  `<launch>/fallback-1` (passed to the child explicitly via `{runtime-dir}`),
+  admission gate `<launch>/authority-1/gate`, logs `<label>.log`, pid files
+  `<label>.pid`, spawn-error log and default receipt
+  `<launch>/supervisor-receipt.txt` (explicit `--receipt` remains caller-owned).
+  Repeated/concurrent launches and stale entries never collide or fail; old,
+  sibling or unrelated directories are never deleted or reused (retention is
+  the session manager's responsibility; stale launches are inert). Production
+  policy preserves the user's real `XDG_RUNTIME_DIR` unchanged in the child
+  environment (validated absolute existing dir) along with HOME, XDG
+  config/data/cache/state, `DBUS_SESSION_BUS_ADDRESS`, `PIPEWIRE_*`, locale,
+  PATH and other user variables; stale compositor/session variables are
+  stripped (`WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `WAYLAND_*`, `HYPRLAND_*`,
+  `PIKES_*`, `DISPLAY`, `XAUTHORITY`, `XDG_CURRENT_DESKTOP`,
+  `XDG_SESSION_DESKTOP`, `SWAYSOCK`, `I3SOCK`, `DESKTOP_STARTUP_ID`,
+  `XDG_ACTIVATION_TOKEN`; `XDG_RUNTIME_DIR` is not stripped). Each child gets
+  its own private generation runtime plus an absolute
+  `WAYLAND_DISPLAY=<runtime-dir>/wayland-0` (spec-compliant absolute path) so
+  clients resolve the current compositor socket while `XDG_RUNTIME_DIR` stays
+  the user's. `--isolated-test-env` keeps the cleared-env lab fixture with
+  private `XDG_RUNTIME_DIR=<launch>/<label>` and private home. Receipt adds
+  `launch_dir`.
+- **Alternatives rejected:** deterministic names with cleanup of stale dirs
+  (races with concurrent/live sessions; could delete unrelated dirs); keeping
+  private runtime as child `XDG_RUNTIME_DIR` (breaks D-Bus/PipeWire/user
+  services); placing Pikes sockets directly in the user runtime dir (pollutes
+  and collides with the existing session); relying on caller-provided random
+  names only (supervisor must make repeated/concurrent launches safe itself);
+  adding a randomness crate (bounded `/dev/urandom` read + atomic create retry
+  is sufficient and keeps 64/64 normal deps).
+- **Validation:** default `tests/session_supervisor.rs` 13 tests include
+  repeated/concurrent production launches (distinct `l-*` dirs, logs, pids,
+  receipts, runtime dirs; preserved user `XDG_RUNTIME_DIR`/existing service;
+  stale siblings untouched), production env preservation/ownership, and a real
+  authority check reading `/proc/<pid>/environ` proving user `XDG_RUNTIME_DIR`
+  and an absolute `WAYLAND_DISPLAY` that connects to the live socket;
+  `session-fallback-court` **11/11** including the production env scenario and
+  a concurrent-launch namespace scenario (`session-fallback-court-1798320282`,
+  artifacts `session-fallback-court-runtime-namespace.txt` etc.); footprint
+  production supervisor still fail-closed. Fresh numbers in `docs/evidence.md`.
+- **Honest non-claims / reverse if:** contract/lab supervisor only; no real
+  Hyprland execution; no PAM/login/session-manager integration; a real future
+  fallback compositor must honor the provided `{runtime-dir}`/absolute
+  `WAYLAND_DISPLAY` contract (unverified for Hyprland); retention is
+  documented as external and no stale-dir pruning is implemented; the naming
+  scheme avoids collisions and is not a same-uid security boundary. Reverse if
+  child `XDG_RUNTIME_DIR` is replaced, deterministic shared runtime subdirs or
+  shared receipt/log names return, unrelated dirs are deleted, or the Wayland
+  socket is no longer resolvable while preserving the user runtime dir.
+
+## D75 — Startup-fallback taxonomy with explicit `SpawnFailed` and supervisor consolidation
+
+- **Context:** reviewer P0 on D64: `AdmissionState::Unknown` conflated an
+  authority that started but produced no confirming evidence with an authority
+  executable that could never spawn at all. Broadening `Unknown` would let
+  uncertain evidence authorize fallback. The same review asked to stop growing
+  the supervisor and consolidate around four responsibilities instead of
+  adding conditions.
+- **Decision:** add explicit `AdmissionState::SpawnFailed` (no process created)
+  with `on_authority_spawn_failed`; `Unknown` is not broadened. A single
+  shared `enter_startup_fallback` gate allows one fallback only for
+  `SpawnFailed` (fresh-auth trusted context + configured fallback + attempts
+  remaining; retirement is trivially proven because no child exists) and for a
+  confirmed pre-admission unreleased death after fail-closed retirement proof.
+  Released (`Releasing`), `Admitted` (including death before any status poll),
+  running crashes, and `Unknown`/malformed/ambiguous/contradictory evidence all
+  fail closed to `auth_required` (no fallback); renderer/worker crashes remain
+  recovered inside the existing authority session by worker-epoch recovery.
+  Spawn failure records the existing `authority_terminated` transition plus
+  `admission=spawn_failed` (no new transition kind). The
+  `--freshly-authenticated-startup` flag is a trusted-context assertion from a
+  production login/session manager, not an authentication mechanism: argv
+  alone is not authentication and Pikes implements no PAM/login/VT/seat
+  lifecycle. Consolidation: one `apply_env_policy` helper, merged
+  `prepare_private_dir`, merged probe error arms, shared startup-fallback
+  helper, and removal/folding of duplicate policy tests
+  (`confirmed_pre_admission_death_requires_proof_and_retirement`,
+  `locked_session_death_requires_reauth_without_restart_or_fallback`). The
+  supervisor's four responsibilities are: establish a unique authenticated
+  session namespace; enforce startup admission; observe health and prove
+  retirement; terminate safely or permit an eligible fallback.
+- **Line counts (before → after):** `src/core/session_supervisor.rs`
+  1,034 → **1,076** raw (production SLOC 535 → **556**; inline tests
+  13); `src/supervisor.rs` 1,440 → **1,469** raw (production SLOC
+  1,177 → **1,184**; 6 fake-`/proc` unit tests); combined 2,474 → **2,545**
+  raw / 1,712 → **1,740** production SLOC (+28 total production SLOC; the
+  remaining growth is the required `SpawnFailed` state, unique per-launch
+  runtime/env ownership and their deterministic tests). `src/session/mod.rs`
+  remains 6,963 raw and total SLOC is **25,333 / 26,500**.
+- **Validation (fresh bounded lab artifacts in `docs/evidence.md` D74/D75
+  record):** doctor PASS; fmt-fix/fmt PASS; default clippy + feature clippy
+  (`lock-fixture,lab-hooks,accelerated-gl`) PASS; `./lab/run test` **272
+  passed + 0 failed + 27 ignored** (includes 13 policy + 6 fake-`/proc` + 13
+  `session_supervisor` + 11 ignored `session_fallback_court`); faults
+  **101/101 copy + 101/101 arena**; app/wm/layer/lock/fallback/omarchy/
+  control-plane courts PASS (2/2, 2/2, 2/2, 4/4, 7/7, 1/1, 3/3);
+  session-fallback-court **11/11** (incl. spawn-failed taxonomy and unique
+  namespace scenarios); bounded integrated smoke **1000/1000**; short
+  synthetic guest `drm-session-court --count 2` PASS (TCG); budget PASS
+  (`budget-1798320297`, 25,333 SLOC, deps 64/70/125, binary
+  28,010,200/2,837,544 B, ready RSS 3,720 KiB, idle 0 ns/0 switches, perf
+  court PASS); footprint PASS (`footprint-1798320334`).
+- **Honest non-claims / NOT RUN:** contract fixture only; **real Hyprland
+  supervisor fallback NOT RUN**; `--freshly-authenticated-startup` is not
+  production authentication and no PAM/login/session-manager is implemented;
+  no physical GPU/DRM; bench NOT RUN (control/authority hot path unchanged;
+  budget/perf court cover interference); full 100k campaign NOT RUN (recovery/
+  epoch/fencing/worker IPC state machines unchanged; bounded 1000/1000 smoke
+  + 101×2 faults + all courts cover the diff).
+- **Reverse if:** `Unknown` or any uncertain/released/admitted/running-crash
+  state can authorize fallback; spawn failure is treated as authentication or
+  as proof that a session began; argv is relied on as production
+  authentication; or the supervisor grows additional responsibilities/state
+  beyond the four documented ones without a new decision.
