@@ -10,6 +10,7 @@ pub mod journal;
 pub mod layer;
 pub mod lock;
 pub mod presenter;
+pub mod session_supervisor;
 pub mod theme;
 pub mod wm;
 

@@ -14,7 +14,7 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--rollback PATH] [--rollback-arg ARG]...\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>"
     );
     #[cfg(feature = "lab-hooks")]
     eprintln!(
@@ -24,12 +24,29 @@ fn usage() -> ! {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let Some(command) = args.next() else {
-        usage();
+    let mut args = std::env::args();
+    let argv0 = args.next().unwrap_or_default();
+    let argv0_alias = std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "pikes-session");
+    let command = if argv0_alias {
+        "session-supervisor".to_string()
+    } else {
+        match args.next() {
+            Some(command) => command,
+            None => usage(),
+        }
     };
     let rest: Vec<String> = args.collect();
     match command.as_str() {
+        "session-supervisor" => match pikes::supervisor::run_cli(&rest) {
+            Ok(code) => ExitCode::from(code),
+            Err(e) => {
+                eprintln!("session-supervisor failed: {e}");
+                ExitCode::from(1)
+            }
+        },
         "session" => match run_session_command(&rest) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -248,6 +265,8 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "lab-hooks")]
     let mut test_presenter_failure_budget: Option<(u32, u64)> = None;
     let mut input_source_enabled = false;
+    #[cfg(feature = "lab-hooks")]
+    let mut test_session_exit_after_status: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -356,6 +375,16 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                 test_presenter_failure_budget = Some((max, window));
             }
             "--input-source" => input_source_enabled = true,
+            #[cfg(feature = "lab-hooks")]
+            "--test-session-exit-after-status" => {
+                let raw = take_value(args, &mut i, "--test-session-exit-after-status")?;
+                let count = raw
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| "invalid --test-session-exit-after-status".to_string())?;
+                test_session_exit_after_status = Some(count);
+            }
             other => return Err(format!("unknown session argument: {other}")),
         }
         i += 1;
@@ -393,6 +422,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
         config.test_quarantine_hold = test_quarantine_hold;
         config.test_presenter_fail = test_presenter_fail;
         config.test_presenter_failure_budget = test_presenter_failure_budget;
+        config.test_session_exit_after_status = test_session_exit_after_status;
     }
     config.wm_enabled = wm_enabled;
     config.theme_path = theme_path;

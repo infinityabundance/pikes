@@ -12,7 +12,9 @@ mod status;
 mod trust;
 mod wayland;
 #[cfg(feature = "lab-hooks")]
-pub use hooks::{OutputFault, OutputFaultStage, TestPresenterFail, TestPresenterFailKind};
+pub use hooks::{
+    OutputFault, OutputFaultStage, TestPresenterFail, TestPresenterFailKind, TestStatusExit,
+};
 use in_process::InProcessRenderOp;
 use input_source::InputSourceConnection;
 
@@ -261,6 +263,10 @@ pub struct SessionConfig {
     /// rapid kills; production always uses the built-in defaults.
     #[cfg(feature = "lab-hooks")]
     pub test_presenter_failure_budget: Option<(u32, u64)>,
+    /// Lab-only deterministic supervisor court hook: exit with an error shortly
+    /// after serving this many `status` responses (0/none = disabled).
+    #[cfg(feature = "lab-hooks")]
+    pub test_session_exit_after_status: Option<u32>,
 }
 
 impl SessionConfig {
@@ -290,6 +296,8 @@ impl SessionConfig {
             test_presenter_fail: None,
             #[cfg(feature = "lab-hooks")]
             test_presenter_failure_budget: None,
+            #[cfg(feature = "lab-hooks")]
+            test_session_exit_after_status: None,
         }
     }
 }
@@ -832,6 +840,8 @@ struct WorkerRuntime {
     shadow: WorkerSceneShadow,
     #[cfg(feature = "lab-hooks")]
     test_presenter_fail: Option<TestPresenterFail>,
+    #[cfg(feature = "lab-hooks")]
+    test_status_exit: Option<TestStatusExit>,
 }
 
 impl WorkerRuntime {
@@ -855,6 +865,8 @@ impl WorkerRuntime {
             shadow: WorkerSceneShadow::default(),
             #[cfg(feature = "lab-hooks")]
             test_presenter_fail: None,
+            #[cfg(feature = "lab-hooks")]
+            test_status_exit: None,
         }
     }
 }
@@ -5943,6 +5955,9 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             #[cfg(feature = "lab-hooks")]
             {
                 worker.test_presenter_fail = config.test_presenter_fail;
+                worker.test_status_exit = config
+                    .test_session_exit_after_status
+                    .map(TestStatusExit::new);
             }
             worker
         },
@@ -6015,6 +6030,10 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         while !state.quitting {
             state.drain_worker_outbound();
             let now = Instant::now();
+            #[cfg(feature = "lab-hooks")]
+            if state.test_status_exit_due(now) {
+                return Err("test session exit hook after status".to_string());
+            }
             state.process_timers(now);
             state.update_outstanding(now);
 

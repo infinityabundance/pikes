@@ -4092,3 +4092,127 @@ integration or model is implemented.
   failure domain into crates/processes with explicit new ownership rules) or
   deployment packaging adopts a different strip/symbol policy (record exact
   profile and re-measure).
+
+## D56 — P0 safe session-supervisor with fresh-session fallback/rollback, locked/uncertain auth-required policy and contract-only Hyprland handoff
+
+- **Decision:** add a separate, bounded session-supervisor process (`pikes
+  session-supervisor`, argv0 alias `pikes-session`) for an independent emergency
+  path when the Pikes authority itself cannot recover. The supervisor is a
+  separate binary mode outside the authority: it owns no Wayland protocol
+  objects, sockets, snapshots, frame/input path or client connections, adds no
+  crate and uses no LLM/model. Pure deterministic policy lives in
+  `src/core/session_supervisor.rs` (`#![deny(unsafe_code)]`, clock/IO/process-
+  free, fixed 8-entry failure ring, fixed 64-entry receipt ring); process/IO
+  glue lives in `src/supervisor.rs`. Startup launches the configured authority
+  path (default current binary `session --runtime-dir {runtime-dir}`) with a
+  fresh 0700 runtime/home, `env_clear()` plus a bounded env allowlist and
+  private cwd; readiness/health is a bounded `status` handshake/probe over the
+  existing `ctl.sock` (no blocking waits/sleeps in the authority). Bounded
+  policy constants: 3 confirmed-unlocked authority failures within 60 s trigger
+  the unrecoverable decision, startup timeout 10 s default, probe interval
+  200 ms default, probe timeout 1 s, unlocked-observation freshness 2 s,
+  fallback one attempt, fallback health/start bounds (500 ms grace / 10 s
+  timeout defaults), rollback one attempt.
+- **Fail-closed locked/uncertain gate:** fallback eligibility uses only the
+  last authoritative lock state of the *failing authority instance* (reset to
+  unknown at every fresh start). If the last observed state is engaging,
+  locked or lost, if the instance died before its first valid status, if a
+  probe failed, if the last unlocked observation is stale, or if status
+  returns a missing/unknown `lock_phase`, the supervisor neither restarts a
+  fresh unlocked authority nor launches fallback. It terminates its managed
+  child, writes explicit `outcome=auth_required` evidence and exits code 3 as
+  the trusted authentication/login handoff. Confirmed locked/lost failure
+  fails closed immediately (no retry). Confirmed-unlocked failures restart the
+  authority fresh up to the threshold; reaching 3 in-window launches the
+  configured fallback once only (or `auth_required` when no fallback is
+  configured).
+- **Fresh-session fallback / isolation:** every authority, fallback and
+  rollback attempt gets a brand-new private runtime directory/home
+  (`authority-N`, `fallback-N`, `rollback-N`, `home-<label>`; mode 0700, no
+  reuse). Children inherit no parent environment (no host/display/session-bus/
+  Hyprland/Pikes state variables), no authority fd/socket/connection and no
+  Pikes state; cwd is the fresh home, stdin null, logs under the private root.
+  Fallback health is a configured fresh-runtime ready marker and/or alive
+  through grace within a bounded timeout. A healthy fallback is monitored to
+  its clean exit and reported.
+- **Bounded rollback:** fallback start failure, early exit, health timeout or
+  unexpected exit triggers exactly one rollback to a fresh Pikes authority
+  (`rollback-1`, default current binary `session --runtime-dir
+  {runtime-dir}`), monitored like an authority; any rollback failure is
+  terminal `auth_required`/`rollback_failed`. Both failing terminates cleanly
+  with explicit receipt and exit code 3; no unbounded loop or fallback
+  re-entry. Every transition/decision is recorded in the bounded receipt ring
+  and written atomically outside the authority hot path.
+- **Positioning and prior art (honest):** project positioning is "Pikes — a
+  razor-thin, Rust-native, crash-resilient compositor core with Hyprland
+  drop-in compatibility, replaceable rendering and deterministic recovery".
+  This is a target description, not a compatibility claim: Pikes does not
+  claim invention of compositor crash recovery and records Arcan's 2017
+  Crash-Resilient Wayland Compositing work as prior art (see
+  `docs/upstreams.md`). Pikes's distinction is the persistent deterministic
+  authority with authority-owned scene/focus/security, replaceable workers,
+  epoch-fenced resources, bounded recovery, fail-closed locking and
+  reproducible courts — not crash recovery as a novel idea. Non-claims stay:
+  no full Hyprland compatibility/emulator, no real Hyprland execution in this
+  lab, no login/PAM implementation, no host changes, no LLM/model.
+- **Real Hyprland investigation outcome / blocker:** a read-only package query
+  inside the bounded container (`shell-1798289920`) shows the pinned Arch
+  snapshot has `extra/hyprland 0.57.2-5` available in the local sync database,
+  but it is not installed in the pinned image and is **NOT RUN**. Its
+  dependency closure is large (40+ packages including `aquamarine`, `hyprcursor`,
+  `hyprgraphics`, `hyprland-guiutils`, `hyprlang`, `hyprutils`, `hyprwire`,
+  `lua`, `sdbus-cpp`, `xorg-xwayland`), and the unprivileged `--cap-drop=ALL`
+  container has no `/dev/dri`, `/dev/input`, `/run/seatd.sock`, logind/VT/DRM
+  master or host seat; installing/fetching would grow the pinned image and
+  still cannot present. The real Hyprland execution gate remains OPEN; the
+  court is a labeled contract test using the POSIX sh fixture
+  `lab/session-supervisor-fixture.sh` only and never fakes Hyprland.
+- **Alternatives rejected:** (a) embedding supervision inside the authority
+  (rejected: cannot recover the authority itself and would put supervisor work
+  on the authority path; separate process preserves ownership/failure
+  isolation); (b) falling back on any authority exit (rejected: exposes an
+  unlocked desktop after a locked/lost/unknown session; locked/uncertain must
+  return to trusted authentication); (c) restarting a fresh unlocked Pikes
+  authority after a confirmed lock/lost failure (rejected: could bypass lock/
+  auth; fail closed instead); (d) reusing the authority runtime dir, env or
+  fds for fallback (rejected: violates fresh-session/no-state-carryover and
+  leaks Pikes sockets/state); (e) unbounded retry/fallback loops (rejected:
+  fixed thresholds, one fallback attempt, one rollback); (f) executing arbitrary
+  shell/eval commands or loading login config in the supervisor (rejected:
+  direct bounded argv only, absolute paths, no host/login changes); (g)
+  claiming real Hyprland execution from a fixture court (rejected: explicit
+  contract-test label and open gate); (h) adding a new crate/binary target
+  (rejected: same package/process mode, no Cargo change).
+- **Risk / honest limits:** real Hyprland execution/DRM/seat/logind/VT and
+  production login/PAM integration are NOT RUN/implemented; no host/login
+  configuration is modified; supervisor signal handling is not installed
+  (it ends when its supervised session/fallback exits or is terminated by the
+  external session manager; lab teardown cleans bounded child PIDs); status
+  sampling is interval-based and can miss a lock transition between probes —
+  freshness/failed-probe/unknown rules are fail-closed but not a hardware/
+  kernel security boundary; the receipt is a bounded local file, not a durable
+  audit log; the fixture court uses `lab-hooks`-only authority exit hook
+  compiled out of production. `bench` and full 100k campaigns are NOT RUN
+  (supervisor separate; authority hot path/recovery state machines
+  unchanged except cfg-gated hook).
+- **Acceptance:** fresh bounded-lab artifacts in `docs/evidence.md`: doctor
+  PASS; fmt-fix/fmt/clippy (default and `lab-hooks`/`lock-fixture,lab-hooks`)
+  PASS; default suite **236 passed + 19 ignored** (109 lib incl. 16 new pure
+  supervisor tests, 14 authority_boundary incl. new static guard, 3 new
+  `session_supervisor` integration tests, 7 new ignored
+  `session_fallback_court`); faults 101/101 copy + 101/101 arena; app/wm/layer
+  courts 2/2 each; lock 4/4; fallback 7/7; omarchy 1/1; new
+  `session-fallback-court` **7/7** (`session-fallback-court-1798290551`); bounded
+  WM extended smoke 1000/1000; short synthetic guest `drm-session-court
+  --count 2` PASS (synthetic TCG/VKMS labeled); footprint release unstripped
+  26,544,136 bytes / stripped 2,471,384 bytes, 64/70 crates, hooks absent incl.
+  new flag, production supervisor fail-closed startup exit 3/outcome
+  auth_required, ready RSS 4256 KiB.
+- **Reverse if:** a real Hyprland or other emergency session is executed in a
+  separately authorized seat/DRM/login context (relabel evidence, provide
+  actual fallback health/probe contract and login handoff implementation);
+  login/PAM integration is added (must keep locked/uncertain fail-closed
+  semantics and test authentication handoff); supervisor gains state
+  carryover/authority IPC (must re-prove fresh-session isolation and off-path
+  ownership); thresholds/freshness policy changes (re-run pure tests + all
+  court scenarios and boundary/footprint checks).

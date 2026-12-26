@@ -30,6 +30,42 @@ impl TestPresenterFailKind {
     }
 }
 
+/// Bounded lab-only supervisor court hook: simulate an authority process exit
+/// shortly after serving a configured number of `status` responses.
+#[derive(Clone, Copy, Debug)]
+pub struct TestStatusExit {
+    /// Remaining `status` responses to serve before arming the exit deadline.
+    pub remaining: u32,
+    /// When set, the authority exits with an error on the next loop iteration
+    /// after this deadline (allows the response write to complete first).
+    pub deadline: Option<Instant>,
+}
+
+impl TestStatusExit {
+    pub fn new(remaining: u32) -> Self {
+        Self {
+            remaining,
+            deadline: None,
+        }
+    }
+
+    pub fn served_status(&mut self) {
+        if self.deadline.is_some() {
+            return;
+        }
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.deadline = Some(Instant::now() + Duration::from_millis(120));
+            }
+        }
+    }
+
+    pub fn due(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+}
+
 /// Bounded test-only fault injected into spawns of one presenter mode.
 /// `remaining` decrements for each matching spawn attempt until exhausted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +205,19 @@ fn input_result_label(result: InputResult) -> &'static str {
 }
 
 impl SessionState {
+    pub(super) fn note_test_status_served(&mut self) {
+        if let Some(exit) = self.worker.test_status_exit.as_mut() {
+            exit.served_status();
+        }
+    }
+
+    pub(super) fn test_status_exit_due(&self, now: Instant) -> bool {
+        self.worker
+            .test_status_exit
+            .as_ref()
+            .is_some_and(|exit| exit.due(now))
+    }
+
     /// Dispatch one lab-only control command. Returns `None` when the command
     /// is not a hook command so production control dispatch handles it.
     pub(super) fn execute_hook_control(

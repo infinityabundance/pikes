@@ -17,6 +17,8 @@ GPU integration.
 | Production hook compile-out | Synthetic input/fault-injection commands and test-only flags are not compiled into default/production builds; no hook strings in the production binary | `Cargo.toml` `default = []`, non-default `lab-hooks`; `tests/authority_boundary.rs::lab_hooks_are_feature_gated_and_absent_from_production_dispatch`; `./lab/run footprint` checks `grep -aqF` against the default release binary |
 | Protocol adapters and fixtures compartmentalized | Authority orchestration stays in `src/session/mod.rs`; control protocol/status/input-source/lock-auth/trust/hooks/snapshot/in-process composition are focused modules; shell adapter is separate `pikes omarchy-adapter`; replaceable workers/fixtures stay under `src/backend` behind non-default features | `authority_modularization_budget_is_bounded` requires `src/session/mod.rs <= 7000` lines and focused modules present |
 | Session authority module size | `src/session/mod.rs` target budget ≤ 7000 lines (regression guard) | `tests/authority_boundary.rs::authority_modularization_budget_is_bounded` (current 6719 lines; was 9065) |
+| Session-supervisor policy purity and process separation | Pure decision state in `src/core/session_supervisor.rs` (`#![deny(unsafe_code)]`, no clocks/IO/process handles/Vec, fixed 8-entry failure ring + fixed 64-entry receipt ring); separate `src/supervisor.rs` process with no authority protocol linkage (`crate::session`, `wayland_server`, `smithay`, `sh -c`, `unsafe`) | `tests/authority_boundary.rs::session_supervisor_policy_is_pure_and_process_separate`; 16 default pure unit tests |
+| Fresh-session fallback isolation and bounds | Every authority/fallback/rollback attempt gets fresh 0700 runtime+home; children spawned with `env_clear()` + explicit allowlist, private cwd, no authority FDs/sockets/state; one fallback attempt, one rollback attempt; fail-closed locked/uncertain auth-required path | `tests/session_fallback_court.rs` 7/7 scenario proofs (env/fd/runtime assertions, no fallback dirs on locked/unknown, bounded attempts/dirs); `lab/session-supervisor-fixture.sh` is contract-only |
 
 ## Module extraction map (`src/session/`)
 
@@ -36,6 +38,16 @@ GPU integration.
 Before extraction: `src/session/mod.rs` was 9065 lines. No behavior or public
 API was changed by extraction.
 
+## Separate supervisor component map (`src/core/session_supervisor.rs`, `src/supervisor.rs`)
+
+| Module | Responsibility | Lines |
+|---|---|---:|
+| `src/core/session_supervisor.rs` | Pure deterministic supervisor decision/receipt state (no IO/clocks/process; fail-closed lock/uncertain gating; bounded fallback/rollback) | 1336 (incl. 16 unit tests) |
+| `src/supervisor.rs` | Separate `pikes session-supervisor` / `pikes-session` process: fresh runtime/env, bounded status probe, child lifecycle, receipt writer | 889 |
+| `tests/session_fallback_court.rs` | Ignored executable 7-scenario contract court (POSIX sh fixture fallback) | 980 |
+| `tests/session_supervisor.rs` | Small default-suite process tests (fail-closed startup, argv0 alias) | 172 |
+| `lab/session-supervisor-fixture.sh` | POSIX sh contract fixture (not real Hyprland, no host effect) | 125 |
+
 ## Measured production artifact (default no-feature release build)
 
 Commands: `./lab/run footprint` (bounded container, offline, release profile
@@ -44,29 +56,34 @@ with `debug = 1` as retained in `Cargo.toml`; a copy is stripped with
 
 | Measurement | Value |
 |---|---|
-| Unstripped release binary (`debug = 1`) | **26,236,808 bytes** (25.02 MiB) |
-| Stripped deployment copy (`strip`) | **2,395,000 bytes** (2.28 MiB) |
-| Strip savings | 23,841,808 bytes |
+| Unstripped release binary (`debug = 1`) | **26,544,136 bytes** (25.31 MiB) |
+| Stripped deployment copy (`strip`) | **2,471,384 bytes** (2.36 MiB) |
+| Strip savings | 24,072,752 bytes |
 | Dynamic libraries (`ldd`) | `linux-vdso.so.1`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` only |
 | Unique Rust crates (`cargo tree --edges normal`, name-only) | 64 |
 | Unique Rust crates (`cargo tree --edges all`, name-only) | 70 |
-| Production hook strings (`grep -aqF` for synthetic/fault commands) | absent |
-| Production hook CLI flag (`--test-presenter-fail`) | rejected as unknown session argument |
+| Production hook strings (`grep -aqF` for synthetic/fault commands incl. `test-session-exit-after-status`) | absent |
+| Production hook CLI flags (`--test-presenter-fail`, `--test-session-exit-after-status`) | both rejected as unknown session arguments |
 | Production ctl hook (`synthetic-key`) | `err unknown command` |
-| Authority baseline RSS (ready, worker running, no clients) | 4124 KiB (`VmRSS`) |
+| Production supervisor fail-closed check (`--authority /bin/false`) | exit 3, `outcome=auth_required`, `last_lock_state=unknown` |
+| Authority baseline RSS (ready, worker running, no clients) | 4256 KiB (`VmRSS`) |
 
-The 25.87 MB figure in older evidence was the unstripped release binary with
-`debug = 1` (then 25,866,096 bytes). It should not be used as the deployment
-artifact size; the stripped deployment copy is ~2.40 MB. Release debug
-information is deliberately retained for the lab (`debug = 1`); stripping is a
-deployment step (`./lab/run footprint` demonstrates it) rather than a change to
-the lab release profile.
+Fresh measurement `footprint-1798290598` (supersedes `footprint-1798289443`
+26,236,808/2,395,000 bytes; D55 historical numbers retained in evidence).
+Release debug information is deliberately retained for the lab (`debug = 1`);
+stripping is a deployment step (`./lab/run footprint` demonstrates it) rather
+than a change to the lab release profile.
 
 ## Non-claims
 
 Software headless output only; accelerated presenter is llvmpipe software-GL
 only (no hardware GPU/DRM/KMS/physical scanout); no physical input/seatd/
 logind/libseat/VT or production seat manager; no PAM/password handling in the
-authority; no Omarchy/Hyprland shell or runtime LLM/model integration; guest
-DRM/seat courts are synthetic QEMU TCG fixtures. See `docs/contracts.md`,
-`docs/decisions.md`, `docs/evidence.md` and `README.md`.
+authority; no login/PAM/session-manager implementation or host/login config
+change; the session-supervisor fallback court is a labeled POSIX sh contract
+test with no real Hyprland execution (package available at the pinned snapshot
+but not installed/run; no `/dev/dri`/`/dev/input`/seatd/logind/VT in the
+unprivileged container); no full Hyprland compatibility/emulator; no runtime
+LLM/model integration; guest DRM/seat courts are synthetic QEMU TCG fixtures.
+See `docs/contracts.md` §30, `docs/decisions.md` D56, `docs/evidence.md` and
+`README.md`.

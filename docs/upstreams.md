@@ -520,6 +520,19 @@ Observed in its README and `src/wl-socket.c` paths:
   is used. This is a different mechanism and must not be described as
   compatible with wl-restart.
 
+### 3.1 Prior art note: Arcan (2017) crash-resilient compositing
+
+Arcan's 2017 "Crash-Resilient Wayland Compositing" work is recorded here as
+honest prior art: Pikes does **not** claim to have invented compositor crash
+recovery. Pikes's distinction is narrower and architectural — a persistent
+deterministic session authority owning accepted connections, scene/focus/security;
+replaceable presentation workers; epoch-fenced resources and bounded recovery;
+fail-closed session locking; and reproducible bounded courts — and, for P0, a
+separate session supervisor whose emergency fallback only runs from a
+confirmed-unlocked unrecoverable authority while locked/uncertain sessions
+return to trusted authentication. No Arcan code or runtime is used, and no
+compatibility with Arcan/Arcan's shmif or Hyprland is claimed.
+
 ## 4. Omarchy Quattro v4.6.3
 
 The pinned fixture integration matrix (observed source paths, line numbers,

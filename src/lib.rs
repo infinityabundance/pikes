@@ -18,3 +18,4 @@ pub mod ipc;
 pub mod omarchy;
 pub mod output;
 pub mod session;
+pub mod supervisor;

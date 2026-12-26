@@ -4744,3 +4744,107 @@ storage are now implemented).
   campaigns, heavyweight guest DRM courts (`drm-court`/`drm-smithay-seam`/
   `drm-wb-crash`) NOT RUN (stated reasons); stripped artifact measurement uses
   a copy in lab tmpfs, not yet an install/packaging target.
+
+## Record: working tree on `5f08960` (P0 safe session-supervisor with fresh-session fallback/rollback, locked/uncertain auth-required policy and contract-only Hyprland handoff; D56)
+
+- **Scope and code state:** HEAD `5f08960` plus working-tree changes (no
+  history rewrite, no new Cargo crate, `Cargo.lock` unchanged, no Python
+  anywhere, no host/login configuration changes). Adds a separate bounded
+  session-supervisor process (`pikes session-supervisor`, argv0 alias
+  `pikes-session`) with pure deterministic policy in
+  `src/core/session_supervisor.rs`, IO/process glue in `src/supervisor.rs`,
+  bounded `lab-hooks`-only authority exit hook
+  `--test-session-exit-after-status N` (compiled out of production), default
+  policy/integration tests, a POSIX sh contract fixture
+  `lab/session-supervisor-fixture.sh`, the executable contract court
+  `tests/session_fallback_court.rs` and `./lab/run session-fallback-court`.
+  Supervisor is separate from authority/frame/input paths, modifies no
+  login/PAM/seat/DRM configuration, uses no LLM/model and never fakes Hyprland.
+  Retrospective positioning note in docs: Arcan (2017) Crash-Resilient Wayland
+  Compositing is prior art; Pikes does not claim invention of compositor crash
+  recovery.
+- **Executed commands and results (all inside bounded offline Docker lab;
+  heavy jobs serialized except one documented cargo-lock contention, fresh
+  artifacts under `lab/artifacts/`):**
+
+| Command | Result | Notes / artifact |
+|---|---|---|
+| `./lab/run doctor` | **PASS** | cgroup/id/image/Omarchy/Quickshell/foot/waybar/no-python/isolation; `doctor-1798289916` |
+| `./lab/run fmt-fix` / `fmt` | **PASS** | `fmt-fix-1798290440`, `fmt-1798290446` |
+| `./lab/run clippy` (default, no features) | **PASS** | `clippy-1798290447` (5 s) |
+| `cargo clippy --features lab-hooks --all-targets` and `--features lock-fixture,lab-hooks --all-targets` via lab shell | **PASS** | both `-D warnings` green; `shell-1798290458` |
+| `./lab/run test` (`--features lab-hooks`) | **PASS** | **236 passed + 0 failed + 19 ignored** (`test-1798290457`, 36 s, peak 1,012,060,160 B, `oom_kill=0`; 109 lib incl. 16 new pure supervisor tests, 10 app_protocol, **14 authority_boundary** incl. new static guard, 14 bench, 4 fallback, 1 faults, 8 hostile, 7 input, 7 input_source, 22 integration, 4 journal, 5 layer_shell, 3 omarchy_adapter, 13 session_lock, **3 new session_supervisor**, 12 wm; ignored 2 app_terminal, 1 faults_extended, 2 layer_court, 4 lock_court, 1 omarchy_court, **7 session_fallback_court**, 2 wm_court) |
+| `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena** (`faults-1798290503`, 2 s, peak 27,852,800 B, `oom_kill=0`) |
+| `./lab/run app-court` | **PASS** | 2/2 (`app-court-1798290509`) |
+| `./lab/run wm-court` | **PASS** | 2/2 (`wm-court-1798290514`) |
+| `./lab/run layer-court` | **PASS** | 2/2 (`layer-court-1798290515`) |
+| `./lab/run lock-court` | **PASS** | 4/4 (`lock-court-1798290516`) |
+| `./lab/run fallback-court` | **PASS** | 7/7 release (`fallback-court-1798290523`, 17 s) |
+| `./lab/run omarchy-court` | **PASS** | 1/1 (`omarchy-court-1798290544`, 2 s) |
+| `./lab/run session-fallback-court` | **PASS** | **7/7 contract court** (`session-fallback-court-1798290551`, 4 s, peak 25,833,472 B, `oom_kill=0`; artifacts `session-fallback-court-{healthy-authority,startup-unknown,crash-loop-fallback,locked-lost-refused,fallback-rollback,both-fail,unknown-midrun}.txt`) |
+| `./lab/run faults-extended --suite wm --shard 0 --shards 100 --debug` | **PASS** | bounded WM smoke **1000/1000**, wall 12,698 ms; `faults-extended-1798290559` |
+| `./lab/run drm-session-court --count 2 --max-seconds 60` | **PASS** | synthetic QEMU TCG/VKMS guest only (not physical GPU/R2/R3): seed 20261225, 2 recoveries, 5 verified frames, oracle exact 640×480, guest wall 5 s, binary sha `7e684c69…`; `drm-session-court-1798290576` |
+| `./lab/run footprint` | **PASS** | default release (no features, `debug=1`): unstripped **26,544,136 bytes**, stripped **2,471,384 bytes** (saved 24,072,752), `ldd` only `linux-vdso.so.1`/`libgcc_s.so.1`/`libc.so.6`/`ld-linux-x86-64.so.2`, deps **64 normal / 70 all-edge**, all checked hook strings **ABSENT** incl. `test-session-exit-after-status`, `--test-presenter-fail` and `--test-session-exit-after-status` both `rejected_unknown_argument`, production `session-supervisor --authority /bin/false` exit **3** / outcome **auth_required** / last_lock_state **unknown**, ready/no-client authority RSS **4256 KiB**; `footprint-1798290598` (9 s, peak 451,850,240 B) |
+| `./lab/run bench` | **NOT RUN** | supervisor is a separate process; authority steady-state/frame/input/IPC hot path and recovery state machines are unchanged (only a `lab-hooks`-cfg authority exit hook and cfg field were added). Not a performance claim. |
+| full 100,000-recovery headless/WM campaigns | **NOT RUN** | supervisor policy is separate from authority recovery state machines; bounded 1000/1000 WM smoke, 101×2 faults, all feature courts and short guest court cover the diff; full campaign remains a separate gate. |
+| real Hyprland execution | **NOT RUN (gate OPEN)** | see investigation below; contract court explicitly labeled fixture-only |
+
+- **Supervisor policy (`src/core/session_supervisor.rs`, 16 unit tests):**
+  confirmed-unlocked authority failures are counted in a fixed 8-entry ring;
+  fewer than 3 failures within 60 s restart the authority fresh; the 3rd
+  triggers one fallback attempt if configured, else `auth_required`
+  (`fallback_not_configured`). Startup failure/timeout before any valid status,
+  failed probe, missing/unknown `lock_phase`, locked/engaging/lost state and
+  stale (>2 s) unlocked observation all fail closed (`auth_required`, no
+  fallback, no fresh unlocked authority). Fallback start/health failure rolls
+  back once to fresh Pikes; rollback failure is terminal `auth_required`/
+  `rollback_failed`, no loop/re-entry. Receipt ring bounded at 64; transition
+  count kept separate.
+- **Contract court scenario matrix (`session-fallback-court-1798290551`, 7/7;
+  `court_kind=contract-test`, `real_hyprland=NOT_RUN`):**
+
+| Scenario | Result | Key evidence / wall ms |
+|---|---|---|
+| 1 healthy authority, no fallback, clean quit | PASS | authority-1 running unlocked, fallback_used=0, outcome `authority_exited_clean`, wall 296 ms |
+| 2 startup failure unknown (`/bin/false`, `/nonexistent`) | PASS | exit 3, `auth_required`, `startup_uncertain`, 0 fallback dirs/proof, no retry; 10/15 ms |
+| 3 crash-loop unlocked → fresh fallback | PASS | 3 attempts, failures=3, fallback-1 fresh env/runtime/fd proof, ready file, fixture exits clean, outcome `fallback_exited_clean`; 1259 ms |
+| 4 locked and lost then authority SIGKILL | PASS | observed locked/lost before kill, exit 3, `session_locked`/`session_lost`, fallback_used=0, no authority-2/fallback dir; 75/180 ms |
+| 5 fallback start failure + health timeout → rollback | PASS | fallback attempted, rollback-1 fresh Pikes running unlocked, clean rollback quit, outcome `rollback_exited_clean`, bounded attempts (3/1/1); 1732 ms both subcases |
+| 6 both fallback and rollback fail | PASS | exit 3, `auth_required`/`rollback_failed`, transitions=15 ≤ 64, no further dirs/attempts; 535 ms |
+| 7 unknown mid-run (dies before status) | PASS | attempt 1 unlocked then exit, attempt 2 exits before socket/status, exit 3 `session_state_unknown`, fallback_used=0, no attempt 3; 187 ms |
+
+- **Fresh-session isolation evidence (scenario 3):** fixture proof
+  (`fallback-ran.txt`) recorded fresh `XDG_RUNTIME_DIR=<root>/fallback-1`,
+  `HOME`/`cwd=<root>/home-fallback-1`, `env` keys exactly allowlisted (plus
+  shell `PWD`/`SHLVL`/`_`), no `DBUS_SESSION_BUS_ADDRESS`/`WAYLAND_SOCKET`/
+  `DISPLAY`/`HYPRLAND_INSTANCE_SIGNATURE`/`PAM_RHOST`/`SSH_AUTH_SOCK`, no
+  `authority-`/`ctl.sock`/`wayland-0-lock`/`headless-0`/`input.sock` tokens in
+  env/fd/cwd proof; fd links only `/dev/null`, private log, fixture proof tmp
+  and fixture script; fallback runtime dir contains only `ready` and
+  `fixture-session` (no Pikes sockets); rollback-1 (scenario 5) has fresh
+  `ctl.sock`/`wayland-0` and a distinct PID from every authority attempt.
+- **Real Hyprland availability attempt and blocker
+  (`shell-1798289920`):** read-only query inside the bounded container at the
+  pinned snapshot: `pacman -Ss '^hyprland$'` returned
+  `extra/hyprland 0.57.2-5`; `pacman -Si hyprland` reported 40+ dependencies
+  (`aquamarine`, `hyprcursor`, `hyprgraphics`, `hyprland-guiutils`, `hyprlang`,
+  `hyprutils`, `hyprwire`, `lua`, `sdbus-cpp`, `xorg-xwayland`, …). It is not
+  installed in `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`; the
+  unprivileged `--cap-drop=ALL` container has no `/dev/dri`, no `/dev/input`,
+  no `/run/seatd.sock`, no DRM master/logind/VT/host seat; no package install
+  or image rebuild was attempted (would require network phase + large image
+  growth and still cannot present). Real Hyprland execution remains NOT RUN
+  and the gate stays OPEN; the implemented/proven scope is the POSIX sh fixture
+  contract supervisor only.
+- **Docs updated:** `docs/contracts.md` §30, `docs/decisions.md` D56,
+  `docs/compatibility.md`, `docs/architecture-budget.md`, `docs/upstreams.md`
+  (Arcan 2017 prior-art note), `README.md`, this record.
+- **Remaining unverified / honest non-claims:** no real Hyprland execution,
+  no DRM/KMS/seatd/logind/VT/PAM/login integration, no host/login config
+  change, no full Hyprland compatibility/emulator, no LLM/model; supervisor
+  does not install SIGTERM handlers (external session manager must manage
+  process group/teardown; lab court kills bounded child PIDs from private pid
+  files on teardown); status sampling is interval-based and fail-closed rules
+  are policy not a kernel security boundary; no durable audit/disk log beyond
+  the bounded local receipt; `bench` and full 100k campaigns NOT RUN (stated
+  reasons).

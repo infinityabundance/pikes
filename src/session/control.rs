@@ -15,7 +15,12 @@ impl SessionState {
         }
         let mut parts = command.split_whitespace();
         match parts.next() {
-            Some("status") => format!("ok\n{}end\n", self.status_text()),
+            Some("status") => {
+                let response = format!("ok\n{}end\n", self.status_text());
+                #[cfg(feature = "lab-hooks")]
+                self.note_test_status_served();
+                response
+            }
             Some("omarchy-state") => {
                 if parts.next().is_some() {
                     return "err usage: omarchy-state\n".to_string();

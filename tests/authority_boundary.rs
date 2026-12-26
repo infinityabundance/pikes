@@ -546,6 +546,7 @@ fn lab_hooks_are_feature_gated_and_absent_from_production_dispatch() {
         "--test-quarantine-hold",
         "--test-presenter-fail",
         "--test-presenter-failure-budget",
+        "--test-session-exit-after-status",
         "--fault",
         "--fault-marker",
     ] {
@@ -621,4 +622,72 @@ fn authority_modularization_budget_is_bounded() {
             && !presenter.contains("std::time"),
         "presenter failure-rate budget must stay fixed-ring/clock-free"
     );
+}
+
+#[test]
+fn session_supervisor_policy_is_pure_and_process_separate() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let policy = fs::read_to_string(manifest.join("src/core/session_supervisor.rs"))
+        .expect("read core/session_supervisor.rs");
+    for needle in [
+        "AUTHORITY_MAX_FAILURES",
+        "AUTHORITY_FAILURE_WINDOW_MS",
+        "AUTHORITY_FAILURE_RING_CAPACITY",
+        "UNLOCKED_FRESHNESS_MS",
+        "FALLBACK_MAX_ATTEMPTS",
+        "ROLLBACK_MAX_ATTEMPTS",
+        "RECEIPT_CAPACITY",
+        "AuthoritativeLockState",
+        "SupervisorDecision",
+    ] {
+        assert!(
+            policy.contains(needle),
+            "supervisor policy missing bounded contract element {needle}"
+        );
+    }
+    for forbidden in [
+        "Instant",
+        "std::time",
+        "Vec<",
+        "std::process",
+        "Command",
+        "unsafe {",
+        "thread::sleep",
+        ".wait()",
+        ".status()",
+    ] {
+        assert!(
+            !policy.contains(forbidden),
+            "pure supervisor policy must stay clock/process/IO-free: {forbidden}"
+        );
+    }
+    let supervisor =
+        fs::read_to_string(manifest.join("src/supervisor.rs")).expect("read src/supervisor.rs");
+    for needle in [
+        "env_clear()",
+        "{runtime-dir}",
+        "EXIT_AUTH_REQUIRED",
+        ".kill()",
+        ".try_wait()",
+    ] {
+        assert!(
+            supervisor.contains(needle),
+            "supervisor IO glue missing expected bounded behavior {needle:?}"
+        );
+    }
+    for forbidden in [
+        "crate::session",
+        "wayland_server",
+        "smithay",
+        "sh -c",
+        "unsafe {",
+    ] {
+        assert!(
+            !supervisor.contains(forbidden),
+            "supervisor must stay a separate process with no authority protocol linkage: {forbidden}"
+        );
+    }
+    let main = fs::read_to_string(manifest.join("src/main.rs")).expect("read main.rs");
+    assert!(main.contains("\"session-supervisor\""));
+    assert!(main.contains("\"pikes-session\""));
 }

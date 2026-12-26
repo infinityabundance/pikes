@@ -145,6 +145,34 @@ fail-closed) and fresh unchanged `gl-seam` 101-recovery court. Honest limits:
 llvmpipe software-GL only (no physical GPU/DRM/scanout/R2/R3), no automatic
 re-promotion, guest presenter has no fallback target, and no Hyprland fallback.
 
+**P0 session-supervisor fallback/rollback contract status (D56, minimal,
+contract-only):** a separate bounded process (`pikes session-supervisor`,
+argv0 alias `pikes-session`, pure policy `src/core/session_supervisor.rs`,
+IO glue `src/supervisor.rs`) now provides an independent emergency-session
+contract: fresh private runtime/home and bounded environment allowlist for
+every authority/fallback/rollback attempt, bounded status handshake/probes over
+the existing control socket, 3 confirmed-unlocked failures within 60 s → fresh
+fallback once (or bounded rollback once to fresh Pikes if fallback fails), and
+fail-closed `auth_required` (exit 3 + explicit bounded receipt, no fallback, no
+fresh unlocked authority) whenever the last authoritative state is
+locked/engaging/lost, unknown, probe-uncertain or stale-unlocked. The
+`./lab/run session-fallback-court` contracts (7/7, artifacts
+`lab/artifacts/session-fallback-court-*`) are **labeled POSIX sh fixture
+contract tests** using `lab/session-supervisor-fixture.sh`; **real Hyprland
+execution is NOT RUN** (pinned snapshot has `extra/hyprland 0.57.2-5` in the
+sync database, not installed in the image; 40+ package dependency closure and
+the unprivileged `--cap-drop=ALL` container has no `/dev/dri`, `/dev/input`,
+`/run/seatd.sock`, logind/VT/DRM master/host seat; see evidence
+`shell-1798289920`). This is not a full Hyprland compatibility layer/emulator,
+not a real Hyprland drop-in session, no login/PAM implementation and no
+host/login configuration change; the existing Hyprland login option is
+preserved untouched (documented handoff contract only). The real Hyprland
+fallback execution gate remains OPEN; Pikes positioning uses the reviewer-
+agreed target phrase (razor-thin, Rust-native, crash-resilient compositor core
+with Hyprland drop-in compatibility, replaceable rendering and deterministic
+recovery) and acknowledges Arcan's 2017 Crash-Resilient Wayland Compositing as
+prior art (`docs/upstreams.md`).
+
 **M1.5 native adapter + real Quickshell slice status (minimal):** the pinned
 Arch snapshot contains real `quickshell 0.3.2-1`, now added to the pinned lab
 image (`m1.5-quickshell`, 358 packages, no Python). A Pikes-authored minimal
