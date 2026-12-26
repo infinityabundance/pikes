@@ -350,10 +350,10 @@ This is not a daily-driver compositor yet.
   fallback preserves user config/home/themes and strips stale compositor env/
   sockets (including `WAYLAND_DISPLAY`). `./lab/run session-fallback-court`
   **9/9** is explicitly a **labeled contract test** with a POSIX sh fixture
-  (`lab/session-supervisor-fixture.sh`). **Real Hyprland execution is NOT RUN**
-  (blocked by missing DRM/input/seat/logind/VT in the unprivileged lab and an
-  uninstalled dependency closure; `extra/hyprland 0.57.2-5` is queryable at the
-  pinned snapshot).
+  (`lab/session-supervisor-fixture.sh`). Real supervisor/fallback execution of
+  Hyprland remains **NOT RUN** (the bounded QEMU TCG guest now runs the real
+  pinned reference separately — see D68 below — but does not connect it to the
+  supervisor fallback path).
 - Pure deterministic session core (`src/core/mod.rs`, no unsafe/I/O/clocks):
   commits, presentation intents, in-flight uses, callback bookkeeping, sealed
   snapshot lifetimes, worker epochs, bounded restart/backoff to `Degraded`,
@@ -999,8 +999,11 @@ This is not a daily-driver compositor yet.
   real Quickshell 0.3.2 (`./lab/run omarchy-court`); the P0 session supervisor
   is a separate contract-only path (fresh-auth startup fallback only, reauth
   after session start, non-destructive probes, proven process retirement)
-  tested with a POSIX sh fixture (no Hyprland launch, no full Hyprland
-  compatibility/emulator, no login/PAM implementation, no host/login changes); the fixture `shell/shell.qml`, plugin host/registry,
+  tested with a POSIX sh fixture (no Hyprland launch into the supervisor, no
+  full Hyprland compatibility/emulator, no login/PAM implementation, no
+  host/login changes; the separate D68 differential court runs the real pinned
+  Hyprland 0.57.2 reference only inside the bounded synthetic QEMU TCG guest);
+  the fixture `shell/shell.qml`, plugin host/registry,
   `omarchy-shell` Unix-socket IPC (`ping`/`applyTheme`/bar widgets/plugin
   targets), `Quickshell.Hyprland`/Hyprland `.socket*`/`hyprctl`/Lua dispatch,
   lock plugin/PAM UI, theme `shell.toml`/assets/live apply, portals, idle,
@@ -1021,9 +1024,11 @@ This is not a daily-driver compositor yet.
   system-journal integration, no TSDB, no network/LLM integration); additional
   actions, config/presenter/policy mutations, agent proposal engine and
   model integration remain unimplemented/open.
-- Actual Omarchy shell/plugin preservation, Xwayland, real Hyprland execution,
-  production PAM/seat/logind, GPU/DRM/physical scanout, multi-output and
-  clipboard/IME transfer remain open gates; the version-pinned included/excluded
+- Actual Omarchy shell/plugin preservation, Xwayland, real Hyprland fallback
+  integration (a real pinned 0.57.2 reference now executes only in the
+  bounded synthetic QEMU TCG guest, D68), production PAM/seat/logind,
+  physical GPU/DRM/scanout, multi-output and clipboard/IME transfer remain
+  open gates; the version-pinned included/excluded
   surface tables and current evidence mapping are in
   `docs/compatibility-profile.md`.
 - Against an **equivalent monolithic Wayland baseline** (real client + same
@@ -1277,11 +1282,14 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   no loop; authorized hung termination fail-closed. Explicitly labeled
   **contract test** using `lab/session-supervisor-fixture.sh`; never presented
   as real Hyprland.
-- **Real Hyprland blocker:** `extra/hyprland 0.57.2-5` is queryable in the
-  pinned Arch sync database but not installed; dependency closure absent and no
-  `/dev/dri`, `/dev/input`, `/run/seatd.sock`, logind/VT/DRM master/host seat in
-  the `--cap-drop=ALL` container. Real Hyprland execution remains **NOT RUN**,
-  gate OPEN.
+- **Real Hyprland blocker (supervisor path):** `extra/hyprland 0.57.2-5` is
+  queryable in the pinned Arch sync database; the unprivileged
+  `--cap-drop=ALL` container still lacks `/dev/dri`, `/dev/input`,
+  `/run/seatd.sock`, logind/VT/DRM master/host seat (container attempt exit
+  134 `CBackend::create() failed!`). The real pinned reference now executes
+  only in the bounded synthetic QEMU TCG guest via the separate D68
+  differential court (see below); real **supervisor fallback** execution
+  remains **NOT RUN**, gate OPEN.
 - **Fresh validation (bounded lab, this checkout):** doctor PASS; fmt-fix/fmt/
   clippy default + feature (`lock-fixture,lab-hooks,accelerated-gl`) PASS; test
   **238 passed + 19 ignored** (lib 103 incl. 10 policy, authority_boundary 14,
@@ -1459,6 +1467,36 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   smoke and all courts pass); real Hyprland / actual Omarchy shell / Xwayland /
   PAM / physical GPU **NOT RUN (gates OPEN)**.
 
+## Differential compatibility court status (D68)
+
+- **Pinned optional reference layer:** `./lab/run compat-image` builds/verifies
+  the optional `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2`
+  layer (`lab/hyprland.lock`, `lab/hyprland-packages.lock`; real pinned
+  `hyprland 0.57.2-5`, `aquamarine 0.16.0-1`, `grim 1.5.0-2`,
+  `wayland-utils 1.3.0-1`; primary image/guest pins unchanged). The explicit
+  network phase is bounded to the pinned package closure.
+- **Real reference execution result:** the unprivileged container attempt is
+  **BLOCKED** (`CBackend::create() failed!`, exit 134; no `/dev/dri`,
+  seatd/logind or parent Wayland). In the bounded disposable **QEMU TCG
+  guest** the real unmodified pinned **Hyprland 0.57.2 RAN** on a synthetic
+  virtio-gpu output (`Virtual-2`, 320×240) with Mesa **llvmpipe** software GL
+  and guest-local `seatd`: Wayland socket `wayland-1`, `.socket*` IPC,
+  **73** Wayland globals from real `wayland-info`, real unmodified `foot`
+  mapped, and a real `grim` 320×240 PNG (5585 B, valid magic/IHDR). This is
+  synthetic guest DRM/software rendering, **not** physical GPU/scanout or an
+  Omarchy session.
+- **Differential harness:** `./lab/run compat-court --mode self-test|reference|guest|pikes|compare|all`
+  defines `compat-observation/1`, a normalized comparator
+  (`compat-compare/1`) and fixture-backed harness self-test (labeled
+  harness-contract-only, **not** Hyprland evidence). Fresh `--mode all`
+  (`compat-court-1798311480`, 17 s, peak 1,218,691,072 B, `oom_kill=0`):
+  self-test PASS, container BLOCKED, guest RAN, Pikes observation PASS,
+  comparison **82 rows: 9 MATCH, 71 DIFF, 1 UNKNOWN, 1 ARCHITECTURAL_DIFFERENCE**
+  (`recovery.worker_restart` recorded as an architectural Pikes advantage, not
+  equivalence). Real Omarchy shell/plugins/config/IPC/Xwayland, real supervisor
+  fallback integration and performance comparison remain **NOT RUN / OPEN**;
+  see `docs/contracts.md` §35, D68 and `docs/evidence.md`.
+
 ## Lab usage
 
 Everything builds/tests inside the bounded Docker lab; do not run Cargo on the
@@ -1478,6 +1516,8 @@ host. There is no Python anywhere.
 ./lab/run omarchy    # alias for omarchy-court
 ./lab/run control-plane-court  # P1 canonical six-operation control protocol + reversible layout transaction court: capabilities/inspect/events/validate/apply/rollback, gen/stale/lock rejection, applied vs presented-verified, worker recovery, byte-exact rollback (real foot + deterministic fixtures), hostile/bounded requests (feature lock-fixture,lab-hooks)
 ./lab/run session-fallback-court  # P0 simplified session-supervisor contract court (7 scenarios): fresh-auth startup fallback + production env preservation, reauth after lock/session start, non-destructive missed probes, retirement proof/stubborn survivor, fallback failure bounded, authorized hung termination (feature lock-fixture,lab-hooks; labeled contract test, NOT real Hyprland execution)
+./lab/run compat-image  # explicit bounded network phase: build/verify optional pinned Hyprland 0.57.2 reference layer (primary image unchanged)
+./lab/run compat-court [--mode self-test|reference|guest|pikes|compare|all]  # differential compatibility court foundation: fixture self-test (harness only), real pinned Hyprland container/guest attempt, Pikes observation, typed comparison
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
@@ -1537,6 +1577,11 @@ keeper pending-writeback kill-window validation mode, mutually exclusive with
 writeback pending-job failure-boundary matrix (one fresh TCG guest per fixed
 case, 18 cases incl. 5 keeper-source cases; observed oopses recorded rather
 than hidden; not physical GPU/R2/R3);
+`./lab/run compat-image` builds/verifies the optional pinned Hyprland reference
+layer (explicit bounded network phase; primary image unchanged) and
+`./lab/run compat-court --mode ...` runs the differential compatibility
+foundation (offline; fixture self-test, container reference attempt, bounded
+QEMU TCG guest real-Hyprland reference, Pikes observation, comparison).
 `./lab/run bench` runs all five paths
 including `wayland_split_arena`, `./lab/run app-court` runs the bounded offline
 unmodified `foot` terminal app court (idle and active `restore_pause`

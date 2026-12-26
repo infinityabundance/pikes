@@ -5087,3 +5087,134 @@ integration or model is implemented.
   onto input/presentation hot paths; validation/semantics move out of the
   authority with extra IPC/canonical protocol divergence; or binary/dependency/
   RSS/idle/allocations regress past the documented limits.
+
+## D68 — Real Hyprland feasibility inside the bounded Docker/QEMU lab and differential compatibility court foundation
+
+- **Context:** the reviewer directive requires actual Omarchy compatibility
+  evidence using real Hyprland as the reference implementation, executed inside
+  the reproducible bounded Docker/QEMU environment, with equivalent Hyprland
+  and Pikes workloads measured through a differential court. The pinned Arch
+  snapshot `2026/12/20` contains `extra/hyprland 0.57.2-5` (dependency closure
+  34 packages, ~59.6 MiB download) but the primary image did not install it;
+  the unprivileged container has no `/dev/dri`, `/dev/input`, seatd socket,
+  logind/VT, DRM master, `/dev/kvm`, parent Wayland/X11 or network.
+- **Feasibility findings (source/metadata audit in bounded lab):**
+  - Hyprland 0.57.2 has **no `--headless` CLI flag** (`src/main.cpp`); options
+    are `-c/--config`, `--socket`, `--wayland-fd`, `--safe-mode`, `--systeminfo`,
+    `--i-am-really-stupid`, `--verify-config`, `--version`, `--version-json`,
+    `--locked-cmd`. Upstream Omarchy `test/headless` nests Hyprland in an
+    existing Wayland session.
+  - Aquamarine 0.16 backends are `headless` (mandatory), `drm` (if available),
+    `wayland` (fallback). Headless reports no DRM fd/render node and has no
+    allocator; `CBackend::start()` requires a primary allocator from a DRM fd
+    unless the NULL backend is used. Therefore headless-only cannot start with
+    no DRM node/GBM allocator/seat, and nested Wayland needs a parent
+    compositor. Observed blocking strings in `libaquamarine.so.15`:
+    `libseat: failed to open a seat`, `Cannot open backend: no allocator
+    available`, `DRM Backend failed`, `No backend could be opened`.
+  - Consequently the unprivileged-container attempt is **BLOCKED**: fresh
+    `compat-court-1798311447` shows `Hyprland --verify-config` exit 0, then
+    execution exit **134** with `terminate called after throwing an instance of
+    'std::runtime_error'; what(): CBackend::create() failed!`, no Wayland
+    socket (`dev_dri=absent`, `seatd_sock=absent`, `logind=absent`,
+    `wayland_display=unset`, `display=unset`). This is recorded as exact
+    blocker evidence, not a fabricated run.
+- **Decision (bounded execution path):** keep the primary
+  `PIKES_IMAGE_TAG`/`lab/image.lock` and immutable guest artifacts/
+  `lab/guest.lock` unchanged; add an **optional pinned compatibility-reference
+  image layer** built in an explicit bounded network phase
+  (`./lab/run compat-image`, `lab/hyprland_image.sh`) from the primary image:
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2`
+  (`sha256:a7c5b81120956684eebed5148195482ef3af6e75f6dc095ded0acb1130a86341`),
+  pinned in `lab/hyprland.lock`/`lab/hyprland-packages.lock` (Hyprland
+  `0.57.2-5`, Aquamarine `0.16.0-1`, Hyprutils `0.14.5-1`, hyprlang
+  `0.6.8-5`, hyprwire `0.3.1-3`, hyprcursor `0.1.14-1`, hyprgraphics
+  `0.8.0-1`, hyprland-guiutils `0.2.2-8`, wayland-utils `1.3.0-1`, grim
+  `1.5.0-2`, seatd `0.9.3-1`, Mesa `1:26.3.2-1`, libdrm `2.4.134-1`,
+  libinput `1.33.1-1`, libglvnd `1.7.1-1`, systemd-libs `262.2-1`, foot
+  `1.29.0-2`; Hyprland binary sha256 `ea127b5f…`, hyprctl `8c3910b2…`).
+  Execute the real unmodified pinned Hyprland in the bounded disposable QEMU
+  TCG guest (pinned kernel `7.3.9-arch1-1`, 512 MiB default guest raised to
+  **1024 MiB** for this compat reference within the 4 GiB container budget,
+  2 vCPU, no KVM/devices/network, virtio-gpu `card1`/`Virtual-2` + VKMS
+  `card0`, guest-local root-run synthetic `seatd`, Mesa llvmpipe/
+  `kms_swrast` + `AQ_NO_MODIFIERS=1`, staged verified runtime ~358 MB
+  outside retained artifacts). Guest artifacts and Hyprland binary are hashed
+  against locks before boot; runtime staging is removed after the run so
+  artifacts stay bounded (840 KB for the combined run).
+- **Observed reference result (fresh `compat-court-1798311416` /
+  `compat-court-1798311480`, 17 s combined, container peak 1,218,691,072 B,
+  `oom_kill=0`, `timed_out=no`):** real unmodified `Hyprland 0.57.2` (commit
+  `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`) started on DRM backend
+  (`card1`, driver `virtio_gpu`; `CDRMRenderer` on `/dev/dri/renderD128`;
+  `OpenGL ES 3.2 Mesa 26.3.2-arch1.1`, `Renderer: llvmpipe (LLVM 23.1.5, 128
+  bits)`), ready in 3 s on socket `wayland-1`, `.socket.sock` +
+  `.socket2.sock` present, 320×240 `Virtual-2` monitor, 1 workspace, 73
+  Wayland globals from real `wayland-info`, real unmodified `foot 1.29.0-2`
+  mapped (`hyprctl clients` mapped 1, at 21,21 size 278,198,
+  `hyprctl_clients=1`, `foot_mapped=yes`), real `grim 1.5.0-2` succeeded
+  (`grim_exit=0`, PNG 5585 bytes, magic `89504e470d0a1a0a`, IHDR
+  `00000140000000f0` = 320×240), minimal Lua config accepted with no
+  `configerrors`. This proves real unmodified Hyprland **reference execution**
+  under synthetic guest DRM/software GL only.
+- **Decision (differential compatibility court foundation):** add
+  `lab/compat_court.sh` with schema `compat-observation/1`, comparator
+  `compat-compare/1`, fixture self-test, modes `self-test|reference|guest|
+  pikes|compare|all` and launcher commands `compat-image`/`compat-court`
+  (`docs/contracts.md` §35). Rows cover Wayland globals/versions, workspace
+  count/active, client count/foot mapping, layer mapping, config acceptance,
+  IPC surface/`hyprctl`, and worker-recovery architectural difference.
+  Comparison categories separate `compat_required` from
+  `pikes_specific_advantage`; only literal `unknown` is `UNKNOWN`, a key
+  missing on one side is a `DIFF` gap, and worker-recovery reference
+  `not_applicable_no_worker_architecture` vs Pikes `supported*` is
+  `ARCHITECTURAL_DIFFERENCE`. The fixture self-test is explicitly labeled
+  harness-contract-only, not Hyprland evidence. Fresh real comparison
+  (`compat-court-1798311480`): 82 rows — 9 MATCH, 71 DIFF, 1 UNKNOWN
+  (`layer.waybar.mapped` unmeasured on both sides), 1 ARCHITECTURAL_DIFFERENCE.
+  Pikes observation (`compat-court-1798311450`): real authority `session
+  --presenter software --wm`, 10 global interfaces (32 `wayland-info` lines),
+  real foot mapped (`workspaceCount=3`, `workspace=1`, `windowsTotal=1`,
+  `appId=compat-foot`, `layersMapped=0`), layer unmeasured/unknown. No
+  performance comparison claimed because the probe workloads are not yet
+  equivalent and the reference runs only in synthetic TCG/llvmpipe.
+- **Alternatives rejected:** faking DRM/seat/logind/parent Wayland in the
+  unprivileged container (rejected: would not be real Hyprland); treating the
+  blocked container attempt as failure with no verified alternative (rejected:
+  bounded QEMU guest already provides pinned synthetic DRM/seat and real
+  TCG execution); downloading/building an unbounded full Omarchy rootfs or
+  installing Hyprland into the primary image (rejected: primary pins/locks
+  unchanged, optional pinned layer is bounded ~60 MiB package closure and
+  offline execution); rebuilding Pikes into Hyprland or embedding Omarchy
+  shell/Quickshell in the core (rejected: violates ownership boundary and
+  positioning); presenting fixture self-test as real execution (rejected:
+  labeled harness contract only); comparing architectural recovery as
+  equivalence (rejected: recorded as `ARCHITECTURAL_DIFFERENCE`).
+- **Open gates / next environment requirements:** actual Omarchy shell/
+  fixture plugins/config/Lua-subset/keybindings/layer/Xwayland and stock
+  acceptance workflows were **NOT RUN**; a next stage needs a larger pinned
+  guest rootfs (with Omarchy shell/Quickshell/Hyprland runtime dependencies)
+  or an authorized host/VM with real DRM/seat/logind for non-synthetic seat
+  mediation; real supervisor fallback execution of Hyprland remains OPEN
+  (the session supervisor still uses only its contract fixture); physical
+  GPU/DRM/KMS/scanout and performance comparison against an equivalent
+  workload remain OPEN. The reference must stay an external process and
+  Pikes core remains Hyprland/QML/Lua-aware-free.
+- **Validation:** `doctor-1798311412` PASS; `compat-image` cache verified;
+  self-test PASS; reference container BLOCKED (expected, launcher exit 3);
+  guest RAN PASS; pikes PASS; `all` PASS (`compat-court-1798311480`, 17 s,
+  peak 1,218,691,072 B, OOM 0). Rust fmt/clippy/test and existing courts
+  **NOT RUN** (no Rust source/test/dependency changed; guest artifacts/
+  primary image unchanged, hashes re-verified); full 100k/bench **NOT RUN**
+  (presentation/input/recovery hot path unchanged).
+- **Honest non-claims:** no physical GPU/DRM/KMS/scanout; no `/dev/kvm`; no
+  network during execution; guest seatd is guest-local synthetic root-run
+  process, not production seat/logind/VT; no Omarchy shell/config/IPC/
+  Xwayland execution; no real Hyprland fallback integration; no full
+  compatibility or equivalence claim; no performance claim.
+- **Reverse if:** real Hyprland execution is claimed without verified RAN
+  artifact/rendered client evidence; compat layer replaces/mutates primary
+  image or guest locks silently; comparator hides DIFF/UNKNOWN or equates
+  architectural differences; guest hashes are not verified before boot; or
+  the reference is embedded into Pikes core/authority or used to bypass the
+  external adapter boundary.

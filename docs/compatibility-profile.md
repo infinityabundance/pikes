@@ -17,17 +17,26 @@
   is currently **OPEN / NOT MET**.
 - **Target:** Omarchy Quattro `v4.6.3`, commit
   `470ba00c2fc246eaa5903863d9a81c48225687e1` (`lab/omarchy.lock`).
-- **Hyprland version target observed:** `extra/hyprland 0.57.2-5` is queryable
-  in the pinned Arch snapshot's sync database (`lab/image.lock`), **not
-  not installed and NOT RUN** (see `docs/contracts.md` §30, D60/D64/D65). This profile
-  makes no compatibility assumption beyond that observed package revision and
-  does not claim Hyprland execution, IPC emulation or drop-in session support
-  today.
-- **Pinned lab environment:** image
+- **Hyprland reference version:** `extra/hyprland 0.57.2-5` is pinned in the
+  optional compatibility-reference layer (`lab/hyprland.lock`,
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2`,
+  `sha256:a7c5b81120956684eebed5148195482ef3af6e75f6dc095ded0acb1130a86341`,
+  verified from the pinned snapshot). Real unmodified Hyprland 0.57.2 executes
+  as the **reference** only inside the bounded disposable QEMU TCG guest
+  (synthetic virtio-gpu/VKMS + Mesa llvmpipe; no physical GPU/seat; see
+  `docs/contracts.md` §35, D68 and `docs/evidence.md`). The unprivileged
+  container attempt is **BLOCKED** (no `/dev/dri`, seatd socket, logind or
+  parent Wayland; `CBackend::create() failed!`, exit 134). Real Hyprland
+  *supervisor fallback* remains contract-only; no Hyprland IPC emulation or
+  drop-in session support is claimed.
+- **Pinned lab environment:** primary image
   `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`
   (`sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356`;
   Arch snapshot `2026/12/20`; Rust `1.100.1`; `quickshell 0.3.2-1`,
-  `waybar 0.16.0-3`, `foot 1.29.0-2`; no Python).
+  `waybar 0.16.0-3`, `foot 1.29.0-2`; no Python) plus the optional
+  compatibility-reference layer above (`hyprland 0.57.2-5`,
+  `aquamarine 0.16.0-1`, `wayland-utils 1.3.0-1`, `grim 1.5.0-2`; primary
+  `PIKES_IMAGE_TAG`/`lab/image.lock` unchanged).
 - **Scope:** Part A statuses are bounded-lab evidence only; software/headless
   presentation and synthetic input are not hardware/physical claims. The
   observed Omarchy surface audit remains `docs/compatibility.md`.
@@ -162,6 +171,7 @@ command/query, or open an emulation socket. Verified behavior:
 | Read-only diagnostic control plane + schema + journal export fixture | `src/core/diagnose.rs` (canonical schema), `ctl diagnose`/`pikes diagnose`, `pikes diagnose --schema`, `lab/journal_export.sh`, `tests/diagnose.rs` | D58/D59 + D62, `docs/contracts.md` §32/§33, `docs/evidence.md` records; open gates in Part B |
 | Canonical six-operation control protocol + reversible layout transaction slice (session-bound, confirmation levels) | `src/core/control.rs` (typed schema/JSON), `src/core/control_presentation.rs` (presentation-only descriptions/capabilities), `src/session/control_plane.rs`, `src/control_cli.rs`, `pikes capabilities|inspect|events|validate|apply|rollback`, `tests/control_plane.rs`, `tests/control_plane_court.rs` | D63/D66, `docs/contracts.md` §34, `docs/control-plane.md`, `./lab/run control-plane-court` 2/2, `docs/evidence.md` records; only one reversible layout action slice implemented; local same-UID trust only, no delegated agent permissions, `scanout_kernel_confirmed` unavailable on software headless |
 | Permanent architecture regression budgets (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying, dependencies, binary size, control-plane interference) | `lab/budgets.env`, `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs` (`control_plane_interference_bound`), `./lab/run budget`/`footprint`, `docs/architecture-budget.md` | D67, `budget-1798310323` PASS, `footprint-1798310339` PASS, `bench-1798310343` 15/15; gates are lab regression bounds, not hardware/real-time guarantees |
+| Differential compatibility court foundation | `lab/compat_court.sh`, `lab/compat-fixtures/*`, `lab/hyprland_image.sh`, `lab/hyprland.lock`, `./lab/run compat-image`/`compat-court` | D68, `docs/contracts.md` §35, `compat-court-1798311480` (guest real Hyprland RAN + Pikes observation; 82 rows: 9 MATCH / 71 DIFF / 1 UNKNOWN / 1 ARCHITECTURAL_DIFFERENCE), fixture self-test PASS (harness contract only); real Omarchy shell/workflows still open |
 
 # Part B — Target compatibility profile (`pikes-omarchy-target-profile/1`, release requirement)
 
@@ -249,7 +259,7 @@ integration and visual effects are realized outside the persistent authority.
 
 | Target workflow | Required target behavior | Current lab status | Evidence / court / gate |
 |---|---|---|---|
-| Omarchy Quattro pin | `v4.6.3` commit `470ba00c2fc246eaa5903863d9a81c48225687e1` as acceptance baseline | Pin recorded; fixture sparse; Hyprland package observed only | `lab/omarchy.lock`, `docs/compatibility.md`; PARTIAL (pin only) |
+| Omarchy Quattro pin | `v4.6.3` commit `470ba00c2fc246eaa5903863d9a81c48225687e1` as acceptance baseline | Pin recorded; fixture sparse; real pinned Hyprland 0.57.2 reference runs only in the bounded synthetic QEMU TCG guest (no physical GPU); production integration OPEN | `lab/omarchy.lock`, `lab/hyprland.lock`, `docs/compatibility.md`; PARTIAL (pin + guest reference only) |
 | Stock Omarchy acceptance tests | Upstream acceptance workflows pass against Pikes on pinned release | **OPEN** — not run; upstream tests rely on Python/Node; Pikes lab is Python-free | No acceptance court; gate OPEN |
 | Essential keybindings/workspaces/tiling/focus | Configurable Hyprland-compatible keybindings/mousebinds, workspaces, tiling/layout/focus workflows | **OPEN** — only fixed opt-in `--wm` (3 workspaces, equal columns, fixed Alt shortcuts) | `tests/wm.rs`, `tests/wm_court.rs`, `./lab/run wm-court` 2/2 (lab slice only); gate OPEN |
 | Window rules and monitor config subset | Pinned Omarchy/user required window rules and monitor config subset applied through validated translation | **OPEN** — not implemented (no window rules/monitor config) | No court; gate OPEN |
@@ -262,7 +272,8 @@ integration and visual effects are realized outside the persistent authority.
 | Wayland app protocol completeness | Popups/subsurfaces/CSD/clipboard+primary/DnD/IME/foreign-toplevel/idle/capture/portals/fractional-scale/multi-output/touch as required | **OPEN** — only Part A subset implemented | Part A.1; gates OPEN |
 | Xwayland | Stock X11 applications integrated | **OPEN** — not implemented | Gate OPEN |
 | Visual effects (animations/rounding/blur/opacity/shadows) | Renderer/presenter-owned effects accepted where required by compatibility and within performance budgets; not core state | **OPEN** — not implemented; **not excluded from Pikes**; ownership is renderer/presenter/adapter only | No visual court/budget claim; gate OPEN |
-| Real Hyprland execution/fallback | Supervisor starts/stops real Hyprland fallback safely with fresh-auth startup proof, deterministic pre-admission proof, reauth after admission, fail-closed retirement proof, preserved env | **OPEN / NOT RUN** — contract-only POSIX sh fixture; Hyprland package observed only | `./lab/run session-fallback-court` 9/9 contract; D60/D64/D65/§30; gate OPEN |
+| Real Hyprland execution/fallback | Supervisor starts/stops real Hyprland fallback safely with fresh-auth startup proof, deterministic pre-admission proof, reauth after admission, fail-closed retirement proof, preserved env | **PARTIAL / gate OPEN** — real unmodified pinned Hyprland 0.57.2 reference executes in a bounded QEMU TCG guest (virtio-gpu + llvmpipe; foot mapped; grim 320×240 PNG); unprivileged-container attempt is BLOCKED (`CBackend::create() failed!`, exit 134); real supervisor/fallback integration remains NOT RUN/contract-only | `docs/contracts.md` §35/D68, `compat-court-1798311480`; `./lab/run session-fallback-court` 9/9 contract; D60/D64/D65/§30; gate OPEN |
+| Differential compatibility court | Version-pinned typed observations/comparator for identical workflow fixtures against real Hyprland and Pikes, separating compatibility-required from Pikes-specific advantages | **FOUNDATION** — harness contract self-test PASS (fixture-only); real reference + Pikes observation measured (82 rows: 9 MATCH, 71 DIFF, 1 UNKNOWN, 1 ARCHITECTURAL_DIFFERENCE); Omarchy shell/config/keybinding/layer fixtures still OPEN | `docs/contracts.md` §35/D68, `compat-court-1798311480`; full workflow matrix gate OPEN |
 | Omarchy lock plugin / PAM lock UI | Real Omarchy lock UI works over fail-closed lock protocol and trusted auth | **OPEN** — only Pikes `ext-session-lock-v1` subset + test locker; no PAM UI/plugin | `tests/session_lock.rs`, `./lab/run lock-court` 4/4 (subset); gate OPEN |
 | Production PAM/login/seat/logind/VT/physical input | Real session/auth/seat lifecycle and physical devices | **OPEN** — not implemented; guest seat/uinput fixture is synthetic | D50/§26; gates OPEN |
 | GPU/DRM/KMS/physical scanout | Hardware presentation and physical output evidence | **OPEN** — headless software + pinned llvmpipe software-GL fallback only; guest VKMS is synthetic guest evidence | `docs/evidence.md`; gates OPEN |
@@ -274,7 +285,7 @@ integration and visual effects are realized outside the persistent authority.
 The target acceptance criterion ("actual Omarchy shell and supported workflows
 plus stock acceptance tests") is **OPEN / NOT MET**. Open gates are the open
 rows above plus: Wayland app surface completeness; Xwayland; production
-PAM/login/seat/logind/VT; real Hyprland execution; GPU/physical validation;
+PAM/login/seat/logind/VT; real Hyprland fallback integration (reference-only guest execution exists); GPU/physical validation;
 Hyprland config/Lua-subset/IPC translation; Quickshell/fixture shell/plugins;
 themes/dotfiles; visual effects; and the control-plane
 Propose/model-diagnostics plus general config/action transactions
@@ -293,12 +304,16 @@ claims.
 Honest non-claims for this tree: **no actual Omarchy shell/fixture plugins/
 `omarchy-shell` IPC/`Quickshell.Hyprland` integration; no Hyprland config
 translation including Lua subset; no `hyprctl`/Hyprland IPC/event socket
-emulation; no Xwayland; no visual effects; real Hyprland NOT RUN; no PAM/
+emulation; no Xwayland; no visual effects; real Hyprland executed only as a
+bounded synthetic-QEMU-TCG guest reference (not as a Pikes/Omarchy session or
+fallback, no physical GPU); no PAM/
 seat/logind/VT/physical input; no physical GPU/DRM/KMS/scanout; no model/LLM
 inference or provider integration; no Propose/proposal-engine or general
 Propose/Validate/Apply config transaction framework (only the P1 closed
 six-operation local control protocol and its single reversible layout action
-slice are implemented); no claim of inventing compositor crash recovery
+slice are implemented); the differential compatibility court is a foundation
+(comparator/fixtures + one guest-real reference observation), not a completed
+compatibility court; no claim of inventing compositor crash recovery
 (Arcan 2017 prior art); no automotive/safety-critical certification.**
 Drop-in compatibility is a target until achieved.
 

@@ -17,7 +17,8 @@ lab's pinned Cargo cache (`lab/.state/cargo/registry/src/...`).
 |---|---|---|
 | Base image | `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334` | `lab/manifest.env`, `lab/image.lock` |
 | Arch package snapshot | `2026/12/20` | `lab/image.lock` |
-| Lab image (current, M1.5 native Omarchy adapter + real Quickshell slice) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`, id `sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356` | `lab/image.lock`; `./lab/run doctor` PASS (`doctor-1798257998`), built `image-1798257119`; supersedes M1.3 `-m3-layer` (`sha256:dced8cf0…`), M1.1 `-m3-app` (`sha256:05d39d50…`), historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
+| Lab image (current, M1.5 native Omarchy adapter + real Quickshell slice) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`, id `sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356` | `lab/image.lock`; `./lab/run doctor` PASS (`doctor-1798311412`), built `image-1798257119`; supersedes M1.3 `-m3-layer` (`sha256:dced8cf0…`), M1.1 `-m3-app` (`sha256:05d39d50…`), historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
+| Optional compatibility reference layer (D68) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2`, id `sha256:a7c5b81120956684eebed5148195482ef3af6e75f6dc095ded0acb1130a86341` | `lab/hyprland.lock`, `lab/hyprland-packages.lock`; built by `./lab/run compat-image` (`lab/hyprland_image.sh`, explicit bounded network phase) from the primary image; primary `lab/image.lock`/`PIKES_IMAGE_TAG` unchanged |
 | Package manifest (current, M1.5) | 358 packages, sha256 `6211d54da216e8d03b68b70bc39cf00be726f9770865f53c580e8f9b8c553c2e`; **no python**, no `llvm-lit`; includes QEMU `11.1.4-1`, M1.1 `foot 1.29.0-2`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`/`fcft`/`fontconfig`, M1.3 `waybar 0.16.0-3` + `gtk-layer-shell 0.10.1-1` + GTK stack, and M1.5 `quickshell 0.3.2-1` + Qt `qt6-base 6.12.1-2`/`qt6-declarative 6.12.1-1`/`qt6-wayland 6.12.1-1`/`qt6-svg 6.12.1-1` + `pam 1.7.3-1`/`polkit 128-2` (+ Qt6/QML, cpptrace/jemalloc/libpipewire/xcb transitive closure) | `lab/image-packages.lock`; M1.3 334-package `-m3-layer` manifest sha256 `9ba7d0e9…`, M1.1 231-package `-m3-app` `d40badec…`, 223-package `-m2-drm` `b56d0248…`, M2 Step 0 190-package `a1b3ff37…` and 168-package `7bd97da8…` are superseded |
 | Rust toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Arch `rust 1:1.100.1-2`; `cargo-clippy` and `rustfmt` present; **no python**, no node | `./lab/run doctor` PASS |
 | Omarchy source | tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1`, `https://github.com/omacom/omarchy.git` | `lab/omarchy.lock`, `lab/manifest.env`, `./lab/run doctor` PASS |
@@ -428,6 +429,58 @@ its Qt6/QML/PAM/polkit runtime closure listed below.
   `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell` and pinned inputs
   are unchanged.
 
+### D68 differential compatibility reference inputs (`hyprland 0.57.2-5`)
+
+- **Optional reference image layer:** built from the pinned primary
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`
+  (`sha256:6d8af236…`) at snapshot `2026/12/20` in the explicit bounded
+  network phase (`./lab/run compat-image`, `lab/hyprland_image.sh`): tag
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2`,
+  id `sha256:a7c5b81120956684eebed5148195482ef3af6e75f6dc095ded0acb1130a86341`.
+  Pacman resolves a 34-package closure (~59.6 MiB download) at the snapshot
+  (no source build, no new Cargo dependency, no Python). Primary
+  `PIKES_IMAGE_TAG`/`lab/image.lock` and immutable guest artifacts/
+  `lab/guest.lock` are unchanged.
+- **Pinned packages (`lab/hyprland.lock`, `lab/hyprland-packages.lock`):**
+  `hyprland 0.57.2-5`, `aquamarine 0.16.0-1`, `hyprutils 0.14.5-1`,
+  `hyprlang 0.6.8-5`, `hyprwire 0.3.1-3`, `hyprcursor 0.1.14-1`,
+  `hyprgraphics 0.8.0-1`, `hyprland-guiutils 0.2.2-8`, `wayland-utils
+  1.3.0-1`, `grim 1.5.0-2`, `seatd 0.9.3-1`, `mesa 1:26.3.2-1`, `libdrm
+  2.4.134-1`, `libinput 1.33.1-1`, `libglvnd 1.7.1-1`, `systemd-libs
+  262.2-1`, `foot 1.29.0-2`; `hyprland_binary_sha256=ea127b5f57f4adc41b9a4151033042107300e9292cd21f95d05b007ef33af4a4`,
+  `hyprctl_binary_sha256=8c3910b23834c2092294657b2250262b36333a1b2ea85e2e427167f9a82240c9`.
+  Observed version line: `Hyprland 0.57.2 built from branch v0.57.2 at commit
+  11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947 clean (VERSION: bump to 0.57.2).`
+- **Source/metadata audit (bounded lab, public upstream source):** Hyprland
+  `src/main.cpp` has no `--headless` flag (options include `-c/--config`,
+  `--socket`, `--wayland-fd`, `--safe-mode`, `--systeminfo`,
+  `--i-am-really-stupid`, `--verify-config`, `--version`, `--version-json`,
+  `--locked-cmd`); Omarchy `test/headless` starts a nested Hyprland inside an
+  existing Wayland session via `hl.dsp.exec_cmd` and `hyprctl output create
+  headless HEADLESS-1`. Aquamarine `v0.16.0` backends are `headless`
+  (mandatory), `drm` (if available) and `wayland` (fallback); headless reports
+  `drmFD()`/`drmRenderNodeFD()` as `-1` and has no allocator, while
+  `CBackend::start()` needs a primary allocator created from a DRM fd
+  (`CGBMAllocator`) unless the NULL backend is used. Observed strings in
+  `libaquamarine.so.15`: `libseat: failed to open a seat`, `Cannot open
+  backend: no allocator available`, `DRM Backend failed`, `No backend could
+  be opened`.
+- **Observed bounded result:** unprivileged container cannot start it (no
+  `/dev/dri`, seatd socket, logind or parent Wayland; `CBackend::create()
+  failed!`, exit **134**). The disposable QEMU TCG guest run (pinned kernel
+  `7.3.9-arch1-1`, 1024 MiB, no KVM/network) starts real
+  unmodified Hyprland on virtio-gpu `card1`/`Virtual-2` (320×240, VKMS
+  `card0` enumerated) with Mesa `llvmpipe (LLVM 23.1.5, 128 bits)` via
+  `kms_swrast` + `AQ_NO_MODIFIERS=1` and guest-local root-run `seatd`;
+  enumerates 73 Wayland globals via real `wayland-info`, maps real `foot
+  1.29.0-2`, and captures a real 320×240 PNG with `grim 1.5.0-2`. Contract and
+  evidence are in `docs/contracts.md` §35, D68 and `docs/evidence.md` (fresh
+  `compat-court-1798311480`). This is synthetic guest DRM/software GL, not
+  physical GPU/seat or Omarchy shell execution.
+- **Non-claims:** no Omarchy shell/plugins/config/IPC/Xwayland execution; no
+  physical GPU/DRM/KMS/scanout; no `/dev/kvm`; no host seat/logind/PAM; no
+  performance equivalence claim.
+
 ### Cargo dependencies (all locked in `Cargo.lock`)
 
 | Crate | Version | Checksum (sha256 prefix) | Notes |
@@ -611,3 +664,10 @@ observed facts that constrain later gates:
 - Wayland protocol XMLs: `wayland-protocols 0.32.8` crate sources vendored in
   the pinned Cargo cache; system package `wayland-protocols 1.50-1` in the lab
   image.
+- Hyprland reference: `https://github.com/hyprwm/Hyprland` (tag `v0.57.2`,
+  commit `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`; audited `src/main.cpp`),
+  package `extra/hyprland 0.57.2-5` from the pinned Arch snapshot
+  `2026/12/20`.
+- Aquamarine: `https://github.com/hyprwm/aquamarine` (tag `v0.16.0`; audited
+  `src/backend/Headless.cpp`, `Backend.cpp`, `drm/Renderer.cpp`, `docs/env.md`
+  and library strings from pinned `aquamarine 0.16.0-1`).

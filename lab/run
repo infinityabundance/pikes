@@ -1743,6 +1743,269 @@ cmd_seat_court() {
     return 1
 }
 
+compat_lock_get() {
+    [ -f "$LAB/hyprland.lock" ] || return 0
+    awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$LAB/hyprland.lock" 2>/dev/null || true
+}
+
+# Verify the optional pinned compatibility-reference image against
+# lab/hyprland.lock and the pinned primary image. Returns 0 ok; 1 id mismatch;
+# 2 image missing; 3 lock missing; 4 pin/base/snapshot/script mismatch.
+verify_compat_image() {
+    docker image inspect "$PIKES_COMPAT_IMAGE_TAG" >/dev/null 2>&1 || return 2
+    [ -f "$LAB/hyprland.lock" ] || return 3
+    [ "$(compat_lock_get compat_image_tag)" = "$PIKES_COMPAT_IMAGE_TAG" ] || return 4
+    [ "$(compat_lock_get arch_snapshot)" = "$PIKES_ARCH_SNAPSHOT" ] || return 4
+    [ "$(compat_lock_get hyprland_version)" = "$PIKES_HYPRLAND_VERSION_PIN" ] || return 4
+    _cw="$(compat_lock_get builder_script_sha256)"
+    [ -n "$_cw" ] || return 4
+    [ "$_cw" = "$(sha256sum "$LAB/hyprland_image.sh" | awk '{print $1}')" ] || return 4
+    _cb="$(compat_lock_get base_image_id)"
+    _pb="$(awk -F= '$1 == "image_id" { print $2; exit }' "$IMAGE_LOCK" 2>/dev/null || true)"
+    [ -n "$_cb" ] && [ "$_cb" = "$_pb" ] || return 4
+    _cg="$(docker image inspect "$PIKES_COMPAT_IMAGE_TAG" --format '{{.Id}}')"
+    [ "$_cg" = "$(compat_lock_get compat_image_id)" ] || return 1
+    return 0
+}
+
+cmd_compat_image() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    _force=0
+    for _a in "$@"; do
+        case "$_a" in
+            --force) _force=1 ;;
+            *) die "unknown compat-image option: $_a" ;;
+        esac
+    done
+    require_image; compute_budget; refuse_budget; check_disk
+    _rc=0
+    verify_compat_image || _rc=$?
+    if [ "$_force" = "0" ] && [ "$_rc" = "0" ]; then
+        log "compat-image: cached and verified against lab/hyprland.lock (image=$PIKES_COMPAT_IMAGE_TAG hyprland=$(compat_lock_get hyprland_version)); use --force to rebuild"
+        return 0
+    fi
+    _base_id="$(awk -F= '$1 == "image_id" { print $2; exit }' "$IMAGE_LOCK" 2>/dev/null || true)"
+    [ -n "$_base_id" ] || die "lab/image.lock missing base image id; run ./lab/run image first"
+    [ "$(docker image inspect "$PIKES_IMAGE_TAG" --format '{{.Id}}' 2>/dev/null || true)" = "$_base_id" ] \
+        || die "primary lab image id does not match lab/image.lock; run ./lab/run image --force"
+    _out="$(artifact_dir compat-image)"
+    mkdir -p "$_out" "$RUNS/compat-image"
+    chmod 0777 "$_out"
+    _conf="$STATE/pacman.conf"
+    sed "s|@SNAPSHOT@|$PIKES_ARCH_SNAPSHOT|g" "$LAB/pacman.conf.in" > "$_conf"
+    log "compat-image: building $PIKES_COMPAT_IMAGE_TAG from $PIKES_IMAGE_TAG snapshot=$PIKES_ARCH_SNAPSHOT packages=$PIKES_HYPRLAND_PACKAGES (bounded network phase)"
+    _cname="pikes-lab-compat-image-$(date +%s)-$$"
+    _cid=""
+    if ! _cid="$(docker run -d --name "$_cname" --label "$LABEL" \
+        --init --memory="$BUDGET_MEM_BYTES" --memory-swap="$BUDGET_MEM_BYTES" \
+        --cpus="$BUDGET_CPUS" --pids-limit="$BUDGET_PIDS" \
+        --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --network=host --user 0:0 --ulimit core=0:0 \
+        --tmpfs /tmp:rw,nosuid,nodev,exec,size=768m \
+        -v "$_conf:/etc/pacman.conf:ro" \
+        -v "$_out:/lab/out:rw" \
+        -v "$ROOT:/pikes:ro" \
+        -v "$LAB/exec.sh:/lab/exec.sh:ro" \
+        --workdir / \
+        "$PIKES_IMAGE_TAG" sh /lab/exec.sh sh /pikes/lab/hyprland_image.sh 2>&1)"; then
+        printf 'lab: failed to start compat-image container: %s\n' "$_cid" >&2
+        docker rm -f "$_cname" >/dev/null 2>&1 || true
+        return 1
+    fi
+    _cid="$(printf '%s' "$_cid" | tail -n1)"
+    _started=$(date +%s)
+    docker logs -f "$_cid" 2>&1 &
+    _logf=$!
+    (
+        sleep "$PIKES_HYPRLAND_IMAGE_TIMEOUT"
+        : > "$_out/timed-out"
+        docker kill "$_cid" >/dev/null 2>&1 || true
+    ) >/dev/null 2>&1 </dev/null &
+    _watcher=$!
+    docker wait "$_cid" > "$_out/exit" 2>/dev/null || true
+    _status="$(cat "$_out/exit" 2>/dev/null || echo 125)"
+    kill "$_logf" >/dev/null 2>&1 || true
+    wait "$_logf" 2>/dev/null || true
+    kill "$_watcher" >/dev/null 2>&1 || true; wait "$_watcher" 2>/dev/null || true
+    docker logs "$_cid" > "$_out/console.log" 2>&1 || true
+    _timed=no; [ -f "$_out/timed-out" ] && _timed=yes
+    {
+        printf 'exit_status=%s\n' "$_status"
+        printf 'timed_out=%s\n' "$_timed"
+        printf 'duration_s=%s\n' "$(( $(date +%s) - _started ))"
+        _cg="$(find /sys/fs/cgroup -maxdepth 6 -type d -name "docker-$_cid.scope" 2>/dev/null | head -n1 || true)"
+        if [ -n "$_cg" ] && [ -d "$_cg" ]; then
+            for _f in memory.max memory.peak memory.swap.max memory.events cpu.max pids.max; do
+                [ -r "$_cg/$_f" ] && printf '%s=%s\n' "$_f" "$(tr '\n' ' ' < "$_cg/$_f")"
+            done
+        fi
+    } > "$_out/metrics.txt"
+    if [ "$_status" != "0" ] || [ "$_timed" = "yes" ]; then
+        tail -n 40 "$_out/console.log" >&2 || true
+        docker rm -f "$_cid" >/dev/null 2>&1 || true
+        log "compat-image: FAIL (status=$_status timed_out=$_timed); artifacts: $_out"
+        return 1
+    fi
+    _id="$(docker commit \
+        --change 'USER root' --change 'WORKDIR /pikes' \
+        --change 'ENV OMARCHY_PATH=/usr/share/omarchy' \
+        --change 'ENV PATH=/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+        -m "pikes lab compatibility reference: pinned extra/hyprland $PIKES_HYPRLAND_VERSION_PIN on $PIKES_IMAGE_TAG" \
+        "$_cid" "$PIKES_COMPAT_IMAGE_TAG")"
+    docker rm -f "$_cid" >/dev/null 2>&1 || true
+    _line() { awk 'NR == 1 { print; exit }' "$_out/$1" 2>/dev/null || true; }
+    _pkgv() { awk -v k="$1" '$1 == k { print $2; exit }' "$_out/packages.txt" 2>/dev/null || true; }
+    _benv() { awk -v k="$1" '$1 == k { print $2; exit }' "$_out/binary-sha256.txt" 2>/dev/null || true; }
+    _hpkg_sha="$(sha256sum "$_out/packages.txt" | awk '{print $1}')"
+    _cpkg_sha="$(sha256sum "$_out/compat-packages.txt" | awk '{print $1}')"
+    _hv="$(_pkgv hyprland)"
+    _av="$(_pkgv aquamarine)"
+    _huv="$(_pkgv hyprutils)"
+    _hlv="$(_pkgv hyprlang)"
+    _hwv="$(_pkgv hyprwire)"
+    _hcv="$(_pkgv hyprcursor)"
+    _hgv="$(_pkgv hyprgraphics)"
+    _hgu="$(_pkgv hyprland-guiutils)"
+    _wuv="$(_pkgv wayland-utils)"
+    _gv="$(_pkgv grim)"
+    _sev="$(_pkgv seatd)"
+    _mv="$(_pkgv mesa)"
+    _dv="$(_pkgv libdrm)"
+    _iv="$(_pkgv libinput)"
+    _glv="$(_pkgv libglvnd)"
+    _slv="$(_pkgv systemd-libs)"
+    _fv="$(_pkgv foot)"
+    _hbin="$(awk '$2 == "/usr/bin/Hyprland" { print $1; exit }' "$_out/binary-sha256.txt" 2>/dev/null || true)"
+    _hctl="$(awk '$2 == "/usr/bin/hyprctl" { print $1; exit }' "$_out/binary-sha256.txt" 2>/dev/null || true)"
+    {
+        printf 'compat_format=1\n'
+        printf 'compat_image_tag=%s\n' "$PIKES_COMPAT_IMAGE_TAG"
+        printf 'compat_image_id=%s\n' "$_id"
+        printf 'base_image_tag=%s\n' "$PIKES_IMAGE_TAG"
+        printf 'base_image_id=%s\n' "$_base_id"
+        printf 'arch_snapshot=%s\n' "$PIKES_ARCH_SNAPSHOT"
+        printf 'hyprland_package=%s\n' "$PIKES_HYPRLAND_PACKAGE"
+        printf 'hyprland_version=%s\n' "$_hv"
+        printf 'hyprland_version_line=%s\n' "$(_line hyprland-version.txt)"
+        printf 'hyprctl_version_line=%s\n' "$(_line hyprctl-version.txt)"
+        printf 'aquamarine_version=%s\n' "$_av"
+        printf 'hyprutils_version=%s\n' "$_huv"
+        printf 'hyprlang_version=%s\n' "$_hlv"
+        printf 'hyprwire_version=%s\n' "$_hwv"
+        printf 'hyprcursor_version=%s\n' "$_hcv"
+        printf 'hyprgraphics_version=%s\n' "$_hgv"
+        printf 'hyprland_guiutils_version=%s\n' "$_hgu"
+        printf 'wayland_utils_version=%s\n' "$_wuv"
+        printf 'wayland_info_version_line=%s\n' "$(_line wayland-info-version.txt)"
+        printf 'grim_version=%s\n' "$_gv"
+        printf 'grim_help_line=%s\n' "$(_line grim-version.txt)"
+        printf 'seatd_package_version=%s\n' "$_sev"
+        printf 'seatd_version_line=%s\n' "$(_line seatd-version.txt)"
+        printf 'mesa_version=%s\n' "$_mv"
+        printf 'libdrm_version=%s\n' "$_dv"
+        printf 'libinput_version=%s\n' "$_iv"
+        printf 'libglvnd_version=%s\n' "$_glv"
+        printf 'systemd_libs_version=%s\n' "$_slv"
+        printf 'foot_version=%s\n' "$_fv"
+        printf 'packages_sha256=%s\n' "$_hpkg_sha"
+        printf 'compat_packages_sha256=%s\n' "$_cpkg_sha"
+        printf 'hyprland_binary_sha256=%s\n' "$_hbin"
+        printf 'hyprctl_binary_sha256=%s\n' "$_hctl"
+        printf 'builder_script_sha256=%s\n' "$(sha256sum "$LAB/hyprland_image.sh" | awk '{print $1}')"
+        printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$LAB/hyprland.lock"
+    cp "$_out/packages.txt" "$LAB/hyprland-packages.lock"
+    _vrc=0
+    verify_compat_image || _vrc=$?
+    if [ "$_vrc" != "0" ]; then
+        log "compat-image: FAIL post-write verification rc=$_vrc"
+        return 1
+    fi
+    log "compat-image: PASS image=$PIKES_COMPAT_IMAGE_TAG id=$_id hyprland=$_hv aquamarine=$_av wayland-utils=$_wuv grim=$_gv packages_sha256=$_hpkg_sha"
+    log "compat-image: wrote lab/hyprland.lock and lab/hyprland-packages.lock; artifacts: $_out"
+}
+
+cmd_compat_court() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    _mode=all; _ref=""; _pks=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --mode) [ $# -ge 2 ] || die "--mode requires a value"; _mode="$2"; shift 2 ;;
+            --reference) [ $# -ge 2 ] || die "--reference requires a value"; _ref="$2"; shift 2 ;;
+            --pikes) [ $# -ge 2 ] || die "--pikes requires a value"; _pks="$2"; shift 2 ;;
+            *) die "unknown compat-court option: $1" ;;
+        esac
+    done
+    case "$_mode" in
+        self-test|reference|guest|pikes|compare|all) ;;
+        *) die "invalid compat-court --mode: $_mode (use self-test|reference|guest|pikes|compare|all)" ;;
+    esac
+    require_image; compute_budget; refuse_budget; check_disk
+    _image="$PIKES_IMAGE_TAG"
+    case "$_mode" in
+        self-test|compare) ;;
+        *)
+            _rc=0
+            verify_compat_image || _rc=$?
+            case "$_rc" in
+                0) ;;
+                3) log "compat-court: SKIP: lab/hyprland.lock missing; run ./lab/run compat-image (explicit network phase)"; return 3 ;;
+                2) log "compat-court: SKIP: compat image $PIKES_COMPAT_IMAGE_TAG missing; run ./lab/run compat-image (explicit network phase)"; return 3 ;;
+                1|4) log "compat-court: FAIL: compat image/lock mismatch rc=$_rc; run ./lab/run compat-image --force"; return 1 ;;
+                *) log "compat-court: FAIL: compat image verification error rc=$_rc"; return 1 ;;
+            esac
+            _image="$PIKES_COMPAT_IMAGE_TAG"
+            ;;
+    esac
+    _out="$(artifact_dir compat-court)"
+    mkdir -p "$_out"
+    _args="--mode $_mode"
+    if [ "$_mode" = "compare" ]; then
+        [ -n "$_ref" ] && [ -n "$_pks" ] || die "--mode compare requires --reference PATH and --pikes PATH"
+        [ -f "$_ref" ] || die "reference observation file missing: $_ref"
+        [ -f "$_pks" ] || die "pikes observation file missing: $_pks"
+        cp "$_ref" "$_out/reference-input.txt"
+        cp "$_pks" "$_out/pikes-input.txt"
+        _args="$_args --reference /lab/out/reference-input.txt --pikes /lab/out/pikes-input.txt"
+    fi
+    _status=0
+    # shellcheck disable=SC2086
+    run_bounded "compat-court" "$_image" "1000:1000" "none" "$PIKES_COMPAT_COURT_TIMEOUT" "$_out" "drm" -- \
+        sh /pikes/lab/compat_court.sh $_args || _status=$?
+    _receipt="$_out/receipt.txt"
+    if [ -f "$_out/console.log" ]; then
+        grep -a '^PIKES-COMPAT:' "$_out/console.log" 2>/dev/null | tr -d '\r' > "$_receipt" || true
+    fi
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_out/metrics.txt" 2>/dev/null || true)"
+    log "compat-court: mode=$_mode image=$_image container_exit=$_status timed_out=${_timed:-no}"
+    if [ -f "$_receipt" ]; then
+        log "compat-court: receipt lines ($(wc -l < "$_receipt")):"
+        head -n 100 "$_receipt" || true
+    fi
+    if [ -f "$_out/summary.txt" ]; then
+        log "compat-court: summary:"
+        sed -n '1,40p' "$_out/summary.txt" || true
+    fi
+    log "compat-court: artifacts: $_out"
+    if [ "$_timed" = "yes" ]; then
+        log "compat-court: FAIL: container timed out after ${PIKES_COMPAT_COURT_TIMEOUT}s"
+        return 1
+    fi
+    if [ "$_status" = "0" ]; then
+        log "compat-court: PASS (scope: see summary/receipt; real Hyprland execution only if explicitly reported RAN)"
+        return 0
+    fi
+    if [ "$_status" = "10" ]; then
+        log "compat-court: BLOCKED (real Hyprland reference did NOT run; target reference gate remains OPEN; exact blocker in artifacts)"
+        return 3
+    fi
+    if [ "$_status" = "3" ]; then
+        return 3
+    fi
+    log "compat-court: FAIL (exit=$_status)"
+    return 1
+}
+
 cmd_oom_court() {
     need_cmd docker
     require_image; compute_budget; refuse_budget; check_disk
@@ -1868,6 +2131,8 @@ case "$cmd" in
     drm-session-court) cmd_drm_session_court "$@" ;;
     seat-court) cmd_seat_court "$@" ;;
     drm-wb-crash) cmd_drm_wb_crash "$@" ;;
+    compat-image) cmd_compat_image "$@" ;;
+    compat-court) cmd_compat_court "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
     clean)   cmd_clean "$@" ;;
     shell)   cmd_shell "$@" ;;
@@ -1957,6 +2222,15 @@ commands:
               pending-job failure-boundary reproduction (13 fixed cases, one
               fresh guest boot per case; observed kernel oopses are recorded
               as evidence and are not hidden; guest-only, not physical GPU)
+  compat-image [--force]  explicit network phase: build the optional pinned
+              unmodified extra/hyprland reference image layer on top of the
+              primary lab image (does not replace PIKES_IMAGE_TAG)
+  compat-court [--mode self-test|reference|guest|pikes|compare|all]
+              differential compatibility court foundation: real pinned
+              Hyprland reference attempt (container and bounded QEMU guest),
+              typed observation normalization/comparison and fixture-backed
+              harness self-test (labeled harness contract only when no real
+              reference executed)
   omarchy     alias for omarchy-court (pinned Omarchy shell slice court)
   shell -- .. run a command inside the bounded container (source read-only)
   clean [--image] [--target] [--cargo]   remove only pikes-lab resources

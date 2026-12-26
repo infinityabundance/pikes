@@ -3723,8 +3723,11 @@ no nested/physical session evidence.
   lifecycle, authentication, seat acquisition and session termination remain
   delegated to existing Linux/session-manager facilities. In this lab the
   supervisor is exercised with the pinned image, bounded timeouts and a POSIX
-  sh fixture command. **Real Hyprland execution is NOT RUN**; see the explicit
-  contract-test vs real-Hyprland definition below.
+  sh fixture command. **Real Hyprland supervisor/fallback execution is NOT
+  RUN**; see the explicit contract-test vs real-Hyprland definition below.
+  (A separate bounded differential compatibility court now runs the real
+  pinned Hyprland 0.57.2 reference only inside the synthetic QEMU TCG guest;
+  see §35/D68. It does not change this supervisor contract.)
 - **Process modes and separation:** `pikes session-supervisor --runtime-root DIR`
   (also argv0 alias `pikes-session`) runs the IO glue in a separate process;
   pure policy lives in `src/core/session_supervisor.rs` (`#![deny(unsafe_code)]`,
@@ -4563,3 +4566,130 @@ no nested/physical session evidence.
   `scanout_kernel_confirmed` is emitted on the software headless path; or the
   control plane becomes required on the frame/input hot path or requires lab
   hooks in production.
+
+## 35. Differential compatibility court foundation (`compat-court`, D68)
+
+- **Purpose:** establish a version-pinned differential contract that runs the
+  same workflow fixtures against the **real pinned unmodified Hyprland
+  0.57.2-5 reference** and the current Pikes lab implementation, normalizes
+  typed observations and compares them honestly. It does not rebuild Pikes
+  into Hyprland, does not emulate Hyprland IPC, and does not claim equivalence.
+- **Pinned reference image/artifacts:** optional layer
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2`
+  (`sha256:a7c5b81120956684eebed5148195482ef3af6e75f6dc095ded0acb1130a86341`),
+  built by `lab/hyprland_image.sh` in the explicit bounded network phase
+  (`./lab/run compat-image [--force]`) from the pinned primary image and
+  snapshot `2026/12/20`; pins in `lab/hyprland.lock` and
+  `lab/hyprland-packages.lock` (Hyprland `0.57.2-5`, Aquamarine `0.16.0-1`,
+  Hyprutils `0.14.5-1`, hyprlang `0.6.8-5`, hyprwire `0.3.1-3`, hyprcursor
+  `0.1.14-1`, hyprgraphics `0.8.0-1`, hyprland-guiutils `0.2.2-8`,
+  wayland-utils `1.3.0-1`, grim `1.5.0-2`, seatd `0.9.3-1`, Mesa
+  `1:26.3.2-1`, libdrm `2.4.134-1`, libinput `1.33.1-1`, libglvnd
+  `1.7.1-1`, systemd-libs `262.2-1`, foot `1.29.0-2`; Hyprland binary
+  `sha256:ea127b5f57f4adc41b9a4151033042107300e9292cd21f95d05b007ef33af4a4`,
+  hyprctl `sha256:8c3910b23834c2092294657b2250262b36333a1b2ea85e2e427167f9a82240c9`).
+  Primary `PIKES_IMAGE_TAG`/`lab/image.lock` and guest artifacts/`lab/guest.lock`
+  are unchanged; cached guest artifacts are hash-verified before boot.
+- **Observation schema (`compat-observation/1`):** one ASCII `key=value` per
+  line. Metadata keys `schema`, `role` (`reference`|`pikes`),
+  `observation`, `reference` are not compared. Normalized rows:
+  `protocol.<wayland_global>=<version>`, `workspace.count`, `workspace.active`,
+  `client.count`, `client.foot.mapped`, `layer.waybar.mapped`,
+  `config.accepted`, `ipc.surface`, `ipc.hyprctl`,
+  `recovery.worker_restart`. Raw evidence stays in separate artifact files.
+- **Comparator (`compat-compare/1`):** deterministic sorted TSV rows +
+  summary. A key whose value is the literal token `unknown` on either side is
+  `UNKNOWN`; a key present on only one side is a compatibility gap (`DIFF`,
+  missing shown as `missing`); `recovery.*`/`architecture.*` rows are category
+  `pikes_specific_advantage`, where reference
+  `not_applicable_no_worker_architecture` vs Pikes `supported*` is
+  `ARCHITECTURAL_DIFFERENCE`, not equivalence. All other rows are
+  `compat_required` with `MATCH`/`DIFF`. Schema or role mismatch fails closed
+  (exit 2). Fixture self-test asserts expected rows, missing-key `DIFF`
+  semantics, unknown semantics and schema rejection; it proves only the
+  harness/normalizer/comparator contract and is labeled **NOT execution
+  evidence**.
+- **Modes (`./lab/run compat-court --mode ...`):** `self-test` (fixture-only),
+  `reference` (real Hyprland in unprivileged container, expected blocked),
+  `guest` (real Hyprland in bounded QEMU TCG guest), `pikes` (real current
+  Pikes authority observation), `compare` (two files) and `all` (all of the
+  above, writes `summary.txt`/`compare.txt`/`reference-observation.txt`/
+  `pikes-observation.txt`). `all` returns PASS (0) only when the harness
+  self-test passes, the guest real-Hyprland run reports `RAN`, the Pikes
+  observation passes and the differential comparison succeeds; a blocked
+  guest returns BLOCKED (launcher exit 3) with `real_hyprland_executed=no`.
+- **Real execution environment and verified evidence (fresh bounded lab,
+  `compat-court-1798311480`, 17 s, container peak 1,218,691,072 B, no OOM, no
+  timeout):**
+  - **Container attempt (blocked, `compat-court-1798311447`):** unprivileged
+    uid 1000, no `/dev/dri`, no seatd socket, no logind, no parent Wayland/
+    X11, no KVM; `Hyprland --verify-config` exits 0; execution exits **134**
+    with `terminate called after throwing an instance of 'std::runtime_error';
+    what(): CBackend::create() failed!`; no Wayland socket. Aquamarine strings
+    record `libseat: failed to open a seat`, `Cannot open backend: no
+    allocator available`, `DRM Backend failed`, `No backend could be opened`.
+  - **Guest attempt (RAN, `compat-court-1798311416` / final `1798311480`):**
+    fresh QEMU TCG guest, 2 vCPU, 1024 MiB guest memory, no KVM/devices/network,
+    pinned kernel `7.3.9-arch1-1` and initramfs hashes verified against
+    `lab/guest.lock`; guest-local root-run `seatd` socket; virtio-gpu
+    `card1`/`Virtual-2` selected with `AQ_DRM_DEVICES=/dev/dri/card1`, VKMS
+    `card0` enumerated; Mesa `llvmpipe (LLVM 23.1.5, 128 bits)` / OpenGL ES
+    3.2 Mesa 26.3.2 via `kms_swrast` + `AQ_NO_MODIFIERS=1`; real unmodified
+    `Hyprland 0.57.2` (v0.57.2 commit `11cbc6c5…`) ready in 3 s, Wayland
+    socket `wayland-1`, `.socket.sock` + `.socket2.sock` present, `hyprctl -j
+    version|monitors|workspaces` and `configerrors` succeed; 320×240 monitor;
+    1 workspace; real unmodified `wayland-info` enumerates **73** Wayland
+    globals; real unmodified `foot 1.29.0-2` (`--app-id=compat-foot`) maps
+    (`hyprctl clients`: mapped 1, at 21,21, size 278,198; `hyprctl_clients=1`);
+    real `grim 1.5.0-2` succeeds (`grim_exit=0`, PNG 5585 bytes, magic
+    `89504e470d0a1a0a`, IHDR `00000140000000f0` = 320×240);
+    `hyprctl_configerrors` empty for the minimal Lua config. This is real
+    unmodified Hyprland under synthetic guest DRM + software llvmpipe, **not**
+    physical GPU/scanout or Omarchy shell execution.
+  - **Pikes observation (`compat-court-1798311450` / final `1798311480`):**
+    real current authority `pikes session --presenter software --wm`, private
+    runtime/home, real `wayland-info` (10 global interfaces, 32 lines), real
+    `foot` mapped, `omarchy-adapter --once` JSON: workspace active 1,
+    workspaceCount 3, windowsTotal 1 (`appId: compat-foot`), layersMapped 0,
+    theme source default. `layer.waybar.mapped=unknown` because waybar was not
+    launched in this foundation slice.
+  - **Differential comparison (`compare.txt`):** 82 rows — 9 MATCH
+    (`client.count`, `client.foot.mapped`, `workspace.active`, shared
+    `wl_shm`/`wl_subcompositor`/`wl_output`/`wl_data_device_manager`/
+    `zxdg_output_manager_v1`/`ext_session_lock_manager_v1`), 71 DIFF (73 vs 10
+    global sets; protocol versions e.g. `wl_compositor` 6 vs 5, `xdg_wm_base`
+    7 vs 1, `wl_seat` 9 vs 5, `zwlr_layer_shell_v1` 5 vs 4; workspace count 1
+    vs 3; config fixture; IPC surfaces), 1 UNKNOWN (`layer.waybar.mapped` on
+    both sides), 1 ARCHITECTURAL_DIFFERENCE (`recovery.worker_restart`: real
+    Hyprland has no worker architecture; Pikes supports preserving client
+    connection). No performance claim is made for the reference in this
+    slice.
+- **Files:** `lab/compat_court.sh`, `lab/compat-fixtures/{reference,pikes}-contract-fixture.txt`,
+  `lab/hyprland_image.sh`, `lab/hyprland.lock`, `lab/hyprland-packages.lock`,
+  `lab/run` (`compat-image`, `compat-court`), `lab/manifest.env` compat pins
+  (timeouts, guest compat memory 1024M). No production Rust source changed;
+  no external Cargo dependency; no Python.
+- **Validation:** `doctor-1798311412` PASS; `compat-image` cached/verified;
+  self-test PASS; container reference BLOCKED (exit 10/launcher 3); guest RAN
+  PASS; pikes PASS; `all` PASS (`compat-court-1798311480`). Rust
+  fmt/fmt-fix/clippy/test NOT RUN and justified: no Rust source or test
+  changed in this slice; existing authority/courts unchanged. Existing guest
+  artifacts unchanged (guest hashes re-verified by this court itself); existing
+  guest courts not rerun. Full 100k/bench NOT RUN (hot path unchanged).
+- **Honest non-claims / remaining gates:** real pinned Hyprland reference
+  executed only in the bounded synthetic QEMU TCG guest (virtio-gpu + llvmpipe
+  software rendering, guest-local synthetic seatd, no physical GPU/DRM/KMS/
+  scanout, no KVM, no network); container execution remains blocked; actual
+  Omarchy shell/plugins/`omarchy-shell` IPC/`Quickshell.Hyprland`/config/
+  keybinding/layer fixtures, Xwayland, real supervisor fallback/PAM/seat/
+  logind/VT and performance comparison remain **NOT RUN / OPEN**. The
+  comparator is a foundation with one reference fixture shape; adding
+  workflow fixtures (keybindings/workspaces/layers/config acceptance) must
+  extend both observations and the court without faking unsupported rows.
+- **Reverse if:** real reference execution is claimed without an executed RAN
+  artifact and rendered client evidence; fixture self-test is presented as
+  Hyprland evidence; comparison hides DIFF/UNKNOWN rows, treats
+  architectural differences as compatibility equality, or compares different
+  workloads/backends as equivalent; guest artifacts/binary hashes are not
+  verified before boot; or the compat image/layer replaces or mutates the
+  primary pinned image/guest locks without a new decision.

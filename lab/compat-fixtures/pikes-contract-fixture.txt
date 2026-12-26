@@ -1,0 +1,17 @@
+schema=compat-observation/1
+role=pikes
+reference=fixture-not-pikes-evidence
+protocol.wl_compositor=5
+protocol.wl_shm=1
+protocol.xdg_wm_base=1
+protocol.zwlr_layer_shell_v1=4
+protocol.wl_seat=5
+workspace.count=3
+workspace.active=1
+client.count=1
+client.foot.mapped=yes
+layer.waybar.mapped=unknown
+config.accepted=colors-toml-3key
+ipc.surface=pikes-native-ctl+adapter
+ipc.hyprctl=unsupported_explicit
+recovery.worker_restart=supported_preserves_client_connection

@@ -136,11 +136,16 @@ production journal integration and no delegated/scoped agent permission model
 in the control plane; `scanout_kernel_confirmed` is unavailable and never
 emitted on the software headless path (future DRM/guest worker evidence
 required; synthetic guest DRM court is not wired to the control plane); guest
-DRM/seat courts are synthetic QEMU TCG fixtures. Drop-in compatibility is a
+DRM/seat courts are synthetic QEMU TCG fixtures. The D68 differential
+compatibility court (`lab/compat_court.sh`, `lab/hyprland_image.sh`, compat
+fixtures) is lab-only tooling outside trusted production code: these budgets,
+production SLOC and dependency counts are unchanged, and the real pinned
+Hyprland 0.57.2 reference executes only in the bounded synthetic QEMU TCG
+guest (not in the authority/production path or physical GPU). Drop-in compatibility is a
 target until achieved: the Laboratory profile is implemented/tested today, the
 Target compatibility profile (stock Omarchy acceptance tests, Hyprland config/
 validated Lua subset/`hyprctl`/IPC/event translation via an external adapter,
 Quickshell integration, renderer-owned visual effects) remains OPEN. These
 budgets are regression gates for the bounded lab, not hardware or real-time
 guarantees. See `docs/contracts.md` §30/§32/§33/§34, `docs/decisions.md`
-D56/D58/D59/D61/D62/D63/D64/D65/D66/D67, `docs/evidence.md` and `README.md`.
+D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68, `docs/evidence.md` and `README.md`.

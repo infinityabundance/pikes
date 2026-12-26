@@ -1,0 +1,17 @@
+schema=compat-observation/1
+role=reference
+reference=fixture-not-hyprland-evidence
+protocol.wl_compositor=6
+protocol.wl_shm=2
+protocol.xdg_wm_base=6
+protocol.zwlr_layer_shell_v1=4
+protocol.wl_seat=9
+workspace.count=10
+workspace.active=1
+client.count=1
+client.foot.mapped=yes
+layer.waybar.mapped=yes
+config.accepted=hyprland-lua-subset
+ipc.surface=hyprland-socket1+socket2
+ipc.hyprctl=supported
+recovery.worker_restart=not_applicable_no_worker_architecture
