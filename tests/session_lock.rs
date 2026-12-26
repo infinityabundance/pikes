@@ -1,0 +1,1130 @@
+//! M1.4 fail-closed ext-session-lock protocol, input isolation, lock-client
+//! loss policy, stale-worker rejection and unlock restoration tests using
+//! deterministic real Wayland SHM clients (no real applications).
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::time::Duration;
+
+use common::{
+    expected_output, expected_solid_scene, parse_layer_layout, parse_usable_area, parse_wm_layout,
+    FixtureClient, FixtureLayer, LayerFixtureClient, LockFixtureClient, SessionProc, SolidLayer,
+    WmFixtureClient,
+};
+use rustix::process::Signal;
+
+const T: Duration = Duration::from_secs(10);
+const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+const LOCK_COL2: [u8; 4] = [0x65, 0x43, 0x21, 0xFF];
+const SECURE_BLANK: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
+const WIN_A: [u8; 4] = [0x70, 0x80, 0x90, 0xFF];
+const WIN_B: [u8; 4] = [0x74, 0x84, 0x94, 0xFF];
+const WIN_B2: [u8; 4] = [0x95, 0x85, 0x75, 0xFF];
+const PANEL_COL: [u8; 4] = [0x11, 0x22, 0x33, 0xFF];
+const PANEL_COL2: [u8; 4] = [0x33, 0x22, 0x11, 0xFF];
+const OVERLAY_COL: [u8; 4] = [0x91, 0xA2, 0xB3, 0xFF];
+
+const KEY_A: u32 = 30;
+const KEY_B: u32 = 48;
+const KEY_H: u32 = 35;
+const MOD_ALT: u32 = 8;
+const BTN_LEFT: u32 = 272;
+
+const ANCHOR_TOP: u32 = 1;
+const ANCHOR_LEFT: u32 = 4;
+const ANCHOR_RIGHT: u32 = 8;
+const ANCHOR_TOP_LEFT: u32 = ANCHOR_TOP | ANCHOR_LEFT;
+const ANCHOR_TOP_SIDES: u32 = ANCHOR_TOP | ANCHOR_LEFT | ANCHOR_RIGHT;
+
+fn full_scene(color: [u8; 4]) -> Vec<u8> {
+    expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color,
+    }])
+}
+
+fn wait_lock_phase(sess: &SessionProc, phase: &str, what: &str) -> BTreeMap<String, String> {
+    sess.wait_status(|s| s.get("lock_phase").is_some_and(|v| v == phase), T, what)
+}
+
+fn wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
+    sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        what,
+    )
+}
+
+fn ctl_ok(sess: &SessionProc, command: &str) -> String {
+    let response = sess.ctl(command);
+    assert!(
+        response.starts_with("ok"),
+        "ctl {command:?} failed: {response}"
+    );
+    response
+}
+
+fn synth_key(sess: &SessionProc, keycode: u32) -> String {
+    let press = ctl_ok(sess, &format!("synthetic-key {keycode} pressed"));
+    let release = ctl_ok(sess, &format!("synthetic-key {keycode} released"));
+    assert!(
+        press.contains("applied") || press.contains("consumed") || press.contains("no-focus"),
+        "key press {keycode} unexpected: {press}"
+    );
+    assert!(
+        release.contains("applied") || release.contains("consumed") || release.contains("no-focus"),
+        "key release {keycode} unexpected: {release}"
+    );
+    press
+}
+
+fn assert_lock_focus(sess: &SessionProc, what: &str) {
+    sess.wait_status(
+        |s| {
+            s.get("lock_surface_keys")
+                .is_some_and(|keys| !keys.is_empty() && keys != "-")
+                && s.get("keyboard_focus") == s.get("lock_surface_keys")
+        },
+        T,
+        what,
+    );
+}
+
+fn start_session_with_ordinary() -> (SessionProc, FixtureClient) {
+    let sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut ordinary = FixtureClient::connect(&sess.socket_path).expect("connect ordinary");
+    ordinary.commit_frame(1, T).expect("ordinary frame 1");
+    sess.wait_output(1, 1, T);
+    (sess, ordinary)
+}
+
+fn assert_fail_closed_secure_blank(
+    sess: &mut SessionProc,
+    ordinary: &mut FixtureClient,
+    what: &str,
+) {
+    let st = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_surfaces").is_some_and(|v| v == "0")
+                && s.get("lock_content_layers").is_some_and(|v| v == "0")
+        },
+        T,
+        what,
+    );
+    assert_eq!(st["keyboard_focus"], "-");
+    assert_eq!(st["pointer_focus"], "-");
+    sess.wait_output_raw(1, &full_scene(SECURE_BLANK), T, what);
+    // Ordinary clients stay connected/protocol-valid while hidden, but their
+    // committed content never reaches the locked output.
+    ordinary.commit_frame(3, T).expect("hidden ordinary commit");
+    wait_quiet(sess, "hidden ordinary commit quiet");
+    let (_, pixels) = sess.read_output().expect("locked output readable");
+    assert_eq!(pixels, full_scene(SECURE_BLANK));
+    // Second lock while permanently locked is rejected with finished.
+    let mut second = LockFixtureClient::connect(&sess.socket_path, false).expect("connect second");
+    second.request_lock().expect("second lock request");
+    second.wait_finished(T).expect("second lock finished");
+    assert_eq!(second.lock_locked_count(), 0);
+    assert_eq!(second.lock_finished_count(), 1);
+    let st = sess.status();
+    assert_eq!(st["lock_phase"], "lost");
+    assert_eq!(st["locked"], "1");
+    assert!(st["lock_rejected_requests"].parse::<u64>().unwrap() >= 1);
+    // Input remains isolated: no focus target accepts synthetic input.
+    let press = ctl_ok(sess, &format!("synthetic-key {KEY_A} pressed"));
+    assert!(
+        press.contains("no-focus"),
+        "locked input must have no focus: {press}"
+    );
+    let release = ctl_ok(sess, &format!("synthetic-key {KEY_A} released"));
+    assert!(
+        release.contains("no-focus"),
+        "release must not leak: {release}"
+    );
+    let st = sess.status();
+    assert_eq!(st["keys_down"], "0");
+    let (_, pixels) = sess.read_output().expect("locked output readable");
+    assert_eq!(pixels, full_scene(SECURE_BLANK));
+}
+
+fn run_lock_surface_error_case(
+    expected_code: u32,
+    expected_message: &str,
+    setup: impl FnOnce(&mut LockFixtureClient),
+) {
+    let (mut sess, mut ordinary) = start_session_with_ordinary();
+    let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("connect lock");
+    setup(&mut lock);
+    let (code, msg) = lock
+        .wait_protocol_error(T)
+        .expect("lock protocol error expected");
+    assert_eq!(code, expected_code, "message={msg}");
+    assert!(
+        msg.contains(expected_message),
+        "expected {expected_message:?} in {msg:?}"
+    );
+    assert_eq!(
+        lock.lock_locked_count(),
+        0,
+        "locked must never be sent on protocol error"
+    );
+    assert_fail_closed_secure_blank(&mut sess, &mut ordinary, "after lock protocol error");
+    sess.quit();
+}
+
+#[test]
+fn session_lock_basic_flow_locked_frame_and_unlock_restores_scene() {
+    let (mut sess, mut ordinary) = start_session_with_ordinary();
+    let expected_normal = expected_output(1);
+    let accepted_before = sess.status()["accepted_connections"].clone();
+
+    let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("connect lock");
+    lock.request_lock().expect("request lock");
+    lock.get_lock_surface().expect("get lock surface");
+    let configure = lock.wait_lock_configure(T).expect("lock configure");
+    assert_ne!(configure.serial, 0);
+    assert_eq!((configure.width, configure.height), (320, 240));
+    assert_eq!(
+        lock.lock_locked_count(),
+        0,
+        "locked not sent before ack/commit"
+    );
+    // Presentation is already fail-closed while the lock is engaging: the
+    // authority presents its opaque secure blank before any lock content.
+    sess.wait_output_raw(
+        1,
+        &full_scene(SECURE_BLANK),
+        T,
+        "secure blank while engaging",
+    );
+    assert_eq!(lock.lock_locked_count(), 0);
+    lock.ack_configure(configure.serial).expect("ack configure");
+    lock.commit_lock_solid(LOCK_COL, 320, 240, T)
+        .expect("lock surface commit");
+    lock.wait_locked(T)
+        .expect("locked event after secure frame");
+    assert_eq!(lock.lock_locked_count(), 1);
+
+    let status = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure").is_some_and(|v| v == "1")
+        },
+        T,
+        "lock confirmed",
+    );
+    assert_eq!(status["accepted_connections"], "2");
+    assert_eq!(status["active_connections"], "2");
+    assert_eq!(accepted_before, "1");
+    assert_eq!(status["lock_surfaces"], "1");
+    assert_eq!(status["lock_content_layers"], "1");
+    assert_eq!(status["lock_outputs"], "1");
+    assert_lock_focus(&sess, "lock surface keyboard focus");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "exact lock frame");
+
+    // Ordinary client commits continue to be accepted/retained (callbacks
+    // complete) without being presented while locked.
+    ordinary.commit_frame(2, T).expect("ordinary hidden commit");
+    let st = wait_quiet(&sess, "hidden ordinary commit quiet");
+    assert_eq!(st["hidden_commits"], "1");
+    let (_, pixels) = sess.read_output().expect("output while locked");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+
+    // Lock-surface updates replace only lock content; locked is not re-sent.
+    lock.commit_lock_solid(LOCK_COL2, 320, 240, T)
+        .expect("lock surface update");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL2), T, "updated lock frame");
+    assert_eq!(lock.lock_locked_count(), 1);
+    assert_eq!(sess.status()["lock_surface_commits"], "2");
+
+    // A second lock request while locked sends finished and cannot steal it.
+    let mut second = LockFixtureClient::connect(&sess.socket_path, false).expect("connect second");
+    second.request_lock().expect("second lock request");
+    second.wait_finished(T).expect("second lock finished");
+    assert_eq!(second.lock_locked_count(), 0);
+    assert_eq!(second.lock_finished_count(), 1);
+    let st = sess.status();
+    assert_eq!(st["lock_phase"], "locked");
+    assert_eq!(st["lock_rejected_requests"], "1");
+    lock.request_second_lock()
+        .expect("owner second lock request");
+    lock.wait_finished(T).expect("owner second lock finished");
+    assert!(lock.lock_finished_count() >= 1);
+    assert_eq!(sess.status()["lock_rejected_requests"], "2");
+    let (_, pixels) = sess.read_output().expect("output while locked");
+    assert_eq!(pixels, full_scene(LOCK_COL2));
+
+    lock.unlock_and_destroy().expect("unlock");
+    wait_lock_phase(&sess, "unlocked", "unlocked phase");
+    sess.wait_status(
+        |s| {
+            s.get("locked").is_some_and(|v| v == "0")
+                && s.get("keyboard_focus").is_some_and(|v| v != "-")
+        },
+        T,
+        "unlock restored focus",
+    );
+    // The ordinary client's retained latest commit (frame 2) is restored.
+    sess.wait_output_raw(1, &expected_output(2), T, "restored ordinary frame 2");
+    let (_, restored) = sess.read_output().expect("output after unlock");
+    assert_eq!(restored, expected_output(2));
+    assert_ne!(restored, expected_normal);
+    assert_eq!(sess.status()["active_connections"], "3");
+    sess.quit();
+}
+
+#[test]
+fn session_lock_protocol_error_matrix_fails_closed_without_locked() {
+    run_lock_surface_error_case(0, "before first ack_configure", |lock| {
+        lock.request_lock().expect("request lock");
+        lock.get_lock_surface().expect("get lock surface");
+        lock.wait_lock_configure(T).expect("configure");
+        lock.begin_lock_solid(LOCK_COL, 320, 240)
+            .expect("commit before ack");
+    });
+    run_lock_surface_error_case(1, "null buffer", |lock| {
+        lock.request_lock().expect("request lock");
+        lock.get_lock_surface().expect("get lock surface");
+        let configure = lock.wait_lock_configure(T).expect("configure");
+        lock.ack_configure(configure.serial).expect("ack");
+        lock.commit_null_buffer().expect("null buffer commit");
+    });
+    run_lock_surface_error_case(2, "dimensions do not match", |lock| {
+        lock.request_lock().expect("request lock");
+        lock.get_lock_surface().expect("get lock surface");
+        let configure = lock.wait_lock_configure(T).expect("configure");
+        lock.ack_configure(configure.serial).expect("ack");
+        lock.begin_lock_solid(LOCK_COL, 319, 240)
+            .expect("mismatched dimensions commit");
+    });
+    run_lock_surface_error_case(3, "invalid configure serial", |lock| {
+        lock.request_lock().expect("request lock");
+        lock.get_lock_surface().expect("get lock surface");
+        lock.wait_lock_configure(T).expect("configure");
+        lock.ack_configure(0).expect("zero serial ack");
+    });
+    run_lock_surface_error_case(3, "output already has a lock surface", |lock| {
+        lock.request_lock().expect("request lock");
+        lock.get_lock_surface_on_new_surface()
+            .expect("first lock surface");
+        lock.get_lock_surface()
+            .expect("duplicate output lock surface");
+    });
+    run_lock_surface_error_case(2, "wl_surface already has a role", |lock| {
+        lock.request_lock().expect("request lock");
+        lock.get_lock_surface().expect("first lock surface");
+        lock.get_lock_surface_on_existing_role()
+            .expect("second role request");
+    });
+    run_lock_surface_error_case(4, "buffer attached or committed", |lock| {
+        lock.request_lock().expect("request lock");
+        lock.get_lock_surface_on_committed_surface()
+            .expect("committed surface lock request");
+    });
+}
+
+#[test]
+fn session_lock_invalid_unlock_and_destroy_while_locked_fail_closed() {
+    // unlock_and_destroy before locked => invalid_unlock; connection dies and
+    // the session stays locked with the opaque secure blank.
+    {
+        let (mut sess, mut ordinary) = start_session_with_ordinary();
+        let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("connect lock");
+        lock.request_lock().expect("request lock");
+        lock.get_lock_surface().expect("get lock surface");
+        let configure = lock.wait_lock_configure(T).expect("configure");
+        lock.ack_configure(configure.serial).expect("ack");
+        lock.unlock_and_destroy().expect("premature unlock");
+        let (code, msg) = lock
+            .wait_protocol_error(T)
+            .expect("invalid_unlock expected");
+        assert_eq!(code, 1);
+        assert!(msg.contains("unlock requested before locked"), "msg={msg}");
+        assert_eq!(lock.lock_locked_count(), 0);
+        assert_fail_closed_secure_blank(&mut sess, &mut ordinary, "after premature unlock");
+        sess.quit();
+    }
+
+    // destroy after locked => invalid_destroy; connection dies and the last
+    // secure lock content remains presented (never ordinary content).
+    {
+        let (mut sess, mut ordinary) = start_session_with_ordinary();
+        let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("connect lock");
+        let _ = lock
+            .lock_and_commit(LOCK_COL, 320, 240, T)
+            .expect("lock and commit");
+        lock.wait_locked(T).expect("locked");
+        sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "lock content");
+        lock.destroy_lock().expect("destroy while locked");
+        let (code, msg) = lock
+            .wait_protocol_error(T)
+            .expect("invalid_destroy expected");
+        assert_eq!(code, 0);
+        assert!(
+            msg.contains("destroy requested while session is locked"),
+            "msg={msg}"
+        );
+        let st = sess.wait_status(
+            |s| {
+                s.get("lock_phase").is_some_and(|v| v == "lost")
+                    && s.get("locked").is_some_and(|v| v == "1")
+                    && s.get("lock_retain_on_loss").is_some_and(|v| v == "1")
+                    && s.get("lock_content_layers").is_some_and(|v| v == "1")
+            },
+            T,
+            "lost with retained lock content",
+        );
+        assert_eq!(st["keyboard_focus"], "-");
+        let (_, pixels) = sess.read_output().expect("retained lock output");
+        assert_eq!(pixels, full_scene(LOCK_COL));
+        ordinary.commit_frame(4, T).expect("hidden ordinary commit");
+        wait_quiet(&sess, "hidden commit while lost");
+        let (_, pixels) = sess.read_output().expect("retained lock output");
+        assert_eq!(pixels, full_scene(LOCK_COL));
+        let mut second =
+            LockFixtureClient::connect(&sess.socket_path, false).expect("connect second");
+        second.request_lock().expect("second lock request");
+        second.wait_finished(T).expect("second lock finished");
+        assert_eq!(sess.status()["lock_phase"], "lost");
+        sess.quit();
+    }
+}
+
+#[test]
+fn session_lock_input_isolation_and_held_release_restore() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut ordinary = FixtureClient::connect_with_seat(&sess.socket_path, 5).expect("ordinary");
+    ordinary
+        .wait_seat_capabilities(T)
+        .expect("ordinary seat caps");
+    ordinary.wait_keymap_count(1, T).expect("ordinary keymap");
+    ordinary.commit_frame(1, T).expect("ordinary frame 1");
+    sess.wait_output(1, 1, T);
+    ordinary
+        .wait_keyboard_enter_count(1, T)
+        .expect("ordinary enter");
+    let ordinary_surface = ordinary.surface_id();
+    assert_eq!(ordinary.keyboard_enters()[0].surface_id, ordinary_surface);
+
+    // Focused ordinary input works before the lock.
+    synth_key(&sess, KEY_A);
+    ordinary.wait_key_count(2, T).expect("ordinary key A");
+    assert_eq!(
+        ordinary
+            .key_events()
+            .iter()
+            .map(|event| (event.key, event.state))
+            .collect::<Vec<_>>(),
+        vec![(KEY_A, 1), (KEY_A, 0)]
+    );
+    // Hold KEY_B across the lock transition (D34 physical state).
+    let press = ctl_ok(&sess, &format!("synthetic-key {KEY_B} pressed"));
+    assert!(press.contains("applied"), "held press: {press}");
+    ordinary.wait_key_count(3, T).expect("ordinary held key B");
+    assert_eq!(sess.status()["keys_down"], "1");
+    ctl_ok(&sess, "synthetic-pointer-move 10 20");
+    ordinary
+        .wait_pointer_enter_count(1, T)
+        .expect("ordinary pointer enter");
+    let before_lock = sess.status();
+    let ordinary_focus_before = before_lock["keyboard_focus"].clone();
+    let ordinary_pointer_focus_before = before_lock["pointer_focus"].clone();
+    assert_ne!(ordinary_focus_before, "-");
+    assert_ne!(ordinary_pointer_focus_before, "-");
+
+    let mut lock =
+        LockFixtureClient::connect(&sess.socket_path, true).expect("connect lock with seat");
+    let _ = lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "lock frame");
+    lock.wait_keyboard_enter_count(1, T).expect("lock enter");
+    lock.wait_pointer_enter_count(1, T)
+        .expect("lock pointer enter");
+    assert_eq!(lock.keyboard_enters()[0].surface_id, lock.surface_id());
+    assert_eq!(lock.keyboard_enters()[0].keys, vec![KEY_B]);
+    ordinary
+        .wait_keyboard_leave_count(1, T)
+        .expect("ordinary keyboard leave on lock");
+    ordinary
+        .wait_pointer_leave_count(1, T)
+        .expect("ordinary pointer leave on lock");
+    assert_lock_focus(&sess, "locked keyboard focus");
+    let lock_keys = sess.status()["lock_surface_keys"].clone();
+    assert_eq!(sess.status()["pointer_focus"], lock_keys);
+
+    // Release the physically held key while locked: only the lock surface
+    // receives the release and no phantom held state remains for unlock.
+    let release = ctl_ok(&sess, &format!("synthetic-key {KEY_B} released"));
+    assert!(release.contains("applied"), "held release: {release}");
+    lock.wait_key_count(1, T).expect("lock held release");
+    assert_eq!(
+        (lock.key_events()[0].key, lock.key_events()[0].state),
+        (KEY_B, 0)
+    );
+    assert_eq!(sess.status()["keys_down"], "0");
+
+    // Authentication-style input reaches only the lock client.
+    synth_key(&sess, KEY_A);
+    lock.wait_key_count(3, T).expect("lock key A");
+    assert_eq!(
+        lock.key_events()
+            .iter()
+            .map(|event| (event.key, event.state))
+            .collect::<Vec<_>>(),
+        vec![(KEY_B, 0), (KEY_A, 1), (KEY_A, 0)]
+    );
+    let mods = ctl_ok(&sess, "synthetic-modifiers 1 0 0 0");
+    assert!(mods.contains("applied"), "lock modifiers: {mods}");
+    lock.wait_modifier_count(2, T).expect("lock modifiers");
+    assert_eq!(lock.modifier_events().last().unwrap().depressed, 1);
+    ctl_ok(&sess, "synthetic-modifiers 0 0 0 0");
+
+    let ordinary_motions = ordinary.pointer_motions().len();
+    let lock_motions = lock.pointer_motions().len();
+    ctl_ok(&sess, "synthetic-pointer-move 100 80");
+    lock.wait_pointer_enter_count(1, T)
+        .expect("lock pointer enter");
+    ctl_ok(&sess, "synthetic-pointer-move 110 90");
+    lock.wait_pointer_motion_count(lock_motions + 1, T)
+        .expect("lock pointer motion");
+    assert_eq!(ordinary.pointer_motions().len(), ordinary_motions);
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+    );
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} released"),
+    );
+    lock.wait_pointer_button_count(2, T)
+        .expect("lock pointer button");
+    assert_eq!(
+        lock.pointer_buttons()
+            .iter()
+            .map(|event| (event.button, event.state))
+            .collect::<Vec<_>>(),
+        vec![(BTN_LEFT, 1), (BTN_LEFT, 0)]
+    );
+    let axis = ctl_ok(&sess, "synthetic-pointer-axis 0 1.5");
+    assert!(axis.contains("applied"), "lock axis: {axis}");
+    lock.wait_pointer_axis_count(1, T)
+        .expect("lock pointer axis");
+    assert_eq!(lock.pointer_axes()[0].value, 1.5);
+
+    // Ordinary client received nothing after the lock: no key/button/axis and
+    // no new enters/leave beyond the isolation leave.
+    ordinary
+        .pump(Duration::from_millis(40))
+        .expect("ordinary pump");
+    assert_eq!(ordinary.key_events().len(), 3, "ordinary keys while locked");
+    assert_eq!(ordinary.keyboard_enters().len(), 1);
+    assert_eq!(ordinary.pointer_enters().len(), 1);
+    assert!(ordinary.pointer_buttons().is_empty());
+    assert!(ordinary.pointer_axes().is_empty());
+    assert_eq!(ordinary.modifier_events().len(), 1);
+
+    // Unlock restores prior focus with a clean held-key state and pointer.
+    lock.unlock_and_destroy().expect("unlock");
+    wait_lock_phase(&sess, "unlocked", "unlocked after input lock");
+    sess.wait_output_raw(1, &expected_output(1), T, "restored ordinary frame");
+    ordinary
+        .wait_keyboard_enter_count(2, T)
+        .expect("ordinary re-enter after unlock");
+    ordinary
+        .wait_pointer_enter_count(2, T)
+        .expect("ordinary pointer re-enter after unlock");
+    assert_eq!(ordinary.keyboard_enters()[1].surface_id, ordinary_surface);
+    assert!(
+        ordinary.keyboard_enters()[1].keys.is_empty(),
+        "held KEY_B release must not leak on unlock: {:?}",
+        ordinary.keyboard_enters()[1].keys
+    );
+    let st = sess.status();
+    assert_eq!(st["keys_down"], "0");
+    assert_eq!(st["pointer_buttons"], "0");
+    assert_eq!(st["keyboard_focus"], ordinary_focus_before);
+    assert_eq!(st["pointer_focus"], ordinary_pointer_focus_before);
+    lock.wait_keyboard_leave_count(1, T)
+        .expect("lock keyboard leave on unlock");
+    lock.wait_pointer_leave_count(1, T)
+        .expect("lock pointer leave on unlock");
+
+    synth_key(&sess, KEY_A);
+    ordinary
+        .wait_key_count(5, T)
+        .expect("ordinary receives keys after unlock");
+    assert_eq!(
+        ordinary.key_events()[3..]
+            .iter()
+            .map(|event| (event.key, event.state))
+            .collect::<Vec<_>>(),
+        vec![(KEY_A, 1), (KEY_A, 0)]
+    );
+    let lock_keys_before = lock.key_events().len();
+    lock.pump(Duration::from_millis(40)).expect("lock pump");
+    assert_eq!(
+        lock.key_events().len(),
+        lock_keys_before,
+        "unlocked keys leaked to former lock client"
+    );
+    sess.quit();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_layer(
+    client: &mut LayerFixtureClient,
+    anchor: u32,
+    req_w: u32,
+    req_h: u32,
+    zone: i32,
+    keyboard: u32,
+    color: [u8; 4],
+    buf_w: u32,
+    buf_h: u32,
+) {
+    client.set_anchor(anchor);
+    client.set_size(req_w, req_h);
+    client.set_exclusive_zone(zone);
+    client.set_keyboard_interactivity(keyboard);
+    let configure = client.handshake(T).expect("layer handshake");
+    let want_w = if req_w == 0 { 320 } else { req_w };
+    assert_eq!((configure.width, configure.height), (want_w, req_h));
+    client
+        .commit_solid(color, buf_w, buf_h, T)
+        .expect("layer solid");
+}
+
+fn wait_layout<F: FnMut(&[common::WmLayoutEntry]) -> bool>(
+    sess: &SessionProc,
+    mut pred: F,
+    what: &str,
+) -> (BTreeMap<String, String>, Vec<common::WmLayoutEntry>) {
+    let deadline = std::time::Instant::now() + T;
+    loop {
+        let status = sess.status();
+        let layout = parse_wm_layout(&status).expect("parse wm_layout");
+        if pred(&layout) {
+            return (status, layout);
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timeout waiting for wm layout: {what}; status={status:?}");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn wm_layer_scene(a: [u8; 4], b: [u8; 4], panel: [u8; 4]) -> Vec<u8> {
+    expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 24,
+            tile_w: 160,
+            tile_h: 216,
+            src_w: 160,
+            src_h: 216,
+            color: a,
+        },
+        SolidLayer {
+            x: 160,
+            y: 24,
+            tile_w: 160,
+            tile_h: 216,
+            src_w: 160,
+            src_h: 216,
+            color: b,
+        },
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 24,
+            src_w: 320,
+            src_h: 24,
+            color: panel,
+        },
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 100,
+            tile_h: 50,
+            src_w: 100,
+            src_h: 50,
+            color: OVERLAY_COL,
+        },
+    ])
+}
+
+#[test]
+fn session_lock_precedence_retains_layer_and_tiled_wm_scene_and_focus() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+
+    let mut panel =
+        LayerFixtureClient::connect(&sess.socket_path, FixtureLayer::Top, "panel", false)
+            .expect("panel layer");
+    map_layer(
+        &mut panel,
+        ANCHOR_TOP_SIDES,
+        0,
+        24,
+        24,
+        0,
+        PANEL_COL,
+        320,
+        24,
+    );
+    let mut overlay =
+        LayerFixtureClient::connect(&sess.socket_path, FixtureLayer::Overlay, "overlay", false)
+            .expect("overlay layer");
+    map_layer(
+        &mut overlay,
+        ANCHOR_TOP_LEFT,
+        100,
+        50,
+        0,
+        0,
+        OVERLAY_COL,
+        100,
+        50,
+    );
+
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("window a");
+    a.commit_solid(WIN_A, 160, 216, T).expect("a frame");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("window b");
+    b.commit_solid(WIN_B, 160, 216, T).expect("b frame");
+    let (pre_status, pre_layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter()
+                    .all(|entry| entry.visible && entry.y == 24 && entry.tile_h == 216)
+                && l.iter().any(|entry| entry.x == 0 && entry.tile_w == 160)
+                && l.iter().any(|entry| entry.x == 160 && entry.tile_w == 160)
+                && l.iter().any(|entry| entry.focused)
+        },
+        "two windows tiled below panel",
+    );
+    assert_eq!(parse_usable_area(&pre_status).unwrap(), (0, 24, 320, 216));
+    let layer_pre = parse_layer_layout(&pre_status).unwrap();
+    assert_eq!(layer_pre.len(), 2);
+    assert!(layer_pre.iter().all(|entry| entry.mapped));
+    wait_quiet(&sess, "pre-lock quiet");
+    sess.wait_output_raw(
+        1,
+        &wm_layer_scene(WIN_A, WIN_B, PANEL_COL),
+        T,
+        "pre-lock scene",
+    );
+
+    b.wait_keyboard_enter_count(1, T)
+        .expect("b focused/entered");
+    let b_enters_before = b.keyboard_enters().len();
+    let b_keys_before = b.key_count();
+    let a_keys_before = a.key_count();
+    synth_key(&sess, KEY_A);
+    b.wait_key_count(b_keys_before + 2, T)
+        .expect("b receives pre-lock keys");
+    a.pump(Duration::from_millis(40)).expect("a pump");
+    assert_eq!(a.key_count(), a_keys_before);
+    let pre_focus = sess.status();
+    let focus_before = pre_focus["keyboard_focus"].clone();
+    let wm_focus_before = pre_focus["wm_focus"].clone();
+    assert_eq!(focus_before, wm_focus_before);
+    let focused_entry = pre_layout
+        .iter()
+        .find(|entry| entry.focused)
+        .expect("focused layout entry");
+    assert_eq!(
+        format!("{}:{}", focused_entry.connection, focused_entry.surface),
+        focus_before
+    );
+
+    let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("lock client");
+    let _ = lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked");
+    sess.wait_output_raw(
+        1,
+        &full_scene(LOCK_COL),
+        T,
+        "lock covers layers and windows",
+    );
+    let st = sess.status();
+    assert_eq!(st["lock_phase"], "locked");
+    assert_eq!(st["lock_content_layers"], "1");
+    // Layout/workspace/panel state is retained while invisible.
+    assert_eq!(parse_layer_layout(&st).unwrap().len(), 2);
+    assert_eq!(parse_wm_layout(&st).unwrap().len(), 2);
+    assert_eq!(parse_usable_area(&st).unwrap(), (0, 24, 320, 216));
+    assert_eq!(st["workspace"], "1");
+    assert_lock_focus(&sess, "lock focus above layer");
+
+    // WM shortcuts are not consumed while locked (input isolation).
+    let wm_commands_before = st["wm_commands"].clone();
+    ctl_ok(&sess, &format!("synthetic-modifiers {MOD_ALT} 0 0 0"));
+    let alt_h = ctl_ok(&sess, &format!("synthetic-key {KEY_H} pressed"));
+    assert!(
+        !alt_h.contains("consumed"),
+        "WM shortcut consumed while locked: {alt_h}"
+    );
+    ctl_ok(&sess, &format!("synthetic-key {KEY_H} released"));
+    ctl_ok(&sess, "synthetic-modifiers 0 0 0 0");
+    assert_eq!(sess.status()["wm_commands"], wm_commands_before);
+
+    // Ordinary window and layer commits are retained silently, callbacks and
+    // releases complete, and the output stays on the lock frame.
+    b.commit_solid(WIN_B2, 160, 216, T)
+        .expect("b hidden commit");
+    panel
+        .commit_solid(PANEL_COL2, 320, 24, T)
+        .expect("panel hidden commit");
+    let st = wait_quiet(&sess, "hidden window and layer commits");
+    assert!(st["hidden_commits"].parse::<u64>().unwrap() >= 2);
+    let (_, pixels) = sess.read_output().expect("locked output");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+
+    lock.unlock_and_destroy().expect("unlock");
+    wait_lock_phase(&sess, "unlocked", "unlocked after wm lock");
+    sess.wait_output_raw(
+        1,
+        &wm_layer_scene(WIN_A, WIN_B2, PANEL_COL2),
+        T,
+        "restored wm + layer scene",
+    );
+    let st = wait_quiet(&sess, "post-unlock quiet");
+    assert_eq!(st["lock_surfaces"], "0");
+    assert_eq!(st["lock_content_layers"], "0");
+    assert_eq!(st["lock_outputs_secure"], "0");
+    assert_eq!(parse_layer_layout(&st).unwrap().len(), 2);
+    assert_eq!(parse_wm_layout(&st).unwrap().len(), 2);
+    assert_eq!(st["keyboard_focus"], focus_before);
+    assert_eq!(st["wm_focus"], wm_focus_before);
+    b.wait_keyboard_enter_count(b_enters_before + 1, T)
+        .expect("b re-enter after unlock");
+    let b_keys_before = b.key_count();
+    let a_keys_before = a.key_count();
+    synth_key(&sess, KEY_A);
+    b.wait_key_count(b_keys_before + 2, T)
+        .expect("b receives keys after unlock");
+    a.pump(Duration::from_millis(40)).expect("a pump");
+    assert_eq!(a.key_count(), a_keys_before);
+    sess.quit();
+}
+
+#[test]
+fn session_lock_worker_fence_and_stale_completion_never_leak_unlocked() {
+    let (mut sess, mut ordinary) = start_session_with_ordinary();
+    let ids_before = sess.status()["active_connection_ids"].clone();
+
+    // Restart into `after_import_pause` so an ordinary unlocked frame is
+    // accepted but stuck in the old worker epoch.
+    let epoch0 = sess.epoch();
+    sess.arm_fault("after_import_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output(epoch0 + 1, 1, T);
+    let seq2 = ordinary.begin_frame(2).expect("ordinary frame 2 begin");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "after_import_pause marker missing");
+    sess.wait_status(
+        |s| {
+            s.get("in_flight").is_some_and(|v| v == "1")
+                && s.get("pending_callbacks").is_some_and(|v| v == "1")
+        },
+        T,
+        "old epoch frame 2 in flight",
+    );
+
+    // Lock request fences the old paused epoch before any unlocked frame can
+    // be published; the replacement epoch starts on the secure blank.
+    let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("lock client");
+    lock.request_lock().expect("request lock");
+    let fenced = sess.wait_status(
+        |s| {
+            s.get("epoch")
+                .is_some_and(|v| v.parse::<u64>().unwrap_or(0) >= epoch0 + 2)
+                && s.get("lock_phase").is_some_and(|v| v == "engaging")
+        },
+        T,
+        "fenced lock acquisition",
+    );
+    assert_eq!(fenced["lock_surfaces"], "0");
+    assert_eq!(fenced["lock_content_layers"], "0");
+    sess.wait_output_raw(
+        epoch0 + 2,
+        &full_scene(SECURE_BLANK),
+        T,
+        "secure blank after fence",
+    );
+    lock.get_lock_surface().expect("get lock surface");
+    let configure = lock.wait_lock_configure(T).expect("configure");
+    lock.ack_configure(configure.serial).expect("ack");
+    lock.commit_lock_solid(LOCK_COL, 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked after fence");
+    sess.wait_output_raw(
+        epoch0 + 2,
+        &full_scene(LOCK_COL),
+        T,
+        "lock frame after fence",
+    );
+    // The hidden unlocked frame 2 never became presented; its callback and
+    // release complete legally after the replacement epoch's restoration.
+    ordinary.wait_callback(seq2, T).expect("frame 2 callback");
+    ordinary
+        .wait_released(seq2 + 1, T)
+        .expect("frame 2 release");
+    wait_quiet(&sess, "post-fence quiet");
+    let (hdr, pixels) = sess.read_output().expect("locked output");
+    assert_eq!(hdr.epoch, epoch0 + 2);
+    assert_eq!(pixels, full_scene(LOCK_COL));
+    assert_ne!(pixels, expected_output(2));
+
+    // Stale-epoch completion injection while locked: the valid completion
+    // presents the new lock frame; the stale epoch is rejected and can never
+    // alter the locked scene.
+    let epoch1 = sess.epoch();
+    sess.arm_fault("before_completion_stale_epoch");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch1 + 1, T);
+    sess.wait_output_raw(epoch1 + 1, &full_scene(LOCK_COL), T, "restored lock frame");
+    let stale_before = sess.val_u64("stale_rejected");
+    let (seq, released_before) = lock
+        .begin_lock_solid(LOCK_COL2, 320, 240)
+        .expect("lock color 2 begin");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "stale_epoch marker missing");
+    let (_, paused_pixels) = sess.read_output().expect("paused lock output");
+    assert_eq!(paused_pixels, full_scene(LOCK_COL2));
+    let release_path = {
+        let mut path = marker.as_os_str().to_os_string();
+        path.push(".release");
+        std::path::PathBuf::from(path)
+    };
+    fs::write(release_path, b"go\n").expect("release stale fault");
+    lock.wait_callback_and_release(seq, released_before, T)
+        .expect("lock color 2 completion");
+    sess.wait_status(
+        |s| {
+            s.get("stale_rejected")
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|v| v > stale_before)
+        },
+        T,
+        "stale epoch rejected",
+    );
+    sess.wait_output_raw(epoch1 + 1, &full_scene(LOCK_COL2), T, "lock color 2");
+    let st = wait_quiet(&sess, "post-stale quiet");
+    assert_eq!(st["lock_phase"], "locked");
+    assert_eq!(st["locked"], "1");
+    assert_eq!(lock.lock_locked_count(), 1);
+    assert_eq!(st["active_connections"], "2");
+    assert_eq!(st["accepted_connections"], "2");
+    assert_ne!(st["active_connection_ids"], ids_before);
+    assert_eq!(st["active_connection_ids"], "1,2");
+
+    // Unlock restores the retained ordinary frame 2 exactly.
+    lock.unlock_and_destroy().expect("unlock");
+    wait_lock_phase(&sess, "unlocked", "unlocked after stale faults");
+    sess.wait_output_raw(epoch1 + 1, &expected_output(2), T, "restored frame 2");
+    let st = wait_quiet(&sess, "final quiet");
+    assert_eq!(st["accepted_connections"], "2");
+    assert_eq!(st["active_connection_ids"], "1,2");
+    sess.quit();
+}
+
+#[test]
+fn session_lock_client_loss_never_unlocks_and_recovers_secure_scene() {
+    let (mut sess, mut ordinary) = start_session_with_ordinary();
+    let ids_before = sess.status()["active_connection_ids"].clone();
+    let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("lock client");
+    let _ = lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "locked frame");
+    assert_eq!(sess.status()["active_connections"], "2");
+
+    // Lock client disconnect without unlock: permanent fail-closed lock with
+    // retained secure lock content.
+    drop(lock);
+    let st = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_owner").is_some_and(|v| v == "-")
+                && s.get("lock_retain_on_loss").is_some_and(|v| v == "1")
+        },
+        T,
+        "lock lost after client disconnect",
+    );
+    assert_eq!(st["lock_surfaces"], "0");
+    assert_eq!(st["lock_content_layers"], "1");
+    assert_eq!(st["keyboard_focus"], "-");
+    assert_eq!(st["pointer_focus"], "-");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "retained lock frame");
+    // Never unlocks; second lock rejected.
+    let mut second = LockFixtureClient::connect(&sess.socket_path, false).expect("second");
+    second.request_lock().expect("second lock request");
+    second.wait_finished(T).expect("second lock finished");
+    assert_eq!(second.lock_locked_count(), 0);
+    assert_eq!(sess.status()["lock_phase"], "lost");
+    drop(second);
+    sess.wait_status(
+        |s| {
+            s.get("active_connections").is_some_and(|v| v == "1")
+                && s.get("accepted_connections").is_some_and(|v| v == "3")
+        },
+        T,
+        "second lock connection closed; original connection retained",
+    );
+    // Ordinary hidden commit completes but never reaches output; input blocked.
+    ordinary
+        .commit_frame(5, T)
+        .expect("hidden commit after loss");
+    wait_quiet(&sess, "hidden commit after loss");
+    let (_, pixels) = sess.read_output().expect("lost output");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+    let press = ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+    assert!(press.contains("no-focus"), "input after loss: {press}");
+    ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+    let (_, pixels) = sess.read_output().expect("lost output");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+
+    // Worker SIGKILL during client-loss restores the retained lock scene on a
+    // replacement epoch, with no replacement client connections.
+    let epoch0 = sess.epoch();
+    let pid0 = sess.worker_pid();
+    let fd_before = sess.fd_count();
+    let rss_before = sess.rss_kib();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output_raw(epoch0 + 1, &full_scene(LOCK_COL), T, "restored lost lock");
+    let st = wait_quiet(&sess, "recovered lost lock quiet");
+    assert_ne!(st["worker_pid"], pid0.to_string());
+    assert_eq!(st["lock_phase"], "lost");
+    assert_eq!(st["locked"], "1");
+    assert_eq!(st["active_connections"], "1");
+    assert_eq!(st["accepted_connections"], "3");
+    assert_eq!(st["active_connection_ids"], "1");
+    assert_eq!(st["stale_rejected"], "0");
+    assert_eq!(st["duplicates_ignored"], "0");
+    let (_, pixels) = sess.read_output().expect("recovered lost output");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+    assert!(
+        sess.fd_count() <= fd_before + 16,
+        "fd growth {} -> {}",
+        fd_before,
+        sess.fd_count()
+    );
+    assert!(
+        sess.rss_kib().saturating_sub(rss_before) <= 32 * 1024,
+        "rss growth {} -> {} KiB",
+        rss_before,
+        sess.rss_kib()
+    );
+    assert_eq!(ids_before, "1");
+    // Original connection id survived with no reconnect.
+    sess.wait_status(
+        |s| s.get("active_connection_ids").is_some_and(|v| v == "1"),
+        T,
+        "only original connection remains",
+    );
+    sess.quit();
+}
+
+#[test]
+fn session_lock_client_loss_during_acquisition_fails_closed_to_blank() {
+    let (mut sess, mut ordinary) = start_session_with_ordinary();
+    let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("lock client");
+    lock.request_lock().expect("request lock");
+    lock.get_lock_surface().expect("get lock surface");
+    let configure = lock.wait_lock_configure(T).expect("configure");
+    lock.ack_configure(configure.serial).expect("ack");
+    assert_eq!(lock.lock_locked_count(), 0);
+    drop(lock);
+    let st = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_surfaces").is_some_and(|v| v == "0")
+                && s.get("lock_content_layers").is_some_and(|v| v == "0")
+        },
+        T,
+        "lost before locked",
+    );
+    assert_eq!(st["lock_retain_on_loss"], "1");
+    assert_eq!(st["keyboard_focus"], "-");
+    sess.wait_output_raw(1, &full_scene(SECURE_BLANK), T, "secure blank after loss");
+    ordinary.commit_frame(6, T).expect("hidden ordinary commit");
+    wait_quiet(&sess, "hidden commit after acquisition loss");
+    let (_, pixels) = sess.read_output().expect("blank output");
+    assert_eq!(pixels, full_scene(SECURE_BLANK));
+    let mut second = LockFixtureClient::connect(&sess.socket_path, false).expect("second");
+    second.request_lock().expect("second lock request");
+    second.wait_finished(T).expect("second lock finished");
+    assert_eq!(second.lock_locked_count(), 0);
+    assert_eq!(sess.status()["lock_phase"], "lost");
+    sess.quit();
+}
+
+#[test]
+fn session_lock_surface_destroy_falls_back_to_secure_blank_and_still_unlocks() {
+    let (mut sess, _ordinary) = start_session_with_ordinary();
+    let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("lock client");
+    let _ = lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "lock frame");
+    lock.destroy_lock_surface().expect("destroy lock surface");
+    // Spec: destroying the active lock surface falls back to a solid color
+    // while the session stays locked and the owning lock may still unlock.
+    sess.wait_output_raw(1, &full_scene(SECURE_BLANK), T, "secure blank fallback");
+    let st = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_surfaces").is_some_and(|v| v == "0")
+                && s.get("lock_outputs_secure").is_some_and(|v| v == "0")
+        },
+        T,
+        "locked with solid fallback",
+    );
+    assert_eq!(st["lock_content_layers"], "0");
+    assert_eq!(st["keyboard_focus"], "-");
+    let mut second = LockFixtureClient::connect(&sess.socket_path, false).expect("second");
+    second.request_lock().expect("second lock request");
+    second.wait_finished(T).expect("second lock finished");
+    assert_eq!(second.lock_locked_count(), 0);
+    lock.unlock_and_destroy()
+        .expect("unlock after surface destroy");
+    wait_lock_phase(&sess, "unlocked", "unlocked after fallback");
+    sess.wait_output_raw(
+        1,
+        &expected_output(1),
+        T,
+        "ordinary restored after fallback",
+    );
+    sess.quit();
+}

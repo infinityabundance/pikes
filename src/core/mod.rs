@@ -8,6 +8,7 @@
 pub mod input;
 pub mod journal;
 pub mod layer;
+pub mod lock;
 pub mod theme;
 pub mod wm;
 
@@ -188,6 +189,26 @@ pub enum Event {
         visible: Vec<Layer>,
         callback_pending: bool,
     },
+    /// Lock-mode complete scene replacement. `visible` is the complete ordered
+    /// secure scene (authority secure blank plus any committed lock surface
+    /// layers); old lock-scene keys absent from `visible` are retired from the
+    /// retained scene and their snapshots released. Ordinary retained scene
+    /// entries stay in `scene` but are never visible while locked.
+    LockScene {
+        commit: Option<Layer>,
+        visible: Vec<Layer>,
+        callback_pending: bool,
+    },
+    /// Unlock transition: retire every lock-scene key from the retained scene
+    /// and present the complete ordered normal desktop `visible` set again.
+    UnlockScene {
+        visible: Vec<Layer>,
+    },
+    /// Retain one ordinary client commit in the hidden ordinary scene while
+    /// the session is locked (no worker effect, no scene-generation bump).
+    RetainCommit {
+        layer: Layer,
+    },
     WorkerReady {
         epoch: WorkerEpoch,
     },
@@ -198,6 +219,13 @@ pub enum Event {
     WorkerFailed {
         epoch: WorkerEpoch,
         reason: FailureReason,
+    },
+    /// Controlled lock-acquisition worker fence: retire the current worker and
+    /// advance to a fresh epoch without counting a failure or restart attempt.
+    /// Used when a lock request arrives while the old epoch still has queued
+    /// unlocked content that could otherwise be published after the request.
+    WorkerFence {
+        epoch: WorkerEpoch,
     },
 }
 
@@ -307,6 +335,16 @@ pub struct SessionCore {
     in_flight: BTreeMap<u64, InFlight>,
     scene_in_flight: BTreeMap<u64, SceneInFlight>,
     pending_scene: Option<PendingScene>,
+    /// True while the authority owns a granted/pending/lost session lock. Lock
+    /// scene keys are tracked separately from retained ordinary scene entries.
+    lock_active: bool,
+    /// Scene keys currently belonging to the lock overlay scene (secure blank
+    /// plus committed lock surface layers). Ordinary keys never appear here.
+    lock_keys: BTreeSet<SurfaceKey>,
+    /// Single coalesced lock/unlock scene deferred in Running because the
+    /// in-flight budget was full. Bounded: newer lock/unlock scenes replace
+    /// `layers`/`generation` and only callback sequence ids accumulate.
+    pending_override_scene: Option<PendingScene>,
     uncompleted: BTreeSet<u64>,
     pending_removes: BTreeSet<u64>,
     restore: Option<Restoration>,
@@ -337,6 +375,9 @@ impl SessionCore {
             scene_coalesced: 0,
             scene_in_flight: BTreeMap::new(),
             pending_scene: None,
+            lock_active: false,
+            lock_keys: BTreeSet::new(),
+            pending_override_scene: None,
             restore_synth: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             uncompleted: BTreeSet::new(),
@@ -378,6 +419,29 @@ impl SessionCore {
             .as_ref()
             .map(|p| p.callbacks.len())
             .unwrap_or(0)
+    }
+
+    pub fn lock_active(&self) -> bool {
+        self.lock_active
+    }
+
+    pub fn lock_key_count(&self) -> usize {
+        self.lock_keys.len()
+    }
+
+    pub fn is_lock_scene_key(&self, key: SurfaceKey) -> bool {
+        self.lock_keys.contains(&key)
+    }
+
+    pub fn override_scene_pending(&self) -> bool {
+        self.pending_override_scene.is_some()
+    }
+
+    fn regular_scene_len(&self) -> usize {
+        self.scene
+            .keys()
+            .filter(|key| !self.lock_keys.contains(key))
+            .count()
     }
 
     pub fn pending_callbacks(&self) -> usize {
@@ -465,6 +529,9 @@ impl SessionCore {
         if let Some(pending) = &self.pending_scene {
             live.extend(pending.layers.iter().map(|l| l.snapshot));
         }
+        if let Some(pending) = &self.pending_override_scene {
+            live.extend(pending.layers.iter().map(|l| l.snapshot));
+        }
         live.extend(self.restore_commits.iter().map(|p| p.layer.snapshot));
         live.extend(self.restore_synth.values().map(|l| l.snapshot));
         live
@@ -479,6 +546,10 @@ impl SessionCore {
                 .any(|scene| scene.snapshots.contains(&snapshot))
             || self
                 .pending_scene
+                .as_ref()
+                .is_some_and(|p| p.layers.iter().any(|l| l.snapshot == snapshot))
+            || self
+                .pending_override_scene
                 .as_ref()
                 .is_some_and(|p| p.layers.iter().any(|l| l.snapshot == snapshot))
             || self
@@ -514,7 +585,9 @@ impl SessionCore {
             }
             Event::Commit { layer } => {
                 layer.validate()?;
-                if !self.scene.contains_key(&layer.surface) && self.scene.len() >= MAX_LAYERS {
+                if !self.scene.contains_key(&layer.surface)
+                    && self.regular_scene_len() >= MAX_LAYERS
+                {
                     return Err(StateError::LayerLimit);
                 }
                 let restoring = self.restore.is_some();
@@ -584,6 +657,103 @@ impl SessionCore {
                     self.apply_wm_transaction(commit, remove, visible, callback_pending)?;
                 return Ok(effects);
             }
+            Event::LockScene {
+                commit,
+                visible,
+                callback_pending,
+            } => {
+                let effects = self.apply_lock_scene(commit, visible, callback_pending)?;
+                return Ok(effects);
+            }
+            Event::UnlockScene { visible } => {
+                let effects = self.apply_unlock_scene(visible)?;
+                return Ok(effects);
+            }
+            Event::RetainCommit { layer } => {
+                layer.validate()?;
+                if !self.lock_active {
+                    return Err(StateError::InvalidGeometry);
+                }
+                if self.lock_keys.contains(&layer.surface) {
+                    return Err(StateError::InvalidGeometry);
+                }
+                if !self.scene.contains_key(&layer.surface)
+                    && self.regular_scene_len() >= MAX_LAYERS
+                {
+                    return Err(StateError::LayerLimit);
+                }
+                let old = self.scene.insert(layer.surface, layer);
+                self.commits = self.commits.saturating_add(1);
+                if let Some(old) = old {
+                    if old.snapshot != layer.snapshot && !self.snapshot_referenced(old.snapshot) {
+                        effects.push(Effect::ReleaseSnapshot(old.snapshot));
+                    }
+                }
+            }
+            Event::WorkerFence { epoch } => {
+                if epoch != self.epoch {
+                    return Ok(effects);
+                }
+                let mut releasable = BTreeSet::new();
+                let old_in_flight: Vec<InFlight> = self.in_flight.values().copied().collect();
+                let old_scene_in_flight: Vec<SceneInFlight> =
+                    self.scene_in_flight.values().cloned().collect();
+                let old_pending: Vec<PendingPresent> = std::mem::take(&mut self.restore_commits);
+                let old_synth: Vec<Layer> = std::mem::take(&mut self.restore_synth)
+                    .into_values()
+                    .collect();
+                let old_pending_scene = self.pending_scene.take();
+                let old_override = self.pending_override_scene.take();
+                self.restore = None;
+                self.restore_removes.clear();
+                self.pending_removes.clear();
+                self.in_flight.clear();
+                self.scene_in_flight.clear();
+                for snapshot in old_in_flight
+                    .iter()
+                    .map(|u| u.snapshot)
+                    .chain(
+                        old_scene_in_flight
+                            .iter()
+                            .flat_map(|s| s.snapshots.iter().copied()),
+                    )
+                    .chain(old_pending.iter().map(|p| p.layer.snapshot))
+                    .chain(old_synth.iter().map(|l| l.snapshot))
+                    .chain(
+                        old_pending_scene
+                            .iter()
+                            .flat_map(|p| p.layers.iter().map(|l| l.snapshot)),
+                    )
+                    .chain(
+                        old_override
+                            .iter()
+                            .flat_map(|p| p.layers.iter().map(|l| l.snapshot)),
+                    )
+                {
+                    if !self.snapshot_referenced(snapshot) {
+                        releasable.insert(snapshot);
+                    }
+                }
+                let new_epoch = match self.epoch.0.checked_add(1) {
+                    Some(next) => WorkerEpoch(next),
+                    None => {
+                        self.phase = WorkerPhase::Degraded;
+                        effects.push(Effect::InvalidateOutput { epoch: self.epoch });
+                        return Ok(effects);
+                    }
+                };
+                self.epoch = new_epoch;
+                self.phase = WorkerPhase::Recovering;
+                effects.push(Effect::InvalidateOutput { epoch: new_epoch });
+                effects.push(Effect::SpawnWorker {
+                    epoch: new_epoch,
+                    attempt: 0,
+                    backoff_ms: 0,
+                });
+                for snapshot in releasable {
+                    effects.push(Effect::ReleaseSnapshot(snapshot));
+                }
+            }
             Event::WorkerReady { epoch } => {
                 if epoch != self.epoch {
                     self.stale_rejected += 1;
@@ -598,6 +768,9 @@ impl SessionCore {
                         .map(|p| p.layer.snapshot)
                         .collect();
                     if let Some(pending) = self.pending_scene.take() {
+                        superseded.extend(pending.layers.iter().map(|l| l.snapshot));
+                    }
+                    if let Some(pending) = self.pending_override_scene.take() {
                         superseded.extend(pending.layers.iter().map(|l| l.snapshot));
                     }
                     self.restore_commits.clear();
@@ -746,6 +919,7 @@ impl SessionCore {
                     // Duplicate, unknown or out-of-order completion: idempotent.
                     self.duplicates_ignored += 1;
                 }
+                self.flush_pending_override(&mut effects)?;
             }
             Event::WorkerFailed { epoch, reason } => {
                 if epoch != self.epoch {
@@ -762,6 +936,7 @@ impl SessionCore {
                     .into_values()
                     .collect();
                 let old_pending_scene = self.pending_scene.take();
+                let old_override = self.pending_override_scene.take();
                 self.restore_removes.clear();
                 self.pending_removes.clear();
                 self.in_flight.clear();
@@ -781,6 +956,11 @@ impl SessionCore {
                     .chain(old_synth.iter().map(|l| l.snapshot))
                     .chain(
                         old_pending_scene
+                            .iter()
+                            .flat_map(|p| p.layers.iter().map(|l| l.snapshot)),
+                    )
+                    .chain(
+                        old_override
                             .iter()
                             .flat_map(|p| p.layers.iter().map(|l| l.snapshot)),
                     )
@@ -872,12 +1052,12 @@ impl SessionCore {
         }
         let remove_present = remove_set
             .iter()
-            .filter(|surface| self.scene.contains_key(surface))
+            .filter(|surface| self.scene.contains_key(surface) && !self.lock_keys.contains(surface))
             .count();
-        let commit_new = commit
-            .as_ref()
-            .is_some_and(|c| !self.scene.contains_key(&c.surface));
-        let new_len = self.scene.len() - remove_present + usize::from(commit_new);
+        let commit_new = commit.as_ref().is_some_and(|c| {
+            !self.scene.contains_key(&c.surface) && !self.lock_keys.contains(&c.surface)
+        });
+        let new_len = self.regular_scene_len() - remove_present + usize::from(commit_new);
         if new_len > MAX_LAYERS {
             return Err(StateError::LayerLimit);
         }
@@ -1040,6 +1220,412 @@ impl SessionCore {
             }
         }
         Ok(effects)
+    }
+
+    fn layer_ref_matches(a: &Layer, b: &Layer) -> bool {
+        a.snapshot == b.snapshot
+            && a.width == b.width
+            && a.height == b.height
+            && a.generation == b.generation
+            && a.format == b.format
+    }
+
+    /// Lock-mode complete secure-scene replacement. Ordinary retained scene
+    /// entries remain in `scene` but hidden; only `lock_keys` are visible and
+    /// presented. A full in-flight budget in Running coalesces into one bounded
+    /// pending override scene instead of rejecting the lock transition.
+    fn apply_lock_scene(
+        &mut self,
+        commit: Option<Layer>,
+        visible: Vec<Layer>,
+        callback_pending: bool,
+    ) -> Result<Vec<Effect>, StateError> {
+        use crate::core::lock::MAX_LOCK_SCENE_LAYERS;
+        let mut effects = Vec::new();
+        if visible.len() > MAX_LOCK_SCENE_LAYERS {
+            return Err(StateError::LayerLimit);
+        }
+        if let Some(layer) = commit {
+            layer.validate()?;
+        }
+        let mut desired_keys = BTreeSet::new();
+        for layer in &visible {
+            layer.validate()?;
+            if !desired_keys.insert(layer.surface) {
+                return Err(StateError::InvalidGeometry);
+            }
+            let reference = match commit {
+                Some(commit_layer) if commit_layer.surface == layer.surface => commit_layer,
+                _ => match self.scene.get(&layer.surface) {
+                    Some(existing) if self.lock_keys.contains(&layer.surface) => *existing,
+                    _ => return Err(StateError::InvalidGeometry),
+                },
+            };
+            if !Self::layer_ref_matches(&reference, layer) {
+                return Err(StateError::InvalidGeometry);
+            }
+        }
+        if let Some(commit_layer) = commit {
+            if !desired_keys.contains(&commit_layer.surface) {
+                return Err(StateError::InvalidGeometry);
+            }
+            if self.scene.contains_key(&commit_layer.surface)
+                && !self.lock_keys.contains(&commit_layer.surface)
+            {
+                return Err(StateError::InvalidGeometry);
+            }
+        }
+        if callback_pending && self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
+            return Err(StateError::PendingCallbacksFull);
+        }
+        let old_order: Vec<SurfaceKey> = self.visible_order.clone();
+        let desired_order: Vec<SurfaceKey> = visible.iter().map(|l| l.surface).collect();
+        let mut visible_changed = old_order != desired_order;
+        if !visible_changed {
+            for layer in &visible {
+                if self.scene.get(&layer.surface) != Some(layer) {
+                    visible_changed = true;
+                    break;
+                }
+            }
+        }
+        if callback_pending {
+            visible_changed = true;
+        }
+        let restoring = self.phase == WorkerPhase::Recovering && self.restore.is_some();
+        let alloc_count = if self.phase == WorkerPhase::Running && visible_changed {
+            if self.in_flight_len() >= MAX_IN_FLIGHT {
+                usize::from(callback_pending)
+            } else {
+                1
+            }
+        } else {
+            usize::from(callback_pending && visible_changed)
+        };
+        if alloc_count > 0 && self.next_seq.checked_add(alloc_count as u64).is_none() {
+            return Err(StateError::SequenceExhausted);
+        }
+        let mut carried_callbacks = if visible_changed {
+            self.pending_override_scene
+                .take()
+                .map(|pending| pending.callbacks)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut candidate_snapshots = BTreeSet::new();
+        let old_lock_keys = self.lock_keys.clone();
+        for key in old_lock_keys.iter() {
+            if !desired_keys.contains(key) {
+                if let Some(old) = self.scene.remove(key) {
+                    candidate_snapshots.insert(old.snapshot);
+                }
+            }
+        }
+        if let Some(layer) = commit {
+            if let Some(old) = self.scene.insert(layer.surface, layer) {
+                if old.snapshot != layer.snapshot {
+                    candidate_snapshots.insert(old.snapshot);
+                }
+            }
+        }
+        for layer in &visible {
+            if let Some(old) = self.scene.insert(layer.surface, *layer) {
+                if old.snapshot != layer.snapshot {
+                    candidate_snapshots.insert(old.snapshot);
+                }
+            }
+        }
+        self.visible = desired_keys.clone();
+        self.visible_order = desired_order;
+        self.lock_keys = desired_keys;
+        self.lock_active = true;
+        if visible_changed {
+            self.scene_generation = self
+                .scene_generation
+                .checked_add(1)
+                .ok_or(StateError::SequenceExhausted)?;
+        }
+        let generation = self.scene_generation;
+        match self.phase {
+            WorkerPhase::Running => {
+                if visible_changed {
+                    if self.in_flight_len() >= MAX_IN_FLIGHT {
+                        let mut callbacks = std::mem::take(&mut carried_callbacks);
+                        if callback_pending {
+                            let seq = self.alloc_seq()?;
+                            self.uncompleted.insert(seq);
+                            effects.push(Effect::Committed { seq });
+                            callbacks.push(seq);
+                        }
+                        match self.pending_override_scene.take() {
+                            Some(mut pending) => {
+                                pending.layers = visible.clone();
+                                pending.generation = generation;
+                                pending.callbacks.extend(callbacks);
+                                self.pending_override_scene = Some(pending);
+                            }
+                            None => {
+                                self.pending_override_scene = Some(PendingScene {
+                                    layers: visible.clone(),
+                                    generation,
+                                    callbacks,
+                                });
+                            }
+                        }
+                    } else {
+                        let seq = self.alloc_seq()?;
+                        let mut callbacks = std::mem::take(&mut carried_callbacks);
+                        if callback_pending {
+                            self.uncompleted.insert(seq);
+                            effects.push(Effect::Committed { seq });
+                            callbacks.push(seq);
+                        }
+                        let snapshots: Vec<SnapshotId> = visible
+                            .iter()
+                            .map(|l| l.snapshot)
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        self.scene_in_flight.insert(
+                            seq,
+                            SceneInFlight {
+                                generation,
+                                snapshots,
+                                callbacks,
+                            },
+                        );
+                        effects.push(Effect::SendScene {
+                            seq,
+                            layers: visible.clone(),
+                        });
+                    }
+                }
+            }
+            WorkerPhase::Recovering if restoring => {
+                if visible_changed {
+                    let mut callbacks = std::mem::take(&mut carried_callbacks);
+                    if callback_pending {
+                        let seq = self.alloc_seq()?;
+                        self.uncompleted.insert(seq);
+                        effects.push(Effect::Committed { seq });
+                        callbacks.push(seq);
+                    }
+                    match self.pending_scene.take() {
+                        Some(mut pending) => {
+                            self.scene_coalesced = self.scene_coalesced.saturating_add(1);
+                            pending.layers = visible.clone();
+                            pending.generation = generation;
+                            pending.callbacks.extend(callbacks);
+                            self.pending_scene = Some(pending);
+                        }
+                        None => {
+                            self.pending_scene = Some(PendingScene {
+                                layers: visible.clone(),
+                                generation,
+                                callbacks,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {
+                if callback_pending && visible_changed {
+                    let seq = self.alloc_seq()?;
+                    self.uncompleted.insert(seq);
+                    effects.push(Effect::Committed { seq });
+                }
+            }
+        }
+        for snapshot in candidate_snapshots {
+            if !self.snapshot_referenced(snapshot) {
+                effects.push(Effect::ReleaseSnapshot(snapshot));
+            }
+        }
+        Ok(effects)
+    }
+
+    /// Unlock transition: remove every lock-scene entry from the retained scene
+    /// and present the complete normal desktop visible set again.
+    fn apply_unlock_scene(&mut self, visible: Vec<Layer>) -> Result<Vec<Effect>, StateError> {
+        let mut effects = Vec::new();
+        if visible.len() > MAX_LAYERS {
+            return Err(StateError::LayerLimit);
+        }
+        let mut desired_keys = BTreeSet::new();
+        for layer in &visible {
+            layer.validate()?;
+            if !desired_keys.insert(layer.surface) {
+                return Err(StateError::InvalidGeometry);
+            }
+            if self.lock_keys.contains(&layer.surface) {
+                return Err(StateError::InvalidGeometry);
+            }
+            let Some(existing) = self.scene.get(&layer.surface) else {
+                return Err(StateError::InvalidGeometry);
+            };
+            if !Self::layer_ref_matches(existing, layer) {
+                return Err(StateError::InvalidGeometry);
+            }
+        }
+        let old_order: Vec<SurfaceKey> = self.visible_order.clone();
+        let desired_order: Vec<SurfaceKey> = visible.iter().map(|l| l.surface).collect();
+        let mut visible_changed = old_order != desired_order;
+        if !visible_changed {
+            for layer in &visible {
+                if self.scene.get(&layer.surface) != Some(layer) {
+                    visible_changed = true;
+                    break;
+                }
+            }
+        }
+        let restoring = self.phase == WorkerPhase::Recovering && self.restore.is_some();
+        let alloc_count = if self.phase == WorkerPhase::Running && visible_changed {
+            usize::from(self.in_flight_len() < MAX_IN_FLIGHT)
+        } else {
+            0
+        };
+        if alloc_count > 0 && self.next_seq.checked_add(alloc_count as u64).is_none() {
+            return Err(StateError::SequenceExhausted);
+        }
+        let mut carried_callbacks = if visible_changed {
+            self.pending_override_scene
+                .take()
+                .map(|pending| pending.callbacks)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut candidate_snapshots = BTreeSet::new();
+        let old_lock_keys = std::mem::take(&mut self.lock_keys);
+        for key in old_lock_keys {
+            if let Some(old) = self.scene.remove(&key) {
+                candidate_snapshots.insert(old.snapshot);
+            }
+        }
+        for layer in &visible {
+            if let Some(old) = self.scene.insert(layer.surface, *layer) {
+                if old.snapshot != layer.snapshot {
+                    candidate_snapshots.insert(old.snapshot);
+                }
+            }
+        }
+        self.visible = desired_keys;
+        self.visible_order = desired_order;
+        self.lock_active = false;
+        if visible_changed {
+            self.scene_generation = self
+                .scene_generation
+                .checked_add(1)
+                .ok_or(StateError::SequenceExhausted)?;
+        }
+        let generation = self.scene_generation;
+        match self.phase {
+            WorkerPhase::Running => {
+                if visible_changed {
+                    if self.in_flight_len() >= MAX_IN_FLIGHT {
+                        match self.pending_override_scene.take() {
+                            Some(mut pending) => {
+                                pending.layers = visible.clone();
+                                pending.generation = generation;
+                                pending
+                                    .callbacks
+                                    .extend(std::mem::take(&mut carried_callbacks));
+                                self.pending_override_scene = Some(pending);
+                            }
+                            None => {
+                                self.pending_override_scene = Some(PendingScene {
+                                    layers: visible.clone(),
+                                    generation,
+                                    callbacks: std::mem::take(&mut carried_callbacks),
+                                });
+                            }
+                        }
+                    } else {
+                        let seq = self.alloc_seq()?;
+                        let snapshots: Vec<SnapshotId> = visible
+                            .iter()
+                            .map(|l| l.snapshot)
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        self.scene_in_flight.insert(
+                            seq,
+                            SceneInFlight {
+                                generation,
+                                snapshots,
+                                callbacks: std::mem::take(&mut carried_callbacks),
+                            },
+                        );
+                        effects.push(Effect::SendScene {
+                            seq,
+                            layers: visible.clone(),
+                        });
+                    }
+                }
+            }
+            WorkerPhase::Recovering if restoring && visible_changed => {
+                match self.pending_scene.take() {
+                    Some(mut pending) => {
+                        self.scene_coalesced = self.scene_coalesced.saturating_add(1);
+                        pending.layers = visible.clone();
+                        pending.generation = generation;
+                        pending
+                            .callbacks
+                            .extend(std::mem::take(&mut carried_callbacks));
+                        self.pending_scene = Some(pending);
+                    }
+                    None => {
+                        self.pending_scene = Some(PendingScene {
+                            layers: visible.clone(),
+                            generation,
+                            callbacks: std::mem::take(&mut carried_callbacks),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        for snapshot in candidate_snapshots {
+            if !self.snapshot_referenced(snapshot) {
+                effects.push(Effect::ReleaseSnapshot(snapshot));
+            }
+        }
+        Ok(effects)
+    }
+
+    /// Flush the one coalesced lock/unlock override scene once the in-flight
+    /// budget frees. Keeps worker messages bounded while converging to the
+    /// latest authority-visible scene.
+    fn flush_pending_override(&mut self, effects: &mut Vec<Effect>) -> Result<(), StateError> {
+        if self.phase != WorkerPhase::Running || self.in_flight_len() >= MAX_IN_FLIGHT {
+            return Ok(());
+        }
+        let Some(pending) = self.pending_override_scene.take() else {
+            return Ok(());
+        };
+        let seq = self.alloc_seq()?;
+        let snapshots: Vec<SnapshotId> = pending
+            .layers
+            .iter()
+            .map(|l| l.snapshot)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.scene_in_flight.insert(
+            seq,
+            SceneInFlight {
+                generation: pending.generation,
+                snapshots,
+                callbacks: pending.callbacks,
+            },
+        );
+        effects.push(Effect::SendScene {
+            seq,
+            layers: pending.layers,
+        });
+        Ok(())
     }
 }
 

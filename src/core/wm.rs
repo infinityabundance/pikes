@@ -499,6 +499,31 @@ impl Wm {
         self.consumed_keys.remove(&keycode)
     }
 
+    /// Drop all consumed-key markers (called when session lock activates so
+    /// held physical keys are reported accurately to lock surfaces).
+    pub fn clear_consumed(&mut self) {
+        self.consumed_keys.clear();
+    }
+
+    /// Restore focus to a still-tracked window on its workspace when the
+    /// workspace is current (used after lock unlock restoration).
+    pub fn focus_surface(&mut self, surface: SurfaceKey) -> bool {
+        let Some(workspace) = self.windows.get(&surface).copied() else {
+            return false;
+        };
+        if workspace != self.current {
+            return false;
+        }
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        if !ws.order.contains(&surface) {
+            return false;
+        }
+        ws.focused = Some(surface);
+        true
+    }
+
     /// Copy the live transient consumed-key set from `other`.
     ///
     /// Layout/workspace/focus state may be transacted through a coalesced

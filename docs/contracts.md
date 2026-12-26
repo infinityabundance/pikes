@@ -1,19 +1,22 @@
-# Pikes contracts (M0 executed subset + M1 synthetic headless seat/input + M1.1 real terminal app court + M1.2 minimal WM)
+# Pikes contracts (M0 executed subset + M1 synthetic headless seat/input + M1.1 real terminal app court + M1.2 minimal WM + M1.3 layer panel + M1.4 fail-closed session lock)
 
 These are the contracts the current checkout implements and tests. Anything
 not listed here is `NOT IMPLEMENTED` (see `docs/compatibility.md`). Statuses
-refer to the bounded Docker lab only; no hardware/GPU, physical input, lock or
-shell claim is made. M1 adds only the synthetic headless `wl_seat`/keyboard/
-pointer contract in §17 (authority-owned focus/serials, control-socket test
-injection; no physical devices). M1.1 adds only the real unmodified terminal
-application court in §20 plus the minimal protocol additions in §2/§17 (one
-unmodified `foot` terminal; no broad application compatibility claim). M1.2
-adds only the opt-in `--wm` authority-owned minimal tiling/focus/workspace
-mode and its real-`foot` + deterministic-client court in §21 (the default
-session mode remains the M0/M1 unmanaged stacked-toplevel contract; no broad
-Hyprland/Quickshell compatibility claim). M2 Step 0 adds only the
-compile-only probe contract in §12; no runtime accelerated behavior is
-implemented.
+refer to the bounded Docker lab only; no hardware/GPU, physical input, seat
+manager/VT integration or shell claim is made. M1 adds only the synthetic
+headless `wl_seat`/keyboard/pointer contract in §17 (authority-owned focus/
+serials, control-socket test injection; no physical devices). M1.1 adds only
+the real unmodified terminal application court in §20 plus the minimal
+protocol additions in §2/§17 (one unmodified `foot` terminal; no broad
+application compatibility claim). M1.2 adds only the opt-in `--wm`
+authority-owned minimal tiling/focus/workspace mode and its real-`foot` +
+deterministic-client court in §21 (the default session mode remains the
+M0/M1 unmanaged stacked-toplevel contract; no broad Hyprland/Quickshell
+compatibility claim). M1.3 adds the bounded layer-shell panel/theme subset in
+§23; M1.4 adds only the bounded fail-closed `ext-session-lock-v1` subset in
+§25 (no authentication/PAM UI, no physical input, no guest-local seat/
+virtual-device input yet). M2 Step 0 adds only the compile-only probe
+contract in §12; no runtime accelerated behavior is implemented.
 
 ## 1. Process and ownership model
 
@@ -150,7 +153,7 @@ implemented.
   `wl_touch` semantics), no popups, no subsurfaces (beyond Smithay's
   `wl_subcompositor` global existing; synchronized subsurface semantics are not
   implemented/tested), no damage semantics beyond consuming the attribute, no
-  presentation-time, no session-lock, no DMA-BUF. The `wl_subcompositor` global
+  presentation-time, no session-lock beyond the §25 subset, no DMA-BUF. The `wl_subcompositor` global
   currently comes from `CompositorState::new`; presence is enough for a real
   terminal to create its unused overlay subsurface, but synchronized subsurface
   composition/positioning is outside the tested contract. `wl_data_device_manager`
@@ -262,8 +265,9 @@ implemented.
 ## 4. Recovery state machine and evidence
 
 Phases (single authoritative field in the core): `Starting`, `Running`,
-`Recovering`, `Degraded`. Lock state does not exist at M0 (so no lock
-invariant is claimed yet).
+`Recovering`, `Degraded`. Lock state is authority-owned and orthogonal to
+worker epoch/phase; the M1.4 fail-closed lock state machine and recovery
+invariants are specified in §25 (not present at M0).
 
 - **Failure detection:** worker socket `POLLHUP/ERR`/EOF while running or
   outstanding; process exit observed by the authority's event loop/child wait
@@ -325,11 +329,13 @@ invariant is claimed yet).
   exposes `workers_spawned` (successful child spawns only), `spawn_refusals`,
   `output_failures`, `restoring`, `restore_watermark`,
   `pending_restore_commits` and `pending_removes`.
-- **No lock or physical-input claims:** M1 adds only authority-owned
+- **Lock and physical-input limits:** M1 adds only authority-owned
   synthetic headless seat focus/serial state (§17), which survives worker
-  replacement; there is still no lock state, grab, physical input device,
-  hotplug, or login/session integration. Those remain mandatory before any
-  production/login claim.
+  replacement. M1.4 adds the authority-owned fail-closed `ext-session-lock-v1`
+  subset (§25), which also survives worker replacement; there is still no
+  physical input device, hotplug, grab, seat manager/logind/libseat/VT
+  switching, authentication/PAM UI, or login/session integration. Those
+  remain mandatory before any production/login claim.
 
 ## 5. Authority ↔ worker IPC contract (`src/ipc.rs`)
 
@@ -767,10 +773,11 @@ advertised as a supported session or recovery mode.
 
 | Suite | Proves | Does not prove |
 |---|---|---|
-| `src` unit tests (69) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect`; 4 pure M1 input tests (`keyboard_focus_follows_mapping_order_and_falls_back`, `pointer_hit_test_is_topmost_bounded_and_geometry_aware`, `keys_buttons_modifiers_are_bounded_and_require_focus`, `serials_are_nonzero_and_increasing`) | Coverage-guided fuzzing, real protocol connections |
+| `src` unit tests (78) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect`; 4 pure M1 input tests (`keyboard_focus_follows_mapping_order_and_falls_back`, `pointer_hit_test_is_topmost_bounded_and_geometry_aware`, `keys_buttons_modifiers_are_bounded_and_require_focus`, `serials_are_nonzero_and_increasing`) | Coverage-guided fuzzing, real protocol connections |
 | `tests/app_protocol.rs` (10) | Minimal data-device manager v3/compositor/seat minimums; self-contained expanded basic-US keymap validated by `xkbcli compile-keymap`; non-toplevel/roleless commit guard (buffer release/callback completion, no scene layer, null buffer preserves identity); raw non-auto-acking xdg-shell configure/ack matrix: unacked initial buffer commit (`unconfigured_buffer` code 3), ack-then-commit, never-sent/zero/duplicate/stale acks (`invalid_serial` code 4), multiple-configures older/latest ack consumption, destroy-before-ack cleanup; **D45 unmap/remap**: null-buffer unmap keeps `wl_surface`/`xdg_surface`/`xdg_toplevel` alive and releases the snapshot, bufferless remap initial commit gets a fresh higher configure serial, remap buffer commit before that ack raises `unconfigured_buffer`, consumed-ack watermark survives unmap (`invalid_serial`), and destroy-after-remap plus a fresh surface on the same connection succeed | Foot/real-app unmap scenario, popups/subsurfaces, broad protocol conformance |
 | `tests/wm.rs` (12) | Opt-in minimal tiling/focus/workspaces/configures/exact solid oracles/pointer hit-testing/recovery plus D42 saturation/restoration/disconnect/hidden-animation and consumed-key fixes; **D45**: unmap/remap same objects (identity/connection preserved, bufferless initial configure/ack required, re-tile/focus fallback/leave/enter/configures exact, callbacks/releases legal); hidden-workspace unmap (no scene generation/output change, snapshot released) then remap after switch and worker replacement; unmap/remap under 64 in-flight saturation (deferred atomic unmap, remap handshake, rejected remap buffer commit, convergence to intended==presented==input-routing, no stale layers/zombie focus); single-window update reuses unchanged layer and damages only the 160×240 tile (`worker_reused_layers=1`, `worker_last_composed_pixels=38400`, full-recompose counter unchanged), reorder/swap takes full recompose (`76800`) for both copy and arena | Broad WM/Hyprland semantics, overlapping tiled windows, physical/GPU presentation |
-| `tests/input.rs` (7) | Executable M1 synthetic seat/input court with a real `wl_seat` v5 client: seat capabilities (pointer+keyboard, no touch), synthetic seat name, `XKB_V1` keymap memfd contents/NUL/size, `repeat_info`, keyboard enter+modifiers on mapped xdg_toplevel, synthetic key press/release/modifiers with nonzero increasing serials, duplicate/invalid injection handling, pointer enter/motion/button/axis/frame and leave-outside, focus move with leave-before-enter on a second client and fallback on toplevel destruction, client disconnect cleanup of focus and seat objects; focus/seat state and synthetic input survive a held `before_ready_pause` worker replacement with restored frame A over the same connection and frame B afterwards; synthetic injection stays bounded and reaches the original client while a `recv_pause` worker is stalled and across SIGKILL/recovery | Physical input devices, evdev/libinput, hotplug, touch, full XKB layout database, key repeat timing, cursor rendering, lock state, nested/physical presentation |
+| `tests/session_lock.rs` (9) | M1.4 default-suite fail-closed ext-session-lock protocol/state court (no real apps): lock flow/configure/ack/commit/update, secure-blank-while-engaging, `locked` only after committed per-output surface + worker ack, exact lock pixels, hidden ordinary commit callbacks/releases and exact unlock restore; 7-case protocol error matrix (commit-before-ack, null buffer, dimensions mismatch, invalid serial, duplicate output, role, already-constructed) all fail closed with no `locked`; second-lock `finished`; `invalid_unlock`/`invalid_destroy`; lock-surface destroy-to-blank fallback still unlocks; input isolation (ordinary leave/no events, lock-only keys/modifiers/pointer/button/axis, WM shortcut not consumed, D34 held release and clean unlock enter, focus/pointer restore); WM+layer/panel precedence with retained tiled/layer scene and focus; worker fence with paused old epoch, stale completion rejection and exact restore; client loss after/before locked (permanent fail-closed, retained lock or blank, second lock rejected, worker recovery, no reconnect, FD/RSS bounds) | Physical input/seat manager, auth/PAM UI, multi-output, GPU/physical presentation |
+| `tests/input.rs` (7) | Executable M1 synthetic seat/input court with a real `wl_seat` v5 client: seat capabilities (pointer+keyboard, no touch), synthetic seat name, `XKB_V1` keymap memfd contents/NUL/size, `repeat_info`, keyboard enter+modifiers on mapped xdg_toplevel, synthetic key press/release/modifiers with nonzero increasing serials, duplicate/invalid injection handling, pointer enter/motion/button/axis/frame and leave-outside, focus move with leave-before-enter on a second client and fallback on toplevel destruction, client disconnect cleanup of focus and seat objects; focus/seat state and synthetic input survive a held `before_ready_pause` worker replacement with restored frame A over the same connection and frame B afterwards; synthetic injection stays bounded and reaches the original client while a `recv_pause` worker is stalled and across SIGKILL/recovery | Physical input devices, evdev/libinput, hotplug, touch, full XKB layout database, key repeat timing, cursor rendering, nested/physical presentation, and lock-state behavior (covered by `tests/session_lock.rs`/§25) |
 | `tests/journal.rs` (4) | Bounded redacted journal: closed record schema and snapshot shape, ring bounds/overwrite/dropped accounting across repeated recoveries, FD/RSS stability, redaction of client title/app-id, distinctive synthetic keycodes/buttons/pointer coordinates and SHM pixels (strict ASCII numeric schema; no strings), sequence/generation ordering, recovery/duplicate/stale/fault/output/budget event kinds and fields, nonblocking `ctl.sock` behavior with partial/stalled readers and oversized/hostile lines, bounded snapshot/response size | Diagnostic process/diagnostic IPC, model proposals/action enum validation, disk sink, physical/production claims, GPU/DRM behavior |
 | `tests/authority_boundary.rs` (8, always-on) | `authority_modules_reference_no_renderer_or_drm_types` scans `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs` and `src/ctl.rs` for forbidden renderer/DRM/EGL/GBM/seat tokens; gating tests verify the exact non-default cfg gate and `src/backend` location for `accelerated_probe`, `accelerated_gl`, `drm_probe`, `drm_court`/`drm_court_worker`, `drm_smithay_seam` and `egl_probe`, plus that no other `src` file references the gated module (the seam module is excluded from the `drm_probe`/`drm_court` reference loops because it imports their guest helpers) | Full type-system isolation (token scan is a heuristic; the non-default feature gate is the compile boundary) |
 | `tests/integration.rs` (22) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap); occluded update preserves output and completion then removal reveals (copy and arena); worker recovery full-recomposes occluded scene then incremental damage (copy and arena); persistent arena snapshot reader epochs stay bounded across 24 recoveries (`reader_epoch_entries <= 2`); one-shot completion fault (`before_completion_duplicate`) does not repeat on later frames | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
@@ -778,7 +785,7 @@ advertised as a supported session or recovery mode.
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds, `arena_retiring_slots=0`, and bounded `reader_epoch_entries <= 2` after verified recovery | All interleavings, physical presentation, GPU fences |
 | `tests/faults_extended.rs` (1 ignored extended target; **two separate 100,000-recovery suites**: headless default and WM-enabled `--suite wm`) | Deterministic contiguous shard partition, long-lived sessions. Headless suite: seven courts (static/continuous/multi/retired-arena/backpressure/output/mixed) as before (`667438e`, `d56f290`, `cfac67b`). WM suite: seven M1.2/D42 courts (`wm_static_tiled` 20k, `wm_continuous_switch` 20k, `wm_multi_tiled` 20k, `wm_retired_arena_hidden` 10k, `wm_transaction_backpressure` 10k, `wm_output_fault_switch` 10k, `wm_mixed_adversarial` 10k) with exact solid tiled-scene oracles, intended==presented==input-routing/layout/configures, hidden-commit isolation, atomic coalesced pending transactions, retired-worker quarantine/reuse, output-fault refusal/retry, configure/ack invalid cases, stale/duplicate rejection and FD/RSS bounds; WM coverage counters in receipt/print. Full WM run PASS 100,000/100,000 across shards 0–3 of 4 (D44) | All interleavings, GPU/DRM/accelerated path, physical presentation, production-SLO latency, broad app compatibility |
 | `tests/bench.rs` (14) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); **new D47 multi-window WM/transaction court `workload9`–`workload14`** (§24) with paired monolithic-control/split-arena/split-copy runs, independent solid-scene output oracles, exact output/snapshot/worker-stat/hidden/WM-counter parity assertions; high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, coalesced/deferred backpressure timing, end-to-end latency from isolated primitives |
-| **Total `./lab/run test`** | **167 tests** = 76 unit + 10 `app_protocol` + 8 authority_boundary + 14 bench + 1 faults + 8 hostile + 7 input + 22 integration + 4 journal + 5 `layer_shell` + 12 wm; ignored: 2 `app_terminal`, 1 `faults_extended`, 2 `layer_court`, 2 `wm_court` (7 ignored total; foot/panel courts and extended court are invoked separately). With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
+| **Total `./lab/run test`** | **178 tests** = 78 unit (incl. 2 `core::lock`) + 10 `app_protocol` + 8 authority_boundary + 14 bench + 1 faults + 8 hostile + 7 input + 22 integration + 4 journal + 5 `layer_shell` + 9 `session_lock` + 12 wm; ignored: 2 `app_terminal`, 1 `faults_extended`, 2 `layer_court`, 3 `lock_court`, 2 `wm_court` (10 ignored total; foot/panel/lock courts and extended court are invoked separately). With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
 
@@ -1615,9 +1622,12 @@ full 100k campaign).
   clients in the same loop iteration (`drain_disconnects`).
 - **Explicit non-claims:** no physical input devices/hotplug, no evdev/libinput/
   logind/seatd, no touch, no full XKB layout database/key repeat timers, no
-  grabs/window-manager focus policy, no cursor image rendering, no lock state,
-  no nested/physical presentation. Only `tests/input.rs` plus the core input
-  unit tests establish this contract.
+  grabs/window-manager focus policy, no cursor image rendering, no nested/
+  physical presentation. While M1.4 lock mode is active, the same pure input
+  routing is restricted to lock surfaces and ordinary focus is cleared (§25);
+  lock protocol/state is not part of the §17 seat contract. Only
+  `tests/input.rs`, `tests/session_lock.rs` input coverage plus the core input
+  unit tests establish these contracts.
 
 ## 18. Bounded structured diagnostic journal contract
 
@@ -2123,10 +2133,10 @@ full 100k campaign).
   pointer input through the existing private `ctl.sock` hooks; the only real
   app is unmodified `foot 1.29.0-2` plus deterministic SHM test clients. There
   is **no floating layout, no gaps setting, no user keybinding config, no
-  full WM/compositor config protocol, no layer-shell/panel, no lock/seat/login
-  integration, no physical GPU/input, no popups/subsurfaces/CSD, and no broad
-  Hyprland/Quickshell compatibility claim**. This is a minimal lab WM, not a
-  production window manager.
+  full WM/compositor config protocol, no layer-shell/panel, no seat/login
+  integration (and no session lock beyond §25), no physical GPU/input, no
+  popups/subsurfaces/CSD, and no broad Hyprland/Quickshell compatibility
+  claim**. This is a minimal lab WM, not a production window manager.
 - **Pure WM state (`src/core/wm.rs`, `#![deny(unsafe_code)]`, renderer-free):**
   - `WORKSPACE_COUNT = 3` (`workspace` status is 1-based), total tracked
     windows bounded by `MAX_LAYERS = 16` across all workspaces. Each workspace
@@ -2490,7 +2500,8 @@ full 100k campaign).
   background; there is no general TOML parser, shell evaluation, theme
   database, shell IPC, GTK shell or Quickshell/Hyprland compatibility claim.
   All tests are headless software SHM with synthetic `ctl.sock` input; no
-  physical GPU/seat/logind/lock or multi-output/hotplug is claimed.
+  physical GPU/seat/logind or multi-output/hotplug is claimed (the bounded
+  session-lock subset is §25).
 - **Advertised protocol version and global:** the authority advertises
   `zwlr_layer_shell_v1` version **4** (not 5), which covers the four layers,
   `set_layer` (since 2), `destroy` (since 3) and `keyboard_interactivity`
@@ -2741,3 +2752,217 @@ full 100k campaign).
   `lab/artifacts/bench-*`; the D47 evidence record cites five fresh paired
   samples. No production optimization is claimed; split CPU overhead remains
   an observed software-headless property.
+
+## 25. M1.4 fail-closed secure session locking (`ext-session-lock-v1`, `./lab/run lock-court`)
+
+- **Scope and non-claims:** Pikes implements a deliberately small,
+  authority-owned `ext-session-lock-v1` **version 1** subset on the fixed
+  headless software output. The pinned `wayland-protocols 0.32.8` staging
+  protocol XML/API is used (the `staging` cargo feature was already cached in
+  `Cargo.lock`; no new crates or network). This is **session-lock state and
+  secure scene/input isolation only**: there is **no authentication/PAM UI,
+  password or credential handling**, no physical input (evdev/libinput/udev),
+  no seatd/logind/libseat/VT switching, **no guest-local seat management or
+  virtual-device input yet** (explicitly remaining M1.4 work), no GPU/DRM/
+  physical scanout, no multi-output/hotplug, no lock-client takeover/recovery
+  path and no Omarchy lock-plugin/Quickshell compatibility claim. Only the
+  bounded headless lab software SHM worker is used.
+- **Advertised protocol/globals and bounds:** the authority creates only
+  `ext_session_lock_manager_v1` v1 (`lock`, `destroy`). Clients bind
+  `ext_session_lock_v1` v1 (`get_lock_surface`, `unlock_and_destroy`,
+  `destroy`) and `ext_session_lock_surface_v1` v1 (`ack_configure`,
+  `destroy`); no higher versions exist. Per-lock resources are bounded:
+  `LOCK_OUTPUT_COUNT=1` (output slot 0), `MAX_LOCK_SURFACES=4`,
+  `MAX_LOCK_SCENE_LAYERS=5` (secure blank + up to four lock layers). Pure
+  state (`src/core/lock.rs`, `#![deny(unsafe_code)]`) owns the configure/ack/
+  commit handshake and constants; protocol objects/configuration live only in
+  the authority (`src/session/wayland.rs`, `src/session/mod.rs`).
+  A lock surface receives an immediate `configure(serial, 320, 240)` with a
+  nonzero serial; `ack_configure` accepts only nonzero serials not newer than
+  the latest sent and strictly greater than the consumed watermark
+  (`invalid_serial` otherwise). A commit before the first ack is
+  `commit_before_first_ack`; a null/absent buffer at any time is `null_buffer`;
+  a buffer not exactly matching the acked width/height is
+  `dimensions_mismatch`; a wl_surface already having a role is `role`; a second
+  lock surface for the same output is `duplicate_output`; a wl_surface with a
+  buffer attached/committed before `get_lock_surface` is
+  `already_constructed`. Protocol errors are posted on the appropriate lock or
+  lock-surface object and terminate the offending connection while leaving the
+  session fail-closed (never auto-unlocked).
+- **Authority-owned lock state machine (survives worker replacement):**
+  `SessionLockPhase` is `Unlocked -> Engaging -> Locked -> Unlocked` with a
+  terminal fail-closed `Lost` phase. All lock state (`lock_phase`, owning
+  connection/object, lock surfaces, per-output committed evidence, lock content
+  order, retained secret blank layer, pre-lock WM focus) is authority state and
+  is never held by the worker.
+  - **Unlocked:** no lock; second-lock requests are accepted (first lock grant
+    moves to `Engaging`).
+  - **Engaging:** granted lock request. **Immediately** on grant the authority
+    suppresses ordinary input routing (keyboard/pointer leave), cancels any
+    deferred WM target, creates/caches an opaque authority-owned solid secure
+    blank snapshot (`SECURE_BLANK_COLOR = [0x00,0x00,0x00,0xFF]`, 320×240) and
+    presents a lock-only scene (secure blank at the bottom, committed lock
+    surfaces above). If the current worker has any restoration in progress,
+    coalesced/pending scene, in-flight presentation or queued outbound message,
+    the authority **fences** it (`Event::WorkerFence`: kill current worker,
+    clear queues/in-flight, advance epoch, spawn a replacement) before sending
+    any locked scene, so queued unlocked content cannot publish after the lock
+    request. `locked` is sent only when: (a) the current worker epoch is
+    `Running`; (b) the current worker has acknowledged/presented a lock scene
+    at least at `lock_required_generation`
+    (`scene_acked_generation >= lock_required_generation`); and (c) every
+    relevant output slot 0..`LOCK_OUTPUT_COUNT` has a live lock surface whose
+    matching buffer was committed (`lock_outputs_secure == 1`). Thus a
+    `locked` event always follows a presented secure frame for every output;
+    before that the output shows only the opaque secure blank or committed
+    lock content, never ordinary scene pixels. A `get_lock_surface` for the
+    already-used output/lock object after loss is rejected; a second
+    `ext_session_lock_manager.lock` while Engaging/Locked/Lost immediately
+    receives `finished` once, leaves the original lock untouched, and
+    increments `lock_rejected_requests` (status `lock_rejected_requests`).
+  - **Locked:** only lock surfaces may be visible; ordinary WM/layer/panel
+    content stays retained in `core.scene` but is hidden from the visible set,
+    worker scenes and `Hello`. Lock-surface commits update the lock frame and
+    present through the current worker epoch (callbacks complete after worker
+    acknowledgement); `locked` is sent exactly once per lock object. Layout,
+    workspace, focus, layer/panel stacking and exclusive zones/usable area
+    remain retained for unlock. A second `lock` request on the same or another
+    connection receives `finished` and cannot steal/replace the lock.
+  - **Unlocked (valid unlock):** only the owning `ext_session_lock_v1`
+    object/connection's `unlock_and_destroy` while `Locked` is valid. It
+    atomically applies `UnlockScene` (removes every lock key from the retained
+    scene, including the secure blank, and presents the complete ordered
+    ordinary scene — WM tiled windows + background/bottom/top/overlay layers —
+    again), clears lock objects/evidence/secure blank, restores prior WM/
+    toplevel focus and emits focus/pointer enter with a clean held-key array,
+    and increments `lock_unlocks`. `unlock_and_destroy` while `Engaging` or
+    without an active lock is a protocol error (`invalid_unlock`, connection
+    terminated) and fails closed; `destroy` after `locked` is
+    `invalid_destroy` and fails closed with retained lock content.
+  - **Lost (fail-closed permanent lock):** lock client disconnect/crash,
+    protocol-error termination, or `destroy` before/after locked without a
+    valid `unlock_and_destroy` moves the session to `Lost`. It **never
+    unlocks** and **never restores ordinary content**: last committed lock
+    surface content is retained (`lock_retain_on_loss=1` where present) or the
+    opaque secure blank remains if no lock surface was committed; ordinary
+    input has no focus (`keyboard_focus=-`, `pointer_focus=-`); ordinary
+    clients stay connected/protocol-valid with hidden retained commits;
+    second lock requests receive `finished`; worker recovery restores the
+    retained lock scene. **Takeover/session-termination policy:** no
+    alternative unlock or lock-client takeover is implemented; only the
+    owning lock object's valid `unlock_and_destroy` unlocks, so a lost lock is
+    permanent until the session authority itself is terminated/restarted
+    (fail-closed; restart is external session-management policy, not a lock
+    protocol path). `destroy` before `locked` is accepted as a valid cancel
+    request but leaves the session fail-closed (returns to `Lost` with blank or
+    retained content as applicable). Destroying the active lock surface while
+    `Locked` (lock object still owned) falls back to the opaque secure blank
+    per protocol while the session remains `Locked` and the owner may still
+    call `unlock_and_destroy`.
+  - **Incomplete lock / no evidence:** while a lock is granted but no lock
+    surface has committed for every output, the authority keeps the lock in
+    `Engaging`, shows only the opaque secure blank (or nothing but the worker
+    background if the bounded snapshot budget refuses the blank allocation —
+    ordinary pixels are never shown), suppresses ordinary input, rejects
+    second locks with `finished`, and never sends `locked`. If the lock
+    client/object is lost in this state, the session enters `Lost` with the
+    secure blank (or retained content) and stays permanently fail-closed.
+- **Input isolation:** while `InputState.lock_active()` is true (any phase
+  other than `Unlocked`), effective keyboard focus is the first live lock
+  surface (or none in `Lost`), pointer hit-testing considers only lock
+  surfaces, and ordinary toplevel/layer focus is cleared with leave events on
+  activation. Synthetic `ctl.sock` key/modifier/pointer-move/button/axis input
+  and any other authority input path route **only** to the lock surface; WM
+  shortcuts are not consumed while locked; ordinary clients receive no
+  key/modifier/motion/button/axis events and no new focus. Physical held state
+  (D34) remains authority-owned: a held key's release while locked is routed
+  to the lock surface (or `no-focus` if lost) and is removed from `keys_down`,
+  so unlock's keyboard enter carries a clean key array and no phantom held state
+  leaks to the restored ordinary client. Unlock restores the prior toplevel/
+  WM focus (and layer focus rules if no toplevel was focused) and pointer
+  focus; layer/panel and widget state are unchanged.
+- **Layer/panel precedence and hidden ordinary state:** the lock scene is
+  authored as secure blank (bottom) + committed lock surface layers (per-output
+  order) and presented by the worker as the complete visible scene, above all
+  ordinary WM, background/bottom/top/overlay layers and panels; no ordinary
+  pixels can appear above or between lock layers. Ordinary window/layer commits
+  while locked are accepted into retained state with callbacks completed
+  immediately (`complete_callbacks_now`) and snapshots bounded; they do not
+  bump the scene generation, generate presenter work, or wake the worker
+  (`hidden_commits`), and are presented exactly once on valid unlock if still
+  current. WM/layer layout, workspace, exclusive zones and focus are retained.
+- **Stale worker/epoch and recovery rules:** lock state is in the authority,
+  so any worker SIGKILL (during acquisition, steady locked, client loss, or an
+  authorized unlock transition) causes a replacement epoch whose `Hello` is
+  built from the authority's current visible order: the secure blank/lock
+  content while locked or lost, or the retained ordinary scene after a valid
+  unlock. Old worker epochs write only their own epoch output file, which is
+  never linked as the current output; the authority rejects stale-epoch and
+  unknown/duplicate completions (`stale_rejected`, `duplicates_ignored`) and
+  keeps the locked scene unchanged. A lock request fences any non-clean worker
+  so queued ordinary frames cannot publish. Under in-flight saturation
+  (`MAX_IN_FLIGHT=64`), a lock/unlock scene that cannot be sent immediately in
+  `Running` is coalesced into one bounded `pending_override_scene` and flushed
+  when budget frees (worker messages remain bounded); saturation tests prove
+  no saturated ordinary frame publishes while locking and the latest retained
+  ordinary frame converges after unlock. No replacement client connections are
+  created on recovery; accepted connection ids and active client connections
+  are preserved.
+- **Executable court (`tests/lock_court.rs`, `./lab/run lock-court`):**
+  ignored in the default suite; builds with non-default feature
+  `lock-fixture` (optional already-pinned `wayland-client`, no new crate);
+  timeout `PIKES_LOCK_COURT_TIMEOUT=480`; offline, bounded, private runtime/
+  home; artifacts `lab/artifacts/lock-court-*` with inner summaries
+  `lock-court-real-panel-terminal.txt`, `lock-court-process-client-loss.txt`,
+  `lock-court-worker-recovery-matrix.txt` plus console/cgroup metrics.
+  Scenarios: (1) real unmodified `foot` terminal + real unmodified `waybar`
+  Omarchy theme panel behind a deterministic SHM lock client with `wl_seat`:
+  exact lock-frame pixels (320×240 solid lock color, zero panel/terminal pixels),
+  PTY proof file remains unchanged while locked, lock client receives typed
+  keys/pointer/button/axis proof, focus is on the lock surface (ordinary focus
+  cleared), worker SIGKILL while locked restores exact lock pixels on a new
+  epoch with same connections/PIDs/focus, valid unlock restores panel+tiled
+  terminal pixels byte-exactly (FNV hash equal) and the same PTY connection
+  accepts post-unlock input (`ab` → `ab,gh`), panel/foot PIDs/connections
+  unchanged, FD/RSS bounded (`fd_max <= baseline+16`, RSS delta `<=32 MiB`),
+  clean teardown PIDs gone. (2) real `pikes lock-client` fixture process
+  (feature `lock-fixture`) requests/acks/commits/locks, receives input proof
+  from `ctl.sock` synthetic input, is `SIGKILL`ed: authority enters `Lost`,
+  retains exact lock pixels, second lock gets `finished`, ordinary input is
+  `no-focus`/no events, worker `SIGKILL` during `Lost` replaces the worker
+  and restores the retained lock scene with no replacement connections, and a
+  concurrent output monitor observes only the locked frame (forbidden
+  unlocked-frame samples `0`). (3) deterministic matrix: paused unlocked
+  epoch fenced by lock acquisition (forbidden ordinary frame never
+  published), stale-epoch and duplicate-epoch completion injection while
+  locked (`stale_rejected/duplicates_ignored >=1`, callbacks once, lock pixels
+  intact), worker `SIGKILL` during an authorized unlock transition (paused
+  after import then killed → replacement restores exact retained ordinary
+  frame, no partial/lock leak), and `recv_pause` saturation (80 attempts →
+  64 accepted in-flight/16 rejected, lock request fences paused epoch, no
+  saturated ordinary frame published, unlock converges to latest retained
+  ordinary frame). All monitors assert forbidden-frame count 0 and court runs
+  are bounded in one container with clean teardown.
+- **Default-suite coverage (no real apps):** `tests/session_lock.rs` (9
+  tests) covers normative lock flow/configure/ack/commit/config serial errors
+  and the full lock/lock-surface error matrix (commit before first ack, null
+  buffer, dimension mismatch, invalid serial, duplicate output, surface role,
+  already constructed) failing closed to the secure blank with no `locked`
+  event; second-lock `finished` rejection; `invalid_unlock`/
+  `invalid_destroy`; lock-surface update and destroy-to-blank fallback;
+  input isolation (ordinary leave/no events, lock-only key/modifier/pointer/
+  button/axis events, WM shortcut not consumed, D34 held release, unlock focus
+  and clean enter); WM+layer/panel precedence and retained tiled/layer scene
+  restoration; lock client disconnect/acquisition loss policy and worker
+  recovery of lost lock; worker fence, stale completion rejection and exact
+  unlock restore. Pure unit tests in `src/core/lock.rs` (2) cover the bounded
+  constants/secure blank key/handshake state machine. Existing app-court,
+  wm-court, layer-court, faults, boundary, and default suites remain green.
+
+**Honest remaining M1.4 gaps:** no authentication/PAM input UI or password
+verification (lock client is a test fixture only); no physical keyboard/pointer/
+seat device ownership; no seatd/logind/libseat/VT switching or login session;
+no guest-local seat management or virtual-device input (remaining M1.4 work);
+no lock-client restart/takeover or session-termination command beyond external
+authority process termination; no multi-output lock evidence (one fixed output);
+no GPU/DRM/physical scanout; no nested/physical session evidence.

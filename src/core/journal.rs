@@ -53,6 +53,7 @@ pub enum JournalKind {
     InputRejected,
     SeatLifecycle,
     WmSceneTransaction,
+    SessionLock,
 }
 
 impl JournalKind {
@@ -88,6 +89,7 @@ impl JournalKind {
             Self::InputRejected => "input_rejected",
             Self::SeatLifecycle => "seat_lifecycle",
             Self::WmSceneTransaction => "wm_scene_transaction",
+            Self::SessionLock => "session_lock",
         }
     }
 
@@ -121,6 +123,7 @@ impl JournalKind {
         Self::InputRejected,
         Self::SeatLifecycle,
         Self::WmSceneTransaction,
+        Self::SessionLock,
     ];
 }
 
@@ -184,6 +187,22 @@ pub enum WmSceneOutcome {
     Accepted = 1,
     Deferred = 2,
     Coalesced = 3,
+}
+
+/// Closed session-lock lifecycle event codes (counts/opaque ids only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LockEventKind {
+    Requested = 1,
+    RejectedSecond = 2,
+    SurfaceCreated = 3,
+    SurfaceCommitted = 4,
+    SurfaceDestroyed = 5,
+    LockedSent = 6,
+    Unlocked = 7,
+    ClientLost = 8,
+    WorkerFenced = 9,
+    ProtocolRejected = 10,
 }
 
 /// Closed seat lifecycle event codes with counts only.
@@ -388,6 +407,11 @@ pub enum JournalEvent {
         outcome: WmSceneOutcome,
         generation: u64,
     },
+    SessionLock {
+        event: LockEventKind,
+        connection: u64,
+        count: u32,
+    },
 }
 
 impl JournalEvent {
@@ -498,6 +522,14 @@ impl JournalEvent {
             } => (
                 JournalKind::WmSceneTransaction,
                 [outcome as u64, generation, 0, 0],
+            ),
+            Self::SessionLock {
+                event,
+                connection,
+                count,
+            } => (
+                JournalKind::SessionLock,
+                [event as u64, connection, u64::from(count), 0],
             ),
         }
     }

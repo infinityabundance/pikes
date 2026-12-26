@@ -3401,3 +3401,128 @@ integration or model is implemented.
   unpaired; or deterministic solid-scene workloads stop representing the WM
   transaction path (add tile/overlap/occlusion cases while preserving exact
   oracles and parity assertions).
+
+## D48 — M1.4 fail-closed `ext-session-lock-v1` session locking with authority-owned lock state, input isolation, stale-worker rejection and recovery court
+
+- **Decision (security core, fail-closed):** implement a deliberately bounded
+  `ext-session-lock-v1` v1 subset entirely in the production session authority,
+  using the pinned `wayland-protocols 0.32.8` staging protocol XML/API (the
+  `staging` cargo feature is already resolved/cached; `Cargo.lock` unchanged)
+  and no new runtime dependency for the authority/worker. `ext_session_lock_manager_v1`
+  v1 advertises only `lock`/`destroy`; `ext_session_lock_v1` v1
+  (`get_lock_surface`, `unlock_and_destroy`, `destroy`) and
+  `ext_session_lock_surface_v1` v1 (`ack_configure`, `destroy`) implement only
+  the normative handshake/error subset for the single fixed output
+  (`LOCK_OUTPUT_COUNT=1`, output slot 0, `MAX_LOCK_SURFACES=4`,
+  `MAX_LOCK_SCENE_LAYERS=5`). Pure deterministic handshake/bounds live in
+  `src/core/lock.rs` (`#![deny(unsafe_code)]`); protocol objects and all lock
+  state live only in `src/session/wayland.rs`/`src/session/mod.rs`.
+- **Authority-owned state machine and fail-closed choices:**
+  `SessionLockPhase = Unlocked -> Engaging -> Locked -> Unlocked` with a
+  terminal `Lost`. On grant, input is suppressed immediately (ordinary leave)
+  and the authority creates/caches an opaque solid secure blank snapshot
+  presented as the lowest lock-scene layer; `locked` is never sent until every
+  relevant output has a committed matching lock surface **and** the current
+  worker epoch has acknowledged presentation at that scene generation. If the
+  old epoch has any restoration/queued/in-flight unlocked work, the authority
+  fences it first (kill worker, clear queues/in-flight, advance epoch, spawn
+  replacement) so queued unlocked frames cannot publish after the lock
+  request. Ordinary WM/layer/panel content remains retained in core state but
+  hidden; hidden commits complete callbacks/releases immediately with no
+  worker effect, generation bump or repaint loop. Lock scene = secure blank +
+  committed lock surfaces above all ordinary/WM/layer content; a lock-surface
+  destroy while locked falls back to the blank while remaining locked. Only
+  the owning lock object's valid `unlock_and_destroy` in `Locked` unlocks,
+  atomically restoring the complete ordered ordinary scene, focus/pointer
+  enter with a clean held-key array, and layout/workspace/panel state. Client
+  disconnect/crash/protocol-error/destroy without valid unlock enters `Lost`
+  and **never unlocks or restores ordinary content**: last committed lock
+  content is retained when present (else the secure blank), second lock
+  requests receive `finished`, ordinary input has no focus, workers may be
+  killed/replaced and still restore the retained lock scene, and no
+  alternative unlock/takeover exists (permanent until external authority
+  process termination/restart; fail-closed). `destroy` before `locked` is
+  accepted but stays fail-closed; `destroy` after `locked` is
+  `invalid_destroy`; `unlock_and_destroy` before `locked` is `invalid_unlock`;
+  both terminate the offending connection without unlocking.
+- **Input isolation and D34:** while lock-active, keyboard focus/pointer
+  hit-testing consider only lock surfaces (none in `Lost`); ordinary
+  clients/layers/toplevels receive no keys/modifiers/pointer/buttons/axes and
+  no focus; WM shortcuts are not consumed; synthetic `ctl.sock` and any other
+  input path follow the same routing. Physical held state remains
+  authority-owned: releasing a key held across the lock transition is routed
+  to the lock surface (or dropped to `no-focus` if lost) and removed from
+  `keys_down`, so unlock's `wl_keyboard.enter` carries no phantom held keys.
+  Unlock restores prior WM/toplevel/layer focus and pointer focus; WM/layer
+  layout, workspace, exclusive zones/usable area and panel state are retained.
+- **Stale workers, recovery, backpressure:** lock state is not stored in the
+  worker; worker SIGKILL during acquisition/steady locked/client-loss/unlock
+  yields a fresh epoch whose `Hello` uses the authority's current visible
+  order (secure blank/lock content while locked/lost; ordinary scene after a
+  valid unlock). Epoch-specific output files are never linked across epochs;
+  stale-epoch/duplicate completions are rejected (`stale_rejected`,
+  `duplicates_ignored`) without retiring current resources or altering the
+  lock scene. Under in-flight saturation, lock/unlock scenes coalesce into a
+  single bounded `pending_override_scene` in Running and flush on budget; a
+  lock request still fences queued saturated ordinary frames, and unlock
+  converges to the retained latest ordinary frame. Accepted/active client
+  connection identities are unchanged by worker recovery; no replacement
+  client connection is created.
+- **Alternatives rejected:** (a) auto-unlock or restore ordinary desktop when
+  the lock client dies (violates protocol/security; rejected); (b) allowing a
+  new lock client to take over/unlock a lost lock in this milestone (no secure
+  authentication channel exists; rejected and explicitly left
+  unimplemented); (c) trusting lock-client pixels without authority blank
+  underlay (rejected: transparent/ARGB lock content could reveal ordinary
+  pixels; authority opaque blank is always the lowest lock layer); (d)
+  letting a lock surface map before any secure blank/evidence exists (rejected:
+  `locked` follows presented secure frame for every output; pre-lock state is
+  blank + suppressed input); (e) keeping lock state or lock surfaces in the
+  worker (rejected: worker replacement/recovery would lose or leak lock
+  state); (f) routing authentication input to ordinary clients or leaving
+  held keys uncleared across unlock (rejected via lock-only routing and D34
+  release/clear behavior); (g) spawning a new worker merely to flash the lock
+  blank without fencing a dirty old epoch (rejected: old epoch could publish
+  queued unlocked content); (h) keeping a second lock accepted while locked
+  (rejected: spec requires `finished`).
+- **Risk / honest limits:** one fixed headless output only; no authentication/
+  PAM UI/password verification (lock client is a deterministic test fixture);
+  no physical input devices/evdev/libinput/udev, no seatd/logind/libseat/VT
+  switching, **no guest-local seat management or virtual-device input yet**
+  (remaining M1.4 work), no login/session integration; no lock-client
+  restart/takeover or alternative session-termination command; no multi-output
+  evidence or hotplug; no GPU/DRM/physical scanout/nested session; lock
+  acquisition displays the opaque secure blank until the lock client commits
+  its surface (brief blank frames are normal; no ordinary content is shown
+  after the fence/blank presentation, and old-epoch frames cannot publish
+  after rotation). The lock fixture binary (`pikes lock-client`) is
+  non-default feature `lock-fixture` using already-pinned `wayland-client`,
+  not linked into production authority/worker behavior. Authentication input
+  is only synthetic `ctl.sock` test injection; the real Quickshell/PAM lock
+  plugin, idle/power/logind orchestration remain unimplemented.
+- **Acceptance (fresh bounded-lab artifacts in `docs/evidence.md`):**
+  default `./lab/run test` **178 passed + 10 ignored** (78 lib incl. 2 new
+  `core::lock` tests, **9 new `session_lock`**, existing 10 app_protocol, 8
+  authority_boundary, 14 bench, 1 faults, 8 hostile, 7 input, 22 integration,
+  4 journal, 5 layer_shell, 12 wm; ignored 2 app_terminal, 1 faults_extended,
+  2 layer_court, **3 lock_court**, 2 wm_court); `./lab/run lock-court` **3/3**
+  scenarios PASS; `./lab/run faults` **101/101 copy + 101/101 arena**;
+  app-court 2/2, wm-court 2/2, layer-court 2/2; authority boundary 8/8; bounded
+  WM extended smoke **1000/1000**; short guest synthetic
+  `drm-session-court --count 2 --max-seconds 60` PASS (shared
+  authority/scene/recovery/IPC changed); fmt/fmt-fix/clippy (default and
+  `--features lock-fixture`) PASS. Full 100,000-recovery campaign is **NOT RUN**
+  here: lock mode is an orthogonal fail-closed state layer; the existing
+  non-lock `WorkerFailed`/restore sequence is preserved and the new lock/
+  fence/pending-override paths are covered by `tests/session_lock.rs` and the
+  lock court (acquisition fence, stale/duplicate, unlock-transition kill,
+  saturation 80→64/16) plus the 101×2 seeded court and 1000/1000 WM smoke.
+- **Reverse if:** a secure authenticated unlock/takeover or session-management
+  path is introduced (must preserve the fail-closed client-loss invariant and
+  add explicit authorization/evidence tests); multi-output support is added
+  (per-output evidence must cover all outputs and new-output-during-lock
+  policy); guest-local seat/virtual-device input or physical seatd/logind/
+  libseat/VT integration is added (must route auth input only to lock surfaces
+  and prove lock survives device/session transitions); or lock content can
+  include transparent/ARGB blending (authority blank underlay or opaque
+  validation must remain enforced).

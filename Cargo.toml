@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 smithay = { version = "=0.7.1", default-features = false, features = ["wayland_frontend"] }
 wayland-server = "=0.31.14"
-wayland-protocols = { version = "=0.32.8", features = ["server", "client"] }
+wayland-protocols = { version = "=0.32.8", features = ["server", "client", "staging"] }
 rustix = { version = "1.0.7", features = ["fs", "mm", "net", "pipe", "process", "event", "time", "system"] }
 # Optional direct dependency for the feature-gated guest DRM ioctl probe.
 # Pinned to the version already present in Cargo.lock (no new crate fetch).
@@ -45,6 +45,9 @@ drm-smithay-seam = ["accelerated-seam", "drm-court", "dep:libc"]
 # authority -> replaceable guest presentation worker -> VKMS -> independent
 # writeback oracle. Non-default; never linked into production authority/worker.
 drm-session-court = ["drm-court", "dep:libc", "dep:wayland-client"]
+# Non-default test/court feature: real ext-session-lock client fixture process
+# (`pikes lock-client`) built with the already-pinned optional wayland-client.
+lock-fixture = ["dep:wayland-client"]
 
 [dev-dependencies]
 wayland-client = "=0.31.14"

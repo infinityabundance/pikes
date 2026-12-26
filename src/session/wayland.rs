@@ -34,6 +34,13 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::shm::{ShmHandler, ShmState};
+use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::{
+    self, ExtSessionLockSurfaceV1,
+};
+use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::{
+    self, ExtSessionLockV1,
+};
 use wayland_protocols::xdg::shell::server::xdg_positioner::{self, XdgPositioner};
 use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
@@ -688,7 +695,10 @@ impl SessionState {
         for key in self.input.keys_down() {
             // WM-consumed shortcut keys never leak to clients, including via
             // the physical keys-down array carried by wl_keyboard.enter.
-            if self.config.wm_enabled && self.wm.consumed_keys().contains(key) {
+            if self.config.wm_enabled
+                && !self.input.lock_active()
+                && self.wm.consumed_keys().contains(key)
+            {
                 continue;
             }
             bytes.extend_from_slice(&key.to_ne_bytes());
@@ -943,7 +953,7 @@ impl SessionState {
         keycode: u32,
         pressed: bool,
     ) -> Result<InputResult, String> {
-        if self.config.wm_enabled {
+        if self.config.wm_enabled && !self.input.lock_active() {
             let result = if pressed {
                 self.input.press_key(keycode)
             } else {
@@ -1666,6 +1676,280 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceData, SessionState> for SessionSta
         data: &LayerSurfaceData,
     ) {
         state.remove_layer_record_by_surface_id(&data.wl_surface.id());
+    }
+}
+
+/*
+ * Minimal ext-session-lock-v1 (version 1) implementation. All lock state is
+ * authority-owned; see docs/contracts.md §25.
+ */
+
+pub struct SessionLockManagerData;
+
+pub struct SessionLockObjectData {
+    pub connection: ConnectionId,
+    pub rejected: bool,
+}
+
+pub struct SessionLockSurfaceData {
+    pub wl_surface: wl_surface::WlSurface,
+    pub connection: ConnectionId,
+    pub output: u32,
+}
+
+impl std::fmt::Debug for SessionLockManagerData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionLockManagerData")
+    }
+}
+
+impl std::fmt::Debug for SessionLockObjectData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SessionLockObjectData(conn={}, rejected={})",
+            self.connection.0, self.rejected
+        )
+    }
+}
+
+impl std::fmt::Debug for SessionLockSurfaceData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SessionLockSurfaceData(conn={}, output={})",
+            self.connection.0, self.output
+        )
+    }
+}
+
+pub(super) fn create_session_lock_global(dh: &DisplayHandle) {
+    let _ = dh.create_global::<SessionState, ExtSessionLockManagerV1, ()>(1, ());
+}
+
+impl GlobalDispatch<ExtSessionLockManagerV1, (), SessionState> for SessionState {
+    fn bind(
+        _state: &mut SessionState,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ExtSessionLockManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        data_init.init(resource, SessionLockManagerData);
+    }
+}
+
+impl Dispatch<ExtSessionLockManagerV1, SessionLockManagerData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        client: &Client,
+        _manager: &ExtSessionLockManagerV1,
+        request: wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request,
+        _data: &SessionLockManagerData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request::Destroy => {}
+            wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request::Lock { id } => {
+                let connection = client
+                    .get_data::<PikesClientData>()
+                    .map(|data| data.connection)
+                    .unwrap_or(ConnectionId(0));
+                if state.lock_can_accept_request() {
+                    let lock = data_init.init(
+                        id,
+                        SessionLockObjectData {
+                            connection,
+                            rejected: false,
+                        },
+                    );
+                    state.begin_session_lock(&lock, connection);
+                } else {
+                    let lock = data_init.init(
+                        id,
+                        SessionLockObjectData {
+                            connection,
+                            rejected: true,
+                        },
+                    );
+                    lock.finished();
+                    state.note_lock_request_rejected(connection);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtSessionLockV1, SessionLockObjectData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        lock: &ExtSessionLockV1,
+        request: wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::Request,
+        data: &SessionLockObjectData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::Request::Destroy => {
+                if !data.rejected {
+                    if let Some((code, message)) =
+                        state.request_lock_destroy(&lock.id(), data.connection)
+                    {
+                        lock.post_error(code, message);
+                    }
+                }
+            }
+            wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::Request::GetLockSurface {
+                id,
+                surface,
+                output,
+            } => {
+                if data.rejected || !state.lock_owner_object_is(&lock.id()) {
+                    lock.post_error(
+                        ext_session_lock_v1::Error::InvalidUnlock,
+                        "session lock is not active",
+                    );
+                    return;
+                }
+                if !output.is_alive() {
+                    lock.post_error(
+                        ext_session_lock_v1::Error::InvalidDestroy,
+                        "unknown or dead wl_output",
+                    );
+                    return;
+                }
+                let has_buffer = with_states(&surface, |states| {
+                    let mut cache = states.cached_state.get::<SurfaceAttributes>();
+                    matches!(
+                        cache.pending().buffer,
+                        Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
+                    ) || matches!(
+                        cache.current().buffer,
+                        Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
+                    )
+                });
+                let committed = state
+                    .surface_keys
+                    .get(&surface.id())
+                    .is_some_and(|key| state.committed_surfaces.contains(key));
+                if has_buffer || committed {
+                    lock.post_error(
+                        ext_session_lock_v1::Error::AlreadyConstructed,
+                        "wl_surface already has a buffer attached or committed",
+                    );
+                    return;
+                }
+                if get_role(&surface).is_some()
+                    || give_role(&surface, "ext_session_lock_surface_v1").is_err()
+                {
+                    lock.post_error(
+                        ext_session_lock_v1::Error::Role,
+                        "wl_surface already has a role",
+                    );
+                    return;
+                }
+                let Some(slot) = crate::core::lock::output_slot_for_index(0) else {
+                    lock.post_error(
+                        ext_session_lock_v1::Error::InvalidDestroy,
+                        "no output slot",
+                    );
+                    return;
+                };
+                if state.lock_outputs_contains(slot) {
+                    lock.post_error(
+                        ext_session_lock_v1::Error::DuplicateOutput,
+                        "output already has a lock surface",
+                    );
+                    return;
+                }
+                if state.lock_surface_limit_reached() {
+                    lock.post_error(
+                        ext_session_lock_v1::Error::InvalidUnlock,
+                        "lock surface limit reached",
+                    );
+                    return;
+                }
+                let lock_surface = data_init.init(
+                    id,
+                    SessionLockSurfaceData {
+                        wl_surface: surface.clone(),
+                        connection: data.connection,
+                        output: slot,
+                    },
+                );
+                if let Err(message) =
+                    state.register_lock_surface(lock_surface.clone(), surface, data.connection, slot)
+                {
+                    lock_surface.post_error(
+                        ext_session_lock_surface_v1::Error::CommitBeforeFirstAck,
+                        &message,
+                    );
+                    lock.post_error(ext_session_lock_v1::Error::InvalidUnlock, &message);
+                }
+            }
+            wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::Request::UnlockAndDestroy => {
+                if let Err((code, message)) =
+                    state.unlock_session_lock(&lock.id(), data.connection)
+                {
+                    lock.post_error(code, message);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ExtSessionLockV1,
+        data: &SessionLockObjectData,
+    ) {
+        if !data.rejected {
+            state.lock_object_destroyed(&resource.id(), data.connection);
+        }
+    }
+}
+
+impl Dispatch<ExtSessionLockSurfaceV1, SessionLockSurfaceData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        _lock_surface: &ExtSessionLockSurfaceV1,
+        request: wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::Request,
+        data: &SessionLockSurfaceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        let surface_id = data.wl_surface.id();
+        match request {
+            wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::Request::Destroy => {
+                state.drop_lock_surface_by_surface_id(&surface_id, false);
+            }
+            wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::Request::AckConfigure { serial } => {
+                match state.lock_surface_ack_configure(&surface_id, serial) {
+                    Ok(()) => {}
+                    Err(_) => state.lock_surface_protocol_error(
+                        &surface_id,
+                        ext_session_lock_surface_v1::Error::InvalidSerial,
+                        "invalid configure serial",
+                    ),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _resource: &ExtSessionLockSurfaceV1,
+        data: &SessionLockSurfaceData,
+    ) {
+        state.lock_surface_destroyed(&data.wl_surface.id());
     }
 }
 

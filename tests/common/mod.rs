@@ -21,10 +21,13 @@ use rustix::process::{kill_process, Pid, Signal};
 
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
+    wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::ext::session_lock::v1::client::{
+    ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -124,6 +127,14 @@ pub fn expected_solid_scene(layers: &[SolidLayer]) -> Vec<u8> {
 /// One `zwlr_layer_surface_v1.configure` event observed by a client fixture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayerConfigureRecord {
+    pub serial: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One `ext_session_lock_surface_v1.configure` event observed by a fixture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockConfigureRecord {
     pub serial: u32,
     pub width: u32,
     pub height: u32,
@@ -963,6 +974,9 @@ struct ClientState {
     pointer_frames: u32,
     layer_configures: Vec<LayerConfigureRecord>,
     layer_closed: u32,
+    lock_configures: Vec<LockConfigureRecord>,
+    lock_locked: u32,
+    lock_finished: u32,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -1097,6 +1111,54 @@ delegate_noop!(ClientState: ignore wl_compositor::WlCompositor);
 delegate_noop!(ClientState: ignore wl_surface::WlSurface);
 delegate_noop!(ClientState: ignore wl_shm::WlShm);
 delegate_noop!(ClientState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(ClientState: ignore wl_output::WlOutput);
+
+delegate_noop!(ClientState: ignore ext_session_lock_manager_v1::ExtSessionLockManagerV1);
+
+impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ext_session_lock_v1::ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_session_lock_v1::Event::Locked => {
+                state.lock_locked = state.lock_locked.saturating_add(1);
+            }
+            ext_session_lock_v1::Event::Finished => {
+                state.lock_finished = state.lock_finished.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            state.lock_configures.push(LockConfigureRecord {
+                serial,
+                width,
+                height,
+            });
+        }
+    }
+}
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
     fn event(
@@ -2833,6 +2895,575 @@ impl LayerFixtureClient {
         }
         self.surface.destroy();
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn wait_protocol_error(&mut self, timeout: Duration) -> Option<(u32, String)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(err) = self.conn.protocol_error() {
+                return Some((err.code, err.message));
+            }
+            let _ = self.event_queue.dispatch_pending(&mut self.state);
+            if let Some(err) = self.conn.protocol_error() {
+                return Some((err.code, err.message));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(
+                fd,
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 5_000_000,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
+    }
+}
+
+/// Real Wayland SHM session-lock client fixture. It binds the single output
+/// and `ext_session_lock_manager_v1`, requests locks/lock surfaces, records
+/// configure/locked/finished events and seat input, and can acknowledge or
+/// deliberately mis-ack configure serials. It never reconnects.
+pub struct LockFixtureClient {
+    conn: Connection,
+    event_queue: EventQueue<ClientState>,
+    state: ClientState,
+    qh: QueueHandle<ClientState>,
+    compositor: wl_compositor::WlCompositor,
+    shm: wl_shm::WlShm,
+    lock_manager: ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    output: wl_output::WlOutput,
+    surface: wl_surface::WlSurface,
+    lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
+    lock_surface: Option<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1>,
+    extra_locks: Vec<ext_session_lock_v1::ExtSessionLockV1>,
+    file: File,
+    pool: wl_shm_pool::WlShmPool,
+    buffers: Vec<wl_buffer::WlBuffer>,
+    next_frame: u64,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    extra_surfaces: Vec<wl_surface::WlSurface>,
+}
+
+impl LockFixtureClient {
+    pub fn connect(socket_path: &Path, with_seat: bool) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, event_queue) =
+            registry_queue_init::<ClientState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let state = ClientState::default();
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 4..=4, ())
+            .map_err(|e| format!("bind compositor: {e:?}"))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind shm: {e:?}"))?;
+        let output: wl_output::WlOutput = globals
+            .bind(&qh, 1..=4, ())
+            .map_err(|e| format!("bind wl_output: {e:?}"))?;
+        let lock_manager: ext_session_lock_manager_v1::ExtSessionLockManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind ext_session_lock_manager_v1: {e:?}"))?;
+        let (seat, keyboard, pointer) = if with_seat {
+            let seat: wl_seat::WlSeat = globals
+                .bind(&qh, 5..=5, ())
+                .map_err(|e| format!("bind wl_seat: {e:?}"))?;
+            let keyboard = seat.get_keyboard(&qh, ());
+            let pointer = seat.get_pointer(&qh, ());
+            (Some(seat), Some(keyboard), Some(pointer))
+        } else {
+            (None, None, None)
+        };
+        let surface = compositor.create_surface(&qh, ());
+        let size = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as u64;
+        let file = make_memfd("pikes-lock-client-shm", size);
+        let pool = shm.create_pool(file.as_fd(), size as i32, &qh, ());
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(Self {
+            conn,
+            event_queue,
+            state,
+            qh,
+            compositor,
+            shm,
+            lock_manager,
+            output,
+            surface,
+            lock: None,
+            lock_surface: None,
+            extra_locks: Vec::new(),
+            file,
+            pool,
+            buffers: Vec::new(),
+            next_frame: 0,
+            seat,
+            keyboard,
+            pointer,
+            extra_surfaces: Vec::new(),
+        })
+    }
+
+    pub fn request_lock(&mut self) -> Result<(), String> {
+        let lock = self.lock_manager.lock(&self.qh, ());
+        self.lock = Some(lock);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn request_second_lock(&mut self) -> Result<(), String> {
+        let lock = self.lock_manager.lock(&self.qh, ());
+        self.extra_locks.push(lock);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn get_lock_surface(&mut self) -> Result<(), String> {
+        let lock = self
+            .lock
+            .as_ref()
+            .ok_or_else(|| "lock object not requested".to_string())?;
+        let lock_surface = lock.get_lock_surface(&self.surface, &self.output, &self.qh, ());
+        self.lock_surface = Some(lock_surface);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn get_lock_surface_on_new_surface(&mut self) -> Result<(), String> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let lock = self
+            .lock
+            .as_ref()
+            .ok_or_else(|| "lock object not requested".to_string())?;
+        let lock_surface = lock.get_lock_surface(&surface, &self.output, &self.qh, ());
+        self.extra_surfaces.push(surface);
+        self.lock_surface = Some(lock_surface);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn get_lock_surface_on_existing_role(&mut self) -> Result<(), String> {
+        // Re-request a lock surface on the wl_surface that already received
+        // the lock-surface role via `get_lock_surface`.
+        let lock = self
+            .lock
+            .as_ref()
+            .ok_or_else(|| "lock object not requested".to_string())?;
+        let _ = lock.get_lock_surface(&self.surface, &self.output, &self.qh, ());
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn get_lock_surface_on_committed_surface(&mut self) -> Result<(), String> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let buffer = self
+            .pool
+            .create_buffer(0, 8, 8, 32, wl_shm::Format::Xrgb8888, &self.qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        let lock = self
+            .lock
+            .as_ref()
+            .ok_or_else(|| "lock object not requested".to_string())?;
+        let lock_surface = lock.get_lock_surface(&surface, &self.output, &self.qh, ());
+        self.extra_surfaces.push(surface);
+        self.buffers.push(buffer);
+        self.lock_surface = Some(lock_surface);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn commit_null_buffer(&mut self) -> Result<(), String> {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn lock_manager(&self) -> &ext_session_lock_manager_v1::ExtSessionLockManagerV1 {
+        &self.lock_manager
+    }
+
+    pub fn output(&self) -> &wl_output::WlOutput {
+        &self.output
+    }
+
+    pub fn compositor(&self) -> &wl_compositor::WlCompositor {
+        &self.compositor
+    }
+
+    pub fn shm(&self) -> &wl_shm::WlShm {
+        &self.shm
+    }
+
+    pub fn surface(&self) -> &wl_surface::WlSurface {
+        &self.surface
+    }
+
+    pub fn surface_id(&self) -> u32 {
+        self.surface.id().protocol_id()
+    }
+
+    pub fn lock_surface(&self) -> Option<&ext_session_lock_surface_v1::ExtSessionLockSurfaceV1> {
+        self.lock_surface.as_ref()
+    }
+
+    pub fn lock_locked_count(&self) -> u32 {
+        self.state.lock_locked
+    }
+
+    pub fn callback_count(&self, seq: u64) -> usize {
+        self.state
+            .callbacks_done
+            .iter()
+            .filter(|&&done| done == seq)
+            .count()
+    }
+
+    pub fn lock_finished_count(&self) -> u32 {
+        self.state.lock_finished
+    }
+
+    pub fn configures(&self) -> &[LockConfigureRecord] {
+        &self.state.lock_configures
+    }
+
+    pub fn last_configure(&self) -> Option<LockConfigureRecord> {
+        self.state.lock_configures.last().copied()
+    }
+
+    pub fn key_events(&self) -> &[KeyRecord] {
+        &self.state.key_events
+    }
+
+    pub fn keyboard_enters(&self) -> &[KeyboardEnterRecord] {
+        &self.state.keyboard_enters
+    }
+
+    pub fn keyboard_leaves(&self) -> &[KeyboardLeaveRecord] {
+        &self.state.keyboard_leaves
+    }
+
+    pub fn pointer_enters(&self) -> &[PointerEnterRecord] {
+        &self.state.pointer_enters
+    }
+
+    pub fn pointer_leaves(&self) -> &[PointerLeaveRecord] {
+        &self.state.pointer_leaves
+    }
+
+    pub fn pointer_motions(&self) -> &[PointerMotionRecord] {
+        &self.state.pointer_motions
+    }
+
+    pub fn pointer_buttons(&self) -> &[PointerButtonRecord] {
+        &self.state.pointer_buttons
+    }
+
+    pub fn pointer_axes(&self) -> &[PointerAxisRecord] {
+        &self.state.pointer_axes
+    }
+
+    pub fn modifier_events(&self) -> &[ModifierRecord] {
+        &self.state.modifier_events
+    }
+
+    fn pump_state_until<F: FnMut(&ClientState) -> bool>(
+        &mut self,
+        timeout: Duration,
+        what: &str,
+        condition: F,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            condition,
+            timeout,
+            what,
+        )
+    }
+
+    pub fn wait_lock_configure(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<LockConfigureRecord, String> {
+        self.pump_state_until(timeout, "lock configure", |s| !s.lock_configures.is_empty())?;
+        self.state
+            .lock_configures
+            .last()
+            .copied()
+            .ok_or_else(|| "missing lock configure".to_string())
+    }
+
+    pub fn wait_locked(&mut self, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "session lock locked event", |s| s.lock_locked > 0)
+    }
+
+    pub fn wait_finished(&mut self, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "session lock finished event", |s| {
+            s.lock_finished > 0
+        })
+    }
+
+    pub fn wait_key_count(&mut self, count: usize, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock key events", |s| s.key_events.len() >= count)
+    }
+
+    pub fn wait_keyboard_enter_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock keyboard enter", |s| {
+            s.keyboard_enters.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_enter_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock pointer enter", |s| {
+            s.pointer_enters.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_motion_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock pointer motion", |s| {
+            s.pointer_motions.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_button_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock pointer button", |s| {
+            s.pointer_buttons.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_axis_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock pointer axis", |s| {
+            s.pointer_axes.len() >= count
+        })
+    }
+
+    pub fn wait_pointer_leave_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock pointer leave", |s| {
+            s.pointer_leaves.len() >= count
+        })
+    }
+
+    pub fn wait_keyboard_leave_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock keyboard leave", |s| {
+            s.keyboard_leaves.len() >= count
+        })
+    }
+
+    pub fn wait_modifier_count(&mut self, count: usize, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock modifier events", |s| {
+            s.modifier_events.len() >= count
+        })
+    }
+
+    pub fn ack_configure(&mut self, serial: u32) -> Result<(), String> {
+        let lock_surface = self
+            .lock_surface
+            .as_ref()
+            .ok_or_else(|| "lock surface not created".to_string())?;
+        lock_surface.ack_configure(serial);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn write_solid(&self, color: [u8; 4], width: u32, height: u32) -> Result<(), String> {
+        let need = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "solid size overflow".to_string())?;
+        let max = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize;
+        if width == 0 || height == 0 || need > max {
+            return Err(format!("invalid solid geometry {width}x{height}"));
+        }
+        let pixels = solid_pixels(color, width, height);
+        self.file
+            .write_all_at(&pixels, 0)
+            .map_err(|e| format!("write solid: {e}"))
+    }
+
+    pub fn overwrite_backing(&self, color: [u8; 4], width: u32, height: u32) -> Result<(), String> {
+        self.write_solid(color, width, height)
+    }
+
+    pub fn begin_surface_solid(
+        &mut self,
+        surface: &wl_surface::WlSurface,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<(u64, u64), String> {
+        self.write_solid(color, width, height)?;
+        let buffer = self.pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Xrgb8888,
+            &self.qh,
+            (),
+        );
+        self.buffers.push(buffer.clone());
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let released_before = self.state.released;
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, width as i32, height as i32);
+        let _callback = surface.frame(&self.qh, seq);
+        surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok((seq, released_before))
+    }
+
+    pub fn begin_lock_solid(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<(u64, u64), String> {
+        let surface = self.surface.clone();
+        self.begin_surface_solid(&surface, color, width, height)
+    }
+
+    pub fn wait_callback_and_release(
+        &mut self,
+        seq: u64,
+        released_before: u64,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.pump_state_until(timeout, "lock callback", |s| {
+            s.callbacks_done.contains(&seq)
+        })?;
+        self.pump_state_until(timeout, "lock release", |s| s.released > released_before)?;
+        Ok(())
+    }
+
+    pub fn commit_lock_solid(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let (seq, released_before) = self.begin_lock_solid(color, width, height)?;
+        self.wait_callback_and_release(seq, released_before, timeout)?;
+        Ok(seq)
+    }
+
+    /// Complete the normative flow: request lock, create lock surface, wait
+    /// immediate configure, ack, commit matching solid buffer, wait locked.
+    pub fn lock_and_commit(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        timeout: Duration,
+    ) -> Result<LockConfigureRecord, String> {
+        self.request_lock()?;
+        self.get_lock_surface()?;
+        let configure = self.wait_lock_configure(timeout)?;
+        self.ack_configure(configure.serial)?;
+        self.commit_lock_solid(color, width, height, timeout)?;
+        Ok(configure)
+    }
+
+    pub fn unlock_and_destroy(&mut self) -> Result<(), String> {
+        if let Some(lock) = self.lock.take() {
+            lock.unlock_and_destroy();
+            self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn destroy_lock(&mut self) -> Result<(), String> {
+        if let Some(lock) = self.lock.take() {
+            lock.destroy();
+            self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn destroy_lock_surface(&mut self) -> Result<(), String> {
+        if let Some(lock_surface) = self.lock_surface.take() {
+            lock_surface.destroy();
+        }
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_surface(&mut self) -> Result<(), String> {
+        self.surface.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn pump(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let ms = remaining.as_millis().min(10) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms.max(1) * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+        Ok(())
     }
 
     pub fn wait_protocol_error(&mut self, timeout: Duration) -> Option<(u32, String)> {

@@ -9,9 +9,12 @@ use pikes::session::{
     run_session, OutputFault, OutputFaultStage, PresenterMode, SessionConfig, SnapshotTransport,
 };
 
+#[cfg(feature = "lock-fixture")]
+mod lock_fixture;
+
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|guest] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter] [--wm]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|fence|stale] (internal guest worker)\n  pikes drm-smithay-seam (requires the drm-smithay-seam feature; guest Smithay DRM seam probe)\n  pikes drm-smithay-seam-worker --sock-fd FD --epoch N --frame N (internal guest seam worker)\n  pikes drm-session-court [--seed N --count N --max-seconds N --fault-matrix] [--keeper-pending] (requires the drm-session-court feature)\n  pikes drm-session-client --socket PATH (internal guest client fixture)\n  pikes drm-session-oracle --socket PATH --width W --height H (internal guest writeback oracle)\n  pikes drm-session-keeper --socket PATH --ready PATH --release PATH --status PATH --width W --height H --slots N (internal guest source-fb keeper)\n  pikes drm-wb-crash [--case-id ID --point P --action A --source-owner O --wb-owner O --wb-target T --holder-fd 0|1 --max-seconds N] (requires the drm-session-court feature)\n  pikes drm-wb-actor --point P --action A ... (internal guest writeback-crash actor)\n  pikes drm-wb-keeper --ready PATH --release PATH ... (internal guest writeback-crash resource keeper)\n  pikes drm-wb-probe (internal guest writeback-crash replacement probe)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|guest] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--bench-in-process-presenter] [--wm]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|fence|stale] (internal guest worker)\n  pikes drm-smithay-seam (requires the drm-smithay-seam feature; guest Smithay DRM seam probe)\n  pikes drm-smithay-seam-worker --sock-fd FD --epoch N --frame N (internal guest seam worker)\n  pikes drm-session-court [--seed N --count N --max-seconds N --fault-matrix] [--keeper-pending] (requires the drm-session-court feature)\n  pikes drm-session-client --socket PATH (internal guest client fixture)\n  pikes drm-session-oracle --socket PATH --width W --height H (internal guest writeback oracle)\n  pikes drm-session-keeper --socket PATH --ready PATH --release PATH --status PATH --width W --height H --slots N (internal guest source-fb keeper)\n  pikes drm-wb-crash [--case-id ID --point P --action A --source-owner O --wb-owner O --wb-target T --holder-fd 0|1 --max-seconds N] (requires the drm-session-court feature)\n  pikes drm-wb-actor --point P --action A ... (internal guest writeback-crash actor)\n  pikes drm-wb-keeper --ready PATH --release PATH ... (internal guest writeback-crash resource keeper)\n  pikes drm-wb-probe (internal guest writeback-crash replacement probe)\n  pikes lock-client --socket PATH --color #RRGGBB [--width W --height H] [--status PATH] [--input-proof PATH] [--unlock-file PATH] (requires the lock-fixture feature)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
     );
     std::process::exit(2);
 }
@@ -135,6 +138,13 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        "lock-client" => match run_lock_client_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("lock-client failed: {e}");
+                ExitCode::from(1)
+            }
+        },
         "ctl" => match run_ctl_command(&rest) {
             Ok(response) => {
                 print!("{response}");
@@ -155,6 +165,16 @@ fn main() -> ExitCode {
         }
         _ => usage(),
     }
+}
+
+#[cfg(feature = "lock-fixture")]
+fn run_lock_client_command(args: &[String]) -> Result<(), String> {
+    lock_fixture::run_lock_client(args)
+}
+
+#[cfg(not(feature = "lock-fixture"))]
+fn run_lock_client_command(_args: &[String]) -> Result<(), String> {
+    Err("this binary was built without the lock-fixture feature".to_string())
 }
 
 fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {

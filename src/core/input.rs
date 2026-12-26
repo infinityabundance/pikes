@@ -76,6 +76,17 @@ impl InputRect {
     }
 }
 
+/// Pointer/keyboard-relevant geometry of one lock surface while the session
+/// is locked. Lock surfaces capture all keyboard focus and pointer hit-testing
+/// while lock mode is active; ordinary toplevels/layers are never targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockInputSurface {
+    pub surface: SurfaceKey,
+    pub rect: InputRect,
+    pub output: u32,
+    pub order: u64,
+}
+
 /// Pointer/keyboard-relevant geometry and interactivity of one mapped layer
 /// surface. Layers are stored in bottom-to-top stacking order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +198,16 @@ pub struct InputState {
     /// Last layer surface focused by an authority click-to-focus action
     /// (only `on_demand` surfaces can hold this).
     layer_focus: Option<SurfaceKey>,
+    /// True while authority session-lock mode is active (engaging, locked or
+    /// lost). Input is routed only to lock surfaces; ordinary clients receive
+    /// no key/button/motion/axis events and hold no keyboard/pointer focus.
+    lock_active: bool,
+    /// Lock surfaces in stable authority order (first receives keyboard focus,
+    /// last is topmost for pointer hit-testing within the output).
+    lock_surfaces: Vec<LockInputSurface>,
+    /// Regular toplevel focus saved at lock activation and restored on unlock
+    /// when that toplevel still exists.
+    pre_lock_toplevel_focus: Option<SurfaceKey>,
 }
 
 impl Default for InputState {
@@ -213,7 +234,108 @@ impl InputState {
             toplevel_keyboard_focus: None,
             layer_surfaces: Vec::new(),
             layer_focus: None,
+            lock_active: false,
+            lock_surfaces: Vec::new(),
+            pre_lock_toplevel_focus: None,
         }
+    }
+
+    pub fn lock_active(&self) -> bool {
+        self.lock_active
+    }
+
+    pub fn lock_surface_count(&self) -> usize {
+        self.lock_surfaces.len()
+    }
+
+    /// Replace the lock-surface input set (per-output lock surfaces). Only
+    /// affects effective focus when lock mode is active.
+    pub fn sync_lock_surfaces(&mut self, mut surfaces: Vec<LockInputSurface>) -> InputDelta {
+        surfaces.retain(|surface| surface.rect.width != 0 && surface.rect.height != 0);
+        surfaces.sort_by_key(|surface| {
+            (
+                surface.output,
+                surface.order,
+                surface.surface.connection,
+                surface.surface.surface,
+            )
+        });
+        self.lock_surfaces = surfaces;
+        let old_keyboard = self.keyboard_focus;
+        let old_pointer = self.pointer_focus;
+        let old_pointer_rect = old_pointer.and_then(|surface| self.surface_rect(surface));
+        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        self.pointer_focus = new_pointer;
+        let mut delta = InputDelta::default();
+        self.update_keyboard_focus(&mut delta);
+        let _ = old_keyboard;
+        if old_pointer != new_pointer {
+            delta.pointer_leave = old_pointer;
+            delta.pointer_enter = new_pointer;
+        } else if let Some(focus) = new_pointer {
+            if old_pointer_rect != self.surface_rect(focus) {
+                delta.pointer_motion = true;
+            }
+        }
+        delta
+    }
+
+    /// Activate/deactivate fail-closed lock input routing. Activation clears
+    /// ordinary keyboard/pointer focus immediately (leave events) and suppresses
+    /// layer/toplevel routing; deactivation deterministically restores the
+    /// previously focused toplevel if it is still mapped.
+    pub fn set_lock_active(&mut self, active: bool) -> InputDelta {
+        if self.lock_active == active {
+            return InputDelta::default();
+        }
+        if active {
+            self.pre_lock_toplevel_focus = self.toplevel_keyboard_focus;
+            self.lock_active = true;
+        } else {
+            self.lock_active = false;
+            self.lock_surfaces.clear();
+            if let Some(saved) = self
+                .pre_lock_toplevel_focus
+                .filter(|surface| self.toplevels.contains_key(surface))
+            {
+                self.toplevel_keyboard_focus = Some(saved);
+            } else if self
+                .toplevel_keyboard_focus
+                .is_some_and(|surface| !self.toplevels.contains_key(&surface))
+                || self.toplevel_keyboard_focus.is_none()
+            {
+                self.toplevel_keyboard_focus = self.focus_order.last().copied();
+            }
+            self.pre_lock_toplevel_focus = None;
+        }
+        let old_pointer = self.pointer_focus;
+        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        self.pointer_focus = new_pointer;
+        let mut delta = InputDelta::default();
+        self.update_keyboard_focus(&mut delta);
+        if old_pointer != new_pointer {
+            delta.pointer_leave = old_pointer;
+            delta.pointer_enter = new_pointer;
+        }
+        delta
+    }
+
+    fn surface_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
+        self.toplevels
+            .get(&surface)
+            .copied()
+            .or_else(|| {
+                self.layer_surfaces
+                    .iter()
+                    .find(|layer| layer.surface == surface)
+                    .map(|layer| layer.rect)
+            })
+            .or_else(|| {
+                self.lock_surfaces
+                    .iter()
+                    .find(|lock| lock.surface == surface)
+                    .map(|lock| lock.rect)
+            })
     }
 
     /// Allocate the next nonzero, monotonically increasing authority serial.
@@ -265,12 +387,21 @@ impl InputState {
 
     /// Surface-local pointer coordinates for a focused surface.
     pub fn pointer_local(&self, surface: SurfaceKey) -> Option<(i32, i32)> {
-        let rect = self.toplevels.get(&surface).or_else(|| {
-            self.layer_surfaces
-                .iter()
-                .find(|layer| layer.surface == surface)
-                .map(|layer| &layer.rect)
-        })?;
+        let rect = self
+            .toplevels
+            .get(&surface)
+            .or_else(|| {
+                self.layer_surfaces
+                    .iter()
+                    .find(|layer| layer.surface == surface)
+                    .map(|layer| &layer.rect)
+            })
+            .or_else(|| {
+                self.lock_surfaces
+                    .iter()
+                    .find(|lock| lock.surface == surface)
+                    .map(|lock| &lock.rect)
+            })?;
         Some((
             self.pointer_x.saturating_sub(rect.x),
             self.pointer_y.saturating_sub(rect.y),
@@ -281,6 +412,9 @@ impl InputState {
     /// win (topmost first); otherwise an authority-focused `on_demand` layer
     /// surface; otherwise the regular toplevel focus.
     fn effective_keyboard_focus(&self) -> Option<SurfaceKey> {
+        if self.lock_active {
+            return self.lock_surfaces.first().map(|lock| lock.surface);
+        }
         for layer in self.layer_surfaces.iter().rev() {
             if matches!(layer.layer, LayerKind::Top | LayerKind::Overlay)
                 && layer.keyboard == KeyboardInteractivity::Exclusive
@@ -338,6 +472,13 @@ impl InputState {
         if x < 0 || y < 0 || x >= OUTPUT_WIDTH as i32 || y >= OUTPUT_HEIGHT as i32 {
             return None;
         }
+        if self.lock_active {
+            return self
+                .lock_surfaces
+                .iter()
+                .rev()
+                .find_map(|lock| lock.rect.contains(x, y).then_some(lock.surface));
+        }
         if let Some(surface) = self.hit_test_layers(x, y, true) {
             return Some(surface);
         }
@@ -392,7 +533,9 @@ impl InputState {
         }
         let mut delta = InputDelta::default();
         if !existing {
-            self.toplevel_keyboard_focus = Some(surface);
+            if !self.lock_active {
+                self.toplevel_keyboard_focus = Some(surface);
+            }
             self.update_keyboard_focus(&mut delta);
         }
         let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
@@ -426,7 +569,11 @@ impl InputState {
             .toplevel_keyboard_focus
             .is_some_and(|focused| !self.focus_order.contains(&focused))
         {
-            self.toplevel_keyboard_focus = self.focus_order.last().copied();
+            if self.lock_active {
+                self.toplevel_keyboard_focus = None;
+            } else {
+                self.toplevel_keyboard_focus = self.focus_order.last().copied();
+            }
         }
         let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
         self.pointer_focus = new_pointer;
@@ -468,7 +615,16 @@ impl InputState {
             self.focus_order.push(*surface);
         }
         let new_focus = keyboard_focus.filter(|surface| self.toplevels.contains_key(surface));
-        self.toplevel_keyboard_focus = new_focus;
+        if self.lock_active {
+            if self
+                .toplevel_keyboard_focus
+                .is_some_and(|surface| !self.toplevels.contains_key(&surface))
+            {
+                self.toplevel_keyboard_focus = self.focus_order.last().copied();
+            }
+        } else {
+            self.toplevel_keyboard_focus = new_focus;
+        }
         let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
         self.pointer_focus = new_pointer;
         let mut delta = InputDelta::default();
@@ -550,6 +706,9 @@ impl InputState {
     /// regular toplevel (or outside any surface) clears any on-demand layer
     /// focus so regular focus restoration applies.
     pub fn click_focus(&mut self) -> InputDelta {
+        if self.lock_active {
+            return InputDelta::default();
+        }
         let Some(target) = self.pointer_focus else {
             self.layer_focus = None;
             let mut delta = InputDelta::default();

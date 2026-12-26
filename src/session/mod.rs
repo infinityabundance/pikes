@@ -35,6 +35,12 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shm::{with_buffer_contents, ShmState};
+use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::{
+    self, ExtSessionLockSurfaceV1,
+};
+use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::{
+    self, ExtSessionLockV1,
+};
 use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
@@ -44,13 +50,17 @@ use crate::backend::software::{
     covered_by_opaque_layer, layer_rect, FrameComposer, LayerView, Rect,
 };
 use crate::backend::worker::FAULT_NAMES;
-use crate::core::input::{InputRect, InputResult, InputState, LayerInputSurface};
+use crate::core::input::{InputRect, InputResult, InputState, LayerInputSurface, LockInputSurface};
 use crate::core::journal::{
     failure_code, state_error_code, FaultKind, InputCommandKind, InputOutcome, IpcRejectReason,
     Journal, JournalEvent, OutputFailureStage, SnapshotRejectReason, SpawnRefuseReason,
     WmSceneOutcome, MAX_SNAPSHOT_RECORDS,
 };
 use crate::core::layer::{compute_geometry, LayerError, LayerKind, LayerRegistry, LayerState};
+use crate::core::lock::{
+    output_slot_for_index, LockSurfaceError, LockSurfaceHandshake, LOCK_OUTPUT_COUNT,
+    MAX_LOCK_SURFACES, SECURE_BLANK_COLOR,
+};
 use crate::core::theme::{
     parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex, MAX_THEME_BYTES,
 };
@@ -69,6 +79,11 @@ use crate::output::{
 };
 
 const DEFAULT_WORKER_STALL_MS: u64 = 500;
+/// Reserved authority-owned surface key for the secure lock blank layer.
+const SECURE_BLANK_SURFACE: SurfaceKey = SurfaceKey {
+    connection: ConnectionId(0),
+    surface: 0,
+};
 const DEFAULT_RETIRE_GRACE_MS: u64 = 3000;
 /// xdg_toplevel `state` wire value for `activated` (xdg-shell v1/v5).
 const XDG_TOPLEVEL_STATE_ACTIVATED: u8 = 4;
@@ -379,6 +394,46 @@ pub(crate) struct XdgSurfaceRecord {
 /// `zwlr_layer_shell_v1` v4 subset). Double-buffered client state is kept here
 /// as pending/applied; configure/ack tracking is per-surface with nonzero
 /// monotonic serials.
+/// Authority-owned session-lock phase. `Engaging` covers a granted lock whose
+/// secure lock frame/locked event has not yet been confirmed; `Lost` is the
+/// permanent fail-closed state after lock client/object loss without a valid
+/// `unlock_and_destroy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionLockPhase {
+    Unlocked,
+    Engaging,
+    Locked,
+    Lost,
+}
+
+impl SessionLockPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unlocked => "unlocked",
+            Self::Engaging => "engaging",
+            Self::Locked => "locked",
+            Self::Lost => "lost",
+        }
+    }
+}
+
+/// Authority-owned lock surface protocol state (minimal
+/// `ext_session_lock_surface_v1` subset).
+pub(crate) struct LockSurfaceRecord {
+    pub lock_surface: ExtSessionLockSurfaceV1,
+    pub connection: ConnectionId,
+    pub output: u32,
+    pub surface_key: SurfaceKey,
+    pub handshake: LockSurfaceHandshake,
+}
+
+/// Per-output lock evidence: at most one lock surface per relevant output.
+struct LockOutputRecord {
+    surface_id: ObjectId,
+    surface_key: SurfaceKey,
+    committed: bool,
+}
+
 pub(crate) struct LayerSurfaceRecord {
     pub layer_surface: ZwlrLayerSurfaceV1,
     pub initial_layer: LayerKind,
@@ -469,6 +524,11 @@ impl ClientRegistry {
     fn drain_disconnects(&self) -> Vec<ConnectionId> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut inner.pending_disconnect)
+    }
+
+    fn is_disconnect_pending(&self, connection: ConnectionId) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending_disconnect.contains(&connection)
     }
 }
 
@@ -751,6 +811,22 @@ pub struct SessionState {
     pub(crate) generations: BTreeMap<SurfaceKey, u64>,
     pub(crate) xdg_records: std::collections::HashMap<ObjectId, XdgSurfaceRecord>,
     pub(crate) layer_records: std::collections::HashMap<ObjectId, LayerSurfaceRecord>,
+    /// Authority-owned ext-session-lock state (M1.4). Lock state survives
+    /// worker replacement and is owned only by the session authority.
+    pub(crate) lock_phase: SessionLockPhase,
+    lock_owner_connection: Option<ConnectionId>,
+    lock_owner_object: Option<ObjectId>,
+    lock_owner: Option<ExtSessionLockV1>,
+    pub(crate) lock_surface_records: std::collections::HashMap<ObjectId, LockSurfaceRecord>,
+    lock_outputs: BTreeMap<u32, LockOutputRecord>,
+    lock_content_order: Vec<SurfaceKey>,
+    lock_required_generation: u64,
+    lock_retain_on_loss: bool,
+    secure_blank_layer: Option<Layer>,
+    pre_lock_wm_focus: Option<SurfaceKey>,
+    lock_rejected_requests: u64,
+    lock_unlocks: u64,
+    lock_surface_commits: u64,
     /// Surfaces that have performed at least one wl_surface commit (used for
     /// `get_layer_surface` already_constructed validation).
     pub(crate) committed_surfaces: BTreeSet<SurfaceKey>,
@@ -976,13 +1052,21 @@ impl SessionState {
                 }
             }
         } else {
+            let lock_active = self.core.lock_active();
             let mut keys: Vec<SurfaceKey> = self
                 .core
                 .scene
                 .keys()
                 .filter(|key| {
-                    self.core.visible.contains(*key)
-                        && !layers.contains(**key)
+                    // While locked, `core.visible` holds only the lock overlay;
+                    // the retained ordinary visible set is reconstructed from
+                    // the hidden ordinary scene entries (all non-layer mapped
+                    // toplevels in unmanaged mode).
+                    (if lock_active {
+                        !self.core.is_lock_scene_key(**key)
+                    } else {
+                        self.core.visible.contains(*key)
+                    }) && !layers.contains(**key)
                         && !removals.contains(*key)
                 })
                 .copied()
@@ -991,6 +1075,7 @@ impl SessionState {
                 if !layers.contains(layer.surface)
                     && !removals.contains(&layer.surface)
                     && !keys.contains(&layer.surface)
+                    && !self.core.is_lock_scene_key(layer.surface)
                 {
                     keys.push(layer.surface);
                 }
@@ -1290,6 +1375,19 @@ impl SessionState {
         if !self.config.wm_enabled {
             return;
         }
+        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            let mut candidate = self.wm.clone();
+            candidate.remove_window(key);
+            self.wm = candidate;
+            if self.core.scene.contains_key(&key) {
+                if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
+                    self.bump_state_generation();
+                    self.apply_effects(effects, 0);
+                }
+            }
+            self.wm_sync_input();
+            return;
+        }
         let had_pending = self.pending_target.is_some();
         let mut candidate = self
             .pending_target
@@ -1324,6 +1422,9 @@ impl SessionState {
 
     fn wm_handle_command(&mut self, command: WmCommand) {
         if !self.config.wm_enabled {
+            return;
+        }
+        if self.core.lock_active() {
             return;
         }
         self.wm_commands = self.wm_commands.saturating_add(1);
@@ -1530,6 +1631,7 @@ impl SessionState {
         if self.pending_target.is_some() && !self.wm_retry_active {
             let _ = self.wm_retry_pending();
         }
+        self.maybe_confirm_lock();
     }
 
     fn apply_effects(&mut self, effects: Vec<Effect>, depth: u32) {
@@ -2884,6 +2986,7 @@ impl SessionState {
     fn drain_disconnects(&mut self) {
         for connection in self.clients.drain_disconnects() {
             self.dispatch_event(Event::DisconnectConnection { connection }, 0);
+            self.handle_lock_owner_lost(connection, true);
             self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
@@ -2900,6 +3003,35 @@ impl SessionState {
 
     pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
         self.committed_surfaces.remove(&key);
+        let maybe_surface_id = self.surfaces.get(&key).map(|surface| surface.id());
+        if let Some(surface_id) = maybe_surface_id {
+            let is_lock_surface = self.lock_surface_records.contains_key(&surface_id)
+                || self.lock_content_order.contains(&key);
+            if is_lock_surface {
+                let connection = key.connection;
+                if self.lock_owner_connection == Some(connection)
+                    && self.clients.is_disconnect_pending(connection)
+                {
+                    self.handle_lock_owner_lost(connection, true);
+                }
+                let retain = self.lock_phase == SessionLockPhase::Lost
+                    && self.lock_retain_on_loss
+                    && self.lock_content_order.contains(&key);
+                if let Some(surface) = self.surfaces.remove(&key) {
+                    let id = surface.id();
+                    self.surface_keys.remove(&id);
+                    self.xdg_records.remove(&id);
+                    self.layer_records.remove(&id);
+                }
+                self.generations.remove(&key);
+                if self.lock_surface_records.contains_key(&surface_id) {
+                    self.drop_lock_surface_by_surface_id(&surface_id, retain);
+                } else if !retain && self.lock_content_order.contains(&key) {
+                    self.drop_lock_surface_by_key(key);
+                }
+                return;
+            }
+        }
         if self.is_layer_key(key) {
             if let Some(surface) = self.surfaces.remove(&key) {
                 let id = surface.id();
@@ -2972,6 +3104,17 @@ impl SessionState {
     }
 
     fn remove_unmanaged_surface_scene(&mut self, key: SurfaceKey) {
+        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            self.input_remove_toplevel(key);
+            if self.core.scene.contains_key(&key) {
+                if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
+                    self.bump_state_generation();
+                    self.apply_effects(effects, 0);
+                }
+            }
+            self.sync_layer_input();
+            return;
+        }
         self.input_remove_toplevel(key);
         if self.layer_stack.mapped_count() > 0 || self.pending_target.is_some() {
             let had_pending = self.pending_target.is_some();
@@ -3010,6 +3153,877 @@ impl SessionState {
             }
         } else {
             self.remove_unmanaged_surface_scene(key);
+        }
+    }
+
+    /*
+     * M1.4 authority-owned ext-session-lock state and fail-closed policy.
+     */
+
+    pub(super) fn lock_can_accept_request(&self) -> bool {
+        self.lock_phase == SessionLockPhase::Unlocked
+    }
+
+    pub(super) fn note_lock_request_rejected(&mut self, connection: ConnectionId) {
+        self.lock_rejected_requests = self.lock_rejected_requests.saturating_add(1);
+        self.bump_state_generation();
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::RejectedSecond,
+            connection: connection.0,
+            count: self.lock_rejected_requests.min(u32::MAX as u64) as u32,
+        });
+        self.set_last_error("session lock request rejected: session already locked");
+    }
+
+    pub(super) fn lock_owner_object_is(&self, lock_id: &ObjectId) -> bool {
+        self.lock_owner_object.as_ref() == Some(lock_id)
+            && matches!(
+                self.lock_phase,
+                SessionLockPhase::Engaging | SessionLockPhase::Locked
+            )
+    }
+
+    pub(super) fn lock_outputs_contains(&self, slot: u32) -> bool {
+        self.lock_outputs.contains_key(&slot)
+    }
+
+    pub(super) fn lock_surface_limit_reached(&self) -> bool {
+        self.lock_surface_records.len() >= MAX_LOCK_SURFACES
+    }
+
+    fn create_internal_solid_snapshot(
+        &mut self,
+        width: u32,
+        height: u32,
+        color: [u8; 4],
+    ) -> Result<(SnapshotId, u32, u32), String> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "internal snapshot overflow".to_string())?;
+        if len == 0 || len > crate::core::MAX_SNAPSHOT_BYTES {
+            return Err("internal snapshot over limit".to_string());
+        }
+        let row = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "internal row overflow".to_string())?;
+        let mut pixels = vec![0u8; len];
+        for chunk in pixels.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&color);
+        }
+        let storage = if self.config.in_process_presenter {
+            SnapshotStorage::Memory(pixels)
+        } else if self.config.snapshot_transport == SnapshotTransport::Arena {
+            let Some(arena) = self.arena.as_mut() else {
+                return Err("snapshot arena missing".to_string());
+            };
+            let Some((offset, alloc_len)) = arena.alloc_slot(len) else {
+                return Err("snapshot arena exhausted".to_string());
+            };
+            // SAFETY: `pixels` is a distinct allocation valid for `len` bytes;
+            // the destination arena slot was just allocated and is not published
+            // while being written; `copy_rows_volatile` handles the copy.
+            if let Err(reason) = unsafe {
+                arena.copy_rows_volatile(offset, pixels.as_ptr(), 0, row, row, height as usize)
+            } {
+                arena.free_slot(offset, alloc_len);
+                return Err(reason.to_string());
+            }
+            SnapshotStorage::Arena {
+                offset,
+                alloc_len,
+                len,
+            }
+        } else {
+            let fd = memfd_create(
+                "pikes-lock-blank",
+                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+            )
+            .map_err(|e| format!("internal snapshot memfd: {e}"))?;
+            ftruncate(&fd, len as u64).map_err(|e| format!("internal snapshot truncate: {e}"))?;
+            let file = File::from(fd);
+            file.write_all_at(&pixels, 0)
+                .map_err(|e| format!("internal snapshot write: {e}"))?;
+            fcntl_add_seals(
+                &file,
+                SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+            )
+            .map_err(|e| format!("internal snapshot seal: {e}"))?;
+            SnapshotStorage::Sealed(file)
+        };
+        let snapshot_id = SnapshotId(self.next_snapshot_id);
+        self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
+        self.snapshots.insert(
+            snapshot_id,
+            SnapshotEntry {
+                storage,
+                width,
+                height,
+                format: PixelFormat::Xrgb8888,
+                sent_epochs: BTreeSet::new(),
+            },
+        );
+        self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(len as u64);
+        self.snapshots_created = self.snapshots_created.saturating_add(1);
+        Ok((snapshot_id, width, height))
+    }
+
+    fn ensure_secure_blank_layer(&mut self) -> Option<Layer> {
+        if let Some(layer) = self.secure_blank_layer {
+            return Some(layer);
+        }
+        match self.create_internal_solid_snapshot(OUTPUT_WIDTH, OUTPUT_HEIGHT, SECURE_BLANK_COLOR) {
+            Ok((snapshot, width, height)) => {
+                let layer = Layer {
+                    surface: SECURE_BLANK_SURFACE,
+                    snapshot,
+                    generation: 1,
+                    width,
+                    height,
+                    x: 0,
+                    y: 0,
+                    tile_width: OUTPUT_WIDTH,
+                    tile_height: OUTPUT_HEIGHT,
+                    format: PixelFormat::Xrgb8888,
+                };
+                self.secure_blank_layer = Some(layer);
+                Some(layer)
+            }
+            Err(err) => {
+                self.set_last_error(format!("secure blank snapshot failed: {err}"));
+                None
+            }
+        }
+    }
+
+    fn lock_visible_layers(&self, override_layer: Option<Layer>) -> Vec<Layer> {
+        let mut out = Vec::new();
+        if let Some(blank) = self.secure_blank_layer {
+            out.push(blank);
+        }
+        for key in &self.lock_content_order {
+            if out.iter().any(|layer| layer.surface == *key) {
+                continue;
+            }
+            let layer = override_layer
+                .filter(|layer| layer.surface == *key)
+                .or_else(|| self.core.scene.get(key).copied());
+            if let Some(layer) = layer {
+                out.push(layer);
+            }
+        }
+        if let Some(layer) = override_layer {
+            if !out
+                .iter()
+                .any(|candidate| candidate.surface == layer.surface)
+            {
+                out.push(layer);
+            }
+        }
+        out
+    }
+
+    fn sync_lock_input(&mut self) {
+        let mut surfaces = Vec::new();
+        for record in self.lock_surface_records.values() {
+            if output_slot_for_index(record.output).is_none() {
+                continue;
+            }
+            surfaces.push(LockInputSurface {
+                surface: record.surface_key,
+                rect: InputRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+                output: record.output,
+                order: record.surface_key.surface,
+            });
+        }
+        let delta = self.input.sync_lock_surfaces(surfaces);
+        self.apply_input_delta(delta);
+    }
+
+    fn set_lock_input_active(&mut self, active: bool) {
+        if active && self.config.wm_enabled {
+            self.wm.clear_consumed();
+        }
+        let delta = self.input.set_lock_active(active);
+        self.apply_input_delta(delta);
+    }
+
+    fn cancel_pending_target_for_lock(&mut self) {
+        if let Some(target) = self.pending_target.take() {
+            if let Some(commit) = target.commit {
+                if !commit.callbacks.is_empty() {
+                    self.complete_callbacks_now(commit.callbacks);
+                }
+                self.release_snapshot(commit.layer.snapshot);
+            }
+        }
+    }
+
+    fn needs_lock_fence(&self) -> bool {
+        if self.config.in_process_presenter {
+            return false;
+        }
+        if self.core.restore_in_progress()
+            || self.core.pending_restore_commits() > 0
+            || self.core.scene_pending()
+            || self.core.override_scene_pending()
+        {
+            return true;
+        }
+        match self.core.phase {
+            WorkerPhase::Running => {
+                self.core.in_flight_len() > 0
+                    || self.core.pending_removes() > 0
+                    || !self.worker_outbound.is_empty()
+            }
+            WorkerPhase::Recovering => {
+                self.core.pending_removes() > 0 || !self.worker_outbound.is_empty()
+            }
+            WorkerPhase::Starting | WorkerPhase::Degraded => false,
+        }
+    }
+
+    fn fence_worker_for_lock(&mut self) {
+        let epoch = self.core.epoch;
+        self.clear_worker_outbound();
+        self.worker.shadow.clear();
+        self.reader_epochs_dirty = true;
+        self.worker.worker_pid = None;
+        self.worker.started_at = None;
+        self.worker.current_fault_marker = None;
+        self.worker.pending_spawn = None;
+        match (self.worker.child.take(), self.worker.ipc.take()) {
+            (Some(mut child), Some(ipc)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(ipc);
+            }
+            (Some(mut child), None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            (None, Some(ipc)) => drop(ipc),
+            (None, None) => {}
+        }
+        self.worker.outstanding_since = None;
+        self.worker.last_progress = Instant::now();
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::WorkerFenced,
+            connection: self.lock_owner_connection.map(|c| c.0).unwrap_or(0),
+            count: 0,
+        });
+        self.dispatch_event(Event::WorkerFence { epoch }, 0);
+    }
+
+    pub(super) fn begin_session_lock(&mut self, lock: &ExtSessionLockV1, connection: ConnectionId) {
+        if self.lock_phase != SessionLockPhase::Unlocked {
+            return;
+        }
+        self.lock_phase = SessionLockPhase::Engaging;
+        self.lock_owner_connection = Some(connection);
+        self.lock_owner_object = Some(lock.id());
+        self.lock_owner = Some(lock.clone());
+        self.lock_required_generation = 0;
+        self.lock_retain_on_loss = false;
+        self.lock_content_order.clear();
+        self.lock_outputs.clear();
+        self.lock_surface_records.clear();
+        self.pre_lock_wm_focus = self.wm.focused();
+        self.cancel_pending_target_for_lock();
+        // Immediately suppress ordinary input routing and emit leave events.
+        self.set_lock_input_active(true);
+        let blank = self.ensure_secure_blank_layer();
+        // Evaluate fence against the pre-lock worker state before sending a lock
+        // scene, then retire/kill the old epoch if it could still publish
+        // unlocked content.
+        let fence = self.needs_lock_fence();
+        if fence {
+            self.fence_worker_for_lock();
+        }
+        let visible = self.lock_visible_layers(None);
+        let effects = match self.core.reduce(Event::LockScene {
+            commit: blank,
+            visible,
+            callback_pending: false,
+        }) {
+            Ok(effects) => effects,
+            Err(err) => {
+                self.set_last_error(format!("lock scene rejected: {err:?}"));
+                // Fail closed: at minimum switch the presented scene to an
+                // empty secure frame (the worker background, never ordinary
+                // client content).
+                match self.core.reduce(Event::LockScene {
+                    commit: None,
+                    visible: Vec::new(),
+                    callback_pending: false,
+                }) {
+                    Ok(effects) => effects,
+                    Err(err) => {
+                        self.set_last_error(format!("empty lock scene rejected: {err:?}"));
+                        Vec::new()
+                    }
+                }
+            }
+        };
+        self.lock_required_generation = self.core.scene_generation;
+        self.bump_state_generation();
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::Requested,
+            connection: connection.0,
+            count: 0,
+        });
+        self.apply_effects(effects, 0);
+        self.maybe_confirm_lock();
+    }
+
+    pub(super) fn register_lock_surface(
+        &mut self,
+        lock_surface: ExtSessionLockSurfaceV1,
+        surface: wl_surface::WlSurface,
+        connection: ConnectionId,
+        output: u32,
+    ) -> Result<(), String> {
+        if output_slot_for_index(output).is_none() {
+            return Err("invalid lock output slot".to_string());
+        }
+        if self.lock_surface_records.len() >= MAX_LOCK_SURFACES {
+            return Err("lock surface limit reached".to_string());
+        }
+        let Some(key) = self.surface_keys.get(&surface.id()).copied() else {
+            return Err("lock surface is not registered".to_string());
+        };
+        let (handshake, serial) = LockSurfaceHandshake::new(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        let surface_id = surface.id();
+        self.lock_surface_records.insert(
+            surface_id.clone(),
+            LockSurfaceRecord {
+                lock_surface: lock_surface.clone(),
+                connection,
+                output,
+                surface_key: key,
+                handshake,
+            },
+        );
+        self.lock_outputs.insert(
+            output,
+            LockOutputRecord {
+                surface_id,
+                surface_key: key,
+                committed: false,
+            },
+        );
+        self.sync_lock_input();
+        lock_surface.configure(serial, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.bump_state_generation();
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::SurfaceCreated,
+            connection: connection.0,
+            count: self.lock_surface_records.len() as u32,
+        });
+        Ok(())
+    }
+
+    pub(super) fn lock_surface_ack_configure(
+        &mut self,
+        surface_id: &ObjectId,
+        serial: u32,
+    ) -> Result<(), LockSurfaceError> {
+        let Some(record) = self.lock_surface_records.get_mut(surface_id) else {
+            return Ok(());
+        };
+        record.handshake.ack_configure(serial)
+    }
+
+    pub(super) fn lock_surface_protocol_error(
+        &mut self,
+        surface_id: &ObjectId,
+        code: ext_session_lock_surface_v1::Error,
+        message: &'static str,
+    ) {
+        let lock_surface = self
+            .lock_surface_records
+            .get(surface_id)
+            .map(|record| record.lock_surface.clone());
+        if let Some(lock_surface) = lock_surface {
+            lock_surface.post_error(code, message);
+        }
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::ProtocolRejected,
+            connection: self
+                .lock_surface_records
+                .get(surface_id)
+                .map(|record| record.connection.0)
+                .unwrap_or(0),
+            count: 0,
+        });
+    }
+
+    fn lock_buffer_size(buffer: &wl_buffer::WlBuffer) -> Option<(u32, u32)> {
+        with_buffer_contents(buffer, |_, _, data| {
+            if data.width <= 0 || data.height <= 0 {
+                return None;
+            }
+            u32::try_from(data.width)
+                .ok()
+                .zip(u32::try_from(data.height).ok())
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn on_lock_surface_commit(
+        &mut self,
+        surface: &wl_surface::WlSurface,
+        key: SurfaceKey,
+        buffer: Option<BufferAssignment>,
+        callbacks: Vec<wl_callback::WlCallback>,
+    ) {
+        let surface_id = surface.id();
+        let Some((lock_surface, handshake, connection, output)) =
+            self.lock_surface_records.get(&surface_id).map(|record| {
+                (
+                    record.lock_surface.clone(),
+                    record.handshake,
+                    record.connection,
+                    record.output,
+                )
+            })
+        else {
+            Self::release_buffer_assignment(buffer);
+            self.complete_callbacks_now(callbacks);
+            return;
+        };
+        if self.lock_owner_connection == Some(connection)
+            && self.clients.is_disconnect_pending(connection)
+        {
+            self.handle_lock_owner_lost(connection, true);
+        }
+        let new_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
+        let buffer_size = match &buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => Self::lock_buffer_size(buffer),
+            _ => None,
+        };
+        let validation = if new_buffer && buffer_size.is_none() {
+            Err(LockSurfaceError::DimensionsMismatch)
+        } else {
+            handshake.validate_commit(if new_buffer { buffer_size } else { None })
+        };
+        if let Err(err) = validation {
+            let (code, message) = match err {
+                LockSurfaceError::CommitBeforeFirstAck => (
+                    ext_session_lock_surface_v1::Error::CommitBeforeFirstAck,
+                    "lock surface committed before first ack_configure",
+                ),
+                LockSurfaceError::NullBuffer => (
+                    ext_session_lock_surface_v1::Error::NullBuffer,
+                    "lock surface committed with a null buffer",
+                ),
+                LockSurfaceError::DimensionsMismatch => (
+                    ext_session_lock_surface_v1::Error::DimensionsMismatch,
+                    "lock surface buffer dimensions do not match configure",
+                ),
+                LockSurfaceError::InvalidSerial => (
+                    ext_session_lock_surface_v1::Error::InvalidSerial,
+                    "invalid lock surface configure serial",
+                ),
+            };
+            lock_surface.post_error(code, message);
+            Self::release_buffer_assignment(buffer);
+            self.complete_callbacks_now(callbacks);
+            self.record_journal(JournalEvent::SessionLock {
+                event: crate::core::journal::LockEventKind::ProtocolRejected,
+                connection: connection.0,
+                count: 0,
+            });
+            return;
+        }
+        if !matches!(
+            self.lock_phase,
+            SessionLockPhase::Engaging | SessionLockPhase::Locked
+        ) {
+            // Lock client/object lost: never present further updates; retain
+            // the last secure lock presentation (or secure blank).
+            Self::release_buffer_assignment(buffer);
+            self.complete_callbacks_now(callbacks);
+            return;
+        }
+        let Some(BufferAssignment::NewBuffer(buffer)) = &buffer else {
+            Self::release_buffer_assignment(buffer);
+            self.complete_callbacks_now(callbacks);
+            return;
+        };
+        let live_bytes = self.live_snapshot_bytes();
+        let budget = self.config.snapshot_budget_bytes;
+        let snapshot_result = self.create_snapshot(buffer, live_bytes, budget);
+        buffer.release();
+        let (snapshot_id, width, height, format) = match snapshot_result {
+            Ok(entry) => {
+                let snapshot_id = SnapshotId(self.next_snapshot_id);
+                self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
+                let width = entry.width;
+                let height = entry.height;
+                let format = entry.format;
+                self.snapshots.insert(snapshot_id, entry);
+                (snapshot_id, width, height, format)
+            }
+            Err(reason) => {
+                self.rejected_commits = self.rejected_commits.saturating_add(1);
+                if reason == "aggregate snapshot budget exceeded" {
+                    self.record_journal(JournalEvent::SnapshotBudgetRefused {
+                        live_bytes,
+                        budget_bytes: budget,
+                    });
+                } else {
+                    self.record_journal(JournalEvent::SnapshotRejected {
+                        reason: snapshot_reject_reason(&reason),
+                    });
+                }
+                self.set_last_error(format!("lock snapshot rejected: {reason}"));
+                self.complete_callbacks_now(callbacks);
+                return;
+            }
+        };
+        let generation = self
+            .generations
+            .entry(key)
+            .and_modify(|g| *g = g.saturating_add(1))
+            .or_insert(1);
+        let generation = *generation;
+        let layer = Layer {
+            surface: key,
+            snapshot: snapshot_id,
+            generation,
+            width,
+            height,
+            x: 0,
+            y: 0,
+            tile_width: OUTPUT_WIDTH,
+            tile_height: OUTPUT_HEIGHT,
+            format,
+        };
+        let visible = self.lock_visible_layers(Some(layer));
+        let callback_pending = !callbacks.is_empty();
+        match self.core.reduce(Event::LockScene {
+            commit: Some(layer),
+            visible,
+            callback_pending,
+        }) {
+            Ok(effects) => {
+                if let Some(record) = self.lock_surface_records.get_mut(&surface_id) {
+                    record.handshake.mark_mapped();
+                }
+                if let Some(output_record) = self.lock_outputs.get_mut(&output) {
+                    if output_record.surface_id == surface_id {
+                        output_record.committed = true;
+                    }
+                }
+                if !self.lock_content_order.contains(&key) {
+                    let slot = self
+                        .lock_outputs
+                        .iter()
+                        .find_map(|(slot, out)| (out.surface_key == key).then_some(*slot));
+                    if let Some(slot) = slot {
+                        self.lock_content_order.push(key);
+                        self.lock_content_order.sort_by_key(|content_key| {
+                            self.lock_outputs
+                                .iter()
+                                .find_map(|(out_slot, out)| {
+                                    (out.surface_key == *content_key).then_some(*out_slot)
+                                })
+                                .unwrap_or(slot)
+                        });
+                    } else {
+                        self.lock_content_order.push(key);
+                    }
+                }
+                self.lock_surface_commits = self.lock_surface_commits.saturating_add(1);
+                self.lock_required_generation = self.core.scene_generation;
+                self.bump_state_generation();
+                self.record_journal(JournalEvent::SessionLock {
+                    event: crate::core::journal::LockEventKind::SurfaceCommitted,
+                    connection: connection.0,
+                    count: self.lock_surface_commits as u32,
+                });
+                if callback_pending {
+                    if let Some(seq) = effects.iter().find_map(|effect| match effect {
+                        Effect::Committed { seq } => Some(*seq),
+                        _ => None,
+                    }) {
+                        self.callbacks.insert(seq, (connection, callbacks));
+                    } else {
+                        self.complete_callbacks_now(callbacks);
+                    }
+                }
+                self.apply_effects(effects, 0);
+                self.maybe_confirm_lock();
+            }
+            Err(err) => {
+                self.rejected_commits = self.rejected_commits.saturating_add(1);
+                self.record_journal(JournalEvent::CommitRejected {
+                    reason: state_error_code(&err),
+                });
+                self.set_last_error(format!("lock commit rejected: {err:?}"));
+                self.complete_callbacks_now(callbacks);
+                self.release_snapshot(snapshot_id);
+            }
+        }
+    }
+
+    pub(super) fn maybe_confirm_lock(&mut self) {
+        if self.lock_phase != SessionLockPhase::Engaging {
+            return;
+        }
+        let Some(lock) = self.lock_owner.clone() else {
+            return;
+        };
+        if self.core.phase != WorkerPhase::Running {
+            return;
+        }
+        if self.core.scene_acked_generation < self.lock_required_generation {
+            return;
+        }
+        for slot in 0..LOCK_OUTPUT_COUNT {
+            let Some(output) = self.lock_outputs.get(&slot) else {
+                return;
+            };
+            if !output.committed {
+                return;
+            }
+            if !self.lock_surface_records.contains_key(&output.surface_id) {
+                return;
+            }
+        }
+        lock.locked();
+        self.lock_phase = SessionLockPhase::Locked;
+        self.bump_state_generation();
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::LockedSent,
+            connection: self.lock_owner_connection.map(|c| c.0).unwrap_or(0),
+            count: self.lock_surface_commits.min(u32::MAX as u64) as u32,
+        });
+    }
+
+    pub(super) fn handle_lock_owner_lost(&mut self, connection: ConnectionId, retain: bool) {
+        if self.lock_owner_connection != Some(connection) {
+            return;
+        }
+        if !matches!(
+            self.lock_phase,
+            SessionLockPhase::Engaging | SessionLockPhase::Locked
+        ) {
+            return;
+        }
+        self.lock_phase = SessionLockPhase::Lost;
+        self.lock_retain_on_loss = retain;
+        self.lock_owner = None;
+        self.lock_owner_object = None;
+        self.lock_owner_connection = None;
+        let delta = self.input.sync_lock_surfaces(Vec::new());
+        self.apply_input_delta(delta);
+        self.bump_state_generation();
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::ClientLost,
+            connection: connection.0,
+            count: u32::from(retain),
+        });
+    }
+
+    fn drop_lock_surface_by_key(&mut self, key: SurfaceKey) {
+        self.lock_content_order
+            .retain(|content_key| *content_key != key);
+        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            let visible = self.lock_visible_layers(None);
+            match self.core.reduce(Event::LockScene {
+                commit: None,
+                visible,
+                callback_pending: false,
+            }) {
+                Ok(effects) => {
+                    self.lock_required_generation = self.core.scene_generation;
+                    self.apply_effects(effects, 0);
+                }
+                Err(err) => self.set_last_error(format!("lock scene removal rejected: {err:?}")),
+            }
+        }
+        self.sync_lock_input();
+        self.maybe_confirm_lock();
+    }
+
+    pub(super) fn drop_lock_surface_by_surface_id(
+        &mut self,
+        surface_id: &ObjectId,
+        retain: bool,
+    ) -> bool {
+        let Some(record) = self.lock_surface_records.remove(surface_id) else {
+            return false;
+        };
+        let key = record.surface_key;
+        let output = record.output;
+        if let Some(output_record) = self.lock_outputs.get(&output) {
+            if output_record.surface_id == *surface_id {
+                self.lock_outputs.remove(&output);
+            }
+        }
+        if retain {
+            // Retain the last committed lock layer in the authority scene; only
+            // drop the protocol object mapping and clear input focus from it.
+            self.sync_lock_input();
+            return true;
+        }
+        self.lock_content_order
+            .retain(|content_key| *content_key != key);
+        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            let visible = self.lock_visible_layers(None);
+            match self.core.reduce(Event::LockScene {
+                commit: None,
+                visible,
+                callback_pending: false,
+            }) {
+                Ok(effects) => {
+                    self.lock_required_generation = self.core.scene_generation;
+                    self.apply_effects(effects, 0);
+                }
+                Err(err) => self.set_last_error(format!("lock scene removal rejected: {err:?}")),
+            }
+        }
+        self.sync_lock_input();
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::SurfaceDestroyed,
+            connection: record.connection.0,
+            count: u32::from(retain),
+        });
+        self.maybe_confirm_lock();
+        true
+    }
+
+    pub(super) fn lock_surface_destroyed(&mut self, surface_id: &ObjectId) {
+        let Some(connection) = self
+            .lock_surface_records
+            .get(surface_id)
+            .map(|record| record.connection)
+        else {
+            return;
+        };
+        if self.lock_owner_connection == Some(connection)
+            && self.clients.is_disconnect_pending(connection)
+        {
+            self.handle_lock_owner_lost(connection, true);
+        }
+        let retain = self.lock_phase == SessionLockPhase::Lost && self.lock_retain_on_loss;
+        self.drop_lock_surface_by_surface_id(surface_id, retain);
+    }
+
+    pub(super) fn lock_object_destroyed(&mut self, lock_id: &ObjectId, connection: ConnectionId) {
+        if self.lock_owner_object.as_ref() != Some(lock_id) {
+            return;
+        }
+        let disconnect = self.clients.is_disconnect_pending(connection);
+        let retain = disconnect || self.lock_phase == SessionLockPhase::Locked;
+        self.handle_lock_owner_lost(connection, retain);
+    }
+
+    /// Valid `unlock_and_destroy`: only the owning lock object's connection
+    /// after the `locked` event was sent unlocks the session.
+    pub(super) fn unlock_session_lock(
+        &mut self,
+        lock_id: &ObjectId,
+        connection: ConnectionId,
+    ) -> Result<(), (ext_session_lock_v1::Error, &'static str)> {
+        if self.lock_owner_object.as_ref() != Some(lock_id) {
+            return Err((
+                ext_session_lock_v1::Error::InvalidUnlock,
+                "session lock object is not the active owner",
+            ));
+        }
+        match self.lock_phase {
+            SessionLockPhase::Engaging => {
+                // Protocol error: unlock requested before locked was sent. The
+                // offending connection is terminated; fail closed and retain.
+                self.handle_lock_owner_lost(connection, true);
+                Err((
+                    ext_session_lock_v1::Error::InvalidUnlock,
+                    "unlock requested before locked event was sent",
+                ))
+            }
+            SessionLockPhase::Locked => {
+                let visible =
+                    self.visible_layers_for(&self.wm, &self.layer_stack, None, &BTreeSet::new());
+                match self.core.reduce(Event::UnlockScene { visible }) {
+                    Ok(effects) => {
+                        self.lock_phase = SessionLockPhase::Unlocked;
+                        self.lock_owner = None;
+                        self.lock_owner_object = None;
+                        self.lock_owner_connection = None;
+                        self.lock_retain_on_loss = false;
+                        self.lock_outputs.clear();
+                        self.lock_surface_records.clear();
+                        self.lock_content_order.clear();
+                        self.lock_required_generation = 0;
+                        self.secure_blank_layer = None;
+                        if self.config.wm_enabled {
+                            if let Some(saved) = self.pre_lock_wm_focus {
+                                let _ = self.wm.focus_surface(saved);
+                            }
+                        }
+                        self.pre_lock_wm_focus = None;
+                        self.set_lock_input_active(false);
+                        self.lock_unlocks = self.lock_unlocks.saturating_add(1);
+                        self.bump_state_generation();
+                        self.record_journal(JournalEvent::SessionLock {
+                            event: crate::core::journal::LockEventKind::Unlocked,
+                            connection: connection.0,
+                            count: self.lock_unlocks.min(u32::MAX as u64) as u32,
+                        });
+                        self.apply_effects(effects, 0);
+                        if self.config.wm_enabled {
+                            self.wm_sync_input();
+                            self.wm_sync_configures();
+                        } else {
+                            self.sync_layer_input();
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.set_last_error(format!("unlock scene rejected: {err:?}"));
+                        Err((
+                            ext_session_lock_v1::Error::InvalidUnlock,
+                            "unlock scene could not be applied",
+                        ))
+                    }
+                }
+            }
+            SessionLockPhase::Unlocked | SessionLockPhase::Lost => Err((
+                ext_session_lock_v1::Error::InvalidUnlock,
+                "unlock requested without an active locked session",
+            )),
+        }
+    }
+
+    pub(super) fn request_lock_destroy(
+        &mut self,
+        lock_id: &ObjectId,
+        connection: ConnectionId,
+    ) -> Option<(ext_session_lock_v1::Error, &'static str)> {
+        if self.lock_owner_object.as_ref() != Some(lock_id) {
+            return None;
+        }
+        match self.lock_phase {
+            SessionLockPhase::Engaging => {
+                // Destroy before locked is legal per spec, but a grant has
+                // already committed the session to fail-closed locking.
+                self.handle_lock_owner_lost(connection, false);
+                None
+            }
+            SessionLockPhase::Locked => {
+                // Protocol error: destroy is invalid after locked was sent.
+                // Connection will be terminated; retain secure lock content.
+                self.handle_lock_owner_lost(connection, true);
+                Some((
+                    ext_session_lock_v1::Error::InvalidDestroy,
+                    "destroy requested while session is locked",
+                ))
+            }
+            SessionLockPhase::Unlocked | SessionLockPhase::Lost => None,
         }
     }
 
@@ -3055,6 +4069,30 @@ impl SessionState {
         mapped: bool,
         removal: bool,
     ) {
+        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            self.layer_stack.set_state(key, state);
+            self.layer_stack.set_mapped(key, mapped);
+            if removal {
+                if self.core.scene.contains_key(&key) {
+                    if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
+                        self.bump_state_generation();
+                        self.apply_effects(effects, 0);
+                    }
+                }
+            } else if mapped {
+                if let Some(base) = self.core.scene.get(&key).copied() {
+                    if let Some(layer) = self.layer_layer_for_in(&self.layer_stack, key, base) {
+                        if layer != base {
+                            if let Ok(effects) = self.core.reduce(Event::RetainCommit { layer }) {
+                                self.apply_effects(effects, 0);
+                            }
+                        }
+                    }
+                }
+            }
+            self.sync_layer_input();
+            return;
+        }
         let had_pending = self.pending_target.is_some();
         let mut target = match self.pending_target.clone() {
             Some(pending) => pending,
@@ -3099,6 +4137,29 @@ impl SessionState {
         connection: ConnectionId,
         callbacks: Vec<wl_callback::WlCallback>,
     ) {
+        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            match self.core.reduce(Event::RetainCommit { layer }) {
+                Ok(effects) => {
+                    self.layer_stack.set_state(key, state);
+                    self.layer_stack.set_mapped(key, true);
+                    self.hidden_commits = self.hidden_commits.saturating_add(1);
+                    self.bump_state_generation();
+                    self.apply_effects(effects, 0);
+                    self.complete_callbacks_now(callbacks);
+                    self.sync_layer_input();
+                }
+                Err(err) => {
+                    self.rejected_commits = self.rejected_commits.saturating_add(1);
+                    self.record_journal(JournalEvent::CommitRejected {
+                        reason: state_error_code(&err),
+                    });
+                    self.set_last_error(format!("layer commit rejected: {err:?}"));
+                    self.complete_callbacks_now(callbacks);
+                    self.release_snapshot(layer.snapshot);
+                }
+            }
+            return;
+        }
         let had_pending = self.pending_target.is_some();
         let mut target = match self.pending_target.clone() {
             Some(pending) => pending,
@@ -3165,6 +4226,17 @@ impl SessionState {
     }
 
     fn drop_layer_key(&mut self, key: SurfaceKey) {
+        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            self.layer_stack.remove(key);
+            if self.core.scene.contains_key(&key) {
+                if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
+                    self.bump_state_generation();
+                    self.apply_effects(effects, 0);
+                }
+            }
+            self.sync_layer_input();
+            return;
+        }
         let had_pending = self.pending_target.is_some();
         let mut target = match self.pending_target.clone() {
             Some(pending) => pending,
@@ -3437,6 +4509,10 @@ impl SessionState {
             self.on_layer_commit(surface, key, buffer, callbacks);
             return;
         }
+        if self.lock_surface_records.contains_key(&surface.id()) {
+            self.on_lock_surface_commit(surface, key, buffer, callbacks);
+            return;
+        }
         let has_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
         if let Some((initial_configure_sent, configured, xdg_surface)) =
             self.xdg_records.get(&surface.id()).map(|record| {
@@ -3531,6 +4607,84 @@ impl SessionState {
                             format,
                         };
                         self.snapshots.insert(snapshot_id, entry);
+                        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked
+                        {
+                            // Ordinary client commits while locked retain state
+                            // without presentation; callbacks complete now so
+                            // invisible clients cannot drive repaint loops.
+                            if self.config.wm_enabled {
+                                let was_new = !self.wm.contains(key);
+                                let mut candidate = self.wm.clone();
+                                if was_new
+                                    && !candidate.map_window(key, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                                {
+                                    self.rejected_commits = self.rejected_commits.saturating_add(1);
+                                    self.record_journal(JournalEvent::CommitRejected {
+                                        reason: state_error_code(&StateError::LayerLimit),
+                                    });
+                                    self.set_last_error("commit rejected: LayerLimit");
+                                    self.complete_callbacks_now(callbacks);
+                                    self.release_snapshot(snapshot_id);
+                                    return;
+                                }
+                                let area = self.usable_area_for(&self.layer_stack);
+                                let tile = candidate.tile_for_area(key, area);
+                                match tile {
+                                    Some(tile) if !tile.is_empty() => {
+                                        layer.x = tile.x;
+                                        layer.y = tile.y;
+                                        layer.tile_width = tile.width;
+                                        layer.tile_height = tile.height;
+                                    }
+                                    _ => {
+                                        layer.tile_width = width.max(1);
+                                        layer.tile_height = height.max(1);
+                                    }
+                                }
+                                match self.core.reduce(Event::RetainCommit { layer }) {
+                                    Ok(effects) => {
+                                        self.wm = candidate;
+                                        self.hidden_commits = self.hidden_commits.saturating_add(1);
+                                        self.bump_state_generation();
+                                        self.apply_effects(effects, 0);
+                                        self.complete_callbacks_now(callbacks);
+                                        self.wm_sync_input();
+                                    }
+                                    Err(err) => {
+                                        self.rejected_commits =
+                                            self.rejected_commits.saturating_add(1);
+                                        self.record_journal(JournalEvent::CommitRejected {
+                                            reason: state_error_code(&err),
+                                        });
+                                        self.set_last_error(format!("commit rejected: {err:?}"));
+                                        self.complete_callbacks_now(callbacks);
+                                        self.release_snapshot(snapshot_id);
+                                    }
+                                }
+                            } else {
+                                match self.core.reduce(Event::RetainCommit { layer }) {
+                                    Ok(effects) => {
+                                        self.hidden_commits = self.hidden_commits.saturating_add(1);
+                                        self.bump_state_generation();
+                                        self.apply_effects(effects, 0);
+                                        self.complete_callbacks_now(callbacks);
+                                        self.update_input_after_commit(surface, key, &layer);
+                                        self.sync_layer_input();
+                                    }
+                                    Err(err) => {
+                                        self.rejected_commits =
+                                            self.rejected_commits.saturating_add(1);
+                                        self.record_journal(JournalEvent::CommitRejected {
+                                            reason: state_error_code(&err),
+                                        });
+                                        self.set_last_error(format!("commit rejected: {err:?}"));
+                                        self.complete_callbacks_now(callbacks);
+                                        self.release_snapshot(snapshot_id);
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         if self.config.wm_enabled {
                             // Resolve a previously deferred WM target first; if it
                             // still cannot be admitted this client commit is
@@ -4873,6 +6027,64 @@ impl SessionState {
             area.x, area.y, area.width, area.height
         ));
         out.push_str(&format!("layer_layout={}\n", self.layer_layout_status()));
+        out.push_str(&format!("lock_phase={}\n", self.lock_phase.label()));
+        out.push_str(&format!(
+            "locked={}\n",
+            u8::from(self.lock_phase != SessionLockPhase::Unlocked)
+        ));
+        out.push_str(&format!(
+            "lock_owner={}\n",
+            self.lock_owner_connection
+                .map(|connection| connection.0.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        out.push_str(&format!(
+            "lock_surfaces={}\n",
+            self.lock_surface_records.len()
+        ));
+        let mut lock_surface_keys: Vec<String> = self
+            .lock_surface_records
+            .values()
+            .map(|record| format!("{}:{}", record.connection.0, record.surface_key.surface))
+            .collect();
+        lock_surface_keys.sort();
+        out.push_str(&format!(
+            "lock_surface_keys={}\n",
+            if lock_surface_keys.is_empty() {
+                "-".to_string()
+            } else {
+                lock_surface_keys.join(",")
+            }
+        ));
+        out.push_str(&format!("lock_outputs={}\n", self.lock_outputs.len()));
+        out.push_str(&format!(
+            "lock_outputs_secure={}\n",
+            self.lock_outputs
+                .values()
+                .filter(|output| output.committed)
+                .count()
+        ));
+        out.push_str(&format!(
+            "lock_content_layers={}\n",
+            self.lock_content_order.len()
+        ));
+        out.push_str(&format!(
+            "lock_required_generation={}\n",
+            self.lock_required_generation
+        ));
+        out.push_str(&format!(
+            "lock_retain_on_loss={}\n",
+            u8::from(self.lock_retain_on_loss)
+        ));
+        out.push_str(&format!(
+            "lock_rejected_requests={}\n",
+            self.lock_rejected_requests
+        ));
+        out.push_str(&format!("lock_unlocks={}\n", self.lock_unlocks));
+        out.push_str(&format!(
+            "lock_surface_commits={}\n",
+            self.lock_surface_commits
+        ));
         out.push_str(&format!(
             "theme_background={}\n",
             self.theme_background.as_deref().unwrap_or("default")
@@ -5420,6 +6632,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     wayland::create_seat_global(&dh);
     wayland::create_data_device_manager_global(&dh);
     wayland::create_layer_shell_global(&dh);
+    wayland::create_session_lock_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
     let output = Output::new(
@@ -5475,6 +6688,20 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         generations: BTreeMap::new(),
         xdg_records: std::collections::HashMap::new(),
         layer_records: std::collections::HashMap::new(),
+        lock_phase: SessionLockPhase::Unlocked,
+        lock_owner_connection: None,
+        lock_owner_object: None,
+        lock_owner: None,
+        lock_surface_records: std::collections::HashMap::new(),
+        lock_outputs: BTreeMap::new(),
+        lock_content_order: Vec::new(),
+        lock_required_generation: 0,
+        lock_retain_on_loss: false,
+        secure_blank_layer: None,
+        pre_lock_wm_focus: None,
+        lock_rejected_requests: 0,
+        lock_unlocks: 0,
+        lock_surface_commits: 0,
         committed_surfaces: BTreeSet::new(),
         input: InputState::new(),
         layer_stack: LayerRegistry::new(),
@@ -5864,6 +7091,20 @@ mod tests {
             generations: BTreeMap::new(),
             xdg_records: std::collections::HashMap::new(),
             layer_records: std::collections::HashMap::new(),
+            lock_phase: SessionLockPhase::Unlocked,
+            lock_owner_connection: None,
+            lock_owner_object: None,
+            lock_owner: None,
+            lock_surface_records: std::collections::HashMap::new(),
+            lock_outputs: BTreeMap::new(),
+            lock_content_order: Vec::new(),
+            lock_required_generation: 0,
+            lock_retain_on_loss: false,
+            secure_blank_layer: None,
+            pre_lock_wm_focus: None,
+            lock_rejected_requests: 0,
+            lock_unlocks: 0,
+            lock_surface_commits: 0,
             committed_surfaces: BTreeSet::new(),
             input: InputState::new(),
             layer_stack: LayerRegistry::new(),
