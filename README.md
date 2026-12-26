@@ -19,7 +19,12 @@ pinned Omarchy, never unrestricted Lua in core), `hyprctl`/IPC/event sockets
 and Quickshell integration belong to an external compatibility adapter, and
 composition/essential visual effects (animations, rounding, blur) belong to
 the replaceable renderer/presenter — not the persistent authority. The
-Hyprland C++ plugin ABI is permanently excluded.
+external adapter now has a bounded **real pinned Lua 5.5.1** vertical slice
+(loads the unmodified pinned Omarchy Hyprland Lua config through a recording
+shim and installs a validated keybinding subset; see D82–D84 and
+`./lab/run lua-adapter-court`); full Omarchy config semantics, `hyprctl`/IPC,
+Quickshell and arbitrary Lua callbacks remain open. The Hyprland C++ plugin
+ABI is permanently excluded.
 
 Pikes is an independent native-Rust display system being developed for Omarchy
 Quattro. The positioning above is the target direction, not a claim of
@@ -249,6 +254,29 @@ This is not a daily-driver compositor yet.
 
 ## What works now (executed in the bounded Docker lab)
 
+- **External real-Lua compatibility adapter vertical slice** (`src/bin/pikes-compat-lua.rs`,
+  `src/compat_adapter/{protocol.rs,hl_shim.lua}`, `src/core/bindings.rs`,
+  `src/session/adapter_ipc.rs`, `tests/lua_adapter_court.rs`,
+  `tests/compat_lua_adapter.rs`, `./lab/run lua-adapter-court`, `lab/lua_audit.sh`,
+  `docs/contracts.md` §37, D82–D84): the pinned system Lua 5.5.1 runs in a
+  separate adapter process/binary (never linked into the authority) over the
+  unmodified pinned Omarchy `config/hypr/hyprland.lua` via a bounded recording
+  `hl.*` shim. Measured audit (`shell-1798325806`): config loads `status=ok`,
+  618 shim lines, 252 `hl.bind` calls; 30 static `hl.*` names/39 tokens; 23
+  `hl.on` registrations recorded (never executed/autostart never replayed);
+  load-time `io.popen`/`os.execute` side effects denied. Adapter validation
+  installs **73 records = 15 native + 58 aliases**, explicitly skipping 179
+  unsupported binds. `SUPER+RETURN` from Omarchy's own config dispatches
+  `omarchy-launch-terminal` asynchronously and opens a real unmodified foot
+  terminal (typing verified); configured workspace/focus/swap/move shortcuts
+  execute directly in Rust with zero adapter/Lua round trips; renderer idle+
+  active kill preserves windows/bindings/config without autostart/terminal
+  replay; lock isolates bindings; adapter kill keeps existing windows/native
+  bindings and drops alias events bounded (<500 ms) with explicit counters;
+  adapter restart/reload reinstall atomically and malformed/hostile configs
+  keep last-known-good (`lua-adapter-court-1798325968`, PASS 1/1). External
+  commands live only in the adapter; authority stores opaque alias tokens and
+  never interprets Lua/shell; agents use the native typed API, not Lua.
 - **Canonical six-operation control protocol + reversible layout transaction
   vertical slice** (`src/core/control.rs`, `src/session/control_plane.rs`,
   `src/control_cli.rs`, `pikes capabilities|inspect|events|validate|apply|
@@ -307,15 +335,16 @@ This is not a daily-driver compositor yet.
 - **Permanent architecture budgets and presentation extraction** (`lab/budgets.env`,
   `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs`,
   `tests/perf_court.rs`, `docs/architecture-budget.md`,
-  `./lab/run budget`/`footprint`/`perf-court`, D67/D71/D73):
-  executable regression gates for trusted production SLOC (25,758 SLOC/34
-  files; total ≤26,500, per-module ≤6,000, focused control budgets), authority
-  ready RSS (4,700 KiB fresh vs 6,144 KiB budget; baseline 4,680 KiB), 400 ms idle CPU/
-  context switches (observed 0/0), steady-state arena allocations/copying
-  (minflt 0, one slot per frame, zero retiring slots, exact snapshot volume),
-  dependency count (64 normal/70 all/125 lock packages), binary size
-  (28,205,176 B unstripped / 2,873,552 B stripped vs 30,000,000/3,145,728 B
-  budgets), release control-plane interference outer safety ceilings (2
+  `./lab/run budget`/`footprint`/`perf-court`, D67/D71/D73/D84):
+  executable regression gates for trusted production SLOC (26,447 SLOC/36
+  files; total ≤26,500, per-module ≤6,000, focused control budgets; external
+  real-Lua adapter measured separately: 1,159/1,400 Rust SLOC + 627/800 shim
+  lines + 1,845,608/580,856 B binary), authority ready RSS (4,708 KiB fresh vs
+  6,144 KiB budget; baseline 4,752 KiB), 400 ms idle CPU/context switches
+  (observed 0/0), steady-state arena allocations/copying (minflt 0, one slot
+  per frame, zero retiring slots, exact snapshot volume), dependency count
+  (64 normal/70 all/125 lock packages), authority binary size (28,385,072 B
+  unstripped / 2,895,904 B stripped vs 30,000,000/3,145,728 B budgets), release control-plane interference outer safety ceilings (2
   sustained readers; concurrent frame p99 within conservative 5×+50 ms bound;
   synthetic-key dispatch within 250 ms) and D73 tightened statistical targets
   (5 patterns × 5 interleaved paired trials: frame p50 delta ≤1 ms, p99 delta
@@ -1030,13 +1059,16 @@ This is not a daily-driver compositor yet.
   mediation remain unimplemented.
 - **No broad window management**: M1.2 `--wm` is an opt-in minimal keyboard
   tiling/focus/workspace layer (fixed 3 workspaces, equal columns, fixed Alt
-  shortcuts). There is no floating layout, gaps setting, user keybinding or WM
-  configuration protocol, multi-output/hotplug, full layer-shell/popups/IME,
-  window rules, focus/urgency stacks or Hyprland/Quickshell compatibility. WM
-  regular tiles remain non-overlapping; explicit overlapping layer stacking is
-  now exercised by M1.3 real waybar + deterministic layer clients and verified
-  against the independent scalar oracle. The default session mode remains
-  unmanaged stacked toplevels.
+  defaults). The external real-Lua adapter can install a validated subset of
+  Omarchy keybinding records (15 native actions + 58 opaque external-command
+  aliases from the pinned config) atomically into the authority; there is no
+  general Hyprland config parser, full bind syntax/mousebinds/options, floating
+  layout, gaps setting, tags/special workspaces, multi-output/hotplug, full
+  layer-shell/popups/IME, window rules, focus/urgency stacks or
+  Hyprland/Quickshell compatibility. WM regular tiles remain non-overlapping;
+  explicit overlapping layer stacking is now exercised by M1.3 real waybar +
+  deterministic layer clients and verified against the independent scalar
+  oracle. The default session mode remains unmanaged stacked toplevels.
 - No session-lock beyond the bounded M1.4 fail-closed subset (no PAM/
   credential handling in the authority—delegated to the trusted locker—no
   physical input, seatd/logind/libseat/VT switching, or production seat
@@ -1046,7 +1078,10 @@ This is not a daily-driver compositor yet.
 - No full Omarchy shell/Hyprland integration and **no real Hyprland
   execution**: M1.5 provides only the bounded native adapter subset
   (`omarchy-state`/workspace/focus) and the Pikes-authored minimal QML slice in
-  real Quickshell 0.3.2 (`./lab/run omarchy-court`); the P0 session supervisor
+  real Quickshell 0.3.2 (`./lab/run omarchy-court`); D82–D84 add only the
+  external real-Lua 5.5.1 keybinding/config-load vertical slice (73 validated
+  records, 179 explicit skips; no window-rule/monitor/animation/gesture/
+  autostart/callback semantics, no `hyprctl`/IPC/Quickshell translation); the P0 session supervisor
   is a separate contract-only path (fresh-auth startup fallback only, reauth
   after session start, non-destructive probes, proven process retirement)
   tested with a POSIX sh fixture (no Hyprland launch into the supervisor, no
@@ -1562,6 +1597,35 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   NOT RUN (recovery/epoch/fencing state machines unchanged; bounded integrated
   1000 smoke and all courts pass); real Hyprland / actual Omarchy shell /
   Xwayland / PAM / physical GPU **NOT RUN (gates OPEN)**.
+
+## External real-Lua compatibility adapter vertical slice status (D82–D84)
+
+- **Strategy:** real pinned Lua 5.5.1 in the external adapter (no Lua subset
+  reimplementation, no Lua linked in authority); required `hl.*` API subset
+  measured empirically (`shell-1798325806`) and recorded in
+  `docs/compatibility-audit.md` §5.1 and `docs/contracts.md` §37.
+- **Command:** `./lab/run lua-adapter-court` (`tests/lua_adapter_court.rs`,
+  feature `lock-fixture,lab-hooks`, `lua-adapter-court-1798325968`) **PASS 1/1**:
+  unmodified pinned config byte-identical copy + real Lua 5.5.1 load (252
+  bind calls) → atomic 73 records (15 native/58 aliases, 179 explicit skips);
+  Omarchy `SUPER+RETURN` → real foot window + typing; native configured
+  shortcuts direct in Rust with zero adapter dispatches; worker idle/active
+  kills preserve windows/bindings/config with no autostart/terminal replay;
+  lock isolation; adapter kill/restart; valid reload; malformed/loop/oversized
+  config last-known-good. Audit command:
+  `./lab/run shell -- sh /pikes/lab/lua_audit.sh` → `shell-1798325806`.
+- **Default suite:** `tests/compat_lua_adapter.rs` 7 tests + `core::bindings`
+  unit tests + `architecture_budget` 3 tests; fresh default suite **290
+  passed + 0 failed + 31 ignored** (`test-1798325858`). Budget/footprint:
+  `budget-1798325983` PASS, `footprint-1798326014` PASS (authority + adapter
+  footprints separate; deps unchanged).
+- **Honest open gates / non-claims:** bounded config-load/keybinding slice
+  only — no full Omarchy config semantics (window rules, monitors, layers,
+  animations, curves, gestures, env effects, timers, arbitrary Lua callbacks,
+  autostart execution), no `hyprctl`/Hyprland IPC/`omarchy-shell`/Quickshell,
+  no PAM/Xwayland/portals/clipboard/IME/physical GPU/DRM/seat/login; no Lua
+  5.4 claim; external command side effects are trusted-config/adapter-owned
+  and not transactional; agents use the native typed API, never generated Lua.
 
 ## Differential compatibility court and release gate status (D68/D72/D77/D78)
 

@@ -25,7 +25,7 @@ check_le() {
 
 # --- Trusted production source size ----------------------------------------
 cd /pikes
-find src -name '*.rs' ! -path 'src/backend/*' ! -name 'lock_fixture.rs' | sort > /tmp/budget-prod-files.txt
+find src -name '*.rs' ! -path 'src/backend/*' ! -path 'src/compat_adapter/*' ! -path 'src/bin/*' ! -name 'lock_fixture.rs' | sort > /tmp/budget-prod-files.txt
 awk '
 FNR == 1 {
     if (NR > 1) print n, raw, prev
@@ -64,6 +64,34 @@ check_sloc_file src/control_cli.rs "$SOURCE_CONTROL_CLI_SLOC_BUDGET"
 SESSION_RAW=$(wc -l < src/session/mod.rs | tr -d ' ')
 check_le source_session_mod_raw_lines "$SESSION_RAW" "$SOURCE_SESSION_MOD_MAX_RAW_LINES_BUDGET"
 
+# --- External real-Lua compatibility adapter (separate from authority) -------
+find src/compat_adapter src/bin -name '*.rs' | sort > /tmp/budget-adapter-files.txt
+awk '
+FNR == 1 {
+    if (NR > 1) print n, raw, prev
+    prev = FILENAME
+    n = 0
+    raw = 0
+    skip = 0
+}
+{
+    raw++
+    if (skip) next
+    t = $0
+    sub(/^[ \t]+/, "", t)
+    if (t ~ /^#\[cfg\(test\)\]/) { skip = 1; next }
+    if (t == "" || t ~ /^\/\// || t ~ /^\/\*/) next
+    n++
+}
+END { if (NR > 0) print n, raw, prev }
+' $(cat /tmp/budget-adapter-files.txt) > /tmp/budget-adapter-sloc.txt
+sort -nr /tmp/budget-adapter-sloc.txt > /tmp/budget-adapter-sloc-ranked.txt
+awk 'NR <= 8 { printf "budget_adapter_sloc=%s path=%s raw=%s\n", $1, $3, $2 }' /tmp/budget-adapter-sloc-ranked.txt
+ADAPTER_RUST_SLOC=$(awk '{ s += $1 } END { print s + 0 }' /tmp/budget-adapter-sloc-ranked.txt)
+check_le adapter_rust_sloc "$ADAPTER_RUST_SLOC" "$ADAPTER_RUST_SLOC_BUDGET"
+ADAPTER_LUA_SHIM_LINES=$(wc -l < src/compat_adapter/hl_shim.lua | tr -d ' ')
+check_le adapter_lua_shim_lines "$ADAPTER_LUA_SHIM_LINES" "$ADAPTER_LUA_SHIM_LINES_BUDGET"
+
 # --- Dependency count -------------------------------------------------------
 LOCK_PACKAGES=$(grep -c '^\[\[package\]\]' Cargo.lock)
 check_le lock_packages "$LOCK_PACKAGES" "$LOCK_PACKAGE_BUDGET"
@@ -85,6 +113,15 @@ UNSTRIPPED=$(stat -c %s /tmp/pikes-budget-unstripped)
 STRIPPED=$(stat -c %s /tmp/pikes-budget-stripped)
 check_le binary_unstripped_bytes "$UNSTRIPPED" "$BINARY_UNSTRIPPED_BYTES_BUDGET"
 check_le binary_stripped_bytes "$STRIPPED" "$BINARY_STRIPPED_BYTES_BUDGET"
+ADAPTER_BIN="$CARGO_TARGET_DIR/release/pikes-compat-lua"
+cp "$ADAPTER_BIN" /tmp/pikes-adapter-unstripped
+cp "$ADAPTER_BIN" /tmp/pikes-adapter-stripped
+strip /tmp/pikes-adapter-stripped
+ADAPTER_UNSTRIPPED=$(stat -c %s /tmp/pikes-adapter-unstripped)
+ADAPTER_STRIPPED=$(stat -c %s /tmp/pikes-adapter-stripped)
+check_le adapter_binary_unstripped_bytes "$ADAPTER_UNSTRIPPED" "$ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
+check_le adapter_binary_stripped_bytes "$ADAPTER_STRIPPED" "$ADAPTER_BINARY_STRIPPED_BYTES_BUDGET"
+printf 'budget_adapter_binary=unstripped_%s stripped_%s\n' "$ADAPTER_UNSTRIPPED" "$ADAPTER_STRIPPED"
 
 # --- Authority ready RSS and idle CPU/context switches ----------------------
 rm -rf /tmp/budget-run /tmp/budget-session.log

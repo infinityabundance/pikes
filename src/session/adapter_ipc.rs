@@ -1,0 +1,472 @@
+//! Private authority IPC for the external real-Lua compatibility adapter.
+//!
+//! The authority binds `<runtime>/adapter.sock` (0700 runtime dir, peer UID
+//! checked) and accepts at most one active adapter connection with bounded
+//! nonblocking reads/writes. The adapter installs validated binding records
+//! atomically; responses and asynchronous `dispatch <alias>` events share the
+//! same line protocol. Input dispatch never waits on the adapter: if no
+//! adapter is connected or its bounded write buffer is full, an alias dispatch
+//! is dropped and counted while native bindings and the last-known-good
+//! binding table remain active.
+
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+
+use rustix::net::sockopt::socket_peercred;
+
+use super::SessionState;
+use crate::core::bindings::{
+    parse_action_token, validate_alias, BindingAction, BindingRecord, BindingTable,
+    MAX_ALIAS_BYTES, MAX_BINDINGS,
+};
+
+const SOCKET_NAME: &str = "adapter.sock";
+const MAX_ADAPTER_LINE_BYTES: usize = 512;
+const MAX_ADAPTER_WRITE_BUF: usize = 8192;
+const MAX_ADAPTER_LINES_PER_SERVICE: usize = 16;
+
+struct PendingInstall {
+    token: u64,
+    expected: usize,
+    records: Vec<BindingRecord>,
+    error: Option<&'static str>,
+}
+
+struct AdapterConnection {
+    stream: UnixStream,
+    read_buf: [u8; MAX_ADAPTER_LINE_BYTES],
+    read_len: usize,
+    write_buf: Vec<u8>,
+    write_offset: usize,
+    pending: Option<PendingInstall>,
+}
+
+impl AdapterConnection {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            read_buf: [0; MAX_ADAPTER_LINE_BYTES],
+            read_len: 0,
+            write_buf: Vec::new(),
+            write_offset: 0,
+            pending: None,
+        }
+    }
+
+    fn queue(&mut self, bytes: &[u8]) -> bool {
+        if self.write_buf.len().saturating_add(bytes.len()) > MAX_ADAPTER_WRITE_BUF {
+            return false;
+        }
+        self.write_buf.extend_from_slice(bytes);
+        true
+    }
+}
+
+/// Authority-owned adapter socket, connection state and active binding table.
+pub(super) struct AdapterBridge {
+    socket_path: PathBuf,
+    listener: Option<UnixListener>,
+    connection: Option<AdapterConnection>,
+    bindings: BindingTable,
+    accepted: u64,
+    disconnects: u64,
+    installs_ok: u64,
+    installs_rejected: u64,
+    dispatch_queued: u64,
+    dispatch_dropped: u64,
+}
+
+impl AdapterBridge {
+    pub(super) fn new(runtime_dir: &Path) -> Self {
+        let socket_path = runtime_dir.join(SOCKET_NAME);
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).ok().and_then(|listener| {
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+            listener.set_nonblocking(true).ok().map(|_| listener)
+        });
+        Self {
+            socket_path,
+            listener,
+            connection: None,
+            bindings: BindingTable::new(),
+            accepted: 0,
+            disconnects: 0,
+            installs_ok: 0,
+            installs_rejected: 0,
+            dispatch_queued: 0,
+            dispatch_dropped: 0,
+        }
+    }
+
+    pub(super) fn listener_ref(&self) -> Option<&UnixListener> {
+        self.listener.as_ref()
+    }
+
+    pub(super) fn connection_ref(&self) -> Option<&UnixStream> {
+        self.connection.as_ref().map(|conn| &conn.stream)
+    }
+
+    pub(super) fn wants_write(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|conn| conn.write_offset < conn.write_buf.len())
+    }
+
+    pub(super) fn match_action(&self, keycode: u32, depressed: u32) -> Option<BindingAction> {
+        self.bindings.match_action(keycode, depressed)
+    }
+
+    pub(super) fn dispatch_alias(&mut self, alias: &str) {
+        if validate_alias(alias).is_err() {
+            self.dispatch_dropped = self.dispatch_dropped.saturating_add(1);
+            return;
+        }
+        let line = format!("dispatch {alias}\n");
+        let queued = self
+            .connection
+            .as_mut()
+            .is_some_and(|conn| conn.queue(line.as_bytes()));
+        if queued {
+            self.dispatch_queued = self.dispatch_queued.saturating_add(1);
+        } else {
+            self.dispatch_dropped = self.dispatch_dropped.saturating_add(1);
+        }
+    }
+
+    pub(super) fn accept(&mut self) {
+        let Some(listener) = self.listener.as_ref() else {
+            return;
+        };
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_) => return,
+        };
+        let same_uid = socket_peercred(&stream)
+            .ok()
+            .is_some_and(|cred| cred.uid.as_raw() == rustix::process::getuid().as_raw());
+        if !same_uid || stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        if self.connection.take().is_some() {
+            self.disconnects = self.disconnects.saturating_add(1);
+        }
+        self.accepted = self.accepted.saturating_add(1);
+        self.connection = Some(AdapterConnection::new(stream));
+    }
+
+    pub(super) fn service(&mut self) {
+        if self.connection.is_none() {
+            return;
+        }
+        if !self.flush_writes() {
+            self.drop_connection();
+            return;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut close = false;
+        if let Some(conn) = self.connection.as_mut() {
+            if conn.read_len < conn.read_buf.len() {
+                match conn.stream.read(&mut conn.read_buf[conn.read_len..]) {
+                    Ok(0) => close = true,
+                    Ok(n) => conn.read_len += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => close = true,
+                }
+            }
+            while let Some(pos) = conn.read_buf[..conn.read_len]
+                .iter()
+                .position(|&b| b == b'\n')
+            {
+                let Ok(text) = std::str::from_utf8(&conn.read_buf[..pos]) else {
+                    close = true;
+                    break;
+                };
+                lines.push(text.trim().to_string());
+                conn.read_buf.copy_within(pos + 1..conn.read_len, 0);
+                conn.read_len -= pos + 1;
+                if lines.len() >= MAX_ADAPTER_LINES_PER_SERVICE {
+                    break;
+                }
+            }
+            if conn.read_len == conn.read_buf.len() {
+                close = true;
+            }
+        }
+        if close {
+            self.drop_connection();
+        }
+        for line in lines {
+            if self.connection.is_none() {
+                break;
+            }
+            self.handle_line(&line);
+        }
+        if !self.flush_writes() {
+            self.drop_connection();
+        }
+    }
+
+    fn flush_writes(&mut self) -> bool {
+        let Some(conn) = self.connection.as_mut() else {
+            return true;
+        };
+        while conn.write_offset < conn.write_buf.len() {
+            match conn.stream.write(&conn.write_buf[conn.write_offset..]) {
+                Ok(0) => return false,
+                Ok(n) => conn.write_offset += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+                Err(_) => return false,
+            }
+        }
+        conn.write_buf.clear();
+        conn.write_offset = 0;
+        true
+    }
+
+    fn drop_connection(&mut self) {
+        if let Some(conn) = self.connection.take() {
+            let _ = conn.stream.shutdown(Shutdown::Both);
+            self.disconnects = self.disconnects.saturating_add(1);
+        }
+    }
+
+    fn respond(&mut self, line: &str) {
+        if let Some(conn) = self.connection.as_mut() {
+            if !conn.queue(line.as_bytes()) {
+                self.drop_connection();
+            }
+        }
+    }
+
+    fn finish_rejected(&mut self, reason: &str) {
+        self.installs_rejected = self.installs_rejected.saturating_add(1);
+        let response = format!("err {reason}\n");
+        self.respond(&response);
+    }
+
+    fn handle_line(&mut self, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        match parts.first().copied() {
+            Some("hello") => {
+                if parts.len() == 2 && parts[1] == "1" {
+                    self.respond("ok hello\n");
+                } else {
+                    self.respond("err unsupported_protocol\n");
+                }
+            }
+            Some("install") => {
+                let parsed = match (parts.len(), parts.get(1), parts.get(2)) {
+                    (3, Some(token), Some(count)) => {
+                        token.parse::<u64>().ok().zip(count.parse::<usize>().ok())
+                    }
+                    _ => None,
+                };
+                let (token, expected, error) = match parsed {
+                    Some((token, count)) if count <= MAX_BINDINGS => (token, count, None),
+                    Some((token, _)) => (token, 0, Some("too_many_bindings")),
+                    None => (0, 0, Some("invalid_install_header")),
+                };
+                if let Some(conn) = self.connection.as_mut() {
+                    conn.pending = Some(PendingInstall {
+                        token,
+                        expected,
+                        records: Vec::with_capacity(expected.min(MAX_BINDINGS)),
+                        error,
+                    });
+                }
+            }
+            Some("rec") => {
+                let Some(pending) = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.pending.as_mut())
+                else {
+                    self.respond("err no_install\n");
+                    return;
+                };
+                if pending.error.is_some() {
+                    return;
+                }
+                let parsed = match parts.len() {
+                    5 => match (parts[1].parse::<u32>(), parts[2].parse::<u32>()) {
+                        (Ok(modifiers), Ok(keycode)) => {
+                            let action = match parts[3] {
+                                "native" => match parse_action_token(parts[4]) {
+                                    Ok(action) => Ok(action),
+                                    Err(err) => Err(err.label()),
+                                },
+                                "alias" => {
+                                    if parts[4].len() > MAX_ALIAS_BYTES
+                                        || validate_alias(parts[4]).is_err()
+                                    {
+                                        Err("invalid_alias")
+                                    } else {
+                                        Ok(BindingAction::DispatchAlias(parts[4].to_string()))
+                                    }
+                                }
+                                _ => Err("invalid_action"),
+                            };
+                            action.map(|action| BindingRecord {
+                                keycode,
+                                modifiers,
+                                action,
+                            })
+                        }
+                        _ => Err("invalid_record"),
+                    },
+                    _ => Err("invalid_record"),
+                };
+                match parsed {
+                    Ok(record) if pending.records.len() < pending.expected => {
+                        pending.records.push(record);
+                    }
+                    Ok(_) => pending.error = Some("record_count_mismatch"),
+                    Err(reason) => pending.error = Some(reason),
+                }
+            }
+            Some("end") => {
+                let token = match parts.len() {
+                    2 => parts[1].parse::<u64>().ok(),
+                    _ => None,
+                };
+                let pending = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.pending.take());
+                let Some(pending) = pending else {
+                    self.finish_rejected("no_install");
+                    return;
+                };
+                if let Some(reason) = pending.error {
+                    self.finish_rejected(reason);
+                    return;
+                }
+                let Some(token) = token else {
+                    self.finish_rejected("invalid_install_end");
+                    return;
+                };
+                if pending.token != token {
+                    self.finish_rejected("install_token_mismatch");
+                    return;
+                }
+                if pending.records.len() != pending.expected {
+                    self.finish_rejected("record_count_mismatch");
+                    return;
+                }
+                match self.bindings.install(pending.records) {
+                    Ok(summary) => {
+                        self.installs_ok = self.installs_ok.saturating_add(1);
+                        let response = format!(
+                            "ok install gen={} records={} native={} aliases={}\n",
+                            summary.generation, summary.records, summary.native, summary.aliases
+                        );
+                        self.respond(&response);
+                    }
+                    Err(err) => {
+                        self.installs_rejected = self.installs_rejected.saturating_add(1);
+                        let response = format!("err {}\n", err.label());
+                        self.respond(&response);
+                    }
+                }
+            }
+            _ => self.respond("err unknown_command\n"),
+        }
+    }
+
+    pub(super) fn status_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "adapter_socket={}\n",
+            if self.listener.is_some() {
+                "present"
+            } else {
+                "missing"
+            }
+        ));
+        out.push_str(&format!(
+            "adapter_connected={}\n",
+            u8::from(self.connection.is_some())
+        ));
+        out.push_str(&format!("adapter_accepted={}\n", self.accepted));
+        out.push_str(&format!("adapter_disconnects={}\n", self.disconnects));
+        out.push_str(&format!("adapter_installs_ok={}\n", self.installs_ok));
+        out.push_str(&format!(
+            "adapter_installs_rejected={}\n",
+            self.installs_rejected
+        ));
+        out.push_str(&format!(
+            "adapter_dispatch_queued={}\n",
+            self.dispatch_queued
+        ));
+        out.push_str(&format!(
+            "adapter_dispatch_dropped={}\n",
+            self.dispatch_dropped
+        ));
+        out.push_str(&format!(
+            "bindings_installed={}\n",
+            u8::from(self.bindings.is_installed())
+        ));
+        out.push_str(&format!(
+            "bindings_records={}\n",
+            self.bindings.record_count()
+        ));
+        out.push_str(&format!(
+            "bindings_native={}\n",
+            self.bindings.native_count()
+        ));
+        out.push_str(&format!(
+            "bindings_aliases={}\n",
+            self.bindings.alias_count()
+        ));
+        out.push_str(&format!(
+            "bindings_generation={}\n",
+            self.bindings.generation()
+        ));
+        out.push_str(&format!(
+            "bindings_rejected={}\n",
+            self.bindings.rejected_count()
+        ));
+        out.push_str(&format!(
+            "bindings_last_error={}\n",
+            self.bindings.last_error().unwrap_or("-")
+        ));
+        out
+    }
+
+    pub(super) fn cleanup(&mut self) {
+        self.drop_connection();
+        self.listener = None;
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl SessionState {
+    pub(super) fn adapter_match_and_dispatch(&mut self, keycode: u32, depressed: u32) -> bool {
+        if !self.config.wm_enabled || self.core.lock_active() {
+            return false;
+        }
+        let Some(action) = self.adapter.match_action(keycode, depressed) else {
+            return false;
+        };
+        self.wm.consume_key(keycode);
+        match action {
+            BindingAction::Native(command) => self.wm_handle_command(command),
+            BindingAction::DispatchAlias(alias) => self.adapter.dispatch_alias(&alias),
+        }
+        true
+    }
+
+    pub(super) fn adapter_accept(&mut self) {
+        self.adapter.accept();
+    }
+
+    pub(super) fn adapter_service(&mut self) {
+        self.adapter.service();
+    }
+}

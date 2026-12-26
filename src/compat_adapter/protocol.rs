@@ -1,0 +1,594 @@
+// Shared, dependency-free validation/translation protocol for the external Lua
+// compatibility adapter (`pikes-compat-lua`). This module is outside the
+// trusted authority: it is compiled into the adapter binary and included by the
+// default-suite protocol tests, never linked into `pikes` or the authority.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+
+pub const ADAPTER_PROTOCOL_VERSION: u32 = 1;
+pub const HELLO_LINE: &str = "hello 1\n";
+pub const MAX_BINDINGS: usize = 128;
+pub const MAX_ALIAS_BYTES: usize = 64;
+pub const MAX_COMMAND_BYTES: usize = 1024;
+pub const MAX_DESCRIPTION_BYTES: usize = 256;
+pub const MAX_KEYS_BYTES: usize = 256;
+pub const MAX_OPTIONS_BYTES: usize = 128;
+pub const MAX_SHIM_OUTPUT_BYTES: usize = 512 * 1024;
+pub const MAX_CONFIG_BYTES: usize = 512 * 1024;
+pub const MAX_RAW_BINDS: usize = 1024;
+
+pub const MOD_SHIFT: u32 = 1 << 0;
+pub const MOD_CONTROL: u32 = 1 << 2;
+pub const MOD_ALT: u32 = 1 << 3;
+pub const MOD_SUPER: u32 = 1 << 6;
+pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
+
+/// Closed native WM action vocabulary accepted from the adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeAction {
+    FocusPrev,
+    FocusNext,
+    SwapPrev,
+    SwapNext,
+    SwitchWorkspace(usize),
+    MoveFocusedToWorkspace(usize),
+}
+
+impl NativeAction {
+    /// Parse the shim's canonical native payload.
+    pub fn from_shim_payload(payload: &str) -> Option<Self> {
+        match payload {
+            "focus_prev" => Some(Self::FocusPrev),
+            "focus_next" => Some(Self::FocusNext),
+            "swap_prev" => Some(Self::SwapPrev),
+            "swap_next" => Some(Self::SwapNext),
+            other => {
+                if let Some(raw) = other.strip_prefix("switch_workspace:") {
+                    let n = parse_slot(raw)?;
+                    Some(Self::SwitchWorkspace(n))
+                } else if let Some(raw) = other.strip_prefix("move_focused_to_workspace:") {
+                    let n = parse_slot(raw)?;
+                    Some(Self::MoveFocusedToWorkspace(n))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Authority wire action token (closed set in `core::bindings`).
+    pub fn wire_token(self) -> String {
+        match self {
+            Self::FocusPrev => "focus_prev".to_string(),
+            Self::FocusNext => "focus_next".to_string(),
+            Self::SwapPrev => "swap_prev".to_string(),
+            Self::SwapNext => "swap_next".to_string(),
+            Self::SwitchWorkspace(n) => format!("workspace:{n}"),
+            Self::MoveFocusedToWorkspace(n) => format!("move_workspace:{n}"),
+        }
+    }
+}
+
+fn parse_slot(raw: &str) -> Option<usize> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: usize = raw.parse().ok()?;
+    (value < 3).then_some(value)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireAction {
+    Native(NativeAction),
+    Alias(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireBinding {
+    pub modifiers: u32,
+    pub keycode: u32,
+    pub action: WireAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawBind {
+    pub keys: String,
+    pub description: String,
+    pub class: String,
+    pub payload: String,
+    pub options: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShimReport {
+    pub lua_version: String,
+    pub config: String,
+    pub raw_binds: Vec<RawBind>,
+    pub bind_calls: usize,
+    pub records: usize,
+    pub counts: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Translation {
+    pub bindings: Vec<WireBinding>,
+    pub aliases: Vec<(String, String)>,
+    pub native_count: usize,
+    pub alias_count: usize,
+    pub skipped_total: usize,
+    pub skipped_reasons: Vec<(String, usize)>,
+    pub duplicate_shadows: usize,
+    pub raw_binds: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallResponse {
+    pub generation: u64,
+    pub records: usize,
+    pub native: usize,
+    pub aliases: usize,
+}
+
+fn unescape(value: &str, max_bytes: usize) -> Result<String, String> {
+    if value.len() > max_bytes.saturating_mul(2) {
+        return Err("shim field too long".to_string());
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('n') => out.push('\n'),
+                _ => return Err("invalid shim escape".to_string()),
+            }
+        } else {
+            out.push(ch);
+        }
+        if out.len() > max_bytes {
+            return Err("shim field too long".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_count(raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| "invalid shim numeric field".to_string())
+}
+
+/// Parse the bounded line protocol emitted by `hl_shim.lua`. Refuses an
+/// errored/overflowed/unsupported-Lua run rather than accepting partial data.
+pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
+    if text.len() > MAX_SHIM_OUTPUT_BYTES {
+        return Err("shim output too large".to_string());
+    }
+    let mut lua_version = String::new();
+    let mut config = String::new();
+    let mut status: Option<String> = None;
+    let mut error: Option<String> = None;
+    let mut raw_binds = Vec::new();
+    let mut bind_calls = 0usize;
+    let mut records = 0usize;
+    let mut counts = BTreeMap::new();
+    let mut overflow = false;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields[0] {
+            "shim_version" => {
+                let version = *fields.get(1).unwrap_or(&"");
+                if version != "1" {
+                    return Err("unsupported shim version".to_string());
+                }
+            }
+            "lua_version" => lua_version = unescape(fields.get(1).unwrap_or(&""), 128)?,
+            "config" => {
+                if fields.len() == 2 {
+                    config = unescape(fields[1], 1024)?;
+                }
+            }
+            "status" => status = Some(fields.get(1).unwrap_or(&"").to_string()),
+            "error" => error = Some(unescape(fields.get(1).unwrap_or(&""), 512)?),
+            "records" => records = parse_count(fields.get(1).unwrap_or(&""))?,
+            "bind_calls" => bind_calls = parse_count(fields.get(1).unwrap_or(&""))?,
+            "overflow" => overflow = true,
+            "count" => {
+                let key = unescape(fields.get(1).unwrap_or(&""), 128)?;
+                let value = parse_count(fields.get(2).unwrap_or(&""))?;
+                counts.insert(key, value as u64);
+            }
+            "bind" => {
+                if fields.len() != 6 {
+                    return Err("malformed shim bind record".to_string());
+                }
+                if raw_binds.len() >= MAX_RAW_BINDS {
+                    return Err("too many shim bind records".to_string());
+                }
+                let keys = unescape(fields[1], MAX_KEYS_BYTES)?;
+                let description = unescape(fields[2], MAX_DESCRIPTION_BYTES)?;
+                let class = fields[3].to_string();
+                if !matches!(class.as_str(), "native" | "exec" | "unsupported") {
+                    return Err("unsupported shim bind class".to_string());
+                }
+                let payload = unescape(fields[4], MAX_COMMAND_BYTES)?;
+                let options = unescape(fields[5], MAX_OPTIONS_BYTES)?;
+                raw_binds.push(RawBind {
+                    keys,
+                    description,
+                    class,
+                    payload,
+                    options,
+                });
+            }
+            "event" | "access" | "global" => {}
+            other => return Err(format!("unknown shim line tag: {}", truncate(other, 32))),
+        }
+    }
+    if !lua_version.starts_with("Lua 5.5") {
+        return Err(format!(
+            "unsupported Lua runtime: {}",
+            truncate(&lua_version, 64)
+        ));
+    }
+    if status.as_deref() != Some("ok") {
+        let detail = error.unwrap_or_else(|| "missing shim status".to_string());
+        return Err(format!("lua error: {}", truncate(&detail, 256)));
+    }
+    if overflow {
+        return Err("shim record overflow".to_string());
+    }
+    Ok(ShimReport {
+        lua_version,
+        config,
+        raw_binds,
+        bind_calls,
+        records,
+        counts,
+    })
+}
+
+fn truncate(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
+fn supported_keycode(keycode: u32) -> bool {
+    matches!(keycode, 1..=54 | 56..=58 | 103 | 105 | 106 | 108)
+}
+
+fn parse_modifier(token: &str) -> Option<u32> {
+    match token.to_ascii_uppercase().as_str() {
+        "SUPER" | "LOGO" | "WIN" | "MOD4" | "SUPER_L" | "SUPER_R" => Some(MOD_SUPER),
+        "SHIFT" => Some(MOD_SHIFT),
+        "CTRL" | "CONTROL" | "CTRL_L" | "CTRL_R" => Some(MOD_CONTROL),
+        "ALT" | "MOD1" | "ALT_L" | "ALT_R" => Some(MOD_ALT),
+        _ => None,
+    }
+}
+
+fn parse_key_token(token: &str) -> Option<u32> {
+    let lower = token.to_ascii_lowercase();
+    if let Some(raw) = lower.strip_prefix("code:") {
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let xkb: u32 = raw.parse().ok()?;
+        if xkb < 8 {
+            return None;
+        }
+        let keycode = xkb - 8;
+        return supported_keycode(keycode).then_some(keycode);
+    }
+    let upper = token.to_ascii_uppercase();
+    if upper.len() == 1 {
+        let ch = upper.as_bytes()[0];
+        let keycode = match ch {
+            b'A' => 30,
+            b'B' => 48,
+            b'C' => 46,
+            b'D' => 32,
+            b'E' => 18,
+            b'F' => 33,
+            b'G' => 34,
+            b'H' => 35,
+            b'I' => 23,
+            b'J' => 36,
+            b'K' => 37,
+            b'L' => 38,
+            b'M' => 50,
+            b'N' => 49,
+            b'O' => 24,
+            b'P' => 25,
+            b'Q' => 16,
+            b'R' => 19,
+            b'S' => 31,
+            b'T' => 20,
+            b'U' => 22,
+            b'V' => 47,
+            b'W' => 17,
+            b'X' => 45,
+            b'Y' => 21,
+            b'Z' => 44,
+            b'1' => 2,
+            b'2' => 3,
+            b'3' => 4,
+            b'4' => 5,
+            b'5' => 6,
+            b'6' => 7,
+            b'7' => 8,
+            b'8' => 9,
+            b'9' => 10,
+            b'0' => 11,
+            _ => return None,
+        };
+        return Some(keycode);
+    }
+    let keycode = match upper.as_str() {
+        "RETURN" | "ENTER" => 28,
+        "ESCAPE" | "ESC" => 1,
+        "TAB" => 15,
+        "BACKSPACE" => 14,
+        "SPACE" => 57,
+        "LEFT" => 105,
+        "RIGHT" => 106,
+        "UP" => 103,
+        "DOWN" => 108,
+        "COMMA" => 51,
+        "PERIOD" | "DOT" => 52,
+        "SLASH" => 53,
+        "MINUS" => 12,
+        "EQUAL" => 13,
+        "GRAVE" => 41,
+        "BACKSLASH" => 43,
+        "SEMICOLON" => 39,
+        "APOSTROPHE" => 40,
+        _ => return None,
+    };
+    Some(keycode)
+}
+
+/// Parse a chord such as `SUPER + RETURN`, `SUPER + SHIFT + code:10` or
+/// `SUPER + LEFT` into `(modifiers, keycode)`. Requires at least one known
+/// modifier and a keycode present in the authority's static keymap.
+pub fn parse_chord(keys: &str) -> Result<(u32, u32), String> {
+    if keys.is_empty() || keys.len() > MAX_KEYS_BYTES {
+        return Err("invalid chord length".to_string());
+    }
+    let parts: Vec<&str> = keys.split('+').map(str::trim).collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+        return Err("chord needs a modifier and a key".to_string());
+    }
+    let mut modifiers = 0u32;
+    for token in &parts[..parts.len() - 1] {
+        let modifier = parse_modifier(token).ok_or_else(|| "unsupported modifier".to_string())?;
+        modifiers |= modifier;
+    }
+    if modifiers == 0 || modifiers & !MOD_ALLOWED_MASK != 0 {
+        return Err("invalid modifiers".to_string());
+    }
+    let keycode =
+        parse_key_token(parts[parts.len() - 1]).ok_or_else(|| "unsupported key".to_string())?;
+    Ok((modifiers, keycode))
+}
+
+fn validate_command(payload: &str) -> Result<String, String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_COMMAND_BYTES {
+        return Err("invalid command length".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\u{7f}') {
+        return Err("command contains control characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= MAX_ALIAS_BYTES
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+struct Candidate {
+    keycode: u32,
+    modifiers: u32,
+    action: CandidateAction,
+}
+
+enum CandidateAction {
+    Native(NativeAction),
+    Exec(String),
+}
+
+/// Translate recorded declarative bindings into validated native/alias wire
+/// records. Unsupported constructs are counted and skipped explicitly;
+/// structural/validation failures reject the entire configuration so the
+/// adapter retains its last-known-good installation.
+pub fn translate(report: &ShimReport) -> Result<Translation, String> {
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut index: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
+    let mut skipped_total = 0usize;
+    let mut duplicate_shadows = 0usize;
+    let mut skip = |reason: &str| {
+        *skipped.entry(reason.to_string()).or_insert(0) += 1;
+    };
+    for raw in &report.raw_binds {
+        if raw.class == "unsupported" {
+            let reason = raw.payload.split(':').next().unwrap_or("unsupported");
+            let reason = if reason.is_empty() {
+                "unsupported"
+            } else {
+                reason
+            };
+            skip(reason);
+            skipped_total += 1;
+            continue;
+        }
+        if raw
+            .options
+            .split(',')
+            .any(|opt| !opt.is_empty() && opt != "description")
+        {
+            skip("option_unsupported");
+            skipped_total += 1;
+            continue;
+        }
+        let Ok((modifiers, keycode)) = parse_chord(&raw.keys) else {
+            skip("keys_unsupported");
+            skipped_total += 1;
+            continue;
+        };
+        let action = if raw.class == "native" {
+            let Some(native) = NativeAction::from_shim_payload(&raw.payload) else {
+                skip("action_unsupported");
+                skipped_total += 1;
+                continue;
+            };
+            CandidateAction::Native(native)
+        } else {
+            let Ok(command) = validate_command(&raw.payload) else {
+                skip("command_invalid");
+                skipped_total += 1;
+                continue;
+            };
+            CandidateAction::Exec(command)
+        };
+        let chord = (modifiers, keycode);
+        if let Some(&existing) = index.get(&chord) {
+            candidates[existing] = Candidate {
+                keycode,
+                modifiers,
+                action,
+            };
+            duplicate_shadows += 1;
+        } else {
+            index.insert(chord, candidates.len());
+            candidates.push(Candidate {
+                keycode,
+                modifiers,
+                action,
+            });
+        }
+    }
+    if candidates.len() > MAX_BINDINGS {
+        return Err("too_many_bindings".to_string());
+    }
+    let mut bindings = Vec::with_capacity(candidates.len());
+    let mut aliases = Vec::new();
+    let mut native_count = 0usize;
+    for candidate in candidates {
+        let action = match candidate.action {
+            CandidateAction::Native(native) => {
+                native_count += 1;
+                WireAction::Native(native)
+            }
+            CandidateAction::Exec(command) => {
+                let alias = format!("c{}", bindings.len());
+                if !validate_alias(&alias) {
+                    return Err("invalid_alias".to_string());
+                }
+                aliases.push((alias.clone(), command));
+                WireAction::Alias(alias)
+            }
+        };
+        bindings.push(WireBinding {
+            modifiers: candidate.modifiers,
+            keycode: candidate.keycode,
+            action,
+        });
+    }
+    let alias_count = aliases.len();
+    Ok(Translation {
+        bindings,
+        aliases,
+        native_count,
+        alias_count,
+        skipped_total,
+        skipped_reasons: skipped.into_iter().collect(),
+        duplicate_shadows,
+        raw_binds: report.raw_binds.len(),
+    })
+}
+
+/// Encode an atomic install request for the authority's private adapter socket.
+pub fn encode_install(token: u64, translation: &Translation) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("install {token} {}\n", translation.bindings.len()));
+    for binding in &translation.bindings {
+        match &binding.action {
+            WireAction::Native(native) => out.push_str(&format!(
+                "rec {} {} native {}\n",
+                binding.modifiers,
+                binding.keycode,
+                native.wire_token()
+            )),
+            WireAction::Alias(alias) => out.push_str(&format!(
+                "rec {} {} alias {}\n",
+                binding.modifiers, binding.keycode, alias
+            )),
+        }
+    }
+    out.push_str(&format!("end {token}\n"));
+    out
+}
+
+pub fn parse_hello_response(line: &str) -> Result<(), String> {
+    let trimmed = line.trim();
+    if trimmed == "ok hello" {
+        Ok(())
+    } else {
+        Err(format!(
+            "unexpected hello response: {}",
+            truncate(trimmed, 128)
+        ))
+    }
+}
+
+pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
+    let trimmed = line.trim();
+    if let Some(reason) = trimmed.strip_prefix("err ") {
+        return Err(truncate(reason, 128));
+    }
+    let rest = trimmed
+        .strip_prefix("ok install ")
+        .ok_or_else(|| format!("unexpected install response: {}", truncate(trimmed, 128)))?;
+    let mut generation = None;
+    let mut records = None;
+    let mut native = None;
+    let mut aliases = None;
+    for field in rest.split_whitespace() {
+        let Some((key, value)) = field.split_once('=') else {
+            return Err("malformed install response field".to_string());
+        };
+        let parsed: usize = value
+            .parse()
+            .map_err(|_| "malformed install response number".to_string())?;
+        match key {
+            "gen" => generation = Some(parsed as u64),
+            "records" => records = Some(parsed),
+            "native" => native = Some(parsed),
+            "aliases" => aliases = Some(parsed),
+            _ => return Err("unknown install response field".to_string()),
+        }
+    }
+    Ok(InstallResponse {
+        generation: generation.ok_or_else(|| "missing install generation".to_string())?,
+        records: records.ok_or_else(|| "missing install records".to_string())?,
+        native: native.ok_or_else(|| "missing install native".to_string())?,
+        aliases: aliases.ok_or_else(|| "missing install aliases".to_string())?,
+    })
+}

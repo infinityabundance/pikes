@@ -6123,3 +6123,124 @@ integration or model is implemented.
   `test-1798324330` 278 passed/0 failed.
 - **Reverse if:** production trust policy is relaxed to satisfy a test, or the
   test stops independently verifying rejection/trusted-source preservation.
+
+## D82 — Real pinned Lua in the external compatibility adapter, not a Lua language subset
+
+- **Context:** reviewer direction after D80/D81: Omarchy's pinned Hyprland Lua
+  config is real Lua using tables, closures, modules and runtime helpers; a
+  reimplemented subset of Lua would be fragile and dishonest. The image pins
+  `lua 5.5.1-1` (also Hyprland 0.57.2's dependency). AGENTS ownership rules
+  forbid Lua in the authority/worker/core; the Target profile places validated
+  Omarchy config translation in an **external compatibility adapter**.
+- **Decision:** run the pinned real **Lua 5.5.1** executable in a separate
+  adapter process/binary (`pikes-compat-lua`, `src/compat_adapter/` +
+  `src/bin/pikes-compat-lua.rs`), never linked into `pikes`/authority. The
+  adapter provides a bounded recording shim (`hl_shim.lua`) implementing only
+  the measured required subset of Hyprland's `hl.*` API (we implement the
+  required subset of the API, not a subset of Lua). The shim records
+  declarative registrations/callbacks and denies host side effects at load
+  (`os.execute` not run, `io.popen` returns nil, write-mode `io.open` and
+  `os.remove` denied; stdout/stderr discarded). The adapter validates/translates
+  declarative bindings into bounded native records + opaque alias commands and
+  installs them atomically over a private authority socket; callbacks are
+  registered/classified, never executed, and autostart is never replayed.
+- **Measured audit:** `lab/lua_audit.sh` (`shell-1798325806`) evaluates the
+  unmodified pinned `config/hypr/hyprland.lua` under Lua 5.5.1: `load_status=ok`,
+  618 shim lines, 252 `hl.bind` calls, 87 `require`; 30 static `hl.*` names/39
+  tokens, 15 load-triggered top-level names plus `hl.dsp.*` descriptors; 23
+  `hl.on` calls across 16 events recorded; 2 load-time `io.popen` probes denied,
+  0 `os.execute`/writes. Binds: 15 native, 96 exec, 141 unsupported before
+  option/key filtering; installed 73 (15 native + 58 aliases), 179 explicit
+  skips. Full unmodified config **loads** but only the validated keybinding
+  subset is applied; window rules/monitors/animations/gestures/autostart/
+  callbacks/`hyprctl`/Quickshell remain open.
+- **Court/validation:** `./lab/run lua-adapter-court` PASS
+  (`lua-adapter-court-1798325968`): `SUPER+RETURN` from Omarchy's own config →
+  adapter `omarchy-launch-terminal` dispatch → real unmodified foot window +
+  typing; configured native shortcuts run directly in Rust with zero adapter
+  dispatches; worker idle/active restarts preserve windows/bindings/config and
+  do not replay autostart/terminals; lock blocks bindings; adapter SIGKILL
+  preserves existing windows/native bindings and drops alias events bounded
+  (<500 ms), restart reinstalls gen 2; valid reload gen 3, invalid Lua/infinite
+  loop/oversized config keep last-known-good; pinned config restored gen 5.
+  Default `tests/compat_lua_adapter.rs` 7 tests + `core::bindings` unit tests
+  green; full default suite 290 passed/31 ignored (`test-1798325858`).
+- **Honest non-claims / reverse if:** no full Omarchy config semantics or
+  arbitrary Lua callback/hyprctl/Quickshell support; lab uses pinned compiler
+  Lua 5.5.1 only (no Lua 5.4 compatibility claim), a lab `uwsm-app`/terminal
+  list substitution and fixture shell; software headless only. Reverse if Lua
+  is linked into the authority or worker, if config loading claims full
+  semantics beyond the validated bindings, if side-effect emulation is
+  presented as sandbox security, or if Lua 5.5 pin/version is dropped.
+
+## D83 — Native validated keybinding records; trusted user Lua vs native typed API boundary
+
+- **Context:** configured keybindings must not put Lua interpretation or a
+  synchronous adapter dependency on the input path, and ordinary window
+  movement/workspace/focus shortcuts must not round-trip over IPC per press.
+  User Omarchy Lua config is trusted user configuration; automation/agents are
+  a separate typed API surface.
+- **Decision:** `src/core/bindings.rs` owns a pure bounded binding table
+  (≤128 records): chord = allowed modifier mask `SHIFT|CONTROL|ALT|SUPER` +
+  keycode from the static keymap; action = closed native WM command enum
+  (`focus_prev/next`, `swap_prev/next`, `workspace:0..2`,
+  `move_workspace:0..2`) or an opaque adapter alias token (≤64 B, no command
+  text). Configured records overlay hardcoded default Alt shortcuts: same
+  chord shadows default; defaults remain fallback when no configured record
+  exists; duplicate chords inside one install are rejected; invalid installs
+  keep last-known-good/generation. `src/session/adapter_ipc.rs` binds
+  `<runtime>/adapter.sock` (0600, same-UID, one bounded nonblocking connection,
+  staged atomic install with one response per attempt, async bounded `dispatch
+  <alias>` events). Native actions dispatch directly in Rust on the existing
+  `--wm` unlocked input path before default matching with no Lua/IPC calls;
+  lock isolation and physical input/consumed-key state are preserved. Alias
+  events drop and count when the adapter is absent/full; existing/native
+  bindings continue. Commands live only in the adapter; authority stores no
+  shell/command text. External side effects are adapter-owned and not
+  transactional. Agents use the frozen native six-operation control API, never
+  generated Lua.
+- **Validation:** `tests/compat_lua_adapter.rs` authority socket tests (hello,
+  atomic install, duplicate/invalid/over-bounds/mismatch rejections retaining
+  last-known-good, alias dispatch + drop with dead adapter <500 ms, native
+  fallback, reconnect gen 2, lock isolation) + court native shortcuts with
+  adapter alive/dead and zero adapter dispatches; lock court/control-plane
+  courts remain green (`lua-adapter-court-1798325968`,
+  `control-plane-court-1798325929`, `lock-court-1798325927`).
+- **Reverse if:** any input dispatch path blocks on the adapter or interprets
+  Lua/config/command text; configured keybindings are lost on adapter/renderer
+  failure; lock semantics or WM transaction generations are bypassed; agents
+  are granted Lua/command execution; or unbounded binding/alias/queue tables
+  are introduced.
+
+## D84 — Budget separation: trusted authority vs external Lua adapter/deployment footprint
+
+- **Context:** the external real-Lua adapter is a required part of the
+  deployment but must not hide growth in the trusted authority or the Lua
+  process footprint; existing D67 budgets count trusted production Rust SLOC
+  and one `pikes` binary.
+- **Decision:** keep trusted production SLOC counting `src/**/*.rs` excluding
+  `src/backend/**`, `src/lock_fixture.rs`, `src/compat_adapter/**` and
+  `src/bin/**`; the new trusted authority code is only `core/bindings.rs` +
+  `session/adapter_ipc.rs` + small integration edits, and remains ≤26,500 with
+  `session/mod.rs` raw ≤7,000. Measure the external adapter separately:
+  `ADAPTER_RUST_SLOC_BUDGET=1400` (`src/compat_adapter/*.rs` +
+  `src/bin/pikes-compat-lua.rs`), `ADAPTER_LUA_SHIM_LINES_BUDGET=800`
+  (`hl_shim.lua`), `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET=2500000`,
+  `ADAPTER_BINARY_STRIPPED_BYTES_BUDGET=1048576`; `lab/budget.sh` and
+  `tests/architecture_budget.rs` enforce both sets; footprint reports both
+  binaries/ldd/deps and court reports adapter RSS/FDs. No new dependency/crate
+  is added (adapter uses std only; Lua is an external system process).
+- **Fresh measurements (`budget-1798325983`, `footprint-1798326014`,
+  `lua-adapter-court-1798325968`):** trusted authority 36 files, **26,447 /
+  26,500 SLOC**, `session/mod.rs` 6,993 raw/7,000, top module 5,689/6,000;
+  adapter Rust 1,159/1,400 SLOC (`pikes-compat-lua` 611, `protocol.rs` 548),
+  shim 627/800 lines; authority binary 28,385,072 B unstripped / 2,895,904 B
+  stripped; adapter binary 1,845,608 B unstripped / 580,856 B stripped (same
+  four dynamic libs, no Lua linkage); deps 64 normal/70 all/125 lock packages;
+  authority ready RSS 4,708 KiB budget / 4,752 KiB footprint; adapter busy
+  process in court ~3,104 KiB RSS / 5 FDs; complete deployment footprint
+  includes authority + worker + adapter + system Lua process + user config
+  home and is explicitly not conflated with the trusted binary budget.
+- **Reverse if:** adapter code is counted as zero or merged into trusted SLOC,
+  adapter binary/RSS is omitted from deployment footprint, a Lua crate is
+  added to Cargo.lock, or the separate budgets are relaxed without measurement.

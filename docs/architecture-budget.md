@@ -19,14 +19,15 @@ Single source for numeric budgets: `lab/budgets.env`. Default-suite gates:
 | Renderer/GPU/DRM/seat dependencies in deterministic core | Zero renderer/DRM/EGL/GBM/libseat/evdev/uinput/libinput/udev/seatd/logind tokens in `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs`, `src/ctl.rs`, `src/omarchy.rs` | `tests/authority_boundary.rs::authority_modules_reference_no_renderer_or_drm_types` and adapter neutrality test |
 | Unbounded queues/allocations | All authority queues/tables/rings bounded; no per-frame allocation on the presenter policy path | Existing bounds (`MAX_LAYERS`, `MAX_LOCK_SURFACES=4`, `MAX_OUTBOUND_WORKER_MESSAGES=256`, journal 128, control 8/512/512-byte line/24 KiB capabilities/32 KiB response, arena 64 MiB) plus `MAX_INPUT_PENDING=2`, `MAX_TRUSTED_INPUT_SOURCES=8`, `FALLBACK_FAILURE_RING_CAPACITY=8` fixed array; no `Vec`/`Instant`/`std::time` in `core::presenter` failure budget (`authority_modularization_budget_is_bounded`) |
 | LLM/diagnostic model dependency | Zero LLM/model runtime dependency in the authority/compositor binary; diagnostic process remains future/proposal-only | No crate in `Cargo.toml`/`Cargo.lock`; default release binary strings footprint check; boundary tests |
-| Trusted production code size | Non-empty, non-comment physical source lines before the first inline `#[cfg(test)]` module across `src/**/*.rs`, excluding `src/backend/**` (feature-gated workers/probes/courts) and `src/lock_fixture.rs` (non-default fixture). **Total ≤ 26,500 SLOC; each module ≤ 6,000 SLOC**; focused control budgets: `src/core/control.rs ≤ 2,300`, `src/core/control_presentation.rs ≤ 450`, `src/session/control_plane.rs ≤ 1,850`, `src/control_cli.rs ≤ 800`; `src/session/mod.rs` raw ≤ 7,000 lines | `tests/architecture_budget.rs::production_source_size_budgets_hold` (prints per-file top contributors); `./lab/run budget` (same awk rule). Current (fresh `budget-1798324467`): 34 files, **25,758 SLOC** (top: `session/mod.rs` 5,668, `core/control.rs` 2,211, `session/control_plane.rs` 1,833, `session/wayland.rs` 1,829, `core/mod.rs` 1,443; `supervisor.rs` 1,400 SLOC/1,738 raw, `core/session_supervisor.rs` 585 SLOC/1,146 raw); `src/session/mod.rs` 6,971 raw |
-| Authority memory consumption | Default release authority ready RSS ≤ **6,144 KiB** (worker running, no clients); idle RSS stable over the window | `./lab/run budget` (`AUTHORITY_READY_RSS_KIB_BUDGET`) and `./lab/run footprint` budget lines. Fresh: **4,700 KiB** ready (`budget-1798324467`) / **4,680 KiB** baseline (`footprint-1798324500`); existing idle RSS no-growth assertions in `tests/bench.rs` |
-| Idle CPU consumption | Over a 400 ms idle window: authority CPU ≤ **10,000,000 ns** and ≤ **20** context switches (libtest bench: server+worker ≤ 10 ms/≤20 switches, same values); observed quiescent value is 0 | `./lab/run budget` ready-idle measurement and `tests/bench.rs::workload5_static_desktop_idle` + `workload14_wm_static_multi_window_idle` with `bench: idle_cpu_budget ... budget=PASS`. Fresh: **0 ns / 0 switches** in `budget-1798324467`; full `bench` NOT RUN this change (control acks off the frame/input hot path; budget ran outer interference + perf court) |
-| Normal-frame allocations and copying | Serial arena steady-state path: **minflt = 0**, one arena slot allocation per frame including warmup (`arena_allocations == warmup + frames`), **zero retiring/quarantined slots**, snapshot copy volume exactly one snapshot per frame (`SNAPSHOT_BYTES = 76,800` bytes/frame), damage recomposition/reuse stats asserted by WM workloads. No allocator counter is compiled into production; these counters + `/proc` minor faults are the documented allocation-copy proxy metrics. `copy`/`mapped` minor faults are known non-arena costs recorded, not hidden | `tests/bench.rs::monolithic_vs_split_worker_same_backend` asserts `STEADY_STATE_MINFLT_ARENA_BUDGET` and existing slot/retiring/snapshot assertions and prints `bench: steady_state_allocation_budget ... PASS`. Fresh `budget-1798324467`: arena `minflt=0`, `arena_allocations=5200` (=200+5000), `arena_retiring_slots=0`, `snapshot_bytes=384,000,000` (=5000×76,800); full `bench` NOT RUN this change (mapped-loss figure not refreshed; unchanged authority/worker path) |
-| Dependency count | Unique normal-edge crates ≤ **64**; all-edge crates ≤ **70**; `Cargo.lock` packages ≤ **130**; no new direct dependency in this change | `./lab/run budget` (`cargo tree --edges normal/all`, lock count) and `tests/architecture_budget.rs::dependency_and_protocol_freeze_budgets_hold`. Fresh: **64 normal / 70 all / 125 lock packages** (`budget-1798324467`, `footprint-1798324500`) |
-| Binary size | Default no-feature release (`debug = 1` retained for lab): unstripped ≤ **30,000,000 B**; stripped deployment copy ≤ **3,145,728 B** (3 MiB) | `./lab/run footprint` and `./lab/run budget` budget checks. Fresh: unstripped **28,205,176 B** (26.90 MiB), stripped **2,873,552 B** (2.74 MiB), strip savings 25,331,624 B (`footprint-1798324500`, `budget-1798324467`). Previous checkout: 28,042,776 / 2,844,272 B; D79/D80 grew +162,400/+29,280 B for role-specific fallback env, positive early-exit proof, bounded launch retention and compat manifest/provenance lab code (production Rust growth is supervisor-only); no new dependency, lab/dev/test assets excluded from the production binary. |
-| Control-plane interference outer safety ceilings | Retained catastrophic safety limits only: sustained concurrent control-plane reads (`inspect` workspace/scene/metrics, `events`, `validate`) must not stall frame observation or input dispatch beyond `5 × baseline p99 + 50 ms` (frame p50/p99) and `250 ms` synthetic-key dispatch; worker/connection identity unchanged, zero stale/duplicate/rejected commits, readers make progress. Tighter statistical targets are the separate D73 perf-court row below | `tests/bench.rs::control_plane_interference_bound` (release; 60 sequential frames/phase on the same session/arena backend, 2 reader threads, 5 input samples). Fresh release (`budget-1798324467`): 612 ok/0 err, base frame p50/p99 122.1/295.9 µs → concurrent 212.2/281.6 µs (allowed p99 51,479.7 µs), input p99 46.3→67.1 µs (limit 250,000 µs) PASS; full `bench` NOT RUN this change (control acks off the frame/input hot path; budget/perf-court PASS cover the bound). Conservative regression bounds, not hard real-time claims |
-| Statistical control-plane performance targets (D73) | Repeated interleaved paired trials (baseline vs sustained control-plane load from separate reader/noise threads, release arena session, real SHM client): 5 patterns × 5 trials, 100 frames/phase, 100 input samples/phase (`single_reader`, `multi_reader` 4 readers, `large_response` 3 readers, `many_connections` 6 readers near slot cap, `connection_churn` legitimate reader + partial/idle/garbage/oversized noise). Tight targets: pooled + worst-trial frame p50 delta ≤ **1 ms**, frame p99 delta ≤ **2 ms**, concurrent frame p99 ≤ **5 ms**; concurrent input p99 ≤ **2 ms**; control request p99 ≤ **2 ms**, **0** legitimate reader errors; ≥ **1,000 frames/s** and ≥ **5,000 control requests/s** minimum throughput. Outer safety ceilings above remain. Worker/connection identity unchanged, zero rejected/stale/duplicate commits, control slots drained, no FD leak | `tests/perf_court.rs::control_plane_performance_court` (`./lab/run perf-court`; also run by `./lab/run budget`), budget keys `PERF_COURT_*` in `lab/budgets.env`. Fresh validation inside `budget-1798324467` (25 paired trials over 5 patterns × 5 trials) PASS: worst pooled frame p50 delta **204.9 µs** (4.9× margin), worst-trial **212.1 µs**; worst pooled frame p99 delta **387.7 µs** / worst-trial **493.4 µs** (4.1×); pooled frame p99 **533.6 µs** / worst trial **627.5 µs** (8.0×), input p99 **466.1 µs** pooled / **504.7 µs** worst trial (4.0×), control p99 **586.4 µs** pooled / **624.5 µs** worst trial (3.2×), **0** errors, min **2,801.5 frames/s** (2.8×) and **25,710.4 control req/s** (5.1×). Lab release regression targets only; software headless SHM/arena; not real-time/hardware |
+| Trusted production code size | Non-empty, non-comment physical source lines before the first inline `#[cfg(test)]` module across `src/**/*.rs`, excluding `src/backend/**` (feature-gated workers/probes/courts), `src/compat_adapter/**` + `src/bin/**` (external real-Lua adapter, measured separately by `ADAPTER_*`) and `src/lock_fixture.rs` (non-default fixture). **Total ≤ 26,500 SLOC; each module ≤ 6,000 SLOC**; focused control budgets: `src/core/control.rs ≤ 2,300`, `src/core/control_presentation.rs ≤ 450`, `src/session/control_plane.rs ≤ 1,850`, `src/control_cli.rs ≤ 800`; `src/session/mod.rs` raw ≤ 7,000 lines | `tests/architecture_budget.rs::production_source_size_budgets_hold` + `external_lua_adapter_is_separate_and_bounded`; `./lab/run budget` (same awk rule; `src/core/bindings.rs` and `src/session/adapter_ipc.rs` are trusted authority additions). Current (fresh `budget-1798325983`): 36 files, **26,447 SLOC** (top: `session/mod.rs` 5,689, `core/control.rs` 2,211, `session/wayland.rs` 1,840, `session/control_plane.rs` 1,833, `core/mod.rs` 1,444; `supervisor.rs` 1,400 SLOC/1,740 raw); `src/session/mod.rs` 6,993 raw/7,000 |
+| External real-Lua compatibility adapter budget (D82/D84, separate from trusted authority) | Separate binary `pikes-compat-lua` (`src/bin/pikes-compat-lua.rs` + `src/compat_adapter/protocol.rs` + `hl_shim.lua`) runs pinned system Lua 5.5.1 externally; **no Lua interpreter crate in Cargo.lock/authority**. Adapter Rust SLOC ≤ **1,400**; Lua shim ≤ **800** lines; adapter binary unstripped ≤ **2,500,000 B**, stripped ≤ **1,048,576 B** | `tests/architecture_budget.rs::external_lua_adapter_is_separate_and_bounded`, `./lab/run budget` (`ADAPTER_*`), `./lab/run footprint`, `./lab/run lua-adapter-court`. Fresh `budget-1798325983`: adapter Rust **1,159 SLOC** (`pikes-compat-lua` 611, `protocol.rs` 548), shim **627 lines**, binary **1,845,608 B** unstripped / **580,856 B** stripped; court `lua-adapter-court-1798325968`: adapter busy RSS **3,104 KiB**, 5 FDs; deps remain 64 normal/70 all/125 lock packages |
+| Authority memory consumption | Default release authority ready RSS ≤ **6,144 KiB** (worker running, no clients); idle RSS stable over the window | `./lab/run budget` (`AUTHORITY_READY_RSS_KIB_BUDGET`) and `./lab/run footprint` budget lines. Fresh: **4,708 KiB** ready (`budget-1798325983`) / **4,752 KiB** baseline (`footprint-1798326014`); existing idle RSS no-growth assertions in `tests/bench.rs` |
+| Idle CPU consumption | Over a 400 ms idle window: authority CPU ≤ **10,000,000 ns** and ≤ **20** context switches (libtest bench: server+worker ≤ 10 ms/≤20 switches, same values); observed quiescent value is 0 | `./lab/run budget` ready-idle measurement and `tests/bench.rs::workload5_static_desktop_idle` + `workload14_wm_static_multi_window_idle` with `bench: idle_cpu_budget ... budget=PASS`. Fresh: **0 ns / 0 switches** in `budget-1798325983`; full `bench` RUN (`bench-1798326021`) 15/15 PASS with idle budget PASS |
+| Normal-frame allocations and copying | Serial arena steady-state path: **minflt = 0**, one arena slot allocation per frame including warmup (`arena_allocations == warmup + frames`), **zero retiring/quarantined slots**, snapshot copy volume exactly one snapshot per frame (`SNAPSHOT_BYTES = 76,800` bytes/frame), damage recomposition/reuse stats asserted by WM workloads. No allocator counter is compiled into production; these counters + `/proc` minor faults are the documented allocation-copy proxy metrics. `copy`/`mapped` minor faults are known non-arena costs recorded, not hidden | `tests/bench.rs::monolithic_vs_split_worker_same_backend` asserts `STEADY_STATE_MINFLT_ARENA_BUDGET` and existing slot/retiring/snapshot assertions and prints `bench: steady_state_allocation_budget ... PASS`. Fresh `budget-1798325983` / `bench-1798326021`: arena `minflt=0`, `arena_allocations=5200` (=200+5000), `arena_retiring_slots=0`, `snapshot_bytes=384,000,000` (=5000×76,800) PASS |
+| Dependency count | Unique normal-edge crates ≤ **64**; all-edge crates ≤ **70**; `Cargo.lock` packages ≤ **130**; no new direct dependency in this change (adapter uses std only + external Lua system process) | `./lab/run budget` (`cargo tree --edges normal/all`, lock count) and `tests/architecture_budget.rs::dependency_and_protocol_freeze_budgets_hold`. Fresh: **64 normal / 70 all / 125 lock packages** (`budget-1798325983`, `footprint-1798326014`) |
+| Binary size | Default no-feature release (`debug = 1` retained for lab): authority unstripped ≤ **30,000,000 B**; stripped deployment copy ≤ **3,145,728 B** (3 MiB); external adapter separately ≤ **2,500,000 B** unstripped / **1,048,576 B** stripped (row above) | `./lab/run footprint` and `./lab/run budget` budget checks. Fresh: authority unstripped **28,385,072 B** (27.07 MiB), stripped **2,895,904 B** (2.76 MiB), strip savings 25,489,168 B (`footprint-1798326014`, `budget-1798325983`); adapter **1,845,608 B** / **580,856 B** stripped, same four dynamic libs (`linux-vdso`, `libgcc_s`, `libc`, `ld-linux`), no Lua linkage. D82–D84 grew authority +179,896/+22,352 B for validated native binding records, private adapter IPC and arrow keymap keys; adapter is a separate binary excluded from the authority budget; no new dependency. |
+| Control-plane interference outer safety ceilings | Retained catastrophic safety limits only: sustained concurrent control-plane reads (`inspect` workspace/scene/metrics, `events`, `validate`) must not stall frame observation or input dispatch beyond `5 × baseline p99 + 50 ms` (frame p50/p99) and `250 ms` synthetic-key dispatch; worker/connection identity unchanged, zero stale/duplicate/rejected commits, readers make progress. Tighter statistical targets are the separate D73 perf-court row below | `tests/bench.rs::control_plane_interference_bound` (release; 60 sequential frames/phase on the same session/arena backend, 2 reader threads, 5 input samples). Fresh release (`budget-1798325983`): 622 ok/0 err, base frame p50/p99 120.1/336.7 µs → concurrent 192.0/377.6 µs (allowed p99 51,683.7 µs), input p99 42.2→55.9 µs (limit 250,000 µs) PASS; full `bench` 15/15 (`bench-1798326021`). Conservative regression bounds, not hard real-time claims |
+| Statistical control-plane performance targets (D73) | Repeated interleaved paired trials (baseline vs sustained control-plane load from separate reader/noise threads, release arena session, real SHM client): 5 patterns × 5 trials, 100 frames/phase, 100 input samples/phase (`single_reader`, `multi_reader` 4 readers, `large_response` 3 readers, `many_connections` 6 readers near slot cap, `connection_churn` legitimate reader + partial/idle/garbage/oversized noise). Tight targets: pooled + worst-trial frame p50 delta ≤ **1 ms**, frame p99 delta ≤ **2 ms**, concurrent frame p99 ≤ **5 ms**; concurrent input p99 ≤ **2 ms**; control request p99 ≤ **2 ms**, **0** legitimate reader errors; ≥ **1,000 frames/s** and ≥ **5,000 control requests/s** minimum throughput. Outer safety ceilings above remain. Worker/connection identity unchanged, zero rejected/stale/duplicate commits, control slots drained, no FD leak | `tests/perf_court.rs::control_plane_performance_court` (`./lab/run perf-court`; also run by `./lab/run budget`), budget keys `PERF_COURT_*` in `lab/budgets.env`. Fresh validation `perf-court-1798326019` (and inside `budget-1798325983`; 25 paired trials over 5 patterns × 5 trials) PASS: worst pooled frame p50 delta **207.7 µs** (4.8× margin), worst-trial **214.0 µs**; worst pooled frame p99 delta **402.9 µs** / worst-trial **439.7 µs** (4.6×); pooled frame p99 **550.9 µs** / worst trial **593.9 µs** (8.4×), input p99 **492.9 µs** pooled / **496.9 µs** worst trial (4.0×), control p99 **614.7 µs** pooled / **637.5 µs** worst trial (3.1×), **0** errors, min **2,663.0 frames/s** (2.7×) and **26,754.3 control req/s** (5.4×). Lab release regression targets only; software headless SHM/arena; not real-time/hardware |
 | Idle wakeups | Timer wakeups only for real deadlines (pending spawn, stall, quarantine reap, control idle/lifetime, input pending handshake); presenter policy work occurs only on failure and verified-restoration transitions, never per frame | `next_timeout` computes earliest deadline; `monotonic_ms()` sampled on transitions/status only; `on_worker_failed`/`on_worker_running` transition calls; idle CPU budget above |
 | Production hook compile-out | Synthetic input/fault-injection commands and test-only flags are not compiled into default/production builds; no hook strings in the production binary | `Cargo.toml` `default = []`, non-default `lab-hooks`; `tests/authority_boundary.rs::lab_hooks_are_feature_gated_and_absent_from_production_dispatch`; `./lab/run footprint` checks `grep -aqF` against the default release binary |
 | Protocol adapters and fixtures compartmentalized | Authority orchestration stays in `src/session/mod.rs`; control protocol/status/input-source/lock-auth/trust/hooks/snapshot/in-process composition are focused modules; shell adapter is separate `pikes omarchy-adapter`; replaceable workers/fixtures stay under `src/backend` behind non-default features | `authority_modularization_budget_is_bounded` requires `src/session/mod.rs <= 7000` lines and focused modules present |
@@ -60,10 +61,11 @@ architecture budgets or assert physical GPU/real-time compatibility.
 
 | Module | Responsibility | Raw lines / production SLOC |
 |---|---|---|
-| `session/mod.rs` | Authority event loop orchestration, Wayland state glue, worker supervision, snapshot retention; authority session id, state/layout generations and shared lock-evidence predicate | 6,971 raw / 5,668 SLOC (budget 7,000 raw) |
+| `session/mod.rs` | Authority event loop orchestration, Wayland state glue, worker supervision, snapshot retention; authority session id, state/layout generations and shared lock-evidence predicate | 6,993 raw / 5,689 SLOC (budget 7,000 raw) |
+| `session/adapter_ipc.rs` | Private external-Lua-adapter socket, bounded nonblocking staged atomic install/reject state machine, `dispatch <alias>` event queue/drop accounting, status counters | 472 raw / 434 SLOC |
 | `session/window_identity.rs` | Central layout-generation bump helper and stable monotonic never-reused window-id assignment/retirement helpers | 68 raw / 43 SLOC |
-| `session/wayland.rs` | Smithay/Wayland protocol handlers | 1,993 raw / 1,829 SLOC |
-| `session/status.rs` | Bounded status/Omarchy-state/journal/layout/diagnose text formatting | 1,068 raw / 1,038 SLOC |
+| `session/wayland.rs` | Smithay/Wayland protocol handlers (incl. configured native binding dispatch before defaults) | 2,004 raw / 1,840 SLOC |
+| `session/status.rs` | Bounded status/Omarchy-state/journal/layout/diagnose text formatting (+ adapter/binding counters) | 1,070 raw / 1,040 SLOC |
 | `session/admission.rs` | Deterministic startup admission gate validation/markers, pre-admission phase, deferred client-listener binding | 222 raw / 165 SLOC |
 | `session/input_source.rs` | Private input-source protocol parser, trusted-broker policy, bounded pending handshake and atomic D34 swap | ~664 raw / 586 SLOC |
 | `session/hooks.rs` | Lab-only (`lab-hooks`) synthetic input and fault-injection control dispatch/types | 493 raw / 438 SLOC |
@@ -73,6 +75,7 @@ architecture budgets or assert physical GPU/real-time compatibility.
 | `session/control.rs` | Private control-socket production command dispatch (incl. read-only `diagnose` and `control`) | 113 raw / 105 SLOC |
 | `session/trust.rs` | Shared trusted-executable `/proc/<pid>/exe` identity check | 89 raw / 26 SLOC |
 | `session/control_plane.rs` | Production canonical control-protocol handler: sessions/layout generations, inspect/events/validate/apply/rollback, confirmation levels, presentation supersession binding | 1,907 raw / 1,833 SLOC (budget 1,850) |
+| `core/bindings.rs` | Pure validated native keybinding records (≤128), closed action enum/alias token validation, overlay/default fallback matching, atomic install/last-known-good counters | 484 raw / 221 SLOC |
 | `core/control.rs` | Pure canonical typed protocol: operations/actions, closed schemas, bounded JSON parser, `SchemaBuilder`, pure WM simulation, session/layout-generation/confirmation/presentation-outcome semantics | 2,789 raw / 2,211 SLOC (budget 2,300) |
 | `core/control_presentation.rs` | Presentation-only prose/schema descriptions, generation semantics, capabilities documentation (authorization/confirmation tables) and capabilities renderer; not used by validation/mutation paths | 447 raw / 422 SLOC (budget 450) |
 | `control_cli.rs` | CLI flag/action parsing and human-facing formatting only; `--json` emits the canonical response unchanged | 754 raw / 725 SLOC (budget 800) |
@@ -96,15 +99,17 @@ handling (measured before and after in `footprint-1798316519`).
 
 ## Measured production artifact (default no-feature release build)
 
-Commands: `./lab/run footprint`, `./lab/run budget` and `./lab/run perf-court` (bounded container, offline, release profile with `debug = 1` as retained in `Cargo.toml`; a copy is stripped with `strip`). Fresh result in `lab/artifacts/footprint-1798317662/footprint.txt`, `lab/artifacts/budget-1798317650/console.log` and `lab/artifacts/perf-court-1798317572/console.log`:
+Commands: `./lab/run footprint`, `./lab/run budget`, `./lab/run perf-court`, `./lab/run bench` and `./lab/run lua-adapter-court` (bounded container, offline, release profile with `debug = 1` as retained in `Cargo.toml`; a copy is stripped with `strip`). Fresh result in `lab/artifacts/footprint-1798326014/footprint.txt`, `lab/artifacts/budget-1798325983/console.log`, `lab/artifacts/perf-court-1798326019/console.log`, `lab/artifacts/bench-1798326021/console.log` and `lab/artifacts/lua-adapter-court-1798325968/lua-adapter-court-summary.txt`:
 
 | Measurement | Value |
 |---|---|
-| Unstripped release binary (`debug = 1`) | **28,004,520 bytes** (26.71 MiB) |
-| Stripped deployment copy (`strip`) | **2,835,952 bytes** (2.70 MiB) |
-| Strip savings | 25,168,568 bytes |
-| Binary budgets | unstripped ≤ 30,000,000; stripped ≤ 3,145,728 — PASS |
-| Dynamic libraries (`ldd`) | `linux-vdso.so.1`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` only |
+| Authority unstripped release binary (`debug = 1`) | **28,385,072 bytes** (27.07 MiB) |
+| Authority stripped deployment copy (`strip`) | **2,895,904 bytes** (2.76 MiB) |
+| Strip savings | 25,489,168 bytes |
+| Binary budgets | authority unstripped ≤ 30,000,000; stripped ≤ 3,145,728 — PASS |
+| External adapter binary (separate target, no Lua linkage) | **1,845,608 B** unstripped / **580,856 B** stripped (budgets ≤ 2,500,000 / ≤ 1,048,576 — PASS) |
+| External adapter process metrics (court) | ~**3,104 KiB** RSS, **5** FDs while running real Lua/config + terminal dispatch; system Lua 5.5.1 process is external (`/usr/sbin/lua`) and not linked |
+| Dynamic libraries (`ldd`) | authority: `linux-vdso.so.1`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2`; adapter: same four only |
 | Unique Rust crates (`cargo tree --edges normal`, name-only) | 64 (budget ≤ 64) |
 | Unique Rust crates (`cargo tree --edges all`, name-only) | 70 (budget ≤ 70) |
 | `Cargo.lock` packages | 125 (budget ≤ 130) |
@@ -115,17 +120,19 @@ Commands: `./lab/run footprint`, `./lab/run budget` and `./lab/run perf-court` (
 | Production read-only canonical schema | `prod_diagnose_schema=yes` (`pikes diagnose --schema`, 76 fields) |
 | Production export fixture on `diagnose` + schema output | `prod_diagnose_export=yes` (`lab/journal_export.sh --schema ...`; lab fixture, not production protocol) |
 | Production supervisor fail-closed check (`--authority /bin/false`) | exit 3, `outcome=auth_required`, `last_lock_state=unknown` |
-| Authority baseline RSS (ready, worker running, no clients) | **4,616 KiB** (`VmRSS`, footprint `footprint-1798317662`) / **4,604 KiB** (budget ready gate `budget-1798317650`); budget ≤ 6,144 KiB |
-| Idle authority CPU/context switches (400 ms) | 0 ns CPU, 0 context switches (`budget-1798317650`, `bench-1798317662`) |
-| Steady-state normal-frame allocation/copy budget | arena minflt 0, 5,200 arena slots for 200 warmup + 5,000 frames, 0 retiring slots, 384,000,000 snapshot bytes (5,000 × 76,800) — PASS (`budget-1798317650`, `bench-1798317662`) |
-| Control-plane interference outer ceilings (release) | 2 concurrent inspect/events/validate readers, 60 frames/phase: budget `budget-1798317650` 598 ok/0 err, frame p50/p99 114.7/254.8 µs → 179.5/266.7 µs (allowed p99 51,273.8 µs), input p99 42.0 → 54.0 µs (limit 250,000 µs); full bench `bench-1798317662` 637 ok/0 err, 116.2/257.1 → 181.3/273.4 µs, input 42.5 → 58.0 µs — PASS |
-| Statistical perf court (release) | 5 patterns × 5 interleaved paired trials, 100 frames + 100 inputs/phase: `perf-court-1798317572` budget PASS; worst across fresh 5-run validation (`...565/568/569/571/572`): frame p99 pooled 621.7 µs / worst trial 727.9 µs (≤5 ms), p50 delta 227.5 µs (≤1 ms), p99 delta 595.8 µs (≤2 ms), input p99 607.0/694.7 µs (≤2 ms), control p99 679.7/740.5 µs (≤2 ms), 0 errors, min 2,792.7 frames/s (≥1,000), 24,826 control req/s (≥5,000) |
-| Full bench suite | **15/15** release tests, 4 s, peak 30,101,504 B, `oom_kill=0` (`bench-1798317662`) |
+| Authority baseline RSS (ready, worker running, no clients) | **4,752 KiB** (`VmRSS`, footprint `footprint-1798326014`) / **4,708 KiB** (budget ready gate `budget-1798325983`); budget ≤ 6,144 KiB |
+| Authority court RSS/FD with 3 real foot clients + adapter + reloads | RSS min/max **7,072 / 9,576 KiB**, FDs initial/max/final **12 / 22 / 22** (`lua-adapter-court-1798325968`) |
+| Idle authority CPU/context switches (400 ms) | 0 ns CPU, 0 context switches (`budget-1798325983`, `bench-1798326021`) |
+| Steady-state normal-frame allocation/copy budget | arena minflt 0, 5,200 arena slots for 200 warmup + 5,000 frames, 0 retiring slots, 384,000,000 snapshot bytes (5,000 × 76,800) — PASS (`budget-1798325983`, `bench-1798326021`) |
+| Control-plane interference outer ceilings (release) | 2 concurrent inspect/events/validate readers, 60 frames/phase: budget `budget-1798325983` 622 ok/0 err, frame p50/p99 120.1/336.7 µs → 192.0/377.6 µs (allowed p99 51,683.7 µs), input p99 42.2 → 55.9 µs (limit 250,000 µs) — PASS |
+| Statistical perf court (release) | 5 patterns × 5 interleaved paired trials, 100 frames + 100 inputs/phase: `perf-court-1798326019` PASS (also inside `budget-1798325983`): worst pooled frame p50 delta 207.7 µs (≤1 ms), p99 delta 402.9 µs (≤2 ms), frame p99 pooled/worst 550.9/593.9 µs (≤5 ms), input p99 492.9/496.9 µs (≤2 ms), control p99 614.7/637.5 µs (≤2 ms), 0 errors, min 2,662.97 frames/s (≥1,000), 26,754.3 control req/s (≥5,000) |
+| Full bench suite | **15/15** release tests, 4.35 s (`bench-1798326021`), `budget=PASS` |
+| External real-Lua adapter court | **PASS** (`lua-adapter-court-1798325968`, 3.77 s): unmodified pinned config real Lua 5.5.1 load, 73 records (15 native/58 alias), 179 explicit skips, `SUPER+RETURN` → real foot + typing, native focus/swap/workspace/move direct Rust (zero adapter dispatches), worker idle/active restart preservation/no replay, lock isolation, adapter kill/restart, valid reload gen 3, malformed/loop/oversized last-known-good, restored gen 5 |
 
-Fresh measurement `footprint-1798317662` / `budget-1798317650` /
-`bench-1798317662` / `perf-court-1798317565..1798317572` (D66/D67/D71/D73;
-supersedes `footprint-1798316519`, `budget-1798316487` and `bench-1798316522`;
-historical numbers are retained in `docs/evidence.md`). Release debug information is
+Fresh measurement `footprint-1798326014` / `budget-1798325983` /
+`perf-court-1798326019` / `bench-1798326021` / `lua-adapter-court-1798325968`
+(D82–D84; supersedes `footprint-1798324500`, `budget-1798324467` and previous
+historical rows retained in `docs/evidence.md`). Release debug information is
 deliberately retained for the lab (`debug = 1`); stripping is a deployment step
 rather than a change to the lab release profile.
 
@@ -206,16 +213,19 @@ no-feature release `pikes` binary (single artifact, no `lab-hooks`, no
 `accelerated-gl` worker feature; software workers are spawned from the same
 binary/protocol) and its ready RSS with no clients. The **complete deployment
 footprint** is larger and recorded separately rather than conflated: one
-stripped `pikes` binary (2,835,952 B) contains all production modes
-(authority, CLI, adapter, supervisor, software worker), plus the live
-processes. Measured deployment-process RSS in the split software path is the
-authority + presentation worker (bench `split_arena`: ~4,420 KiB authority +
-~3,768 KiB worker ≈ 8,188 KiB combined at idle; `bench-1798316522`), plus any
-separately launched `omarchy-adapter`/supervisor process. Non-default feature
-artifacts (`accelerated-gl` llvmpipe worker, `lock-fixture`) and the synthetic
-QEMU guest/compat images are lab/deployment extras, not part of the trusted
-authority binary budget. No omitted adapter/worker component is counted as
-zero.
+strip `pikes` binary (2,895,904 B) contains all production modes
+(authority, CLI, native omarchy adapter, supervisor, software worker), plus the
+live processes, and now the separate **external real-Lua adapter** binary
+`pikes-compat-lua` (580,856 B stripped) plus the pinned system `/usr/sbin/lua`
+process and any user config home. Measured deployment-process RSS in the split
+software path is the authority + presentation worker (~4,688 + ~4,040 KiB at
+idle in `bench-1798326021` `workload5_static_desktop_idle`), plus the adapter
+when running (~3,104 KiB + 5 FDs while busy in `lua-adapter-court-1798325968`)
+and its system Lua child. Non-default feature artifacts (`accelerated-gl`
+llvmpipe worker, `lock-fixture`), the synthetic QEMU guest/compat images and
+the external Lua interpreter are lab/deployment extras, not part of the
+trusted authority binary budget. No omitted adapter/worker/Lua component is
+counted as zero.
 
 ## Non-claims
 
@@ -235,15 +245,25 @@ compatibility court (`lab/compat_court.sh`, `lab/hyprland_image.sh`, compat
 fixtures) is lab-only tooling outside trusted production code: these budgets,
 production SLOC and dependency counts are unchanged, and the real pinned
 Hyprland 0.57.2 reference executes only in the bounded synthetic QEMU TCG
-guest (not in the authority/production path or physical GPU). Drop-in compatibility is a
-target until achieved: the Laboratory profile is implemented/tested today, the
-Target compatibility profile (stock Omarchy acceptance tests, Hyprland config/
-validated Lua subset/`hyprctl`/IPC/event translation via an external adapter,
-Quickshell integration, renderer-owned visual effects) remains OPEN. These
-budgets are regression gates for the bounded lab, not hardware or real-time
-guarantees; the D73 perf court measures only the software-headless SHM/arena
-path in the bounded container and is not a production SLO, real-time or
-physical-GPU claim, and adds no AI/model feature. See
-`docs/contracts.md` §30/§32/§33/§34/§36, `docs/decisions.md`
-D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73, `docs/evidence.md` and
-`README.md`.
+guest (not in the authority/production path or physical GPU). D82–D84 add an
+external **real Lua 5.5.1** compatibility-adapter vertical slice (separate
+`pikes-compat-lua` binary; pinned system Lua not linked into the authority)
+with explicitly separate `ADAPTER_*` budgets/footprint; it loads the
+unmodified pinned Omarchy Hyprland Lua config through a bounded recording shim
+and installs only the validated 73-record (15 native/58 alias) keybinding
+subset with 179 explicit skips. This is **not** full Omarchy config
+compatibility: window rules/monitors/animations/gestures/autostart/arbitrary
+callbacks/`hyprctl`/IPC/Quickshell remain OPEN, and external command side
+effects are trusted-config/adapter-owned, not transactional. No new AI/model
+operation or dependency is added; agents use the frozen native typed control
+API, never Lua. Drop-in compatibility is a target until achieved: the
+Laboratory profile is implemented/tested today, the Target compatibility
+profile (stock Omarchy acceptance tests, Hyprland config/`hyprctl`/IPC/event
+translation beyond the bounded Lua keybinding slice, Quickshell integration,
+renderer-owned visual effects) remains OPEN. These budgets are regression
+gates for the bounded lab, not hardware or real-time guarantees; the D73 perf
+court measures only the software-headless SHM/arena path in the bounded
+container and is not a production SLO, real-time or physical-GPU claim. See
+`docs/contracts.md` §30/§32/§33/§34/§36/§37, `docs/decisions.md`
+D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84,
+`docs/evidence.md` and `README.md`.

@@ -1,6 +1,7 @@
 //! Session authority: owns Wayland connections, protocol state, committed
 //! scene snapshots, worker epochs and recovery. Never renders frames.
 
+mod adapter_ipc;
 mod admission;
 mod control;
 mod control_plane;
@@ -1009,6 +1010,7 @@ pub struct SessionState {
     pub(crate) layer_stack: LayerRegistry,
     /// Authority-owned pure minimal WM state (M1.2, enabled by `--wm`).
     pub(crate) wm: Wm,
+    adapter: adapter_ipc::AdapterBridge,
     /// Single coalesced desired scene/WM target deferred by scene admission
     /// backpressure. Bounded: at most one candidate exists; newer commands,
     /// removals, layer state changes and same-surface layer commits coalesce
@@ -5762,6 +5764,7 @@ impl SessionState {
         let _ = fs::remove_file(self.runtime_dir.join("ready"));
         let _ = fs::remove_file(self.runtime_dir.join("ctl.sock"));
         let _ = fs::remove_file(self.runtime_dir.join("input.sock"));
+        self.adapter.cleanup();
         self.input_source = None;
         self.input_source_pending.clear();
         let _ = fs::remove_file(self.runtime_dir.join(&self.config.socket_name));
@@ -6123,6 +6126,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         input: InputState::new(),
         layer_stack: LayerRegistry::new(),
         wm: Wm::new(),
+        adapter: adapter_ipc::AdapterBridge::new(&config.runtime_dir),
         pending_target: None,
         theme_background,
         theme_foreground,
@@ -6259,6 +6263,19 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                 }
                 pfds.push(PollFd::new(&state.ctl_listener, PollFlags::IN));
                 targets.push(PollTarget::Control);
+                if let Some(listener) = state.adapter.listener_ref() {
+                    pfds.push(PollFd::new(listener, PollFlags::IN));
+                    targets.push(PollTarget::AdapterAccept);
+                }
+                if let Some(stream) = state.adapter.connection_ref() {
+                    let flags = if state.adapter.wants_write() {
+                        PollFlags::IN | PollFlags::OUT
+                    } else {
+                        PollFlags::IN
+                    };
+                    pfds.push(PollFd::new(stream, flags));
+                    targets.push(PollTarget::AdapterConn);
+                }
                 if let Some(listener) = state.input_source_listener.as_ref() {
                     pfds.push(PollFd::new(listener, PollFlags::IN));
                     targets.push(PollTarget::InputSourceAccept);
@@ -6330,6 +6347,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                     PollTarget::Control => {
                         state.handle_control(Instant::now());
                     }
+                    PollTarget::AdapterAccept => state.adapter_accept(),
+                    PollTarget::AdapterConn => state.adapter_service(),
                     PollTarget::InputSourceAccept => {
                         state.handle_input_source_accept(Instant::now());
                     }
@@ -6370,6 +6389,8 @@ enum PollTarget {
     WaylandAccept,
     TrustedLockerAccept,
     Control,
+    AdapterAccept,
+    AdapterConn,
     InputSourceAccept,
     InputSource,
     InputSourcePending,
@@ -6612,6 +6633,7 @@ mod tests {
             input: InputState::new(),
             layer_stack: LayerRegistry::new(),
             wm: Wm::new(),
+            adapter: adapter_ipc::AdapterBridge::new(&runtime_dir),
             pending_target: None,
             theme_background: None,
             theme_foreground: None,

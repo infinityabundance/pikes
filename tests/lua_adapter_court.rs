@@ -1,0 +1,1420 @@
+//! Executable external real-Lua compatibility adapter vertical-slice court.
+//!
+//! Runs the pinned system Lua 5.5.1 process under `pikes-compat-lua` over the
+//! unmodified pinned Omarchy Hyprland Lua config, installs validated native and
+//! alias bindings into the software headless authority, opens real unmodified
+//! `foot` terminals through Omarchy's own `SUPER + RETURN` binding, and proves
+//! native shortcut, worker-restart, lock-isolation, adapter-kill/restart,
+//! atomic reload/last-known-good and hostile-config behavior.
+//!
+//! `#[ignore]` in the default suite because it runs pinned graphical tools and
+//! real Lua; run with `./lab/run lua-adapter-court` (offline, bounded lab).
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder, File};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{parse_wm_layout, wait_until, LockFixtureClient, SessionProc, WmLayoutEntry};
+use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use rustix::process::{kill_process, Pid, Signal};
+
+const T: Duration = Duration::from_secs(10);
+const STEP_BOUND: Duration = Duration::from_secs(20);
+const OMARCHY_PATH: &str = "/usr/share/omarchy";
+const PINNED_CONFIG: &str = "/usr/share/omarchy/config/hypr";
+const PINNED_TERM_LIST: &str =
+    "/usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list";
+
+const KEY_A: u32 = 30;
+const KEY_B: u32 = 48;
+const KEY_C: u32 = 46;
+const KEY_D: u32 = 32;
+const KEY_E: u32 = 18;
+const KEY_F: u32 = 33;
+const KEY_G: u32 = 34;
+const KEY_RETURN: u32 = 28;
+const KEY_1: u32 = 2;
+const KEY_2: u32 = 3;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const MOD_SHIFT: u32 = 1;
+const MOD_SUPER: u32 = 64;
+const MOD_SUPER_SHIFT: u32 = MOD_SUPER | MOD_SHIFT;
+
+const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn write_executable(path: &Path, text: &str) {
+    fs::write(path, text).expect("write executable fixture");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+}
+
+fn sorted_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read fixture config dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            sorted_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+fn config_digest(dir: &Path) -> (usize, usize, u64) {
+    let mut files = Vec::new();
+    sorted_files(dir, &mut files);
+    files.sort();
+    let mut bytes_total = 0usize;
+    let mut hash_input = Vec::new();
+    for file in &files {
+        let bytes = fs::read(file).expect("read fixture config file");
+        bytes_total += bytes.len();
+        hash_input.extend_from_slice(&bytes);
+    }
+    (files.len(), bytes_total, fnv1a64(&hash_input))
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> usize {
+    fs::create_dir_all(dst).expect("create fixture config dir");
+    let mut count = 0usize;
+    for entry in fs::read_dir(src).expect("read pinned config dir") {
+        let entry = entry.expect("pinned config entry");
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            count += copy_tree(&path, &target);
+        } else {
+            fs::copy(&path, &target).expect("copy pinned config file");
+            assert_eq!(
+                fs::read(&path).expect("read pinned source"),
+                fs::read(&target).expect("read copied config"),
+                "copied config must be byte-identical to pinned source: {path:?}"
+            );
+            count += 1;
+        }
+    }
+    count
+}
+
+struct Fixture {
+    home: PathBuf,
+    config: PathBuf,
+    proof: PathBuf,
+    shell: PathBuf,
+    bin_dir: PathBuf,
+    config_files: usize,
+    config_bytes: usize,
+    config_hash: u64,
+}
+
+fn setup_fixture(sess: &SessionProc) -> Fixture {
+    let base = sess.runtime_dir.join("lua-fixture");
+    let home = base.join("home");
+    let bin_dir = home.join("bin");
+    for dir in [
+        home.join(".config"),
+        home.join(".local/state"),
+        home.join(".local/share"),
+        home.join(".cache"),
+        bin_dir.clone(),
+    ] {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .expect("create fixture dir");
+    }
+    let config_dir = home.join(".config/hypr");
+    let copied = copy_tree(Path::new(PINNED_CONFIG), &config_dir);
+    let (source_files, source_bytes, source_hash) = config_digest(Path::new(PINNED_CONFIG));
+    let (files, bytes, hash) = config_digest(&config_dir);
+    assert_eq!(copied, files);
+    assert_eq!(
+        (source_files, source_bytes, source_hash),
+        (files, bytes, hash)
+    );
+    fs::copy(PINNED_TERM_LIST, home.join(".config/xdg-terminals.list"))
+        .expect("copy pinned terminal preference list");
+    assert_eq!(
+        fs::read(PINNED_TERM_LIST).expect("read pinned terminal list"),
+        fs::read(home.join(".config/xdg-terminals.list")).expect("read copied terminal list")
+    );
+    write_executable(
+        &bin_dir.join("uwsm-app"),
+        "#!/bin/sh\n\
+         # Lab environment substitution for UWSM's app launcher used by Omarchy's\n\
+         # own terminal launch script. It drops systemd unit options and execs the command.\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -p) shift 2 ;;\n\
+             --) shift; break ;;\n\
+             -*) shift ;;\n\
+             *) break ;;\n\
+           esac\n\
+         done\n\
+         exec \"$@\"\n",
+    );
+    let proof = base.join("proof.txt");
+    let shell = home.join("fixture-shell");
+    write_executable(
+        &shell,
+        &format!(
+            "#!/bin/sh\n\
+             printf 'READY\\n' >> {proof}\n\
+             while IFS= read -r line; do\n\
+               printf 'LINE:%s\\n' \"$line\" >> {proof}\n\
+               printf 'MARKER:%s\\n' \"$line\"\n\
+             done\n",
+            proof = sh_quote(&proof)
+        ),
+    );
+    Fixture {
+        home,
+        config: config_dir.join("hyprland.lua"),
+        proof,
+        shell,
+        bin_dir,
+        config_files: files,
+        config_bytes: bytes,
+        config_hash: hash,
+    }
+}
+
+fn apply_adapter_env(cmd: &mut Command, sess: &SessionProc, fx: &Fixture) {
+    let display = sess
+        .socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let path = format!(
+        "{}:{OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        fx.bin_dir.display()
+    );
+    cmd.env_clear()
+        .env("PATH", path)
+        .env("HOME", &fx.home)
+        .env("XDG_CONFIG_HOME", fx.home.join(".config"))
+        .env("XDG_STATE_HOME", fx.home.join(".local/state"))
+        .env("XDG_CACHE_HOME", fx.home.join(".cache"))
+        .env("XDG_DATA_HOME", fx.home.join(".local/share"))
+        .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+        .env("WAYLAND_DISPLAY", display)
+        .env("XDG_CURRENT_DESKTOP", "Hyprland")
+        .env("OMARCHY_PATH", OMARCHY_PATH)
+        .env("SHELL", &fx.shell)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TMPDIR", "/tmp");
+}
+
+struct AdapterProc {
+    child: Child,
+    pid: u32,
+    stdin: Option<ChildStdin>,
+    log: PathBuf,
+    err: PathBuf,
+    reaped: bool,
+}
+
+impl AdapterProc {
+    fn spawn(sess: &SessionProc, fx: &Fixture, log: &Path, lua_timeout_ms: u64) -> Self {
+        let out = log.with_extension("stdout");
+        let err = log.with_extension("stderr");
+        let out_file = File::create(&out).expect("create adapter stdout");
+        let err_file = File::create(&err).expect("create adapter stderr");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"));
+        cmd.arg("--runtime-dir")
+            .arg(&sess.runtime_dir)
+            .arg("--config")
+            .arg(&fx.config)
+            .arg("--home")
+            .arg(&fx.home)
+            .arg("--omarchy-path")
+            .arg(OMARCHY_PATH)
+            .arg("--log")
+            .arg(log)
+            .arg("--lua-timeout-ms")
+            .arg(lua_timeout_ms.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file));
+        apply_adapter_env(&mut cmd, sess, fx);
+        let mut child = cmd.spawn().expect("spawn pikes-compat-lua");
+        let stdin = child.stdin.take();
+        let pid = child.id();
+        Self {
+            child,
+            pid,
+            stdin,
+            log: log.to_path_buf(),
+            err,
+            reaped: false,
+        }
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn stderr_text(&self) -> String {
+        fs::read_to_string(&self.err).unwrap_or_default()
+    }
+
+    fn send_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("adapter stdin open");
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .expect("write adapter control");
+    }
+
+    fn signal(&mut self, signal: Signal) {
+        let pid = Pid::from_raw(self.pid as i32).expect("valid adapter pid");
+        kill_process(pid, signal).expect("signal adapter");
+    }
+
+    fn alive(&mut self) -> bool {
+        !self.reaped && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn wait_reaped(&mut self, timeout: Duration) {
+        if self.reaped {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.reaped = true;
+                    return;
+                }
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    self.reaped = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn kill(&mut self) {
+        if self.alive() {
+            self.signal(Signal::KILL);
+        }
+        self.wait_reaped(T);
+    }
+}
+
+impl Drop for AdapterProc {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+fn wait_log_contains(log: &Path, needle: &str, what: &str) {
+    let result = wait_until(
+        || {
+            fs::read_to_string(log)
+                .map(|text| text.lines().any(|line| line.contains(needle)))
+                .unwrap_or(false)
+        },
+        STEP_BOUND,
+        what,
+    );
+    if let Err(e) = result {
+        panic!(
+            "{e}; adapter log={:?}",
+            fs::read_to_string(log).unwrap_or_default()
+        );
+    }
+}
+
+fn log_count(log: &Path, needle: &str) -> usize {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
+fn wait_status<F: FnMut(&BTreeMap<String, String>) -> bool>(
+    sess: &SessionProc,
+    mut pred: F,
+    what: &str,
+) -> BTreeMap<String, String> {
+    let deadline = Instant::now() + STEP_BOUND;
+    loop {
+        let status = sess.status();
+        if pred(&status) {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for {what}; status={status:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_adapter_ready(
+    sess: &SessionProc,
+    adapter: &mut AdapterProc,
+    generation: u64,
+    records: usize,
+    native: usize,
+    aliases: usize,
+    what: &str,
+) -> BTreeMap<String, String> {
+    let deadline = Instant::now() + STEP_BOUND;
+    loop {
+        if !adapter.alive() {
+            panic!(
+                "adapter exited before ready ({what}); log={:?} stderr={:?}",
+                adapter.log_text(),
+                adapter.stderr_text()
+            );
+        }
+        let status = sess.status();
+        let ok = status.get("adapter_connected").map(String::as_str) == Some("1")
+            && status.get("bindings_installed").map(String::as_str) == Some("1")
+            && status
+                .get("bindings_generation")
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(generation)
+            && status
+                .get("bindings_records")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(records)
+            && status
+                .get("bindings_native")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(native)
+            && status
+                .get("bindings_aliases")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(aliases);
+        if ok {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for adapter ready {what}; status={status:?}; log={:?}",
+                adapter.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_wm<F: FnMut(&[WmLayoutEntry]) -> bool>(
+    sess: &SessionProc,
+    mut pred: F,
+    what: &str,
+) -> (BTreeMap<String, String>, Vec<WmLayoutEntry>) {
+    let deadline = Instant::now() + STEP_BOUND;
+    loop {
+        let status = sess.status();
+        let layout = parse_wm_layout(&status).expect("parse wm_layout");
+        if pred(&layout) {
+            return (status, layout);
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for wm layout {what}; status={status:?}");
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
+    wait_status(
+        sess,
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        what,
+    )
+}
+
+fn synth_modifiers(sess: &SessionProc, depressed: u32) {
+    let response = sess.ctl(&format!("synthetic-modifiers {depressed} 0 0 0"));
+    assert!(response.starts_with("ok"), "modifiers failed: {response}");
+    thread::sleep(Duration::from_millis(2));
+}
+
+fn shortcut(sess: &SessionProc, depressed: u32, keycode: u32) -> (String, String, u64) {
+    synth_modifiers(sess, depressed);
+    let started = Instant::now();
+    let press = sess.ctl(&format!("synthetic-key {keycode} pressed"));
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    let release = sess.ctl(&format!("synthetic-key {keycode} released"));
+    synth_modifiers(sess, 0);
+    assert!(
+        press.contains("consumed"),
+        "bound key {keycode} mods {depressed} press not consumed: {press}"
+    );
+    assert!(
+        release.contains("consumed"),
+        "bound key {keycode} mods {depressed} release not consumed: {release}"
+    );
+    (press, release, elapsed_us)
+}
+
+fn type_key(sess: &SessionProc, keycode: u32) {
+    let press = sess.ctl(&format!("synthetic-key {keycode} pressed"));
+    assert!(press.contains("applied"), "key press not applied: {press}");
+    let release = sess.ctl(&format!("synthetic-key {keycode} released"));
+    assert!(
+        release.contains("applied"),
+        "key release not applied: {release}"
+    );
+}
+
+fn type_line(sess: &SessionProc, keys: &[u32]) {
+    for key in keys {
+        type_key(sess, *key);
+    }
+    type_key(sess, KEY_RETURN);
+}
+
+fn proof_count(proof: &Path, expected: &str) -> usize {
+    fs::read_to_string(proof)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == expected)
+        .count()
+}
+
+fn wait_proof_count(proof: &Path, expected: &str, count: usize, what: &str) {
+    let result = wait_until(|| proof_count(proof, expected) >= count, STEP_BOUND, what);
+    if let Err(e) = result {
+        panic!(
+            "{e}; proof={:?}",
+            fs::read_to_string(proof).unwrap_or_default()
+        );
+    }
+}
+
+fn visible_keys(layout: &[WmLayoutEntry]) -> Vec<String> {
+    layout
+        .iter()
+        .filter(|entry| entry.visible)
+        .map(WmLayoutEntry::key)
+        .collect()
+}
+
+fn all_keys_for_workspace(layout: &[WmLayoutEntry], workspace: usize) -> Vec<String> {
+    layout
+        .iter()
+        .filter(|entry| entry.workspace == workspace)
+        .map(WmLayoutEntry::key)
+        .collect()
+}
+
+fn proc_rss_kib(pid: u32) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+fn proc_fd_count(pid: u32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .map(|rd| rd.count())
+        .unwrap_or(0)
+}
+
+fn proc_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn kill_fixture_leftovers(base: &Path) {
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid_s) = name.to_str() else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == std::process::id() {
+            continue;
+        }
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let text = String::from_utf8_lossy(&cmdline);
+        if text.contains(&base.to_string_lossy().to_string()) {
+            if let Some(pid) = Pid::from_raw(pid as i32) {
+                let _ = kill_process(pid, Signal::KILL);
+            }
+        }
+    }
+}
+
+fn write_artifact(name: &str, summary: &str) {
+    for line in summary.lines() {
+        println!("lua-adapter-court: {line}");
+    }
+    if let Some(dir) = std::env::var_os("PIKES_ARTIFACT_DIR") {
+        let dir = PathBuf::from(dir);
+        fs::create_dir_all(&dir).expect("create artifact dir");
+        let path = dir.join(format!("lua-adapter-court-{name}.txt"));
+        fs::write(&path, summary).expect("write lua adapter court artifact");
+        println!("lua-adapter-court artifact: {}", path.display());
+    }
+}
+
+fn copy_artifact(name: &str, src: &Path) {
+    if let Some(dir) = std::env::var_os("PIKES_ARTIFACT_DIR") {
+        let path = PathBuf::from(dir).join(format!("lua-adapter-court-{name}"));
+        if fs::copy(src, &path).is_ok() {
+            println!("lua-adapter-court artifact: {}", path.display());
+        }
+    }
+}
+
+#[ignore = "run via ./lab/run lua-adapter-court (requires pinned lua 5.5.1, foot and the lock fixture in the lab image)"]
+#[test]
+fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
+    let court_start = Instant::now();
+    let lua_version = Command::new("lua")
+        .arg("-v")
+        .output()
+        .map(|o| {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            text.lines()
+                .find(|line| line.contains("Lua"))
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
+    assert!(
+        lua_version.contains("Lua 5.5.1"),
+        "pinned Lua 5.5.1 required, got: {lua_version:?}"
+    );
+    let foot_version = Command::new("foot")
+        .arg("--version")
+        .output()
+        .map(|o| {
+            let mut t = String::from_utf8_lossy(&o.stdout).into_owned();
+            t.push_str(&String::from_utf8_lossy(&o.stderr));
+            t.lines()
+                .find(|l| l.contains("foot version"))
+                .unwrap_or("foot version: unknown")
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
+    assert!(
+        Path::new(&format!("{PINNED_CONFIG}/hyprland.lua")).exists(),
+        "pinned Omarchy config fixture missing"
+    );
+
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess.runtime_dir.join("lua-fixture");
+    let fd_initial = sess.fd_count();
+    let mut fd_max = fd_initial;
+    let mut rss_min = sess.rss_kib();
+    let mut rss_max = rss_min;
+    let sample = |fds: &mut usize, rss_lo: &mut u64, rss_hi: &mut u64| {
+        *fds = (*fds).max(sess.fd_count());
+        let rss = sess.rss_kib();
+        *rss_lo = (*rss_lo).min(rss);
+        *rss_hi = (*rss_hi).max(rss);
+    };
+
+    let fx = setup_fixture(&sess);
+    let adapter_log = base.join("adapter.log");
+    let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000);
+    let initial = wait_adapter_ready(&sess, &mut adapter, 1, 73, 15, 58, "initial Omarchy config");
+    sample(&mut fd_max, &mut rss_min, &mut rss_max);
+    wait_log_contains(
+        &adapter_log,
+        "event lua_loaded lua_version=Lua 5.5",
+        "real Lua executed",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "raw_binds=252 bind_calls=252",
+        "252 bind calls recorded",
+    );
+    wait_log_contains(&adapter_log, "event install_ok reload=0 gen=1 records=73 native=15 aliases=58 skipped=179 duplicate_shadows=0", "initial install summary");
+    wait_log_contains(
+        &adapter_log,
+        "keys_unsupported:11",
+        "explicit skipped key diagnostics",
+    );
+    assert_eq!(initial["adapter_installs_ok"], "1");
+    assert_eq!(initial["adapter_installs_rejected"], "0");
+    assert_eq!(initial["bindings_rejected"], "0");
+
+    // --- SUPER + RETURN from Omarchy's unmodified config opens real foot ---
+    let queued_before = initial["adapter_dispatch_queued"].clone();
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_log_contains(
+        &adapter_log,
+        "command=omarchy-launch-terminal",
+        "Omarchy terminal dispatch",
+    );
+    let (term1_status, term1_layout) = wait_wm(
+        &sess,
+        |l| l.len() == 1 && l[0].visible && l[0].configured_w == OUTPUT_WIDTH,
+        "first foot window from SUPER+RETURN",
+    );
+    let term1_key = term1_layout[0].key();
+    assert_eq!(term1_layout[0].tile_w, OUTPUT_WIDTH);
+    assert_eq!(term1_layout[0].tile_h, OUTPUT_HEIGHT);
+    assert_eq!(term1_status["wm_windows"], "1");
+    assert_eq!(term1_status["adapter_dispatch_queued"], "1");
+    assert_ne!(term1_status["adapter_dispatch_queued"], queued_before);
+    wait_proof_count(&fx.proof, "READY", 1, "first foot fixture shell ready");
+    type_line(&sess, &[KEY_A, KEY_B, KEY_C]);
+    wait_proof_count(&fx.proof, "LINE:abc", 1, "typing into real foot");
+    let background = pikes::backend::software::BACKGROUND;
+    let mut non_bg = 0usize;
+    let painted = wait_until(
+        || {
+            if let Some((_, pixels)) = sess.read_output() {
+                non_bg = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| *p != &background)
+                    .count();
+                if non_bg > 100 {
+                    return true;
+                }
+            }
+            false
+        },
+        STEP_BOUND,
+        "foot window paints non-background pixels",
+    );
+    assert!(
+        painted.is_ok(),
+        "foot window did not paint pixels: {non_bg}"
+    );
+
+    // Second terminal to exercise focus/swap/move native shortcuts.
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    let (two_status, two_layout) = wait_wm(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().all(|e| e.visible)
+                && l.iter().filter(|e| e.focused).count() == 1
+        },
+        "two tiled foot windows",
+    );
+    assert_eq!(two_status["wm_windows"], "2");
+    assert_eq!(two_status["adapter_dispatch_queued"], "2");
+    wait_proof_count(&fx.proof, "READY", 2, "second foot fixture shell ready");
+    let keys_two = visible_keys(&two_layout);
+    assert_eq!(keys_two.len(), 2);
+    assert_eq!(keys_two[0], term1_key);
+    let first_key = keys_two[0].clone();
+    let second_key = keys_two[1].clone();
+    assert_eq!(
+        two_layout.iter().find(|e| e.focused).unwrap().key(),
+        second_key
+    );
+    let dispatch_log_before = log_count(&adapter_log, "event dispatch");
+
+    // --- Configured native shortcuts execute directly in Rust ---
+    let (_, _, focus_us) = shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    let focused = wait_status(
+        &sess,
+        |s| s.get("wm_focus") == Some(&first_key),
+        "configured SUPER+LEFT focus_prev",
+    );
+    assert_eq!(focused["adapter_dispatch_queued"], "2");
+    assert_eq!(
+        log_count(&adapter_log, "event dispatch"),
+        dispatch_log_before
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RIGHT);
+    wait_status(
+        &sess,
+        |s| s.get("wm_focus") == Some(&second_key),
+        "configured SUPER+RIGHT focus_next",
+    );
+    // Swap focused second window to the left and back.
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_LEFT);
+    let (_, swapped) = wait_wm(
+        &sess,
+        |l| visible_keys(l) == vec![second_key.clone(), first_key.clone()],
+        "configured SUPER+SHIFT+LEFT swap_prev",
+    );
+    assert_eq!(
+        swapped.iter().find(|e| e.focused).unwrap().key(),
+        second_key
+    );
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_RIGHT);
+    wait_wm(
+        &sess,
+        |l| visible_keys(l) == vec![first_key.clone(), second_key.clone()],
+        "configured SUPER+SHIFT+RIGHT swap_next",
+    );
+    // Workspace switch 2 and back.
+    shortcut(&sess, MOD_SUPER, KEY_2);
+    wait_status(
+        &sess,
+        |s| {
+            s.get("workspace") == Some(&"2".to_string())
+                && s.get("wm_visible") == Some(&"0".to_string())
+        },
+        "configured SUPER+2 switch_workspace",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_1);
+    wait_status(
+        &sess,
+        |s| {
+            s.get("workspace") == Some(&"1".to_string())
+                && s.get("wm_visible") == Some(&"2".to_string())
+        },
+        "configured SUPER+1 switch_workspace",
+    );
+    // Move focused window to workspace 2 and back, verifying layout generation
+    // and explicit window identity stay intact.
+    let moved_key = second_key.clone();
+    let before_move = sess.status();
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_2);
+    let after_move = wait_status(
+        &sess,
+        |s| {
+            s.get("workspace") == Some(&"1".to_string())
+                && s.get("wm_visible") == Some(&"1".to_string())
+                && s.get("wm_windows") == Some(&"2".to_string())
+        },
+        "configured SUPER+SHIFT+2 move_focused_to_workspace",
+    );
+    let layout = parse_wm_layout(&after_move).unwrap();
+    assert_eq!(all_keys_for_workspace(&layout, 1).len(), 1);
+    assert_eq!(all_keys_for_workspace(&layout, 2), vec![moved_key.clone()]);
+    assert_eq!(after_move["adapter_dispatch_queued"], "2");
+    assert_eq!(
+        log_count(&adapter_log, "event dispatch"),
+        dispatch_log_before
+    );
+    assert_ne!(
+        before_move["layout_generation"],
+        after_move["layout_generation"]
+    );
+    shortcut(&sess, MOD_SUPER, KEY_2);
+    wait_status(
+        &sess,
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        "show workspace 2",
+    );
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_1);
+    shortcut(&sess, MOD_SUPER, KEY_1);
+    let (_, restored_layout) = wait_wm(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().filter(|e| e.visible).count() == 2
+                && visible_keys(l) == vec![first_key.clone(), second_key.clone()]
+        },
+        "window moved back to workspace 1",
+    );
+    let restored_focus = restored_layout
+        .iter()
+        .find(|e| e.focused)
+        .map(WmLayoutEntry::key);
+    assert_eq!(restored_focus, Some(second_key.clone()));
+    let connections_before_kill = sess.status()["active_connection_ids"].clone();
+    let accepted_before_kill = sess.status()["accepted_connections"].clone();
+    let dispatch_log_before_kill = log_count(&adapter_log, "event dispatch");
+    let adapter_pid = adapter.pid;
+
+    // --- Worker kill/restart (idle): windows/config/bindings intact ---
+    let pre_idle = wait_quiet(&sess, "pre-idle-kill quiet");
+    let idle_epoch: u64 = pre_idle["epoch"].parse().expect("epoch");
+    let idle_worker: u32 = pre_idle["worker_pid"].parse().expect("worker pid");
+    let pre_idle_pixels = sess.read_output().expect("pre-idle output").1;
+    sess.kill_worker(Signal::KILL);
+    let idle_recovered = wait_status(
+        &sess,
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > idle_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        "idle worker replacement running",
+    );
+    let idle_worker2: u32 = idle_recovered["worker_pid"].parse().expect("worker2");
+    assert_ne!(idle_worker2, idle_worker);
+    assert_eq!(idle_recovered["accepted_connections"], accepted_before_kill);
+    assert_eq!(
+        idle_recovered["active_connection_ids"],
+        connections_before_kill
+    );
+    assert_eq!(idle_recovered["wm_windows"], "2");
+    assert_eq!(idle_recovered["bindings_generation"], "1");
+    assert_eq!(idle_recovered["bindings_records"], "73");
+    assert_eq!(idle_recovered["adapter_connected"], "1");
+    assert_eq!(idle_recovered["adapter_installs_ok"], "1");
+    assert_eq!(
+        log_count(&adapter_log, "event dispatch"),
+        dispatch_log_before_kill
+    );
+    assert!(
+        proc_alive(adapter_pid),
+        "adapter must survive worker replacement"
+    );
+    let (_, layout_after_idle) = wait_wm(
+        &sess,
+        |l| visible_keys(l) == vec![first_key.clone(), second_key.clone()],
+        "layout preserved across idle worker kill",
+    );
+    assert_eq!(
+        layout_after_idle
+            .iter()
+            .find(|e| e.focused)
+            .map(WmLayoutEntry::key),
+        Some(second_key.clone())
+    );
+    let idle_pixels = sess.read_output().expect("post-idle output").1;
+    assert_ne!(fnv1a64(&idle_pixels), 0);
+    assert_eq!(
+        idle_pixels.len(),
+        pre_idle_pixels.len(),
+        "output buffer geometry unchanged"
+    );
+    let idle_detect_us: u64 = idle_recovered["last_detect_us"].parse().unwrap_or(0);
+    let idle_recover_us: u64 = idle_recovered["last_recover_us"].parse().unwrap_or(0);
+
+    // --- Worker kill/restart (active restore-pause boundary) ---
+    let pre_active = wait_quiet(&sess, "pre-active-kill quiet");
+    let active_epoch: u64 = pre_active["epoch"].parse().expect("epoch");
+    let pre_active_pixels = sess.read_output().expect("pre-active output").1;
+    sess.arm_fault("restore_pause");
+    sess.kill_worker(Signal::KILL);
+    let marker = sess.wait_fault_marker(STEP_BOUND);
+    assert!(marker.exists(), "restore_pause marker missing");
+    let paused_epoch = active_epoch + 1;
+    wait_status(
+        &sess,
+        |s| {
+            s.get("phase").is_some_and(|v| v == "recovering")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v >= paused_epoch)
+        },
+        "replacement paused before restore ack",
+    );
+    let (_, paused_pixels) = sess.wait_output_raw(
+        paused_epoch,
+        &pre_active_pixels,
+        STEP_BOUND,
+        "paused restore frame",
+    );
+    assert_eq!(paused_pixels, pre_active_pixels);
+    sess.kill_worker(Signal::KILL);
+    let final_epoch = paused_epoch + 1;
+    let active_recovered = wait_status(
+        &sess,
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v >= final_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        "active worker replacement running",
+    );
+    assert_eq!(
+        active_recovered["active_connection_ids"],
+        connections_before_kill
+    );
+    assert_eq!(active_recovered["wm_windows"], "2");
+    assert_eq!(active_recovered["bindings_generation"], "1");
+    assert_eq!(active_recovered["bindings_records"], "73");
+    assert_eq!(active_recovered["adapter_connected"], "1");
+    assert_eq!(
+        log_count(&adapter_log, "event dispatch"),
+        dispatch_log_before_kill
+    );
+    assert!(proc_alive(adapter_pid));
+    wait_proof_count(
+        &fx.proof,
+        "READY",
+        2,
+        "no terminal respawn on active restart",
+    );
+    wait_proof_count(
+        &fx.proof,
+        "READY",
+        2,
+        "no terminal respawn on active restart",
+    );
+    let (_, final_pixels) = sess.wait_output_raw(
+        final_epoch,
+        &pre_active_pixels,
+        STEP_BOUND,
+        "active restored pixels",
+    );
+    assert_eq!(final_pixels, pre_active_pixels);
+    // Input still reaches the focused terminal after recovery.
+    type_line(&sess, &[KEY_D, KEY_E, KEY_F]);
+    wait_proof_count(&fx.proof, "LINE:def", 1, "typing after active recovery");
+    let active_detect_us: u64 = active_recovered["last_detect_us"].parse().unwrap_or(0);
+    let active_recover_us: u64 = active_recovered["last_recover_us"].parse().unwrap_or(0);
+
+    // --- Locked state preserves binding/input isolation ---
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture connect");
+    lock.lock_and_commit(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    let locked = wait_status(
+        &sess,
+        |s| {
+            s.get("locked") == Some(&"1".to_string())
+                && s.get("lock_phase") == Some(&"locked".to_string())
+                && s.get("bindings_generation") == Some(&"1".to_string())
+        },
+        "session locked with bindings retained",
+    );
+    let queued_locked = locked["adapter_dispatch_queued"].clone();
+    synth_modifiers(&sess, MOD_SUPER);
+    let locked_press = sess.ctl("synthetic-key 28 pressed");
+    let locked_release = sess.ctl("synthetic-key 28 released");
+    let locked_switch = sess.ctl("synthetic-key 3 pressed");
+    let locked_switch_release = sess.ctl("synthetic-key 3 released");
+    synth_modifiers(&sess, 0);
+    assert!(
+        !locked_press.contains("consumed") && !locked_switch.contains("consumed"),
+        "configured bindings must not fire while locked: {locked_press:?} {locked_switch:?}"
+    );
+    assert!(locked_release.starts_with("ok") && locked_switch_release.starts_with("ok"));
+    lock.wait_key_count(1, T)
+        .expect("lock surface still receives keyboard input");
+    let locked_after = wait_status(
+        &sess,
+        |s| s.get("locked") == Some(&"1".to_string()),
+        "still locked after bindings pressed",
+    );
+    assert_eq!(locked_after["adapter_dispatch_queued"], queued_locked);
+    assert_eq!(locked_after["wm_windows"], "2");
+    assert_eq!(locked_after["workspace"], "1");
+    assert_eq!(locked_after["bindings_records"], "73");
+    let lock_dispatch_before = log_count(&adapter_log, "event dispatch");
+    assert_eq!(lock_dispatch_before, dispatch_log_before_kill);
+    lock.unlock_and_destroy().expect("unlock");
+    wait_status(
+        &sess,
+        |s| {
+            s.get("locked") == Some(&"0".to_string())
+                && s.get("lock_phase") == Some(&"unlocked".to_string())
+        },
+        "unlocked",
+    );
+    drop(lock);
+    wait_status(
+        &sess,
+        |s| s.get("active_connection_ids") == Some(&connections_before_kill),
+        "lock fixture connection retired",
+    );
+    // Native configured shortcut works again immediately after unlock.
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    let unlocked_focus = wait_status(
+        &sess,
+        |s| s.get("wm_focus") == Some(&first_key),
+        "configured focus after unlock",
+    );
+    assert_eq!(unlocked_focus["bindings_records"], "73");
+    shortcut(&sess, MOD_SUPER, KEY_RIGHT);
+    wait_status(
+        &sess,
+        |s| s.get("wm_focus") == Some(&second_key),
+        "focus back after unlock",
+    );
+
+    // --- Adapter kill: windows/native bindings continue, alias drops bounded ---
+    let killed_dispatch_log = log_count(&adapter_log, "event dispatch");
+    let queued_before_kill = sess.status()["adapter_dispatch_queued"].clone();
+    let dropped_before = sess.status()["adapter_dispatch_dropped"].clone();
+    adapter.kill();
+    let dead = wait_status(
+        &sess,
+        |s| {
+            s.get("adapter_connected") == Some(&"0".to_string())
+                && s.get("bindings_installed") == Some(&"1".to_string())
+                && s.get("bindings_records") == Some(&"73".to_string())
+                && s.get("wm_windows") == Some(&"2".to_string())
+        },
+        "adapter disconnected while bindings remain",
+    );
+    assert!(dead["adapter_disconnects"].parse::<u64>().unwrap() >= 1);
+    assert_eq!(dead["active_connection_ids"], connections_before_kill);
+    // Existing terminal still accepts typing with the adapter dead.
+    type_line(&sess, &[KEY_G]);
+    wait_proof_count(&fx.proof, "LINE:g", 1, "typing with adapter dead");
+    // Native configured shortcuts still execute directly in Rust.
+    let before_cmds: u64 = sess.status()["wm_commands"].parse().unwrap_or(0);
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    wait_status(
+        &sess,
+        |s| s.get("wm_focus") == Some(&first_key),
+        "native focus with adapter dead",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RIGHT);
+    wait_status(
+        &sess,
+        |s| s.get("wm_focus") == Some(&second_key),
+        "native focus back with adapter dead",
+    );
+    assert!(sess.status()["wm_commands"].parse::<u64>().unwrap() >= before_cmds + 2);
+    // External command binding fails open, bounded, with explicit evidence.
+    let started = Instant::now();
+    let (alias_press, _, _) = shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    let alias_latency_us = started.elapsed().as_micros() as u64;
+    assert!(alias_press.contains("consumed"));
+    let dropped = wait_status(
+        &sess,
+        |s| {
+            s.get("adapter_dispatch_dropped")
+                == Some(&(dropped_before.parse::<u64>().unwrap() + 1).to_string())
+        },
+        "alias dispatch dropped while adapter dead",
+    );
+    assert_eq!(dropped["adapter_dispatch_queued"], queued_before_kill);
+    assert_eq!(dropped["wm_windows"], "2");
+    assert!(
+        alias_latency_us < 500_000,
+        "alias dispatch blocked: {alias_latency_us} us"
+    );
+    assert_eq!(
+        log_count(&adapter_log, "event dispatch"),
+        killed_dispatch_log
+    );
+
+    // --- Adapter restart reconnects and reinstalls atomically ---
+    let adapter2_log = base.join("adapter2.log");
+    let mut adapter2 = AdapterProc::spawn(&sess, &fx, &adapter2_log, 3000);
+    let restarted = wait_adapter_ready(&sess, &mut adapter2, 2, 73, 15, 58, "restarted adapter");
+    assert_eq!(restarted["adapter_installs_ok"], "2");
+    assert_eq!(restarted["bindings_records"], "73");
+    wait_log_contains(
+        &adapter2_log,
+        "event install_ok reload=0 gen=2 records=73 native=15 aliases=58",
+        "restart install gen=2",
+    );
+    let queued_before_term3 = restarted["adapter_dispatch_queued"].clone();
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_wm(
+        &sess,
+        |l| l.len() == 3 && l.iter().filter(|e| e.visible).count() == 3,
+        "third foot window after adapter restart",
+    );
+    let after_term3 = wait_status(
+        &sess,
+        |s| {
+            s.get("wm_windows") == Some(&"3".to_string())
+                && s.get("adapter_dispatch_queued") != Some(&queued_before_term3)
+        },
+        "alias dispatch restored after restart",
+    );
+    wait_proof_count(&fx.proof, "READY", 3, "third foot fixture shell ready");
+    let dispatch_after_restart_log = log_count(&adapter2_log, "event dispatch");
+    assert_eq!(dispatch_after_restart_log, 1);
+    // Keep focus deterministic for reload tests on workspace 1.
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    wait_status(
+        &sess,
+        |s| s.get("wm_focus").is_some(),
+        "focus present before reload",
+    );
+    let _ = after_term3;
+
+    // --- Config reload: valid replacement, then malformed/hostile keeps last good ---
+    let valid_reload = format!(
+        "hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo RELOAD_CMD_EXECUTED >> {}\"))\n\
+         hl.bind(\"SUPER + LEFT\", hl.dsp.focus({{ direction = \"l\" }}))\n\
+         hl.bind(\"SUPER + RIGHT\", hl.dsp.focus({{ direction = \"r\" }}))\n",
+        sh_quote(&fx.proof)
+    );
+    let config_backup = fs::read(&fx.config).expect("read pinned config copy");
+    fs::write(&fx.config, &valid_reload).expect("write valid reload config");
+    adapter2.send_line("reload");
+    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=3 records=3 native=2 aliases=1 skipped=0 duplicate_shadows=0", "valid reload install");
+    let after_valid = wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"3".to_string())
+                && s.get("bindings_records") == Some(&"3".to_string())
+                && s.get("bindings_native") == Some(&"2".to_string())
+                && s.get("bindings_aliases") == Some(&"1".to_string())
+        },
+        "valid config atomically installed",
+    );
+    let queued_before_reload_cmd = after_valid["adapter_dispatch_queued"].clone();
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &fx.proof,
+        "RELOAD_CMD_EXECUTED",
+        1,
+        "reloaded alias command executed",
+    );
+    let after_reload_cmd = wait_status(
+        &sess,
+        |s| s.get("adapter_dispatch_queued") != Some(&queued_before_reload_cmd),
+        "reloaded alias dispatched",
+    );
+    assert_eq!(after_reload_cmd["wm_windows"], "3");
+
+    let side_marker_one = base.join("side-effect-one");
+    let side_marker_two = base.join("side-effect-two");
+    let side_effect_config = format!(
+        "os.execute(\"touch {m1}\")\n\
+         local p = io.popen(\"touch {m2}\")\n\
+         hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo LAST_GOOD_CMD >> {proof}\"))\n\
+         hl.bind(\"SUPER + LEFT\", hl.dsp.focus({{ direction = \"l\" }}))\n",
+        m1 = side_marker_one.display(),
+        m2 = side_marker_two.display(),
+        proof = sh_quote(&fx.proof)
+    );
+    fs::write(&fx.config, &side_effect_config).expect("write side-effect attempt config");
+    adapter2.send_line("reload");
+    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=4 records=2 native=1 aliases=1 skipped=0 duplicate_shadows=0", "side-effect config installed declaratively");
+    wait_status(
+        &sess,
+        |s| s.get("bindings_generation") == Some(&"4".to_string()),
+        "generation 4 installed",
+    );
+    assert!(
+        !side_marker_one.exists(),
+        "load-time os.execute must be denied"
+    );
+    assert!(
+        !side_marker_two.exists(),
+        "load-time io.popen must be denied"
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &fx.proof,
+        "LAST_GOOD_CMD",
+        1,
+        "generation 4 alias dispatched",
+    );
+
+    // Syntax error keeps generation 4 and old bindings.
+    let before_bad = sess.status();
+    fs::write(&fx.config, "hl.bind(\n").expect("write invalid Lua config");
+    adapter2.send_line("reload");
+    wait_log_contains(
+        &adapter2_log,
+        "event reload_error reason=lua error:",
+        "invalid Lua explicit error",
+    );
+    let after_bad = wait_status(
+        &sess,
+        |s| s.get("bindings_generation") == Some(&"4".to_string()),
+        "invalid Lua keeps last known good",
+    );
+    assert_eq!(after_bad["bindings_records"], "2");
+    assert_eq!(
+        after_bad["adapter_installs_ok"],
+        before_bad["adapter_installs_ok"]
+    );
+    assert_eq!(
+        after_bad["adapter_installs_rejected"],
+        before_bad["adapter_installs_rejected"]
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &fx.proof,
+        "LAST_GOOD_CMD",
+        2,
+        "last-known-good alias survives invalid Lua",
+    );
+
+    // Hostile Lua infinite loop times out, bounded, and keeps last good.
+    fs::write(&fx.config, "while true do end\n").expect("write loop config");
+    let loop_started = Instant::now();
+    adapter2.send_line("reload");
+    wait_log_contains(
+        &adapter2_log,
+        "event reload_error reason=lua config evaluation timed out",
+        "Lua timeout explicit error",
+    );
+    assert!(
+        loop_started.elapsed() < Duration::from_secs(8),
+        "Lua timeout must be bounded"
+    );
+    wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"4".to_string())
+                && s.get("bindings_records") == Some(&"2".to_string())
+                && s.get("adapter_connected") == Some(&"1".to_string())
+        },
+        "infinite Lua loop leaves authority and bindings intact",
+    );
+
+    // Oversized config is refused before invoking Lua.
+    let oversized = vec![b'-'; 600 * 1024];
+    fs::write(&fx.config, &oversized).expect("write oversized config");
+    adapter2.send_line("reload");
+    wait_log_contains(
+        &adapter2_log,
+        "event reload_error reason=config file too large",
+        "oversized config explicit error",
+    );
+    wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"4".to_string())
+                && s.get("bindings_records") == Some(&"2".to_string())
+        },
+        "oversized config keeps last known good",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &fx.proof,
+        "LAST_GOOD_CMD",
+        3,
+        "last-known-good survives oversized config",
+    );
+
+    // Restore the unmodified pinned config and reload back to the full subset.
+    fs::write(&fx.config, &config_backup).expect("restore pinned config copy");
+    assert_eq!(
+        fs::read(&fx.config).unwrap(),
+        fs::read(format!("{PINNED_CONFIG}/hyprland.lua")).unwrap()
+    );
+    adapter2.send_line("reload");
+    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=5 records=73 native=15 aliases=58 skipped=179 duplicate_shadows=0", "restored pinned config install");
+    let restored = wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"5".to_string())
+                && s.get("bindings_records") == Some(&"73".to_string())
+                && s.get("bindings_native") == Some(&"15".to_string())
+                && s.get("bindings_aliases") == Some(&"58".to_string())
+        },
+        "pinned config restored",
+    );
+    sample(&mut fd_max, &mut rss_min, &mut rss_max);
+    let adapter2_rss = proc_rss_kib(adapter2.pid);
+    let adapter2_fds = proc_fd_count(adapter2.pid);
+    let authority_final_fds = sess.fd_count();
+    let authority_final_rss = sess.rss_kib();
+    assert!(adapter2_rss > 0, "adapter RSS readable");
+    assert!(restored["bindings_rejected"] == "0");
+
+    // Resource bounds: software headless scale expectations for this court only.
+    assert!(
+        rss_max <= 64 * 1024,
+        "authority RSS {rss_max} KiB exceeded court bound"
+    );
+    assert!(
+        fd_max <= fd_initial + 96,
+        "authority FD max {fd_max} exceeded bound (initial {fd_initial})"
+    );
+    assert!(
+        adapter2_rss <= 64 * 1024,
+        "adapter RSS {adapter2_rss} KiB exceeded court bound"
+    );
+
+    let summary = format!(
+        "court=lua-adapter-court\n\
+         result=PASS\n\
+         backend=software-headless\n\
+         lua_version={lua_version}\n\
+         lua_binary=/usr/sbin/lua\n\
+         foot_version={foot_version}\n\
+         config_source={PINNED_CONFIG}/hyprland.lua\n\
+         config_unmodified=yes\n\
+         config_files={}\n\
+         config_bytes={}\n\
+         config_fnv1a64={:016x}\n\
+         lua_executed=yes\n\
+         lua_load_status=ok\n\
+         lua_bind_calls=252\n\
+         bindings_initial_records=73\n\
+         bindings_initial_native=15\n\
+         bindings_initial_aliases=58\n\
+         bindings_initial_skipped=179\n\
+         unsupported_skipped_explicit=global:51,dispatch:36,option_unsupported:27,workspace_slot_out_of_range:21,keys_unsupported:11,callback_expression:8,callback_lua:7,focus_workspace:5,window_move:5,window_move_workspace:2,focus_args:2,focus_monitor:2,window_swap:2\n\
+         super_return_terminal=foot\n\
+         terminal1_key={first_key}\n\
+         terminal2_key={second_key}\n\
+         terminal_typing_abc=yes\n\
+         native_shortcuts=workspace_switch,focus,swap,move_workspace\n\
+         native_shortcut_focus_ctl_us={focus_us}\n\
+         native_shortcut_adapter_dispatches=0\n\
+         layout_generation_changes=yes\n\
+         worker_idle_kill=epoch {idle_epoch}->{} detect_us={idle_detect_us} recover_us={idle_recover_us}\n\
+         worker_active_kill=epoch {active_epoch}->{final_epoch} detect_us={active_detect_us} recover_us={active_recover_us}\n\
+         worker_restart_preserved=windows,bindings,config,adapter\n\
+         autostart_or_terminal_replay=no\n\
+         lock_isolation=yes\n\
+         lock_key_routing=yes\n\
+         adapter_kill=existing_windows_continue,native_bindings_continue,alias_drop_bounded\n\
+         alias_drop_ctl_us={alias_latency_us}\n\
+         adapter_restart=gen 2 install atomic, external dispatch restored\n\
+         config_reload_valid=gen 3 records=3 native=2 aliases=1\n\
+         load_side_effects_denied=os.execute,io.popen\n\
+         malformed_lua_last_known_good=yes explicit_error=yes\n\
+         hostile_infinite_loop=timeout_bounded,last_known_good_retained\n\
+         hostile_oversized=refused,last_known_good_retained\n\
+         config_restored_after_reload=gen 5 records=73 native=15 aliases=58\n\
+         authority_fd_initial={fd_initial}\n\
+         authority_fd_max={fd_max}\n\
+         authority_fd_final={authority_final_fds}\n\
+         authority_rss_min_kib={rss_min}\n\
+         authority_rss_max_kib={rss_max}\n\
+         authority_rss_final_kib={authority_final_rss}\n\
+         adapter2_rss_kib={adapter2_rss}\n\
+         adapter2_fds={adapter2_fds}\n\
+         duration_ms={}\n",
+        fx.config_files,
+        fx.config_bytes,
+        fx.config_hash,
+        idle_recovered["epoch"],
+        court_start.elapsed().as_millis()
+    );
+    write_artifact("summary", &summary);
+    copy_artifact("adapter.log", &adapter_log);
+    copy_artifact("adapter2.log", &adapter2_log);
+
+    adapter2.kill();
+    kill_fixture_leftovers(&base);
+}

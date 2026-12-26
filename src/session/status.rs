@@ -842,6 +842,7 @@ impl SessionState {
             "wm_tx_pending={}\n",
             u8::from(self.pending_target.is_some())
         ));
+        out.push_str(&self.adapter.status_text());
         out.push_str(&format!("hidden_commits={}\n", self.hidden_commits));
         out.push_str(&format!(
             "scene_generation={}\n",

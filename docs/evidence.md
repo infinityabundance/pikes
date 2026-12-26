@@ -6680,3 +6680,126 @@ storage are now implemented).
   and run ids, not cryptographic attestation; behavioral courts remain OPEN
   9/9 and the real release gate remains honestly FAIL (53 required, 13 match,
   40 failed); no requirement was weakened; no new subsystem/crate/daemon/model.
+
+## Record: external real-Lua compatibility adapter vertical slice (D82/D83/D84, working tree on 3dc8498)
+
+- **Code state:** working tree on `3dc8498` adds:
+  `src/compat_adapter/hl_shim.lua` (bounded Lua 5.5 recording shim),
+  `src/compat_adapter/protocol.rs` (standalone validation/translation/wire
+  format, no deps), `src/bin/pikes-compat-lua.rs` (separate external binary;
+  spawns pinned system `lua`, never linked into authority), `src/core/bindings.rs`
+  (pure validated native record table), `src/session/adapter_ipc.rs` (private
+  `adapter.sock` bridge), small `session/{mod,wayland,status}.rs` integration
+  (arrow keymap keys, configured binding match/dispatch, status counters),
+  `tests/compat_lua_adapter.rs`, `tests/lua_adapter_court.rs`,
+  `lab/lua_audit.sh`, new `./lab/run lua-adapter-court`, `ADAPTER_*` budgets,
+  doctor Lua pin check and docs. No new crate/dependency (deps 64/70/125); no
+  Lua runtime linked in authority; no new AI/model operation; six-op control
+  plane frozen. All work/validation ran only inside the bounded Docker lab
+  (`./lab/run ...`), offline, uid 1000, 4 GiB/0 swap/2 CPU/256 PID.
+- **Audit / required `hl.*` API subset (measured, fresh):**
+  `./lab/run shell -- sh /pikes/lab/lua_audit.sh` → `shell-1798325806`.
+  Runtime `/usr/sbin/lua` `Lua 5.5.1` (pkg `5.5.1-1`, Hyprland 0.57.2 dep; no
+  5.4 claim). Unmodified pinned `config/hypr/hyprland.lua` (byte-identical
+  private copy; 9 files/9,383 B) evaluates under real Lua 5.5.1 through the
+  recording shim: `load_status=ok`, 618 shim lines, **252 `hl.bind` calls**, 87
+  `require` calls. Static surface: **30 distinct `hl.*` names / 39 tokens**
+  (incl. `hl.dsp.*`). 15 top-level names triggered at load (bind 252,
+  window_rule 76, on 23, animation 18, env 15, layer_rule 7, gesture 7,
+  config 5, curve 5, get_config 3, get_windows 2, monitor/workspace_rule/
+  get_workspace/get_active_monitor 1 each) plus `hl.dsp.*` descriptors
+  (exec_cmd 95, global 51, focus 11, group 12, window 34, workspace.special 2,
+  layout 1). 15 static names are callback/conditional-only/not executed
+  (`dispatch`, `exec_cmd`, `timer`, `unbind`, `device`, `plugin.*`,
+  `get_active_window`, `get_active_workspace`, `get_monitors`, `get_monitor`,
+  `get_workspace_windows`, `get_workspaces`,
+  `exec_scheduled_prop_refresh_immediately`). 23 `hl.on` calls register 16
+  events (hyprland.start 3, workspace.created 2, window.open 2,
+  window.move_to_workspace 2, monitor.added 2, config.reloaded 2, ten more
+  once each); callbacks are registered, never executed, and autostart never
+  replays. Shim host policy: `os.execute` never runs (static 3; load-time 0),
+  `io.popen` returns nil (2 load-time hardware probes denied; static 3),
+  write-mode `io.open`/`os.remove` denied; 36 read `io.open` calls, 0 write
+  attempts. Bind classification: 15 native, 96 exec, 141 unsupported; after
+  adapter validation installed **73 records = 15 native + 58 aliases** with
+  **179 explicitly skipped** (`global:51`, `dispatch:36`,
+  `option_unsupported:27`, `workspace_slot_out_of_range:21`,
+  `keys_unsupported:11`, `callback_expression:8`, `callback_lua:7`,
+  `focus_workspace:5`, `window_move:5`, `window_move_workspace:2`,
+  `focus_args:2`, `focus_monitor:2`, `window_swap:2`), 0 duplicate shadows.
+  **Honest gap:** config acceptance/keybinding subset only; window rules/
+  monitors/layers/animations/gestures/env effects/timers/arbitrary Lua
+  callbacks/hyprctl/Quickshell/autostart are not applied; `hyprctl` missing
+  in `omarchy-cmd-terminal-cwd` is nonfatal and falls back to `$HOME`.
+- **Vertical slice court (`./lab/run lua-adapter-court` → PASS,
+  `lua-adapter-court-1798325968`, 3.77 s, peak container ~348 MB):** real
+  pinned Lua 5.5.1 + unmodified pinned Omarchy config copy (9 files, 9,383 B,
+  hash `882acb64fc679115`) → atomic gen 1 install (73/15/58); `SUPER+RETURN`
+  → adapter `omarchy-launch-terminal` → real unmodified foot window tiled
+  320×240 (`terminal1_key=1:2`, typing `abc` observed in fixture shell);
+  configured native `SUPER+1/2`, `SUPER+Left/Right`, `SUPER+Shift+Left/Right`,
+  `SUPER+Shift+2`/`SUPER+Shift+1` execute directly in Rust with zero adapter
+  dispatches and layout-generation changes; worker SIGKILL idle (`epoch
+  1→2`, recover 2,342 µs) and active restore-pause boundary (`epoch 2→4`,
+  recover 27,099 µs) preserve windows/bindings/config/adapter and replay no
+  autostart/terminal; lock blocks configured bindings/alias dispatch, lock
+  surface keeps keyboard routing and native shortcuts resume after unlock;
+  adapter SIGKILL keeps existing window typing/native shortcuts, alias drop
+  bounded (`alias_drop_ctl_us=4216`, dropped counter +1) with no hang;
+  adapter restart gen 2 reinstall restores external dispatch; valid reload
+  gen 3 (3/2/1) atomically replaced bindings and dispatched reloaded command;
+  `os.execute`/`io.popen` load-side-effect markers absent; invalid Lua syntax,
+  infinite-loop Lua timeout and 600 KiB oversized config each logged explicit
+  errors and retained last-known-good gen 4; pinned config restored gen 5
+  (73/15/58). Resources: authority FDs 12 initial / 22 max / 22 final, RSS
+  min/max 7,072/9,576 KiB; adapter2 RSS 3,104 KiB / 5 FDs. Artifacts:
+  `lab/artifacts/lua-adapter-court-1798325968/lua-adapter-court-{summary.txt,adapter.log,adapter2.log}`;
+  final post-format re-run `lua-adapter-court-1798326298` PASS 1/1 again
+  (3.54 s, adapter RSS 2,256 KiB/5 FDs, authority RSS max 8,836 KiB, same
+  73/15/58/179 and reload/lock/kill matrix).
+- **Default-suite protocol/authority/lock tests:** `tests/compat_lua_adapter.rs`
+  **7 passed** (chord parsing, shim translation/gaps, fail-closed parser,
+  >128 rejection, response parsing, authority socket hello/install/
+  reject-last-known-good/conflict/bounds/alias dispatch/drop/reconnect/
+  configured+default native fallback, locked session routing); `core::bindings`
+  4 tests; `architecture_budget` 3 tests.
+- **Validation (all inside bounded lab; fresh artifacts):**
+
+  | Command | Result | Evidence |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | `doctor-1798325858`; 4 GiB/0 swap/2 CPU/256 PID, no caps/network/host env, image/rustc/Omarchy pins match; new `PASS lua=Lua 5.5.1 (pkg 5.5.1-1)` |
+  | `./lab/run fmt-fix` / `fmt` / `clippy` (+ feature `lab-hooks,lock-fixture`) | **PASS** | initial `fmt-fix-1798325820`, `fmt-1798325821`, `clippy-1798325840`, feature clippy `shell-1798325845` (0 warnings); final post-edit recheck `fmt-fix-1798326224`, `fmt-1798326226`, `clippy-1798326227` all exit 0 |
+  | `./lab/run test` | **PASS** | **290 passed, 0 failed, 31 ignored** (35 suites) `test-1798325858` (+12 passed/+1 ignored vs D80); final post-format run `test-1798326257` same counts |
+  | `./lab/run faults` | **PASS** | 101/101 copy + 101/101 arena `faults-1798325905` |
+  | `./lab/run app-court` / `wm-court` / `layer-court` | **PASS** | 2/2, 2/2, 2/2 (`app-court-1798325910`, `wm-court-1798325910`, `layer-court-1798325915`) |
+  | `./lab/run lock-court` / `control-plane-court` | **PASS** | 4/4, 4/4 (`lock-court-1798325927`, `control-plane-court-1798325929`) |
+  | `./lab/run fallback-court` / `omarchy-court` / `session-fallback-court` | **PASS** | 7/7, 1/1, 13/13 (`fallback-court-1798325937`, `omarchy-court-1798325934`, `session-fallback-court-1798325916`) |
+  | `./lab/run lua-adapter-court` | **PASS** | 1/1, 3.77 s `lua-adapter-court-1798325968` (details above) |
+  | `./lab/run budget` | **PASS** | `budget-1798325983`: trusted 36 files **26,447 / 26,500 SLOC**, `session/mod.rs` 6,993/7,000 raw; adapter 1,159/1,400 Rust SLOC (611 + 548), shim 627/800 lines; authority binary 28,385,072/2,895,904 B; adapter binary 1,845,608/580,856 B; deps 64/70/125; ready RSS 4,708/6,144 KiB; idle 0 ns/0 switches; arena minflt 0/5200 slots/0 retiring; interference 622 ok/0 err; perf court PASS; `budget_verdict=PASS` |
+  | `./lab/run footprint` | **PASS** | `footprint-1798326014`: authority unstripped 28,385,072 B / stripped 2,895,904 B; adapter unstripped 1,845,608 B / stripped 580,856 B; same 4 dynamic libs; deps 64/70; all hook strings absent; production supervisor fail-closed exit 3/auth_required; baseline RSS 4,752 KiB; `budget_verdict=yes` |
+  | `./lab/run perf-court` | **PASS** | `perf-court-1798326019`: worst pooled frame p50 delta 207.7 µs, p99 delta 402.9 µs, frame p99 pooled/worst 550.9/593.9 µs, input p99 492.9/496.9 µs, control p99 614.7/637.5 µs, 0 errors, min 2,662.97 fps / 26,754.3 req/s |
+  | `./lab/run bench` | **PASS** | 15/15 release tests `bench-1798326021` (idle budget PASS, 4.35 s) |
+  | `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded integrated smoke **1000/1000** (`faults-extended-1798326029`, 7 courts, wall 12,443 ms, peak 646,668,288 B, `forbidden_frames_total=0`) |
+  | `./lab/run drm-session-court --count 2` | **PASS (TCG guest)** | `drm-session-court-1798326053`, 2 recoveries, 5 verified frames, exact 640×480 XRGB8888 oracle, FDs 12→15, RSS 4,756→6,428 KiB; labeled synthetic QEMU TCG guest VKMS/virtio-gpu, not physical/R2/R3 |
+  | full 100,000-recovery campaigns | **NOT RUN** | recovery/epoch/fencing/worker-IPC state machines unchanged; bounded 1000/1000 integrated smoke + 101×2 faults + all courts + short guest court cover the authority/input/binding diff |
+  | `compat-court` / `compat-gate` | **NOT RUN this change** | previous real paired court `compat-court-1798324429` and gate `compat-gate-1798324464` remain the latest; release gate remains honestly **FAIL** (53 required, 13 match, 40 failed, behavioral 0/9); no required compatibility row is claimed newly passed; the new adapter slice is separately courted and full Omarchy config/IPC/Quickshell rows stay OPEN |
+
+- **What this proves:** the pinned unmodified Omarchy Hyprland Lua config
+  evaluates under real pinned Lua 5.5.1 in a separate external process with
+  bounded host API and denied load-time shell side effects; a validated
+  subset of its declarative keybindings becomes native typed records + opaque
+  adapter aliases installed atomically; Omarchy's own `SUPER+RETURN` opens a
+  real foot terminal and typing works; native window/workspace shortcuts run
+  directly in Rust with no Lua/IPC per press and survive adapter and renderer
+  failure; lock isolation and renderer-restart no-replay hold; the adapter
+  fails open/bounded for external commands and reinstalls atomically on
+  restart/reload while refusing malformed/hostile configs with last-known-good.
+- **Honest non-claims / remaining open gates:** this is a bounded vertical
+  slice, **not full Omarchy config compatibility**; window rules/monitors/
+  layers/animations/curves/gestures/env effects/timers/arbitrary Lua
+  callbacks/autostart/`hyprctl`/Hyprland IPC/`omarchy-shell`/Quickshell/PAM/
+  Xwayland/portals/clipboard/IME/physical GPU/DRM/seat/login remain open;
+  no Lua 5.4 claim; system Lua is external and the lab uses a `uwsm-app`/
+  terminal-list environment substitution and fixture shell; external command
+  side effects are trusted-config/adapter-owned and not transactional; no
+  new AI/model operation and agents use the native typed API, not Lua.

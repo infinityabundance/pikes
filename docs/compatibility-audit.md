@@ -242,11 +242,97 @@ Observed facts:
 - Security/compatibility implication: the pinned config subset includes
   `io.popen`, `os.execute`, `hl.exec_cmd` and external `omarchy-*` processes.
   Unrestricted Lua/shell execution must **not** be embedded in the authority or
-  core; the external compatibility adapter must translate only a validated,
-  inventoried subset and reject/represent unsupported constructs explicitly
-  (existing Part A/B ownership rule). The exact minimal Lua subset accepted by
-  the real pinned shell remains **PENDING LIVE CHECK** (no live shell/config
-  execution in this audit).
+  core. The external compatibility adapter owns the real-Lua path and
+  represents unsupported constructs explicitly (existing Part A/B ownership
+  rule). The live check below was performed in the bounded lab (D82).
+
+### 5.1 Measured real-Lua load and required API subset (D82, fresh)
+
+Measured inside the bounded lab with the pinned system Lua runtime (no host
+execution; `./lab/run shell -- sh /pikes/lab/lua_audit.sh`, artifact
+`shell-1798325806`, and `./lab/run lua-adapter-court`, artifact
+`lua-adapter-court-1798325968`):
+
+- **Runtime pin:** `/usr/sbin/lua`, `Lua 5.5.1` (`lua 5.5.1-1` in
+  `lab/image-packages.lock`; also a Hyprland 0.57.2 dependency, so Hyprland's
+  Lua is 5.5.x). This work does **not** claim Lua 5.4 behavioral compatibility;
+  the shim refuses any runtime whose banner is not `Lua 5.5`.
+- **What loads:** the unmodified pinned `config/hypr/hyprland.lua` (copied
+  byte-identically to a private `HOME`; 9 files, 9,383 bytes, content hash
+  identical to the pinned source) is evaluated by real Lua 5.5.1 through the
+  bounded recording shim (`src/compat_adapter/hl_shim.lua`) with
+  `load_status=ok`, 618 recorded shim lines and **252 `hl.bind` calls**. All
+  required default/user modules and 87 `require` calls execute; two
+  load-time `io.popen` hardware probes (Apple aarch64 and NVIDIA checks) are
+  denied and return nil; 36 `io.open` calls are reads (0 write attempts);
+  `os.execute` executions at load time = 0; `os.remove` = 0. Static source
+  occurrence counts in the pinned Lua are `require` 91, `io.open` 23,
+  `package.` 14, `io.popen` 3, `os.execute` 3, `os.remove` 2, `dofile` 2,
+  `load(` 4, `pcall` 1.
+- **Static API surface:** 30 distinct `hl.*` function/table names and 39
+  `hl.*` tokens (including `hl.dsp.*` namespaces) occur in pinned
+  `config/hypr` + `default/hypr`. The static names are the 30 `hl.*` entries
+  listed in `lua-static-hl-functions.txt` (animation, bind, config, curve,
+  device, dispatch, dsp, env, exec_cmd,
+  exec_scheduled_prop_refresh_immediately, gesture, get_active_monitor,
+  get_active_window, get_active_workspace, get_config, get_monitor,
+  get_monitors, get_window, get_windows, get_workspace,
+  get_workspace_windows, get_workspaces, layer_rule, monitor, on, plugin,
+  timer, unbind, window_rule, workspace_rule).
+- **Actually triggered at load (15 top-level names + dispatch descriptors):**
+  `hl.bind`=252, `hl.window_rule`=76, `hl.on`=23, `hl.animation`=18,
+  `hl.env`=15, `hl.layer_rule`=7, `hl.gesture`=7, `hl.config`=5,
+  `hl.curve`=5, `hl.get_config`=3, `hl.get_windows`=2, and 1 each of
+  `hl.monitor`, `hl.workspace_rule`, `hl.get_workspace`,
+  `hl.get_active_monitor`; `hl.dsp.exec_cmd`=95, `hl.dsp.global`=51,
+  `hl.dsp.focus`=11, `hl.dsp.group.*`=12, `hl.dsp.workspace.toggle_special`=2,
+  `hl.dsp.layout`=1 and `hl.dsp.window.*`=34 (close/float/fullscreen/move/
+  resize/swap/cycle/zorder/drag). Callback-only/untaken names at load:
+  `hl.dispatch`, `hl.exec_cmd`, `hl.timer`, `hl.unbind`, `hl.device`,
+  `hl.plugin` (`hyprbars`/`load`), `hl.get_active_window`,
+  `hl.get_active_workspace`, `hl.get_monitors`, `hl.get_monitor`,
+  `hl.get_workspace_windows`, `hl.get_workspaces`,
+  `hl.exec_scheduled_prop_refresh_immediately` (15 static names).
+- **Events/callbacks registered, not executed at load:** 23 `hl.on` calls
+  registering 16 distinct events: `hyprland.start` 3, `workspace.created` 2,
+  `window.open` 2, `window.move_to_workspace` 2, `monitor.added` 2,
+  `config.reloaded` 2, and 1 each of `workspace.special_active`,
+  `workspace.move_to_monitor`, `window.update_rules`, `window.destroy`,
+  `window.active`, `monitor.removed`, `monitor.layout_changed`,
+  `monitor.focused`, `layer.opened`, `layer.closed`. The adapter records
+  registrations only: autostart/start callbacks are never executed and are
+  never replayed on renderer restart.
+- **Declaration-only vs callback/exec classification of the 252 binds:**
+  **15 native** (Omarchy default chords translated to the authority's closed
+  native action enum: `ALT+TAB`/`ALT+SHIFT+TAB` focus, `SUPER+LEFT/RIGHT`
+  focus, `SUPER+SHIFT+LEFT/RIGHT` swap, `SUPER+code:10..12` workspace 1..3,
+  `SUPER+SHIFT+code:10..12` move window to workspace 1..3,
+  `SUPER+SHIFT+ALT+code:10..12` silent move), **96 exec** (external command
+  strings / dispatch exec_cmd; 58 of those survive key/option validation as
+  adapter aliases, including `SUPER+RETURN` → `omarchy-launch-terminal`), and
+  **141 unsupported** explicitly skipped: `global:51`, `dispatch:36`,
+  `workspace_slot_out_of_range:21` (workspace slots 4..10 exceed the
+  authority's fixed 3 workspaces), `callback_expression:8`,
+  `callback_lua:7`, `window_move:5`, `focus_workspace:5`, `window_swap:2`,
+  `window_move_workspace:2`, `focus_monitor:2`, `focus_args:2`. Additional
+  option/key filtering in the adapter leaves **73 installed records = 15
+  native + 58 aliases** and **179 skipped** with explicit reasons
+  (`option_unsupported:27`, `keys_unsupported:11`, plus the classes above),
+  zero duplicate-chord shadows on the unmodified config.
+- **Unsupported/live gaps still open:** arbitrary Lua function callbacks
+  (closures with runtime state), special/group/layout/monitor/shell dispatch
+  constructors, mouse/device/locked/repeating bind options, workspaces beyond
+  3, window rules/monitors/layers/animations/curves/gestures/env effects
+  (recorded by the shim, not applied by the authority), autostart/timer
+  callbacks, `hyprctl`/`.socket*`/`omarchy-shell` IPC, Quickshell, arbitrary
+  user Lua modules that need host APIs beyond the bounded shim, and
+  load-time shell execution. `omarchy-launch-terminal` invokes
+  `omarchy-cmd-terminal-cwd`, which logs a nonfatal `hyprctl: command not
+  found` in the lab and falls back to `$HOME`; no `hyprctl` compatibility is
+  claimed. The adapter's config acceptance proves real Lua evaluated the
+  unmodified pinned config and that the validated keybinding subset was
+  installed atomically; it is **not** a claim that every Omarchy config side
+  effect/window rule/autostart/theme/monitor/Quickshell feature works.
 
 ## 6. IPC surface, commands and events
 
@@ -292,7 +378,7 @@ Observed facts:
 | Focus grab | `PopupCard.qml:89`, `DockWindow.qml:395` → `hyprland_focus_grab_manager_v1` | **OPEN** — requires unmodified shell dock/popup focus probe |
 | Night light | `nightlight/Service.qml:51,60` + `hyprctl hyprsunset`; `hyprsunset` missing in image | **OPEN** — requires renderer/backend color transform probe |
 | Layer-shell stock shell | `PanelWindow` bar/dock/background/overlays/lock; real waybar subset court exists separately | **OPEN** for stock Omarchy shell; real waybar Pikes `layer-court` 2/2 is subset evidence only |
-| Config acceptance | `config/hypr/hyprland.lua` + 4,524-line Lua subset; reference guest minimal Lua config no configerrors | **OPEN** — no Pikes validated translation behavior probe |
+| Config acceptance | `config/hypr/hyprland.lua` + 4,524-line Lua subset; reference guest minimal Lua config no configerrors | **PARTIAL** — real pinned Lua 5.5.1 external adapter loads the unmodified config (`load_status=ok`, 252 bind calls) and atomically installs 73 validated records (15 native/58 aliases); 179 binds/kinds explicitly skipped; window rules/monitors/autostart/hyprctl/Quickshell/config semantics remain **OPEN** (`lua-adapter-court-1798325968`, `shell-1798325806`) |
 | Hyprland IPC semantic | `.socket`/`.socket2`, `hyprctl` commands and `omarchy-shell` IPC observed; agent has none of these endpoints | **OPEN** — Pikes native adapter is not Hyprland IPC |
 
 Executable contract lines live in `lab/compat_behavior_court.sh`
@@ -313,4 +399,9 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   client probes; advertising a version does not prove behavior.
 - `HyprlandWindow` surface extensions / `hyprland_toplevel_mapping_manager_v1`
   remain pending live shell verification.
-- No production Rust authority/worker code was changed by this audit.
+- The D82 vertical slice adds a separate external adapter process/binary and
+  authority native binding records + a private adapter socket; the authority
+  still links no Lua runtime, no `hyprctl`/IPC event socket, no QML/Quickshell
+  engine and no arbitrary command execution. Full unmodified Omarchy config
+  compatibility (all dispatch/global callbacks, window rules, monitors,
+  animations, autostart, `hyprctl`, Quickshell, PAM/lock UI) remains OPEN.

@@ -154,6 +154,10 @@ xkb_keycodes \"pikes\" {
     <LALT> = 64;
     <SPCE> = 65;
     <CAPS> = 66;
+    <UP> = 111;
+    <LEFT> = 113;
+    <RIGHT> = 114;
+    <DOWN> = 116;
 };
 xkb_types \"pikes\" {
     type \"ONE_LEVEL\" {
@@ -231,6 +235,10 @@ xkb_symbols \"pikes\" {
     key <LALT> { type[Group1] = \"ONE_LEVEL\", [ Alt_L ] };
     key <SPCE> { type[Group1] = \"ONE_LEVEL\", [ space ] };
     key <CAPS> { type[Group1] = \"ONE_LEVEL\", [ Caps_Lock ] };
+    key <UP> { type[Group1] = \"ONE_LEVEL\", [ Up ] };
+    key <LEFT> { type[Group1] = \"ONE_LEVEL\", [ Left ] };
+    key <RIGHT> { type[Group1] = \"ONE_LEVEL\", [ Right ] };
+    key <DOWN> { type[Group1] = \"ONE_LEVEL\", [ Down ] };
     modifier_map Shift { <LFSH>, <RTSH> };
     modifier_map Lock { <CAPS> };
     modifier_map Control { <LCTL> };
@@ -969,6 +977,9 @@ impl SessionState {
             self.bump_state_generation();
             if pressed {
                 if !self.input.keyboard_focus_is_layer() {
+                    if self.adapter_match_and_dispatch(keycode, self.input.modifiers().depressed) {
+                        return Ok(InputResult::Consumed);
+                    }
                     if let Some(command) =
                         match_keybinding(keycode, self.input.modifiers().depressed)
                     {

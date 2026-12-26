@@ -39,7 +39,10 @@ fn collect_production_rust(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries {
         let path = entry.expect("dir entry").path();
         if path.is_dir() {
-            if path.ends_with("backend") {
+            if path.ends_with("backend")
+                || path.ends_with("compat_adapter")
+                || path.ends_with("bin")
+            {
                 continue;
             }
             collect_production_rust(&path, out);
@@ -150,6 +153,70 @@ fn production_source_size_budgets_hold() {
             sloc <= limit,
             "{path} SLOC {sloc} exceeds budget {limit} ({key})"
         );
+    }
+}
+
+#[test]
+fn external_lua_adapter_is_separate_and_bounded() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let map = budgets();
+    let protocol = fs::read_to_string(manifest.join("src/compat_adapter/protocol.rs"))
+        .expect("read adapter protocol");
+    let bin = fs::read_to_string(manifest.join("src/bin/pikes-compat-lua.rs"))
+        .expect("read adapter binary");
+    let shim =
+        fs::read_to_string(manifest.join("src/compat_adapter/hl_shim.lua")).expect("read Lua shim");
+    assert!(
+        protocol.contains("pub fn translate"),
+        "adapter protocol module present"
+    );
+    assert!(
+        bin.contains("pikes-compat-lua"),
+        "adapter binary target present"
+    );
+    assert!(
+        shim.contains("function hl.bind"),
+        "Lua recording shim present"
+    );
+    let adapter_sloc = production_sloc(&protocol) + production_sloc(&bin);
+    let adapter_budget = budget(&map, "ADAPTER_RUST_SLOC_BUDGET");
+    println!("architecture_budget: adapter_rust_sloc={adapter_sloc} budget={adapter_budget}");
+    assert!(
+        adapter_sloc <= adapter_budget,
+        "external adapter Rust SLOC {adapter_sloc} exceeds budget {adapter_budget}"
+    );
+    let shim_lines = shim.lines().count();
+    let shim_budget = budget(&map, "ADAPTER_LUA_SHIM_LINES_BUDGET");
+    println!("architecture_budget: adapter_lua_shim_lines={shim_lines} budget={shim_budget}");
+    assert!(
+        shim_lines <= shim_budget,
+        "external Lua shim lines {shim_lines} exceed budget {shim_budget}"
+    );
+    let lib = fs::read_to_string(manifest.join("src/lib.rs")).expect("read lib.rs");
+    assert!(
+        !lib.contains("compat_adapter") && !lib.contains("compat-lua"),
+        "authority library must not link the external compatibility adapter"
+    );
+    let lock = fs::read_to_string(manifest.join("Cargo.lock")).expect("read Cargo.lock");
+    for crate_name in ["mlua", "rlua", "lua-src"] {
+        assert!(
+            !lock.contains(&format!("name = \"{crate_name}\"")),
+            "no Lua interpreter crate may be linked into the authority: {crate_name}"
+        );
+    }
+    for rel in [
+        "src/session/adapter_ipc.rs",
+        "src/core/bindings.rs",
+        "src/session/mod.rs",
+        "src/main.rs",
+    ] {
+        let source = fs::read_to_string(manifest.join(rel)).expect("read authority source");
+        for token in ["pikes-compat-lua", "hl_shim", "mlua", "rlua"] {
+            assert!(
+                !source.contains(token),
+                "authority source {rel} must not reference external Lua adapter token {token:?}"
+            );
+        }
     }
 }
 

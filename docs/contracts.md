@@ -5304,3 +5304,161 @@ no nested/physical session evidence.
   becomes flaky or hides errors/noise; the outer safety ceilings are removed;
   or a production fairness change alters D35 budgets/semantics without updated
   contract, ablation and court evidence.
+
+## 37. External real-Lua compatibility adapter vertical slice (`./lab/run lua-adapter-court`, D82/D83/D84)
+
+- **Scope and ownership boundary:** the compatibility adapter is a **separate
+  process and binary** (`pikes-compat-lua`, source under
+  `src/bin/pikes-compat-lua.rs` + `src/compat_adapter/{protocol.rs,hl_shim.lua}`)
+  outside the trusted authority budget. It runs the pinned system **Lua 5.5.1**
+  interpreter (package `lua 5.5.1-1`, also Hyprland 0.57.2's dependency; no Lua
+  5.4 compatibility claim) over unmodified pinned Omarchy Hyprland Lua config
+  through a bounded recording shim. The authority binary links no Lua runtime
+  and `Cargo.lock` contains no Lua interpreter crate; the authority never
+  evaluates Lua or stores command strings. It owns only validated binding
+  records, last-known-good config binding state, native shortcut execution and
+  bounded async dispatch events. External commands are executed only by the
+  adapter process. Pikes does not reimplement a subset of Lua; it implements
+  only the measured required subset of Hyprland's `hl.*` API (D82).
+- **Measured required Lua API inventory (`lab/lua_audit.sh`, artifact
+  `shell-1798325806`):** unmodified `config/hypr/hyprland.lua` copied
+  byte-identically to a private `HOME` (9 files, 9,383 bytes, identical content
+  hash) evaluates under real Lua 5.5.1 with `load_status=ok`, 618 shim lines,
+  252 `hl.bind` calls, 87 `require` calls. Static source surface: 30 distinct
+  `hl.*` function/table names and 39 `hl.*` tokens (including `hl.dsp.*`
+  namespaces). 15 top-level `hl.*` names are triggered at load (`bind` 252,
+  `window_rule` 76, `on` 23, `animation` 18, `env` 15, `layer_rule` 7,
+  `gesture` 7, `config` 5, `curve` 5, `get_config` 3, `get_windows` 2,
+  `monitor`/`workspace_rule`/`get_workspace`/`get_active_monitor` 1 each) plus
+  `hl.dsp.*` descriptors (`exec_cmd` 95, `global` 51, `focus` 11, `group.*`
+  12, `window.*` 34, `workspace.toggle_special` 2, `layout` 1). 15 static
+  names are callback/conditional-only and not executed at load (`dispatch`,
+  `exec_cmd`, `timer`, `unbind`, `device`, `plugin.*`, `get_active_window`,
+  `get_active_workspace`, `get_monitors`, `get_monitor`,
+  `get_workspace_windows`, `get_workspaces`,
+  `exec_scheduled_prop_refresh_immediately`). 23 `hl.on` calls register 16
+  distinct events; they are recorded and never executed (autostart is never
+  replayed). Shim side-effect policy: `os.execute` never runs, `io.popen`
+  returns nil (2 load-time hardware probes denied), write-mode `io.open` and
+  `os.remove` are denied, 36 `io.open` reads, 0 write attempts. Baseline binds
+  classify as 15 native, 96 exec and 141 unsupported; after adapter key/option
+  validation the installed set is **73 records = 15 native + 58 aliases** and
+  **179 binds explicitly skipped** (counts in artifact). Unsupported kinds are
+  counted/reported, never silently coerced. This is an honest bounded config
+  load + keybinding subset, not full Omarchy config semantics.
+- **Shim/recording contract:** `hl_shim.lua` supplies the measured `hl.*` API
+  subset, records declarative registrations/callbacks as a bounded line
+  protocol (≤512 KiB, ≤3072 lines, ≤1024 raw binds, bounded field lengths),
+  returns permissive dispatch/keybind objects for unmodified config, and
+  converts an oversized/errored run into explicit `status=error`/`overflow`.
+  Adapter protocol pin rejects any script output not from `Lua 5.5`.
+- **External adapter architecture:**
+  - CLI: `pikes-compat-lua --runtime-dir DIR --config PATH [--home DIR]
+    [--omarchy-path PATH] [--lua PATH] [--log PATH] [--work-dir DIR]
+    [--lua-timeout-ms N] [--version]`. It preserves user config/home/env
+    (`HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`,
+    `XDG_CURRENT_DESKTOP`, `OMARCHY_PATH`, `PATH`, `SHELL`) and runs no
+    network operations. Its private work directory holds the generated shim
+    and bounded Lua result file; config file size is capped at 512 KiB before
+    spawning Lua; Lua evaluation is bounded by timeout (default 3 s, 200 ms–
+    30 s clamp) and killed on expiry; stdout/stderr are discarded.
+  - Validation/translation: chord parser requires at least one known modifier
+    (`SHIFT`/`CTRL`/`ALT`/`SUPER`) and a key token in the authority's static
+    keymap (`code:N` maps XKB keycode N to evdev N−8; letters/digits/basic
+    punctuation/Return/Escape/Tab/BackSpace/Space/arrows). Actions are the
+    closed enum `focus_prev`, `focus_next`, `swap_prev`, `swap_next`,
+    `workspace:0..2`, `move_workspace:0..2` or an opaque adapter alias token
+    `[A-Za-z0-9_.-]{1,64}`. External commands are bounded (≤1024 bytes, no
+    control chars) and stay only in the adapter's alias map. Records are capped
+    at 128; duplicate chords within one Lua load resolve last-wins in the
+    adapter and are counted; structural errors (oversized/error/overflow/
+    >128 bindings/invalid shim line) fail the whole config and retain the
+    last-known-good adapter alias map + authority table.
+  - Control/reload: stdin lines `reload` (re-evaluate config, validate,
+    atomically install; on any Lua/adapter/authority error log explicit
+    `reload_error` and keep old aliases/bindings), `status`, `quit`. Aliases
+    swap only after the authority acknowledges `ok install`. A reload with a
+    syntactically valid config that attempts `os.execute`/`io.popen` still
+    installs its declarative binds while the side-effect markers stay absent.
+  - External dispatch: authority sends `dispatch <alias>` asynchronously on
+    the same bounded socket; adapter looks up the alias, reaps finished
+    children, enforces ≤16 live children, and spawns `sh -c <command>` with
+    stdin/stdout/stderr null and `process_group(0)`. A dead/absent adapter or
+    full bounded write buffer causes the authority to drop and count the
+    event (no blocking, no retry storm); existing windows and native bindings
+    continue. Renderer/worker replacement never restarts the adapter and never
+    replays autostart or external commands.
+- **Authority native binding table (`src/core/bindings.rs`, D83):** pure,
+  no-unsafe, `#![deny(unsafe_code)]` table with ≤128 `BindingRecord { keycode,
+  modifiers, action }`; modifiers restricted to `SHIFT|CONTROL|ALT|SUPER`
+  (nonzero), keycodes validated against the static keymap; workspace native
+  actions <3; alias tokens validated. Hardcoded `Alt+h/l/1..3` shortcuts remain
+  the fallback for chords not overridden; an installed configured chord shadows
+  the default for the same chord. Duplicate chords inside one installation are
+  rejected; invalid installs increment rejection counters and leave the
+  previous records/generation intact. `match_action` ignores unsupported
+  modifier bits (e.g. CapsLock/NumLock), masks to the allowed mask. Native
+  configured actions run directly in `SessionState::adapter_match_and_dispatch`
+  before default matching (no Lua/IPC round trip, no adapter dependency) and
+  preserve D34 physical input/consumed-key state, D42 WM transaction/layout
+  generation semantics and the existing fixed shortcuts for tests/courts.
+  Lock isolation: configured bindings and alias dispatch are only matched on
+  the `--wm` unlocked input path and additionally guard `core.lock_active()`;
+  while locked keys route to the lock surface unchanged and no binding is
+  consumed/dispatched.
+- **Authority private adapter IPC (`src/session/adapter_ipc.rs`):** binds
+  `<runtime>/adapter.sock` mode 0600 inside the 0700 runtime dir, checks peer
+  `uid == getuid`, accepts one active nonblocking connection (replacing a stale
+  one is bounded/reported), 512-byte line cap, 8 KiB bounded write buffer, at
+  most 16 lines serviced per poll iteration. Protocol: `hello 1` → `ok hello`;
+  `install <token> <count>` then `<count>` `rec <mods> <keycode> native
+  <token>|alias <alias>` lines then `end <token>`; a full install is staged and
+  validated atomically at `end`, with exactly one `ok install
+  gen=.. records=.. native=.. aliases=..` or `err <label>` response per
+  attempt; malformed headers/records/errors/invalid alias/token/count/duplicate
+  reject the whole install and keep last-known-good. `dispatch <alias>` events
+  queue into the bounded buffer; missing connection/full buffer increments
+  `adapter_dispatch_dropped`; no input path ever reads from or waits on the
+  adapter. Status reports `adapter_*` and `bindings_*` counters/generation/last
+  error for courts without changing the frozen six-operation control plane or
+  diagnose schema.
+- **Trust boundary vs native typed Pikes AI API:** user Omarchy/Hyprland Lua is
+  a separate trusted-config path owned by the external adapter and may dispatch
+  configured external commands when a binding fires; its arbitrary external
+  side effects are not transactional. Agents/automation use the native typed
+  Pikes control API (frozen six operations), never generated Lua. The authority
+  exposes no Lua evaluation, shell/command strings, arbitrary dispatch,
+  pixels/keystrokes/clipboard/credentials, and no new AI operation is added;
+  Lua runtime is never linked into the authority and is not required for frame
+  processing/recovery.
+- **Court and default tests:** `./lab/run lua-adapter-court`
+  (`tests/lua_adapter_court.rs`, feature `lock-fixture,lab-hooks`, ignored in
+  default suite, timeout 600 s, artifacts
+  `lab/artifacts/lua-adapter-court-*`) covers: byte-identical unmodified pinned
+  config copy + real Lua 5.5.1 execution/record counts + atomic install;
+  `SUPER+RETURN` → adapter alias → real unmodified foot window tiled + typing;
+  configured native workspace/focus/swap/move shortcuts executed directly in
+  Rust with zero adapter dispatches; worker SIGKILL idle + active restore-pause
+  preservation with no autostart/terminal replay; lock isolation + lock-surface
+  key routing; adapter SIGKILL keeps existing window typing/native bindings and
+  alias drop bounded (<500 ms) with explicit counters; adapter restart gen 2
+  reinstall restores external dispatch; valid reload gen 3 replaces records
+  atomically; load-time `os.execute`/`io.popen` denied; malformed Lua/infinite
+  loop timeout/oversized config all log explicit errors and retain
+  last-known-good; pinned config restored gen 5; authority FD/RSS and adapter
+  RSS/FD bounded checks. Default-suite `tests/compat_lua_adapter.rs` covers
+  protocol parsing/translation/bounds/response strictness, authority socket
+  validation/last-known-good/conflict/bounds/action dispatch/drop/restart and
+  lock/input binding isolation without real Lua; `core::bindings` unit tests
+  cover chord/action/install/conflict/bounds. Budgets are split (D84): trusted
+  authority SLOC ≤26,500 and `session/mod.rs` raw ≤7,000 remain; adapter Rust
+  SLOC/shim lines and adapter binary sizes are measured separately
+  (`ADAPTER_*` in `lab/budgets.env`).
+- **Honest open gaps / non-claims:** no full Omarchy config compatibility;
+  window rules/monitors/layers/animations/curves/gestures/env effects,
+  timers/events, arbitrary Lua callbacks, `hyprctl`/`.socket*`/
+  `omarchy-shell` IPC, Quickshell, PAM/lock UI, Xwayland, portals/clipboard/
+  IME, physical GPU/DRM/input/seat/login are not provided by this slice; the
+  lab runs software headless only and the external adapter uses a lab-side
+  `uwsm-app`/xdg-terminals list environment substitution plus a fixture shell
+  to observe typing. Full Target compatibility profile gates remain OPEN.

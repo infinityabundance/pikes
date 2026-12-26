@@ -406,7 +406,7 @@ echo "state_writable=$(test -w /lab/out && echo yes || echo no)"
         _rv_out="$_probe_out/rustc"
         mkdir -p "$_rv_out"
         run_bounded "doctor-toolchain" "$PIKES_IMAGE_TAG" "1000:1000" "none" 60 "$_rv_out" "none" -- \
-            sh -c 'echo "rustc=$(rustc --version)"; echo "cargo=$(cargo --version)"; echo "clippy=$(command -v cargo-clippy || echo missing)"; echo "rustfmt=$(command -v rustfmt || echo missing)"; echo "jq=$(command -v jq || echo missing)"; echo "node=$(command -v node || echo missing)"; echo "pkgconf=$(command -v pkg-config || echo missing)"; echo "qemu=$(command -v qemu-system-x86_64 >/dev/null && qemu-system-x86_64 --version | head -n1 || echo missing)"; echo "qemu_img=$(command -v qemu-img >/dev/null && qemu-img --version | head -n1 || echo missing)"; echo "cpio=$(command -v cpio || echo missing)"; echo "bsdtar=$(command -v bsdtar || echo missing)"; echo "mke2fs=$(command -v mke2fs || echo missing)"; echo "zstd=$(command -v zstd || echo missing)"; echo "dev_kvm=$(test -e /dev/kvm && echo present || echo absent)"; for pc in gbm egl glesv2 libdrm libseat libudev libinput; do echo "pc_$pc=$(pkg-config --modversion "$pc" 2>/dev/null || echo missing)"; done; echo "omarchy_path=${OMARCHY_PATH-unset}"; echo "omarchy_release=$(cat /etc/pikes-lab-omarchy 2>/dev/null || echo missing)"; echo "omarchy_bin=$(test -x /usr/share/omarchy/bin/omarchy && echo yes || echo no)"; echo "omarchy_test=$(test -f /usr/share/omarchy/test/all && echo yes || echo no)"; echo "omarchy_shell=$(test -d /usr/share/omarchy/shell && echo yes || echo no)"; echo "foot_banner=$(foot --version 2>&1 | head -n1)"; echo "waybar_banner=$(command -v waybar >/dev/null && waybar --version 2>/dev/null | grep -m1 'Waybar' || echo missing)"; echo "waybar_version=$(pacman -Q waybar 2>/dev/null | cut -c8- || echo missing)"; echo "quickshell_banner=$(command -v quickshell >/dev/null && quickshell --version 2>&1 | head -n1 || echo missing)"; echo "quickshell_version=$(pacman -Q quickshell 2>/dev/null | cut -c12- || echo missing)"; echo "quickshell_qml=$(test -d /usr/lib/qt6/qml/Quickshell && echo yes || echo no)"; echo "font_match=$(fc-match monospace 2>/dev/null | head -n1)"' >/dev/null 2>&1 || true
+            sh -c 'echo "rustc=$(rustc --version)"; echo "cargo=$(cargo --version)"; echo "clippy=$(command -v cargo-clippy || echo missing)"; echo "rustfmt=$(command -v rustfmt || echo missing)"; echo "jq=$(command -v jq || echo missing)"; echo "node=$(command -v node || echo missing)"; echo "pkgconf=$(command -v pkg-config || echo missing)"; echo "qemu=$(command -v qemu-system-x86_64 >/dev/null && qemu-system-x86_64 --version | head -n1 || echo missing)"; echo "qemu_img=$(command -v qemu-img >/dev/null && qemu-img --version | head -n1 || echo missing)"; echo "cpio=$(command -v cpio || echo missing)"; echo "bsdtar=$(command -v bsdtar || echo missing)"; echo "mke2fs=$(command -v mke2fs || echo missing)"; echo "zstd=$(command -v zstd || echo missing)"; echo "dev_kvm=$(test -e /dev/kvm && echo present || echo absent)"; for pc in gbm egl glesv2 libdrm libseat libudev libinput; do echo "pc_$pc=$(pkg-config --modversion "$pc" 2>/dev/null || echo missing)"; done; echo "omarchy_path=${OMARCHY_PATH-unset}"; echo "omarchy_release=$(cat /etc/pikes-lab-omarchy 2>/dev/null || echo missing)"; echo "omarchy_bin=$(test -x /usr/share/omarchy/bin/omarchy && echo yes || echo no)"; echo "omarchy_test=$(test -f /usr/share/omarchy/test/all && echo yes || echo no)"; echo "omarchy_shell=$(test -d /usr/share/omarchy/shell && echo yes || echo no)"; echo "foot_banner=$(foot --version 2>&1 | head -n1)"; echo "lua_version=$(pacman -Q lua 2>/dev/null | cut -c5- || echo missing)"; echo "lua_banner=$(command -v lua >/dev/null && lua -v 2>&1 | head -n1 || echo missing)"; echo "waybar_banner=$(command -v waybar >/dev/null && waybar --version 2>/dev/null | grep -m1 'Waybar' || echo missing)"; echo "waybar_version=$(pacman -Q waybar 2>/dev/null | cut -c8- || echo missing)"; echo "quickshell_banner=$(command -v quickshell >/dev/null && quickshell --version 2>&1 | head -n1 || echo missing)"; echo "quickshell_version=$(pacman -Q quickshell 2>/dev/null | cut -c12- || echo missing)"; echo "quickshell_qml=$(test -d /usr/lib/qt6/qml/Quickshell && echo yes || echo no)"; echo "font_match=$(fc-match monospace 2>/dev/null | head -n1)"' >/dev/null 2>&1 || true
         _tc() { awk -v k="$1" -F= '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_rv_out/console.log"; }
         _rv="$(_tc rustc)"
         case "$_rv" in
@@ -446,6 +446,13 @@ echo "state_writable=$(test -w /lab/out && echo yes || echo no)"
         else
             log "doctor: FAIL foot missing from lab image"; _fail=1
         fi
+        _lua_v="$(_tc lua_version)"
+        _lua_b="$(_tc lua_banner)"
+        _lua_base="${PIKES_LUA_VERSION%-*}"
+        case "$_lua_b" in
+            "Lua $_lua_base "*) if [ "$_lua_v" = "$PIKES_LUA_VERSION" ]; then log "doctor: PASS lua=$_lua_b (pkg $PIKES_LUA_VERSION)"; else log "doctor: FAIL lua package version='$_lua_v' (expected $PIKES_LUA_VERSION)"; _fail=1; fi ;;
+            *) log "doctor: FAIL lua banner='$_lua_b' (expected Lua $_lua_base)"; _fail=1 ;;
+        esac
         _font="$(_tc font_match)"
         case "$_font" in
             *"DejaVu Sans Mono"*) log "doctor: PASS monospace font=$_font" ;;
@@ -737,6 +744,13 @@ cmd_footprint() {
             STRIPPED=$(stat -c %s /tmp/pikes-stripped)
             SHRUNK=$((UNSTRIPPED - STRIPPED))
             LDD=$(ldd "$BIN" 2>&1 | tr "\n" ";")
+            ADAPTER_BIN="$CARGO_TARGET_DIR/release/pikes-compat-lua"
+            cp "$ADAPTER_BIN" /tmp/pikes-adapter-unstripped
+            cp "$ADAPTER_BIN" /tmp/pikes-adapter-stripped
+            strip /tmp/pikes-adapter-stripped
+            ADAPTER_UNSTRIPPED=$(stat -c %s /tmp/pikes-adapter-unstripped)
+            ADAPTER_STRIPPED=$(stat -c %s /tmp/pikes-adapter-stripped)
+            ADAPTER_LDD=$(ldd "$ADAPTER_BIN" 2>&1 | tr "\n" ";")
             DEPS_NORMAL=$(cargo tree --locked --offline --edges normal --prefix none 2>/dev/null | awk "NF {print \$1}" | sort -u | wc -l | tr -d " ")
             DEPS_ALL=$(cargo tree --locked --offline --edges all --prefix none 2>/dev/null | awk "NF {print \$1}" | sort -u | wc -l | tr -d " ")
             HOOK_STRINGS=present
@@ -832,6 +846,11 @@ cmd_footprint() {
                 printf "prod_diagnose_schema=%s\n" "$SCHEMA_OK"
                 printf "prod_diagnose_export=%s\n" "$EXPORT_OK"
                 printf "authority_baseline_rss_kib=%s\n" "$RSS_KIB"
+                printf "adapter_binary=release-default-external-no-lua-linkage\n"
+                printf "adapter_unstripped_bytes=%s\n" "$ADAPTER_UNSTRIPPED"
+                printf "adapter_stripped_bytes=%s\n" "$ADAPTER_STRIPPED"
+                printf "adapter_ldd=%s\n" "$ADAPTER_LDD"
+                printf "adapter_ready_rss_source=lua-adapter-court artifact\n"
             } > "$OUT/footprint.txt"
             . /pikes/lab/budgets.env
             BUDGET_OK=yes
@@ -845,6 +864,8 @@ cmd_footprint() {
             _check deps_normal_unique "$DEPS_NORMAL" "$DEPS_NORMAL_BUDGET"
             _check deps_all_unique "$DEPS_ALL" "$DEPS_ALL_BUDGET"
             _check authority_baseline_rss_kib "$RSS_KIB" "$AUTHORITY_READY_RSS_KIB_BUDGET"
+            _check adapter_unstripped_bytes "$ADAPTER_UNSTRIPPED" "$ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
+            _check adapter_stripped_bytes "$ADAPTER_STRIPPED" "$ADAPTER_BINARY_STRIPPED_BYTES_BUDGET"
             printf "budget_verdict=%s\n" "$BUDGET_OK" >> "$OUT/footprint.txt"
             cat "$OUT/footprint.txt"
             [ "$BUDGET_OK" = yes ] || exit 1'
@@ -921,6 +942,14 @@ cmd_control_plane_court() {
     _out="$(artifact_dir control-plane-court)"
     run_bounded "control-plane-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_CONTROL_PLANE_COURT_TIMEOUT" "$_out" "ro" -- \
         cargo test --locked --offline --features lock-fixture,lab-hooks -j "$PIKES_CARGO_JOBS" --test control_plane_court -- --ignored --test-threads=1 --nocapture
+}
+
+cmd_lua_adapter_court() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir lua-adapter-court)"
+    run_bounded "lua-adapter-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_LUA_ADAPTER_COURT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline --features lock-fixture,lab-hooks -j "$PIKES_CARGO_JOBS" --test lua_adapter_court -- --ignored --test-threads=1 --nocapture
 }
 
 cmd_perf_court() {
@@ -2239,6 +2268,7 @@ case "$cmd" in
     fallback-court) cmd_fallback_court "$@" ;;
     omarchy-court) cmd_omarchy_court "$@" ;;
     control-plane-court) cmd_control_plane_court "$@" ;;
+    lua-adapter-court) cmd_lua_adapter_court "$@" ;;
     perf-court) cmd_perf_court "$@" ;;
     session-fallback-court) cmd_session_fallback_court "$@" ;;
     faults-extended) cmd_faults_extended "$@" ;;
@@ -2309,6 +2339,11 @@ commands:
               presented-verified milestones, worker recovery, byte-exact
               rollback, hostile requests and stalled-reader fairness (real foot
               + deterministic SHM fixtures)
+  lua-adapter-court  run the external real-Lua (pinned Lua 5.5.1) compatibility
+              adapter vertical-slice court: unmodified pinned Omarchy Hyprland Lua
+              config -> validated native/alias bindings, SUPER+RETURN -> real foot,
+              native shortcuts, worker/lock isolation, adapter kill/restart,
+              atomic reload and malformed/hostile config last-known-good
   perf-court  run the bounded statistical control-plane performance court
               (release): repeated interleaved paired trials of baseline vs
               sustained control-plane reader/large-response/churn patterns on
