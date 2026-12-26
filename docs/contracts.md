@@ -4239,3 +4239,190 @@ no nested/physical session evidence.
   exporter gains an independent field list, persistence or production protocol
   status; or authority state generation stops covering an authoritative apply
   point.
+
+## 34. P1 canonical native control-plane protocol and reversible layout transaction vertical slice (D63)
+
+- **Scope and non-claims:** implements the reviewer-agreed six operations
+  (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`)
+  through ONE canonical, versioned, typed production protocol shared by the
+  authority, the `pikes` CLI and local external adapters. It is local
+  Unix-socket only, model-free (no LLM/inference/network), read-only
+  observation is separated from authorized mutation, and no arbitrary
+  command execution or parallel agent/IPC framework exists. Only one
+  reversible action (`layout.move_focused_window`) and a bounded rollback
+  history are implemented; there is no general config transaction system,
+  proposal engine, model integration, durable event store or daemon.
+- **Canonical protocol module (`src/core/control.rs`, pure, no unsafe, no
+  deps):** single source of truth for `pikes-control` protocol version `1`,
+  the six `OperationDef`s (name, permission, read-only, requires expected
+  generation, response bound, transport), the closed `ActionDef` table
+  (`layout.move_focused_window`, reversible, target workspace `1..=3`, requires
+  `--wm` and unlocked session), explicit `UNSUPPORTED_ACTIONS`
+  (`config.set`, `presenter.set_preference`, `lock.takeover`, `input.inject`,
+  `layout.swap_focused`, `arbitrary_command`), permissions/constraints/
+  unsupported lists, closed `ControlErrorCode`s, generation semantics and every
+  response `SchemaDef` (ordered fields with kinds
+  `bool|u64|i64|label|text|null_label|object|array`, required flags and bounds). Requests are parsed with
+  a bounded JSON parser (`MAX_CONTROL_REQUEST_BYTES = 400`, duplicate keys/
+  unknown fields/wrong types/non-integer numbers/depth+item+string bounds
+  rejected); responses are rendered through `SchemaBuilder` which enforces
+  canonical field order/kind/required coverage and fails closed instead of
+  panicking. `render_capabilities()` is generated from the tables. Bounds:
+  response 32 KiB global (`MAX_CONTROL_RESPONSE_BYTES`), capabilities 16 KiB,
+  inspect 32 KiB, events 32 KiB, validate/apply/rollback 16 KiB,
+  `MAX_EVENT_RECORDS = 64`, `MAX_TRANSACTION_HISTORY = 16`,
+  `MAX_SCENE_LAYERS_REPORTED = 32`, `MAX_WINDOWS_REPORTED = 16`.
+- **Transport and authorization:** existing nonblocking budgeted private
+  `ctl.sock` gains a `control <json>` command (same 512-byte line cap, 8
+  pending connections, 4 accepts/service per iteration, 4 reads/connection,
+  16 KiB/iteration write budget, 1 s idle / 5 s lifetime deadlines). The
+  authority checks the same-uid peer credential on every canonical control
+  request (`unauthorized` otherwise) and never blocks input/presentation.
+  Reads require only the same-uid private socket; mutations require `--wm`
+  where applicable, an unlocked session, exact expected generation and no
+  pending WM transaction. No network transport, shell evaluation or arbitrary
+  commands exist; `lab-hooks` remains non-default and absent from production.
+- **`capabilities`:** self-describing canonical JSON generated from the
+  definitions: protocol/version; operations+permissions+read_only+
+  requires_expected_generation+bounds; actions+fields+reversibility+
+  constraints+reverse_action; unsupported_actions; permissions; constraints;
+  limits; generation semantics; machine-readable schema descriptors for every
+  canonical response record; and explicit unsupported capabilities.
+- **`inspect <target>`:** one atomic authority dispatch snapshot stamped with
+  the same `authority_session_id` + `authority_state_generation` for every
+  target. Targets: `workspace`/`workspaces` (3 workspaces, active, focus,
+  usable area, ordered tiled windows with opaque `connection:surface` keys,
+  tile/source/configure geometry, configured-active/focused/visible, scene
+  presence/generation, bounded JSON-escaped untrusted app_id/title metadata);
+  `scene` (visible layers bottom→top with stack index, kind, rects, content
+  generation, opaque snapshot id, scene/acked generations, presented seq,
+  visible/retained/hidden counts, locked, truncation); `renderer`
+  (presentation mode, worker presenter/phase/epoch/output epoch, spawns/
+  refusals/restarts/consecutive failures/retired/cap, presenter transitions/
+  failures, fallback state/threshold/window/budget/in-window; WM enabled; scene
+  generations); `resources` (snapshots/live bytes/budget/transport, in-flight,
+  pending callbacks/removes/scene-callbacks, scene-pending/restoring, arena
+  bytes/free/allocations/reuses/retiring/quarantine+direct reclaims,
+  reader-epoch entries, accepted/active connections, retired workers/
+  quarantine requests/hold); `policies` (WM/snapshot/fallback/lock/trusted-
+  locker/input-source/theme policy state without secrets/env/paths); `recovery`
+  (epochs, fault class, in-progress, last recovery journal event/seq/gen/
+  epoch, last detect/recover durations, restore watermark, presenter
+  transitions/failures/fallback, journal summary); `metrics` (bounded counters
+  and durations incl. control applied/rejected/rolled_back/rollback_rejected/
+  presented/history counters); `surface KEY [--explain]` (tracked, WM
+  geometry/index/focus/visibility, scene presence/generation/stack index,
+  configure state, bounded metadata, and with `--explain` typed
+  `decision_codes` + evidence `*_verified` flags for `hidden_workspace`,
+  `locked_override`, `not_mapped`, `tile_rect`, `stacking_order`,
+  `focus_reason`, `configure_state`, `buffer_transport`, `present_verified`,
+  `hidden_reason` plus explicit `unavailable` evidence names — reasons are
+  never fabricated). Redaction: metadata is bounded/control-stripped/
+  JSON-escaped and never journaled; no pixels, clipboard, keys/keycodes,
+  credentials, env, paths or raw worker error text; raw PIDs are not exposed.
+- **`events [since N]`:** bounded monotonic poll-only history backed by the
+  existing journal ring (128 capacity, ≤64 records/read, no per-watcher
+  stream, no TSDB). Response carries `since`, `capacity`, `oldest_sequence`,
+  `newest_sequence`, `dropped_total`, `missed`, `resync_required`, `has_more`,
+  `returned`, `events`; each event has `seq`, `epoch`, `generation`, closed
+  `kind`, scalar `a..d` and typed detail fields. New journal kinds:
+  `control_transaction` (`applied|rejected`, closed action code, txn,
+  generation), `control_rollback` (`rolled_back|rejected`, target_txn,
+  new_txn, generation), `control_transaction_presented` (txn,
+  scene_generation, action; emitted only on exact worker scene-ack evidence
+  `scene_acked_generation == scene_generation`). A transaction is never called
+  presented-verified from the `applied` response/event alone. Existing
+  lock/fault/recovery/presenter-fallback/WM events remain visible with typed
+  closed detail where available. Gap/omitted accounting sets
+  `resync_required`/`missed`/`has_more` explicitly; deterministic redaction is
+  structural (fixed scalar records).
+- **Action schema and `validate`:** closed action object
+  `{"action":"layout.move_focused_window","target_workspace":N}` with
+  `N` in `1..=3`; unsupported/malformed actions fail explicitly
+  (`unsupported_action` with `supported_actions`, `invalid_action`,
+  `invalid_target`). `validate` performs pure simulation on a cloned `Wm`
+  (no side effects): checks `--wm` enabled, unlocked session, no pending WM
+  target, optional expected-generation match, focused window exists, target
+  differs from current workspace, and current admission availability; returns
+  `valid`, `would_apply`, `current_generation`, echoed optional expected,
+  predicted generation (exact state-generation bumps from the accepted WM
+  target plus predicted input-routing change via side-effect-free
+  `InputState::wm_sync_would_change`), predicted scene generation, echoed
+  action, closed `validation_errors`, and when valid a `delta` containing
+  moved window, source/target workspace+indices, focus before/after, visible
+  windows after, per-workspace before/after order+focus and resulting
+  layout/configure rectangles. Rejected validation has no delta/predicted
+  generation and state/generation are unchanged.
+- **`apply`:** requires explicit `expected_generation`; ordered preconditions
+  (`wm_disabled`, `locked`, `busy` pending target, `stale_generation` with no
+  change, `no_focused_window`/`same_workspace`/`invalid_target`, `deferred`
+  under in-flight backpressure — rejected without partial state; no
+  accepted-pending limbo). Success applies the deterministic WM move through
+  the existing D42 atomic WM scene transaction path (single scene target,
+  configure/input advance) returning `txn`, `status:"committed"`, action,
+  `committed_generation`, `scene_generation`, `presented_verified` (false
+  until separate worker evidence), `reversible:true`, bounded history counts;
+  journal/events record `applied` then later `control_transaction_presented`
+  only on exact ack. Rejections record bounded rejected events and never
+  partially change state or advance generation. Deterministic order/focus
+  rules: focused window removed from source order; source focus falls back to
+  the window now at the same index, last remaining, or none; window appended to
+  target workspace order and becomes its remembered focus; active workspace
+  unchanged.
+- **`rollback`:** addressed by `txn` + required `expected_generation`. Bounded
+  history (16 records; oldest pruned with `history_dropped`) stores pure
+  before/after WM snapshots and opaque moved-window key/workspace/index
+  metadata. Ordered preconditions: `wm_disabled`, `locked`, `busy`,
+  `stale_generation`, `transaction_not_found`, `already_rolled_back`,
+  `irreversible_transaction` (rollback records themselves are irreversible/no
+  redo), `window_gone` (moved window no longer tracked), and
+  `transaction_superseded` (current WM structural layout differs from the
+  transaction's after-state; live consumed-key tracking ignored). Success
+  applies the inverse atomically through the WM transaction path, restoring
+  source/target order, remembered focus, layout/visibility/configures and
+  output pixels; marks the original rolled back with `rolled_back_by`, records
+  a new rollback transaction (new id) plus `control_rollback` and later
+  `control_transaction_presented` events. Rejections are explicit, recorded,
+  and never partial. Repeating rollback, superseding transactions, destroyed
+  windows, locked/no-WM states and stale generations are all explicit errors.
+- **CLI (`src/main.rs`, `src/control_cli.rs`, `src/ctl.rs`):** `pikes
+  capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback` emit
+  canonical JSON with `--json` (no independent reshaping) and concise human
+  summaries otherwise; `validate`/`apply` accept `layout.move_focused_window
+  --to-workspace N`, a single action JSON argument, or `--action-json JSON`;
+  `apply`/`rollback` require `--expected-generation G`; existing `diagnose`/
+  `ctl`/session commands are unchanged. CLI validates the canonical response
+  envelope and rejects corrupt/hostile responses; exit 0 for `ok:true` and 1
+  for `ok:false`; `validate` invalid returns `ok:true valid:false`.
+- **Tests/courts:** default `tests/control_plane.rs` (2 integration tests:
+  capabilities/CLI parity, all inspect targets + surface explain, stalled
+  readers fairness, validate purity/prediction, stale rejection, atomic apply,
+  applied vs presented-verified events, recovery, byte-exact rollback, repeat/
+  irreversible/superseded/window-gone errors, hostile/malformed/oversized/
+  unknown-field requests, real locked rejection, no-WM rejection, events
+  bounds/resync); `src/core/control.rs` unit tests (capabilities closure,
+  request/action parser strictness, envelope rejection, simulation purity,
+  schema-builder fail-closed); `tests/authority_boundary.rs` asserts the
+  canonical protocol and CLI are unconditional production dispatch without
+  hook literals. New court `tests/control_plane_court.rs` (`./lab/run
+  control-plane-court`, 2 tests, features `lock-fixture,lab-hooks`): real
+  unmodified foot reversible slice with stalled partial control readers/input
+  delivery, apply/presented events, worker kill/recovery, byte-exact foot
+  rollback pixels, bounded hostile requests; deterministic SHM fixtures full
+  matrix with recovery, supersession, inspect bounds and raw oversized-line
+  rejection. Artifacts under `lab/artifacts/control-plane-court-*`.
+- **Honest non-claims:** only `layout.move_focused_window` reversible slice;
+  no general config/presenter/policy transactions, no agent proposal engine,
+  no LLM/model/inference/provider, no network, no durable journal, no real
+  Omarchy shell/Hyprland execution/Xwayland/PAM/seat/logind/VT or physical
+  GPU/DRM/KMS scanout. Design intent and rejected alternatives are recorded in
+  D63 and `docs/control-plane.md`.
+- **Reverse if:** protocol version/schema/fields/bounds change (update
+  `src/core/control.rs`, capabilities, tests/courts, `docs/control-plane.md`,
+  §34/D63/evidence); any untrusted metadata enters journal/diagnose or is
+  emitted unescaped/unbounded; read-only observation gains mutation side
+  effects; actions become arbitrary commands/shell/network; rollback
+  correctness stops being byte-exact or supersession/window/lock checks are
+  bypassed; `presented_verified` is claimed without exact authority/worker ack
+  evidence; or the control plane becomes required on the frame/input hot path
+  or requires lab hooks in production.

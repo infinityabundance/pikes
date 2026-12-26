@@ -515,6 +515,15 @@ fn lab_hooks_are_feature_gated_and_absent_from_production_dispatch() {
         control.contains("Some(\"diagnose\") =>") && control.contains("self.diagnose_text()"),
         "read-only diagnose must remain unconditional production control dispatch"
     );
+    assert!(
+        control.contains("command == \"control\"") && control.contains("execute_control_request"),
+        "canonical control protocol must remain unconditional production dispatch"
+    );
+    assert!(
+        manifest.join("src/core/control.rs").is_file()
+            && manifest.join("src/session/control_plane.rs").is_file(),
+        "canonical control plane definitions/handler must be production modules"
+    );
     let hook_literals = [
         "synthetic-key",
         "synthetic-modifiers",
@@ -531,6 +540,7 @@ fn lab_hooks_are_feature_gated_and_absent_from_production_dispatch() {
     for file in [
         "src/session/mod.rs",
         "src/session/control.rs",
+        "src/session/control_plane.rs",
         "src/session/status.rs",
         "src/session/input_source.rs",
     ] {
@@ -569,6 +579,12 @@ fn lab_hooks_are_feature_gated_and_absent_from_production_dispatch() {
         main.contains("\"diagnose\" => match run_diagnose_command(&rest)")
             && main.contains("fn run_diagnose_command"),
         "read-only diagnose CLI mode must remain unconditional production dispatch"
+    );
+    assert!(
+        main.contains(
+            "\"capabilities\" | \"inspect\" | \"events\" | \"validate\" | \"apply\" | \"rollback\" =>"
+        ) && main.contains("control_cli::run_command"),
+        "six-operation control CLI must remain unconditional production dispatch"
     );
 
     let worker =

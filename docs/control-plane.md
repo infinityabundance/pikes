@@ -4,120 +4,305 @@ Pikes separates **execution** (deterministic session authority + replaceable
 presentation workers) from **control-plane observation/adaptation**. The
 control plane is native Rust and typed; it is not a general remote-execution
 channel and never sits on the frame/input hot path. Rendering and recovery
-work with any model offline.
+work with any model offline. There is **no LLM, inference runtime, network
+transport or arbitrary command execution** anywhere in the control plane.
 
-## Capability stages (interfaces enabled by default; model optional)
+## Capability stages (model optional, local-only)
 
 | Stage | Purpose | Current status in this checkout |
 |---|---|---|
-| **Observe** | Read bounded authority-owned state and counters without side effects | **IMPLEMENTED (read-only):** private `ctl.sock` commands `status` (≤32 KiB response cap, incl. `authority_session_id` and `authority_state_generation`), `omarchy-state` (≤16 KiB bounded key/hex snapshot), redacted `journal` (≤64 records / ≤16 KiB), and `diagnose` (≤4 KiB closed/redacted record from the canonical 76-field schema in `src/core/diagnose.rs`, D59/D62). `pikes omarchy-adapter --once/--watch` exposes the closed shell-facing state/event projection. |
-| **Diagnose** | Produce bounded structured fault/recovery records from existing counters/journal; external export fixture off the presentation path | **IMPLEMENTED (read-only):** `ctl diagnose` / `pikes diagnose --runtime-dir DIR` returns a fixed canonical-schema closed field set of fault/recovery classification, opaque `authority_session_id`, monotonic `authority_state_generation`, component/epoch/scene/last-presentation counters, outstanding resource ownership counts, configured identifiers, recovery action/outcome, duration counters, and separate lock committed vs verified-secure evidence. `pikes diagnose --schema` emits the bounded machine-readable canonical schema. `lab/journal_export.sh` is an offline lab fixture (not a production protocol) that derives its validation/selection from `--schema PATH` and converts one bounded JSON record outside the authority. |
-| **Propose** | Optional external diagnostic process/model reads bounded redacted evidence and returns a typed proposal | **NOT IMPLEMENTED — open gate.** No diagnostic/model process, proposal schema implementation, model runtime or provider integration exists. |
-| **Validate** | Authority checks proposal schema, evidence IDs, scope, preconditions and expected state generation against current state | **NOT IMPLEMENTED — open gate.** Deterministic recovery itself does not depend on this stage. |
-| **Apply + Verify** | Generation-checked atomic apply, bounded outcome record, rollback/failure record, verification of resulting state | **NOT IMPLEMENTED — open gate.** No typed transaction interface or config apply/rollback exists yet. |
+| **Observe** | Read bounded authority-owned state and counters without side effects | **IMPLEMENTED (read-only):** private `ctl.sock` commands `status`, `diagnose`, `journal`, `omarchy-state` plus the canonical control protocol `control {"op":"capabilities"\|"inspect"\|"events"}` and the `pikes capabilities`/`inspect`/`events` CLI. Every inspect snapshot is atomically stamped with one `authority_session_id` + `authority_state_generation`. |
+| **Diagnose** | Produce bounded structured fault/recovery records from existing counters/journal; external export fixture off the presentation path | **IMPLEMENTED (read-only):** `ctl diagnose` / `pikes diagnose --runtime-dir DIR` returns the fixed canonical 76-field closed schema (`src/core/diagnose.rs`, D59/D62); `pikes diagnose --schema` emits the machine-readable schema; `lab/journal_export.sh` is a schema-consuming offline lab fixture. |
+| **Validate** | Authority checks a closed typed action, preconditions and expected generation against current state without mutating | **IMPLEMENTED (dry-run):** `control {"op":"validate",...}` / `pikes validate` returns predicted workspace/order/focus/visibility/configure/layout delta + predicted generation, or explicit validation errors. Pure WM simulation; no side effects. |
+| **Apply + Verify** | Generation-checked atomic apply through the existing WM transaction path, bounded outcome record, separate applied vs presented-verified milestones | **IMPLEMENTED (one reversible vertical-slice action):** `control {"op":"apply",...}` / `pikes apply` supports `layout.move_focused_window` only, requiring `--wm`, unlocked session, exact `expected_generation`, no pending WM target/backpressure. Ledger/events distinguish `applied`/committed from `presented_verified` (worker scene-ack evidence). |
+| **Rollback** | Generation-checked atomic inverse of a bounded reversible transaction | **IMPLEMENTED (slice history):** `control {"op":"rollback",...}` / `pikes rollback TXN` reverts a committed `layout.move_focused_window` transaction when the moved window is alive, the WM layout is unchanged (not superseded), and the session is unlocked; rollback history is bounded (16 records) and rollback itself is recorded as a transaction/event. |
+| **Propose** | Optional external diagnostic process/model reads bounded redacted evidence and returns a typed proposal | **NOT IMPLEMENTED — open gate.** No diagnostic/model process, proposal schema, LLM/model runtime or provider integration exists. |
 
 All stages are **model-optional**: deterministic recovery, lock/unlock,
 presentation and courts never wait for a model or control-plane transaction.
-Interfaces are enabled for local trusted control-plane use by default; model
-execution is optional and **not permanently running** (no daemon, no idle
-wakeups, no inference in the authority/worker/frame path).
+Interfaces are local Unix-socket only (`ctl.sock` in the private 0700 runtime
+dir, same-uid peer check); there is no network transport and no daemon.
 
-## Typed proposal contract (design constraints for the open gate)
+## Canonical protocol (single source: `src/core/control.rs`)
 
-When Propose/Validate/Apply are implemented, the smallest honest contract is:
+One versioned, typed protocol is shared by the authority, the CLI and external
+local adapters:
 
-- **Closed action enum** — fixed variants only; no arbitrary command strings,
-  shell execution, path lookup, downloads, pixels, keystrokes, clipboard
-  contents, credentials, direct memory access, disabling of locks, or bypass
-  of buffer-retirement/epoch safety. Adding an action is a versioned schema
-  change with focused tests.
-- **Evidence IDs** — references to bounded existing records (journal sequence
-  numbers, `diagnose` fields, outcome/receipt IDs), never raw client content.
-- **Scope** — explicit bounded target (session, worker presenter, one
-  component instance, a versioned config key); no wildcard/shell scope.
-- **Preconditions** — explicit current-state predicates (phase/epoch/scene
-  generation/lock state/presenter mode/resource bounds).
-- **Expected state generation** — the proposal targets a specific authority
-  state generation; stale proposals are rejected without applying.
-- **Proposal-only default** — an external diagnose/model output is recorded
-  as a proposal only; no state change unless an authorized Apply path accepts
-  it.
-- **Generation-checked atomic apply** — the authority re-checks state
-  generation and preconditions immediately before applying one bounded
-  transition using existing deterministic mechanisms; no partial apply.
-- **Outcome / rollback records** — every validation/apply attempt produces a
-  bounded record with outcome (`rejected|proposed|applied|rolled_back|failed`),
-  reason code, evidence IDs, generation/epoch and rollback or failure note.
-- **Declarative versioned configuration** — configuration changes (for
-  example presenter preference or bounded policy toggles) are versioned,
-  declarative and validated before use; a failed or unsupported change leaves
-  the previous valid configuration and records rollback/failure.
-- **Higher-risk changes require explicit authorization** — e.g. lock
-  takeover, presenter/config changes that alter recovery policy, or anything
-  touching session lifecycle must be gated by the existing trusted
-  identity/channel checks and explicit authorization; the authority owns all
-  validation/application decisions.
-- **Compatibility translation stays outside the presentation hot path** — the
-  adapter and any future proposal translator run as separate local processes;
-  they own no scene/epochs/security state and cannot block input/presentation.
-- **Untrusted input handling** — logs, metadata, model output and client
-  strings are untrusted: validate lengths, closed enums, numeric ranges and
-  descriptor counts; treat malformed/stalled/missing proposals as bounded
-  failures; never emit raw untrusted text into diagnostics/logs.
+- **Protocol:** `pikes-control`, `protocol_version = 1`, one bounded JSON
+  request/response object per newline-delimited `ctl.sock` command
+  (`control <json>`). Requests are limited to 400 bytes JSON (within the
+  existing 512-byte control line bound); responses are capped at 32 KiB
+  globally (`MAX_CONTROL_RESPONSE_BYTES`) with per-operation bounds
+  (capabilities ≤16 KiB, inspect ≤32 KiB, events ≤32 KiB, validate/apply/
+  rollback ≤16 KiB).
+- **Canonical definitions:** `src/core/control.rs` is the single source of
+  truth for operation names/permissions, the closed action enum, error codes,
+  limits, generation semantics and every response schema (field names, kinds,
+  required flags, bounds). The authority renders every response through a
+  validating `SchemaBuilder` that enforces canonical field order/kind/required
+  coverage and fails closed on internal mismatch. `capabilities` is generated
+  from these definitions, including machine-readable schema descriptors.
+- **Requests are closed:** unknown fields, duplicate keys, wrong types,
+  non-integer numbers, unsupported protocol versions, malformed action JSON and
+  over-bound requests are rejected with a canonical `ok:false` error response
+  (`invalid_request`, `unsupported_version`, `invalid_action`,
+  `unsupported_action`, `invalid_target`, `unauthorized`, ...) without state
+  change or panic.
+- **Response envelope:** `{"ok":true|false,"protocol":"pikes-control",
+  "protocol_version":1,"op":"...",...}`; success responses include
+  `authority_session_id` and `authority_state_generation` (capabilities is
+  static/self-describing). Errors include a closed `error` code plus
+  `expected_generation`/`current_generation` where relevant.
+- **Operations (6):** `capabilities`, `inspect`, `events` (read-only);
+  `validate` (dry-run read); `apply`, `rollback` (authorize/mutate). The CLI
+  `--json` output is the exact canonical response; local `pikes capabilities`
+  renders the same canonical document from the shared module.
+- **No hooks required in production:** the control plane is production code
+  (not feature-gated by `lab-hooks`); `lab-hooks` remains non-default and
+  absent from production builds.
 
-## Minimal bounded sequence for the open stages (not a framework)
+### CLI syntax
 
-This is the smallest sequence to implement later, not an invitation to add a
-framework:
+```sh
+pikes capabilities [--runtime-dir DIR] [--json]
+pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> \
+    --runtime-dir DIR [--explain] [--json]
+pikes events --runtime-dir DIR [--since N] [--json]
+pikes validate (layout.move_focused_window --to-workspace N | '{"action":"layout.move_focused_window","target_workspace":N}' | --action-json JSON) \
+    [--expected-generation G] --runtime-dir DIR [--json]
+pikes apply (same action forms) --expected-generation G --runtime-dir DIR [--json]
+pikes rollback TXN --expected-generation G --runtime-dir DIR [--json]
+```
 
-1. **Observe/Diagnose (already implemented).** A local external process runs
-   `pikes diagnose --runtime-dir DIR` (or reads the bounded `journal`/
-   `omarchy-state` via `ctl.sock`) and receives the closed redacted record.
-2. **Propose (future).** The external process returns one bounded typed
-   proposal referencing evidence IDs, scope, preconditions and expected state
-   generation; default is proposal-only, recorded off-path.
-3. **Validate (future).** A deterministic pure validator in the authority
-   checks schema/closed action, evidence references, current state generation,
-   lock/security preconditions and resource bounds; malformed/stale/missing
-   proposals are rejected with closed reason codes.
-4. **Apply+Verify (future).** Only an explicitly authorized Apply call for a
-   low-risk closed action executes one existing deterministic transition,
-   verifies the resulting state and writes a bounded outcome/rollback record.
-   High-risk operations require explicit trusted authorization; lock and
-   buffer-retirement safety invariants can never be waived.
-5. **Failure cases always exercised in the lab.** Missing, stalled, oversized
-   and malformed proposals/responses must leave presentation, input and
-   deterministic recovery unchanged and produce bounded failure records.
+Without `--json`, the CLI prints a concise human summary derived from the
+canonical response; `--json` emits the canonical authority JSON unchanged
+(`capabilities` without `--runtime-dir` uses the shared canonical definitions
+locally and produces the identical document). Exit status is 0 for `ok:true`
+and 1 for `ok:false`/transport failure; `validate` reports `valid:false` with
+`ok:true` so scripts inspect `valid`/`validation_errors`.
+
+### `capabilities`
+
+Self-describing interface generated from the canonical tables: protocol
+version; the six operations with permission (`read` vs `authorize_mutate`),
+read-only flag, expected-generation requirement, transport and response bound;
+supported actions with reversibility, target-workspace range, preconditions
+and reverse action; explicit `unsupported_actions` (`config.set`,
+`presenter.set_preference`, `lock.takeover`, `input.inject`,
+`layout.swap_focused`, `arbitrary_command`); permissions, constraints, limits
+(request/response/inspect/events/mutation/event-record/history/scene/window
+caps), generation semantics, every response schema descriptor and explicit
+`unsupported` capabilities (LLM inference, network transport, arbitrary
+command execution, general config transactions, agent proposal engine,
+control-protocol lock takeover/input injection, pixel/clipboard access, shell
+evaluation).
+
+### `inspect <target>`
+
+All targets are read atomically in one authority dispatch and stamped with the
+same `authority_session_id` and `authority_state_generation`:
+
+- `workspace`/`workspaces`: 3 workspaces, active workspace, focus, usable
+  area, ordered tiled windows with opaque key (`connection:surface`), index,
+  tile rect, source/configured geometry, configured-active/focused/visible
+  flags, scene presence/generation, bounded app_id/title metadata. Metadata is
+  explicitly `untrusted_desktop_metadata`: bounded, control-stripped,
+  JSON-escaped and never journaled.
+- `scene`: visible layers bottom→top with stack index, surface, kind
+  (`background|bottom|toplevel|top|overlay`), tile/source rects, content
+  generation, opaque snapshot id, visibility; scene/acked generations,
+  presented sequence, visible/retained/hidden counts, locked flag and
+  truncation flag (≤32 layers reported).
+- `renderer`: presentation mode (worker/in-process), current/preferred
+  presenter, worker phase/epoch/output epoch, spawns/refusals/restarts/
+  consecutive failures/retired/retired cap, presenter transitions/failures,
+  fallback used/reason/epoch/threshold/window/budget/in-window count, WM
+  enable flag, scene/acked generations.
+- `resources`: snapshots/live bytes/budget/transport, in-flight, pending
+  callbacks/removes/scene-callbacks, scene-pending/restoring, arena bytes/free/
+  allocations/reuses/retiring slots/quarantine+direct reclaims, reader-epoch
+  entries, accepted/active connections, retired workers/quarantine requests/
+  hold.
+- `policies`: WM enabled/workspace count, snapshot transport/budget, fallback
+  thresholds/budget, lock phase/locked/lock output counts (committed vs
+  verified-secure)/required generation/trusted-locker policy+count, input
+  source policy/enabled/trusted count, theme source. No secrets, env or paths.
+- `recovery`: worker/output epochs, last fault class, recovery in progress,
+  last recovery journal event/seq/gen/epoch, last detect/recover durations,
+  restore watermark, presenter transitions/failures/fallback, journal summary.
+- `metrics`: bounded counters/durations (uptime, commits/rejects/stale/
+  duplicate, connections, worker stats, WM command/transaction counters,
+  hidden commits, IPC counters, snapshot counters, control accepted/reaped/
+  pending/applied/rejected/rolled_back/rollback_rejected/presented/history).
+- `surface KEY [--explain]`: tracked flag, WM geometry/order/focus/visibility,
+  scene presence/generation/stack index, configure state, bounded metadata.
+  With `--explain`, typed `decision_codes` plus evidence fields with explicit
+  `*_verified` flags (`hidden_workspace`, `locked_override`, `not_mapped`,
+  `tile_rect`, `stacking_order`, `focus_reason`, `configure_state`,
+  `buffer_transport`, `present_verified`, `hidden_reason`) and an explicit
+  `unavailable` list (`client_pixel_content`, `layer_opacity_occlusion`,
+  `worker_internal_frame_state`). Reasons are never fabricated: unavailable
+  evidence is reported as unavailable, and `present_verified` is true only
+  when the current scene generation has been acknowledged/presented by the
+  running worker.
+
+**Redaction/privacy:** all untrusted metadata is bounded JSON-escaped text
+(app_id ≤64 bytes, title ≤128 bytes, control characters stripped before
+storage); no pixels, clipboard, keystrokes/keycodes, credentials, environment
+variables, runtime/output paths or raw worker error text are emitted. Raw
+PIDs and `last_worker_error` are never exposed.
+
+### `events [since N]`
+
+Bounded monotonic history backed by the existing in-memory journal (128-entry
+ring, at most 64 records per read; **no separate TSDB, no per-watcher stream** —
+poll-based snapshot only so a slow watcher cannot block input/presentation).
+Response includes `since`, `capacity`, `oldest_sequence`, `newest_sequence`,
+`dropped_total`, `missed`, `resync_required`, `has_more`, `returned` and
+`events`. Each event carries `seq`, `epoch`, `generation`, closed `kind`,
+scalar fields `a..d`, and typed closed detail where applicable (`action`,
+`outcome`, `event`, `txn`, `target_txn`, `new_txn`, `scene_generation`,
+`from`, `to`, `reason`).
+
+Event kinds include existing client/worker/recovery/lock/input/presenter-
+fallback/WM-transaction records plus new bounded control-plane kinds:
+`control_transaction` (applied/rejected with closed action code, transaction
+id and generation), `control_rollback` (rolled_back/rejected with target and
+new transaction ids) and `control_transaction_presented` (emitted only when
+the authority observes exact worker scene-ack evidence
+`scene_acked_generation == scene_generation` for that transaction). A
+transaction's `applied` milestone never implies presentation; the separate
+`presented_verified` milestone/event is the only verified-presentation claim.
+`resync_required` is true when `since` predates still-retained history (records
+were dropped); `missed` reports gap + records omitted by the read bound;
+`has_more` reports retained records beyond the returned bound.
+
+### `validate` and `apply` (closed action slice)
+
+The initial vertical slice implements exactly one reversible action:
+
+```json
+{"action":"layout.move_focused_window","target_workspace":2}
+```
+
+Schema: `action` label (closed enum) + required `target_workspace` integer
+`1..=3`. Unknown actions (including the explicit `unsupported_actions` list)
+return `unsupported_action` with `supported_actions`; malformed/out-of-range
+fields return `invalid_action`/`invalid_target`.
+
+`validate` performs pure WM simulation on a clone of authoritative WM state:
+it checks `--wm` enabled, unlocked session, no pending WM target, optional
+`expected_generation` match, focused window exists, target differs from the
+current workspace, and current WM admission availability. It returns
+`valid`, `would_apply`, `current_generation`, optional `expected_generation`,
+predicted `predicted_generation` (including the exact state-generation bumps
+from accepted WM target plus input-routing change predicted without mutation),
+`predicted_scene_generation`, echoed `action`, `validation_errors` (closed
+codes) and, when valid, `delta` (moved window, source/target workspace, source/
+target indices, focus before/after, visible windows after, per-workspace order/
+focus before/after and resulting layout/configure rectangles). Rejected
+validation has no delta and no predicted generation.
+
+`apply` requires an explicit `expected_generation`. Preconditions are checked
+in order: `--wm` enabled (`wm_disabled`), unlocked (`locked`), no pending WM
+target (`busy`), exact generation (`stale_generation`, no change), valid action
+simulation (`no_focused_window`, `same_workspace`, `invalid_target`), and
+admission availability (`deferred` under in-flight backpressure — rejected
+without partial state; no accepted-pending limbo transaction). On success the
+candidate WM state is applied through the existing D42 atomic WM scene
+transaction path (single scene target/generation and configure/input advance),
+producing `txn`, `status:"committed"`, `action`, `committed_generation`,
+`scene_generation`, `presented_verified`, `reversible:true` and bounded history
+counts. The action is deterministic: the focused window of the current
+workspace is removed from its source order, source focus falls back
+deterministically to the window now at the same index (or the last remaining
+window, or none), the window is appended to the target workspace's order and
+becomes that workspace's remembered focus; `current_workspace` is unchanged.
+A rejected `apply` records a bounded `control_transaction` rejected event and
+never mutates WM/scene/input/configure state or advances generation.
+
+### `rollback` semantics and reversibility limits
+
+Rollback is addressed by transaction id (`txn`, numeric) and requires explicit
+`expected_generation`. The authority stores bounded before/after pure WM
+snapshots plus opaque moved-window key/workspace/index metadata for at most
+`MAX_TRANSACTION_HISTORY = 16` transactions (oldest pruned, `history_dropped`
+reported). Preconditions, in order: `--wm` enabled, unlocked, no pending WM
+target, exact expected generation (`stale_generation`), transaction exists
+(`transaction_not_found`), not already rolled back (`already_rolled_back`),
+reversible (`irreversible_transaction` — rollback transactions themselves are
+irreversible/no redo), moved window still tracked/alive (`window_gone`), and
+current WM layout structurally equal to the transaction's after-state
+(`transaction_superseded`, ignoring live consumed-key tracking). When valid,
+the inverse is applied atomically through the same WM transaction path
+(restoring source/target workspace order and remembered focus, so layout,
+visibility, configures and output pixels return to the original scene),
+creating a new rollback transaction record, marking the original rolled back
+with `rolled_back_by`, and recording `control_rollback` + presented-verified
+events. Rejections are explicit, recorded as `control_rollback` rejected
+events and never partially change state. Rollback correctness is verified by
+byte-exact output-pixel oracles, including after worker kill/recovery, in
+`tests/control_plane.rs` and `./lab/run control-plane-court`.
+
+### Permissions / authorization boundary
+
+- Local private runtime directory (`0700`) and `ctl.sock`; the authority
+  verifies the same-uid peer credential on every canonical control request
+  (`unauthorized` otherwise). No network socket, no shell evaluation, no
+  arbitrary command execution.
+- Read operations need only the same-uid private channel; mutations (`apply`,
+  `rollback`) additionally require enabled authority semantics (`--wm` for
+  layout actions), an unlocked session, an exact expected generation, and no
+  conflicting pending target. Locked sessions fail closed (`locked`).
+- The authority remains the sole owner of validation and application; the
+  control plane cannot inject input, read pixels/clipboard, change lock policy
+  or bypass buffer-retirement/epoch safety.
+
+### Transaction lifecycle and bounds
+
+`validate` (no journal mutation beyond the read) → `apply` rejected/accepted
+(precondition checks + atomic WM transaction) → `applied` event/ledger record
+→ `presented_verified` milestone/event only after exact worker scene ack →
+optional `rollback` (precondition checks + atomic inverse) → `rolled_back`
+event + rollback ledger record → `presented_verified` for the rollback
+transaction. Response/record bounds: request 400 B, response 32 KiB, inspect
+32 KiB, events 32 KiB/64 records, mutation 16 KiB, history 16 transactions,
+scene layers 32 reported, windows 16 reported.
 
 ## Invariants enforced today (and required to remain)
 
 - Zero LLM/model inference in the frame path; zero LLM crates/runtime
   dependencies in `Cargo.toml`/`Cargo.lock`/the core/authority/worker.
-- Zero unconditional per-frame AI/control-plane logging; diagnostic records
-  are produced only on explicit bounded read commands.
+- Zero unconditional per-frame AI/control-plane logging; diagnostic/control
+  records are produced only on explicit bounded read/control commands, off the
+  input/presentation hot path (existing nonblocking budgeted control path).
 - No extra idle wakeups (existing timer/deadline behavior unchanged).
 - Deterministic worker recovery and fail-closed locking complete immediately
-  and independently of any model or control-plane proposal.
-- `diagnose` and the journal are bounded and redacted: no client title/app_id
-  or content, no input keycodes/patterns, no pixels/screenshots, no clipboard,
-  no credentials, no environment, no file paths from untrusted input, no raw
-  PIDs (stable opaque/redacted session/epoch/component labels and counters
-  only; `authority_session_id` is an opaque diagnostic digest, never an auth
-  token).
-- The external journal export fixture is not a daemon in the authority/core,
-  has no systemd dependency in the lab, has no independently maintained field
-  list (it consumes the canonical `--schema` output), has bounded input/output
-  sizes and rejects forbidden/malformed/schema-mismatched fields rather than
-  logging them.
+  and independently of any model or control-plane proposal/transaction.
+- `diagnose` and the journal remain bounded/redacted: no client title/app_id
+  in the journal/diagnose record, no input keycodes/patterns, no pixels/
+  screenshots, no clipboard, no credentials, no environment, no untrusted
+  paths, no raw PIDs; `authority_session_id` is an opaque diagnostic digest,
+  never an auth token.
+- Inspect exposes bounded untrusted desktop metadata (app_id/title) only to
+  the same-uid control channel, JSON-escaped and documented as untrusted; it is
+  never journaled.
 - The authority retains sole ownership of validation/application and cannot be
-  asked through the diagnostic interface to execute arbitrary commands,
-  inject input, read pixels/clipboard, disable locks or bypass retirement.
+  asked through the control/diagnostic interface to execute arbitrary
+  commands, inject input, read pixels/clipboard, disable locks or bypass
+  retirement. Unsupported actions fail explicitly (`unsupported_action`).
 
-## Non-claims
+## Non-claims / remaining open gates
 
-Propose/Validate/Apply transactions, model integration, external config apply,
-authorization flows for adaptive actions, and a production systemd/journal
-pipeline are **NOT IMPLEMENTED** in this checkout. The current external
-export fixture is offline-tested only and is a lab fixture consuming the
-canonical diagnose schema, not a production protocol or real Omarchy system
-journal integration.
+Only **one reversible layout action** (`layout.move_focused_window`) is
+implemented through the six-operation protocol. There is **no** general
+configuration transaction system, presenter/policy mutation action, agent
+proposal engine, LLM/inference/model runtime or provider integration, no
+network transport, no durable/system-journal pipeline, no real Omarchy
+shell/Hyprland execution/Xwayland, no PAM/seat/logind/VT, and no physical GPU/
+DRM/KMS scanout. The external `lab/journal_export.sh` remains an offline lab
+fixture. Additional actions require a versioned canonical schema change with
+focused tests/courts; general config transactions and optional external
+proposal/model diagnostics remain open gates. Propose (including
+missing/stalled/malformed model response courts) is not implemented and is not
+part of this slice.

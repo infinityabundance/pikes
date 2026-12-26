@@ -888,6 +888,14 @@ cmd_omarchy_court() {
         cargo test --locked --offline --features lock-fixture,lab-hooks -j "$PIKES_CARGO_JOBS" --test omarchy_court -- --ignored --test-threads=1 --nocapture
 }
 
+cmd_control_plane_court() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir control-plane-court)"
+    run_bounded "control-plane-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_CONTROL_PLANE_COURT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline --features lock-fixture,lab-hooks -j "$PIKES_CARGO_JOBS" --test control_plane_court -- --ignored --test-threads=1 --nocapture
+}
+
 cmd_session_fallback_court() {
     require_image; compute_budget; refuse_budget; check_disk
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
@@ -1818,6 +1826,7 @@ case "$cmd" in
     lock-court) cmd_lock_court "$@" ;;
     fallback-court) cmd_fallback_court "$@" ;;
     omarchy-court) cmd_omarchy_court "$@" ;;
+    control-plane-court) cmd_control_plane_court "$@" ;;
     session-fallback-court) cmd_session_fallback_court "$@" ;;
     faults-extended) cmd_faults_extended "$@" ;;
     oom-court) cmd_oom_court "$@" ;;
@@ -1872,6 +1881,12 @@ commands:
               shell slice + real foot terminals court: workspace/focus/theme/
               pointer-click integration, worker SIGKILL (idle/active/locked),
               lock/unlock restore and unchanged PIDs/connections (feature lock-fixture)
+  control-plane-court  run the P1 canonical control protocol / reversible layout
+              transaction court: capabilities/inspect/events/validate/apply/
+              rollback, generation/stale/lock policy rejection, applied vs
+              presented-verified milestones, worker recovery, byte-exact
+              rollback, hostile requests and stalled-reader fairness (real foot
+              + deterministic SHM fixtures)
   session-fallback-court  run the P0 separate session-supervisor contract
               court: fresh-auth startup fallback (contract-only), production
               fallback environment preservation, non-destructive health probes,

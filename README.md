@@ -42,12 +42,16 @@ Target compatibility contracts** (`pikes-omarchy-lab-profile/1` and
 gates) are in `docs/compatibility-profile.md`; positioning, prior art and
 layer ownership (including the external compatibility adapter boundary and
 renderer-owned visual effects) are in `docs/positioning.md`; the native typed
-Observe/Diagnose/Propose/Validate/Apply capability contract (only read-only
-Observe/Diagnose implemented today) is in `docs/control-plane.md`. The first
-executable control-plane piece is the bounded, redacted read-only `diagnose`
-record, its canonical machine-readable schema (`pikes diagnose --schema`) and
-its external POSIX sh+awk lab journal export fixture (`docs/contracts.md`
-§32/§33, D58/D59/D62).
+Observe/Diagnose/Propose/Validate/Apply capability contract is in
+`docs/control-plane.md`. Implemented today: bounded read-only Observe/
+Diagnose (`status`, `journal`, `omarchy-state`, canonical 76-field `diagnose`
++ `--schema` and the schema-consuming external journal export lab fixture) and
+the P1 canonical six-operation local control protocol vertical slice
+(`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback` with one
+reversible `layout.move_focused_window` action and bounded rollback history;
+`docs/contracts.md` §32/§33/§34, D58/D59/D62/D63). The optional Propose/model/
+LLM stage, general config transactions and an agent proposal engine are NOT
+IMPLEMENTED.
 
 **Current milestone: M0 vertical slice plus M1 headless synthetic seat/input,
 M1.1 real terminal app court, M1.2 minimal opt-in keyboard WM court, M1.3
@@ -236,6 +240,37 @@ This is not a daily-driver compositor yet.
 
 ## What works now (executed in the bounded Docker lab)
 
+- **Canonical six-operation control protocol + reversible layout transaction
+  vertical slice** (`src/core/control.rs`, `src/session/control_plane.rs`,
+  `src/control_cli.rs`, `pikes capabilities|inspect|events|validate|apply|
+  rollback`, `tests/control_plane.rs`, `./lab/run control-plane-court`,
+  `docs/contracts.md` §34, D63): one versioned (`pikes-control` v1) canonical
+  typed JSON protocol over the existing nonblocking private same-uid `ctl.sock`
+  (`control <json>`), shared by the authority, CLI (`--json` emits canonical
+  response unchanged; human summaries otherwise) and local adapters.
+  `capabilities` is generated from the canonical operation/action/schema/
+  bound tables (including explicit unsupported actions/capabilities);
+  `inspect` returns one atomic snapshot stamped with `authority_session_id` +
+  `authority_state_generation` for workspace, scene, renderer, resources,
+  policies, recovery, metrics and surface (with `--explain` typed decision
+  codes, verified-fact flags and explicit unavailable evidence; bounded
+  untrusted app_id/title metadata is JSON-escaped and never journaled);
+  `events --since N` is a bounded poll-only journal history with dropped/
+  missed/resync/has-more and applied vs presented-verified milestones;
+  `validate` is a pure dry-run with predicted WM delta + generation;
+  `apply layout.move_focused_window --to-workspace N --expected-generation G`
+  is a generation-checked atomic D42 WM transaction (`stale_generation`/
+  `locked`/`wm_disabled`/`busy`/`deferred` reject with no state change);
+  `rollback TXN --expected-generation G` applies the atomic inverse when the
+  transaction is reversible, not superseded, window alive and session
+  unlocked, with a bounded 16-record history and explicit errors. Journal/
+  events record applied/rolled_back/rejected and exact worker scene-ack
+  `presented_verified` milestones. No LLM/model/inference/network/arbitrary
+  command execution; production-only (no lab-hooks); only one reversible
+  layout action slice. `./lab/run control-plane-court` **2/2** (real foot +
+  deterministic fixtures, worker recovery, byte-exact rollback pixels, stalled
+  reader fairness, hostile/bounded requests) and `tests/control_plane.rs`
+  default tests pass.
 - **Read-only structured diagnostic control plane + external journal export
   fixture** (`ctl diagnose` / `pikes diagnose --runtime-dir DIR`, `pikes
   diagnose --schema`, `lab/journal_export.sh`, `tests/diagnose.rs`,
@@ -934,14 +969,19 @@ This is not a daily-driver compositor yet.
   fractional scaling and physical GPU/DRM/input/seatd/logind/VT remain
   unimplemented. The fixture is sparse and upstream tests rely on Python/Node;
   gate G4 remains open.
-- No diagnostic/model process, model/inference runtime or Propose/Validate/
-  Apply+Verify control-plane transaction (`docs/control-plane.md`); the only
-  implemented pieces are read-only Observe/Diagnose (`status`, `omarchy-state`,
-  redacted `journal`, bounded canonical-schema `diagnose`/`--schema` and the
-  schema-consuming external lab export fixture). The
-  bounded journal is in-memory observational metadata only; it has no durable
-  incident history, no real system-journal integration, no LLM/HTTP/network
-  integration and no authority-validated action enum yet.
+- No diagnostic/model process, model/inference runtime, optional Propose/
+  proposal engine or general Propose/Validate/Apply config transaction
+  framework (`docs/control-plane.md`). Implemented today: read-only Observe/
+  Diagnose (`status`, `omarchy-state`, redacted `journal`, canonical-schema
+  `diagnose`/`--schema`, schema-consuming external lab export fixture) and the
+  P1 six-operation local control protocol vertical slice
+  (`capabilities`/`inspect`/`events`/`validate`/`apply`/`rollback`) with
+  exactly one reversible layout action (`layout.move_focused_window`) and a
+  bounded in-memory transaction/rollback history. The bounded journal remains
+  in-memory observational metadata only (no durable incident history, no real
+  system-journal integration, no TSDB, no network/LLM integration); additional
+  actions, config/presenter/policy mutations, agent proposal engine and
+  model integration remain unimplemented/open.
 - Actual Omarchy shell/plugin preservation, Xwayland, real Hyprland execution,
   production PAM/seat/logind, GPU/DRM/physical scanout, multi-output and
   clipboard/IME transfer remain open gates; the version-pinned included/excluded
@@ -1325,6 +1365,61 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   off-path read-only diagnose/status changes); real Hyprland / actual Omarchy
   shell / Xwayland / PAM / physical GPU **NOT RUN (gates OPEN)**.
 
+## P1 native control-plane vertical slice status (D63)
+
+- **Implemented scope:** one canonical versioned typed local protocol
+  (`pikes-control` v1 in `src/core/control.rs`, handler in
+  `src/session/control_plane.rs`) exposes six operations over the existing
+  private same-uid `ctl.sock`: `capabilities`, `inspect`, `events`, `validate`,
+  `apply`, `rollback`, with identical canonical JSON from CLI `--json` and
+  authority/API (`pikes capabilities|inspect|events|validate|apply|rollback`,
+  documented in `docs/contracts.md` §34 and `docs/control-plane.md`).
+  `inspect` atomically snapshots workspace/scene/renderer/resources/policies/
+  recovery/metrics/surface stamped with one `authority_session_id` +
+  `authority_state_generation` (surface `--explain` returns typed decision
+  codes, `*_verified` evidence flags and explicit unavailable evidence);
+  `events --since N` exposes bounded journal-backed lifecycles with dropped/
+  missed/resync/has-more and separate `applied` vs exact worker-ack
+  `presented_verified` milestones; `validate` is a pure dry-run with predicted
+  delta + generation; `apply layout.move_focused_window --to-workspace N
+  --expected-generation G` runs generation-checked atomic D42 WM transactions
+  with explicit `stale_generation`/`locked`/`wm_disabled`/`busy`/`deferred`
+  rejections; `rollback TXN --expected-generation G` restores source/target
+  order, focus, layout, visibility and byte-exact output pixels when the
+  transaction is reversible, not superseded, window alive and session
+  unlocked (bounded 16-record history; explicit errors otherwise). No
+  LLM/inference/network/arbitrary commands; production code (no lab-hooks);
+  only this one reversible layout action slice is implemented — general config
+  transactions, proposal engine and model integration remain open.
+- **Fresh validation (bounded lab, this tree, artifacts `lab/artifacts/`):**
+  doctor PASS (`doctor-1798305904`); fmt-fix/fmt/clippy PASS
+  (`fmt-fix-1798306108`, `fmt-1798306109`, `clippy-1798306110`) and feature
+  `lock-fixture,lab-hooks,accelerated-gl` clippy PASS (`shell-1798306012`);
+  test **249 passed + 0 failed + 21 ignored** (`test-1798305851`; lib 110
+  incl. 5 canonical control unit tests, `tests/control_plane.rs` 2);
+  faults **101/101 copy + 101/101 arena** (`faults-1798305907`); app/wm/layer
+  courts 2/2 each (`app-court-1798305913`, `wm-court-1798305913`,
+  `layer-court-1798305916`), lock 4/4 (`lock-court-1798305919`), fallback 7/7
+  (`fallback-court-1798305926`), omarchy 1/1 (`omarchy-court-1798305948`),
+  session-fallback 7/7 contract (`session-fallback-court-1798305952`), new
+  control-plane court **2/2** (`control-plane-court-1798305964`; real foot +
+  deterministic fixtures, worker recovery, byte-exact rollback pixels, stalled
+  reader fairness, hostile/bounded requests); bounded integrated smoke
+  **1000/1000** debug, wall 12,281 ms, peak 552,308,736 B, `oom_kill=0`,
+  `forbidden_frames_total=0` (`faults-extended-1798305967`); short guest
+  `drm-session-court --count 2` **PASS** (`drm-session-court-1798305987`;
+  synthetic guest VKMS/writeback oracle only, not physical GPU/R2/R3);
+  footprint (`footprint-1798306000`): unstripped **27,703,248 bytes** /
+  stripped **2,771,304 bytes** (2.64 MiB), 64 normal / 70 all-edge crates,
+  hook strings absent, `prod_diagnose=yes` (1815 bytes), `prod_diagnose_schema=yes`,
+  `prod_diagnose_export=yes`, ready RSS 4636 KiB. `bench` NOT RUN (no
+  steady-state frame/composition/renderer/input-dispatch hot-path change;
+  control reads/mutations are explicit off-path commands; authoritative
+  state-generation additions are O(1) authority increments); full 100k NOT RUN
+  (recovery/epoch/fencing state machines unchanged; bounded integrated 1000
+  smoke and all courts pass); real Hyprland / actual Omarchy shell / Xwayland /
+  PAM / physical GPU **NOT RUN (gates OPEN)**.
+
 ## Lab usage
 
 Everything builds/tests inside the bounded Docker lab; do not run Cargo on the
@@ -1333,7 +1428,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose tests with --features lab-hooks (242 passed + 19 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane tests with --features lab-hooks (249 passed + 21 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
@@ -1342,6 +1437,7 @@ host. There is no Python anywhere.
 ./lab/run footprint  # default release (no lab-hooks) unstripped vs stripped size, ldd, dependency counts, hook-string/flag/ctl absence, read-only diagnose/export checks and authority RSS baseline
 ./lab/run omarchy-court  # M1.5 native Omarchy adapter + real Quickshell 0.3.2 QML shell slice + two real foot terminals + lock fixture: theme/focus/workspace pixels, pointer-click workspace switch, idle/active/locked worker kills, unchanged PIDs/connections (feature lock-fixture)
 ./lab/run omarchy    # alias for omarchy-court
+./lab/run control-plane-court  # P1 canonical six-operation control protocol + reversible layout transaction court: capabilities/inspect/events/validate/apply/rollback, gen/stale/lock rejection, applied vs presented-verified, worker recovery, byte-exact rollback (real foot + deterministic fixtures), hostile/bounded requests (feature lock-fixture,lab-hooks)
 ./lab/run session-fallback-court  # P0 simplified session-supervisor contract court (7 scenarios): fresh-auth startup fallback + production env preservation, reauth after lock/session start, non-destructive missed probes, retirement proof/stubborn survivor, fallback failure bounded, authorized hung termination (feature lock-fixture,lab-hooks; labeled contract test, NOT real Hyprland execution)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
@@ -1496,7 +1592,9 @@ src/
   backend/seat_court.rs  # guest-only seat/input court coordinator: stacking, WM, lock isolation, recovery (non-default seat-court)
   session/mod.rs         # authority event loop orchestration, supervision, snapshots, outbound queue (<=7000 lines)
   session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 + synthetic wl_seat v5 subset + bounded title/app_id
-  session/{control,status,input_source,trust,lock_auth,in_process,snapshot}.rs # extracted protocol/format/trust/snapshot helpers
+  session/{control,control_plane,status,input_source,trust,lock_auth,in_process,snapshot}.rs # extracted control-plane/format/trust/snapshot helpers
+  control_cli.rs         # canonical six-operation CLI parsing/human rendering (--json emits canonical response)
+  core/control.rs        # single canonical control protocol schema/action/error/limits/JSON parser+builder (deny unsafe)
   session/hooks.rs       # lab-hooks-only synthetic input/fault dispatch and test types
   ctl.rs                 # private control socket client
 tests/
@@ -1519,6 +1617,8 @@ tests/
   omarchy_adapter.rs     # M1.5 default-suite adapter state/commands/watch/fail-closed tests
   omarchy_court.rs       # ignored M1.5 real Quickshell slice + adapter + two foot + lock worker-kill recovery court (run via ./lab/run omarchy-court)
   session_supervisor.rs  # default-suite supervisor regressions (reauth after session start, fresh-auth startup fallback/env, retirement fail-closed, fallback failure, argv0 alias)
+  control_plane.rs       # default-suite canonical control protocol: capabilities/CLI parity, inspect all targets + surface --explain, validate purity/prediction, stale/apply/events/rollback lifecycle, recovery, byte-exact restore, locked/no-wm/hostile/bounds/fairness
+  control_plane_court.rs # ignored P1 court: real foot reversible slice + deterministic fixtures, worker recovery, byte-exact rollback pixels, supersession/window-gone, hostile/bounded requests, stalled readers (run via ./lab/run control-plane-court)
   diagnose.rs            # default-suite canonical `diagnose` schema/alignment, session id/state generation, committed-vs-verified lock evidence, recovery counters, stalled-ctl responsiveness and schema-driven export-fixture tests
   session_fallback_court.rs # ignored P0 contract court: fresh-auth startup fallback/env, reauth after lock/session start, missed probe preservation, retirement proof, fallback failure, authorized hung termination (run via ./lab/run session-fallback-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
@@ -1538,7 +1638,7 @@ docs/
   compatibility.md       # audited Omarchy v4.6.3 integration matrix
   compatibility-profile.md # Laboratory vs Target compatibility contracts, architecture ownership boundary, acceptance matrix, evidence mapping, open gates
   positioning.md         # positioning statement, Arcan prior art, layer ownership, AI/control-plane boundaries
-  control-plane.md       # native typed Observe/Diagnose/Propose/Validate/Apply capability contract (only Observe/Diagnose implemented)
+  control-plane.md       # native typed Observe/Diagnose/Validate/Apply+Verify/rollback contract (P1 six-op slice + one reversible layout action implemented; Propose/model/general config transactions open)
   smithay-seam.md        # source audit: DRM/exporter/seat seam for accelerated worker
   accelerated-recovery.md # cited research: DMA-BUF/sync/DRM/seat/GPU-reset recovery seam
   m2-hardware-plan.md    # BLOCKED bounded M2(b)/(c)/Hardware court stages, evidence matrix, authorization

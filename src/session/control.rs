@@ -13,6 +13,12 @@ impl SessionState {
         if let Some(response) = self.execute_hook_control(command, peer) {
             return response;
         }
+        if command == "control" {
+            return self.execute_control_request("", peer);
+        }
+        if let Some(rest) = command.strip_prefix("control ") {
+            return self.execute_control_request(rest.trim(), peer);
+        }
         let mut parts = command.split_whitespace();
         match parts.next() {
             Some("status") => {

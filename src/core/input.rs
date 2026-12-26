@@ -596,6 +596,86 @@ impl InputState {
     /// can be keyboard focus; hidden workspace windows are removed from the
     /// interactive set and receive leave events. `keyboard_focus` is used only
     /// when it is present in `visible`, otherwise focus is `None`.
+    /// Side-effect-free prediction of whether `sync_wm_toplevels` would report
+    /// any keyboard/pointer change for `visible`/`keyboard_focus`. Used by the
+    /// control-plane validate dry-run to predict the exact state-generation
+    /// bump from input-routing updates without mutating input state.
+    pub fn wm_sync_would_change(
+        &self,
+        visible: &[(SurfaceKey, InputRect)],
+        keyboard_focus: Option<SurfaceKey>,
+    ) -> bool {
+        if self.lock_active {
+            return false;
+        }
+        let mut new_toplevels: BTreeMap<SurfaceKey, InputRect> = BTreeMap::new();
+        for (surface, rect) in visible {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            new_toplevels.insert(*surface, *rect);
+        }
+        let new_toplevel_focus =
+            keyboard_focus.filter(|surface| new_toplevels.contains_key(surface));
+        let layer_exclusive = self.layer_surfaces.iter().rev().find_map(|layer| {
+            (matches!(layer.layer, LayerKind::Top | LayerKind::Overlay)
+                && layer.keyboard == KeyboardInteractivity::Exclusive)
+                .then_some(layer.surface)
+        });
+        let new_keyboard = if let Some(surface) = layer_exclusive {
+            Some(surface)
+        } else if let Some(focus) = self.layer_focus {
+            if self.layer_surfaces.iter().any(|layer| {
+                layer.surface == focus && layer.keyboard == KeyboardInteractivity::OnDemand
+            }) {
+                Some(focus)
+            } else {
+                new_toplevel_focus
+            }
+        } else {
+            new_toplevel_focus
+        };
+        if new_keyboard != self.keyboard_focus {
+            return true;
+        }
+        let (x, y) = (self.pointer_x, self.pointer_y);
+        let new_pointer = if x < 0 || y < 0 || x >= OUTPUT_WIDTH as i32 || y >= OUTPUT_HEIGHT as i32
+        {
+            None
+        } else if let Some(surface) = self.hit_test_layers(x, y, true) {
+            Some(surface)
+        } else if let Some(surface) = new_toplevels
+            .iter()
+            .rev()
+            .find_map(|(surface, rect)| rect.contains(x, y).then_some(*surface))
+        {
+            Some(surface)
+        } else {
+            self.hit_test_layers(x, y, false)
+        };
+        if new_pointer != self.pointer_focus {
+            return true;
+        }
+        if let Some(focus) = new_pointer {
+            let new_rect = new_toplevels.get(&focus).copied().or_else(|| {
+                self.layer_surfaces
+                    .iter()
+                    .find(|layer| layer.surface == focus)
+                    .map(|layer| layer.rect)
+            });
+            let old_rect = self.toplevels.get(&focus).copied().or_else(|| {
+                self.layer_surfaces
+                    .iter()
+                    .find(|layer| layer.surface == focus)
+                    .map(|layer| layer.rect)
+            });
+            if old_rect != new_rect {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn sync_wm_toplevels(
         &mut self,
         visible: &[(SurfaceKey, InputRect)],

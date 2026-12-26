@@ -4718,5 +4718,102 @@ integration or model is implemented.
   lock-evidence tests; evidence recorded in `docs/evidence.md`. Reverse if any
   diagnose field/order/kind/bound changes, schema/exporter drift appears, raw
   PID/path/credential enters diagnose/status, lock verified predicate diverges
-  from the `locked` gate or overstates recovery/lost, or an authoritative apply
+  from the `locked` event gate or overstates recovery/lost, or an authoritative apply
   point changes state without bumping `authority_state_generation`.
+
+## D63 — Canonical six-operation native control protocol and reversible layout transaction vertical slice
+
+- **Context:** Pikes had a bounded read-only diagnostic control plane
+  (`status`/`journal`/`omarchy-state`/`diagnose`) but no user-facing
+  capabilities/inspect/events/validate/apply/rollback interface and no typed
+  transaction/rollback path. The reviewer-agreed P1 slice requires the six
+  operations through one canonical versioned typed protocol shared by CLI and
+  external adapters, local Unix transport, read-only observation separated from
+  authorized mutation, generation-checked atomic changes, honest applied vs
+  presented-verified milestones and one complete reversible layout workflow —
+  with no model/inference/network, no arbitrary command execution, no framework
+  or proposal engine, and no parallel IPC stack.
+- **Decision:** add pure `src/core/control.rs` as the single canonical typed
+  protocol definition (`pikes-control` v1: operations, closed action enum,
+  error codes, permissions/constraints, limits, generation semantics, response
+  schema tables, bounded JSON parser, validating schema builder,
+  capabilities renderer and pure WM action simulation) and `src/session/
+  control_plane.rs` as the production handler over the existing private
+  `ctl.sock` (`control <json>`). Add `src/control_cli.rs` + main.rs
+  subcommands and `ctl.rs` request wrapper; add journal kinds
+  `control_transaction`, `control_rollback`, `control_transaction_presented`
+  and session history/pending-presentation state; add side-effect-free
+  `InputState::wm_sync_would_change` so validate predicts the exact generation
+  bumps without mutating input state. Six operations: `capabilities`
+  (self-describing from canonical tables), `inspect` (atomic single-generation
+  snapshots of workspace/scene/renderer/resources/policies/recovery/metrics/
+  surface with `--explain` typed codes + verified/unavailable evidence),
+  `events` (bounded journal-backed history with `since`/`dropped_total`/
+  `missed`/`resync_required`/`has_more`, no per-watcher stream), `validate`
+  (side-effect-free dry-run with predicted delta/generation), `apply`
+  (authorized generation-checked atomic WM transaction) and `rollback`
+  (generation-checked atomic inverse of a bounded reversible transaction).
+- **Action slice and reversal model:** implement one complete reversible action,
+  `layout.move_focused_window` (`target_workspace` 1..=3): the focused window
+  of the current workspace is removed from source order, deterministic source
+  focus fallback is applied, and the window is appended to the target
+  workspace and becomes its remembered focus, active workspace unchanged. It
+  runs through the existing D42 `apply_scene_target` atomic WM path (single
+  scene generation/configure/input advance) with an explicit
+  `expected_generation` precondition; stale observations fail
+  `stale_generation` with no change; pending target/backpressure fails
+  `busy`/`deferred` without partial state (no accepted-pending limbo).
+  Rollback stores bounded before/after pure WM snapshots + opaque moved-window
+  metadata for at most 16 transactions (oldest pruned/dropped explicitly) and
+  applies the inverse through the same atomic path only when the session is
+  unlocked, `--wm` is enabled, expected generation matches, the transaction
+  exists and is reversible and not already rolled back, the moved window is
+  alive, and current WM layout equals the transaction's after-state (not
+  superseded); rollback itself is an irreversible transaction record and
+  is recorded in events. Presentation verification is separate: `apply`/
+  `rollback` responses report committed/applied; `control_transaction_presented`
+  (and inspect `scene_acked_generation >= scene_generation`) is emitted only on
+  exact authority/worker ack evidence. Unsupported actions fail explicitly
+  (`unsupported_action`); locked/no-`--wm`/malformed/oversized/unknown-field/
+  hostile requests fail bounded without panic or state change. Canonical
+  bounds: request 400 B, response 32 KiB, capabilities 16 KiB, inspect/events
+  32 KiB, mutation 16 KiB, 64 events/read, 32 scene layers, 16 windows.
+- **Alternatives rejected:** adding serde or a JSON/agent framework (rejected:
+  no new crates; closed hand-written bounded JSON + validating schema builder
+  mirrors canonical `diagnose` approach and avoids duplicated lists);
+  extending the existing line-oriented `key=value` status protocol for
+  mutations (rejected: needs typed closed schemas/versioning and identical
+  CLI/API output); a per-watcher event stream/daemon/TSDB (rejected: slow
+  watcher risk, extra wakeups; bounded poll snapshot reuses the journal);
+  arbitrary command strings or an open action list (rejected: unsafe/
+  unbounded; closed enum + explicit unsupported actions); accepting pending
+  control transactions under backpressure (rejected for the slice: stale/
+  rollback supersession complexity; reject honestly and retry); comparing
+  rollback supersession against the coarse global state generation alone
+  (rejected: presentation acks/input bump it; structural WM equality is
+  precise); storing full pixel/scene data for rollback (rejected: snapshots/
+  WM state already preserve committed contents; rollback restores WM order/
+  focus/layout so the authority republishes exact retained snapshots); model
+  or inference integration (rejected: explicitly out of scope and model-free
+  core invariant).
+- **Risk / honest limits:** only one reversible layout action; no general
+  config/presenter/policy transaction set, no proposal engine, no model/LLM/
+  inference/network/daemon/durable journal, no arbitrary commands; inspect
+  exposes bounded JSON-escaped untrusted app_id/title metadata only to the
+  same-uid control channel (never journaled/diagnose); rollback history is
+  memory-only and bounded to 16 records; rollback itself is irreversible.
+  `presented_verified` is exact-generation ack evidence only; coalesced/skipped
+  intermediate scenes are marked not verified rather than overclaimed.
+  `bench` NOT RUN (no steady-state frame/composition/renderer hot-path change;
+  control reads/mutations are explicit off-path commands; state-generation
+  addition is O(1) authority increments). Full 100k NOT RUN (recovery state
+  machines unchanged; bounded integrated 1000 smoke and all courts pass).
+- **Acceptance / reverse if:** fresh bounded-lab doctor/fmt/clippy/feature
+  clippy/test/faults/all courts/new control-plane court/bounded integrated
+  smoke 1000/short synthetic guest court/footprint pass (evidence in
+  `docs/evidence.md`). Reverse if protocol version/schema/fields/bounds or
+  action enum change, any untrusted metadata enters journal/diagnose or is
+  emitted unescaped/unbounded, validate mutates state, rollback loses
+  byte-exact restoration/supersession/window/lock checks, `presented_verified`
+  is claimed without exact ack evidence, production requires lab hooks, or
+  control operations move onto input/presentation/frame hot paths.

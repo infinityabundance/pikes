@@ -13,6 +13,7 @@
 //! pure deterministic state: it contains no clocks, protocol handles, renderer
 //! handles, file descriptors or unsafe code.
 
+use super::control::{ControlActionCode, ControlRollbackOutcome, ControlTransactionOutcome};
 use super::presenter::{FallbackReason, PresenterMode};
 use super::{FailureReason, StateError};
 
@@ -57,6 +58,9 @@ pub enum JournalKind {
     WmSceneTransaction,
     SessionLock,
     PresenterFallback,
+    ControlTransaction,
+    ControlRollback,
+    ControlTransactionPresented,
 }
 
 impl JournalKind {
@@ -95,6 +99,9 @@ impl JournalKind {
             Self::WmSceneTransaction => "wm_scene_transaction",
             Self::SessionLock => "session_lock",
             Self::PresenterFallback => "presenter_fallback",
+            Self::ControlTransaction => "control_transaction",
+            Self::ControlRollback => "control_rollback",
+            Self::ControlTransactionPresented => "control_transaction_presented",
         }
     }
 
@@ -131,6 +138,9 @@ impl JournalKind {
         Self::WmSceneTransaction,
         Self::SessionLock,
         Self::PresenterFallback,
+        Self::ControlTransaction,
+        Self::ControlRollback,
+        Self::ControlTransactionPresented,
     ];
 }
 
@@ -323,6 +333,71 @@ pub fn state_error_code(err: &StateError) -> StateErrorCode {
     }
 }
 
+/// Reverse closed label for a lock event code stored in a journal record.
+pub fn lock_event_label(code: u64) -> &'static str {
+    match code {
+        1 => "requested",
+        2 => "rejected_second",
+        3 => "surface_created",
+        4 => "surface_committed",
+        5 => "surface_destroyed",
+        6 => "locked_sent",
+        7 => "unlocked",
+        8 => "client_lost",
+        9 => "worker_fenced",
+        10 => "protocol_rejected",
+        11 => "rejected_unauthorized",
+        12 => "rejected_quarantine",
+        13 => "takeover_challenge",
+        14 => "takeover_authorized",
+        15 => "takeover_rejected",
+        16 => "takeover_started",
+        _ => "unknown",
+    }
+}
+
+/// Reverse closed label for a WM scene transaction outcome code.
+pub fn wm_scene_outcome_label(code: u64) -> &'static str {
+    match code {
+        1 => "accepted",
+        2 => "deferred",
+        3 => "coalesced",
+        _ => "unknown",
+    }
+}
+
+/// Reverse closed label for a worker failure code.
+pub fn failure_code_label(code: u64) -> &'static str {
+    match code {
+        1 => "exit",
+        2 => "stall",
+        3 => "protocol",
+        4 => "spawn_failed",
+        5 => "worker_error",
+        _ => "unknown",
+    }
+}
+
+/// Reverse closed label for a presenter mode code.
+pub fn presenter_mode_label(code: u64) -> &'static str {
+    match code {
+        1 => "software",
+        2 => "accelerated",
+        3 => "guest",
+        _ => "unknown",
+    }
+}
+
+/// Reverse closed label for a presenter fallback reason code.
+pub fn fallback_reason_label(code: u64) -> &'static str {
+    match code {
+        1 => "startup_failure",
+        2 => "consecutive_failures",
+        3 => "failure_rate",
+        _ => "unknown",
+    }
+}
+
 /// Closed set of typed journal events. Every variant carries only bounded
 /// scalar metadata or an opaque authority identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,6 +521,23 @@ pub enum JournalEvent {
         to: PresenterMode,
         reason: FallbackReason,
         failures: u32,
+    },
+    ControlTransaction {
+        action: ControlActionCode,
+        outcome: ControlTransactionOutcome,
+        txn: u64,
+        generation: u64,
+    },
+    ControlRollback {
+        outcome: ControlRollbackOutcome,
+        target_txn: u64,
+        new_txn: u64,
+        generation: u64,
+    },
+    ControlTransactionPresented {
+        txn: u64,
+        scene_generation: u64,
+        action: ControlActionCode,
     },
 }
 
@@ -578,6 +670,32 @@ impl JournalEvent {
             } => (
                 JournalKind::PresenterFallback,
                 [from.code(), to.code(), reason.code(), u64::from(failures)],
+            ),
+            Self::ControlTransaction {
+                action,
+                outcome,
+                txn,
+                generation,
+            } => (
+                JournalKind::ControlTransaction,
+                [action as u64, outcome as u64, txn, generation],
+            ),
+            Self::ControlRollback {
+                outcome,
+                target_txn,
+                new_txn,
+                generation,
+            } => (
+                JournalKind::ControlRollback,
+                [outcome as u64, target_txn, new_txn, generation],
+            ),
+            Self::ControlTransactionPresented {
+                txn,
+                scene_generation,
+                action,
+            } => (
+                JournalKind::ControlTransactionPresented,
+                [txn, scene_generation, action as u64, 0],
             ),
         }
     }

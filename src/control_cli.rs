@@ -1,0 +1,669 @@
+//! CLI front-end for the canonical six-operation control protocol.
+//!
+//! The CLI parses closed action/flag input into the same typed
+//! `core::control::ControlCommand` used by the authority, sends the canonical
+//! request JSON over the private `ctl.sock`, validates the canonical response
+//! envelope, and prints either the exact canonical JSON (`--json`) or a concise
+//! human summary. It never reshapes protocol fields for `--json`.
+
+use std::path::PathBuf;
+
+use pikes::core::control::{
+    parse_action_json, parse_surface_ref, render_capabilities, validate_response_envelope,
+    ControlAction, ControlCommand, ControlErrorCode, InspectTarget, JsonValue, SurfaceRef,
+    MAX_CONTROL_REQUEST_BYTES,
+};
+use pikes::ctl;
+
+pub struct CliOutput {
+    pub text: String,
+    pub exit_code: u8,
+}
+
+struct Flags {
+    runtime_dir: Option<PathBuf>,
+    json: bool,
+    explain: bool,
+    since: Option<u64>,
+    expected_generation: Option<u64>,
+    to_workspace: Option<u64>,
+    action_json: Option<String>,
+    positionals: Vec<String>,
+}
+
+fn parse_u64_arg(flag: &str, value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {flag}: expected unsigned integer"))
+}
+
+fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for {name}"))
+}
+
+fn parse_flags(
+    args: &[String],
+    allow_explain: bool,
+    allow_since: bool,
+    allow_expected: bool,
+    allow_to_workspace: bool,
+    allow_action_json: bool,
+) -> Result<Flags, String> {
+    let mut flags = Flags {
+        runtime_dir: None,
+        json: false,
+        explain: false,
+        since: None,
+        expected_generation: None,
+        to_workspace: None,
+        action_json: None,
+        positionals: Vec::new(),
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--runtime-dir" => {
+                flags.runtime_dir = Some(PathBuf::from(take_value(args, &mut i, "--runtime-dir")?));
+            }
+            "--json" => flags.json = true,
+            "--explain" if allow_explain => flags.explain = true,
+            "--since" if allow_since => {
+                let value = take_value(args, &mut i, "--since")?;
+                flags.since = Some(parse_u64_arg("--since", &value)?);
+            }
+            "--expected-generation" if allow_expected => {
+                let value = take_value(args, &mut i, "--expected-generation")?;
+                flags.expected_generation = Some(parse_u64_arg("--expected-generation", &value)?);
+            }
+            "--to-workspace" | "--target-workspace" if allow_to_workspace => {
+                let flag = arg;
+                let value = take_value(args, &mut i, flag)?;
+                flags.to_workspace = Some(parse_u64_arg(flag, &value)?);
+            }
+            "--action-json" if allow_action_json => {
+                flags.action_json = Some(take_value(args, &mut i, "--action-json")?);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown argument: {other}"));
+            }
+            _ => flags.positionals.push(arg.to_string()),
+        }
+        i += 1;
+    }
+    Ok(flags)
+}
+
+fn parse_action_spec(flags: &Flags) -> Result<ControlAction, String> {
+    if let Some(json) = flags.action_json.as_deref() {
+        if !flags.positionals.is_empty() {
+            return Err("--action-json cannot be combined with action arguments".to_string());
+        }
+        return parse_action_json(json).map_err(|code| code.code().to_string());
+    }
+    let Some(first) = flags.positionals.first() else {
+        return Err(
+            "action required (layout.move_focused_window or --action-json JSON)".to_string(),
+        );
+    };
+    if first.starts_with('{') {
+        if flags.positionals.len() != 1 {
+            return Err("action JSON must be one argument".to_string());
+        }
+        return parse_action_json(first).map_err(|code| code.code().to_string());
+    }
+    if flags.positionals.len() != 1 {
+        return Err("unexpected extra action arguments".to_string());
+    }
+    match first.as_str() {
+        "layout.move_focused_window" => {
+            let target = flags.to_workspace.ok_or_else(|| {
+                "--to-workspace N required for layout.move_focused_window".to_string()
+            })?;
+            Ok(ControlAction::MoveFocusedWindow {
+                target_workspace: target,
+            })
+        }
+        other => Err(format!(
+            "{}: {other} (supported: layout.move_focused_window)",
+            ControlErrorCode::UnsupportedAction.code()
+        )),
+    }
+}
+
+fn compact_json(value: &JsonValue) -> String {
+    let mut out = String::new();
+    write_compact(value, &mut out);
+    out
+}
+
+fn write_compact(value: &JsonValue, out: &mut String) {
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+        JsonValue::U64(v) => out.push_str(&v.to_string()),
+        JsonValue::I64(v) => out.push_str(&v.to_string()),
+        JsonValue::Str(v) => pikes::core::control::push_json_string(out, v),
+        JsonValue::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_compact(item, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(entries) => {
+            out.push('{');
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                pikes::core::control::push_json_string(out, key);
+                out.push(':');
+                write_compact(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn scalar_text(value: &JsonValue) -> Option<String> {
+    match value {
+        JsonValue::Null => Some("null".to_string()),
+        JsonValue::Bool(v) => Some(v.to_string()),
+        JsonValue::U64(v) => Some(v.to_string()),
+        JsonValue::I64(v) => Some(v.to_string()),
+        JsonValue::Str(v) => Some(v.clone()),
+        _ => None,
+    }
+}
+
+fn object_fields(value: &JsonValue) -> &[(String, JsonValue)] {
+    value.as_object().unwrap_or(&[])
+}
+
+fn field_str<'a>(value: &'a JsonValue, name: &str) -> Option<&'a str> {
+    value.field(name).and_then(JsonValue::as_str)
+}
+
+fn print_error_human(value: &JsonValue) -> String {
+    let mut line = String::from("ok=false error=");
+    line.push_str(field_str(value, "error").unwrap_or("unknown"));
+    if let Some(expected) = value
+        .field("expected_generation")
+        .and_then(JsonValue::as_u64)
+    {
+        line.push_str(&format!(" expected_generation={expected}"));
+    }
+    if let Some(current) = value
+        .field("current_generation")
+        .and_then(JsonValue::as_u64)
+    {
+        line.push_str(&format!(" current_generation={current}"));
+    }
+    if let Some(actions) = value
+        .field("supported_actions")
+        .and_then(JsonValue::as_array)
+    {
+        let names: Vec<String> = actions
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect();
+        line.push_str(&format!(" supported_actions={}", names.join(",")));
+    }
+    line
+}
+
+fn print_scalars(value: &JsonValue) -> String {
+    let mut lines = Vec::new();
+    for (key, val) in object_fields(value) {
+        if let Some(text) = scalar_text(val) {
+            lines.push(format!("{key}={text}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn print_capabilities_human(value: &JsonValue) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "protocol={} protocol_version={}",
+        field_str(value, "protocol").unwrap_or("-"),
+        value
+            .field("protocol_version")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+    ));
+    if let Some(ops) = value.field("operations").and_then(JsonValue::as_array) {
+        for op in ops {
+            lines.push(format!(
+                "operation name={} permission={} read_only={} requires_expected_generation={} bound={}",
+                field_str(op, "name").unwrap_or("-"),
+                field_str(op, "permission").unwrap_or("-"),
+                op.field("read_only").and_then(JsonValue::as_bool).unwrap_or(false),
+                op.field("requires_expected_generation")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                op.field("response_bound_bytes")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+            ));
+        }
+    }
+    if let Some(actions) = value.field("actions").and_then(JsonValue::as_array) {
+        for action in actions {
+            lines.push(format!(
+                "action name={} reversible={} target_workspace={}..={} requires_wm={} requires_unlocked={}",
+                field_str(action, "name").unwrap_or("-"),
+                action.field("reversible").and_then(JsonValue::as_bool).unwrap_or(false),
+                action.field("target_workspace_min").and_then(JsonValue::as_u64).unwrap_or(0),
+                action.field("target_workspace_max").and_then(JsonValue::as_u64).unwrap_or(0),
+                action.field("requires_wm").and_then(JsonValue::as_bool).unwrap_or(false),
+                action.field("requires_unlocked").and_then(JsonValue::as_bool).unwrap_or(false),
+            ));
+        }
+    }
+    if let Some(unsupported) = value
+        .field("unsupported_actions")
+        .and_then(JsonValue::as_array)
+    {
+        let names: Vec<String> = unsupported
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect();
+        lines.push(format!("unsupported_actions={}", names.join(",")));
+    }
+    if let Some(limits) = value.field("limits") {
+        let mut pairs = Vec::new();
+        for (key, val) in object_fields(limits) {
+            if let Some(text) = scalar_text(val) {
+                pairs.push(format!("{key}={text}"));
+            }
+        }
+        lines.push(format!("limits {}", pairs.join(" ")));
+    }
+    lines.join("\n")
+}
+
+fn print_events_human(value: &JsonValue) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "events since={} oldest_sequence={} newest_sequence={} returned={} missed={} dropped_total={} resync_required={} has_more={}",
+        value.field("since").and_then(JsonValue::as_u64).unwrap_or(0),
+        value.field("oldest_sequence").and_then(JsonValue::as_u64).unwrap_or(0),
+        value.field("newest_sequence").and_then(JsonValue::as_u64).unwrap_or(0),
+        value.field("returned").and_then(JsonValue::as_u64).unwrap_or(0),
+        value.field("missed").and_then(JsonValue::as_u64).unwrap_or(0),
+        value.field("dropped_total").and_then(JsonValue::as_u64).unwrap_or(0),
+        value.field("resync_required").and_then(JsonValue::as_bool).unwrap_or(false),
+        value.field("has_more").and_then(JsonValue::as_bool).unwrap_or(false),
+    ));
+    if let Some(events) = value.field("events").and_then(JsonValue::as_array) {
+        for event in events {
+            let mut line = format!(
+                "seq={} gen={} epoch={} kind={}",
+                event.field("seq").and_then(JsonValue::as_u64).unwrap_or(0),
+                event
+                    .field("generation")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+                event
+                    .field("epoch")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+                field_str(event, "kind").unwrap_or("-"),
+            );
+            for key in [
+                "action",
+                "outcome",
+                "txn",
+                "new_txn",
+                "target_txn",
+                "scene_generation",
+                "event",
+                "from",
+                "to",
+                "reason",
+            ] {
+                if let Some(val) = event.field(key) {
+                    if let Some(text) = scalar_text(val) {
+                        line.push_str(&format!(" {key}={text}"));
+                    }
+                }
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+fn print_inspect_human(value: &JsonValue) -> String {
+    let mut lines = vec![print_scalars(value)];
+    if let Some(windows) = value.field("windows").and_then(JsonValue::as_array) {
+        for window in windows {
+            let mut line = format!(
+                "window key={} workspace={} index={} x={} y={} width={} height={} focused={} visible={}",
+                field_str(window, "key").unwrap_or("-"),
+                window.field("workspace").and_then(JsonValue::as_u64).unwrap_or(0),
+                window.field("index").and_then(JsonValue::as_u64).unwrap_or(0),
+                window.field("x").and_then(JsonValue::as_i64).unwrap_or(0),
+                window.field("y").and_then(JsonValue::as_i64).unwrap_or(0),
+                window.field("width").and_then(JsonValue::as_u64).unwrap_or(0),
+                window.field("height").and_then(JsonValue::as_u64).unwrap_or(0),
+                window.field("focused").and_then(JsonValue::as_bool).unwrap_or(false),
+                window.field("visible").and_then(JsonValue::as_bool).unwrap_or(false),
+            );
+            if let Some(app_id) = field_str(window, "app_id") {
+                line.push_str(&format!(" app_id={app_id}"));
+            }
+            if let Some(title) = field_str(window, "title") {
+                line.push_str(&format!(" title={title}"));
+            }
+            lines.push(line);
+        }
+    }
+    if let Some(layers) = value.field("layers").and_then(JsonValue::as_array) {
+        for layer in layers {
+            lines.push(format!(
+                "layer stack_index={} surface={} kind={} x={} y={} tile={}x{} src={}x{} generation={}",
+                layer.field("stack_index").and_then(JsonValue::as_u64).unwrap_or(0),
+                field_str(layer, "surface").unwrap_or("-"),
+                field_str(layer, "kind").unwrap_or("-"),
+                layer.field("x").and_then(JsonValue::as_i64).unwrap_or(0),
+                layer.field("y").and_then(JsonValue::as_i64).unwrap_or(0),
+                layer.field("tile_width").and_then(JsonValue::as_u64).unwrap_or(0),
+                layer.field("tile_height").and_then(JsonValue::as_u64).unwrap_or(0),
+                layer.field("src_width").and_then(JsonValue::as_u64).unwrap_or(0),
+                layer.field("src_height").and_then(JsonValue::as_u64).unwrap_or(0),
+                layer.field("generation").and_then(JsonValue::as_u64).unwrap_or(0),
+            ));
+        }
+    }
+    if let Some(explain) = value.field("explain") {
+        let codes = explain
+            .field("decision_codes")
+            .and_then(JsonValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let unavailable = explain
+            .field("unavailable")
+            .and_then(JsonValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        lines.push(format!(
+            "explain hidden_reason={} present_verified={} decision_codes={} unavailable={}",
+            field_str(explain, "hidden_reason").unwrap_or("-"),
+            explain
+                .field("present_verified")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            codes,
+            unavailable,
+        ));
+    }
+    lines.join("\n")
+}
+
+fn print_mutation_human(value: &JsonValue, op: &str) -> String {
+    let mut lines = Vec::new();
+    if op == "validate" {
+        lines.push(format!(
+            "valid={} would_apply={} current_generation={} predicted_generation={}",
+            value
+                .field("valid")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            value
+                .field("would_apply")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            value
+                .field("current_generation")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            value
+                .field("predicted_generation")
+                .and_then(JsonValue::as_u64)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+        ));
+        if let Some(action) = value.field("action") {
+            lines.push(format!("action={}", compact_json(action)));
+        }
+        if let Some(errors) = value
+            .field("validation_errors")
+            .and_then(JsonValue::as_array)
+        {
+            let codes: Vec<String> = errors
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect();
+            lines.push(format!("validation_errors={}", codes.join(",")));
+        }
+        if let Some(delta) = value.field("delta") {
+            lines.push(format!(
+                "delta moved_window={} from_workspace={} to_workspace={} focus_before={} focus_after={}",
+                field_str(delta, "moved_window").unwrap_or("-"),
+                delta.field("from_workspace").and_then(JsonValue::as_u64).unwrap_or(0),
+                delta.field("to_workspace").and_then(JsonValue::as_u64).unwrap_or(0),
+                delta
+                    .field("focus_before")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("null"),
+                delta
+                    .field("focus_after")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("null"),
+            ));
+        }
+    } else {
+        lines.push(format!(
+            "ok=true op={op} txn={} status={} committed_generation={} scene_generation={} presented_verified={} reversible={}",
+            value.field("txn").and_then(JsonValue::as_u64).unwrap_or(0),
+            field_str(value, "status").unwrap_or("-"),
+            value
+                .field("committed_generation")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            value
+                .field("scene_generation")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            value
+                .field("presented_verified")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            value
+                .field("reversible")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+        ));
+        if let Some(rolled) = value.field("rolled_back_txn").and_then(JsonValue::as_u64) {
+            lines.push(format!("rolled_back_txn={rolled}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_human(value: &JsonValue, op: &str) -> String {
+    let ok = value
+        .field("ok")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    if !ok {
+        return print_error_human(value);
+    }
+    match op {
+        "capabilities" => print_capabilities_human(value),
+        "inspect" => print_inspect_human(value),
+        "events" => print_events_human(value),
+        "validate" | "apply" | "rollback" => print_mutation_human(value, op),
+        _ => print_scalars(value),
+    }
+}
+
+pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
+    let (command, flags) = match name {
+        "capabilities" => {
+            let flags = parse_flags(args, false, false, false, false, false)?;
+            if !flags.positionals.is_empty() {
+                return Err("capabilities accepts no positional arguments".to_string());
+            }
+            (ControlCommand::Capabilities, flags)
+        }
+        "inspect" => {
+            let flags = parse_flags(args, true, false, false, false, false)?;
+            let Some(first) = flags.positionals.first() else {
+                return Err("inspect target required (workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY)".to_string());
+            };
+            let target = match first.as_str() {
+                "workspace" | "workspaces" => {
+                    if flags.positionals.len() != 1 || flags.explain {
+                        return Err(
+                            "workspace inspect accepts no extra positionals or --explain"
+                                .to_string(),
+                        );
+                    }
+                    InspectTarget::Workspace
+                }
+                "scene" | "renderer" | "resources" | "policies" | "recovery" | "metrics" => {
+                    if flags.positionals.len() != 1 || flags.explain {
+                        return Err(format!(
+                            "{first} inspect accepts no extra positionals or --explain"
+                        ));
+                    }
+                    match first.as_str() {
+                        "scene" => InspectTarget::Scene,
+                        "renderer" => InspectTarget::Renderer,
+                        "resources" => InspectTarget::Resources,
+                        "policies" => InspectTarget::Policies,
+                        "recovery" => InspectTarget::Recovery,
+                        _ => InspectTarget::Metrics,
+                    }
+                }
+                "surface" => {
+                    if flags.positionals.len() != 2 {
+                        return Err(
+                            "inspect surface requires a surface key CONNECTION:SURFACE".to_string()
+                        );
+                    }
+                    let surface = parse_surface_ref(&flags.positionals[1])
+                        .map_err(|_| "invalid_target: invalid surface key".to_string())?;
+                    InspectTarget::Surface {
+                        surface: SurfaceRef {
+                            connection: surface.connection,
+                            surface: surface.surface,
+                        },
+                        explain: flags.explain,
+                    }
+                }
+                other => return Err(format!("invalid_target: {other}")),
+            };
+            (ControlCommand::Inspect { target }, flags)
+        }
+        "events" => {
+            let flags = parse_flags(args, false, true, false, false, false)?;
+            if !flags.positionals.is_empty() {
+                return Err("events accepts no positional arguments".to_string());
+            }
+            (
+                ControlCommand::Events {
+                    since: flags.since.unwrap_or(0),
+                },
+                flags,
+            )
+        }
+        "validate" => {
+            let flags = parse_flags(args, false, false, true, true, true)?;
+            let action = parse_action_spec(&flags)?;
+            (
+                ControlCommand::Validate {
+                    action,
+                    expected_generation: flags.expected_generation,
+                },
+                flags,
+            )
+        }
+        "apply" => {
+            let flags = parse_flags(args, false, false, true, true, true)?;
+            let action = parse_action_spec(&flags)?;
+            let expected_generation = flags
+                .expected_generation
+                .ok_or_else(|| "--expected-generation G required for apply".to_string())?;
+            (
+                ControlCommand::Apply {
+                    action,
+                    expected_generation,
+                },
+                flags,
+            )
+        }
+        "rollback" => {
+            let flags = parse_flags(args, false, false, true, false, false)?;
+            if flags.positionals.len() != 1 {
+                return Err("rollback requires a transaction id".to_string());
+            }
+            let txn = parse_u64_arg("txn", &flags.positionals[0])?;
+            let expected_generation = flags
+                .expected_generation
+                .ok_or_else(|| "--expected-generation G required for rollback".to_string())?;
+            (
+                ControlCommand::Rollback {
+                    txn,
+                    expected_generation,
+                },
+                flags,
+            )
+        }
+        other => return Err(format!("unknown control command: {other}")),
+    };
+    let response = if name == "capabilities" && flags.runtime_dir.is_none() {
+        format!("{}\n", render_capabilities())
+    } else {
+        let runtime_dir = flags
+            .runtime_dir
+            .as_deref()
+            .ok_or_else(|| "--runtime-dir DIR required".to_string())?;
+        let request = command.render_request_json();
+        if request.len() > MAX_CONTROL_REQUEST_BYTES {
+            return Err("control request exceeds canonical bound".to_string());
+        }
+        ctl::control_request(runtime_dir, &request).map_err(|e| e.to_string())?
+    };
+    let value = validate_response_envelope(&response)
+        .map_err(|e| format!("invalid control response: {e}"))?;
+    let ok = value
+        .field("ok")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let exit_code = if ok { 0 } else { 1 };
+    if flags.json {
+        let mut text = response;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        Ok(CliOutput { text, exit_code })
+    } else {
+        Ok(CliOutput {
+            text: format!("{}\n", format_human(&value, name)),
+            exit_code,
+        })
+    }
+}

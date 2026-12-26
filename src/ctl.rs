@@ -68,3 +68,21 @@ pub fn status(runtime_dir: &Path) -> io::Result<BTreeMap<String, String>> {
     }
     Ok(parse_status(&response))
 }
+
+/// Send one canonical bounded control-plane request JSON over the private
+/// control socket (`control <json>`) and return the raw canonical response.
+/// The client hard cap (64 KiB) and server response bound (32 KiB) both apply.
+pub fn control_request(runtime_dir: &Path, request_json: &str) -> io::Result<String> {
+    if request_json
+        .bytes()
+        .any(|b| b == b'\n' || b == b'\r' || b == 0)
+        || request_json.len() > 400
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "control request exceeds bound or contains a newline",
+        ));
+    }
+    let line = format!("control {request_json}");
+    ctl_request_bounded(runtime_dir, &line, MAX_CTL_RESPONSE_BYTES)
+}

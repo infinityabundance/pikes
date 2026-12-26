@@ -352,6 +352,18 @@ pub fn make_memfd(name: &str, size: u64) -> File {
     File::from(fd)
 }
 
+pub fn run_pikes_cli(args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_pikes"))
+        .args(args)
+        .output()
+        .expect("run pikes CLI");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
 pub fn wait_until<F: FnMut() -> bool>(
     mut f: F,
     timeout: Duration,
@@ -811,6 +823,24 @@ impl SessionProc {
 
     pub fn ctl(&self, command: &str) -> String {
         ctl::ctl_request(&self.runtime_dir, command).expect("ctl request")
+    }
+
+    /// Send one canonical `control <json>` request over the private socket.
+    pub fn control(&self, request_json: &str) -> String {
+        self.ctl(&format!("control {request_json}"))
+    }
+
+    pub fn control_json(&self, request_json: &str) -> pikes::core::control::JsonValue {
+        let response = self.control(request_json);
+        pikes::core::control::parse_json(&response, 32 * 1024)
+            .unwrap_or_else(|e| panic!("invalid control response JSON: {e}: {response:?}"))
+    }
+
+    pub fn control_cmd(
+        &self,
+        command: &pikes::core::control::ControlCommand,
+    ) -> pikes::core::control::JsonValue {
+        self.control_json(&command.render_request_json())
     }
 
     pub fn arm_fault(&self, name: &str) {

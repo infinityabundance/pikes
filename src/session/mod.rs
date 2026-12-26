@@ -2,6 +2,7 @@
 //! scene snapshots, worker epochs and recovery. Never renders frames.
 
 mod control;
+mod control_plane;
 #[cfg(feature = "lab-hooks")]
 mod hooks;
 mod in_process;
@@ -533,6 +534,40 @@ struct PendingTarget {
     commit: Option<PendingLayerCommit>,
 }
 
+/// Lifecycle state of one bounded control-plane transaction record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlTransactionStatus {
+    Committed,
+    RolledBack,
+}
+
+/// Bounded reversible/rollback transaction history record. `before_wm` and
+/// `after_wm` are pure WM snapshots (orders/focus/current workspace/window
+/// membership); they carry no protocol handles, pixel data or client text.
+#[derive(Clone)]
+struct ControlTransactionRecord {
+    id: u64,
+    action: crate::core::control::ControlActionCode,
+    status: ControlTransactionStatus,
+    reversible: bool,
+    before_wm: Wm,
+    after_wm: Wm,
+    moved_window: Option<SurfaceKey>,
+    source_workspace: usize,
+    target_workspace: usize,
+    presented_verified: bool,
+    presentation_skipped: bool,
+    rolled_back_by: Option<u64>,
+}
+
+/// Committed control transaction awaiting exact authority/worker scene-ack
+/// evidence (`scene_acked_generation == scene_generation`).
+struct PendingControlPresentation {
+    txn: u64,
+    action: crate::core::control::ControlActionCode,
+    scene_generation: u64,
+}
+
 pub struct PikesClientData {
     pub connection: ConnectionId,
     pub compositor_state: CompositorClientState,
@@ -1011,6 +1046,15 @@ pub struct SessionState {
     input_source_disconnects: u64,
     journal: Journal,
     state_generation: u64,
+    control_transactions: VecDeque<ControlTransactionRecord>,
+    control_pending_present: Vec<PendingControlPresentation>,
+    control_next_txn_id: u64,
+    control_history_dropped: u64,
+    control_applied: u64,
+    control_rejected: u64,
+    control_rolled_back: u64,
+    control_rollback_rejected: u64,
+    control_presented: u64,
     /// Stable opaque per-session diagnostic identity (never an auth token).
     authority_session_id: String,
     quitting: bool,
@@ -1640,6 +1684,7 @@ impl SessionState {
         let old_epoch = self.core.epoch;
         let old_stale = self.core.stale_rejected;
         let old_duplicates = self.core.duplicates_ignored;
+        let old_scene_acked = self.core.scene_acked_generation;
         let completion = match &event {
             Event::WorkerPresented { epoch, seq } => Some((*seq, epoch.0)),
             Event::WorkerReady { epoch } => Some((0, epoch.0)),
@@ -1714,6 +1759,7 @@ impl SessionState {
             });
         }
         self.apply_effects(effects, depth);
+        self.control_note_scene_acks(old_scene_acked);
         if self.pending_target.is_some() && !self.wm_retry_active {
             let _ = self.wm_retry_pending();
         }
@@ -6062,6 +6108,15 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         input_source_disconnects: 0,
         journal: Journal::new(),
         state_generation: 0,
+        control_transactions: VecDeque::new(),
+        control_pending_present: Vec::new(),
+        control_next_txn_id: 1,
+        control_history_dropped: 0,
+        control_applied: 0,
+        control_rejected: 0,
+        control_rolled_back: 0,
+        control_rollback_rejected: 0,
+        control_presented: 0,
         authority_session_id: new_authority_session_id(&config.runtime_dir),
         quitting: false,
         rejected_commits: 0,
@@ -6521,6 +6576,15 @@ mod tests {
             input_source_disconnects: 0,
             journal: Journal::new(),
             state_generation: 0,
+            control_transactions: VecDeque::new(),
+            control_pending_present: Vec::new(),
+            control_next_txn_id: 1,
+            control_history_dropped: 0,
+            control_applied: 0,
+            control_rejected: 0,
+            control_rolled_back: 0,
+            control_rollback_rejected: 0,
+            control_presented: 0,
             authority_session_id: new_authority_session_id(&runtime_dir),
             quitting: false,
             rejected_commits: 0,

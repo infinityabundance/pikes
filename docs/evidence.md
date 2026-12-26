@@ -5338,3 +5338,147 @@ storage are now implemented).
   visual effects, and typed Propose/Validate/Apply/rollback with optional
   model diagnostics (`docs/control-plane.md`). Bench, full 100k, and
   `faults-extended` long campaign remain separate gates.
+
+## Record: canonical six-operation native control protocol + reversible layout transaction vertical slice (D63, working tree on `f421343`)
+
+- **Scope and code state:** HEAD `f421343` plus working-tree source/test/lab/
+  docs changes (no history rewrite, no push, no new Cargo crate/dependency,
+  `Cargo.lock` unchanged, no Python anywhere). New pure module
+  `src/core/control.rs` (`#![deny(unsafe_code)]`) is the single canonical
+  definition for `pikes-control` v1: the six operations
+  (`capabilities`/`inspect`/`events`/`validate`/`apply`/`rollback`), closed
+  action enum (`layout.move_focused_window`, target workspace `1..=3`),
+  explicit unsupported actions/capabilities, closed error codes, permissions/
+  constraints/limits/generation semantics, every response `SchemaDef`, bounded
+  JSON parser (`MAX_CONTROL_REQUEST_BYTES=400`), validating `SchemaBuilder`
+  (fixed order/kind/required coverage, fail-closed), capabilities renderer and
+  pure WM action simulation (`simulate_action`/`wm_layout_equal`). New
+  production `src/session/control_plane.rs` handles `control <json>` over the
+  existing nonblocking budgeted same-uid private `ctl.sock` (response caps:
+  32 KiB global, capabilities 16 KiB, inspect/events 32 KiB, mutation 16 KiB;
+  events 64 records/read; history 16; scene layers 32; windows 16). New
+  `src/control_cli.rs` + `src/main.rs` subcommands and `src/ctl.rs`
+  `control_request`; `src/core/journal.rs` adds bounded scalar kinds
+  `control_transaction`, `control_rollback`, `control_transaction_presented`
+  and reverse label helpers for event detail; `src/core/input.rs` adds
+  side-effect-free `wm_sync_would_change` so validate predicts exact
+  state-generation bumps from input routing; `src/session/mod.rs` adds bounded
+  transaction/pending-presentation state, presentation-ack reconciliation in
+  `dispatch_event`, and control counters; `src/session/control.rs` dispatches
+  the protocol unconditionally in production (no lab-hooks); `src/session/
+  status.rs` exposes recovery-kind predicate to inspect. No worker/renderer/
+  composition/IPC protocol or recovery state machine changed; no new daemon/
+  framework/proposal engine/model/LLM/inference/network/arbitrary commands.
+- **Protocol/CLI surface:** `pikes capabilities [--runtime-dir DIR] [--json]`;
+  `pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|
+  surface KEY> [--explain] [--json]`; `pikes events [--since N] [--json]`;
+  `pikes validate/apply (layout.move_focused_window --to-workspace N |
+  ACTION_JSON | --action-json JSON) [--expected-generation G]`; `pikes
+  rollback TXN --expected-generation G`. `--json` emits the exact canonical
+  authority response (compared byte-equal with raw `ctl` responses in tests);
+  human rendering is summary-only. All responses are stamped with
+  `authority_session_id`/`authority_state_generation` where applicable; inspect
+  is one atomic dispatch snapshot; `surface --explain` distinguishes typed
+  verified facts (`*_verified`, `decision_codes`, `hidden_reason`) from
+  explicit `unavailable` evidence; untrusted app_id/title metadata is bounded,
+  control-stripped, JSON-escaped and never journaled.
+- **Transaction/rollback model proved:** apply requires `--wm`, unlocked
+  session, no pending WM target, exact `expected_generation`, valid focused
+  window/target and current admission; stale/locked/no-wm/busy/deferred/
+  malformed/unsupported requests reject with no state generation change or
+  partial scene/keyboard/configure mutation (rejected attempts recorded in
+  events). Accepted apply uses the existing D42 `apply_scene_target` atomic WM
+  transaction path and returns txn id + committed generation + scene
+  generation; response `presented_verified` is false until a separate worker
+  scene-ack event (`control_transaction_presented`) matches the exact committed
+  `scene_generation`, and the test waits for that event. Rollback stores pure
+  before/after WM snapshots for ≤16 transactions, validates txn existence/
+  reversibility/not-already-rolled-back/window-alive/structural after-state
+  equality (supersession) plus lock/generation preconditions, applies the
+  inverse through the same atomic transition and marks the original rolled
+  back; rollback records are irreversible; rejections are explicit and
+  recorded. Tests/court verify byte-exact restored output pixels/order/focus/
+  visibility both normally and after worker SIGKILL/recovery, plus repeat
+  rollback (`already_rolled_back`), rollback-of-rollback
+  (`irreversible_transaction`), superseding second transaction
+  (`transaction_superseded`), destroyed moved window (`window_gone`), missing
+  txn (`transaction_not_found`), stale expected generation
+  (`stale_generation`), locked (`locked`), no `--wm` (`wm_disabled`) and
+  unsupported action (`unsupported_action` + `supported_actions`).
+- **Tests added:** `src/core/control.rs` 5 unit tests (capabilities closure/
+  bounds, closed request/action parsing + duplicate/unknown/version/target/
+  oversize rejection, envelope corrupt/hostile rejection, pure deterministic
+  simulation, schema-builder fail-closed); `tests/control_plane.rs` 2 default
+  integration tests (full inspect/validate/apply/events/rollback lifecycle,
+  CLI/API parity, stalled-reader input/presentation fairness, worker recovery,
+  byte-exact pixels, supersession/window-gone/irreversible/repeat errors,
+  hostile/malformed/oversized/unknown-field requests, locked/no-wm policy
+  rejections, events dropped/missed/resync bounds); `tests/control_plane_court.rs`
+  2 ignored court tests (real unmodified `foot` reversible slice + stalled
+  partial control readers with input delivery/proof, worker kill/recovery,
+  byte-exact foot rollback pixels, hostile bounds; deterministic SHM fixture
+  recovery/supersession/inspect/oversize-line matrix); `tests/authority_boundary.rs`
+  asserts canonical control protocol/CLI remain unconditional production
+  dispatch and hook literals stay absent. New lab command `./lab/run
+  control-plane-court` (features `lock-fixture,lab-hooks`, timeout 420 s).
+- **One implementation correction during validation:** initial validate
+  predicted `current_generation + 1`, but accepted WM focus-transfer
+  transactions also bump the authority state generation once when input
+  routing changes focus; added side-effect-free `InputState::wm_sync_would_change`
+  and included its predicted bump in validate (`predicted_generation` now equals
+  the subsequent apply `committed_generation`; tests assert CLI/API parity,
+  validate purity and exact prediction).
+- **Executed commands and fresh artifacts (all inside bounded offline Docker
+  lab; heavy jobs serialized; quotes only from fresh `lab/artifacts/`):**
+
+| Command | Result | Artifact(s) / notes |
+|---|---|---|
+| `./lab/run doctor` | **PASS** | `doctor-1798305904` (4 GiB ceiling, 0 swap, 2 CPUs, 256 PIDs, unprivileged/offline; pinned image/Omarchy/Rust/tools verified) |
+| `./lab/run fmt-fix` / `./lab/run fmt` | **PASS** | `fmt-fix-1798306108`, `fmt-1798306109` (final) |
+| `./lab/run clippy` | **PASS** | `clippy-1798306110` (default features, `-D warnings`) |
+| `./lab/run shell -- cargo clippy --locked --offline --features lock-fixture,lab-hooks,accelerated-gl --all-targets -- -D warnings` | **PASS** | `shell-1798306012` |
+| `./lab/run test` | **PASS** | **249 passed + 21 ignored** (`test-1798305851`; lib **110** incl. 5 control unit tests; `tests/control_plane.rs` **2**; all other suites unchanged) |
+| `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena** (`faults-1798305907`; copy fd 14/14 rss delta 72 KiB; arena fd 14/14 rss delta 8 KiB; all kill-to-verified max 27 ms) |
+| `./lab/run app-court` | **PASS** | 2/2 (`app-court-1798305913`) |
+| `./lab/run wm-court` | **PASS** | 2/2 (`wm-court-1798305913`) |
+| `./lab/run layer-court` | **PASS** | 2/2 (`layer-court-1798305916`) |
+| `./lab/run lock-court` | **PASS** | 4/4 (`lock-court-1798305919`) |
+| `./lab/run fallback-court` | **PASS** | 7/7 (`fallback-court-1798305926`) |
+| `./lab/run omarchy-court` | **PASS** | 1/1 (`omarchy-court-1798305948`; Pikes-authored Quickshell slice only) |
+| `./lab/run session-fallback-court` | **PASS** | 7/7 contract court (`session-fallback-court-1798305952`; real Hyprland NOT RUN) |
+| `./lab/run control-plane-court` | **PASS** | **2/2** (`control-plane-court-1798305964`; real foot reversible slice + deterministic fixtures, worker recovery, byte-exact rollback, stalled readers, hostile/bounded requests) |
+| `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded integrated smoke **1000/1000** (`faults-extended-1798305967`), `status=PASS`, wall 12,281 ms, container 17 s, peak 552,308,736 B, `oom_kill=0`, `timed_out=no`, `forbidden_frames_total=0` |
+| `./lab/run footprint` | **PASS** | `footprint-1798306000`: unstripped **27,703,248 B** (26.42 MiB) / stripped **2,771,304 B** (2.64 MiB), saved 24,931,944; `ldd` only vdso/libgcc_s/libc/ld-linux; 64 normal / 70 all-edge crates; all checked hook strings ABSENT; production hook flags rejected; prod ctl hook `err unknown command`; `prod_diagnose=yes` bytes=1815; `prod_diagnose_schema=yes`; `prod_diagnose_export=yes`; ready baseline RSS **4,636 KiB** |
+| `./lab/run drm-session-court --count 2` | **PASS** | `drm-session-court-1798305987`: seed `20261225`, count 2, `result=PASS`, guest kernel `7.3.9-arch1-1`, binary sha256 `4d3636185c312108126fbf1ba0a2f62a4a3463c01867a17989805e0570ca0b00`, recoveries 2, verified_frames 5, oracle exact 640x480; synthetic guest VKMS/writeback only — **not physical GPU/R2/R3** |
+| `./lab/run bench` | **NOT RUN** | no steady-state frame/composition/renderer/input-dispatch hot-path code changed; control commands are explicit off-path reads/mutations and state-generation additions are O(1) authority increments; no performance claim |
+| full 100,000-recovery campaign | **NOT RUN** | recovery/epoch/fencing/worker IPC/protocol state machines unchanged; bounded integrated smoke 1000/1000 and all courts passed on the shared authority tree; full campaign remains a separate gate |
+| real Hyprland / actual Omarchy shell / Xwayland / PAM / GPU-physical | **NOT RUN (gates OPEN)** | unchanged; target compatibility profile and all target rows remain OPEN; drop-in compatibility is a target until achieved |
+
+- **What this proves:** on this tree the production no-hooks binary exposes a
+  canonical, bounded, typed six-operation local control protocol with
+  single-generation atomic inspect, JSON-escaped bounded untrusted metadata,
+  bounded journal-backed events with explicit dropped/resync and separate
+  applied vs exact-ack presented-verified milestones, side-effect-free
+  validate prediction, generation-checked atomic WM apply with explicit
+  stale/locked/no-wm/busy/deferred rejections, and byte-exact reversible
+  rollback (including after worker kill/recovery and with supersession/
+  window-gone/irreversible explicit errors); CLI `--json` equals authority/API
+  canonical responses; existing tests/faults/courts/bounded integrated smoke/
+  short guest court/footprint remain green.
+- **What this does not prove / honest non-claims:** only one reversible layout
+  action (`layout.move_focused_window`); no general config/presenter/policy
+  transaction system, no proposal engine, no LLM/model/inference/provider or
+  network transport, no durable journal/TSDB/system-journal integration, no
+  arbitrary command execution; no actual Omarchy shell/fixture plugins/
+  `omarchy-shell` IPC/`Quickshell.Hyprland`; no Hyprland config/Lua subset/
+  `hyprctl`/IPC/event emulation; no Xwayland; no visual effects; no real
+  Hyprland execution; no PAM/seat/logind/VT/physical input; no physical GPU/
+  DRM/KMS/scanout. **Drop-in compatibility is a target until achieved.**
+- **Open gates:** all Target compatibility profile rows
+  (`docs/compatibility-profile.md` Part B acceptance matrix), Wayland app
+  surface completeness, Xwayland, production auth/seat/logind, real Hyprland
+  fallback execution, GPU/physical validation, Hyprland config/Lua/IPC/
+  Quickshell translation, visual effects, optional Propose/model diagnostics
+  and further versioned control actions/general configuration transactions
+  (`docs/control-plane.md`). Bench, full 100k, and `faults-extended` long
+  campaign remain separate gates.

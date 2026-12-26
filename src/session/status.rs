@@ -6,7 +6,7 @@ use super::*;
 
 /// Journal kinds that represent worker/recovery lifecycle decisions. Used by
 /// the bounded `diagnose` record to report the latest recovery action/outcome.
-fn is_recovery_journal_kind(kind: crate::core::journal::JournalKind) -> bool {
+pub(super) fn is_recovery_journal_kind(kind: crate::core::journal::JournalKind) -> bool {
     use crate::core::journal::JournalKind as K;
     matches!(
         kind,

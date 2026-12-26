@@ -1,0 +1,1185 @@
+//! Default-suite tests for the canonical six-operation native control plane:
+//! capabilities/inspect/events/validate/apply/rollback over the private
+//! `ctl.sock`, generation-checked atomic reversible layout transactions,
+//! bounded/redacted JSON responses, policy rejections, hostile requests and
+//! control-plane fairness under stalled readers.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{
+    expected_solid_scene, wait_until, LockFixtureClient, SessionProc, SolidLayer, WmFixtureClient,
+};
+use pikes::core::control::JsonValue;
+use pikes::core::control::{
+    validate_response_envelope, ControlAction, ControlCommand, InspectTarget,
+};
+use rustix::process::Signal;
+
+const T: Duration = Duration::from_secs(10);
+const BOUND: Duration = Duration::from_secs(2);
+const KEY_X: u32 = 45;
+const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+const MAX_RESPONSE: usize = 32 * 1024;
+
+fn u64_field(value: &JsonValue, name: &str) -> u64 {
+    value
+        .field(name)
+        .and_then(JsonValue::as_u64)
+        .unwrap_or_else(|| panic!("missing/non-u64 field {name}: {value:?}"))
+}
+
+fn bool_field(value: &JsonValue, name: &str) -> bool {
+    value
+        .field(name)
+        .and_then(JsonValue::as_bool)
+        .unwrap_or_else(|| panic!("missing/non-bool field {name}: {value:?}"))
+}
+
+fn str_field<'a>(value: &'a JsonValue, name: &str) -> &'a str {
+    value
+        .field(name)
+        .and_then(JsonValue::as_str)
+        .unwrap_or_else(|| panic!("missing/non-string field {name}: {value:?}"))
+}
+
+fn array_field<'a>(value: &'a JsonValue, name: &str) -> &'a [JsonValue] {
+    value
+        .field(name)
+        .and_then(JsonValue::as_array)
+        .unwrap_or_else(|| panic!("missing/non-array field {name}: {value:?}"))
+}
+
+fn window_by_key<'a>(workspace: &'a JsonValue, key: &str) -> &'a JsonValue {
+    array_field(workspace, "windows")
+        .iter()
+        .find(|window| window.field("key").and_then(JsonValue::as_str) == Some(key))
+        .unwrap_or_else(|| panic!("window {key} missing from inspect workspace: {workspace:?}"))
+}
+
+fn wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
+    let status = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        what,
+    );
+    wait_until(
+        || {
+            let scene = sess.control_cmd(&ControlCommand::Inspect {
+                target: InspectTarget::Scene,
+            });
+            u64_field(&scene, "scene_acked_generation") >= u64_field(&scene, "scene_generation")
+        },
+        T,
+        "scene ack watermark",
+    )
+    .unwrap_or_else(|e| panic!("{what}: {e}"));
+    status
+}
+
+fn inspect_workspace(sess: &SessionProc) -> JsonValue {
+    sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Workspace,
+    })
+}
+
+fn events_since(sess: &SessionProc, since: u64) -> JsonValue {
+    sess.control_cmd(&ControlCommand::Events { since })
+}
+
+fn wait_event<F: FnMut(&JsonValue) -> bool>(
+    sess: &SessionProc,
+    since: u64,
+    mut predicate: F,
+    what: &str,
+) -> JsonValue {
+    let deadline = Instant::now() + T;
+    loop {
+        let response = events_since(sess, since);
+        for event in array_field(&response, "events") {
+            if predicate(event) {
+                return event.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for event {what}; last={response:?}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn cli_json(args: &[&str], runtime_dir: &std::path::Path) -> (bool, String, JsonValue) {
+    let runtime = runtime_dir.to_str().expect("runtime dir utf8");
+    let mut full = args.to_vec();
+    full.push("--runtime-dir");
+    full.push(runtime);
+    full.push("--json");
+    let (ok, stdout, stderr) = common::run_pikes_cli(&full);
+    assert!(
+        stdout.starts_with('{'),
+        "CLI did not emit canonical JSON: args={args:?} stdout={stdout:?} stderr={stderr:?}"
+    );
+    let value = pikes::core::control::parse_json(&stdout, MAX_RESPONSE)
+        .unwrap_or_else(|e| panic!("invalid CLI JSON: {e}: {stdout:?}"));
+    validate_response_envelope(&stdout).expect("canonical CLI envelope");
+    (ok, stdout, value)
+}
+
+fn expected_ab() -> Vec<u8> {
+    expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+    ])
+}
+
+fn expected_single_a() -> Vec<u8> {
+    expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_A,
+    }])
+}
+
+fn assert_delta_matches_workspace(delta: &JsonValue, workspace: &JsonValue) {
+    let predicted_ws = array_field(delta, "workspaces");
+    for entry in predicted_ws {
+        let id = u64_field(entry, "id");
+        let order_after: Vec<&str> = array_field(entry, "order_after")
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        for (index, key) in order_after.iter().enumerate() {
+            let actual = window_by_key(workspace, key);
+            assert_eq!(u64_field(actual, "workspace"), id);
+            let layout_after = array_field(entry, "layout_after");
+            let predicted = layout_after
+                .get(index)
+                .unwrap_or_else(|| panic!("missing predicted layout index {index} for {key}"));
+            assert_eq!(str_field(predicted, "key"), *key);
+            assert_eq!(
+                u64_field(actual, "x") as i64,
+                predicted.field("x").and_then(JsonValue::as_i64).unwrap()
+            );
+            assert_eq!(
+                u64_field(actual, "y") as i64,
+                predicted.field("y").and_then(JsonValue::as_i64).unwrap()
+            );
+            assert_eq!(u64_field(actual, "width"), u64_field(predicted, "width"));
+            assert_eq!(u64_field(actual, "height"), u64_field(predicted, "height"));
+            assert_eq!(
+                bool_field(actual, "focused"),
+                bool_field(predicted, "focused")
+            );
+            assert_eq!(
+                bool_field(actual, "visible"),
+                bool_field(predicted, "visible")
+            );
+            assert_eq!(
+                u64_field(actual, "configured_width"),
+                u64_field(predicted, "configured_width")
+            );
+            assert_eq!(
+                u64_field(actual, "configured_height"),
+                u64_field(predicted, "configured_height")
+            );
+            assert_eq!(
+                bool_field(actual, "configured_active"),
+                bool_field(predicted, "configured_active")
+            );
+        }
+    }
+}
+
+#[test]
+fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "initial quiet");
+
+    // --- Capabilities: canonical self-description shared by CLI and API ---
+    let caps = sess.control_cmd(&ControlCommand::Capabilities);
+    let caps_response = sess.control(&ControlCommand::Capabilities.render_request_json());
+    assert!(caps_response.len() <= 16 * 1024);
+    assert_eq!(str_field(&caps, "protocol"), "pikes-control");
+    assert_eq!(u64_field(&caps, "protocol_version"), 1);
+    let ops: Vec<&str> = array_field(&caps, "operations")
+        .iter()
+        .filter_map(|op| op.field("name").and_then(JsonValue::as_str))
+        .collect();
+    assert_eq!(
+        ops,
+        vec![
+            "capabilities",
+            "inspect",
+            "events",
+            "validate",
+            "apply",
+            "rollback"
+        ]
+    );
+    let actions = array_field(&caps, "actions");
+    assert_eq!(actions.len(), 1);
+    assert_eq!(str_field(&actions[0], "name"), "layout.move_focused_window");
+    assert!(bool_field(&actions[0], "reversible"));
+    assert!(array_field(&caps, "unsupported_actions")
+        .iter()
+        .any(|item| item.as_str() == Some("config.set")));
+    let limits = caps.field("limits").expect("limits");
+    assert_eq!(u64_field(limits, "max_response_bytes"), 32 * 1024);
+    assert_eq!(u64_field(limits, "max_event_records"), 64);
+    assert_eq!(u64_field(limits, "max_transaction_history"), 16);
+    let schemas = array_field(&caps, "schemas");
+    assert!(schemas.iter().any(
+        |schema| schema.field("name").and_then(JsonValue::as_str) == Some("inspect_workspace")
+    ));
+    assert!(schemas
+        .iter()
+        .any(|schema| schema.field("name").and_then(JsonValue::as_str) == Some("apply")));
+
+    let (cli_ok, cli_raw, cli_caps) = cli_json(&["capabilities"], &sess.runtime_dir);
+    assert!(cli_ok);
+    assert_eq!(cli_caps, caps);
+    assert_eq!(cli_raw.trim_end(), caps_response.trim_end());
+    let (local_ok, local_out, _) = common::run_pikes_cli(&["capabilities", "--json"]);
+    assert!(local_ok);
+    assert_eq!(local_out.trim_end(), caps_response.trim_end());
+    let (human_ok, human_out, _) = common::run_pikes_cli(&[
+        "capabilities",
+        "--runtime-dir",
+        sess.runtime_dir.to_str().unwrap(),
+    ]);
+    assert!(human_ok);
+    assert!(human_out.contains("operation name=capabilities"));
+    assert!(human_out.contains("action name=layout.move_focused_window"));
+
+    // --- Two deterministic tiled windows with untrusted metadata ---
+    let hostile_title = "alpha-\"q\"\\slash\u{1b}[31m;touch /tmp/nope";
+    let expected_title = "alpha-\"q\"\\slash[31m;touch /tmp/nope";
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.set_title(hostile_title);
+    a.set_app_id("pikes.alpha");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.set_title("beta-title");
+    b.set_app_id("pikes.beta");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let expected_ab = expected_ab();
+    sess.wait_output_raw(1, &expected_ab, T, "initial tiled A+B");
+    wait_quiet(&sess, "two-window quiet");
+
+    // --- Stalled hostile control readers do not block input/presentation ---
+    let ctl_path = sess.runtime_dir.join("ctl.sock");
+    let mut stalled = Vec::new();
+    for _ in 0..10 {
+        let mut stream = UnixStream::connect(&ctl_path).expect("connect stalled control reader");
+        stream
+            .write_all(b"control {\"op\":\"inspect\",\"target\":\"workspace\"}\n")
+            .expect("write stalled request");
+        stream.flush().expect("flush stalled request");
+        stalled.push(stream);
+    }
+    let start = Instant::now();
+    a.commit_solid(COL_A, 320, 240, T)
+        .expect("commit under stalled readers");
+    assert!(
+        start.elapsed() < BOUND,
+        "presentation stalled by control readers: {:?}",
+        start.elapsed()
+    );
+    let keys_before = b.key_count();
+    let start = Instant::now();
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let response = sess.ctl(&format!("synthetic-key {KEY_X} pressed"));
+        if response.starts_with("ok") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "synthetic key failed under stalled readers: {response:?}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    b.pump(Duration::from_millis(50)).expect("b pump");
+    wait_until(
+        || {
+            let _ = b.pump(Duration::from_millis(2));
+            b.key_count() > keys_before
+        },
+        BOUND,
+        "key delivery under stalled control readers",
+    )
+    .expect("input stalled by control readers");
+    assert!(start.elapsed() < BOUND);
+    for _ in 0..100 {
+        let response = sess.ctl(&format!("synthetic-key {KEY_X} released"));
+        if response.starts_with("ok") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    drop(stalled);
+    wait_quiet(&sess, "quiet after stalled readers");
+
+    let workspace0 = inspect_workspace(&sess);
+    assert_eq!(u64_field(&workspace0, "workspace"), 1);
+    assert_eq!(u64_field(&workspace0, "workspace_count"), 3);
+    assert_eq!(
+        str_field(&workspace0, "metadata_policy"),
+        "untrusted_desktop_metadata"
+    );
+    let windows0 = array_field(&workspace0, "windows");
+    assert_eq!(windows0.len(), 2);
+    let key_a = str_field(&windows0[0], "key").to_string();
+    let key_b = str_field(&windows0[1], "key").to_string();
+    assert_eq!(str_field(&windows0[0], "app_id"), "pikes.alpha");
+    assert_eq!(str_field(&windows0[0], "title"), expected_title);
+    assert_eq!(str_field(&windows0[1], "app_id"), "pikes.beta");
+    assert_eq!(str_field(&windows0[1], "title"), "beta-title");
+    assert_eq!(str_field(&workspace0, "focus"), key_b);
+    assert!(bool_field(&windows0[0], "visible"));
+    assert!(bool_field(&windows0[1], "visible"));
+    assert!(bool_field(&windows0[1], "focused"));
+    assert_eq!(u64_field(&windows0[0], "x"), 0);
+    assert_eq!(u64_field(&windows0[0], "width"), 160);
+    assert_eq!(u64_field(&windows0[1], "x"), 160);
+    assert_eq!(u64_field(&windows0[1], "width"), 160);
+    let raw_workspace = sess.control(
+        &ControlCommand::Inspect {
+            target: InspectTarget::Workspace,
+        }
+        .render_request_json(),
+    );
+    assert!(
+        raw_workspace.contains("\\\"q\\\"") && raw_workspace.contains("\\\\slash"),
+        "untrusted metadata must be JSON escaped: {raw_workspace}"
+    );
+    assert!(!raw_workspace.contains('\u{1b}'));
+
+    // --- Inspect all targets: consistent session id + single generation ---
+    let g0 = u64_field(&workspace0, "authority_state_generation");
+    let session_id = str_field(&workspace0, "authority_session_id").to_string();
+    assert_eq!(session_id, sess.status()["authority_session_id"]);
+    let scene0 = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    let renderer0 = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Renderer,
+    });
+    let resources0 = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Resources,
+    });
+    let policies0 = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Policies,
+    });
+    let recovery0 = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Recovery,
+    });
+    let metrics0 = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    for response in [
+        &scene0,
+        &renderer0,
+        &resources0,
+        &policies0,
+        &recovery0,
+        &metrics0,
+    ] {
+        assert!(bool_field(response, "ok"));
+        assert_eq!(str_field(response, "authority_session_id"), session_id);
+        assert_eq!(u64_field(response, "authority_state_generation"), g0);
+    }
+    assert_eq!(u64_field(&scene0, "visible_count"), 2);
+    assert_eq!(u64_field(&scene0, "hidden_retained"), 0);
+    let scene_layers = array_field(&scene0, "layers");
+    assert_eq!(scene_layers.len(), 2);
+    assert_eq!(str_field(&scene_layers[0], "surface"), key_a);
+    assert_eq!(str_field(&scene_layers[1], "surface"), key_b);
+    assert_eq!(str_field(&scene_layers[0], "kind"), "toplevel");
+    assert_eq!(u64_field(&scene_layers[0], "stack_index"), 0);
+    assert_eq!(u64_field(&scene_layers[1], "stack_index"), 1);
+    assert_eq!(u64_field(&scene_layers[0], "tile_width"), 160);
+    assert_eq!(str_field(&renderer0, "presentation_mode"), "worker");
+    assert_eq!(str_field(&renderer0, "worker_phase"), "running");
+    assert_eq!(str_field(&renderer0, "worker_presenter"), "software");
+    assert!(bool_field(&renderer0, "wm_enabled"));
+    assert!(u64_field(&resources0, "snapshots") >= u64_field(&resources0, "active_connections"));
+    assert!(bool_field(&policies0, "wm_enabled"));
+    assert!(!bool_field(&policies0, "locked"));
+    assert_eq!(str_field(&policies0, "lock_phase"), "unlocked");
+    assert_eq!(u64_field(&policies0, "workspace_count"), 3);
+    assert_eq!(u64_field(&policies0, "fallback_threshold"), 3);
+    assert_eq!(str_field(&recovery0, "fault_last_class"), "none");
+    assert_eq!(u64_field(&recovery0, "worker_epoch"), 1);
+    assert_eq!(u64_field(&metrics0, "control_applied"), 0);
+    assert_eq!(u64_field(&metrics0, "control_history_stored"), 0);
+
+    // Surface inspect with --explain: typed facts vs explicitly unavailable.
+    let surface_b_cli = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Surface {
+            surface: pikes::core::control::parse_surface_ref(&key_b).expect("surface key"),
+            explain: true,
+        },
+    });
+    assert_eq!(str_field(&surface_b_cli, "surface"), key_b);
+    assert!(bool_field(&surface_b_cli, "tracked"));
+    assert_eq!(u64_field(&surface_b_cli, "workspace"), 1);
+    assert!(bool_field(&surface_b_cli, "focused"));
+    assert!(bool_field(&surface_b_cli, "visible"));
+    assert!(bool_field(&surface_b_cli, "scene_present"));
+    let explain = surface_b_cli.field("explain").expect("explain object");
+    assert_eq!(str_field(explain, "hidden_reason"), "visible");
+    assert!(bool_field(explain, "tile_rect_verified"));
+    assert!(bool_field(explain, "focus_verified"));
+    assert_eq!(str_field(explain, "focus_reason"), "wm_focus");
+    assert!(bool_field(explain, "configure_verified"));
+    assert!(bool_field(explain, "configure_matches_tile"));
+    assert!(bool_field(explain, "buffer_verified"));
+    assert_eq!(str_field(explain, "buffer_transport"), "copy");
+    assert!(bool_field(explain, "stacking_verified"));
+    assert_eq!(u64_field(explain, "stack_index"), 1);
+    assert!(bool_field(explain, "present_verified"));
+    let codes: Vec<&str> = array_field(explain, "decision_codes")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    for expected in [
+        "visible",
+        "tile_rect",
+        "stacking_order",
+        "configure_state",
+        "buffer_transport",
+        "present_verified",
+        "focus_reason",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "missing decision code {expected}: {codes:?}"
+        );
+    }
+    let unavailable: Vec<&str> = array_field(explain, "unavailable")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(unavailable.contains(&"client_pixel_content"));
+    assert!(unavailable.contains(&"layer_opacity_occlusion"));
+    let (human_ok, human_surface, _) = common::run_pikes_cli(&[
+        "inspect",
+        "surface",
+        &key_b,
+        "--explain",
+        "--runtime-dir",
+        sess.runtime_dir.to_str().unwrap(),
+    ]);
+    assert!(human_ok);
+    assert!(human_surface.contains("explain hidden_reason=visible"));
+    assert!(human_surface.contains("unavailable=client_pixel_content"));
+
+    // --- Validate: pure dry-run, exact prediction, no state change ---
+    let validate_cmd = ControlCommand::Validate {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: Some(g0),
+    };
+    let validate = sess.control_cmd(&validate_cmd);
+    assert!(bool_field(&validate, "valid"));
+    assert!(bool_field(&validate, "would_apply"));
+    assert_eq!(u64_field(&validate, "current_generation"), g0);
+    assert_eq!(u64_field(&validate, "expected_generation"), g0);
+    let predicted_generation = u64_field(&validate, "predicted_generation");
+    assert!(predicted_generation > g0 && predicted_generation <= g0 + 2);
+    assert!(array_field(&validate, "validation_errors").is_empty());
+    let delta = validate.field("delta").expect("predicted delta");
+    assert_eq!(str_field(delta, "moved_window"), key_b);
+    assert_eq!(u64_field(delta, "from_workspace"), 1);
+    assert_eq!(u64_field(delta, "to_workspace"), 2);
+    assert_eq!(str_field(delta, "focus_before"), key_b);
+    assert_eq!(str_field(delta, "focus_after"), key_a);
+    assert_eq!(
+        u64_field(&validate, "predicted_scene_generation"),
+        u64_field(&scene0, "scene_generation") + 1
+    );
+    let (cli_validate_ok, _, cli_validate) = cli_json(
+        &[
+            "validate",
+            "layout.move_focused_window",
+            "--to-workspace",
+            "2",
+            "--expected-generation",
+            &g0.to_string(),
+        ],
+        &sess.runtime_dir,
+    );
+    assert!(cli_validate_ok);
+    assert_eq!(cli_validate, validate);
+    let action_json = "{\"action\":\"layout.move_focused_window\",\"target_workspace\":2}";
+    let (cli_validate_json_ok, _, cli_validate_json) = cli_json(
+        &[
+            "validate",
+            action_json,
+            "--expected-generation",
+            &g0.to_string(),
+        ],
+        &sess.runtime_dir,
+    );
+    assert!(cli_validate_json_ok);
+    assert_eq!(cli_validate_json, validate);
+    // The dry-run changed nothing.
+    assert_eq!(inspect_workspace(&sess), workspace0);
+    let validate_stale = sess.control_cmd(&ControlCommand::Validate {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: Some(g0 - 1),
+    });
+    assert!(!bool_field(&validate_stale, "valid"));
+    assert!(!bool_field(&validate_stale, "would_apply"));
+    let stale_errors: Vec<&str> = array_field(&validate_stale, "validation_errors")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(stale_errors.contains(&"stale_generation"));
+    assert!(validate_stale.field("predicted_generation").is_none());
+    assert!(validate_stale.field("delta").is_none());
+    assert_eq!(inspect_workspace(&sess), workspace0);
+
+    // --- Events baseline before mutation ---
+    let events_before = events_since(&sess, 0);
+    let seq_before = u64_field(&events_before, "newest_sequence");
+
+    // --- Apply with stale expected generation is rejected with no change ---
+    let stale_apply = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: g0 - 1,
+    });
+    assert!(!bool_field(&stale_apply, "ok"));
+    assert_eq!(str_field(&stale_apply, "error"), "stale_generation");
+    assert_eq!(u64_field(&stale_apply, "expected_generation"), g0 - 1);
+    assert_eq!(u64_field(&stale_apply, "current_generation"), g0);
+    assert_eq!(inspect_workspace(&sess), workspace0);
+    let (stale_cli_ok, _, stale_cli) = cli_json(
+        &[
+            "apply",
+            "layout.move_focused_window",
+            "--to-workspace",
+            "2",
+            "--expected-generation",
+            &(g0 - 1).to_string(),
+        ],
+        &sess.runtime_dir,
+    );
+    assert!(!stale_cli_ok);
+    assert_eq!(str_field(&stale_cli, "error"), "stale_generation");
+    assert_eq!(stale_cli, stale_apply);
+
+    // --- Apply with current generation commits atomically ---
+    let apply = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: g0,
+    });
+    assert!(bool_field(&apply, "ok"));
+    let txn1 = u64_field(&apply, "txn");
+    assert_eq!(txn1, 1);
+    assert_eq!(str_field(&apply, "status"), "committed");
+    let committed_generation = u64_field(&apply, "committed_generation");
+    assert_eq!(committed_generation, predicted_generation);
+    let scene_generation = u64_field(&apply, "scene_generation");
+    assert_eq!(
+        scene_generation,
+        u64_field(&validate, "predicted_scene_generation")
+    );
+    assert!(!bool_field(&apply, "presented_verified"));
+    assert!(bool_field(&apply, "reversible"));
+    assert_eq!(u64_field(&apply, "history_stored"), 1);
+    // Cover the CLI append path too (a later rollback is invoked via CLI).
+    let workspace_moved = inspect_workspace(&sess);
+    assert!(u64_field(&workspace_moved, "authority_state_generation") >= committed_generation);
+    assert_delta_matches_workspace(delta, &workspace_moved);
+    assert_eq!(str_field(&workspace_moved, "focus"), key_a);
+    let moved_b = window_by_key(&workspace_moved, &key_b);
+    assert_eq!(u64_field(moved_b, "workspace"), 2);
+    assert!(!bool_field(moved_b, "visible"));
+    // Workspace-remembered focus on the hidden workspace is retained.
+    assert!(bool_field(moved_b, "focused"));
+    let moved_a = window_by_key(&workspace_moved, &key_a);
+    assert_eq!(u64_field(moved_a, "workspace"), 1);
+    assert!(bool_field(moved_a, "visible"));
+    assert!(bool_field(moved_a, "focused"));
+    assert_eq!(u64_field(moved_a, "width"), 320);
+    // Source workspace layout/order/focus and target workspace order/focus.
+    let workspaces = array_field(&workspace_moved, "workspaces");
+    let ws1 = workspaces
+        .iter()
+        .find(|ws| u64_field(ws, "id") == 1)
+        .expect("ws1");
+    let ws2 = workspaces
+        .iter()
+        .find(|ws| u64_field(ws, "id") == 2)
+        .expect("ws2");
+    assert_eq!(
+        array_field(ws1, "order")
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect::<Vec<_>>(),
+        vec![key_a.as_str()]
+    );
+    assert_eq!(
+        array_field(ws2, "order")
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect::<Vec<_>>(),
+        vec![key_b.as_str()]
+    );
+    assert_eq!(str_field(ws1, "focus"), key_a);
+    assert_eq!(str_field(ws2, "focus"), key_b);
+    // Output shows only A full-tile; hidden B is retained but not presented.
+    sess.wait_output_raw(1, &expected_single_a(), T, "moved window output");
+    let scene_moved = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    assert_eq!(u64_field(&scene_moved, "visible_count"), 1);
+    assert_eq!(u64_field(&scene_moved, "hidden_retained"), 1);
+    let surface_hidden = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Surface {
+            surface: pikes::core::control::parse_surface_ref(&key_b).expect("surface b"),
+            explain: true,
+        },
+    });
+    assert!(!bool_field(&surface_hidden, "visible"));
+    let hidden_explain = surface_hidden.field("explain").expect("hidden explain");
+    assert_eq!(
+        str_field(hidden_explain, "hidden_reason"),
+        "hidden_workspace"
+    );
+    assert!(!bool_field(hidden_explain, "present_verified"));
+    assert!(array_field(hidden_explain, "decision_codes")
+        .iter()
+        .any(|code| code.as_str() == Some("hidden_workspace")));
+
+    // Events: applied milestone, then separate presented-verified milestone.
+    let applied_event = wait_event(
+        &sess,
+        seq_before,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction")
+                && event.field("outcome").and_then(JsonValue::as_str) == Some("applied")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn1)
+        },
+        "control transaction applied",
+    );
+    assert_eq!(
+        str_field(&applied_event, "action"),
+        "layout.move_focused_window"
+    );
+    let presented_event = wait_event(
+        &sess,
+        seq_before,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn1)
+                && event.field("scene_generation").and_then(JsonValue::as_u64)
+                    == Some(scene_generation)
+        },
+        "control transaction presented verified",
+    );
+    assert_eq!(
+        str_field(&presented_event, "action"),
+        "layout.move_focused_window"
+    );
+    let rejected_event = wait_event(
+        &sess,
+        seq_before,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction")
+                && event.field("outcome").and_then(JsonValue::as_str) == Some("rejected")
+        },
+        "rejected apply event",
+    );
+    assert_eq!(u64_field(&rejected_event, "txn"), 0);
+    // CLI events JSON equals raw ctl canonical response.
+    let (events_cli_ok, events_cli_raw, events_cli) = cli_json(
+        &["events", "--since", &seq_before.to_string()],
+        &sess.runtime_dir,
+    );
+    assert!(events_cli_ok);
+    let events_raw =
+        sess.control(&ControlCommand::Events { since: seq_before }.render_request_json());
+    assert_eq!(events_cli_raw.trim_end(), events_raw.trim_end());
+    assert!(u64_field(&events_cli, "returned") >= 2);
+    assert!(!bool_field(&events_cli, "resync_required"));
+
+    // --- Worker kill/recovery after the transaction preserves state/pixels ---
+    let epoch_before = sess.epoch();
+    let output_before_kill = sess.read_output().expect("pre-kill output").1;
+    assert_eq!(output_before_kill, expected_single_a());
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker recovery after transaction",
+    );
+    let recovered_epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    sess.wait_output_raw(
+        recovered_epoch,
+        &expected_single_a(),
+        T,
+        "restored moved-scene output",
+    );
+    let workspace_recovered = inspect_workspace(&sess);
+    assert_eq!(str_field(&workspace_recovered, "focus"), key_a);
+    assert_eq!(
+        u64_field(window_by_key(&workspace_recovered, &key_b), "workspace"),
+        2
+    );
+    assert!(!bool_field(
+        window_by_key(&workspace_recovered, &key_b),
+        "visible"
+    ));
+    let g_recovered = u64_field(&workspace_recovered, "authority_state_generation");
+
+    // --- Rollback: generation-checked reversible inverse, byte-exact pixels ---
+    let stale_rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn1,
+        expected_generation: g_recovered - 1,
+    });
+    assert!(!bool_field(&stale_rollback, "ok"));
+    assert_eq!(str_field(&stale_rollback, "error"), "stale_generation");
+    assert_eq!(inspect_workspace(&sess), workspace_recovered);
+
+    let (rollback_cli_ok, _rollback_cli_raw, rollback) = cli_json(
+        &[
+            "rollback",
+            &txn1.to_string(),
+            "--expected-generation",
+            &g_recovered.to_string(),
+        ],
+        &sess.runtime_dir,
+    );
+    assert!(rollback_cli_ok);
+    assert!(bool_field(&rollback, "ok"));
+    let txn2 = u64_field(&rollback, "txn");
+    assert_eq!(txn2, 2);
+    assert_eq!(u64_field(&rollback, "rolled_back_txn"), txn1);
+    assert_eq!(str_field(&rollback, "status"), "rolled_back");
+    assert!(!bool_field(&rollback, "reversible"));
+    let rollback_committed = u64_field(&rollback, "committed_generation");
+    assert!(rollback_committed > g_recovered && rollback_committed <= g_recovered + 2);
+    let rollback_scene_gen = u64_field(&rollback, "scene_generation");
+    assert!(!bool_field(&rollback, "presented_verified"));
+    // Original A+B pixels and workspace order/focus are restored byte-exact.
+    let (rollback_header, rollback_pixels) =
+        sess.wait_output_raw(1, &expected_ab, T, "rollback exact A+B pixels");
+    assert_eq!(rollback_pixels, expected_ab);
+    let _ = rollback_header;
+    let workspace_restored = inspect_workspace(&sess);
+    assert_eq!(str_field(&workspace_restored, "focus"), key_b);
+    let restored_windows = array_field(&workspace_restored, "windows");
+    assert_eq!(restored_windows.len(), 2);
+    assert_eq!(str_field(&restored_windows[0], "key"), key_a);
+    assert_eq!(str_field(&restored_windows[1], "key"), key_b);
+    assert_eq!(u64_field(&restored_windows[0], "workspace"), 1);
+    assert_eq!(u64_field(&restored_windows[1], "workspace"), 1);
+    assert!(bool_field(&restored_windows[0], "visible"));
+    assert!(bool_field(&restored_windows[1], "visible"));
+    assert!(bool_field(&restored_windows[1], "focused"));
+    assert_eq!(u64_field(&restored_windows[0], "x"), 0);
+    assert_eq!(u64_field(&restored_windows[1], "x"), 160);
+    wait_event(
+        &sess,
+        seq_before,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_rollback")
+                && event.field("outcome").and_then(JsonValue::as_str) == Some("rolled_back")
+                && event.field("target_txn").and_then(JsonValue::as_u64) == Some(txn1)
+                && event.field("new_txn").and_then(JsonValue::as_u64) == Some(txn2)
+        },
+        "rollback committed event",
+    );
+    wait_event(
+        &sess,
+        seq_before,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn2)
+                && event.field("scene_generation").and_then(JsonValue::as_u64)
+                    == Some(rollback_scene_gen)
+        },
+        "rollback presented verified event",
+    );
+
+    // Repeating rollback / rolling back a rollback are explicit errors.
+    let g_restored = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let repeat = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn1,
+        expected_generation: g_restored,
+    });
+    assert!(!bool_field(&repeat, "ok"));
+    assert_eq!(str_field(&repeat, "error"), "already_rolled_back");
+    let rollback_of_rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn2,
+        expected_generation: g_restored,
+    });
+    assert!(!bool_field(&rollback_of_rollback, "ok"));
+    assert_eq!(
+        str_field(&rollback_of_rollback, "error"),
+        "irreversible_transaction"
+    );
+
+    // --- Superseding second transaction rejects rollback of the first ---
+    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let apply3 = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 3,
+        },
+        expected_generation: g,
+    });
+    assert!(bool_field(&apply3, "ok"));
+    let txn3 = u64_field(&apply3, "txn");
+    assert_eq!(txn3, 3);
+    wait_quiet(&sess, "quiet after apply3");
+    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let apply4 = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: g,
+    });
+    assert!(bool_field(&apply4, "ok"));
+    let txn4 = u64_field(&apply4, "txn");
+    assert_eq!(txn4, 4);
+    wait_quiet(&sess, "quiet after apply4");
+    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let superseded = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn3,
+        expected_generation: g,
+    });
+    assert!(!bool_field(&superseded, "ok"));
+    assert_eq!(str_field(&superseded, "error"), "transaction_superseded");
+    // Rolling back the latest transaction still works, then a destroyed window
+    // rejects rollback explicitly.
+    let rollback4 = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn4,
+        expected_generation: g,
+    });
+    assert!(bool_field(&rollback4, "ok"));
+    let txn5 = u64_field(&rollback4, "txn");
+    assert_eq!(txn5, 5);
+    wait_quiet(&sess, "quiet after rollback4");
+    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let apply6 = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 3,
+        },
+        expected_generation: g,
+    });
+    assert!(bool_field(&apply6, "ok"));
+    let txn6 = u64_field(&apply6, "txn");
+    assert_eq!(txn6, 6);
+    wait_quiet(&sess, "quiet after apply6");
+    drop(a);
+    sess.wait_status(
+        |s| s.get("wm_windows").is_some_and(|v| v == "1"),
+        T,
+        "window a destroyed",
+    );
+    wait_quiet(&sess, "quiet after window destroyed");
+    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let gone = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn6,
+        expected_generation: g,
+    });
+    assert!(!bool_field(&gone, "ok"));
+    assert_eq!(str_field(&gone, "error"), "window_gone");
+
+    // History remains bounded (capacity 16) and response bounds hold.
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert!(u64_field(&metrics, "control_applied") >= 4);
+    assert!(u64_field(&metrics, "control_rejected") >= 1);
+    assert!(u64_field(&metrics, "control_rolled_back") >= 2);
+    assert!(u64_field(&metrics, "control_rollback_rejected") >= 3);
+    assert!(u64_field(&metrics, "control_presented") >= 2);
+    assert!(u64_field(&metrics, "control_history_stored") <= 16);
+    assert!(
+        sess.control(
+            &ControlCommand::Inspect {
+                target: InspectTarget::Workspace
+            }
+            .render_request_json()
+        )
+        .len()
+            <= 32 * 1024
+    );
+
+    // --- Hostile / malformed control requests fail bounded without panic ---
+    for (request, expected_error) in [
+        ("{\"op\":\"inspect\",\"target\":\"scene\",\"extra\":1}", "invalid_request"),
+        ("{\"op\":\"inspect\",\"target\":\"bogus\"}", "invalid_target"),
+        ("{\"op\":\"inspect\",\"target\":\"surface\",\"surface\":\"x\"}", "invalid_target"),
+        ("{\"op\":\"events\",\"since\":\"nope\"}", "invalid_request"),
+        ("{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_generation\":0}", "unsupported_action"),
+        ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":4}}", "invalid_target"),
+        ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":1}}", "ok"),
+        ("{\"op\":\"rollback\",\"txn\":9999,\"expected_generation\":0}", "stale_generation"),
+        ("{\"op\":\"bogus\"}", "invalid_request"),
+        ("{\"op\":\"events\",\"op\":\"events\"}", "invalid_request"),
+        ("not json at all", "invalid_request"),
+    ] {
+        let response = sess.control(request);
+        assert!(response.len() <= 16 * 1024, "hostile response too large");
+        let value = pikes::core::control::parse_json(&response, MAX_RESPONSE)
+            .unwrap_or_else(|e| panic!("hostile request produced non-JSON {response:?}: {e}"));
+        if expected_error == "ok" {
+            assert!(bool_field(&value, "ok"), "expected ok for {request}, got {response}");
+        } else {
+            assert!(!bool_field(&value, "ok"), "expected error for {request}, got {response}");
+            assert_eq!(str_field(&value, "error"), expected_error, "request {request}");
+        }
+    }
+    // Unsupported action advertises the closed supported set.
+    let unsupported = sess.control(
+        "{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_generation\":0}",
+    );
+    let unsupported_value =
+        pikes::core::control::parse_json(&unsupported, MAX_RESPONSE).expect("json");
+    let supported = array_field(&unsupported_value, "supported_actions");
+    assert!(supported
+        .iter()
+        .any(|item| item.as_str() == Some("layout.move_focused_window")));
+    // Request over the canonical request bound is rejected as invalid_request.
+    let oversized_request = format!(
+        "{{\"protocol_version\":1,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
+        "x".repeat(420)
+    );
+    let oversized_response = sess.control(&oversized_request);
+    let oversized_value =
+        pikes::core::control::parse_json(&oversized_response, MAX_RESPONSE).expect("json");
+    assert!(!bool_field(&oversized_value, "ok"));
+    assert_eq!(str_field(&oversized_value, "error"), "invalid_request");
+    // Authority still healthy after hostile input.
+    assert_eq!(sess.status()["phase"], "running");
+
+    sess.quit();
+}
+
+#[test]
+fn control_plane_policy_rejections_events_bounds_and_lock() {
+    // --- Without --wm every layout mutation is rejected explicitly ---
+    let mut plain = SessionProc::launch(1000, 3000, None);
+    plain.wait_epoch_running(1, T);
+    let workspace = inspect_workspace(&plain);
+    let g = u64_field(&workspace, "authority_state_generation");
+    let apply = plain.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: g,
+    });
+    assert!(!bool_field(&apply, "ok"));
+    assert_eq!(str_field(&apply, "error"), "wm_disabled");
+    let validate = plain.control_cmd(&ControlCommand::Validate {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: Some(g),
+    });
+    assert!(!bool_field(&validate, "valid"));
+    assert!(array_field(&validate, "validation_errors")
+        .iter()
+        .any(|code| code.as_str() == Some("wm_disabled")));
+    let rollback = plain.control_cmd(&ControlCommand::Rollback {
+        txn: 1,
+        expected_generation: g,
+    });
+    assert!(!bool_field(&rollback, "ok"));
+    assert_eq!(str_field(&rollback, "error"), "wm_disabled");
+    assert_eq!(
+        u64_field(&inspect_workspace(&plain), "authority_state_generation"),
+        g
+    );
+    // Events bounds/resync: drive > journal capacity synthetic input events.
+    let _ = plain.ctl("synthetic-key 30 pressed");
+    let _ = plain.ctl("synthetic-key 30 released");
+    for keycode in 31..110u32 {
+        let _ = plain.ctl(&format!("synthetic-key {keycode} pressed"));
+        let _ = plain.ctl(&format!("synthetic-key {keycode} released"));
+    }
+    let events = events_since(&plain, 0);
+    assert!(u64_field(&events, "returned") <= 64);
+    assert!(u64_field(&events, "dropped_total") > 0);
+    assert!(bool_field(&events, "resync_required"));
+    assert!(bool_field(&events, "has_more"));
+    assert!(u64_field(&events, "missed") > 0);
+    let newest = u64_field(&events, "newest_sequence");
+    let tail = events_since(&plain, newest);
+    assert_eq!(u64_field(&tail, "returned"), 0);
+    assert!(!bool_field(&tail, "resync_required"));
+    assert!(!bool_field(&tail, "has_more"));
+    assert!(
+        plain
+            .control(&ControlCommand::Events { since: 0 }.render_request_json())
+            .len()
+            <= 32 * 1024
+    );
+    plain.quit();
+
+    // --- Locked session rejects layout mutations with explicit error ---
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    wait_quiet(&sess, "locked-test quiet");
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
+        },
+        T,
+        "locked verified",
+    );
+    let policies = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Policies,
+    });
+    assert!(bool_field(&policies, "locked"));
+    assert_eq!(str_field(&policies, "lock_phase"), "locked");
+    assert_eq!(u64_field(&policies, "lock_outputs_secure_verified"), 1);
+    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+    let locked_apply = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: g,
+    });
+    assert!(!bool_field(&locked_apply, "ok"));
+    assert_eq!(str_field(&locked_apply, "error"), "locked");
+    let locked_validate = sess.control_cmd(&ControlCommand::Validate {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: Some(g),
+    });
+    assert!(!bool_field(&locked_validate, "valid"));
+    assert!(array_field(&locked_validate, "validation_errors")
+        .iter()
+        .any(|code| code.as_str() == Some("locked")));
+    let locked_rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn: 1,
+        expected_generation: g,
+    });
+    assert!(!bool_field(&locked_rollback, "ok"));
+    assert_eq!(str_field(&locked_rollback, "error"), "locked");
+    let rejected = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction")
+                && event.field("outcome").and_then(JsonValue::as_str) == Some("rejected")
+        },
+        "locked apply rejected event",
+    );
+    assert_eq!(u64_field(&rejected, "txn"), 0);
+    // Lock protocol events are visible in bounded history.
+    let locked_events = events_since(&sess, 0);
+    assert!(array_field(&locked_events, "events")
+        .iter()
+        .any(|event| event.field("kind").and_then(JsonValue::as_str) == Some("session_lock")));
+
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+        },
+        T,
+        "unlocked",
+    );
+
+    wait_quiet(&sess, "post-unlock quiet");
+    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let unlocked_apply = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveFocusedWindow {
+            target_workspace: 2,
+        },
+        expected_generation: g,
+    });
+    assert!(
+        bool_field(&unlocked_apply, "ok"),
+        "post-unlock apply: {unlocked_apply:?}"
+    );
+    let txn = u64_field(&unlocked_apply, "txn");
+    assert_eq!(txn, 1);
+    wait_quiet(&sess, "post-apply quiet");
+    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let missing = sess.control_cmd(&ControlCommand::Rollback {
+        txn: 999,
+        expected_generation: g,
+    });
+    assert!(!bool_field(&missing, "ok"));
+    assert_eq!(str_field(&missing, "error"), "transaction_not_found");
+    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let ok_rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn,
+        expected_generation: g,
+    });
+    assert!(
+        bool_field(&ok_rollback, "ok"),
+        "rollback after unlock: {ok_rollback:?}"
+    );
+    sess.quit();
+}
