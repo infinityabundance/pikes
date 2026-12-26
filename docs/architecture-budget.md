@@ -48,6 +48,11 @@ Single source for numeric budgets: `lab/budgets.env`. Default-suite gates:
 reads it via `include_str!`; `./lab/run budget`, `./lab/run footprint` and
 `tests/bench.rs` source/parse the same file. A regression fails the gate; the
 numbers are regression bounds for the bounded software-headless lab only.
+The differential compatibility release gate is separate lab tooling (not a
+budget/hardware claim): `./lab/run compat-gate --reference PATH --pikes PATH`
+(or `--self-test`, fixture-only) is specified in `docs/contracts.md` §35.1
+and currently FAILS honestly on required rows; it does not alter these
+architecture budgets or assert physical GPU/real-time compatibility.
 
 ## Module extraction map (`src/session/` and control modules)
 

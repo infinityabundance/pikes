@@ -4652,7 +4652,7 @@ no nested/physical session evidence.
   path; or the control plane becomes required on the frame/input hot path or
   requires lab hooks in production.
 
-## 35. Differential compatibility court foundation (`compat-court`, D68)
+## 35. Differential compatibility court foundation (`compat-court`, D68) and classified fail-closed release compatibility gate (`compat-gate`, D72)
 
 - **Purpose:** establish a version-pinned differential contract that runs the
   same workflow fixtures against the **real pinned unmodified Hyprland
@@ -4682,18 +4682,25 @@ no nested/physical session evidence.
   `client.count`, `client.foot.mapped`, `layer.waybar.mapped`,
   `config.accepted`, `ipc.surface`, `ipc.hyprctl`,
   `recovery.worker_restart`. Raw evidence stays in separate artifact files.
-- **Comparator (`compat-compare/1`):** deterministic sorted TSV rows +
-  summary. A key whose value is the literal token `unknown` on either side is
-  `UNKNOWN`; a key present on only one side is a compatibility gap (`DIFF`,
-  missing shown as `missing`); `recovery.*`/`architecture.*` rows are category
-  `pikes_specific_advantage`, where reference
-  `not_applicable_no_worker_architecture` vs Pikes `supported*` is
-  `ARCHITECTURAL_DIFFERENCE`, not equivalence. All other rows are
-  `compat_required` with `MATCH`/`DIFF`. Schema or role mismatch fails closed
-  (exit 2). Fixture self-test asserts expected rows, missing-key `DIFF`
-  semantics, unknown semantics and schema rejection; it proves only the
-  harness/normalizer/comparator contract and is labeled **NOT execution
-  evidence**.
+- **Comparator (`compat-compare/2`, D72):** deterministic sorted TSV rows +
+  per-category summaries + incompleteness lines, classified from the tracked
+  requirement manifest (`lab/compat-requirements/requirements-v1.tsv`). A
+  key whose value is the literal token `unknown` on either side is `UNKNOWN`;
+  a key present on only one side is a compatibility gap (`DIFF`, missing shown
+  as `missing`); a `pikes_advantage` row whose reference value is
+  `not_applicable_no_worker_architecture` and Pikes value is `supported*` is
+  `ARCHITECTURAL_DIFFERENCE`, not equivalence; otherwise rows are `MATCH` or
+  `DIFF`. Every observed row absent from the manifest is reported
+  `UNCLASSIFIED`; missing required manifest rows/sides are reported in
+  `incompleteness`; duplicate keys, malformed/truncated/empty observations,
+  missing metadata, role/schema mismatch and manifest violations fail closed
+  (exit 2, `validation=FAIL`/`incomplete=yes`). `compare` and `all` remain
+  diagnostic: they do not fail on required-row DIFF/UNKNOWN/missing, they
+  report them with classification. Fixture self-test asserts expected
+  manifest-classified rows, missing-key `DIFF`, unknown semantics, report v2
+  category/incompleteness lines, and rejection of schema/role/malformed/
+  duplicate/empty inputs; it proves only the harness contract and is labeled
+  **NOT execution evidence**.
 - **Modes (`./lab/run compat-court --mode ...`):** `self-test` (fixture-only),
   `reference` (real Hyprland in unprivileged container, expected blocked),
   `guest` (real Hyprland in bounded QEMU TCG guest), `pikes` (real current
@@ -4703,6 +4710,11 @@ no nested/physical session evidence.
   self-test passes, the guest real-Hyprland run reports `RAN`, the Pikes
   observation passes and the differential comparison succeeds; a blocked
   guest returns BLOCKED (launcher exit 3) with `real_hyprland_executed=no`.
+  `all` is diagnostic: its summary records `comparison_schema=compat-compare/2`,
+  `comparison_classification`, `comparison_incompleteness` and
+  `release_gate=separate_command_compat-gate_not_run_by_diagnostic_all`; it
+  does not fail on required-row DIFF/UNKNOWN/missing. `./lab/run compat-gate`
+  is the separate fail-closed release gate (subsection 35.1).
 - **Real execution environment and verified evidence (fresh bounded lab,
   `compat-court-1798311480`, 17 s, container peak 1,218,691,072 B, no OOM, no
   timeout):**
@@ -4778,3 +4790,115 @@ no nested/physical session evidence.
   workloads/backends as equivalent; guest artifacts/binary hashes are not
   verified before boot; or the compat image/layer replaces or mutates the
   primary pinned image/guest locks without a new decision.
+
+### 35.1 Classification taxonomy, report v2 and fail-closed release gate (D72)
+
+- **Classification manifest (`compat-requirements/1`):** tracked TSV at
+  `lab/compat-requirements/requirements-v1.tsv`, header line
+  `schema=compat-requirements/1`, one explicit line per row:
+  `row_id<TAB>category<TAB>required_for_gate<TAB>rationale` (comments `#`
+  allowed, no header row; rationale non-empty). Closed categories are exactly
+  `required_omarchy`, `required_app_interop`, `optional`,
+  `intentional_exclusion`, `pikes_advantage`. `required_for_gate` is `yes` or
+  `no`, and `yes` is only valid for `required_omarchy`/`required_app_interop`.
+  Every observed differential row must be listed explicitly; an observed row
+  absent from the manifest is reported `UNCLASSIFIED` (never silently
+  defaulted) and fails the gate. The manifest is versioned/tracked; its
+  sha256 is recorded in `compat-compare/2`. Rationales are grounded in the
+  pinned Omarchy Quattro `v4.6.3` target profile and must evolve as observed
+  Omarchy workflow dependencies are verified; this initial taxonomy is not a
+  completed acceptance audit. Hyprland-private Wayland protocol globals are
+  `intentional_exclusion` from Pikes core (external adapter owns observed
+  Hyprland IPC/config translation; core stays Hyprland-aware-free);
+  `recovery.worker_restart` is `pikes_advantage` (ARCHITECTURAL_DIFFERENCE,
+  not equivalence); developer private/file-format/protocol ABI exclusions and
+  optional effects are non-gating.
+- **Report v2 (`compat-compare/2`):** metadata (`reference_role`, `pikes_role`,
+  `classification_manifest`, `classification_schema`, `manifest_sha256`), one
+  `row<TAB>key<TAB>category<TAB>required_for_gate<TAB>reference_value<TAB>
+  pikes_value<TAB>status` line per union row (sorted by key), one
+  `category<TAB>name<TAB>rows=N<TAB>match=N<TAB>diff=N<TAB>unknown=N<TAB>
+  architectural_difference=N<TAB>required_for_gate=N` line for each of the
+  five closed categories, an `incompleteness` line with
+  `unclassified`, `unclassified_rows`, `missing_required`,
+  `missing_required_rows` and structural validity flags, and the raw
+  `summary<TAB>rows=...<TAB>match=...<TAB>diff=...<TAB>unknown=...<TAB>
+  architectural_difference=...`. Allowed row statuses are `MATCH`, `DIFF`,
+  `UNKNOWN`, `ARCHITECTURAL_DIFFERENCE`; literal `unknown` is explicitly
+  `UNKNOWN`; a missing side is `DIFF` with value `missing`. Missing required
+  rows/sides, unclassified rows, duplicate ids, empty/malformed/truncated
+  observations, missing metadata/role/schema and schema/version mismatch are
+  reported and/or rejected fail-closed; diagnostic `compare`/`all` do not fail
+  on required-row DIFF/UNKNOWN/missing.
+- **Release compatibility gate (`./lab/run compat-gate`):**
+  `compat-gate [--self-test | --reference PATH --pikes PATH]` runs offline in
+  the bounded primary-image container via `lab/compat_court.sh --mode gate`
+  (input copies and `gate.txt`/`compare.txt` saved under
+  `lab/artifacts/compat-gate-*`). Semantics are fail-closed:
+  1. Validate observations thoroughly: exact `schema=compat-observation/1`,
+     role, non-empty metadata (`observation`/`reference`), at least one row,
+     bounded ASCII key/value tokens, no blank/duplicate/malformed/truncated
+     lines or duplicate keys; reject empty observations, role/schema mismatch,
+     missing sections/keys and unsupported versions.
+  2. Validate the manifest and the generated `compat-compare/2` report:
+     schema/roles, allowed categories/statuses, manifest-to-row category and
+     gate-flag consistency, no duplicate rows/category/summary lines,
+     consistent raw summary counts, per-category counts and incompleteness
+     counts, and status recomputation from values; reject missing/truncated/
+     inconsistent reports (`validation=FAIL`, `reason=validation_failed`).
+  3. Fail (`status=FAIL`, exit nonzero from launcher) if any manifest
+     `required_for_gate=yes` row (`required_omarchy` or
+     `required_app_interop`) is `DIFF`, `UNKNOWN`, `missing`, `UNCLASSIFIED`,
+     absent, or otherwise non-`MATCH`; if any observed row is `UNCLASSIFIED`;
+     if any required row id is missing; or if observations/report are
+     empty/incomplete/inconsistent. `unknown` is never treated as pass.
+  4. `optional`, `intentional_exclusion` and `pikes_advantage` non-matches are
+     reported (`non_gating`) but never gate compatibility.
+  `gate.txt` (`compat-gate/1`) records validation, manifest/compare schema and
+  manifest sha256, `required_total`/`required_match`/`required_failed`/
+  `required_missing_value`/`missing_required_rows`/`unclassified_rows`,
+  per-category non-match counts, raw summary, per-category counts, each
+  `failed` required row with reason, missing/unclassified rows, `status` and
+  `reason`. A missing manifest or zero `required_for_gate` rows also fails
+  (no vacuous pass).
+- **Gate self-test (`./lab/run compat-gate --self-test`, D72):** fixture-only
+  matrix built from the tracked manifest, explicitly labeled
+  `scope=harness-contract-only real_hyprland_execution=no` (**not** Hyprland
+  or Pikes execution evidence): (a) complete all-required-MATCH fixture ->
+  PASS; (b) required `DIFF` -> FAIL; (c) required `UNKNOWN` and required row
+  missing on one/both sides -> FAIL; (d) empty observation -> FAIL; (e)
+  schema mismatch, malformed line, duplicate key, missing role and truncated
+  observation -> FAIL; (f) only optional/intentional_exclusion/pikes_advantage
+  non-matches -> PASS; (g) unclassified observed row -> FAIL; additionally
+  inconsistent/truncated compare reports are rejected by `gate_evaluate`.
+  Results are written to `gate-self-test/results.txt` with per-case
+  expect/result/status/reason.
+- **Fresh D72 evidence:** `doctor-1798317128` PASS; `./lab/run compat-court --mode self-test` PASS
+  (`compat-court-1798317017`, harness-contract only); `compat-gate --self-test`
+  PASS (`compat-gate-1798317017`); fresh `compat-court --mode compare` PASS
+  deterministic/byte-identical (`compat-court-1798317128`); fresh `compat-court --mode all` PASS
+  (`compat-court-1798317020`, 18 s, container peak 1,215,819,776 B, `oom_kill=0`):
+  self-test PASS, container BLOCKED (exit 134), guest real Hyprland RAN
+  (73 globals, foot mapped, grim 5585 B PNG 320×240), Pikes observation PASS,
+  raw comparison 82 rows = 9 MATCH / 71 DIFF / 1 UNKNOWN / 1
+  ARCHITECTURAL_DIFFERENCE, per-category: `required_omarchy` 14 rows
+  (2 match, 11 diff, 1 unknown, gate 14), `required_app_interop` 30 rows
+  (7 match, 23 diff, gate 30), `optional` 28 diff, `intentional_exclusion`
+  9 diff, `pikes_advantage` 1 architectural difference. Fresh real gate
+  (`compat-gate-1798317039`) **FAIL**: `required_total=44`, `required_match=9`,
+  `required_failed=35` (`26 missing_required_value`, `8 required_diff`,
+  `1 required_unknown`), `missing_required_rows=0`, `unclassified_rows=0`,
+  `optional_nonmatch=28`/`intentional_exclusion_nonmatch=9`/
+  `pikes_advantage_nonmatch=1` non-gating; failing required categories: 12
+  `required_omarchy` + 23 `required_app_interop`. This is honest failure of the
+  release gate; no requirement was weakened to force a pass.
+- **Files (D72):** `lab/compat-requirements/requirements-v1.tsv`,
+  `lab/compat_court.sh` (report v2, classification, gate, gate self-test),
+  `lab/run` (`compat-gate` command/help), `lab/manifest.env`
+  (`PIKES_COMPAT_GATE_TIMEOUT=300`), docs; no production Rust source or Cargo
+  dependency changed. **Reverse if:** required rows are downgraded to
+  optional/intentional_exclusion merely to pass; unclassified rows are
+  ignored/defaulted; the gate accepts empty/incomplete/truncated/schema-mismatch
+  observations or treats `UNKNOWN`/missing as pass; diagnostic `compare/all` is
+  confused with the release gate; or harness-contract self-test fixtures are
+  presented as real Hyprland/Omarchy evidence.

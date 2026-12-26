@@ -273,7 +273,7 @@ integration and visual effects are realized outside the persistent authority.
 | Xwayland | Stock X11 applications integrated | **OPEN** — not implemented | Gate OPEN |
 | Visual effects (animations/rounding/blur/opacity/shadows) | Renderer/presenter-owned effects accepted where required by compatibility and within performance budgets; not core state | **OPEN** — not implemented; **not excluded from Pikes**; ownership is renderer/presenter/adapter only | No visual court/budget claim; gate OPEN |
 | Real Hyprland execution/fallback | Supervisor starts/stops real Hyprland fallback safely with fresh-auth startup proof, deterministic pre-admission proof, reauth after admission, fail-closed retirement proof, preserved env | **PARTIAL / gate OPEN** — real unmodified pinned Hyprland 0.57.2 reference executes in a bounded QEMU TCG guest (virtio-gpu + llvmpipe; foot mapped; grim 320×240 PNG); unprivileged-container attempt is BLOCKED (`CBackend::create() failed!`, exit 134); real supervisor/fallback integration remains NOT RUN/contract-only | `docs/contracts.md` §35/D68, `compat-court-1798311480`; `./lab/run session-fallback-court` 9/9 contract; D60/D64/D65/§30; gate OPEN |
-| Differential compatibility court | Version-pinned typed observations/comparator for identical workflow fixtures against real Hyprland and Pikes, separating compatibility-required from Pikes-specific advantages | **FOUNDATION** — harness contract self-test PASS (fixture-only); real reference + Pikes observation measured (82 rows: 9 MATCH, 71 DIFF, 1 UNKNOWN, 1 ARCHITECTURAL_DIFFERENCE); Omarchy shell/config/keybinding/layer fixtures still OPEN | `docs/contracts.md` §35/D68, `compat-court-1798311480`; full workflow matrix gate OPEN |
+| Differential compatibility court + release gate | Version-pinned typed observations/comparator for identical workflow fixtures against real Hyprland and Pikes, classified explicitly from the versioned manifest into required_omarchy/required_app_interop/optional/intentional_exclusion/pikes_advantage; fail-closed release gate rejects required-row DIFF/UNKNOWN/missing and empty/incomplete/unclassified observations | **GATE FAIL (honest)** — harness self-test + gate self-test PASS (fixture-only, not Hyprland evidence); real reference + Pikes observation measured (`compat-court-1798317020`): 82 rows = 9 MATCH, 71 DIFF, 1 UNKNOWN, 1 ARCHITECTURAL_DIFFERENCE; classification manifest 82 rows (14 required_omarchy, 30 required_app_interop, 28 optional, 9 intentional_exclusion, 1 pikes_advantage); release gate `compat-gate-1798317039` **FAIL**: 44 required_for_gate rows, 9 MATCH, 35 failed (12 required_omarchy + 23 required_app_interop; 26 missing values, 8 DIFF, 1 UNKNOWN), 0 unclassified; Omarchy shell/config/keybinding/layer fixtures still OPEN | `docs/contracts.md` §35.1/D72, `docs/evidence.md`, `lab/compat-requirements/requirements-v1.tsv`; full workflow matrix gate **OPEN / FAIL** |
 | Omarchy lock plugin / PAM lock UI | Real Omarchy lock UI works over fail-closed lock protocol and trusted auth | **OPEN** — only Pikes `ext-session-lock-v1` subset + test locker; no PAM UI/plugin | `tests/session_lock.rs`, `./lab/run lock-court` 4/4 (subset); gate OPEN |
 | Production PAM/login/seat/logind/VT/physical input | Real session/auth/seat lifecycle and physical devices | **OPEN** — not implemented; guest seat/uinput fixture is synthetic | D50/§26; gates OPEN |
 | GPU/DRM/KMS/physical scanout | Hardware presentation and physical output evidence | **OPEN** — headless software + pinned llvmpipe software-GL fallback only; guest VKMS is synthetic guest evidence | `docs/evidence.md`; gates OPEN |
@@ -282,9 +282,24 @@ integration and visual effects are realized outside the persistent authority.
 
 ## B.4 Gates open and non-claims
 
-The target acceptance criterion ("actual Omarchy shell and supported workflows
-plus stock acceptance tests") is **OPEN / NOT MET**. Open gates are the open
-rows above plus: Wayland app surface completeness; Xwayland; production
+The target acceptance criterion ("actual Omarchy shell and supported workflows"
+plus stock acceptance tests) is **OPEN / NOT MET**. The classified release
+compatibility gate is currently **FAIL** (`compat-gate-1798317039`, fresh real
+observation pair `compat-court-1798317020`): 44 gating required rows
+(`required_omarchy` 14 + `required_app_interop` 30), only 9 MATCH, 35 failed
+(12 `required_omarchy`, 23 `required_app_interop`: 26 missing on the Pikes
+observation/side, 8 value/version DIFF, 1 UNKNOWN `layer.waybar.mapped`),
+0 unclassified; `optional` 28 DIFF, `intentional_exclusion` 9 DIFF and
+`pikes_advantage` 1 ARCHITECTURAL_DIFFERENCE are reported but non-gating.
+Open required rows include core protocol versions/coverage
+(`wl_compositor` 5 vs 6, `xdg_wm_base` 1 vs 7, `wl_seat` 5 vs 9,
+`zwlr_layer_shell_v1` 4 vs 5; missing text-input/capture/screencopy/dl
+protocols, xwayland_shell, decoration, dmabuf, viewporter/fractional scale,
+primary selection, idle/foreign-toplevel/output/layer/capture protocols), the
+Omarchy layer/panel row (`layer.waybar.mapped` UNKNOWN), workspace
+model/count, Hyprland config acceptance (`config.accepted`), and
+Hyprland IPC/`hyprctl` surfaces (`ipc.surface`, `ipc.hyprctl`). Open gates are
+the open rows above plus: Wayland app surface completeness; Xwayland; production
 PAM/login/seat/logind/VT; real Hyprland fallback integration (reference-only guest execution exists); GPU/physical validation;
 Hyprland config/Lua-subset/IPC translation; Quickshell/fixture shell/plugins;
 themes/dotfiles; visual effects; and the control-plane
@@ -313,8 +328,12 @@ inference or provider integration; no Propose/proposal-engine or general
 Propose/Validate/Apply config transaction framework (only the P1 closed
 six-operation local control protocol and its single reversible layout action
 slice are implemented); the differential compatibility court is a foundation
-(comparator/fixtures + one guest-real reference observation), not a completed
-compatibility court; no claim of inventing compositor crash recovery
+(comparator/fixtures + classification manifest + one guest-real reference
+observation) and its fail-closed release gate is currently **FAIL** (44
+required_for_gate rows: 9 MATCH, 35 failed; 0 unclassified); the classification
+manifest is an initial taxonomy tied to the pinned target profile and must
+evolve with observed Omarchy dependencies, and harness/gate self-tests are
+fixture contracts only (not Hyprland/Omarchy evidence); no claim of inventing compositor crash recovery
 (Arcan 2017 prior art); no automotive/safety-critical certification.**
 Drop-in compatibility is a target until achieved.
 
@@ -327,7 +346,9 @@ Drop-in compatibility is a target until achieved.
   be placed in the external compatibility adapter or replaceable
   renderer/presenter with explicit ownership, bounds and performance budget.
 - Fail-closed/explicit bounded errors for unsupported operations are part of
-  both profiles; compatibility must never be faked.
+  both profiles; compatibility must never be faked. Required rows may not be
+downgraded to optional/intentional_exclusion merely to pass the release gate;
+  manifest/category changes require a decision, evidence and the gate re-run.
 - Part A describes the bounded lab only; Part B is a release requirement and
   is not a production-readiness, Hyprland-emulation or security-certification
   claim until its gates have fresh evidence.

@@ -25,6 +25,8 @@ GUEST=/lab/guest
 MODE=all
 REF_FILE=""
 PIKES_FILE=""
+MANIFEST_REL=lab/compat-requirements/requirements-v1.tsv
+MANIFEST_PATH="${PIKES_COMPAT_MANIFEST:-/pikes/$MANIFEST_REL}"
 
 log() { printf 'compat-court-inner: %s\n' "$*"; }
 receipt() { printf 'PIKES-COMPAT: %s\n' "$*"; }
@@ -45,7 +47,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "$MODE" in
-    self-test|reference|guest|pikes|compare|all) ;;
+    self-test|reference|guest|pikes|compare|all|gate|gate-self-test) ;;
     *) log "invalid --mode: $MODE"; exit 2 ;;
 esac
 
@@ -58,68 +60,171 @@ mkdir -p "$OUT"
 # where possible; complex raw evidence stays in separate raw artifact files.
 # ---------------------------------------------------------------------------
 
-# Compare two observation files. Output: schema=compat-compare/1, a sorted TSV
-# table and a summary. Exits 2 on schema violation.
+# Compare two observation files. Output: schema=compat-compare/2 with
+# manifest-classified rows, per-category counts and incompleteness reporting.
+# Exits 2 on malformed/empty observations, duplicate keys or manifest/schema
+# violations. Required-row DIFF/UNKNOWN/missing is reported (diagnostic), the
+# release gate in gate_evaluate is what fails closed on those.
 compare_observations() {
-    _ref="$1"; _pks="$2"; _out="$3"
+    _ref="$1"; _pks="$2"; _out="$3"; _manifest="${4:-$MANIFEST_PATH}"
+    if [ ! -f "$_ref" ]; then
+        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=missing_reference_observation\n' > "$_out"
+        return 2
+    fi
+    if [ ! -f "$_pks" ]; then
+        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=missing_pikes_observation\n' > "$_out"
+        return 2
+    fi
+    if [ ! -f "$_manifest" ]; then
+        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=missing_classification_manifest\n' > "$_out"
+        return 2
+    fi
     _tmp="${_out}.combine.$$"
-    if ! awk -v ref="$_ref" -v pks="$_pks" '
-        function parse(path, arr, isref,    line, i, k, v, n) {
-            n = 0
+    if ! awk -v ref="$_ref" -v pks="$_pks" -v manifest="$_manifest" '
+        function fail(msg) { print msg > "/dev/stderr"; exit 2 }
+        function parse_manifest(path,    line, parts, k, cat, gate, rat, n, nsch, nr) {
+            nsch = 0; nr = 0
             while ((getline line < path) > 0) {
-                if (line == "schema=compat-observation/1") { n++; continue }
-                if (line ~ /^schema=/) { print "schema_mismatch" > "/dev/stderr"; exit 2 }
-                i = index(line, "=")
-                if (i <= 1) continue
-                k = substr(line, 1, i - 1)
-                v = substr(line, i + 1)
-                if (k == "schema") continue
-                if (k == "role") { if (isref) role_ref = v; else role_pks = v; continue }
-                if (k == "reference" || k == "observation") continue
-                if (isref) { rv[k] = v; rk[k] = 1 }
-                else { pv[k] = v; pk[k] = 1 }
+                if (line ~ /^[[:space:]]*$/) continue
+                if (line ~ /^#/) continue
+                if (line ~ /^schema=/) {
+                    if (line != "schema=compat-requirements/1") fail("manifest_schema_mismatch")
+                    nsch++; continue
+                }
+                n = split(line, parts, "\t")
+                if (n != 4) fail("manifest_malformed_line")
+                k = parts[1]; cat = parts[2]; gate = parts[3]; rat = parts[4]
+                if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail("manifest_invalid_row_id")
+                if (k in mcat) fail("manifest_duplicate_row_id:" k)
+                if (!(cat in valid_cat)) fail("manifest_invalid_category:" k)
+                if (gate != "yes" && gate != "no") fail("manifest_invalid_gate_flag:" k)
+                if (gate == "yes" && cat != "required_omarchy" && cat != "required_app_interop") fail("manifest_gate_category_mismatch:" k)
+                if (rat == "") fail("manifest_missing_rationale:" k)
+                mcat[k] = cat; mgate[k] = gate; mrow[k] = 1; nr++
             }
             close(path)
-            return n
+            if (nsch != 1) fail("manifest_missing_or_duplicate_schema")
+            if (nr < 1) fail("manifest_empty")
+        }
+        function parse_obs(path, vals, keyset, seen, isref,    line, i, k, v, nsch, nrows, rolev, hasmeta) {
+            nsch = 0; nrows = 0; rolev = ""; hasmeta = 0
+            while ((getline line < path) > 0) {
+                if (line == "") fail("malformed_blank_line")
+                i = index(line, "=")
+                if (i <= 1) fail("malformed_line")
+                k = substr(line, 1, i - 1)
+                v = substr(line, i + 1)
+                if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail("malformed_key")
+                if (v == "") fail("empty_value:" k)
+                if (k == "schema") {
+                    if (v != "compat-observation/1") fail("schema_mismatch")
+                    nsch++; continue
+                }
+                if (v !~ /^[A-Za-z0-9_.:+\/-]+$/) fail("malformed_value:" k)
+                if (k == "role") {
+                    if (rolev != "") fail("duplicate_key:role")
+                    rolev = v; continue
+                }
+                if (k == "reference" || k == "observation") {
+                    if (k in seen) fail("duplicate_key:" k)
+                    seen[k] = 1; hasmeta = 1; continue
+                }
+                if (k in seen) fail("duplicate_key:" k)
+                seen[k] = 1; vals[k] = v; keyset[k] = 1; nrows++
+            }
+            close(path)
+            if (nsch != 1) fail("missing_or_duplicate_observation_schema")
+            if (rolev == "") fail("missing_role")
+            if (isref && rolev != "reference") fail("role_mismatch")
+            if (!isref && rolev != "pikes") fail("role_mismatch")
+            if (!hasmeta) fail("missing_observation_metadata")
+            if (nrows < 1) fail("empty_observation")
         }
         BEGIN {
-            n1 = parse(ref, rv, 1)
-            n2 = parse(pks, pv, 0)
-            if (n1 < 1 || n2 < 1) { print "missing_observation_schema" > "/dev/stderr"; exit 2 }
-            if (role_ref != "reference" || role_pks != "pikes") {
-                print "role_mismatch" > "/dev/stderr"; exit 2
-            }
+            valid_cat["required_omarchy"] = 1
+            valid_cat["required_app_interop"] = 1
+            valid_cat["optional"] = 1
+            valid_cat["intentional_exclusion"] = 1
+            valid_cat["pikes_advantage"] = 1
+            parse_manifest(manifest)
+            parse_obs(ref, rv, rk, seen_r, 1)
+            parse_obs(pks, pv, pk, seen_p, 0)
             for (k in rk) keys[k] = 1
             for (k in pk) keys[k] = 1
-            for (k in keys) {
-                if (k == "role") continue
-                printf "%s\t%s\t%s\n", k, (k in rv ? rv[k] : ""), (k in pv ? pv[k] : "")
-            }
+            for (k in keys) printf "%s\t%s\t%s\n", k, (k in rv ? rv[k] : ""), (k in pv ? pv[k] : "")
         }
     ' > "$_tmp" 2>"${_out}.err"; then
-        _err="$(cat "${_out}.err" 2>/dev/null || true)"
+        _err="$(head -n1 "${_out}.err" 2>/dev/null || true)"
         rm -f "$_tmp" "${_out}.err"
-        printf 'schema=compat-compare/1\nerror=%s\n' "${_err:-compare_error}" > "$_out"
+        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
         return 2
     fi
     rm -f "${_out}.err"
     _sorted="${_tmp}.sorted"
     LC_ALL=C sort -t "$(printf '\t')" -k1,1 "$_tmp" > "$_sorted" || true
     rm -f "$_tmp"
-    awk -F '\t' -v role_ref="$ROLE_REF" -v role_pks="$ROLE_PKS" '
+    _msha="$(sha256_of "$_manifest")"
+    _rep="${_out}.rep.$$"
+    if ! awk -F '\t' -v manifest="$_manifest" -v mrel="$MANIFEST_REL" -v msha="$_msha" '
+        function fail(msg) { print msg > "/dev/stderr"; exit 2 }
+        function parse_manifest(path,    line, parts, k, cat, gate, rat, n, nsch, nr) {
+            nsch = 0; nr = 0
+            while ((getline line < path) > 0) {
+                if (line ~ /^[[:space:]]*$/) continue
+                if (line ~ /^#/) continue
+                if (line ~ /^schema=/) {
+                    if (line != "schema=compat-requirements/1") fail("manifest_schema_mismatch")
+                    nsch++; continue
+                }
+                n = split(line, parts, "\t")
+                if (n != 4) fail("manifest_malformed_line")
+                k = parts[1]; cat = parts[2]; gate = parts[3]; rat = parts[4]
+                if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail("manifest_invalid_row_id")
+                if (k in mcat) fail("manifest_duplicate_row_id:" k)
+                if (!(cat in valid_cat)) fail("manifest_invalid_category:" k)
+                if (gate != "yes" && gate != "no") fail("manifest_invalid_gate_flag:" k)
+                if (gate == "yes" && cat != "required_omarchy" && cat != "required_app_interop") fail("manifest_gate_category_mismatch:" k)
+                if (rat == "") fail("manifest_missing_rationale:" k)
+                mcat[k] = cat; mgate[k] = gate; mrow[k] = 1; nr++
+                mlist[nr] = k
+            }
+            close(path)
+            if (nsch != 1) fail("manifest_missing_or_duplicate_schema")
+            if (nr < 1) fail("manifest_empty")
+            mcount = nr
+        }
         BEGIN {
-            print "schema=compat-compare/1"
-            print "reference_role=" role_ref
-            print "pikes_role=" role_pks
+            valid_cat["required_omarchy"] = 1
+            valid_cat["required_app_interop"] = 1
+            valid_cat["optional"] = 1
+            valid_cat["intentional_exclusion"] = 1
+            valid_cat["pikes_advantage"] = 1
+            cat_order[1] = "required_omarchy"
+            cat_order[2] = "required_app_interop"
+            cat_order[3] = "optional"
+            cat_order[4] = "intentional_exclusion"
+            cat_order[5] = "pikes_advantage"
+            parse_manifest(manifest)
+            print "schema=compat-compare/2"
+            print "reference_role=reference"
+            print "pikes_role=pikes"
+            print "classification_manifest=" mrel
+            print "classification_schema=compat-requirements/1"
+            print "manifest_sha256=" msha
             n_rows = n_match = n_diff = n_unknown = n_arch = 0
+            unclassified = 0
+            unclassified_list = ""
         }
         {
             k = $1; rv = $2; pv = $3
-            if (k ~ /^(recovery|architecture)\./) cat = "pikes_specific_advantage"
-            else cat = "compat_required"
+            if (k in seen_row) fail("duplicate_compare_row:" k)
+            seen_row[k] = 1
+            if (rv == "") row_ref_missing[k] = 1
+            if (pv == "") row_pks_missing[k] = 1
+            if (k in mcat) { cat = mcat[k]; gate = mgate[k] }
+            else { cat = "UNCLASSIFIED"; gate = "no" }
             if (rv == "unknown" || pv == "unknown") status = "UNKNOWN"
-            else if (cat == "pikes_specific_advantage" &&
-                     rv == "not_applicable_no_worker_architecture" && pv ~ /^supported/) status = "ARCHITECTURAL_DIFFERENCE"
+            else if (cat == "pikes_advantage" && rv == "not_applicable_no_worker_architecture" && pv ~ /^supported/) status = "ARCHITECTURAL_DIFFERENCE"
             else if (rv == "" || pv == "") status = "DIFF"
             else if (rv == pv) status = "MATCH"
             else status = "DIFF"
@@ -128,12 +233,48 @@ compare_observations() {
             else if (status == "UNKNOWN") n_unknown++
             else if (status == "ARCHITECTURAL_DIFFERENCE") n_arch++
             n_rows++
-            printf "row\t%s\t%s\t%s\t%s\t%s\n", k, cat, (rv == "" ? "missing" : rv), (pv == "" ? "missing" : pv), status
+            if (cat in valid_cat) {
+                c_rows[cat]++
+                if (status == "MATCH") c_match[cat]++
+                else if (status == "DIFF") c_diff[cat]++
+                else if (status == "UNKNOWN") c_unknown[cat]++
+                else if (status == "ARCHITECTURAL_DIFFERENCE") c_arch[cat]++
+                if (gate == "yes") c_gate[cat]++
+            } else {
+                unclassified++
+                unclassified_list = (unclassified_list == "" ? k : unclassified_list "," k)
+            }
+            printf "row\t%s\t%s\t%s\t%s\t%s\t%s\n", k, cat, gate, (rv == "" ? "missing" : rv), (pv == "" ? "missing" : pv), status
         }
         END {
+            for (i = 1; i <= 5; i++) {
+                c = cat_order[i]
+                printf "category\t%s\trows=%d\tmatch=%d\tdiff=%d\tunknown=%d\tarchitectural_difference=%d\trequired_for_gate=%d\n", \
+                    c, c_rows[c] + 0, c_match[c] + 0, c_diff[c] + 0, c_unknown[c] + 0, c_arch[c] + 0, c_gate[c] + 0
+            }
+            miss = 0; miss_list = ""
+            for (mi = 1; mi <= mcount; mi++) {
+                k = mlist[mi]
+                if (mgate[k] != "yes") continue
+                if (!(k in seen_row)) {
+                    miss++; miss_list = (miss_list == "" ? k ":both" : miss_list "," k ":both")
+                } else {
+                    if (row_ref_missing[k]) { miss++; miss_list = (miss_list == "" ? k ":reference" : miss_list "," k ":reference") }
+                    if (row_pks_missing[k]) { miss++; miss_list = (miss_list == "" ? k ":pikes" : miss_list "," k ":pikes") }
+                }
+            }
+            printf "incompleteness\tunclassified=%d\tunclassified_rows=%s\tmissing_required=%d\tmissing_required_rows=%s\tempty_observation=no\tmalformed=no\tduplicate_keys=no\tschema_match=yes\n", \
+                unclassified, (unclassified_list == "" ? "none" : unclassified_list), miss, (miss_list == "" ? "none" : miss_list)
             printf "summary\trows=%d\tmatch=%d\tdiff=%d\tunknown=%d\tarchitectural_difference=%d\n", n_rows, n_match, n_diff, n_unknown, n_arch
         }
-    ' "$_sorted" > "$_out"
+    ' "$_sorted" > "$_rep" 2>"${_out}.err"; then
+        _err="$(head -n1 "${_out}.err" 2>/dev/null || true)"
+        rm -f "$_sorted" "$_rep" "${_out}.err"
+        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
+        return 2
+    fi
+    rm -f "${_out}.err"
+    mv "$_rep" "$_out"
     rm -f "$_sorted"
     return 0
 }
@@ -144,39 +285,40 @@ compare_observations() {
 run_self_test() {
     _sf="$OUT/self-test"
     mkdir -p "$_sf"
-    ROLE_REF=reference ROLE_PKS=pikes
-    compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
-        "/pikes/lab/compat-fixtures/pikes-contract-fixture.txt" "$_sf/compare.txt"
-    _crc=$?
-    if [ "$_crc" != "0" ]; then
+    if ! compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
+        "/pikes/lab/compat-fixtures/pikes-contract-fixture.txt" "$_sf/compare.txt"; then
         printf 'result=FAIL reason=fixture_compare_schema_error\n' > "$_sf/result.txt"
         receipt "mode=self-test result=FAIL reason=fixture_compare_schema_error"
         return 1
     fi
     _ok=1
     _expect_row() {
-        _key="$1"; _cat="$2"; _rv="$3"; _pv="$4"; _st="$5"
-        grep -q "^row	${_key}	${_cat}	${_rv}	${_pv}	${_st}$" "$_sf/compare.txt" || {
-            log "self-test: missing expected row $_key $_cat $_rv $_pv $_st"
+        _key="$1"; _cat="$2"; _gate="$3"; _rv="$4"; _pv="$5"; _st="$6"
+        grep -q "^row	${_key}	${_cat}	${_gate}	${_rv}	${_pv}	${_st}$" "$_sf/compare.txt" || {
+            log "self-test: missing expected row $_key $_cat $_gate $_rv $_pv $_st"
             _ok=0
         }
     }
-    _expect_row protocol.wl_compositor compat_required 6 5 DIFF
-    _expect_row protocol.xdg_wm_base compat_required 6 1 DIFF
-    _expect_row protocol.zwlr_layer_shell_v1 compat_required 4 4 MATCH
-    _expect_row workspace.count compat_required 10 3 DIFF
-    _expect_row workspace.active compat_required 1 1 MATCH
-    _expect_row client.foot.mapped compat_required yes yes MATCH
-    _expect_row ipc.surface compat_required hyprland-socket1+socket2 pikes-native-ctl+adapter DIFF
-    _expect_row ipc.hyprctl compat_required supported unsupported_explicit DIFF
-    _expect_row recovery.worker_restart pikes_specific_advantage not_applicable_no_worker_architecture supported_preserves_client_connection ARCHITECTURAL_DIFFERENCE
-    _expect_row layer.waybar.mapped compat_required yes unknown UNKNOWN
+    grep -q '^schema=compat-compare/2$' "$_sf/compare.txt" || { log "self-test: missing compat-compare/2 schema"; _ok=0; }
+    grep -q '^category	required_omarchy	rows=' "$_sf/compare.txt" || { log "self-test: missing category summary"; _ok=0; }
+    grep -q '^incompleteness	unclassified=' "$_sf/compare.txt" || { log "self-test: missing incompleteness line"; _ok=0; }
+    _expect_row protocol.wl_compositor required_app_interop yes 6 5 DIFF
+    _expect_row protocol.xdg_wm_base required_app_interop yes 6 1 DIFF
+    _expect_row protocol.zwlr_layer_shell_v1 required_omarchy yes 4 4 MATCH
+    _expect_row workspace.count required_omarchy yes 10 3 DIFF
+    _expect_row workspace.active required_omarchy yes 1 1 MATCH
+    _expect_row client.foot.mapped required_app_interop yes yes yes MATCH
+    _expect_row config.accepted required_omarchy yes hyprland-lua-subset colors-toml-3key DIFF
+    _expect_row ipc.surface required_omarchy yes hyprland-socket1+socket2 pikes-native-ctl+adapter DIFF
+    _expect_row ipc.hyprctl required_omarchy yes supported unsupported_explicit DIFF
+    _expect_row recovery.worker_restart pikes_advantage no not_applicable_no_worker_architecture supported_preserves_client_connection ARCHITECTURAL_DIFFERENCE
+    _expect_row layer.waybar.mapped required_omarchy yes yes unknown UNKNOWN
     # A key present on only one side is a compatibility gap (DIFF), not UNKNOWN;
     # only the explicit token `unknown` is UNKNOWN.
     grep -v '^protocol\.wl_shm=' "/pikes/lab/compat-fixtures/pikes-contract-fixture.txt" > "$_sf/pikes-missing.txt"
     if compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
         "$_sf/pikes-missing.txt" "$_sf/missing-compare.txt"; then
-        grep -q '^row	protocol\.wl_shm	compat_required	2	missing	DIFF$' "$_sf/missing-compare.txt" || {
+        grep -q '^row	protocol\.wl_shm	required_app_interop	yes	2	missing	DIFF$' "$_sf/missing-compare.txt" || {
             log "self-test: missing key was not classified DIFF"
             _ok=0
         }
@@ -184,12 +326,30 @@ run_self_test() {
         log "self-test: missing-key fixture compare failed schema"
         _ok=0
     fi
-    # Schema/role mismatch must fail closed.
+    # Schema/role mismatch, malformed lines, duplicate keys and empty sets fail closed.
     sed 's/^schema=.*/schema=compat-observation\/999/' \
         "/pikes/lab/compat-fixtures/pikes-contract-fixture.txt" > "$_sf/bad-schema.txt"
     if compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
         "$_sf/bad-schema.txt" "$_sf/bad-compare.txt" 2>/dev/null; then
         log "self-test: schema mismatch was accepted"
+        _ok=0
+    fi
+    { cat "/pikes/lab/compat-fixtures/pikes-contract-fixture.txt"; printf 'truncated_no_equals\n'; } > "$_sf/malformed.txt"
+    if compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
+        "$_sf/malformed.txt" "$_sf/malformed-compare.txt" 2>/dev/null; then
+        log "self-test: malformed observation was accepted"
+        _ok=0
+    fi
+    { cat "/pikes/lab/compat-fixtures/pikes-contract-fixture.txt"; printf 'protocol.wl_shm=2\n'; } > "$_sf/dup.txt"
+    if compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
+        "$_sf/dup.txt" "$_sf/dup-compare.txt" 2>/dev/null; then
+        log "self-test: duplicate observation key was accepted"
+        _ok=0
+    fi
+    printf 'schema=compat-observation/1\nrole=pikes\nreference=empty-fixture\n' > "$_sf/empty.txt"
+    if compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
+        "$_sf/empty.txt" "$_sf/empty-compare.txt" 2>/dev/null; then
+        log "self-test: empty observation was accepted"
         _ok=0
     fi
     if [ "$_ok" = "1" ]; then
@@ -199,6 +359,442 @@ run_self_test() {
     fi
     printf 'result=FAIL scope=harness-contract-only\n' > "$_sf/result.txt"
     receipt "mode=self-test result=FAIL scope=harness-contract-only"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Release compatibility gate (fail-closed). Not part of diagnostic compare/all.
+# ---------------------------------------------------------------------------
+gate_evaluate() {
+    _ge_cmp="$1"; _ge_manifest="$2"; _ge_out="$3"
+    _ge_msha="${4:-$(sha256_of "$_ge_manifest")}"
+    if ! awk -v cmp="$_ge_cmp" -v manifest="$_ge_manifest" -v out="$_ge_out" \
+        -v mrel="$MANIFEST_REL" -v msha="$_ge_msha" '
+        function fail_out(msg) {
+            printf "schema=compat-gate/1\nmanifest=%s\nmanifest_schema=compat-requirements/1\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=%s\n", mrel, msha, msg > out
+            close(out)
+            exit 1
+        }
+        function parse_manifest(path,    line, parts, k, cat, gate, rat, n, nsch, nr) {
+            nsch = 0; nr = 0; mreq_total = 0
+            while ((getline line < path) > 0) {
+                if (line ~ /^[[:space:]]*$/) continue
+                if (line ~ /^#/) continue
+                if (line ~ /^schema=/) {
+                    if (line != "schema=compat-requirements/1") fail_out("manifest_schema_mismatch")
+                    nsch++; continue
+                }
+                n = split(line, parts, "\t")
+                if (n != 4) fail_out("manifest_malformed_line")
+                k = parts[1]; cat = parts[2]; gate = parts[3]; rat = parts[4]
+                if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail_out("manifest_invalid_row_id")
+                if (k in mcat) fail_out("manifest_duplicate_row_id:" k)
+                if (!(cat in valid_cat)) fail_out("manifest_invalid_category:" k)
+                if (gate != "yes" && gate != "no") fail_out("manifest_invalid_gate_flag:" k)
+                if (gate == "yes" && cat != "required_omarchy" && cat != "required_app_interop") fail_out("manifest_gate_category_mismatch:" k)
+                if (rat == "") fail_out("manifest_missing_rationale:" k)
+                mcat[k] = cat; mgate[k] = gate; mrow[k] = 1; nr++
+                mlist[nr] = k
+                if (gate == "yes") mreq_total++
+            }
+            close(path)
+            if (nsch != 1) fail_out("manifest_missing_or_duplicate_schema")
+            if (nr < 1) fail_out("manifest_empty")
+            mcount = nr
+        }
+        function field_val(fld, key,    a) {
+            if (split(fld, a, "=") != 2) fail_out("malformed_count_field:" key)
+            if (a[1] != key) fail_out("unexpected_count_field:" key)
+            if (a[2] !~ /^[0-9]+$/) fail_out("non_numeric_count:" key)
+            return a[2] + 0
+        }
+        function field_text(fld, key,    a, i) {
+            i = index(fld, "=")
+            if (i <= 1) fail_out("malformed_text_field:" key)
+            if (substr(fld, 1, i - 1) != key) fail_out("unexpected_text_field:" key)
+            return substr(fld, i + 1)
+        }
+        function expected_status(cat, rv, pv) {
+            if (rv == "unknown" || pv == "unknown") return "UNKNOWN"
+            if (cat == "pikes_advantage" && rv == "not_applicable_no_worker_architecture" && pv ~ /^supported/) return "ARCHITECTURAL_DIFFERENCE"
+            if (rv == "missing" || pv == "missing" || rv == "" || pv == "") return "DIFF"
+            if (rv == pv) return "MATCH"
+            return "DIFF"
+        }
+        BEGIN {
+            FS = "\t"
+            valid_cat["required_omarchy"] = 1
+            valid_cat["required_app_interop"] = 1
+            valid_cat["optional"] = 1
+            valid_cat["intentional_exclusion"] = 1
+            valid_cat["pikes_advantage"] = 1
+            cat_order[1] = "required_omarchy"
+            cat_order[2] = "required_app_interop"
+            cat_order[3] = "optional"
+            cat_order[4] = "intentional_exclusion"
+            cat_order[5] = "pikes_advantage"
+            parse_manifest(manifest)
+            if (mreq_total < 1) fail_out("manifest_has_no_required_for_gate_rows")
+            n_schema = 0; n_summary = 0; n_inc = 0; n_ref_role = 0; n_pks_role = 0
+            n_rows = 0; n_cat_lines = 0
+            t_match = 0; t_diff = 0; t_unknown = 0; t_arch = 0
+            n_manifest_missing = 0
+            line = ""
+            while ((getline line < cmp) > 0) {
+                if (line == "") fail_out("malformed_blank_line_in_compare")
+                if (line ~ /^schema=/) {
+                    if (line != "schema=compat-compare/2") fail_out("compare_schema_mismatch")
+                    n_schema++; continue
+                }
+                if (line ~ /^reference_role=/) {
+                    if (line != "reference_role=reference") fail_out("compare_reference_role_mismatch")
+                    n_ref_role++; continue
+                }
+                if (line ~ /^pikes_role=/) {
+                    if (line != "pikes_role=pikes") fail_out("compare_pikes_role_mismatch")
+                    n_pks_role++; continue
+                }
+                if (line ~ /^classification_manifest=/ || line ~ /^classification_schema=/ || line ~ /^manifest_sha256=/) continue
+                n = split(line, f, "\t")
+                if (f[1] == "row") {
+                    if (n != 7) fail_out("malformed_compare_row")
+                    k = f[2]; cat = f[3]; gate = f[4]; rv = f[5]; pv = f[6]; st = f[7]
+                    if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail_out("invalid_row_key")
+                    if (k in seen_row) fail_out("duplicate_compare_row:" k)
+                    seen_row[k] = 1
+                    if (!(cat in valid_cat) && cat != "UNCLASSIFIED") fail_out("invalid_row_category:" k)
+                    if (gate != "yes" && gate != "no") fail_out("invalid_row_gate_flag:" k)
+                    if (st != "MATCH" && st != "DIFF" && st != "UNKNOWN" && st != "ARCHITECTURAL_DIFFERENCE") fail_out("invalid_row_status:" k)
+                    if (rv == "" || pv == "") fail_out("empty_row_value:" k)
+                    if (rv != "missing" && rv !~ /^[A-Za-z0-9_.:+\/-]+$/) fail_out("malformed_row_value:" k)
+                    if (pv != "missing" && pv !~ /^[A-Za-z0-9_.:+\/-]+$/) fail_out("malformed_row_value:" k)
+                    if (k in mcat) {
+                        if (cat != mcat[k]) fail_out("row_category_manifest_mismatch:" k)
+                        if (gate != mgate[k]) fail_out("row_gate_manifest_mismatch:" k)
+                    } else {
+                        if (cat != "UNCLASSIFIED") fail_out("unlisted_row_not_unclassified:" k)
+                        if (gate != "no") fail_out("unlisted_row_gate_flag_invalid:" k)
+                    }
+                    if (st != expected_status(cat, rv, pv)) fail_out("inconsistent_row_status:" k)
+                    r_key[++n_rows] = k
+                    r_cat[k] = cat; r_gate[k] = gate; r_rv[k] = rv; r_pv[k] = pv; r_st[k] = st
+                    if (st == "MATCH") t_match++
+                    else if (st == "DIFF") t_diff++
+                    else if (st == "UNKNOWN") t_unknown++
+                    else if (st == "ARCHITECTURAL_DIFFERENCE") t_arch++
+                    if (cat in valid_cat) {
+                        c_rows[cat]++
+                        if (st == "MATCH") c_match[cat]++
+                        else if (st == "DIFF") c_diff[cat]++
+                        else if (st == "UNKNOWN") c_unknown[cat]++
+                        else if (st == "ARCHITECTURAL_DIFFERENCE") c_arch[cat]++
+                        if (gate == "yes") c_gate[cat]++
+                    } else {
+                        unclassified_rows++
+                    }
+                } else if (f[1] == "category") {
+                    if (n != 8) fail_out("malformed_category_line")
+                    cname = f[2]
+                    if (!(cname in valid_cat)) fail_out("invalid_category_line")
+                    if (cname in cat_seen) fail_out("duplicate_category_line:" cname)
+                    cat_seen[cname] = 1; n_cat_lines++
+                    cat_l_rows[cname] = field_val(f[3], "rows")
+                    cat_l_match[cname] = field_val(f[4], "match")
+                    cat_l_diff[cname] = field_val(f[5], "diff")
+                    cat_l_unknown[cname] = field_val(f[6], "unknown")
+                    cat_l_arch[cname] = field_val(f[7], "architectural_difference")
+                    cat_l_gate[cname] = field_val(f[8], "required_for_gate")
+                } else if (f[1] == "incompleteness") {
+                    if (n != 9) fail_out("malformed_incompleteness_line")
+                    n_inc++
+                    inc_unclassified = field_val(f[2], "unclassified")
+                    inc_unclassified_rows = field_text(f[3], "unclassified_rows")
+                    inc_missing_required = field_val(f[4], "missing_required")
+                    inc_missing_rows = field_text(f[5], "missing_required_rows")
+                    if (f[6] != "empty_observation=no" || f[7] != "malformed=no" || f[8] != "duplicate_keys=no" || f[9] != "schema_match=yes") fail_out("inconsistent_incompleteness_flags")
+                } else if (f[1] == "summary") {
+                    if (n != 6) fail_out("malformed_summary_line")
+                    n_summary++
+                    sum_rows = field_val(f[2], "rows")
+                    sum_match = field_val(f[3], "match")
+                    sum_diff = field_val(f[4], "diff")
+                    sum_unknown = field_val(f[5], "unknown")
+                    sum_arch = field_val(f[6], "architectural_difference")
+                } else {
+                    fail_out("unknown_compare_line")
+                }
+            }
+            close(cmp)
+            if (n_schema != 1) fail_out("missing_or_duplicate_compare_schema")
+            if (n_ref_role != 1 || n_pks_role != 1) fail_out("missing_or_duplicate_compare_roles")
+            if (n_summary != 1) fail_out("missing_or_duplicate_summary")
+            if (n_inc != 1) fail_out("missing_or_duplicate_incompleteness")
+            if (n_cat_lines != 5) fail_out("missing_or_duplicate_category_lines")
+            if (n_rows < 1) fail_out("empty_compare_rows")
+            if (sum_rows != n_rows || sum_match != t_match || sum_diff != t_diff || sum_unknown != t_unknown || sum_arch != t_arch) fail_out("inconsistent_summary_counts")
+            if (inc_unclassified != unclassified_rows) fail_out("inconsistent_unclassified_count")
+            for (i = 1; i <= 5; i++) {
+                c = cat_order[i]
+                if (!(c in cat_seen)) fail_out("missing_category_line:" c)
+                if (cat_l_rows[c] != c_rows[c] + 0) fail_out("inconsistent_category_rows:" c)
+                if (cat_l_match[c] != c_match[c] + 0) fail_out("inconsistent_category_match:" c)
+                if (cat_l_diff[c] != c_diff[c] + 0) fail_out("inconsistent_category_diff:" c)
+                if (cat_l_unknown[c] != c_unknown[c] + 0) fail_out("inconsistent_category_unknown:" c)
+                if (cat_l_arch[c] != c_arch[c] + 0) fail_out("inconsistent_category_arch:" c)
+                if (cat_l_gate[c] != c_gate[c] + 0) fail_out("inconsistent_category_gate:" c)
+            }
+            missing_observed = 0
+            for (mi = 1; mi <= mcount; mi++) {
+                k = mlist[mi]
+                if (mgate[k] != "yes") continue
+                if (!(k in seen_row)) missing_observed++
+                else if (r_rv[k] == "missing" || r_pv[k] == "missing") missing_observed++
+            }
+            if (inc_missing_required != missing_observed) fail_out("inconsistent_missing_required_count")
+
+            # Gate evaluation: required rows must MATCH; unclassified and
+            # missing required rows fail; optional/intentional/pikes advantage
+            # non-match is reported but never gates.
+            required_total = mreq_total
+            req_match = 0; req_fail = 0; req_missing_value = 0; missing_manifest = 0
+            n_fail = 0; n_missing = 0; n_unclass = 0; n_ng = 0
+            opt_nonmatch = 0; int_nonmatch = 0; pikes_nonmatch = 0; other_nonmatch = 0
+            for (mi = 1; mi <= mcount; mi++) {
+                k = mlist[mi]
+                if (mgate[k] != "yes") continue
+                if (!(k in seen_row)) {
+                    missing_manifest++
+                    miss_key[++n_missing] = k
+                    continue
+                }
+                cat = r_cat[k]; rv = r_rv[k]; pv = r_pv[k]; st = r_st[k]
+                if (rv == "missing" || pv == "missing") {
+                    req_fail++; req_missing_value++; n_fail++
+                    fail_key[n_fail] = k; fail_cat[n_fail] = cat; fail_st[n_fail] = st; fail_rv[n_fail] = rv; fail_pv[n_fail] = pv; fail_reason[n_fail] = "missing_required_value"
+                } else if (st != "MATCH") {
+                    req_fail++; n_fail++
+                    fail_key[n_fail] = k; fail_cat[n_fail] = cat; fail_st[n_fail] = st; fail_rv[n_fail] = rv; fail_pv[n_fail] = pv
+                    if (st == "UNKNOWN") fail_reason[n_fail] = "required_unknown"
+                    else if (st == "DIFF") fail_reason[n_fail] = "required_diff"
+                    else if (st == "ARCHITECTURAL_DIFFERENCE") fail_reason[n_fail] = "required_architectural_difference"
+                    else fail_reason[n_fail] = "required_nonmatch"
+                } else req_match++
+            }
+            for (i = 1; i <= n_rows; i++) {
+                k = r_key[i]; cat = r_cat[k]; st = r_st[k]
+                if (cat == "UNCLASSIFIED") {
+                    n_unclass++; unclass_key[n_unclass] = k
+                    continue
+                }
+                if (cat ~ /^required_/ && r_gate[k] == "yes") continue
+                if (st != "MATCH") {
+                    n_ng++; ng_key[n_ng] = k; ng_cat[n_ng] = cat; ng_st[n_ng] = st
+                    if (cat == "optional") opt_nonmatch++
+                    else if (cat == "intentional_exclusion") int_nonmatch++
+                    else if (cat == "pikes_advantage") pikes_nonmatch++
+                    else other_nonmatch++
+                }
+            }
+            reason = "none"
+            if (req_fail > 0) reason = "required_rows_failed"
+            if (missing_manifest > 0) reason = (reason == "none" ? "missing_required_rows" : reason "+missing_required_rows")
+            if (n_unclass > 0) reason = (reason == "none" ? "unclassified_rows" : reason "+unclassified_rows")
+            failed = (req_fail > 0 || missing_manifest > 0 || n_unclass > 0)
+            printf "schema=compat-gate/1\n" > out
+            printf "manifest=%s\n", mrel > out
+            printf "manifest_schema=compat-requirements/1\n" > out
+            printf "manifest_sha256=%s\n", msha > out
+            printf "compare_schema=compat-compare/2\n" > out
+            printf "validation=PASS\n" > out
+            printf "required_total=%d\n", required_total > out
+            printf "required_match=%d\n", req_match > out
+            printf "required_failed=%d\n", req_fail > out
+            printf "required_missing_value=%d\n", req_missing_value > out
+            printf "missing_required_rows=%d\n", missing_manifest > out
+            printf "unclassified_rows=%d\n", n_unclass > out
+            printf "optional_nonmatch=%d\n", opt_nonmatch > out
+            printf "intentional_exclusion_nonmatch=%d\n", int_nonmatch > out
+            printf "pikes_advantage_nonmatch=%d\n", pikes_nonmatch > out
+            printf "other_non_gating_nonmatch=%d\n", other_nonmatch > out
+            printf "summary\trows=%d\tmatch=%d\tdiff=%d\tunknown=%d\tarchitectural_difference=%d\n", n_rows, t_match, t_diff, t_unknown, t_arch > out
+            for (i = 1; i <= 5; i++) {
+                c = cat_order[i]
+                printf "category\t%s\trows=%d\tmatch=%d\tdiff=%d\tunknown=%d\tarchitectural_difference=%d\trequired_for_gate=%d\n", \
+                    c, c_rows[c] + 0, c_match[c] + 0, c_diff[c] + 0, c_unknown[c] + 0, c_arch[c] + 0, c_gate[c] + 0 > out
+            }
+            for (i = 1; i <= n_fail; i++) {
+                printf "failed\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", fail_key[i], fail_cat[i], "yes", fail_st[i], fail_rv[i], fail_pv[i], fail_reason[i] > out
+            }
+            for (i = 1; i <= n_missing; i++) {
+                printf "missing_required\t%s\t%s\tboth\n", miss_key[i], (miss_key[i] in mcat ? mcat[miss_key[i]] : "UNCLASSIFIED") > out
+            }
+            for (i = 1; i <= n_unclass; i++) {
+                printf "unclassified\t%s\t%s\n", unclass_key[i], r_st[unclass_key[i]] > out
+            }
+            for (i = 1; i <= n_ng; i++) {
+                printf "non_gating\t%s\t%s\t%s\n", ng_key[i], ng_cat[i], ng_st[i] > out
+            }
+            if (failed) {
+                printf "status=FAIL\n" > out
+                printf "reason=%s\n", reason > out
+                close(out)
+                exit 1
+            }
+            printf "status=PASS\n" > out
+            printf "reason=none\n" > out
+            close(out)
+            exit 0
+        }
+    '; then
+        if [ ! -s "$_ge_out" ] || ! grep -q '^status=' "$_ge_out" 2>/dev/null; then
+            printf 'schema=compat-gate/1\nmanifest=%s\nmanifest_schema=compat-requirements/1\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=gate_evaluator_error\n' \
+                "$MANIFEST_REL" "$_ge_msha" > "$_ge_out"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+run_gate() {
+    _g_ref="$1"; _g_pks="$2"; _g_dir="$3"; _g_manifest="${4:-$MANIFEST_PATH}"
+    mkdir -p "$_g_dir"
+    _g_cmp="$_g_dir/compare.txt"; _g_gate="$_g_dir/gate.txt"
+    _g_msha="$(sha256_of "$_g_manifest")"
+    if [ ! -f "$_g_ref" ] || [ ! -f "$_g_pks" ] || [ ! -f "$_g_manifest" ]; then
+        {
+            printf 'schema=compat-gate/1\n'
+            printf 'manifest=%s\n' "$MANIFEST_REL"
+            printf 'manifest_sha256=%s\n' "$_g_msha"
+            printf 'validation=FAIL\nstatus=FAIL\nreason=missing_input\n'
+        } > "$_g_gate"
+        return 1
+    fi
+    _g_cmp_rc=0
+    compare_observations "$_g_ref" "$_g_pks" "$_g_cmp" "$_g_manifest" || _g_cmp_rc=$?
+    if [ "$_g_cmp_rc" != "0" ]; then
+        _g_err="$(awk -F= '$1 == "error" { print $2; exit }' "$_g_cmp" 2>/dev/null || true)"
+        {
+            printf 'schema=compat-gate/1\n'
+            printf 'manifest=%s\nmanifest_schema=compat-requirements/1\nmanifest_sha256=%s\n' "$MANIFEST_REL" "$_g_msha"
+            printf 'compare_schema=compat-compare/2\nvalidation=FAIL\nstatus=FAIL\nreason=observation_validation_failed\ndetail=%s\n' "${_g_err:-compare_failed}"
+        } > "$_g_gate"
+        return 1
+    fi
+    _g_rc=0
+    gate_evaluate "$_g_cmp" "$_g_manifest" "$_g_gate" "$_g_msha" || _g_rc=$?
+    return "$_g_rc"
+}
+
+# Generate a complete gate self-test observation pair derived from the tracked
+# manifest. Modes: pass, req_diff, req_unknown, req_missing_one,
+# req_missing_both, optional_diff, unclassified.
+gate_fixture_gen() {
+    _gm="$1"; _gr="$2"; _gp="$3"
+    awk -F '\t' -v mode="$_gm" -v ref="$_gr" -v pks="$_gp" '
+        BEGIN {
+            printf "schema=compat-observation/1\nrole=reference\nreference=gate-selftest-fixture-not-hyprland-evidence\n" > ref
+            printf "schema=compat-observation/1\nrole=pikes\nreference=gate-selftest-fixture-not-pikes-evidence\n" > pks
+        }
+        /^#/ || /^[[:space:]]*$/ { next }
+        /^schema=/ { next }
+        {
+            k = $1; cat = $2; gate = $3
+            rv = "v"; pv = "v"
+            if (cat == "pikes_advantage") { rv = "not_applicable_no_worker_architecture"; pv = "supported_preserves_client_connection" }
+            if (mode == "req_diff" && k == "protocol.wl_compositor") pv = "v2"
+            if (mode == "req_unknown" && k == "protocol.wl_compositor") pv = "unknown"
+            if (mode == "optional_diff" && cat == "optional") pv = "v2"
+            if (mode == "optional_diff" && cat == "intentional_exclusion") pv = "v2"
+            if (mode == "req_missing_one" && k == "protocol.wl_compositor") { printf "%s=%s\n", k, rv > ref; next }
+            if (mode == "req_missing_both" && k == "protocol.wl_compositor") next
+            printf "%s=%s\n", k, rv > ref
+            printf "%s=%s\n", k, pv > pks
+        }
+        END {
+            if (mode == "unclassified") {
+                printf "protocol.unclassified_future=1\n" > ref
+                printf "protocol.unclassified_future=1\n" > pks
+            }
+            close(ref); close(pks)
+        }
+    ' "$MANIFEST_PATH"
+}
+
+# Gate self-test matrix (a)-(g) + report validation: harness-contract only.
+run_gate_self_test() {
+    _gst="$OUT/gate-self-test"
+    mkdir -p "$_gst/cases"
+    : > "$_gst/results.txt"
+    _ok=1
+    _gst_case() {
+        _name="$1"; _expect="$2"; _ref="$3"; _pks="$4"
+        _dir="$_gst/cases/$_name"
+        mkdir -p "$_dir"
+        _rc=0
+        run_gate "$_ref" "$_pks" "$_dir" "$MANIFEST_PATH" || _rc=$?
+        _status="$(awk -F= '$1 == "status" { print $2; exit }' "$_dir/gate.txt" 2>/dev/null || true)"
+        _reason="$(awk -F= '$1 == "reason" { print $2; exit }' "$_dir/gate.txt" 2>/dev/null || true)"
+        printf 'case=%s expect=%s gate_rc=%s status=%s reason=%s\n' "$_name" "$_expect" "$_rc" "${_status:-none}" "${_reason:-none}" >> "$_gst/results.txt"
+        if [ "$_expect" = "PASS" ]; then
+            if [ "$_rc" != "0" ] || [ "$_status" != "PASS" ]; then
+                log "gate-self-test: case $_name expected PASS got rc=$_rc status=${_status:-none}"
+                _ok=0
+            fi
+        else
+            if [ "$_rc" = "0" ] || [ "$_status" != "FAIL" ]; then
+                log "gate-self-test: case $_name expected FAIL got rc=$_rc status=${_status:-none}"
+                _ok=0
+            fi
+        fi
+    }
+    for _c in pass req_diff req_unknown req_missing_one req_missing_both optional_diff unclassified; do
+        mkdir -p "$_gst/cases/$_c"
+        gate_fixture_gen "$_c" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt"
+        _exp=FAIL
+        [ "$_c" = "pass" ] && _exp=PASS
+        [ "$_c" = "optional_diff" ] && _exp=PASS
+        _gst_case "$_c" "$_exp" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt"
+    done
+    _base_ref="$_gst/cases/pass/ref.txt"
+    _base_pks="$_gst/cases/pass/pks.txt"
+    # (d) empty observation set -> FAIL
+    mkdir -p "$_gst/cases/empty"
+    printf 'schema=compat-observation/1\nrole=pikes\nreference=gate-selftest-empty\n' > "$_gst/cases/empty/pks.txt"
+    _gst_case empty FAIL "$_base_ref" "$_gst/cases/empty/pks.txt"
+    # (e) truncated/malformed/schema mismatch/duplicate/missing role -> FAIL
+    mkdir -p "$_gst/cases/schema_mismatch" "$_gst/cases/malformed" "$_gst/cases/duplicate_key" "$_gst/cases/missing_role" "$_gst/cases/truncated"
+    sed 's/^schema=.*/schema=compat-observation\/999/' "$_base_pks" > "$_gst/cases/schema_mismatch/pks.txt"
+    _gst_case schema_mismatch FAIL "$_base_ref" "$_gst/cases/schema_mismatch/pks.txt"
+    { cat "$_base_pks"; printf 'truncated_no_equals\n'; } > "$_gst/cases/malformed/pks.txt"
+    _gst_case malformed FAIL "$_base_ref" "$_gst/cases/malformed/pks.txt"
+    { cat "$_base_pks"; printf 'protocol.wl_compositor=v\n'; } > "$_gst/cases/duplicate_key/pks.txt"
+    _gst_case duplicate_key FAIL "$_base_ref" "$_gst/cases/duplicate_key/pks.txt"
+    grep -v '^role=' "$_base_pks" > "$_gst/cases/missing_role/pks.txt"
+    _gst_case missing_role FAIL "$_base_ref" "$_gst/cases/missing_role/pks.txt"
+    head -n 5 "$_base_pks" > "$_gst/cases/truncated/pks.txt"
+    _gst_case truncated FAIL "$_base_ref" "$_gst/cases/truncated/pks.txt"
+    # Inconsistent/truncated compare report must also be rejected by gate_evaluate.
+    mkdir -p "$_gst/cases/report_bad_counts" "$_gst/cases/report_truncated"
+    awk -F '\t' -v OFS='\t' '$1 == "summary" { $2 = "rows=999" } { print }' \
+        "$_gst/cases/pass/compare.txt" > "$_gst/cases/report_bad_counts/compare.txt"
+    _rc=0
+    gate_evaluate "$_gst/cases/report_bad_counts/compare.txt" "$MANIFEST_PATH" "$_gst/cases/report_bad_counts/gate.txt" || _rc=$?
+    _status="$(awk -F= '$1 == "status" { print $2; exit }' "$_gst/cases/report_bad_counts/gate.txt" 2>/dev/null || true)"
+    printf 'case=report_bad_counts expect=FAIL gate_rc=%s status=%s\n' "$_rc" "${_status:-none}" >> "$_gst/results.txt"
+    if [ "$_rc" = "0" ] || [ "$_status" != "FAIL" ]; then log "gate-self-test: report_bad_counts expected FAIL"; _ok=0; fi
+    awk '$1 != "summary"' "$_gst/cases/pass/compare.txt" > "$_gst/cases/report_truncated/compare.txt"
+    _rc=0
+    gate_evaluate "$_gst/cases/report_truncated/compare.txt" "$MANIFEST_PATH" "$_gst/cases/report_truncated/gate.txt" || _rc=$?
+    _status="$(awk -F= '$1 == "status" { print $2; exit }' "$_gst/cases/report_truncated/gate.txt" 2>/dev/null || true)"
+    printf 'case=report_truncated expect=FAIL gate_rc=%s status=%s\n' "$_rc" "${_status:-none}" >> "$_gst/results.txt"
+    if [ "$_rc" = "0" ] || [ "$_status" != "FAIL" ]; then log "gate-self-test: report_truncated expected FAIL"; _ok=0; fi
+    if [ "$_ok" = "1" ]; then
+        printf 'result=PASS scope=harness-contract-only fixture_backed=yes real_hyprland_execution=no\n' > "$_gst/result.txt"
+        receipt "mode=gate-self-test result=PASS scope=harness-contract-only real_hyprland_execution=no"
+        return 0
+    fi
+    printf 'result=FAIL scope=harness-contract-only\n' > "$_gst/result.txt"
+    receipt "mode=gate-self-test result=FAIL scope=harness-contract-only"
     return 1
 }
 
@@ -891,6 +1487,8 @@ run_all() {
         if [ "$_cmp_rc" = "0" ]; then _cmp_status=available; else _cmp_status=compare_schema_error; fi
     fi
     _cmp_summary="$(awk -F '\t' '$1 == "summary" { print $2 " " $3 " " $4 " " $5 " " $6; exit }' "$OUT/compare.txt" 2>/dev/null || true)"
+    _cmp_classification="$(awk -F '\t' '$1 == "category" { for (i = 3; i <= 8; i++) { split($i, a, "="); v[a[1]] = a[2] } printf "%s%s[rows=%s match=%s diff=%s unknown=%s arch=%s gate=%s]", (n++ ? ";" : ""), $2, v["rows"], v["match"], v["diff"], v["unknown"], v["architectural_difference"], v["required_for_gate"] }' "$OUT/compare.txt" 2>/dev/null || true)"
+    _cmp_incomplete="$(awk -F '\t' '$1 == "incompleteness" { print $2 " " $3 " " $4 " " $5; exit }' "$OUT/compare.txt" 2>/dev/null || true)"
     if [ "$_real" = "yes" ]; then
         _scope=guest-qemu-tcg-llvmpipe-virtio-gpu-vkms-real-pinned-hyprland-plus-pikes-lab-no-real-omarchy-shell-no-physical-gpu
     else
@@ -906,7 +1504,12 @@ run_all() {
         printf 'real_hyprland_executed=%s\n' "$_real"
         printf 'pikes_observation=%s\n' "$([ "$_pk_rc" = "0" ] && echo PASS || echo FAIL)"
         printf 'differential_comparison=%s\n' "$_cmp_status"
+        printf 'comparison_schema=compat-compare/2\n'
         printf 'comparison_summary=%s\n' "${_cmp_summary:-none}"
+        printf 'comparison_classification=%s\n' "${_cmp_classification:-none}"
+        printf 'comparison_incompleteness=%s\n' "${_cmp_incomplete:-none}"
+        printf 'classification_manifest=%s\n' "$MANIFEST_REL"
+        printf 'release_gate=separate_command_compat-gate_not_run_by_diagnostic_all\n'
         printf 'evidence_scope=%s\n' "$_scope"
     } > "$OUT/summary.txt"
     if [ "$_ok" != "1" ] || [ "$_pk_rc" != "0" ] || [ "$_cmp_rc" != "0" ] || [ "$_guest_rc" = "1" ]; then
@@ -927,11 +1530,28 @@ case "$MODE" in
     guest) run_guest ;;
     pikes) run_pikes ;;
     compare)
-        ROLE_REF=reference ROLE_PKS=pikes
         [ -f "$REF_FILE" ] || { receipt "mode=compare result=FAIL reason=missing_reference_file"; exit 2; }
         [ -f "$PIKES_FILE" ] || { receipt "mode=compare result=FAIL reason=missing_pikes_file"; exit 2; }
         compare_observations "$REF_FILE" "$PIKES_FILE" "$OUT/compare.txt" || { receipt "mode=compare result=FAIL reason=schema_error"; exit 2; }
         receipt "mode=compare result=PASS output=/lab/out/compare.txt"
         ;;
+    gate)
+        [ -f "$REF_FILE" ] || { receipt "mode=gate result=FAIL reason=missing_reference_file"; exit 2; }
+        [ -f "$PIKES_FILE" ] || { receipt "mode=gate result=FAIL reason=missing_pikes_file"; exit 2; }
+        _g_rc=0
+        run_gate "$REF_FILE" "$PIKES_FILE" "$OUT" "$MANIFEST_PATH" || _g_rc=$?
+        _g_status="$(awk -F= '$1 == "status" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
+        _g_reason="$(awk -F= '$1 == "reason" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
+        _g_req="$(awk -F= '$1 == "required_total" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
+        _g_rf="$(awk -F= '$1 == "required_failed" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
+        _g_uc="$(awk -F= '$1 == "unclassified_rows" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
+        if [ "$_g_rc" = "0" ]; then
+            receipt "mode=gate result=PASS required_total=${_g_req:-unknown} required_failed=${_g_rf:-unknown} unclassified=${_g_uc:-unknown}"
+            exit 0
+        fi
+        receipt "mode=gate result=FAIL reason=${_g_reason:-unknown} required_total=${_g_req:-unknown} required_failed=${_g_rf:-unknown} unclassified=${_g_uc:-unknown}"
+        exit 1
+        ;;
+    gate-self-test) run_gate_self_test ;;
     all) run_all ;;
 esac

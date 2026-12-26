@@ -2006,6 +2006,73 @@ cmd_compat_court() {
     return 1
 }
 
+cmd_compat_gate() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    _self=no; _ref=""; _pks=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --self-test) _self=yes; shift ;;
+            --reference) [ $# -ge 2 ] || die "--reference requires a value"; _ref="$2"; shift 2 ;;
+            --pikes) [ $# -ge 2 ] || die "--pikes requires a value"; _pks="$2"; shift 2 ;;
+            *) die "unknown compat-gate option: $1" ;;
+        esac
+    done
+    require_image; compute_budget; refuse_budget; check_disk
+    _out="$(artifact_dir compat-gate)"
+    mkdir -p "$_out"
+    if [ "$_self" = "yes" ]; then
+        _args="--mode gate-self-test"
+    else
+        [ -n "$_ref" ] && [ -n "$_pks" ] || die "compat-gate requires --self-test or --reference PATH --pikes PATH"
+        [ -f "$_ref" ] || die "reference observation file missing: $_ref"
+        [ -f "$_pks" ] || die "pikes observation file missing: $_pks"
+        cp "$_ref" "$_out/reference-input.txt"
+        cp "$_pks" "$_out/pikes-input.txt"
+        _args="--mode gate --reference /lab/out/reference-input.txt --pikes /lab/out/pikes-input.txt"
+    fi
+    _status=0
+    # shellcheck disable=SC2086
+    run_bounded "compat-gate" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_COMPAT_GATE_TIMEOUT" "$_out" "drm" -- \
+        sh /pikes/lab/compat_court.sh $_args || _status=$?
+    _receipt="$_out/receipt.txt"
+    if [ -f "$_out/console.log" ]; then
+        grep -a '^PIKES-COMPAT:' "$_out/console.log" 2>/dev/null | tr -d '\r' > "$_receipt" || true
+    fi
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_out/metrics.txt" 2>/dev/null || true)"
+    log "compat-gate: mode=$([ "$_self" = "yes" ] && echo gate-self-test || echo gate) image=$PIKES_IMAGE_TAG container_exit=$_status timed_out=${_timed:-no}"
+    if [ -f "$_receipt" ]; then
+        log "compat-gate: receipt lines ($(wc -l < "$_receipt")):"
+        head -n 60 "$_receipt" || true
+    fi
+    if [ -f "$_out/gate.txt" ]; then
+        log "compat-gate: gate summary:"
+        grep -E '^(schema|manifest|validation|required_|missing_required|unclassified|optional_|intentional_|pikes_|summary|status|reason|detail)' "$_out/gate.txt" | head -n 40 || true
+        if grep -q '^failed	' "$_out/gate.txt" 2>/dev/null; then
+            log "compat-gate: failed required rows (first 30):"
+            grep '^failed	' "$_out/gate.txt" | head -n 30 || true
+        fi
+        if grep -q '^missing_required	' "$_out/gate.txt" 2>/dev/null; then
+            log "compat-gate: missing required rows (first 30):"
+            grep '^missing_required	' "$_out/gate.txt" | head -n 30 || true
+        fi
+        if grep -q '^unclassified	' "$_out/gate.txt" 2>/dev/null; then
+            log "compat-gate: unclassified rows:"
+            grep '^unclassified	' "$_out/gate.txt" | head -n 30 || true
+        fi
+    fi
+    log "compat-gate: artifacts: $_out"
+    if [ "$_timed" = "yes" ]; then
+        log "compat-gate: FAIL: container timed out after ${PIKES_COMPAT_GATE_TIMEOUT}s"
+        return 1
+    fi
+    if [ "$_status" = "0" ]; then
+        log "compat-gate: PASS (release compatibility gate; scope from gate.txt)"
+        return 0
+    fi
+    log "compat-gate: FAIL (release compatibility gate failed; failing required rows in artifacts)"
+    return 1
+}
+
 cmd_oom_court() {
     need_cmd docker
     require_image; compute_budget; refuse_budget; check_disk
@@ -2133,6 +2200,7 @@ case "$cmd" in
     drm-wb-crash) cmd_drm_wb_crash "$@" ;;
     compat-image) cmd_compat_image "$@" ;;
     compat-court) cmd_compat_court "$@" ;;
+    compat-gate) cmd_compat_gate "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
     clean)   cmd_clean "$@" ;;
     shell)   cmd_shell "$@" ;;
@@ -2231,6 +2299,14 @@ commands:
               typed observation normalization/comparison and fixture-backed
               harness self-test (labeled harness contract only when no real
               reference executed)
+  compat-gate [--self-test | --reference PATH --pikes PATH]
+              fail-closed release compatibility gate: validates observations
+              and compat-compare/2 report, classifies rows from
+              lab/compat-requirements/requirements-v1.tsv and fails when any
+              gating required row is DIFF/UNKNOWN/missing, any observed row is
+              UNCLASSIFIED, or observations/reports are empty/incomplete;
+              --self-test runs fixture-only harness contract cases (not
+              Hyprland evidence)
   omarchy     alias for omarchy-court (pinned Omarchy shell slice court)
   shell -- .. run a command inside the bounded container (source read-only)
   clean [--image] [--target] [--cargo]   remove only pikes-lab resources

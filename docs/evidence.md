@@ -5893,3 +5893,127 @@ storage are now implemented).
   PAM/VT/DRM; auth/diagnose/supervisor-court remains contract-only for real
   Hyprland; budgets/footprint are lab regression measures, not hardware/
   real-time guarantees; full 100k NOT RUN as justified above.
+
+## Record: differential row classification taxonomy and fail-closed release compatibility gate (D72, working tree on 5ac26a3)
+
+- **Scope of change:** no production Rust source/dependency change. Added
+  `lab/compat-requirements/requirements-v1.tsv` (`compat-requirements/1`, 82
+  explicit observed row ids: 14 `required_omarchy`, 30
+  `required_app_interop`, 28 `optional`, 9 `intentional_exclusion`, 1
+  `pikes_advantage`; 44 `required_for_gate=yes`, every row with rationale tied
+  to pinned Omarchy Quattro `v4.6.3` target profile); updated
+  `lab/compat_court.sh` (manifest-classified `compat-compare/2` report with
+  per-category counts, incompleteness and strict observation/report validation;
+  fail-closed `gate_evaluate`/`run_gate`; gate self-test matrix); updated
+  `lab/run` (`compat-gate [--self-test | --reference PATH --pikes PATH]`,
+  help, dispatch); `lab/manifest.env` (`PIKES_COMPAT_GATE_TIMEOUT=300`); docs.
+  No production authority/worker/adapter behavior changed; no new crate; no
+  Python.
+- **Commands actually run (all through `./lab/run` inside Docker; no host
+  cargo/tests; no Python; offline execution):**
+
+  | Command | Result | Fresh artifact / notes |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | `doctor-1798317128`; 4 GiB/0 swap/2 CPU/256 PID, uid/gid 1000, no devices/network/Python, pinned image/Omarchy v4.6.3, 0 s, peak 8,364,032 B |
+  | `./lab/run shell -- sh -n /pikes/lab/compat_court.sh` and `... /pikes/lab/run` | **PASS** | `shell-1798317018`/`shell-1798316944`; both POSIX scripts syntax-checked inside lab |
+  | `./lab/run compat-court --mode self-test` | **PASS (harness contract only)** | `compat-court-1798317017`; report v2 classification, missing-key DIFF, UNKNOWN, schema/malformed/duplicate/empty rejection; `real_hyprland_execution=no` |
+  | `./lab/run compat-gate --self-test` | **PASS (harness contract only)** | `compat-gate-1798317017`; 15 cases: pass, req_diff, req_unknown, req_missing_one, req_missing_both, optional_diff, unclassified, empty, schema_mismatch, malformed, duplicate_key, missing_role, truncated, report_bad_counts, report_truncated; results in `gate-self-test/results.txt` |
+  | `./lab/run compat-court --mode all` | **PASS (diagnostic)** | `compat-court-1798317020`; 18 s, container peak 1,215,819,776 B, `oom_kill=0`, `timed_out=no`; self-test PASS, container reference BLOCKED exit 134, guest real Hyprland RAN (73 globals, foot mapped, grim 5585 B PNG 320×240), Pikes observation PASS; comparison `compat-compare/2` with classification/incompleteness summary; `release_gate=separate_command_compat-gate_not_run_by_diagnostic_all` |
+  | `./lab/run compat-court --mode compare --reference lab/artifacts/compat-court-1798317020/reference-observation.txt --pikes lab/artifacts/compat-court-1798317020/pikes-observation.txt` | **PASS (deterministic)** | `compat-court-1798317128`; output byte-identical to `compat-court-1798317020/compare.txt` |
+  | `./lab/run compat-gate --reference lab/artifacts/compat-court-1798317020/reference-observation.txt --pikes lab/artifacts/compat-court-1798317020/pikes-observation.txt` | **FAIL (expected honest gate failure)** | `compat-gate-1798317039`, 1 s, peak 8,376,320 B, container exit 1; `validation=PASS`, `required_total=44`, `required_match=9`, `required_failed=35`, `required_missing_value=26`, `missing_required_rows=0`, `unclassified_rows=0`, `reason=required_rows_failed`; non-gating `optional_nonmatch=28`, `intentional_exclusion_nonmatch=9`, `pikes_advantage_nonmatch=1` |
+
+- **Fresh differential comparison (`compat-court-1798317020/compare.txt`):**
+  raw **82 rows: 9 MATCH, 71 DIFF, 1 UNKNOWN, 1
+  ARCHITECTURAL_DIFFERENCE** (same raw row set as D68, unchanged counts).
+  Per category: `required_omarchy` 14 rows (2 MATCH, 11 DIFF, 1 UNKNOWN; 14
+  gating), `required_app_interop` 30 rows (7 MATCH, 23 DIFF; 30 gating),
+  `optional` 28 rows (28 DIFF, non-gating), `intentional_exclusion` 9 rows
+  (9 DIFF, non-gating), `pikes_advantage` 1 row (1 ARCHITECTURAL_DIFFERENCE,
+  non-gating). `incompleteness`: `unclassified=0`, `missing_required=26`
+  (required rows present in the real Hyprland guest observation but missing
+  from the Pikes observation side: ext-data-control, ext-foreign-toplevel-list
+  and image-capture sources, ext-idle-notifier, ext-image-copy-capture,
+  wp-cursor-shape, wp-fractional-scale, wp-single-pixel-buffer, wp-viewporter,
+  xdg-activation, xdg-wm-dialog, xwayland-shell, zwlr-data-control,
+  zwlr-foreign-toplevel, zwlr-output-manager, zwlr-screencopy,
+  zwp-idle-inhibit, zwp-keyboard-shortcuts-inhibit, zwp-linux-dmabuf,
+  zwp-pointer-constraints, zwp-primary-selection, zwp-relative-pointer,
+  zwp-text-input v1/v3, zxdg-decoration).
+- **Fresh release gate (`compat-gate-1798317039/gate.txt`): `status=FAIL`.**
+  Required rows: 44 total, 9 MATCH (`client.count`, `client.foot.mapped`,
+  `workspace.active`, `protocol.ext_session_lock_manager_v1`,
+  `protocol.wl_data_device_manager`, `protocol.wl_output`, `protocol.wl_shm`,
+  `protocol.wl_subcompositor`, `protocol.zxdg_output_manager_v1`), 35 failed = 12 `required_omarchy` + 23
+  `required_app_interop`: 26 `missing_required_value`, 8 `required_diff`, 1
+  `required_unknown`. Failing `required_omarchy` rows: `config.accepted` DIFF,
+  `ipc.hyprctl` DIFF, `ipc.surface` DIFF, `layer.waybar.mapped` UNKNOWN,
+  `protocol.zwlr_layer_shell_v1` DIFF (5 vs 4), `workspace.count` DIFF (1 vs
+  3), and missing on Pikes: `protocol.ext_idle_notifier_v1`,
+  `protocol.xwayland_shell_v1`, `protocol.zwlr_foreign_toplevel_manager_v1`,
+  `protocol.zwlr_output_manager_v1`, `protocol.zwlr_screencopy_manager_v1`,
+  `protocol.zwp_idle_inhibit_manager_v1`. Failing `required_app_interop` rows:
+  DIFF `protocol.wl_compositor` (6 vs 5), `protocol.wl_seat` (9 vs 5),
+  `protocol.xdg_wm_base` (7 vs 1); missing on Pikes: `protocol.ext_data_control_manager_v1`,
+  `protocol.ext_foreign_toplevel_image_capture_source_manager_v1`,
+  `protocol.ext_foreign_toplevel_list_v1`,
+  `protocol.ext_image_copy_capture_manager_v1`,
+  `protocol.ext_output_image_capture_source_manager_v1`,
+  `protocol.wp_cursor_shape_manager_v1`,
+  `protocol.wp_fractional_scale_manager_v1`,
+  `protocol.wp_single_pixel_buffer_manager_v1`, `protocol.wp_viewporter`,
+  `protocol.xdg_activation_v1`, `protocol.xdg_wm_dialog_v1`,
+  `protocol.zwlr_data_control_manager_v1`,
+  `protocol.zwp_keyboard_shortcuts_inhibit_manager_v1`,
+  `protocol.zwp_linux_dmabuf_v1`, `protocol.zwp_pointer_constraints_v1`,
+  `protocol.zwp_primary_selection_device_manager_v1`,
+  `protocol.zwp_relative_pointer_manager_v1`,
+  `protocol.zwp_text_input_manager_v1`, `protocol.zwp_text_input_manager_v3`,
+  `protocol.zxdg_decoration_manager_v1`. `unclassified_rows=0`. No required
+  row was downgraded or omitted to force a pass; the gate asserts the honest
+  open state.
+- **Gate self-test matrix (fresh `compat-gate-1798317017/gate-self-test/results.txt`,
+  harness-contract only):** PASS cases `pass` (44/44 required MATCH, 1
+  pikes_advantage ARCHITECTURAL_DIFFERENCE, 28 optional + 9 intentional
+  exclusions all MATCH) and `optional_diff` (required all MATCH; optional and
+  intentional_exclusion DIFF + pikes_advantage architectural difference
+  non-gating). FAIL cases: `req_diff` (required DIFF),
+  `req_unknown` (required UNKNOWN), `req_missing_one` (required missing one
+  side), `req_missing_both` (required row absent both sides),
+  `unclassified` (extra observed row not in manifest), `empty` (no rows),
+  `schema_mismatch` (compat-observation/999), `malformed` (malformed line),
+  `duplicate_key` (duplicate row key), `missing_role` (missing role),
+  `truncated` (required rows missing from truncated observation),
+  `report_bad_counts` and `report_truncated` (tampered/truncated
+  `compat-compare/2` rejected by `gate_evaluate`). Each case records
+  expect/result/status/reason in `gate-self-test/results.txt`; labeled
+  `scope=harness-contract-only fixture_backed=yes real_hyprland_execution=no`.
+- **Validation NOT RUN (justified):** Rust `fmt`/`fmt-fix`/`clippy`/`test`,
+  authority-boundary, app/wm/layer/lock/fallback/omarchy/control-plane/
+  session-fallback courts and full 100k/bench — no Rust source, tests,
+  Cargo manifest/lock, protocol or shared authority/presenter/input hot path
+  changed; all changes are POSIX sh/awk lab tooling, a tracked TSV manifest
+  and docs. `./lab/run shell -- sh -n` syntax checks ran inside the lab.
+  Primary image and immutable guest artifacts/`lab/guest.lock` unchanged;
+  compat guest re-verified them before boot. Fresh `compat-court --mode all`
+  exercised the existing authority/adapter and real pinned Hyprland guest.
+- **What this proves:** inside the bounded lab, every observed differential
+  row is explicitly classified by a tracked versioned manifest; report v2
+  exposes per-category counts and incompleteness; diagnostic compare/all
+  remains informational while reporting classification; the release gate
+  rejects required DIFF/UNKNOWN/missing, unclassified rows and
+  empty/malformed/truncated/duplicate/schema-mismatch/inconsistent inputs
+  (including tampered reports) without vacuous pass; and the current real
+  observation pair honestly FAILS the release gate with 35 failing required
+  rows across both required categories.
+- **Honest non-claims / remaining unverified:** classification is an initial
+  taxonomy grounded in the pinned Omarchy v4.6.3 target profile, not a
+  completed audit of real Omarchy shell/plugin dependencies; harness and gate
+  self-tests are fixture contracts only, not Hyprland or Pikes execution
+  evidence; real comparison remains limited to the current reference fixture
+  shape/workloads (73 globals, workspace/client/foot/layer/config/IPC rows, one
+  guest-TCG/llvmpipe synthetic DRM reference observation, no physical GPU or
+  real Omarchy shell/config/keybinding/Lua/IPC/Xwayland workflows);
+  `required_omarchy`/`required_app_interop` rows are not asserted to be a
+  complete set of future observed requirements and must evolve; optional
+  DIFF rows are non-gating by decision, not support; the real release gate is
+  OPEN / FAIL.
