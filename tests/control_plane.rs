@@ -104,6 +104,29 @@ fn wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
     status
 }
 
+fn pause_replacement_worker(sess: &SessionProc, expected: &[u8], what: &str) -> u64 {
+    let epoch_before = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        what,
+    );
+    let epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    sess.wait_output_raw(epoch, expected, T, what);
+    wait_quiet(sess, what);
+    epoch
+}
+
 fn inspect_workspace(sess: &SessionProc) -> JsonValue {
     sess.control_cmd(&ControlCommand::Inspect {
         target: InspectTarget::Workspace,
@@ -2074,5 +2097,548 @@ fn control_plane_renderer_restart_preserves_layout_generation_and_rollback_pixel
     );
     wait_quiet(&sess, "post-restart rollback quiet");
     sess.wait_output_raw(1, &expected_ab, T, "post-restart rollback A+B");
+    sess.quit();
+}
+
+#[test]
+fn control_plane_presentation_confirmation_a_b_a_supersession() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "a-b-a initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    sess.wait_output_raw(1, &expected_ab(), T, "a-b-a A+B");
+    wait_quiet(&sess, "a-b-a two-window quiet");
+    let ws = inspect_workspace(&sess);
+    let key_a = str_field(&array_field(&ws, "windows")[0], "key").to_string();
+    let key_b = str_field(&array_field(&ws, "windows")[1], "key").to_string();
+    let id_a = window_id_by_key(&ws, &key_a);
+    let id_b = window_id_by_key(&ws, &key_b);
+    let session = str_field(&ws, "authority_session_id").to_string();
+    let l0 = layout_gen(&ws);
+    let caps = sess.control_cmd(&ControlCommand::Capabilities);
+    let generation = caps.field("generation").expect("generation");
+    assert_eq!(
+        str_field(generation, "presentation_outcomes"),
+        "presented_or_presentation_superseded"
+    );
+    assert_eq!(
+        str_field(generation, "presentation_binding"),
+        "acked_scene_generation_gte_commit_and_unchanged_layout_generation_and_session_else_superseded"
+    );
+    assert!(array_field(&caps, "constraints").iter().any(|c| c.as_str()
+        == Some(
+            "presented_confirmation_requires_unchanged_committed_layout_generation_and_session"
+        )));
+    let paused_epoch = pause_replacement_worker(&sess, &expected_ab(), "a-b-a paused worker");
+    assert_eq!(layout_gen(&inspect_workspace(&sess)), l0);
+    let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+
+    // A: move B to workspace 2 (visible A only). Accepted, pending worker ack.
+    let apply_a = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_b, 2),
+        expected_layout_generation: l0,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply_a, "ok"), "apply A: {apply_a:?}");
+    let txn_a = u64_field(&apply_a, "txn");
+    let g_a = u64_field(&apply_a, "committed_layout_generation");
+    assert_eq!(g_a, l0 + 1);
+    let scene_a = u64_field(&apply_a, "scene_generation");
+    assert!(!bool_field(&apply_a, "presented_verified"));
+    assert_eq!(str_field(&apply_a, "confirmation_level"), "accepted");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "paused worker must not process scene A");
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert_eq!(u64_field(&metrics, "control_pending_presentations"), 1);
+    assert_eq!(u64_field(&metrics, "control_presentation_superseded"), 0);
+
+    // B: move A to workspace 2 (visible empty). Supersedes pending A.
+    let apply_b = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_a, 2),
+        expected_layout_generation: g_a,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply_b, "ok"), "apply B: {apply_b:?}");
+    let txn_b = u64_field(&apply_b, "txn");
+    let g_b = u64_field(&apply_b, "committed_layout_generation");
+    assert_eq!(g_b, g_a + 1);
+    let scene_b = u64_field(&apply_b, "scene_generation");
+    assert!(scene_b > scene_a);
+    let superseded_a = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presentation_superseded")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn_a)
+        },
+        "superseded A",
+    );
+    assert_eq!(
+        str_field(&superseded_a, "outcome"),
+        "presentation_superseded"
+    );
+    assert_eq!(str_field(&superseded_a, "action"), "layout.move_window");
+    assert_eq!(u64_field(&superseded_a, "scene_generation"), scene_a);
+    assert_eq!(u64_field(&superseded_a, "committed_layout_generation"), g_a);
+    assert_eq!(u64_field(&superseded_a, "current_layout_generation"), g_b);
+    assert_eq!(u64_field(&superseded_a, "layout_generation"), g_b);
+    assert_eq!(str_field(&superseded_a, "session_id"), session);
+    assert!(
+        superseded_a.field("confirmation_level").is_none(),
+        "superseded must not carry a confirmation level: {superseded_a:?}"
+    );
+
+    // A2: restore A's layout (move A back to workspace 1). Supersedes B.
+    let apply_a2 = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_a, 1),
+        expected_layout_generation: g_b,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply_a2, "ok"), "apply A2: {apply_a2:?}");
+    let txn_a2 = u64_field(&apply_a2, "txn");
+    let g_a2 = u64_field(&apply_a2, "committed_layout_generation");
+    assert_eq!(g_a2, g_b + 1);
+    let scene_a2 = u64_field(&apply_a2, "scene_generation");
+    assert!(scene_a2 > scene_b);
+    let superseded_b = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presentation_superseded")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn_b)
+        },
+        "superseded B",
+    );
+    assert_eq!(
+        str_field(&superseded_b, "outcome"),
+        "presentation_superseded"
+    );
+    assert_eq!(u64_field(&superseded_b, "scene_generation"), scene_b);
+    assert_eq!(u64_field(&superseded_b, "committed_layout_generation"), g_b);
+    assert_eq!(u64_field(&superseded_b, "current_layout_generation"), g_a2);
+    assert_eq!(u64_field(&superseded_b, "layout_generation"), g_a2);
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert_eq!(u64_field(&metrics, "control_pending_presentations"), 1);
+    assert_eq!(u64_field(&metrics, "control_presentation_superseded"), 2);
+    let scene_before = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    assert_eq!(
+        str_field(&scene_before, "confirmation_level"),
+        "unavailable"
+    );
+    assert_eq!(u64_field(&scene_before, "scene_generation"), scene_a2);
+    for event in array_field(&events_since(&sess, seq), "events") {
+        let kind = event.field("kind").and_then(JsonValue::as_str);
+        let txn = event.field("txn").and_then(JsonValue::as_u64);
+        assert!(
+            !(kind == Some("control_transaction_presented")
+                && (txn == Some(txn_a) || txn == Some(txn_b))),
+            "superseded transaction must never confirm: {event:?}"
+        );
+    }
+
+    // Release the paused worker: only A2 (current layout generation) confirms.
+    sess.release_fault();
+    let presented_a2 = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn_a2)
+                && event
+                    .field("acked_scene_generation")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|acked| acked >= scene_a2)
+        },
+        "presented A2 after release",
+    );
+    assert_eq!(str_field(&presented_a2, "outcome"), "presented");
+    assert_eq!(
+        str_field(&presented_a2, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert_eq!(u64_field(&presented_a2, "layout_generation"), g_a2);
+    assert_eq!(str_field(&presented_a2, "session_id"), session);
+    wait_quiet(&sess, "a-b-a post-release quiet");
+    sess.wait_output_raw(
+        paused_epoch,
+        &expected_single_a(),
+        T,
+        "a-b-a final single A",
+    );
+    for event in array_field(&events_since(&sess, seq), "events") {
+        let kind = event.field("kind").and_then(JsonValue::as_str);
+        let txn = event.field("txn").and_then(JsonValue::as_u64);
+        assert!(
+            !(kind == Some("control_transaction_presented")
+                && (txn == Some(txn_a) || txn == Some(txn_b))),
+            "superseded transaction must never confirm after release: {event:?}"
+        );
+    }
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert_eq!(u64_field(&metrics, "control_pending_presentations"), 0);
+    assert_eq!(u64_field(&metrics, "control_presentation_superseded"), 2);
+    assert_eq!(u64_field(&metrics, "control_presented"), 1);
+    let ws_final = inspect_workspace(&sess);
+    assert_eq!(layout_gen(&ws_final), g_a2);
+    assert_eq!(u64_field(window_by_key(&ws_final, &key_a), "workspace"), 1);
+    assert!(bool_field(window_by_key(&ws_final, &key_a), "visible"));
+    assert_eq!(u64_field(window_by_key(&ws_final, &key_b), "workspace"), 2);
+    assert!(!bool_field(window_by_key(&ws_final, &key_b), "visible"));
+    let scene_after = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    assert_eq!(
+        str_field(&scene_after, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert!(!bool_field(&scene_after, "kernel_scanout_confirmed"));
+    assert!(u64_field(&scene_after, "scene_acked_generation") >= scene_a2);
+
+    // Stale preconditions for superseded layout generations fail explicitly.
+    for stale_gen in [g_a, g_b] {
+        let apply = sess.control_cmd(&ControlCommand::Apply {
+            action: move_action(id_b, 3),
+            expected_layout_generation: stale_gen,
+            expected_session_id: session.clone(),
+        });
+        assert!(!bool_field(&apply, "ok"));
+        assert_eq!(str_field(&apply, "error"), "stale_layout_generation");
+        let validate = sess.control_cmd(&ControlCommand::Validate {
+            action: move_action(id_b, 3),
+            expected_layout_generation: Some(stale_gen),
+            expected_session_id: Some(session.clone()),
+        });
+        assert!(!bool_field(&validate, "valid"));
+        assert!(array_field(&validate, "validation_errors")
+            .iter()
+            .any(|c| c.as_str() == Some("stale_layout_generation")));
+    }
+    let stale_rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn_a,
+        expected_layout_generation: g_a,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&stale_rollback, "ok"));
+    assert_eq!(
+        str_field(&stale_rollback, "error"),
+        "stale_layout_generation"
+    );
+    let superseded_rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn_b,
+        expected_layout_generation: g_a2,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&superseded_rollback, "ok"));
+    assert_eq!(
+        str_field(&superseded_rollback, "error"),
+        "transaction_superseded"
+    );
+    sess.quit();
+}
+
+#[test]
+fn control_plane_presentation_confirmation_lock_before_presentation() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "lock-before-presentation initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let expected_a = expected_single_a();
+    sess.wait_output_raw(1, &expected_a, T, "lock-before-presentation single A");
+    wait_quiet(&sess, "lock-before-presentation single quiet");
+    let ws = inspect_workspace(&sess);
+    let key_a = str_field(&array_field(&ws, "windows")[0], "key").to_string();
+    let id_a = window_id_by_key(&ws, &key_a);
+    let session = str_field(&ws, "authority_session_id").to_string();
+    let l0 = layout_gen(&ws);
+    pause_replacement_worker(&sess, &expected_a, "lock-before-presentation paused worker");
+    assert_eq!(layout_gen(&inspect_workspace(&sess)), l0);
+    let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+    let apply = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_a, 2),
+        expected_layout_generation: l0,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply, "ok"), "pre-lock apply: {apply:?}");
+    let txn = u64_field(&apply, "txn");
+    let g_a = u64_field(&apply, "committed_layout_generation");
+    assert_eq!(g_a, l0 + 1);
+    let scene_a = u64_field(&apply, "scene_generation");
+    assert!(!bool_field(&apply, "presented_verified"));
+    assert_eq!(str_field(&apply, "confirmation_level"), "accepted");
+    let marker = sess.wait_fault_marker(T);
+    assert!(
+        marker.exists(),
+        "pending scene must not be processed pre-lock"
+    );
+
+    // Lock engages before the pending transaction is presented.
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
+        },
+        T,
+        "lock-before-presentation locked",
+    );
+    let superseded = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presentation_superseded")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)
+        },
+        "pre-lock transaction superseded",
+    );
+    assert_eq!(str_field(&superseded, "outcome"), "presentation_superseded");
+    assert_eq!(u64_field(&superseded, "scene_generation"), scene_a);
+    assert_eq!(u64_field(&superseded, "committed_layout_generation"), g_a);
+    assert_eq!(u64_field(&superseded, "current_layout_generation"), g_a + 1);
+    assert_eq!(u64_field(&superseded, "layout_generation"), g_a + 1);
+    assert!(superseded.field("confirmation_level").is_none());
+    let locked_ws = inspect_workspace(&sess);
+    let l_locked = layout_gen(&locked_ws);
+    assert!(l_locked > g_a, "lock advances layout generation");
+    let policies = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Policies,
+    });
+    assert!(bool_field(&policies, "locked"));
+    let during_lock = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_a, 1),
+        expected_layout_generation: l_locked,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&during_lock, "ok"));
+    assert_eq!(str_field(&during_lock, "error"), "locked");
+    let during_lock_validate = sess.control_cmd(&ControlCommand::Validate {
+        action: move_action(id_a, 1),
+        expected_layout_generation: Some(g_a),
+        expected_session_id: Some(session.clone()),
+    });
+    assert!(!bool_field(&during_lock_validate, "valid"));
+    let lock_errors = array_field(&during_lock_validate, "validation_errors");
+    assert!(lock_errors.iter().any(|c| c.as_str() == Some("locked")));
+    assert!(lock_errors
+        .iter()
+        .any(|c| c.as_str() == Some("stale_layout_generation")));
+    for event in array_field(&events_since(&sess, seq), "events") {
+        assert!(
+            !(event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)),
+            "pre-lock transaction must not confirm during lock: {event:?}"
+        );
+    }
+
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+        },
+        T,
+        "lock-before-presentation unlocked",
+    );
+    wait_quiet(&sess, "lock-before-presentation post-unlock quiet");
+    let unlocked_ws = inspect_workspace(&sess);
+    let l_unlocked = layout_gen(&unlocked_ws);
+    assert!(l_unlocked > l_locked, "unlock advances layout generation");
+    assert!(l_unlocked > g_a);
+    let stale_apply = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_a, 1),
+        expected_layout_generation: g_a,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&stale_apply, "ok"));
+    assert_eq!(str_field(&stale_apply, "error"), "stale_layout_generation");
+    let stale_rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn,
+        expected_layout_generation: g_a,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&stale_rollback, "ok"));
+    assert_eq!(
+        str_field(&stale_rollback, "error"),
+        "stale_layout_generation"
+    );
+    for event in array_field(&events_since(&sess, seq), "events") {
+        assert!(
+            !(event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)),
+            "pre-lock transaction must not confirm after unlock: {event:?}"
+        );
+    }
+    // A fresh post-unlock transaction still confirms normally.
+    let apply_post = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_a, 1),
+        expected_layout_generation: l_unlocked,
+        expected_session_id: session.clone(),
+    });
+    assert!(
+        bool_field(&apply_post, "ok"),
+        "post-unlock apply: {apply_post:?}"
+    );
+    let post_txn = u64_field(&apply_post, "txn");
+    let post_scene = u64_field(&apply_post, "scene_generation");
+    let presented = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(post_txn)
+                && event
+                    .field("acked_scene_generation")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|acked| acked >= post_scene)
+        },
+        "post-unlock presented transaction",
+    );
+    assert_eq!(
+        str_field(&presented, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    wait_quiet(&sess, "lock-before-presentation final quiet");
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert_eq!(u64_field(&metrics, "control_pending_presentations"), 0);
+    assert!(u64_field(&metrics, "control_presentation_superseded") >= 1);
+    assert!(u64_field(&metrics, "control_presented") >= 1);
+    for event in array_field(&events_since(&sess, seq), "events") {
+        assert!(
+            !(event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)),
+            "pre-lock transaction must never confirm: {event:?}"
+        );
+    }
+    let final_ws = inspect_workspace(&sess);
+    assert_eq!(layout_gen(&final_ws), l_unlocked + 1);
+    assert_eq!(u64_field(window_by_key(&final_ws, &key_a), "workspace"), 1);
+    assert!(bool_field(window_by_key(&final_ws, &key_a), "visible"));
+    sess.wait_output_raw(1, &expected_a, T, "post-unlock visible A");
+    sess.quit();
+}
+
+#[test]
+fn control_plane_pending_presentation_survives_renderer_restart() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "pending-restart initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let expected_a = expected_single_a();
+    sess.wait_output_raw(1, &expected_a, T, "pending-restart single A");
+    wait_quiet(&sess, "pending-restart single quiet");
+    let ws = inspect_workspace(&sess);
+    let key_a = str_field(&array_field(&ws, "windows")[0], "key").to_string();
+    let id_a = window_id_by_key(&ws, &key_a);
+    let session = str_field(&ws, "authority_session_id").to_string();
+    let l0 = layout_gen(&ws);
+    let paused_epoch =
+        pause_replacement_worker(&sess, &expected_a, "pending-restart paused worker");
+    assert_eq!(layout_gen(&inspect_workspace(&sess)), l0);
+    let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+    let apply = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_a, 2),
+        expected_layout_generation: l0,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply, "ok"), "pending-restart apply: {apply:?}");
+    let txn = u64_field(&apply, "txn");
+    let g_a = u64_field(&apply, "committed_layout_generation");
+    assert_eq!(g_a, l0 + 1);
+    let scene_a = u64_field(&apply, "scene_generation");
+    assert!(!bool_field(&apply, "presented_verified"));
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "paused worker must not ack pending scene");
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert_eq!(u64_field(&metrics, "control_pending_presentations"), 1);
+    assert_eq!(u64_field(&metrics, "control_presentation_superseded"), 0);
+    assert!(!bool_field(&events_since(&sess, seq), "resync_required"));
+
+    // Kill the paused worker: renderer restart/recovery must not advance layout
+    // generation or expire the pending presentation; the replacement worker's
+    // covering restoration ack promotes the same transaction.
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > paused_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "pending-restart replacement worker",
+    );
+    let recovered_epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    assert!(recovered_epoch > paused_epoch);
+    let presented = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)
+                && event
+                    .field("acked_scene_generation")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|acked| acked >= scene_a)
+        },
+        "presented across renderer restart",
+    );
+    assert_eq!(str_field(&presented, "outcome"), "presented");
+    assert_eq!(
+        str_field(&presented, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert_eq!(u64_field(&presented, "layout_generation"), g_a);
+    assert_eq!(str_field(&presented, "session_id"), session);
+    wait_quiet(&sess, "pending-restart recovered quiet");
+    let ws_after = inspect_workspace(&sess);
+    assert_eq!(layout_gen(&ws_after), g_a, "restart preserves layout gen");
+    assert_eq!(str_field(&ws_after, "authority_session_id"), session);
+    assert_eq!(u64_field(window_by_key(&ws_after, &key_a), "workspace"), 2);
+    assert!(!bool_field(window_by_key(&ws_after, &key_a), "visible"));
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert_eq!(u64_field(&metrics, "control_pending_presentations"), 0);
+    assert_eq!(u64_field(&metrics, "control_presentation_superseded"), 0);
+    assert_eq!(u64_field(&metrics, "control_presented"), 1);
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    assert_eq!(
+        str_field(&scene, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert!(!bool_field(&scene, "kernel_scanout_confirmed"));
     sess.quit();
 }

@@ -10,17 +10,18 @@
 use super::*;
 use crate::core::control::{
     parse_request_json, render_error_json, simulate_action, wm_layout_equal, ActionSimulation,
-    ConfirmationLevel, ControlAction, ControlActionCode, ControlErrorCode, ControlRollbackOutcome,
-    ControlTransactionOutcome, InspectTarget, SchemaBuilder, APPLY_SCHEMA, CONTROL_PROTOCOL,
-    CONTROL_PROTOCOL_VERSION, DELTA_SCHEMA, DELTA_WINDOW_SCHEMA, DELTA_WORKSPACE_SCHEMA,
-    EVENTS_SCHEMA, EVENT_RECORD_SCHEMA, INSPECT_METRICS_SCHEMA, INSPECT_POLICIES_SCHEMA,
-    INSPECT_RECOVERY_SCHEMA, INSPECT_RENDERER_SCHEMA, INSPECT_RESOURCES_SCHEMA,
-    INSPECT_SCENE_SCHEMA, INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA,
-    KERNEL_SCANOUT_EVIDENCE_AVAILABLE, MAX_CAPABILITIES_BYTES, MAX_CONTROL_RESPONSE_BYTES,
-    MAX_EVENTS_BYTES, MAX_EVENT_RECORDS, MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES,
-    MAX_SCENE_LAYERS_REPORTED, MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, RECT_SCHEMA,
-    ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA,
-    WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
+    ConfirmationLevel, ControlAction, ControlActionCode, ControlErrorCode,
+    ControlPresentationOutcome, ControlRollbackOutcome, ControlTransactionOutcome, InspectTarget,
+    SchemaBuilder, APPLY_SCHEMA, CONTROL_PROTOCOL, CONTROL_PROTOCOL_VERSION, DELTA_SCHEMA,
+    DELTA_WINDOW_SCHEMA, DELTA_WORKSPACE_SCHEMA, EVENTS_SCHEMA, EVENT_RECORD_SCHEMA,
+    INSPECT_METRICS_SCHEMA, INSPECT_POLICIES_SCHEMA, INSPECT_RECOVERY_SCHEMA,
+    INSPECT_RENDERER_SCHEMA, INSPECT_RESOURCES_SCHEMA, INSPECT_SCENE_SCHEMA,
+    INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
+    MAX_CAPABILITIES_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_EVENTS_BYTES, MAX_EVENT_RECORDS,
+    MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED,
+    MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, RECT_SCHEMA, ROLLBACK_SCHEMA,
+    SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA, WINDOW_ENTRY_SCHEMA,
+    WORKSPACE_ENTRY_SCHEMA,
 };
 use crate::core::control_presentation::render_capabilities;
 use crate::core::journal::{
@@ -668,6 +669,14 @@ impl SessionState {
         b.u64("control_rollback_rejected", self.control_rollback_rejected);
         b.u64("control_presented", self.control_presented);
         b.u64(
+            "control_presentation_superseded",
+            self.control_presentation_superseded,
+        );
+        b.u64(
+            "control_pending_presentations",
+            self.control_pending_present.len() as u64,
+        );
+        b.u64(
             "control_history_stored",
             self.control_transactions.len() as u64,
         );
@@ -964,12 +973,27 @@ impl SessionState {
                     .map(ControlActionCode::label)
                     .unwrap_or("unknown");
                 b.label("action", action);
+                b.label("outcome", ControlPresentationOutcome::Presented.label());
                 b.u64("txn", record.a);
                 b.u64("scene_generation", record.b);
                 if record.d > 0 {
                     b.u64("acked_scene_generation", record.d);
                 }
                 confirmation = Some(ConfirmationLevel::PresentedWorkerConfirmed.label());
+            }
+            JournalKind::ControlTransactionPresentationSuperseded => {
+                let action = ControlActionCode::from_code(record.c)
+                    .map(ControlActionCode::label)
+                    .unwrap_or("unknown");
+                b.label("action", action);
+                b.label(
+                    "outcome",
+                    ControlPresentationOutcome::PresentationSuperseded.label(),
+                );
+                b.u64("txn", record.a);
+                b.u64("scene_generation", record.b);
+                b.u64("committed_layout_generation", record.d);
+                b.u64("current_layout_generation", record.layout_generation);
             }
             JournalKind::SessionLock => {
                 b.label("event", lock_event_label(record.a));
@@ -1294,14 +1318,103 @@ impl SessionState {
         before != after
     }
 
+    /// True only when the transaction is still current, committed in this
+    /// authority session, its committed layout generation is still exact, and
+    /// the live WM/layer layout intent still equals the committed after-state.
+    fn control_presentation_eligible(&self, txn: u64) -> bool {
+        self.control_transactions
+            .iter()
+            .find(|record| record.id == txn)
+            .is_some_and(|record| {
+                record.status == ControlTransactionStatus::Committed
+                    && record.session_id == self.authority_session_id
+                    && record.layout_generation == self.layout_generation
+                    && !record.presentation_superseded
+                    && !record.presented_verified
+                    && wm_layout_equal(&self.wm, &record.after_wm)
+                    && !crate::core::layer::layout_intent_changed(
+                        &self.layer_stack,
+                        &record.after_layers,
+                    )
+            })
+    }
+
+    fn control_emit_presentation_superseded(
+        &mut self,
+        txn: u64,
+        action: ControlActionCode,
+        scene_generation: u64,
+        committed_layout_generation: u64,
+    ) {
+        let should_emit = match self
+            .control_transactions
+            .iter_mut()
+            .find(|record| record.id == txn)
+        {
+            Some(record) if !record.presentation_superseded && !record.presented_verified => {
+                record.presentation_superseded = true;
+                true
+            }
+            _ => false,
+        };
+        if !should_emit {
+            return;
+        }
+        self.control_presentation_superseded =
+            self.control_presentation_superseded.saturating_add(1);
+        self.record_journal(JournalEvent::ControlTransactionPresentationSuperseded {
+            txn,
+            scene_generation,
+            action,
+            committed_layout_generation,
+        });
+    }
+
+    /// Bounded sweep on layout/security transitions: pending presentation
+    /// confirmation is bound to the exact committed layout generation and
+    /// session; any mismatch expires the pending item with an explicit
+    /// `presentation_superseded` event so it can never confirm later.
+    pub(super) fn control_supersede_stale_presentations(&mut self) {
+        if self.control_pending_present.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.control_pending_present);
+        let mut keep = Vec::new();
+        for item in pending {
+            if item.layout_generation != self.layout_generation
+                || item.session_id != self.authority_session_id
+            {
+                self.control_emit_presentation_superseded(
+                    item.txn,
+                    item.action,
+                    item.scene_generation,
+                    item.layout_generation,
+                );
+            } else {
+                keep.push(item);
+            }
+        }
+        self.control_pending_present = keep;
+    }
+
     fn control_mark_or_queue_presentation(
         &mut self,
         txn: u64,
         action: ControlActionCode,
         scene_generation: u64,
+        committed_layout_generation: u64,
         scene_changed: bool,
     ) -> bool {
         if !scene_changed || scene_generation == 0 {
+            return false;
+        }
+        if !self.control_presentation_eligible(txn) {
+            self.control_emit_presentation_superseded(
+                txn,
+                action,
+                scene_generation,
+                committed_layout_generation,
+            );
             return false;
         }
         if self.core.phase == WorkerPhase::Running
@@ -1324,17 +1437,24 @@ impl SessionState {
             });
             true
         } else {
+            let session_id = self.authority_session_id.clone();
             self.control_pending_present
                 .push(PendingControlPresentation {
                     txn,
                     action,
                     scene_generation,
+                    layout_generation: committed_layout_generation,
+                    session_id,
                 });
             false
         }
     }
 
     pub(super) fn control_note_scene_acks(&mut self, old_acked: u64) {
+        if self.control_pending_present.is_empty() {
+            return;
+        }
+        self.control_supersede_stale_presentations();
         if self.control_pending_present.is_empty() {
             return;
         }
@@ -1349,19 +1469,7 @@ impl SessionState {
                 keep.push(item);
                 continue;
             }
-            let committed_same_intent = self
-                .control_transactions
-                .iter()
-                .find(|record| record.id == item.txn)
-                .is_some_and(|record| {
-                    record.status == ControlTransactionStatus::Committed
-                        && wm_layout_equal(&self.wm, &record.after_wm)
-                        && !crate::core::layer::layout_intent_changed(
-                            &self.layer_stack,
-                            &record.after_layers,
-                        )
-                });
-            if committed_same_intent {
+            if self.control_presentation_eligible(item.txn) {
                 if let Some(record) = self
                     .control_transactions
                     .iter_mut()
@@ -1376,12 +1484,13 @@ impl SessionState {
                     action: item.action,
                     acked_scene_generation: new_acked,
                 });
-            } else if let Some(record) = self
-                .control_transactions
-                .iter_mut()
-                .find(|record| record.id == item.txn)
-            {
-                record.presentation_skipped = true;
+            } else {
+                self.control_emit_presentation_superseded(
+                    item.txn,
+                    item.action,
+                    item.scene_generation,
+                    item.layout_generation,
+                );
             }
         }
         self.control_pending_present = keep;
@@ -1509,8 +1618,10 @@ impl SessionState {
             moved_window: Some(simulation.moved_window),
             source_workspace: simulation.from_workspace,
             target_workspace: simulation.to_workspace,
+            layout_generation: committed_layout_generation,
+            session_id: self.authority_session_id.clone(),
             presented_verified: false,
-            presentation_skipped: false,
+            presentation_superseded: false,
             rolled_back_by: None,
         };
         self.control_push_transaction(record);
@@ -1525,6 +1636,7 @@ impl SessionState {
             txn,
             action.code(),
             scene_generation,
+            committed_layout_generation,
             scene_changed,
         );
         let mut b = SchemaBuilder::new(&APPLY_SCHEMA);
@@ -1737,8 +1849,10 @@ impl SessionState {
             moved_window: Some(window),
             source_workspace: record.source_workspace,
             target_workspace: record.target_workspace,
+            layout_generation: committed_layout_generation,
+            session_id: self.authority_session_id.clone(),
             presented_verified: false,
-            presentation_skipped: false,
+            presentation_superseded: false,
             rolled_back_by: None,
         };
         self.control_push_transaction(rollback_record);
@@ -1753,6 +1867,7 @@ impl SessionState {
             new_txn,
             ControlActionCode::Rollback,
             scene_generation,
+            committed_layout_generation,
             scene_changed,
         );
         let mut b = SchemaBuilder::new(&ROLLBACK_SCHEMA);

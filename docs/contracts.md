@@ -4443,7 +4443,17 @@ no nested/physical session evidence.
   `expected_session_id` + `expected_layout_generation`; inspect/events expose
   all three stamps separately. Coarse semantics are intentional: there is no
   dependency tracking (any layout-intent change invalidates a stale
-  transaction).
+  transaction). Presentation confirmation is bound to the exact committed
+  `layout_generation` and authority session id recorded at transaction commit:
+  promotion requires the ack watermark to cover the transaction scene
+  generation, the committed layout generation and session still exact, the
+  transaction still committed/unlocked, and WM/layer layout intent equal to
+  the committed after-state. Any intervening layout/focus/workspace/window/
+  layer/output/lock/security transition (including structural restoration such
+  as A→B→A, which still advances the monotonic generation twice) or session
+  mismatch expires the pending record boundedly with an explicit
+  `presentation_superseded` outcome; renderer restart/recovery does not advance
+  layout generation and therefore preserves pending eligibility.
 - **Stable window identity:** the authority assigns each regular xdg_toplevel
   window a monotonic opaque u64 `window_id` at first map; it is stable across
   unmap/remap while the protocol object lives and is NEVER reused within an
@@ -4501,9 +4511,12 @@ no nested/physical session evidence.
   (`model=local_same_uid_private_socket_cli_trust_only`,
   `delegated_agent_permissions=none_not_implemented`,
   `scoped_agent_permissions=none_not_implemented`); constraints; limits;
-  generation/session semantics; `confirmation_levels`
-  (`accepted`/`presented_worker_confirmed` available;
-  `scanout_kernel_confirmed` unavailable with
+  generation/session semantics (including `presentation_binding` and closed
+  `presentation_outcomes=presented_or_presentation_superseded`);
+  `confirmation_levels` (`accepted`/`presented_worker_confirmed` available;
+  `presented_worker_confirmed` evidence is worker scene-ack at or beyond the
+  committed scene generation with unchanged committed layout generation,
+  session id and layout intent; `scanout_kernel_confirmed` unavailable with
   `evidence=not_available_software_headless_worker`); machine-readable schema
   descriptors for every canonical response record; and explicit unsupported
   capabilities (incl. `delegated_agent_permissions`,
@@ -4533,7 +4546,8 @@ no nested/physical session evidence.
   epoch, last detect/recover durations, restore watermark, presenter
   transitions/failures/fallback, journal summary); `metrics` (bounded counters
   and durations incl. control applied/rejected/rolled_back/rollback_rejected/
-  presented/history counters); `surface KEY [--explain]` (tracked, WM
+  presented/presentation_superseded/pending_presentations/history counters);
+  `surface KEY [--explain]` (tracked, WM
   geometry/index/focus/visibility, scene presence/generation/stack index,
   configure state, bounded metadata, and with `--explain` typed
   `decision_codes` + evidence `*_verified` flags for `hidden_workspace`,
@@ -4558,12 +4572,22 @@ no nested/physical session evidence.
   applied events carry `confirmation_level=accepted`), `control_rollback`
   (`rolled_back|rejected`, target_txn, new_txn, generation, layout_generation;
   rolled_back events carry `accepted`), `control_transaction_presented` (txn,
-  scene_generation, action, actual `acked_scene_generation`,
-  `confirmation_level=presented_worker_confirmed`; emitted only on worker
-  scene-ack evidence `scene_acked_generation >= transaction scene_generation`
-  while the transaction's layout intent is still current). A transaction is
+  scene_generation, action, `outcome=presented`, actual
+  `acked_scene_generation`, `confirmation_level=presented_worker_confirmed`;
+  emitted only on worker scene-ack evidence
+  `scene_acked_generation >= transaction scene_generation` while the
+  transaction's committed `layout_generation`/session id are exact, the
+  transaction remains committed/unlocked, and layout intent is still current)
+  and `control_transaction_presentation_superseded` (`outcome=presentation_superseded`,
+  distinct from `accepted`/`presented_worker_confirmed`, no confirmation level;
+  txn, action, scene_generation, `committed_layout_generation` and
+  `current_layout_generation` plus the event layout_generation stamp; emitted
+  when any layout/security transition or session mismatch expires a pending
+  transaction, including lock-before-presentation and structural A→B→A
+  restoration, and its pending record is removed). A transaction is
   never called presented-verified from the `applied` response/event alone;
-  content-only commits do not invalidate it, layout-intent changes do, and no
+  content-only commits and renderer restart with unchanged layout generation do
+  not invalidate it, layout/security-intent changes do, and no
   event ever emits `scanout_kernel_confirmed` on the software headless path.
   Existing lock/fault/recovery/presenter-fallback/WM events remain visible with
   typed closed detail where available. Gap/omitted accounting sets
@@ -4608,10 +4632,15 @@ no nested/physical session evidence.
   already present), `scanout_kernel_confirmed:false`, `presented_verified`
   (false until separate worker evidence), `reversible:true`, bounded history
   counts; journal/events record `applied` (`accepted`) then later
-  `control_transaction_presented` (`presented_worker_confirmed`) only on
-  worker ack at or beyond the transaction scene generation with unchanged
-  layout intent. Rejections record bounded rejected events and never partially
-  change state or advance generation. Deterministic order/focus rules for an
+  `control_transaction_presented` (`outcome=presented`,
+  `presented_worker_confirmed`) only on worker ack at or beyond the transaction
+  scene generation with the exact committed layout generation and session
+  unchanged, unlocked, committed and layout intent unchanged; an intervening
+  layout/security transition or session mismatch emits bounded
+  `control_transaction_presentation_superseded`
+  (`outcome=presentation_superseded`) and expires the pending record so it can
+  never confirm later. Rejections record bounded rejected events and never
+  partially change state or advance generation. Deterministic order/focus rules for an
   explicit target: the source/target orders always exclude/append the target
   window; if the moved window was focused, source focus falls back to the
   window now at the same index, last remaining, or none; if the moved window
@@ -4655,7 +4684,7 @@ no nested/physical session evidence.
   session commands are unchanged. CLI validates the canonical response
   envelope and rejects corrupt/hostile responses; exit 0 for `ok:true` and 1
   for `ok:false`; `validate` invalid returns `ok:true valid:false`.
-- **Tests/courts:** default `tests/control_plane.rs` (6 integration tests:
+- **Tests/courts:** default `tests/control_plane.rs` (9 integration tests:
   capabilities/CLI parity including authorization/confirmation/frozen-six
   assertions, all inspect targets + surface explain vocabulary, stalled
   readers fairness, validate purity/prediction + optional session/layout
@@ -4672,24 +4701,40 @@ no nested/physical session evidence.
   layout apply succeeds, destroyed/reused target rejection, stale layout
   rejection, nested rollback after hidden animation, monotonic window ids; new
   renderer-restart test preserving layout generation, conditional apply,
-  rollback and pixels; pre-lock transaction stale after lock/unlock);
+  rollback and pixels; pre-lock transaction stale after lock/unlock; new
+  deterministic `control_plane_presentation_confirmation_a_b_a_supersession`
+  (A→B→A with paused worker: explicit superseded outcomes with committed vs
+  current layout generations, pending cleared, only A2 confirms, stale apply/
+  validate/rollback rejections, truthful scene/metrics), new
+  `control_plane_presentation_confirmation_lock_before_presentation`
+  (lock before ack supersedes pending, no confirmation during lock or after
+  unlock, stale pre-lock preconditions rejected, fresh post-unlock transaction
+  confirms), and new
+  `control_plane_pending_presentation_survives_renderer_restart` (worker kill/
+  restart with unchanged layout generation promotes the same pending
+  transaction on the covering restoration ack);
   `src/core/control.rs` unit tests (capabilities closure, request/action/
   session parser strictness, envelope rejection, simulation purity,
   schema-builder fail-closed); `tests/architecture_budget.rs` (2 default budget
   tests); `tests/authority_boundary.rs` asserts the canonical protocol and CLI
   are unconditional production dispatch without hook literals. Court `tests/control_plane_court.rs` (`./lab/run
-  control-plane-court`, 3 tests, features `lock-fixture,lab-hooks`): real
+  control-plane-court`, 4 tests, features `lock-fixture,lab-hooks`): real
   unmodified foot reversible slice with stalled partial control readers/input
   delivery, apply/presented events, worker kill/recovery, byte-exact foot
   rollback pixels, bounded hostile requests; deterministic SHM fixtures full
   matrix with recovery, supersession, inspect bounds and raw oversized-line
   rejection; ignored busy-desktop conditional layout + explicit presentation
   evidence test (high-rate visible commits + conditional apply + hidden
-  animation + rollback). Explicit presentation-evidence waits replace timing
+  animation + rollback); deterministic A→B→A supersession and lock-before-
+  presentation scenario asserting explicit `presentation_superseded` outcomes,
+  committed/current layout-generation evidence, cleared pending state, no false
+  confirmation, and stale pre-lock preconditions. Explicit presentation-evidence waits replace timing
   sleeps (root cause: the old promotion required exact scene-generation
   equality and marked content-interleaved acks skipped; now promotion accepts
-  `acked_scene_generation >= transaction scene_generation` with unchanged
-  layout intent and records the actual ack watermark). Artifacts under
+  `acked_scene_generation >= transaction scene_generation` only with exact
+  committed layout generation, session id, unlocked committed state and layout
+  intent unchanged, records the actual ack watermark, and explicitly records
+  `presentation_superseded` otherwise). Artifacts under
   `lab/artifacts/control-plane-court-*`.
 - **Honest non-claims:** only the `layout.move_window` reversible slice with
   explicit stable `window_id`; no general config/presenter/policy
@@ -4716,7 +4761,9 @@ no nested/physical session evidence.
   succeeds without exact session + layout generation binding; delegated/scoped
   agent permissions are advertised without enforcement;
   `presented_verified`/`presented_worker_confirmed` is claimed without worker
-  ack evidence; `scanout_kernel_confirmed` is emitted on the software headless
+  ack evidence or after a layout/security/session transition (missing explicit
+  `presentation_superseded`), or a pending superseded transaction can later
+  confirm; `scanout_kernel_confirmed` is emitted on the software headless
   or the control plane becomes required on the frame/input hot path or
   requires lab hooks in production. Tighter repeated statistical performance
   targets and fairness evidence are specified in §36/D73; the D35 per-iteration

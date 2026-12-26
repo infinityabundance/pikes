@@ -57,6 +57,7 @@ pub const CONSTRAINTS: &[&str] = &[
     "mutations_require_expected_session_id_and_exact_expected_layout_generation",
     "validate_accepts_optional_expected_session_id_and_layout_generation_without_mutation",
     "layout_generation_excludes_content_presentation_and_renderer_restart",
+    "presented_confirmation_requires_unchanged_committed_layout_generation_and_session",
     "apply_rejects_busy_or_deferred_admission_without_state_change",
     "rollback_requires_committed_reversible_transaction_not_superseded",
     "rollback_requires_live_non_reused_window_and_same_layout_intent",
@@ -93,11 +94,11 @@ pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
     ),
     (
         "layout_advances_on",
-        "window_id_map_unmap_destroy_remap_layout_tiling_workspace_membership_order_active_workspace_focus_output_geometry_layer_layout_and_lock_security_state",
+        "window_layout_workspace_focus_output_layer_and_lock_security_changes",
     ),
     (
         "layout_excluded",
-        "content_snapshot_commits_presentation_sequence_worker_restart_recovery_epoch_fallback_pointer_motion_modifier_keys_journal_writes_control_reads",
+        "content_presentation_worker_restart_recovery_pointer_key_journal_control_reads",
     ),
     (
         "precondition",
@@ -130,6 +131,14 @@ pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
     (
         "window_identity",
         "monotonic_opaque_u64_never_reused_within_authority_session_stable_across_unmap_remap",
+    ),
+    (
+        "presentation_binding",
+        "acked_scene_generation_gte_commit_and_unchanged_layout_generation_and_session_else_superseded",
+    ),
+    (
+        "presentation_outcomes",
+        "presented_or_presentation_superseded",
     ),
 ];
 
@@ -183,10 +192,10 @@ const CONFIRMATION_INFOS: &[ConfirmationInfo] = &[
     },
     ConfirmationInfo {
         name: "presented_worker_confirmed",
-        source: "worker_scene_ack_exact_generation",
+        source: "worker_scene_ack_at_or_beyond_committed_scene_generation",
         available: true,
-        evidence: "scene_acked_generation_equals_transaction_scene_generation",
-        note: "Emitted only on exact worker scene-ack evidence for that transaction; never a kernel scanout claim.",
+        evidence: "scene_acked_generation_gte_transaction_scene_generation_with_unchanged_layout_and_session",
+        note: "Emitted only on worker scene-ack covering the committed scene generation with unchanged committed layout generation, session id and layout intent; layout/security changes record presentation_superseded; never scanout.",
     },
     ConfirmationInfo {
         name: "scanout_kernel_confirmed",
@@ -357,6 +366,12 @@ pub fn render_capabilities() -> String {
             }
             "window_identity" => {
                 generation.label("window_identity", value);
+            }
+            "presentation_binding" => {
+                generation.label("presentation_binding", value);
+            }
+            "presentation_outcomes" => {
+                generation.label("presentation_outcomes", value);
             }
             _ => {}
         }

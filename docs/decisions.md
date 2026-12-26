@@ -5719,3 +5719,82 @@ integration or model is implemented.
   as proof that a session began; argv is relied on as production
   authentication; or the supervisor grows additional responsibilities/state
   beyond the four documented ones without a new decision.
+
+## D76 — Bind presentation confirmation to uninterrupted committed layout generation and session
+
+- **Context:** the reviewer found that `control_note_scene_acks` promoted a
+  pending transaction when the worker scene-ack covered its scene generation
+  and the live WM/layer layout equaled the committed after-state. Structural
+  equality alone does not prove uninterrupted layout intent: A→B→A restores
+  the same structure while advancing `layout_generation` twice, and an
+  intervening session lock uses a separate secure scene; neither could be
+  distinguished from an uninterrupted A. A pending transaction therefore had
+  to be bound to the exact layout generation/session recorded at commit and
+  explicitly expired when intent changed. Separately, two pre-existing
+  `GENERATION_SEMANTICS` labels exceeded the 128-char label bound, silently
+  making the capabilities `generation` object `{}` instead of exposing the
+  documented semantics.
+- **Decision:** (1) each transaction record and pending presentation stores
+  the committed `layout_generation` and authority session id captured after
+  applying it (including security/lock intent state); (2) promotion to
+  `presented_worker_confirmed` requires acked scene generation >= committed
+  scene generation AND exact committed layout generation/session AND
+  committed (not rolled-back/superseded) status AND unlocked session AND
+  structural WM/layer layout intent equal to the committed after-state;
+  (3) `bump_layout_generation` performs a bounded sweep that expires pending
+  items on any layout/focus/workspace/window/layer/output/lock/security
+  transition (gen mismatch/session mismatch), and `control_note_scene_acks`
+  re-checks the predicate before promotion; (4) expiry marks the transaction
+  and emits a bounded closed-outcome event
+  `control_transaction_presentation_superseded` (`outcome=presentation_superseded`,
+  distinct from `accepted`/`presented_worker_confirmed`, no confirmation
+  level) carrying txn, action, scene_generation, `committed_layout_generation`
+  and `current_layout_generation` (plus the event layout_generation stamp);
+  pending state is bounded by `MAX_TRANSACTION_HISTORY` and removed so no
+  later ack can confirm; (5) presented events carry `outcome=presented`;
+  metrics expose bounded `control_presentation_superseded` and
+  `control_pending_presentations`; capabilities `generation` exposes
+  `presentation_binding` and closed `presentation_outcomes` (and the two
+  overlong pre-existing labels are shortened so the generation object
+  actually renders); docs/§34 document the outcome vocabulary. Renderer
+  kill/restart does not bump layout generation, so pending preservation and
+  replacement-worker covering ack promotion remain; lock/engage/locked/lost/
+  takeover/unlock and lock-surface registration/destroy already bump layout
+  generation, and the session must also be unlocked.
+- **Alternatives rejected:** structural layout equality alone (cannot
+  distinguish A→B→A or lock/secure-scene intervention); bumping
+  `layout_generation` on worker restart/content presentation (defeats the
+  busy-desktop requirement and would invalidate valid pending confirmation);
+  eagerly confirming at commit (no worker evidence); leaving stale pending
+  records to be pruned only by 16-record history pressure (could confirm late
+  or miss an explicit outcome); new subsystem/dependency (unnecessary for one
+  closed predicate/outcome); changing rollback structural semantics (rollback
+  remains addressed by current generation + structural intent, while stale
+  pre-change preconditions fail `stale_layout_generation`).
+- **Validation:** fresh bounded lab artifacts in the D76 evidence record:
+  `fmt`/`fmt-fix`/default+feature clippy PASS; `test` **275 passed + 0 failed +
+  28 ignored** (includes 3 new default regressions: A→B→A supersession, lock-
+  before-presentation, pending preservation across renderer restart); faults
+  **101/101 copy + 101/101 arena**; control-plane-court **4/4** (new
+  deterministic A→B→A and lock-before-presentation scenario); app/wm/layer/
+  lock/fallback/omarchy/session-fallback courts PASS (2/2, 2/2, 2/2, 4/4,
+  7/7, 1/1, 11/11 contract); budget PASS (34 files **25,513 / 26,500 SLOC**,
+  `session/mod.rs` 6,971 raw, `core/control.rs` 2,211,
+  `control_presentation.rs` 422, `session/control_plane.rs` 1,833; binary
+  28,042,776/2,844,272 B, ready RSS 3,840 KiB, idle 0 ns/0 switches, perf
+  court PASS); footprint PASS (stripped **2,844,272 B**, hooks absent,
+  baseline RSS 3,796 KiB); bounded integrated smoke **1000/1000** (`wall_ms
+  12,815`, forbidden 0); short synthetic guest `drm-session-court --count 2`
+  PASS (QEMU TCG, not physical GPU).
+- **Honest non-claims / reverse if:** same-UID CLI trust only; one layout
+  action (`layout.move_window`); no kernel scanout confirmation; no
+  dependency tracking (any layout/security transition supersedes); no model/
+  inference/network; `bench` NOT RUN (control acks off frame hot path; budget
+  ran outer interference and perf court); full 100k NOT RUN (recovery state
+  machines unchanged; smoke/faults/courts/short guest cover the diff). Reverse
+  if promotion succeeds without exact committed layout generation/session,
+  unlocked committed state and layout intent; if layout/security transitions
+  fail to expire pending presentations or emit the explicit superseded
+  outcome; if renderer restart invalidates layout generation or drops valid
+  pending confirmation; if superseded transactions can later confirm; or if
+  capabilities omits outcome/binding vocabulary.

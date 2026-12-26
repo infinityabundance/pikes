@@ -23,8 +23,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    expected_empty_output, expected_solid_scene, run_pikes_cli, wait_until, SessionProc,
-    SolidLayer, WmFixtureClient,
+    expected_empty_output, expected_solid_scene, run_pikes_cli, wait_until, LockFixtureClient,
+    SessionProc, SolidLayer, WmFixtureClient,
 };
 use pikes::core::control::{
     parse_json, validate_response_envelope, ControlAction, ControlCommand, InspectTarget, JsonValue,
@@ -37,6 +37,7 @@ const KEY_X: u32 = 45;
 const KEY_RETURN: u32 = 28;
 const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
 const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
 const MAX_RESPONSE: usize = 32 * 1024;
 
 fn u64_field(value: &JsonValue, name: &str) -> u64 {
@@ -660,6 +661,18 @@ fn expected_ab() -> Vec<u8> {
     ])
 }
 
+fn expected_a() -> Vec<u8> {
+    expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_A,
+    }])
+}
+
 #[ignore = "run via ./lab/run control-plane-court (deterministic fixtures; no foot required)"]
 #[test]
 fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds() {
@@ -950,5 +963,306 @@ fn control_plane_court_busy_desktop_conditional_layout_and_presentation_evidence
     let restored = inspect_workspace(&sess);
     assert_eq!(u64_field(&restored, "layout_generation"), l0 + 2);
     assert_eq!(str_field(&restored, "focus"), key_b);
+    sess.quit();
+}
+
+#[ignore = "run via ./lab/run control-plane-court (presentation supersession fixtures; no foot required)"]
+#[test]
+fn control_plane_court_presentation_superseded_a_b_a_and_lock_before_presentation() {
+    // --- A -> B -> A supersession with a paused worker ---
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "court a-b-a initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    sess.wait_output_raw(1, &expected_ab(), T, "court a-b-a A+B");
+    wait_quiet(&sess, "court a-b-a two-window quiet");
+    let ws = inspect_workspace(&sess);
+    let id_a = u64_field(&array_field(&ws, "windows")[0], "window_id");
+    let id_b = u64_field(&array_field(&ws, "windows")[1], "window_id");
+    let session = str_field(&ws, "authority_session_id").to_string();
+    let l0 = u64_field(&ws, "layout_generation");
+    let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+    let epoch_before = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "court a-b-a paused worker",
+    );
+    let paused_epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    sess.wait_output_raw(paused_epoch, &expected_ab(), T, "court a-b-a restored A+B");
+    wait_quiet(&sess, "court a-b-a paused quiet");
+    assert_eq!(
+        u64_field(&inspect_workspace(&sess), "layout_generation"),
+        l0
+    );
+    let apply_a = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveWindow {
+            window_id: id_b,
+            target_workspace: 2,
+        },
+        expected_layout_generation: l0,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply_a, "ok"), "court apply A: {apply_a:?}");
+    let txn_a = u64_field(&apply_a, "txn");
+    let g_a = u64_field(&apply_a, "committed_layout_generation");
+    let scene_a = u64_field(&apply_a, "scene_generation");
+    assert!(!bool_field(&apply_a, "presented_verified"));
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "court worker must pause before scene A");
+    let apply_b = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveWindow {
+            window_id: id_a,
+            target_workspace: 2,
+        },
+        expected_layout_generation: g_a,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply_b, "ok"), "court apply B: {apply_b:?}");
+    let txn_b = u64_field(&apply_b, "txn");
+    let g_b = u64_field(&apply_b, "committed_layout_generation");
+    let scene_b = u64_field(&apply_b, "scene_generation");
+    let sup_a = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presentation_superseded")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn_a)
+        },
+        "court superseded A",
+    );
+    assert_eq!(str_field(&sup_a, "outcome"), "presentation_superseded");
+    assert_eq!(u64_field(&sup_a, "scene_generation"), scene_a);
+    assert_eq!(u64_field(&sup_a, "committed_layout_generation"), g_a);
+    assert_eq!(u64_field(&sup_a, "current_layout_generation"), g_b);
+    assert_eq!(u64_field(&sup_a, "layout_generation"), g_b);
+    assert!(sup_a.field("confirmation_level").is_none());
+    let apply_c = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveWindow {
+            window_id: id_a,
+            target_workspace: 1,
+        },
+        expected_layout_generation: g_b,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply_c, "ok"), "court apply C: {apply_c:?}");
+    let txn_c = u64_field(&apply_c, "txn");
+    let g_c = u64_field(&apply_c, "committed_layout_generation");
+    let scene_c = u64_field(&apply_c, "scene_generation");
+    let sup_b = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presentation_superseded")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn_b)
+        },
+        "court superseded B",
+    );
+    assert_eq!(str_field(&sup_b, "outcome"), "presentation_superseded");
+    assert_eq!(u64_field(&sup_b, "scene_generation"), scene_b);
+    assert_eq!(u64_field(&sup_b, "committed_layout_generation"), g_b);
+    assert_eq!(u64_field(&sup_b, "current_layout_generation"), g_c);
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert_eq!(u64_field(&metrics, "control_pending_presentations"), 1);
+    assert_eq!(u64_field(&metrics, "control_presentation_superseded"), 2);
+    sess.release_fault();
+    let presented = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn_c)
+                && event
+                    .field("acked_scene_generation")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|acked| acked >= scene_c)
+        },
+        "court presented C",
+    );
+    assert_eq!(str_field(&presented, "outcome"), "presented");
+    assert_eq!(
+        str_field(&presented, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert_eq!(u64_field(&presented, "layout_generation"), g_c);
+    assert_eq!(str_field(&presented, "session_id"), session);
+    wait_quiet(&sess, "court a-b-a post-release quiet");
+    sess.wait_output_raw(paused_epoch, &expected_a(), T, "court a-b-a final A");
+    for event in array_field(&events_since(&sess, seq), "events") {
+        let kind = event.field("kind").and_then(JsonValue::as_str);
+        let txn = event.field("txn").and_then(JsonValue::as_u64);
+        assert!(
+            !(kind == Some("control_transaction_presented")
+                && (txn == Some(txn_a) || txn == Some(txn_b))),
+            "court superseded transaction must never confirm: {event:?}"
+        );
+    }
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert_eq!(u64_field(&metrics, "control_pending_presentations"), 0);
+    assert_eq!(u64_field(&metrics, "control_presentation_superseded"), 2);
+    assert_eq!(u64_field(&metrics, "control_presented"), 1);
+    let final_ws = inspect_workspace(&sess);
+    assert_eq!(u64_field(&final_ws, "layout_generation"), g_c);
+    sess.quit();
+
+    // --- Lock before presentation ---
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "court lock-before initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect lock a");
+    a.commit_solid(COL_A, 320, 240, T).expect("lock a commit");
+    sess.wait_output_raw(1, &expected_a(), T, "court lock-before single A");
+    wait_quiet(&sess, "court lock-before single quiet");
+    let ws = inspect_workspace(&sess);
+    let id_a = u64_field(&array_field(&ws, "windows")[0], "window_id");
+    let session = str_field(&ws, "authority_session_id").to_string();
+    let l0 = u64_field(&ws, "layout_generation");
+    let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+    let epoch_before = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "court lock-before paused worker",
+    );
+    let paused_epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    sess.wait_output_raw(
+        paused_epoch,
+        &expected_a(),
+        T,
+        "court lock-before restored A",
+    );
+    wait_quiet(&sess, "court lock-before paused quiet");
+    let apply = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveWindow {
+            window_id: id_a,
+            target_workspace: 2,
+        },
+        expected_layout_generation: l0,
+        expected_session_id: session.clone(),
+    });
+    assert!(
+        bool_field(&apply, "ok"),
+        "court lock-before apply: {apply:?}"
+    );
+    let txn = u64_field(&apply, "txn");
+    let g_a = u64_field(&apply, "committed_layout_generation");
+    assert_eq!(g_a, l0 + 1);
+    assert_eq!(str_field(&apply, "confirmation_level"), "accepted");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "court worker must pause before lock");
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("court lock fixture");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("court lock commit");
+    lock.wait_locked(T).expect("court locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
+        },
+        T,
+        "court lock-before locked",
+    );
+    let superseded = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presentation_superseded")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)
+        },
+        "court pre-lock superseded",
+    );
+    assert_eq!(str_field(&superseded, "outcome"), "presentation_superseded");
+    assert_eq!(u64_field(&superseded, "committed_layout_generation"), g_a);
+    assert_eq!(u64_field(&superseded, "current_layout_generation"), g_a + 1);
+    let l_locked = u64_field(&inspect_workspace(&sess), "layout_generation");
+    assert!(l_locked > g_a);
+    let during_lock = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveWindow {
+            window_id: id_a,
+            target_workspace: 1,
+        },
+        expected_layout_generation: l_locked,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&during_lock, "ok"));
+    assert_eq!(str_field(&during_lock, "error"), "locked");
+    lock.unlock_and_destroy().expect("court unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+        },
+        T,
+        "court unlocked",
+    );
+    wait_quiet(&sess, "court lock-before post-unlock quiet");
+    let l_unlocked = u64_field(&inspect_workspace(&sess), "layout_generation");
+    assert!(l_unlocked > l_locked);
+    let stale_apply = sess.control_cmd(&ControlCommand::Apply {
+        action: ControlAction::MoveWindow {
+            window_id: id_a,
+            target_workspace: 1,
+        },
+        expected_layout_generation: g_a,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&stale_apply, "ok"));
+    assert_eq!(str_field(&stale_apply, "error"), "stale_layout_generation");
+    let stale_rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn,
+        expected_layout_generation: g_a,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&stale_rollback, "ok"));
+    assert_eq!(
+        str_field(&stale_rollback, "error"),
+        "stale_layout_generation"
+    );
+    for event in array_field(&events_since(&sess, seq), "events") {
+        assert!(
+            !(event.field("kind").and_then(JsonValue::as_str)
+                == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)),
+            "court pre-lock transaction must never confirm: {event:?}"
+        );
+    }
+    let metrics = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Metrics,
+    });
+    assert_eq!(u64_field(&metrics, "control_pending_presentations"), 0);
+    assert!(u64_field(&metrics, "control_presentation_superseded") >= 1);
     sess.quit();
 }

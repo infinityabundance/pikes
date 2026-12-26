@@ -6300,3 +6300,123 @@ storage are now implemented).
   provided `{runtime-dir}`/absolute `WAYLAND_DISPLAY` contract (unverified for
   Hyprland); no stale launch-dir pruning (documented external retention);
   unique names avoid collisions and are not a same-uid security sandbox.
+
+## Record: bind presentation confirmation to uninterrupted committed layout generation and session (D76, working tree on `7fbe337`)
+
+- **Scope of change:** `ControlTransactionRecord` and
+  `PendingControlPresentation` now capture the committed `layout_generation`
+  and authority session id at apply/rollback commit; promotion to
+  `presented_worker_confirmed` in `control_note_scene_acks` requires acked
+  scene generation >= committed scene generation AND exact committed layout
+  generation/session AND committed (not rolled-back/superseded) status AND
+  unlocked session AND structural WM/layer layout intent equal to the
+  committed after-state. `bump_layout_generation` performs a bounded sweep that
+  expires pending confirmations on any layout/focus/workspace/window/layer/
+  output/lock/security transition (or session mismatch) and emits a bounded
+  closed-outcome event `control_transaction_presentation_superseded`
+  (`outcome=presentation_superseded`, distinct from `accepted`/
+  `presented_worker_confirmed`, no confirmation level) with txn, action,
+  scene_generation, `committed_layout_generation` and
+  `current_layout_generation` (plus the event `layout_generation` stamp); the
+  pending record is removed so no later ack can confirm. Presented events now
+  carry `outcome=presented`; metrics expose bounded
+  `control_presentation_superseded` and `control_pending_presentations`;
+  capabilities `generation` exposes `presentation_binding` and closed
+  `presentation_outcomes=presented_or_presentation_superseded` (the two
+  pre-existing overlong `layout_advances_on`/`layout_excluded` labels were
+  shortened below the 128-char label bound so the generation object renders
+  instead of `{}`). Files: `src/core/{control,control_presentation,journal}.rs`,
+  `src/session/{mod,control_plane,window_identity}.rs`, tests
+  `control_plane.rs`/`control_plane_court.rs`, docs
+  `control-plane.md`/`contracts.md`/`decisions.md`/`evidence.md`/
+  `architecture-budget.md`/`README.md`. No new dependency, no lab hooks in
+  production, no Python.
+- **Promotion predicate / outcome semantics:** promote only when
+  `record.id == pending.txn`, `record.status == Committed`,
+  `record.session_id == authority_session_id`,
+  `record.layout_generation == current layout_generation`,
+  `!record.presentation_superseded && !record.presented_verified`,
+  `wm_layout_equal(current wm, record.after_wm)`,
+  `!layer::layout_intent_changed(current layers, record.after_layers)`,
+  session unlocked, and worker `scene_acked_generation >= pending.scene_generation`.
+  A layout/security bump or session mismatch expires pending eagerly (and is
+  re-checked on ack) recording one `presentation_superseded` event per
+  transaction with committed vs current layout generation; content-only
+  commits and renderer kill/restart (unchanged layout generation) preserve
+  pending eligibility, and a replacement worker's covering restoration ack
+  promotes it. Lock engage/locked/lost/takeover/unlock already bump layout
+  generation, so pre-lock pending transactions expire before lock ack and
+  cannot confirm during lock or after unlock.
+- **Deterministic regressions (no sleeps; explicit pause/fault markers and
+  event barriers):**
+  - `tests/control_plane.rs::control_plane_presentation_confirmation_a_b_a_supersession`:
+    two windows, paused replacement worker; apply A (B→ws2, committed gen
+    G+1), B (A→ws2, G+2) and A2 (A→ws1, G+3; structurally equal to A).
+    Asserts superseded events for A (committed G+1, current G+2) and B
+    (committed G+2, current G+3) with `outcome=presentation_superseded`, no
+    confirmation level, pending count 1→0/2 superseded, no presented event for
+    A/B before or after release, only A2 confirms
+    (`outcome=presented`, `presented_worker_confirmed`, layout_generation G+3,
+    ack >= scene A2), truthful scene/metrics fields, stale apply/validate/
+    rollback preconditions rejected, rollback of superseded B rejected
+    `transaction_superseded`, final A pixels exact.
+  - `tests/control_plane.rs::control_plane_presentation_confirmation_lock_before_presentation`:
+    paused worker + pending apply (committed G+1); lock engages before ack;
+    asserts explicit superseded outcome (committed G+1, current G+2), no
+    presented event during lock or after unlock, locked apply/validate errors,
+    layout generation advances at lock and unlock, stale pre-lock apply/rollback/
+    validate preconditions fail `stale_layout_generation`, and a fresh
+    post-unlock transaction still confirms normally.
+  - `tests/control_plane.rs::control_plane_pending_presentation_survives_renderer_restart`
+    (positive control): paused worker + pending apply; kill the paused worker;
+    replacement worker restores with unchanged layout generation and its
+    covering ack promotes the same transaction to `presented_worker_confirmed`
+    (`outcome=presented`, layout_generation unchanged, session unchanged,
+    pending 0, superseded 0, presented 1).
+  - `tests/control_plane_court.rs::control_plane_court_presentation_superseded_a_b_a_and_lock_before_presentation`:
+    deterministic court extension covering both A→B→A supersession (with
+    final presented evidence and exact output) and lock-before-presentation
+    (superseded event, no confirmation, stale pre-lock precondition rejection).
+    Existing busy-desktop/renderer-restart assertions remain green.
+- **Commands actually run (all through `./lab/run` inside the bounded offline
+  Docker lab; no host cargo/tests, no Python; fresh artifacts under
+  `lab/artifacts/`):**
+
+  | Command | Result | Fresh artifact / notes |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | `doctor-1798320848`; 4 GiB/0 swap/2 CPU/256 PID, uid/gid 1000, seccomp/noprivs/caps, no host env/socket/display/network, 0 s, peak 8,306,688 B |
+  | `./lab/run fmt-fix` / `./lab/run fmt` | **PASS** | `fmt-fix-1798320894`, final `fmt-1798321085` |
+  | `./lab/run clippy` | **PASS** | default `--all-targets -D warnings`; `clippy-1798321086` |
+  | `./lab/run shell -- cargo clippy --locked --offline --features lock-fixture,lab-hooks,accelerated-gl --all-targets -- -D warnings` | **PASS** | feature clippy after label fix; `shell-1798320954` |
+  | `./lab/run test` | **PASS** | **275 passed / 0 failed / 28 ignored**, 41 s container, peak 1,159,270,400 B, `oom_kill=0` (`test-1798320901`); `tests/control_plane.rs` 9/9 |
+  | `./lab/run faults` | **PASS** | copy **101/101** + arena **101/101**; `faults-1798320964` (2 s, peak 29,032,448 B) |
+  | `./lab/run control-plane-court` | **PASS** | **4/4** (`control-plane-court-1798320949`, 4 s, peak 427,532,288 B): new A→B→A + lock-before-presentation scenario plus real foot, deterministic fixtures, busy-desktop test |
+  | `./lab/run app-court` / `wm-court` / `layer-court` / `lock-court` | **PASS** | 2/2, 2/2, 2/2, 4/4 (`app-court-1798320969`, `wm-court-1798320970`, `layer-court-1798320971`, `lock-court-1798320972`) |
+  | `./lab/run fallback-court` / `omarchy-court` / `session-fallback-court` | **PASS** | 7/7, 1/1, **11/11 contract** (`fallback-court-1798320976`, `omarchy-court-1798320997`, `session-fallback-court-1798320999`; real Hyprland NOT RUN) |
+  | `./lab/run budget` | **PASS** | **34 files, 25,513 / 26,500 SLOC**; `session/mod.rs` 5,668 SLOC / 6,971 raw; `core/control.rs` 2,211; `control_presentation.rs` 422; `session/control_plane.rs` 1,833; deps 64/70/125; binary 28,042,776 / 2,844,272 B; ready RSS **3,840 KiB**; idle **0 ns / 0 switches**; arena minflt 0, 5,200 slots, 0 retiring, 384,000,000 snapshot bytes; outer interference 597 ok/0 err, base frame p50/p99 117.6/250.7 → concurrent 176.5/243.5 µs (allowed 51,253.4 µs), input p99 46.8→53.4 µs (limit 250,000 µs) PASS; perf court PASS (5 patterns × 5 trials: worst pooled frame p50 delta 211.5 µs, worst-trial 235.4 µs; worst pooled frame p99 delta 461.4 µs / worst-trial 510.0 µs; worst pooled frame p99 597.0 µs; worst input p99 465.3 µs; worst control p99 608.3 µs; 0 errors; min 2,762.8 frames/s, 26,409.0 control req/s) (`budget-1798321010`, 33 s, peak 803,782,656 B) |
+  | `./lab/run footprint` | **PASS** | unstripped **28,042,776 B**, stripped **2,844,272 B**, savings **25,198,504 B**; deps 64/70; hook strings ABSENT; hook flags rejected; production diagnose 1815 B + schema/export yes; baseline RSS **3,796 KiB** (`footprint-1798321048`, peak 66,318,336 B) |
+  | `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded integrated smoke **1000/1000**, 7 courts, wall 12,815 ms, container 18 s, peak 547,254,272 B, `oom_kill=0`, `forbidden_frames_total=0` (`faults-extended-1798321051`) — run because control/authority state/event path changed |
+  | `./lab/run drm-session-court --count 2` | **PASS (TCG)** | synthetic QEMU TCG/VKMS+virtio-gpu writeback oracle only (label `synthetic/guest-vkms/writeback-oracle-640x480`, not physical GPU/R2/R3): seed 20261225, count 2, recoveries 2, verified_frames 5, oracle exact, kill_to_restored 191..195 ms, detect 0..19,716 µs, recover 110,457..113,448 µs, guest_wall 6 s/build 4 s, peak 590,110,720 B (`drm-session-court-1798321071`) — short guest run because shared authority/control state changed |
+  | `./lab/run bench` / separate `./lab/run perf-court` | **NOT RUN (bench); perf court PASS inside budget** | control acks remain off the frame/input hot path; `budget-1798321010` already ran the outer interference bound, arena/idle budgets and the 5-trial perf court PASS; full bench remains separate |
+  | full 100,000-recovery headless/WM/integrated campaigns | **NOT RUN** | recovery/epoch/fencing/worker IPC composition state machines unchanged; diff changes control-state accounting/confirmation events and tests; bounded integrated 1000/1000 smoke + 101×2 faults + all courts + short synthetic guest court cover the diff; full campaign remains a separate gate |
+
+- **What this proves:** inside the bounded lab, pending presentation confirmation is
+  bound to the exact committed layout generation and session and expires with
+  an explicit closed `presentation_superseded` outcome whenever layout/security
+  intent changes, preventing false confirmation after A→B→A restoration or
+  lock-before-presentation; lock and unlock advance layout generation and
+  stale pre-lock preconditions reject; renderer kill/restart with unchanged
+  layout generation preserves valid pending confirmation and a replacement
+  worker's covering ack promotes it; content-only commits remain
+  presentation-independent; capabilities/events expose closed presentation
+  outcome/binding vocabulary and truthful pending/superseded counters.
+- **Honest non-claims / remaining unverified:** local same-UID private-socket
+  CLI trust only; one reversible layout action (`layout.move_window`); no
+  dependency tracking (any layout/security transition supersedes); no
+  `scanout_kernel_confirmed` on the software headless worker; no physical
+  GPU/DRM/EGL, real Hyprland/Omarchy login session, PAM/seat/logind/VT; no
+  model/inference/network/durable journal; budgets/footprint/perf are lab
+  regression measures, not hardware/real-time guarantees. `bench`, separate
+  `perf-court` (covered by budget) and full 100k are NOT RUN as justified
+  above; the synthetic guest DRM court remains TCG-only and is not a
+  control-plane confirmation source.

@@ -284,6 +284,37 @@ impl ControlActionCode {
     }
 }
 
+/// Closed presentation outcome vocabulary recorded for control transactions.
+/// `presentation_superseded` is distinct from `accepted` and
+/// `presented_worker_confirmed`: it records that a pending transaction can
+/// never be promoted because its committed layout generation/session intent
+/// was superseded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ControlPresentationOutcome {
+    Presented = 1,
+    PresentationSuperseded = 2,
+}
+
+impl ControlPresentationOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Presented => "presented",
+            Self::PresentationSuperseded => "presentation_superseded",
+        }
+    }
+
+    pub fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Presented),
+            2 => Some(Self::PresentationSuperseded),
+            _ => None,
+        }
+    }
+
+    pub const ALL: &'static [Self] = &[Self::Presented, Self::PresentationSuperseded];
+}
+
 /// Closed apply outcome codes stored in bounded journal records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -668,6 +699,8 @@ pub const CAPABILITY_GENERATION_SCHEMA: SchemaDef = SchemaDef {
         f("validate_prediction", "label"),
         f("presentation", "label"),
         f("window_identity", "label"),
+        f("presentation_binding", "label"),
+        f("presentation_outcomes", "label"),
     ],
 };
 
@@ -1026,6 +1059,8 @@ pub const INSPECT_METRICS_SCHEMA: SchemaDef = SchemaDef {
         f("control_rolled_back", "u64"),
         f("control_rollback_rejected", "u64"),
         f("control_presented", "u64"),
+        f("control_presentation_superseded", "u64"),
+        f("control_pending_presentations", "u64"),
         f("control_history_stored", "u64"),
         f("control_history_dropped", "u64"),
     ],
@@ -1122,6 +1157,8 @@ pub const EVENT_RECORD_SCHEMA: SchemaDef = SchemaDef {
         fo("target_txn", "u64"),
         fo("scene_generation", "u64"),
         fo("acked_scene_generation", "u64"),
+        fo("committed_layout_generation", "u64"),
+        fo("current_layout_generation", "u64"),
         fo("from", "label"),
         fo("to", "label"),
         fo("reason", "label"),

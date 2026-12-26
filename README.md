@@ -253,7 +253,7 @@ This is not a daily-driver compositor yet.
   vertical slice** (`src/core/control.rs`, `src/session/control_plane.rs`,
   `src/control_cli.rs`, `pikes capabilities|inspect|events|validate|apply|
   rollback`, `tests/control_plane.rs`, `./lab/run control-plane-court`,
-  `docs/contracts.md` §34, D63/D66/D69): one versioned (`pikes-control` v2)
+  `docs/contracts.md` §34, D63/D66/D69/D76): one versioned (`pikes-control` v2)
   canonical typed JSON protocol over the existing nonblocking private same-uid
   `ctl.sock` (`control <json>`), shared by the authority, CLI (`--json` emits
   canonical response unchanged; human summaries otherwise) and local adapters.
@@ -290,32 +290,38 @@ This is not a daily-driver compositor yet.
   include `session_id`/`layout_generation`/`presentation_seq`/
   `confirmation_level`, distinguish applied/rolled_back (`accepted`) from
   worker scene-ack `presented_worker_confirmed` milestones (ack watermark >=
-  transaction scene generation with unchanged layout intent), and never claim
+  transaction scene generation only while the committed layout generation and
+  session stay exact, the transaction is committed/unlocked and layout intent
+  is unchanged; any layout/security transition records bounded
+  `outcome=presentation_superseded` with committed vs current layout generation
+  and expires pending, while renderer restart with unchanged layout generation
+  preserves eligibility), and never claim
   kernel scanout. No LLM/model/inference/network/
   arbitrary command execution; production-only (no lab-hooks); only one
   reversible layout action slice with an explicit stable `window_id`.
-  `./lab/run control-plane-court` **3/3** (real foot + deterministic fixtures,
+  `./lab/run control-plane-court` **4/4** (real foot + deterministic fixtures,
   worker recovery, byte-exact rollback pixels, stalled reader fairness,
   hostile/bounded requests, busy-desktop conditional layout with explicit
-  presentation evidence) and `tests/control_plane.rs` 6 default tests pass.
+  presentation evidence, A→B→A supersession and lock-before-presentation) and
+  `tests/control_plane.rs` 9 default tests pass.
 - **Permanent architecture budgets and presentation extraction** (`lab/budgets.env`,
   `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs`,
   `tests/perf_court.rs`, `docs/architecture-budget.md`,
   `./lab/run budget`/`footprint`/`perf-court`, D67/D71/D73):
-  executable regression gates for trusted production SLOC (25,305 SLOC/34
+  executable regression gates for trusted production SLOC (25,513 SLOC/34
   files; total ≤26,500, per-module ≤6,000, focused control budgets), authority
-  ready RSS (4,604–4,616 KiB fresh vs 6,144 KiB budget), 400 ms idle CPU/
+  ready RSS (3,840 KiB fresh vs 6,144 KiB budget; baseline 3,796 KiB), 400 ms idle CPU/
   context switches (observed 0/0), steady-state arena allocations/copying
   (minflt 0, one slot per frame, zero retiring slots, exact snapshot volume),
   dependency count (64 normal/70 all/125 lock packages), binary size
-  (28,004,520 B unstripped / 2,835,952 B stripped vs 30,000,000/3,145,728 B
+  (28,042,776 B unstripped / 2,844,272 B stripped vs 30,000,000/3,145,728 B
   budgets), release control-plane interference outer safety ceilings (2
   sustained readers; concurrent frame p99 within conservative 5×+50 ms bound;
   synthetic-key dispatch within 250 ms) and D73 tightened statistical targets
   (5 patterns × 5 interleaved paired trials: frame p50 delta ≤1 ms, p99 delta
   ≤2 ms, concurrent frame p99 ≤5 ms, input p99 ≤2 ms, control p99 ≤2 ms with
   0 errors, ≥1,000 frames/s and ≥5,000 control requests/s; observed worst
-  fresh frame p99 ~0.62 ms / input p99 ~0.61 ms / control p99 ~0.68 ms, zero
+  fresh frame p99 ~0.63 ms / input p99 ~0.48 ms / control p99 ~0.64 ms, zero
   errors; fairness investigation found no material starvation and left D35
   budgets unchanged). Trusted authority artifact footprint is distinguished
   from complete deployment footprint (split authority+worker RSS ~8.2 MiB idle)
@@ -1335,23 +1341,24 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   only in the bounded synthetic QEMU TCG guest via the separate D68
   differential court (see below); real **supervisor fallback** execution
   remains **NOT RUN**, gate OPEN.
-- **Fresh validation (bounded lab, this checkout):** doctor PASS; fmt-fix/fmt/
+- **Fresh validation (bounded lab, this checkout, D76):** doctor PASS; fmt-fix/fmt/
   clippy default + feature (`lock-fixture,lab-hooks,accelerated-gl`) PASS; test
-  **272 passed + 0 failed + 27 ignored** (lib 119 incl. 13 policy + 6 fake-`/proc`,
-  authority_boundary 14, session_supervisor 13, 11 ignored session_fallback_court);
+  **275 passed + 0 failed + 28 ignored** (lib 119 incl. 13 policy + 6 fake-`/proc`,
+  authority_boundary 14, session_supervisor 13, `tests/control_plane.rs` 9, 11 ignored session_fallback_court);
   faults 101/101 copy+arena; app/wm/layer 2/2 each; lock 4/4; fallback 7/7;
-  omarchy 1/1; control-plane 3/3; session-fallback-court 11/11; bounded
+  omarchy 1/1; control-plane 4/4; session-fallback-court 11/11; bounded
   integrated smoke 1000/1000; short synthetic guest
   `drm-session-court --count 2` PASS (QEMU TCG/VKMS, not physical); budget
-  PASS (`budget-1798320297`: 34 files, 25,333/26,500 SLOC, `session/mod.rs`
-  6,963 raw, deps 64/70/125, binary 28,010,200/2,837,544 B, ready RSS
-  3,720 KiB, idle 0 ns/0 switches, perf court PASS); footprint
-  (`footprint-1798320334`): unstripped **28,010,200 B** / stripped
-  **2,837,544 B**, 64 normal / 70 all-edge crates, all hook strings absent,
+  PASS (`budget-1798321010`: 34 files, 25,513/26,500 SLOC, `session/mod.rs`
+  6,971 raw, deps 64/70/125, binary 28,042,776/2,844,272 B, ready RSS
+  3,840 KiB, idle 0 ns/0 switches, perf court PASS); footprint
+  (`footprint-1798321048`): unstripped **28,042,776 B** / stripped
+  **2,844,272 B**, 64 normal / 70 all-edge crates, all hook strings absent,
   production supervisor `/bin/false` fail-closed exit 3/outcome auth_required,
-  ready RSS 3816 KiB. `bench` and full 100k NOT RUN (control/authority hot
-  path and recovery state machines unchanged; bounded integrated 1000/1000
-  smoke + budget/perf court cover the diff). Full evidence in
+  ready RSS 3,796 KiB. `bench` and full 100k NOT RUN (control acks remain off
+  the frame/input hot path; budget ran outer interference + perf court;
+  recovery state machines unchanged; bounded integrated 1000/1000 smoke covers
+  the control-state diff). Full evidence in
   `docs/evidence.md`.
 
 ## Stage 1 architecture freeze and diagnostic control-plane status (D58–D59; contracts superseded by D61–D62 below)
@@ -1461,7 +1468,7 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   off-path read-only diagnose/status changes); real Hyprland / actual Omarchy
   shell / Xwayland / PAM / physical GPU **NOT RUN (gates OPEN)**.
 
-## P1 native control-plane vertical slice status (D63/D66/D69)
+## P1 native control-plane vertical slice status (D63/D66/D69/D76)
 
 - **Implemented scope:** one canonical versioned typed local protocol
   (`pikes-control` v2 in `src/core/control.rs`, handler in
@@ -1479,8 +1486,12 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   evidence. `events --since N` exposes bounded journal-backed lifecycles with
   dropped/missed/resync/has-more, `layout_generation`/`presentation_seq` and
   separate `applied` vs worker-ack `presented_worker_confirmed` milestones
-  (ack watermark >= transaction scene generation with unchanged layout
-  intent). `validate` is a pure dry-run with predicted delta + layout/state
+  (ack watermark >= transaction scene generation only with exact committed
+  layout generation/session, committed unlocked state and unchanged layout
+  intent; any layout/security/session transition records explicit bounded
+  `presentation_superseded` with committed vs current layout generation and
+  expires pending; renderer restart with unchanged layout generation preserves
+  pending eligibility). `validate` is a pure dry-run with predicted delta + layout/state
   generations (`presentation_independent=true`); `apply move WINDOW_ID
   --workspace N --if-layout-gen G --session ID` runs session-and-layout-
   generation-checked atomic D42 WM transactions with explicit
@@ -1498,33 +1509,34 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   action slice is implemented — general config transactions, proposal engine
   and model integration remain open.
 - **Fresh validation (bounded lab, this tree, artifacts `lab/artifacts/`):**
-  doctor PASS (`doctor-1798305904`); fmt-fix/fmt/clippy PASS
-  (`fmt-fix-1798306108`, `fmt-1798306109`, `clippy-1798306110`) and feature
-  `lock-fixture,lab-hooks,accelerated-gl` clippy PASS (`shell-1798306012`);
-  test **249 passed + 0 failed + 21 ignored** (`test-1798305851`; lib 110
-  incl. 5 canonical control unit tests, `tests/control_plane.rs` 2);
-  faults **101/101 copy + 101/101 arena** (`faults-1798305907`); app/wm/layer
-  courts 2/2 each (`app-court-1798305913`, `wm-court-1798305913`,
-  `layer-court-1798305916`), lock 4/4 (`lock-court-1798305919`), fallback 7/7
-  (`fallback-court-1798305926`), omarchy 1/1 (`omarchy-court-1798305948`),
-  session-fallback 7/7 contract (`session-fallback-court-1798305952`), new
-  control-plane court **2/2** (`control-plane-court-1798305964`; real foot +
+  doctor PASS (`doctor-1798320848`); fmt-fix/fmt/clippy PASS
+  (`fmt-fix-1798320894`, `fmt-1798321085`, `clippy-1798321086`) and feature
+  `lock-fixture,lab-hooks,accelerated-gl` clippy PASS (`shell-1798320954`);
+  test **275 passed + 0 failed + 28 ignored** (`test-1798320901`; lib 119
+  incl. 5 canonical control unit tests, `tests/control_plane.rs` 9);
+  faults **101/101 copy + 101/101 arena** (`faults-1798320964`); app/wm/layer
+  courts 2/2 each (`app-court-1798320969`, `wm-court-1798320970`,
+  `layer-court-1798320971`), lock 4/4 (`lock-court-1798320972`), fallback 7/7
+  (`fallback-court-1798320976`), omarchy 1/1 (`omarchy-court-1798320997`),
+  session-fallback 11/11 contract (`session-fallback-court-1798320999`),
+  control-plane court **4/4** (`control-plane-court-1798320949`; real foot +
   deterministic fixtures, worker recovery, byte-exact rollback pixels, stalled
-  reader fairness, hostile/bounded requests); bounded integrated smoke
-  **1000/1000** debug, wall 12,281 ms, peak 552,308,736 B, `oom_kill=0`,
-  `forbidden_frames_total=0` (`faults-extended-1798305967`); short guest
-  `drm-session-court --count 2` **PASS** (`drm-session-court-1798305987`;
-  synthetic guest VKMS/writeback oracle only, not physical GPU/R2/R3);
-  footprint (`footprint-1798306000`): unstripped **27,703,248 bytes** /
-  stripped **2,771,304 bytes** (2.64 MiB), 64 normal / 70 all-edge crates,
-  hook strings absent, `prod_diagnose=yes` (1815 bytes), `prod_diagnose_schema=yes`,
-  `prod_diagnose_export=yes`, ready RSS 4636 KiB. `bench` NOT RUN (no
-  steady-state frame/composition/renderer/input-dispatch hot-path change;
-  control reads/mutations are explicit off-path commands; authoritative
-  state-generation additions are O(1) authority increments); full 100k NOT RUN
-  (recovery/epoch/fencing state machines unchanged; bounded integrated 1000
-  smoke and all courts pass); real Hyprland / actual Omarchy shell / Xwayland /
-  PAM / physical GPU **NOT RUN (gates OPEN)**.
+  reader fairness, hostile/bounded requests, busy-desktop, A→B→A supersession
+  and lock-before-presentation); bounded integrated smoke **1000/1000** debug,
+  wall 12,815 ms, peak 547,254,272 B, `oom_kill=0`, `forbidden_frames_total=0`
+  (`faults-extended-1798321051`); short guest `drm-session-court --count 2`
+  **PASS** (`drm-session-court-1798321071`; synthetic guest VKMS/writeback
+  oracle only, TCG, not physical GPU/R2/R3); budget PASS
+  (`budget-1798321010`, 34 files 25,513/26,500 SLOC, ready RSS 3,840 KiB,
+  idle 0 ns/0 switches, perf court PASS); footprint (`footprint-1798321048`):
+  unstripped **28,042,776 bytes** / stripped **2,844,272 bytes** (2.71 MiB),
+  64 normal / 70 all-edge crates, hook strings absent, `prod_diagnose=yes`
+  (1815 bytes), `prod_diagnose_schema=yes`, `prod_diagnose_export=yes`,
+  baseline RSS 3,796 KiB. `bench` NOT RUN (control acks remain off the
+  frame/input hot path; budget ran outer interference + perf court); full 100k
+  NOT RUN (recovery/epoch/fencing state machines unchanged; bounded integrated
+  1000 smoke and all courts pass); real Hyprland / actual Omarchy shell /
+  Xwayland / PAM / physical GPU **NOT RUN (gates OPEN)**.
 
 ## Differential compatibility court and release gate status (D68/D72)
 
@@ -1582,7 +1594,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane tests with --features lab-hooks (272 passed + 27 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane tests with --features lab-hooks (275 passed + 28 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
@@ -1591,7 +1603,7 @@ host. There is no Python anywhere.
 ./lab/run footprint  # default release (no lab-hooks) unstripped vs stripped size, ldd, dependency counts, hook-string/flag/ctl absence, read-only diagnose/export checks and authority RSS baseline
 ./lab/run omarchy-court  # M1.5 native Omarchy adapter + real Quickshell 0.3.2 QML shell slice + two real foot terminals + lock fixture: theme/focus/workspace pixels, pointer-click workspace switch, idle/active/locked worker kills, unchanged PIDs/connections (feature lock-fixture)
 ./lab/run omarchy    # alias for omarchy-court
-./lab/run control-plane-court  # P1 canonical six-operation control protocol + reversible layout transaction court: capabilities/inspect/events/validate/apply/rollback, gen/stale/lock rejection, applied vs presented-verified, worker recovery, byte-exact rollback (real foot + deterministic fixtures), hostile/bounded requests (feature lock-fixture,lab-hooks)
+./lab/run control-plane-court  # P1 canonical six-operation control protocol + reversible layout transaction court: capabilities/inspect/events/validate/apply/rollback, gen/stale/lock rejection, applied vs presented-verified with presentation_superseded binding, worker recovery, byte-exact rollback, A→B→A supersession and lock-before-presentation (real foot + deterministic fixtures), hostile/bounded requests (feature lock-fixture,lab-hooks)
 ./lab/run session-fallback-court  # P0 simplified session-supervisor contract court (11 scenarios): fresh-auth startup fallback + production env preservation/user XDG_RUNTIME_DIR ownership, reauth after lock/session start, non-destructive missed probes, retirement proof/stubborn survivor, fallback failure bounded, authorized hung termination, spawn-failed taxonomy, unique per-launch runtime namespace (feature lock-fixture,lab-hooks; labeled contract test, NOT real Hyprland execution)
 ./lab/run compat-image  # explicit bounded network phase: build/verify optional pinned Hyprland 0.57.2 reference layer (primary image unchanged)
 ./lab/run compat-court [--mode self-test|reference|guest|pikes|compare|all]  # differential compatibility court foundation: fixture self-test (harness only), real pinned Hyprland container/guest attempt, Pikes observation, manifest-classified typed comparison (diagnostic)
@@ -1783,8 +1795,8 @@ tests/
   omarchy_adapter.rs     # M1.5 default-suite adapter state/commands/watch/fail-closed tests
   omarchy_court.rs       # ignored M1.5 real Quickshell slice + adapter + two foot + lock worker-kill recovery court (run via ./lab/run omarchy-court)
   session_supervisor.rs  # default-suite supervisor regressions (13 tests: reauth after session start, fresh-auth startup fallback/spawn-failed/env, unique per-launch runtime ownership + preserved user XDG_RUNTIME_DIR/absolute WAYLAND_DISPLAY, retirement fail-closed, fallback failure, argv0 alias)
-  control_plane.rs       # default-suite canonical control protocol: capabilities/CLI parity, inspect all targets + surface --explain, validate purity/prediction, stale/apply/events/rollback lifecycle, recovery, byte-exact restore, locked/no-wm/hostile/bounds/fairness
-  control_plane_court.rs # ignored P1 court: real foot reversible slice + deterministic fixtures, worker recovery, byte-exact rollback pixels, supersession/window-gone, hostile/bounded requests, stalled readers (run via ./lab/run control-plane-court)
+  control_plane.rs       # default-suite canonical control protocol: capabilities/CLI parity, inspect all targets + surface --explain, validate purity/prediction, stale/apply/events/rollback lifecycle, recovery, byte-exact restore, locked/no-wm/hostile/bounds/fairness, A→B→A presentation supersession, lock-before-presentation, pending confirmation across renderer restart
+  control_plane_court.rs # ignored P1 court: real foot reversible slice + deterministic fixtures, worker recovery, byte-exact rollback pixels, supersession/window-gone, hostile/bounded requests, stalled readers, A→B→A and lock-before-presentation presentation supersession (run via ./lab/run control-plane-court)
   diagnose.rs            # default-suite canonical `diagnose` schema/alignment, session id/state generation, committed-vs-verified lock evidence, recovery counters, stalled-ctl responsiveness and schema-driven export-fixture tests
   session_fallback_court.rs # ignored P0 contract court (11 scenarios): fresh-auth startup fallback/env ownership, reauth after lock/session start, missed probe preservation, retirement proof, fallback failure, authorized hung termination, spawn-failed taxonomy, unique per-launch runtime namespace (run via ./lab/run session-fallback-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends

@@ -61,6 +61,7 @@ pub enum JournalKind {
     ControlTransaction,
     ControlRollback,
     ControlTransactionPresented,
+    ControlTransactionPresentationSuperseded,
 }
 
 impl JournalKind {
@@ -102,6 +103,9 @@ impl JournalKind {
             Self::ControlTransaction => "control_transaction",
             Self::ControlRollback => "control_rollback",
             Self::ControlTransactionPresented => "control_transaction_presented",
+            Self::ControlTransactionPresentationSuperseded => {
+                "control_transaction_presentation_superseded"
+            }
         }
     }
 
@@ -141,6 +145,7 @@ impl JournalKind {
         Self::ControlTransaction,
         Self::ControlRollback,
         Self::ControlTransactionPresented,
+        Self::ControlTransactionPresentationSuperseded,
     ];
 }
 
@@ -540,6 +545,12 @@ pub enum JournalEvent {
         action: ControlActionCode,
         acked_scene_generation: u64,
     },
+    ControlTransactionPresentationSuperseded {
+        txn: u64,
+        scene_generation: u64,
+        action: ControlActionCode,
+        committed_layout_generation: u64,
+    },
 }
 
 impl JournalEvent {
@@ -698,6 +709,20 @@ impl JournalEvent {
             } => (
                 JournalKind::ControlTransactionPresented,
                 [txn, scene_generation, action as u64, acked_scene_generation],
+            ),
+            Self::ControlTransactionPresentationSuperseded {
+                txn,
+                scene_generation,
+                action,
+                committed_layout_generation,
+            } => (
+                JournalKind::ControlTransactionPresentationSuperseded,
+                [
+                    txn,
+                    scene_generation,
+                    action as u64,
+                    committed_layout_generation,
+                ],
             ),
         }
     }

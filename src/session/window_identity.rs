@@ -19,6 +19,9 @@ use super::*;
 impl SessionState {
     pub(crate) fn bump_layout_generation(&mut self) {
         self.layout_generation = self.layout_generation.saturating_add(1);
+        // Layout/security transitions invalidate pending presentation
+        // confirmation boundedly and record an explicit superseded outcome.
+        self.control_supersede_stale_presentations();
     }
 
     fn ensure_window_id(&mut self, key: SurfaceKey) -> u64 {

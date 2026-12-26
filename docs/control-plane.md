@@ -107,10 +107,13 @@ target-workspace range, preconditions and reverse action; explicit `unsupported_
 delegated/scoped/per-agent/role-based permissions), constraints, limits
 (request/response/inspect/events/mutation/event-record/history/scene/window
 cap), three-counter generation/session semantics (authority state, layout intent,
-presentation sequence; window identity scheme), `confirmation_levels`
-(`accepted`/`presented_worker_confirmed` available;
-`scanout_kernel_confirmed` unavailable on the software headless worker with
-`evidence=not_available_software_headless_worker`), every response schema
+presentation sequence; window identity scheme; `presentation_binding` and
+closed `presentation_outcomes=presented_or_presentation_superseded`),
+`confirmation_levels` (`accepted`/`presented_worker_confirmed` available;
+`presented_worker_confirmed` requires worker scene-ack at or beyond the
+committed scene generation with unchanged committed layout generation/session/
+layout intent; `scanout_kernel_confirmed` unavailable on the software headless
+worker with `evidence=not_available_software_headless_worker`), every response schema
 descriptor and explicit `unsupported` capabilities (including
 `delegated_agent_permissions`, `scoped_agent_permissions`,
 `scanout_kernel_confirmed_software_headless`, LLM inference, network
@@ -160,7 +163,8 @@ same `authority_session_id`, `authority_state_generation`,
 - `metrics`: bounded counters/durations (uptime, commits/rejects/stale/
   duplicate, connections, worker stats, WM command/transaction counters,
   hidden commits, IPC counters, snapshot counters, control accepted/reaped/
-  pending/applied/rejected/rolled_back/rollback_rejected/presented/history).
+  pending/applied/rejected/rolled_back/rollback_rejected/presented/
+  presentation_superseded/pending_presentations/history).
 - `surface KEY [--explain]`: tracked flag, optional stable `window_id`, WM geometry/order/focus/visibility,
   scene presence/generation/stack index, configure state, bounded metadata.
   With `--explain`, typed `decision_codes` plus evidence fields with explicit
@@ -204,14 +208,28 @@ fallback/WM-transaction records plus new bounded control-plane kinds:
 `control_transaction` (applied/rejected with closed action code, transaction
 id, generation and `confirmation_level=accepted` for applied), `control_rollback`
 (rolled_back/rejected with target/new transaction ids and
-`confirmation_level=accepted` for rolled_back) and
+`confirmation_level=accepted` for rolled_back),
 `control_transaction_presented` (emitted when the authority observes worker
 scene-ack evidence `scene_acked_generation >= transaction scene_generation`
-with unchanged layout intent since commit; the event reports both the
-transaction `scene_generation` and the actual `acked_scene_generation`, with
-`confirmation_level=presented_worker_confirmed`). Content-only commits that
-advance scene generation before the ack do not lose this milestone; a later
-layout-intent change marks it skipped.
+while the transaction's committed `layout_generation`, session id, committed
+status and WM/layer layout intent are unchanged and the session is unlocked;
+the event reports `outcome=presented`, the transaction `scene_generation` and
+the actual `acked_scene_generation`, with
+`confirmation_level=presented_worker_confirmed`) and
+`control_transaction_presentation_superseded` (bounded closed outcome
+`presentation_superseded`, distinct from `accepted` and
+`presented_worker_confirmed`, with no `confirmation_level`; emitted with the
+transaction `scene_generation`, `committed_layout_generation` and
+`current_layout_generation` — plus the event's `layout_generation` stamp —
+when any layout/focus/workspace/window/layer/output/lock/security transition
+changes `layout_generation` before the pending ack, or when the session
+mismatches or the transaction is no longer committed. Pending presentation is
+swept eagerly on every `layout_generation` bump and removed boundedly so a
+superseded transaction can never confirm later, including when a later layout
+structurally equals an earlier one (A→B→A advances the monotonic generation).
+Content-only commits that advance scene generation before the ack do not lose
+this milestone; worker kill/restart with unchanged layout generation preserves
+pending eligibility and a replacement worker's covering ack can promote it.
 No event ever emits `scanout_kernel_confirmed` on the software headless path;
 a transaction's `applied` milestone never implies presentation. The three
 levels are defined in `capabilities.confirmation_levels`: `accepted`
@@ -250,7 +268,18 @@ were dropped); `missed` reports gap + records omitted by the read bound;
 
 Worked rule: a conditional layout transaction is invalidated by user layout/
 window/focus/workspace changes or lock/unlock, but NOT by a video/animation
-advancing frames or by a renderer restart.
+advancing frames or by a renderer restart. Presentation confirmation is bound
+to the exact committed `layout_generation` and authority session id: it is
+promoted only while that generation is still current (so A→B→A supersedes the
+first A because the generation advanced twice), the transaction remains
+committed and unlocked, and WM/layer layout intent still equals the committed
+after-state; otherwise an explicit `presentation_superseded` event expires the
+pending record. Lock/security transitions bump layout generation immediately
+(engage/locked/lost/takeover/unlock and lock-surface register/destroy), so a
+pre-lock pending transaction is superseded before lock acknowledgement and can
+never confirm during lock or after unlock. Renderer restart/recovery does not
+bump layout generation, so a pending transaction remains eligible and a new
+epoch's ack covering its scene generation promotes it normally.
 
 ### `validate` and `apply` (closed action slice)
 
@@ -382,15 +411,22 @@ consistently by responses, events, inspect scene and surface `--explain`:
 | Level | Evidence required | Availability in this checkout |
 |---|---|---|
 | `accepted` | Authority validated and atomically applied the closed action in its WM transaction path; no presentation claim. | Available. Apply/rollback responses, applied/rolled_back events. |
-| `presented_worker_confirmed` | Worker scene-ack watermark `scene_acked_generation >= transaction scene_generation` while layout intent still equals the transaction after-state. | Available on the software headless worker (`control_transaction_presented`, inspect scene/surface explain). |
+| `presented_worker_confirmed` | Worker scene-ack watermark `scene_acked_generation >= transaction scene_generation` while the committed `layout_generation` and session id are unchanged, the transaction is still committed and unlocked, and layout intent still equals the transaction after-state; otherwise `control_transaction_presentation_superseded` (`outcome=presentation_superseded`) expires it. | Available on the software headless worker (`control_transaction_presented` with `outcome=presented`, inspect scene/surface explain). |
 | `scanout_kernel_confirmed` | Real kernel DRM/KMS scanout or fence completion evidence from a worker. | **NOT AVAILABLE** on the software headless path (`available:false`, `evidence=not_available_software_headless_worker`, `KERNEL_SCANOUT_EVIDENCE_AVAILABLE=false`); never emitted or claimed. A future DRM/guest worker would need to feed real kernel fence/scanout completion evidence into the authority before this level can be emitted; the synthetic QEMU TCG guest DRM court is not wired to the control plane and is not a control-plane confirmation source. |
 
 A response/event must never claim a stronger level than the evidence held. An
 accepted transaction remains `accepted` while the worker is paused/killed; only
 worker scene-ack evidence at or beyond the transaction scene generation, with
-layout intent unchanged (content/presentation commits do not invalidate it),
-promotes it to `presented_worker_confirmed`. The event records the actual
-`acked_scene_generation`.
+the exact committed layout generation and session unchanged, the transaction
+still committed/unlocked and layout intent unchanged (content/presentation
+commits and renderer restart do not invalidate it), promotes it to
+`presented_worker_confirmed`. The event records the actual
+`acked_scene_generation`. Any intervening layout/focus/workspace/window/layer/
+output/lock/security transition or session mismatch instead records a bounded
+`control_transaction_presentation_superseded` event with
+`outcome=presentation_superseded`, `committed_layout_generation` and
+`current_layout_generation` and clears the pending record; it is never
+`accepted` or `presented_worker_confirmed` and never confirms later.
 
 ### Transaction lifecycle and bounds
 
@@ -398,11 +434,13 @@ promotes it to `presented_worker_confirmed`. The event records the actual
 (session + layout generation/precondition checks + atomic WM transaction) →
 `applied` event/ledger record (`accepted`) → `presented_worker_confirmed`
 milestone/event only after worker scene ack at or beyond the transaction scene
-generation with layout intent unchanged → optional `rollback` (session + layout
-generation/precondition checks + atomic inverse) → `rolled_back` event +
-rollback ledger record (`accepted`) → `presented_worker_confirmed` for the
-rollback transaction. `scanout_kernel_confirmed` is never emitted on this
-software headless path. Responses carry the common stamps
+generation with the committed layout generation/session/layout intent still
+current (or explicit bounded `presentation_superseded` outcome when any
+layout/security transition or session mismatch intervenes; pending state is
+cleared) → optional `rollback` (session + layout generation/precondition checks
++ atomic inverse) → `rolled_back` event + rollback ledger record (`accepted`)
+→ `presented_worker_confirmed` for the rollback transaction.
+`scanout_kernel_confirmed` is never emitted on this software headless path. Responses carry the common stamps
 `authority_session_id`, `authority_state_generation`, `layout_generation`,
 `presentation_seq`; events include per-record `session_id`, `layout_generation`,
 `presentation_seq` and optional `acked_scene_generation`.

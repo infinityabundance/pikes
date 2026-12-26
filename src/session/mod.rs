@@ -565,17 +565,22 @@ struct ControlTransactionRecord {
     moved_window: Option<SurfaceKey>,
     source_workspace: usize,
     target_workspace: usize,
+    layout_generation: u64,
+    session_id: String,
     presented_verified: bool,
-    presentation_skipped: bool,
+    presentation_superseded: bool,
     rolled_back_by: Option<u64>,
 }
 
-/// Committed control transaction awaiting exact authority/worker scene-ack
-/// evidence (`scene_acked_generation == scene_generation`).
+/// Committed control transaction awaiting authority/worker scene-ack evidence
+/// (`scene_acked_generation >= scene_generation`) while its committed layout
+/// generation and session intent remain current.
 struct PendingControlPresentation {
     txn: u64,
     action: crate::core::control::ControlActionCode,
     scene_generation: u64,
+    layout_generation: u64,
+    session_id: String,
 }
 
 pub struct PikesClientData {
@@ -1077,6 +1082,7 @@ pub struct SessionState {
     control_rolled_back: u64,
     control_rollback_rejected: u64,
     control_presented: u64,
+    control_presentation_superseded: u64,
     /// Stable opaque per-session diagnostic identity (never an auth token).
     authority_session_id: String,
     quitting: bool,
@@ -6185,6 +6191,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         control_rolled_back: 0,
         control_rollback_rejected: 0,
         control_presented: 0,
+        control_presentation_superseded: 0,
         authority_session_id: new_authority_session_id(&config.runtime_dir),
         quitting: false,
         rejected_commits: 0,
@@ -6659,6 +6666,7 @@ mod tests {
             control_rolled_back: 0,
             control_rollback_rejected: 0,
             control_presented: 0,
+            control_presentation_superseded: 0,
             authority_session_id: new_authority_session_id(&runtime_dir),
             quitting: false,
             rejected_commits: 0,
