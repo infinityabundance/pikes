@@ -308,13 +308,13 @@ This is not a daily-driver compositor yet.
   `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs`,
   `tests/perf_court.rs`, `docs/architecture-budget.md`,
   `./lab/run budget`/`footprint`/`perf-court`, D67/D71/D73):
-  executable regression gates for trusted production SLOC (25,513 SLOC/34
+  executable regression gates for trusted production SLOC (25,758 SLOC/34
   files; total ≤26,500, per-module ≤6,000, focused control budgets), authority
-  ready RSS (3,840 KiB fresh vs 6,144 KiB budget; baseline 3,796 KiB), 400 ms idle CPU/
+  ready RSS (4,700 KiB fresh vs 6,144 KiB budget; baseline 4,680 KiB), 400 ms idle CPU/
   context switches (observed 0/0), steady-state arena allocations/copying
   (minflt 0, one slot per frame, zero retiring slots, exact snapshot volume),
   dependency count (64 normal/70 all/125 lock packages), binary size
-  (28,042,776 B unstripped / 2,844,272 B stripped vs 30,000,000/3,145,728 B
+  (28,205,176 B unstripped / 2,873,552 B stripped vs 30,000,000/3,145,728 B
   budgets), release control-plane interference outer safety ceilings (2
   sustained readers; concurrent frame p99 within conservative 5×+50 ms bound;
   synthetic-key dispatch within 250 ms) and D73 tightened statistical targets
@@ -366,9 +366,14 @@ This is not a daily-driver compositor yet.
   default receipt (repeated/concurrent launches and stale entries never
   collide; no deterministic `$XDG_RUNTIME_DIR/pikes/authority-1`). The child's
   internal runtime path is passed via `{runtime-dir}` and its Wayland socket is
-  exposed as an absolute `WAYLAND_DISPLAY` while `XDG_RUNTIME_DIR` remains the
-  user's; the explicit `--isolated-test-env` flag selects the cleared-env
-  private fixture environment used by lab tests and courts. Monitoring
+  exposed as an absolute `WAYLAND_DISPLAY` **only for the authority/session-children
+  role** while `XDG_RUNTIME_DIR` remains the user's; the fallback compositor
+  role is a native session with no `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`/
+  `HYPRLAND_*` and its own fresh private `{runtime-dir}`. Retired launch dirs
+  get bounded keep-last-8 retention only with an exact proven-retirement marker
+  (never active/unproven/unrelated/symlink targets). The explicit
+  `--isolated-test-env` flag selects the cleared-env private fixture
+  environment used by lab tests and courts. Monitoring
   readiness/health via the control socket never kills on missed probes. A
   private supervisor-created admission gate (`PIKES_ADMISSION_GATE_DIR`, exact
   markers `pre_admission`/`admit`/`admitted`) keeps all client-facing listeners
@@ -382,17 +387,23 @@ This is not a daily-driver compositor yet.
   the explicit `--freshly-authenticated-startup` trusted-context assertion
   (argv only; env spoof ignored; not a production authentication mechanism),
   either an explicit `SpawnFailed` state (authority could not spawn; no process
-  created; distinct from `Unknown`) or confirmed pre-admission death with no
-  release, and fail-closed proven process-group retirement (unreadable/
-  unparseable `/proc` is unknown/unproven, children/grandchildren);
-  released/admitted/unknown/ambiguous evidence and running crashes fail closed;
-  renderer/worker crashes recover within the existing authority session.
-  Fallback failure fails closed (no rollback/loop).
-  `./lab/run session-fallback-court` **11/11** is explicitly a **labeled
+  created; distinct from `Unknown`) or confirmed pre-admission death with
+  **positive unreleased proof** (exact gate `pre_admission`, no `admit`/
+  `admitted`, no release sent, no client-facing listener artifact,
+  `startup_fallback_proof` recorded) and fail-closed proven process-group
+  retirement (unreadable/unparseable `/proc` is unknown/unproven, children/
+  grandchildren); released/admitted/unknown/ambiguous evidence and running
+  crashes fail closed; renderer/worker crashes recover within the existing
+  authority session. Fallback failure fails closed (no rollback/loop).
+  `./lab/run session-fallback-court` **13/13** is explicitly a **labeled
   contract test** with a POSIX sh fixture (`lab/session-supervisor-fixture.sh`).
-  Real supervisor/fallback execution of Hyprland remains **NOT RUN** (the
-  bounded QEMU TCG guest runs the real pinned reference separately — see D68 —
-  but does not connect it to the supervisor fallback path).
+  In addition, the bounded QEMU TCG compat guest now runs the real in-guest
+  supervisor fallback path launching real pinned Hyprland 0.57.2 through a
+  guest fallback wrapper, verifying role-specific env (no parent
+  `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`/`HYPRLAND_*`/`PIKES_*`/`DISPLAY`/
+  `XAUTHORITY`, preserved `XDG_RUNTIME_DIR`), Wayland socket, `hyprctl` and
+  real `foot` mapping (`compat-court-1798324429`); host/physical/PAM/login
+  supervisor fallback remains NOT RUN.
 - Pure deterministic session core (`src/core/mod.rs`, no unsafe/I/O/clocks):
   commits, presentation intents, in-flight uses, callback bookkeeping, sealed
   snapshot lifetimes, worker epochs, bounded restart/backoff to `Degraded`,
@@ -1282,21 +1293,24 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   no LLM/runtime integration. (D55 footprint/test counts here are historical;
   fresh P0 numbers are in the next section.)
 
-## P0 simplified session-supervisor status (D60/D70/D74/D75)
+## P0 simplified session-supervisor status (D60/D70/D74/D75/D79)
 
 - **Separate bounded process:** `pikes session-supervisor --runtime-root DIR`
   (or argv0 `pikes-session`) with pure deterministic policy in
-  `src/core/session_supervisor.rs` (13 default unit tests, fixed 64-entry
+  `src/core/session_supervisor.rs` (14 default unit tests, fixed 64-entry
   receipt ring, no clocks/IO/process/unsafe) and process glue in
   `src/supervisor.rs` (unique atomically created 0700 per-launch namespace
   `l-<12hex>` under `--runtime-root` holding per-generation runtime subdirs,
   gate, logs, pids and default receipt; preserved user `XDG_RUNTIME_DIR`/HOME/
-  XDG config-data-cache-state/D-Bus/PipeWire/locale/themes; absolute
-  `WAYLAND_DISPLAY=<runtime-dir>/wayland-0`; stale compositor variables
-  stripped; explicit `--isolated-test-env` fixture mode; explicit `SpawnFailed`
-  vs `Unknown`; non-destructive probes; fail-closed process-group retirement
-  proof; no shell eval, bounded absolute argv, no new crate, separate from
-  authority/frame/input paths). Static guard:
+  XDG config-data-cache-state/D-Bus/PipeWire/locale/themes; role-specific
+  `WAYLAND_DISPLAY` — authority absolute `<authority-dir>/wayland-0`, fallback
+  native none; stale compositor variables stripped; bounded keep-last-8
+  proven-retired launch retention with exact marker and symlink-safe
+  fail-closed pruning; explicit `--isolated-test-env` fixture mode; explicit
+  `SpawnFailed` vs `Unknown`; positive early-exit proof; non-destructive
+  probes; fail-closed process-group retirement proof; no shell eval, bounded
+  absolute argv, no new crate, separate from authority/frame/input paths).
+  Static guard:
   `tests/authority_boundary.rs::session_supervisor_policy_is_pure_and_process_separate`.
 - **Simplified policy (removed cached unlock/freshness/restart/rollback):**
   health is observational (`starting`/`healthy`/`temporarily_unresponsive`/
@@ -1310,52 +1324,63 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   `--freshly-authenticated-startup` assertion (argv only; env spoof ignored;
   not a production authentication mechanism), either explicit `SpawnFailed`
   (authority could not spawn; no process created; distinct from `Unknown`) or
-  confirmed pre-admission death with no release, and fail-closed process-group
-  retirement proof (direct child reaped + bounded `/proc` pgrp inspection
-  covering children/grandchildren; unreadable/unparseable `/proc` is
-  unknown/unproven; survivors block fallback). Released/admitted/unknown/
+  confirmed pre-admission death with **positive unreleased proof** (exact gate
+  `pre_admission`, no `admit`/`admitted`, no release token sent, no
+  `wayland-0`/`wayland-0-lock`/`input.sock` artifact), and fail-closed
+  process-group retirement proof (direct child reaped + bounded `/proc` pgrp
+  inspection covering children/grandchildren; unreadable/unparseable `/proc`
+  is unknown/unproven; survivors block fallback). Released/admitted/unknown/
   ambiguous evidence and running crashes fail closed; renderer/worker crashes
   recover inside the existing authority session. Fallback failure fails closed;
   no rollback/loop. Only an explicitly configured
   `--authorized-terminate-unresponsive-ms` path may terminate a hung authority
   and still fails closed. Repeated/concurrent launches and stale entries never
-  collide; sibling/unrelated dirs are never deleted (external retention). The
-  receipt records `env_policy=production|isolated_test_fixture` and
-  `launch_dir`.
-- **Contract court:** `./lab/run session-fallback-court` **11/11**
-  (`session-fallback-court-1798320282`, artifacts
+  collide; bounded retention prunes only proven-retired directories with the
+  exact marker (keep ≤8, symlink-safe, fail-closed), never active/unproven/
+  unrelated. The receipt records `env_policy=production|isolated_test_fixture`,
+  `launch_dir` and `startup_fallback_proof`.
+- **Contract court:** `./lab/run session-fallback-court` **13/13**
+  (`session-fallback-court-1798324410`, artifacts
   `lab/artifacts/session-fallback-court-*`): healthy; fresh-auth startup
-  fallback + production env/user `XDG_RUNTIME_DIR`/absolute `WAYLAND_DISPLAY`
-  ownership/refusal spoof; lock+death between polls reauth; missed probe
-  preserves session; surviving stubborn child/grandchild blocks fallback +
-  bounded cleanup; fallback failure bounded no loop; authorized hung
-  termination fail-closed; spawn-failed taxonomy (permitted/refused); unique
-  per-launch namespace for repeated/concurrent production launches. Explicitly
+  fallback + role-specific production env/user `XDG_RUNTIME_DIR`/authority
+  absolute `WAYLAND_DISPLAY`/fallback native ownership/refusal spoof; lock+
+  death between polls reauth; missed probe preserves session; surviving
+  stubborn child/grandchild blocks fallback + bounded cleanup; fallback failure
+  bounded no loop; authorized hung termination fail-closed; spawn-failed
+  taxonomy; unique per-launch namespace; early-exit positive-proof
+  contradiction matrix; bounded retired-launch retention with active/unproven/
+  unrelated/symlink preservation and concurrent/repeated launches. Explicitly
   labeled **contract test** using `lab/session-supervisor-fixture.sh`; never
   presented as real Hyprland.
-- **Real Hyprland blocker (supervisor path):** `extra/hyprland 0.57.2-5` is
-  queryable in the pinned Arch sync database; the unprivileged
-  `--cap-drop=ALL` container still lacks `/dev/dri`, `/dev/input`,
-  `/run/seatd.sock`, logind/VT/DRM master/host seat (container attempt exit
-  134 `CBackend::create() failed!`). The real pinned reference now executes
-  only in the bounded synthetic QEMU TCG guest via the separate D68
-  differential court (see below); real **supervisor fallback** execution
-  remains **NOT RUN**, gate OPEN.
-- **Fresh validation (bounded lab, this checkout, D76):** doctor PASS; fmt-fix/fmt/
+- **Real Hyprland fallback-role verification (guest):** the primary
+  unprivileged container still lacks `/dev/dri`, `/dev/input`, seatd/logind/VT
+  and parent Wayland (container attempt exit 134 `CBackend::create() failed!`).
+  The bounded synthetic QEMU TCG compat guest (virtio-gpu/VKMS + llvmpipe)
+  now runs the real in-guest `pikes session-supervisor` early-exit fallback
+  path with real pinned Hyprland 0.57.2 as the fallback role through a guest
+  wrapper: `compat-court-1798324429` observed supervisor exit 0,
+  `fallback_exited_clean`, `admission=pre_admission`, `session_begun=0`,
+  `fallback_used=1`, `startup_fallback_proof=pre_admission_unreleased`,
+  `env_policy=production`, retirement+cleanup proven, forbidden fallback env
+  count 0, `XDG_RUNTIME_DIR=/tmp/run`, Hyprland ready/socket `wayland-1`,
+  `hyprctl` ok, real `foot` mapped and PNG captured. Guest-only harness; no
+  host/physical GPU/PAM/login/real desktop claim.
+- **Fresh validation (bounded lab, D79/D80/D81):** doctor PASS; fmt-fix/fmt/
   clippy default + feature (`lock-fixture,lab-hooks,accelerated-gl`) PASS; test
-  **275 passed + 0 failed + 28 ignored** (lib 119 incl. 13 policy + 6 fake-`/proc`,
-  authority_boundary 14, session_supervisor 13, `tests/control_plane.rs` 9, 11 ignored session_fallback_court);
+  **278 passed + 0 failed + 30 ignored** (`test-1798324330`; session_supervisor
+  15, policy 14 + fake-`/proc` 6, session_fallback_court 13 ignored);
   faults 101/101 copy+arena; app/wm/layer 2/2 each; lock 4/4; fallback 7/7;
-  omarchy 1/1; control-plane 4/4; session-fallback-court 11/11; bounded
-  integrated smoke 1000/1000; short synthetic guest
-  `drm-session-court --count 2` PASS (QEMU TCG/VKMS, not physical); budget
-  PASS (`budget-1798321010`: 34 files, 25,513/26,500 SLOC, `session/mod.rs`
-  6,971 raw, deps 64/70/125, binary 28,042,776/2,844,272 B, ready RSS
-  3,840 KiB, idle 0 ns/0 switches, perf court PASS); footprint
-  (`footprint-1798321048`): unstripped **28,042,776 B** / stripped
-  **2,844,272 B**, 64 normal / 70 all-edge crates, all hook strings absent,
+  omarchy 1/1; control-plane 4/4; session-fallback-court 13/13; bounded
+  integrated smoke 1000/1000; compat self-tests PASS, `compat-court --mode all`
+  PASS (`compat-court-1798324429`), real gate `compat-gate-1798324464` FAIL
+  honestly (53 required, 13 match, 40 failed, behavioral 0/9, provenance
+  missing); budget PASS (`budget-1798324467`: 34 files, 25,758/26,500 SLOC,
+  `session/mod.rs` 6,971 raw, deps 64/70/125, binary 28,205,176/2,873,552 B,
+  ready RSS 4,700 KiB, idle 0 ns/0 switches, perf court PASS); footprint
+  (`footprint-1798324500`): unstripped **28,205,176 B** / stripped
+  **2,873,552 B**, 64 normal / 70 all-edge crates, all hook strings absent,
   production supervisor `/bin/false` fail-closed exit 3/outcome auth_required,
-  ready RSS 3,796 KiB. `bench` and full 100k NOT RUN (control acks remain off
+  ready RSS 4,680 KiB. `bench` and full 100k NOT RUN (control acks remain off
   the frame/input hot path; budget ran outer interference + perf court;
   recovery state machines unchanged; bounded integrated 1000/1000 smoke covers
   the control-state diff). Full evidence in
@@ -1558,54 +1583,62 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   Omarchy session.
 - **Semantic/behavioral differential harness and classification:**
   `./lab/run compat-court --mode self-test|reference|guest|pikes|compare|all`
-  defines `compat-observation/1`, a predicate-aware comparator
-  (`compat-compare/3`) and fixture-backed harness self-test (labeled
+  defines `compat-observation/2`, a predicate-aware comparator
+  (`compat-compare/4`) and fixture-backed harness self-test (labeled
   harness-contract-only, **not** Hyprland evidence). The tracked
-  `lab/compat-requirements/requirements-v2.tsv` (`compat-requirements/2`)
+  `lab/compat-requirements/requirements-v3.tsv` (`compat-requirements/3`)
   explicitly classifies all 88 observed row ids into `required_omarchy` (21),
   `required_app_interop` (32), `optional` (28), `intentional_exclusion` (6)
   and `pikes_advantage` (1), with 53 `required_for_gate=yes` (39
-  `version_ge:<min>`, 9 `behavioral`, 5 `exact`). Acceptance is behavioral and
-  client-required version interoperability, not identical implementation:
-  `version_ge` floors allow Pikes to differ from Hyprland's advertised version;
-  `behavioral` requires explicit `verified:<outcome>[:<mechanism>]` end-to-end
-  evidence on both sides, ignores mechanism differences, and never accepts
-  presence-only/object-graph/global tokens. Unknown/unsupported predicates,
-  missing evidence and unclassified rows fail the gate. Fresh `--mode all`
-  (`compat-court-1798321586`, 23 s, peak 959,889,408 B, `oom_kill=0`):
-  self-test PASS, container BLOCKED, guest real Hyprland 0.57.2 RAN, Pikes
+  `version_ge:<min>`, 9 `behavioral:<allowed>`, 5 `exact`). Acceptance is
+  behavioral and client-required version interoperability, not identical
+  implementation: `version_ge` floors allow Pikes to differ from Hyprland's
+  advertised version; each `behavioral:<allowed>` row requires explicit
+  `verified:<outcome>[:<mechanism>]` end-to-end evidence on both sides with an
+  outcome in that row's success vocabulary (equal outcomes; mechanism ignored),
+  and never accepts presence-only/object-graph/global tokens or matching
+  failure/timeout/error outcomes. Required behavioral rows that match also need
+  fresh paired-court provenance (`compat-behavioral-evidence/1`, 900 s bound,
+  script/manifest hashes, run id and exact values), so a static comparison
+  report alone fails. Unknown/unsupported predicates, missing evidence and
+  unclassified rows fail the gate. Fresh `--mode all`
+  (`compat-court-1798324429`, peak 1,461,104,640 B, `oom_kill=0`): self-test
+  PASS, container BLOCKED, guest real Hyprland 0.57.2 RAN plus real supervisor
+  fallback-role env verification `fallback_hyprland_env_verified=yes`, Pikes
   observation PASS, diagnostic comparison **88 rows: 13 MATCH, 67 DIFF,
   7 UNKNOWN, 1 ARCHITECTURAL_DIFFERENCE** (`recovery.worker_restart` is a
   Pikes architecture advantage, not equivalence). Real Omarchy shell/plugins/
-  config/IPC/Xwayland, real supervisor fallback integration and performance
-  comparison remain **NOT RUN / OPEN**. Pinned sparse-fixture source audit
+  config/IPC/Xwayland, host/PAM/physical-GPU supervisor fallback and
+  performance comparison remain **NOT RUN / OPEN**. Pinned sparse-fixture source audit
   (`docs/compatibility-audit.md`) provisionally reclassifies
   `hyprland_global_shortcuts_manager_v1` and
   `hyprland_focus_grab_manager_v1` as `required_omarchy` (observed stock shell
   use) and `hyprland_ctm_control_manager_v1` as provisional `required_omarchy`
   pending live `hyprsunset`/shell confirmation.
-- **Fail-closed release compatibility gate:** `./lab/run compat-gate [--self-test | --reference PATH --pikes PATH]`
-  validates observations/report schema, manifest predicates/classification and
-  counts, and fails when any gating required row is DIFF/UNKNOWN/missing/
-  behavior-not-proven/version-below-floor, any observed row is UNCLASSIFIED,
-  or inputs/reports are empty/incomplete/truncated/inconsistent;
+- **Fail-closed release compatibility gate:** `./lab/run compat-gate [--self-test | --reference PATH --pikes PATH [--behavioral-evidence PATH]]`
+  validates observation/report schema, manifest predicates/classification and
+  counts, behavior success vocabularies and fresh paired-court provenance, and
+  fails when any gating required row is DIFF/UNKNOWN/missing/behavior-not-
+  proven/provenance-invalid/version-below-floor, any observed row is
+  UNCLASSIFIED, or inputs/reports are empty/incomplete/truncated/inconsistent;
   optional/intentional_exclusion/pikes_advantage non-matches are reported
-  non-gating. Gate self-test (`compat-gate-1798321567`) PASS (23 fixture cases
-  covering semantic version, behavioral presence-only fail, mechanism-
-  equivalent pass, config equivalence/diff and unknown predicate, harness-
-  contract only). Fresh gate on the real observation pair
-  (`compat-gate-1798321612`) is **FAIL** (honest open state):
+  non-gating. Gate self-test (`compat-gate-1798324426`) PASS (33 fixture cases
+  covering semantic version, matching timeout/error/fail FAIL, behavioral
+  presence-only fail, mechanism-equivalent pass, config equivalence/diff,
+  provenance missing/stale/forged/static FAIL and fresh evidence PASS,
+  unknown predicate, harness-contract only). Fresh gate on the real observation
+  pair (`compat-gate-1798324464`) is **FAIL** (honest open state):
   required_total=53, required_match=13, required_failed=40 (29 missing values,
   3 behavioral not proven, 7 UNKNOWN, 1 DIFF), behavioral 0/9 proven,
-  unclassified=0 (18 `required_omarchy` + 22 `required_app_interop` failures).
-  No requirement was weakened to force a pass; see `docs/contracts.md`
-  §35.1/§35.2, D72/D77/D78, `docs/compatibility-audit.md` and
-  `docs/evidence.md`.
+  provenance missing, unclassified=0. No requirement was weakened to force a
+  pass; see `docs/contracts.md` §35.1/§35.2, D72/D77/D78/D80,
+  `docs/compatibility-audit.md` and `docs/evidence.md`.
 - **Executable behavioral court contracts:** `./lab/run compat-behavior`
   runs one contract per required behavioral capability (clipboard, subsurfaces,
   global shortcuts, focus grab, night light, stock-shell layer, config/IPC
-  semantic) against the pinned fixture read-only and reports honest statuses.
-  It is currently **OPEN 9/9, 0 PASS** (`compat-behavior-1798321583`, exit 3):
+  semantic) against the pinned fixture read-only and reports honest statuses
+  plus an honest all-OPEN `behavioral-evidence.txt` (`compat-behavioral-evidence/1`).
+  It is currently **OPEN 9/9, 0 PASS** (`compat-behavior-1798324427`, exit 3):
   no end-to-end behavioral probe is proven for Pikes yet and presence/global
   evidence is never a pass. Real waybar Pikes layer-court is separate subset
   evidence, not stock Omarchy shell behavior.
@@ -1618,7 +1651,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane tests with --features lab-hooks (275 passed + 28 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane tests with --features lab-hooks (278 passed + 30 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
@@ -1628,10 +1661,10 @@ host. There is no Python anywhere.
 ./lab/run omarchy-court  # M1.5 native Omarchy adapter + real Quickshell 0.3.2 QML shell slice + two real foot terminals + lock fixture: theme/focus/workspace pixels, pointer-click workspace switch, idle/active/locked worker kills, unchanged PIDs/connections (feature lock-fixture)
 ./lab/run omarchy    # alias for omarchy-court
 ./lab/run control-plane-court  # P1 canonical six-operation control protocol + reversible layout transaction court: capabilities/inspect/events/validate/apply/rollback, gen/stale/lock rejection, applied vs presented-verified with presentation_superseded binding, worker recovery, byte-exact rollback, A→B→A supersession and lock-before-presentation (real foot + deterministic fixtures), hostile/bounded requests (feature lock-fixture,lab-hooks)
-./lab/run session-fallback-court  # P0 simplified session-supervisor contract court (11 scenarios): fresh-auth startup fallback + production env preservation/user XDG_RUNTIME_DIR ownership, reauth after lock/session start, non-destructive missed probes, retirement proof/stubborn survivor, fallback failure bounded, authorized hung termination, spawn-failed taxonomy, unique per-launch runtime namespace (feature lock-fixture,lab-hooks; labeled contract test, NOT real Hyprland execution)
+./lab/run session-fallback-court  # P0 simplified session-supervisor contract court (13 scenarios): fresh-auth startup fallback + role-specific production env/user XDG_RUNTIME_DIR ownership, reauth after lock/session start, non-destructive missed probes, retirement proof/stubborn survivor, fallback failure bounded, authorized hung termination, spawn-failed taxonomy, unique per-launch runtime namespace, early-exit positive-proof contradiction matrix, bounded retired-launch retention (feature lock-fixture,lab-hooks; labeled contract test, NOT real Hyprland execution)
 ./lab/run compat-image  # explicit bounded network phase: build/verify optional pinned Hyprland 0.57.2 reference layer (primary image unchanged)
 ./lab/run compat-court [--mode self-test|reference|guest|pikes|compare|all]  # differential compatibility court foundation: fixture self-test (harness only), real pinned Hyprland container/guest attempt, Pikes observation, manifest-classified typed comparison (diagnostic)
-./lab/run compat-gate [--self-test | --reference PATH --pikes PATH]  # fail-closed release compatibility gate (compat-requirements/2 predicates, compat-compare/3): required-row DIFF/UNKNOWN/missing/behavior-not-proven/version-below-floor, unclassified rows, or empty/incomplete/malformed observations/reports FAIL; --self-test is fixture-only harness contract
+./lab/run compat-gate [--self-test | --reference PATH --pikes PATH [--behavioral-evidence PATH]]  # fail-closed release compatibility gate (compat-requirements/3 predicates, compat-compare/4, compat-gate/2 + fresh paired-court provenance): required-row DIFF/UNKNOWN/missing/behavior-not-proven/provenance-invalid/version-below-floor, unclassified rows, or empty/incomplete/malformed observations/reports FAIL; --self-test is fixture-only harness contract
 ./lab/run compat-behavior  # executable behavioral court contracts for required behavioral rows; reports honest OPEN until real end-to-end probes execute (presence is never a pass)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
@@ -1673,7 +1706,7 @@ via bounded `--trusted-input-source PATH` allowlist entries; the lab-only
 [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]`
 (also argv0 alias `pikes-session`; separate bounded supervisor for a unique
 per-launch runtime namespace, preserved user session env/`XDG_RUNTIME_DIR` and
-absolute `WAYLAND_DISPLAY`, health reporting, SpawnFailed/reauth-required
+role-specific `WAYLAND_DISPLAY` (authority absolute, fallback native none), bounded proven-retired launch retention, positive early-exit proof, health reporting, SpawnFailed/reauth-required
 taxonomy, proven-retirement startup fallback, D60/D70/D74/D75/§30) and
 `pikes egl-caps`
 (requires the same feature; read-only capability probe) and worker
@@ -1777,7 +1810,7 @@ src/
   core/lock.rs           # pure M1.4 ext-session-lock handshake/constants/secure blank key (deny unsafe)
   core/presenter.rs      # pure neutral presenter mode + bounded one-way fallback policy (deny unsafe)
   core/session_supervisor.rs # pure deterministic session-supervisor policy + bounded receipt (deny unsafe)
-  supervisor.rs          # separate pikes session-supervisor / pikes-session process (unique per-launch 0700 runtime namespace, preserved user XDG_RUNTIME_DIR/HOME/config/DBus/PipeWire + absolute WAYLAND_DISPLAY, SpawnFailed taxonomy, --isolated-test-env fixture mode, non-destructive probes, process-group retirement, receipt)
+  supervisor.rs          # separate pikes session-supervisor / pikes-session process (unique per-launch 0700 runtime namespace, preserved user XDG_RUNTIME_DIR/HOME/config/DBus/PipeWire, role-specific WAYLAND_DISPLAY (authority absolute, fallback native none), bounded proven-retired launch retention, positive early-exit proof, SpawnFailed taxonomy, --isolated-test-env fixture mode, non-destructive probes, process-group retirement, receipt)
   arena.rs               # authority-owned persistent snapshot arena
   ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing (reused buffers)
   output.rs              # headless frame file with torn-frame detection
@@ -1821,7 +1854,7 @@ tests/
   fallback_court.rs      # ignored D51 feature-gated real foot/waybar accelerated-to-software fallback court (run via ./lab/run fallback-court)
   omarchy_adapter.rs     # M1.5 default-suite adapter state/commands/watch/fail-closed tests
   omarchy_court.rs       # ignored M1.5 real Quickshell slice + adapter + two foot + lock worker-kill recovery court (run via ./lab/run omarchy-court)
-  session_supervisor.rs  # default-suite supervisor regressions (13 tests: reauth after session start, fresh-auth startup fallback/spawn-failed/env, unique per-launch runtime ownership + preserved user XDG_RUNTIME_DIR/absolute WAYLAND_DISPLAY, retirement fail-closed, fallback failure, argv0 alias)
+  session_supervisor.rs  # default-suite supervisor regressions (15 tests: reauth after session start, fresh-auth startup fallback/spawn-failed/role-specific env, unique per-launch runtime ownership + preserved user XDG_RUNTIME_DIR/authority absolute WAYLAND_DISPLAY, positive early-exit proof matrix, bounded retired-launch retention, retirement fail-closed, fallback failure, argv0 alias)
   control_plane.rs       # default-suite canonical control protocol: capabilities/CLI parity, inspect all targets + surface --explain, validate purity/prediction, stale/apply/events/rollback lifecycle, recovery, byte-exact restore, locked/no-wm/hostile/bounds/fairness, A→B→A presentation supersession, lock-before-presentation, pending confirmation across renderer restart
   control_plane_court.rs # ignored P1 court: real foot reversible slice + deterministic fixtures, worker recovery, byte-exact rollback pixels, supersession/window-gone, hostile/bounded requests, stalled readers, A→B→A and lock-before-presentation presentation supersession (run via ./lab/run control-plane-court)
   diagnose.rs            # default-suite canonical `diagnose` schema/alignment, session id/state generation, committed-vs-verified lock evidence, recovery counters, stalled-ctl responsiveness and schema-driven export-fixture tests
@@ -1832,7 +1865,7 @@ tests/
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
   perf_court.rs          # ignored D73 repeated interleaved paired statistical control-plane performance court (run via ./lab/run perf-court / budget)
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock
-  session-supervisor-fixture.sh # P0 POSIX sh contract fixture: fallback-* and stubborn process-group survivor authority (NOT real Hyprland, no host effect)
+  session-supervisor-fixture.sh # P0 POSIX sh contract fixture: pre-admission/contradictory-gate authority, fallback-* and stubborn process-group survivor (NOT real Hyprland, no host effect)
   journal_export.sh      # external bounded/redacted POSIX sh+awk diagnose->JSON lab export fixture consuming `pikes diagnose --schema` (offline-tested, not a daemon, not a production protocol)
   omarchy-slice/shell.qml # M1.5 Pikes-authored minimal real Quickshell QML bar slice
 docs/

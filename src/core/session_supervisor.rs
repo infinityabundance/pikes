@@ -57,6 +57,21 @@ impl AdmissionState {
     }
 }
 
+/// Positive proof basis recorded when a startup fallback is authorized. No
+/// fallback may proceed without one; `None` fails closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFallbackProof {
+    None,
+    SpawnFailed,
+    PreAdmissionUnreleased,
+}
+
+impl StartupFallbackProof {
+    pub fn label(self) -> &'static str {
+        ["none", "spawn_failed", "pre_admission_unreleased"][self as usize]
+    }
+}
+
 /// Truthful admission observation reported by authority status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObservedAdmission {
@@ -276,6 +291,7 @@ pub struct SessionSupervisor {
     pub(crate) receipt: [TransitionRecord; RECEIPT_CAPACITY],
     pub(crate) receipt_len: usize,
     pub(crate) transitions: u64,
+    pub(crate) fallback_proof: StartupFallbackProof,
     status_seen: bool,
     misses: u32,
     unresponsive_since_ms: Option<u64>,
@@ -304,6 +320,7 @@ impl SessionSupervisor {
             receipt: [EMPTY_TRANSITION; RECEIPT_CAPACITY],
             receipt_len: 0,
             transitions: 0,
+            fallback_proof: StartupFallbackProof::None,
             status_seen: false,
             misses: 0,
             unresponsive_since_ms: None,
@@ -366,7 +383,11 @@ impl SessionSupervisor {
 
     /// Shared startup-fallback gate for the only two states where no client can
     /// have seen a session: confirmed pre-admission death and spawn failure.
-    fn enter_startup_fallback(&mut self, now_ms: u64) -> SupervisorDecision {
+    fn enter_startup_fallback(
+        &mut self,
+        basis: StartupFallbackProof,
+        now_ms: u64,
+    ) -> SupervisorDecision {
         if !self.freshly_authenticated_startup {
             return self.enter_auth(AuthReason::StartupUnproven, now_ms);
         }
@@ -376,6 +397,7 @@ impl SessionSupervisor {
         if self.fallback_attempts >= FALLBACK_MAX_ATTEMPTS {
             return self.enter_auth(AuthReason::FallbackFailed, now_ms);
         }
+        self.fallback_proof = basis;
         self.phase = SupervisorPhase::PendingRetirement;
         self.health = HealthState::PendingRetirement;
         SupervisorDecision::VerifyRetirement
@@ -571,7 +593,7 @@ impl SessionSupervisor {
         }
         self.admission = AdmissionState::SpawnFailed;
         self.record(TransitionKind::AuthorityTerminated, None, None, now_ms);
-        self.enter_startup_fallback(now_ms)
+        self.enter_startup_fallback(StartupFallbackProof::SpawnFailed, now_ms)
     }
 
     /// Process exit/wait status proven. Only a clean exit after a confirmed
@@ -597,7 +619,7 @@ impl SessionSupervisor {
                     // Defensive: never fall back if any release evidence exists.
                     return self.enter_auth(AuthReason::AdmissionAmbiguous, now_ms);
                 }
-                self.enter_startup_fallback(now_ms)
+                self.enter_startup_fallback(StartupFallbackProof::PreAdmissionUnreleased, now_ms)
             }
             AdmissionState::Unknown | AdmissionState::Ambiguous | AdmissionState::SpawnFailed => {
                 self.admission = AdmissionState::Ambiguous;
@@ -610,6 +632,17 @@ impl SessionSupervisor {
     pub fn on_retirement_proven(&mut self, now_ms: u64) -> SupervisorDecision {
         if self.phase != SupervisorPhase::PendingRetirement {
             return SupervisorDecision::Continue;
+        }
+        let proof_valid = match self.fallback_proof {
+            StartupFallbackProof::SpawnFailed => self.admission == AdmissionState::SpawnFailed,
+            StartupFallbackProof::PreAdmissionUnreleased => {
+                self.admission == AdmissionState::PreAdmission
+            }
+            StartupFallbackProof::None => false,
+        } && !self.session_begun;
+        if !proof_valid {
+            self.record(TransitionKind::RetirementUnproven, None, None, now_ms);
+            return self.enter_auth(AuthReason::AdmissionAmbiguous, now_ms);
         }
         self.record(TransitionKind::RetirementProven, None, None, now_ms);
         self.fallback_attempts = self.fallback_attempts.saturating_add(1);
@@ -979,6 +1012,43 @@ mod tests {
                 reason: AuthReason::AdmissionAmbiguous
             }
         );
+    }
+
+    #[test]
+    fn startup_fallback_requires_and_records_positive_proof_basis() {
+        let (mut sup, t) = pre_admission(true, true);
+        assert_eq!(sup.fallback_proof, StartupFallbackProof::None);
+        assert_eq!(
+            sup.on_authority_terminated(false, t),
+            SupervisorDecision::VerifyRetirement
+        );
+        assert_eq!(
+            sup.fallback_proof,
+            StartupFallbackProof::PreAdmissionUnreleased
+        );
+        assert_eq!(sup.fallback_proof.label(), "pre_admission_unreleased");
+        assert_eq!(
+            sup.on_retirement_proven(t + 1),
+            SupervisorDecision::StartFallback { attempt: 1 }
+        );
+
+        let (mut sup, t) = started(true, true);
+        assert_eq!(
+            sup.on_authority_spawn_failed(t),
+            SupervisorDecision::VerifyRetirement
+        );
+        assert_eq!(sup.fallback_proof, StartupFallbackProof::SpawnFailed);
+        assert_eq!(sup.fallback_proof.label(), "spawn_failed");
+
+        // Unconfirmed/ambiguous death never acquires a fallback proof basis.
+        let (mut sup, t) = started(true, true);
+        assert_eq!(
+            sup.on_authority_terminated(false, t),
+            SupervisorDecision::AuthRequired {
+                reason: AuthReason::AdmissionAmbiguous
+            }
+        );
+        assert_eq!(sup.fallback_proof, StartupFallbackProof::None);
     }
 
     #[test]

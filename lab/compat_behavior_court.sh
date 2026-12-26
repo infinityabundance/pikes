@@ -18,7 +18,7 @@ set -eu
 
 OUT=/lab/out
 OM=/usr/share/omarchy
-MANIFEST=/pikes/lab/compat-requirements/requirements-v2.tsv
+MANIFEST=/pikes/lab/compat-requirements/requirements-v3.tsv
 mkdir -p "$OUT"
 
 say() { printf 'PIKES-COMPAT: %s\n' "$*"; }
@@ -109,7 +109,7 @@ emit_open ipc.surface "reference_hyprland_sockets_observed_but_no_observed_omarc
 emit_open ipc.hyprctl "reference_hyprctl_query_observed_but_pikes_semantic_workflow_probe_missing"
 
 # Cross-check that every required behavioral row in the manifest has a court line.
-MISSING="$(awk -F '\t' 'NR == FNR { if ($1 == "court") have[$2] = 1; next } /^#/ || /^schema=/ || /^[[:space:]]*$/ { next } $2 ~ /^required_/ && $3 == "yes" && $4 == "behavioral" && !($1 in have) { print $1 }' "$OUT/behavior.txt" "$MANIFEST")"
+MISSING="$(awk -F '\t' 'NR == FNR { if ($1 == "court") have[$2] = 1; next } /^#/ || /^schema=/ || /^[[:space:]]*$/ { next } $2 ~ /^required_/ && $3 == "yes" && $4 ~ /^behavioral:/ && !($1 in have) { print $1 }' "$OUT/behavior.txt" "$MANIFEST")"
 if [ -n "$MISSING" ]; then
     for _m in $MISSING; do
         printf 'court\t%s\tstatus=OPEN\treason=missing_court_definition\n' "$_m" >> "$OUT/behavior.txt"
@@ -118,6 +118,24 @@ if [ -n "$MISSING" ]; then
 fi
 
 printf 'summary\tcourts_open=%d\tcourts_pass=%d\n' "$OPEN_COUNT" "$PASS_COUNT" >> "$OUT/behavior.txt"
+
+# Emit paired-behavioral-court evidence (`compat-behavioral-evidence/1`):
+# honest OPEN rows now, with a run id/timestamps and tracked script/manifest
+# hashes so the release gate can reject stale/forged/static evidence later.
+RUN_ID="bc-behavior-$(date +%s)-$$"
+STARTED_AT="$(date +%s)"
+MSHA="$(sha256sum "$MANIFEST" 2>/dev/null | awk '{print $1}')"
+SSHA="$(sha256sum /pikes/lab/compat_behavior_court.sh 2>/dev/null | awk '{print $1}')"
+{
+    printf 'schema=compat-behavioral-evidence/1\n'
+    printf 'court_run_id=%s\n' "$RUN_ID"
+    printf 'court_started_at=%s\n' "$STARTED_AT"
+    printf 'court_completed_at=%s\n' "$(date +%s)"
+    printf 'court_script_sha256=%s\n' "$SSHA"
+    printf 'manifest_sha256=%s\n' "$MSHA"
+    awk -F '\t' '$2 ~ /^required_/ && $3 == "yes" && $4 ~ /^behavioral:/ { printf "row\t%s\tOPEN\t-\t-\t-\n", $1; rows++ } END { printf "summary\trows=%d\tpass=0\topen=%d\n", rows + 0, rows + 0 }' "$MANIFEST"
+} > "$OUT/behavioral-evidence.txt"
+printf 'evidence=behavioral-evidence.txt\n' >> "$OUT/behavior.txt"
 if [ "$PASS_COUNT" -gt 0 ] && [ "$OPEN_COUNT" -eq 0 ]; then
     printf 'result=PASS scope=behavioral-courts\n' > "$OUT/result.txt"
     say "mode=behavior result=PASS open=0 pass=$PASS_COUNT"

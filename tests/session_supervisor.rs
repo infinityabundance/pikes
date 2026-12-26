@@ -383,6 +383,10 @@ fn spawn_failure_allows_startup_fallback_with_fresh_proof_and_config() {
         Some("proven")
     );
     assert_eq!(map.get("fallback_attempts").map(String::as_str), Some("1"));
+    assert_eq!(
+        map.get("startup_fallback_proof").map(String::as_str),
+        Some("spawn_failed")
+    );
     assert!(proof_dir.join("fallback-ran.txt").is_file());
     let text = fs::read_to_string(only_launch_dir(root.path()).join("supervisor-receipt.txt"))
         .expect("receipt raw");
@@ -482,6 +486,10 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
     );
     assert_eq!(map.get("fallback_attempts").map(String::as_str), Some("1"));
     assert_eq!(
+        map.get("startup_fallback_proof").map(String::as_str),
+        Some("pre_admission_unreleased")
+    );
+    assert_eq!(
         map.get("cleanup_retirement").map(String::as_str),
         Some("proven")
     );
@@ -528,10 +536,13 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
         Some(stale_runtime_s.as_str()),
         "user XDG_RUNTIME_DIR must be preserved for applications/services"
     );
-    assert_eq!(
-        proof.get("WAYLAND_DISPLAY").map(String::as_str),
-        Some(fallback_dir.join("wayland-0").to_string_lossy().as_ref()),
-        "Wayland socket exposed as absolute path in the private namespace"
+    assert!(
+        !proof.contains_key("WAYLAND_DISPLAY"),
+        "native fallback compositor role must not inherit WAYLAND_DISPLAY: {raw_proof}"
+    );
+    assert!(
+        !fallback_dir.join("wayland-0").exists(),
+        "fallback role must not point at a private Pikes wayland socket"
     );
     assert_eq!(proof.get("HOME").map(String::as_str), Some(home_s.as_str()));
     assert_eq!(
@@ -561,6 +572,7 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
     assert_eq!(proof.get("cwd").map(String::as_str), Some(home_s.as_str()));
     assert_eq!(proof.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
     for stale in [
+        "WAYLAND_DISPLAY",
         "WAYLAND_SOCKET",
         "DISPLAY",
         "XAUTHORITY",
@@ -891,6 +903,230 @@ fn fallback_failure_is_bounded_auth_required_no_rollback() {
     assert_eq!(map.get("fallback_attempts").map(String::as_str), Some("1"));
     assert!(proof_dir.join("fallback-attempted.txt").is_file());
     assert!(!launch_path(root.path(), "fallback-2").exists());
+}
+
+fn fake_launch_dir(root: &Path, name: &str, marker: Option<&str>, mode: u32) -> PathBuf {
+    let dir = root.join(name);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .expect("create fake launch dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).expect("fake launch dir mode");
+    if let Some(content) = marker {
+        let file = dir.join("supervisor-retired.txt");
+        fs::write(&file, content).expect("write fake retired marker");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("fake marker mode");
+    }
+    dir
+}
+
+fn marker_retired_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    let meta = match fs::symlink_metadata(path) {
+                        Ok(meta) => meta,
+                        Err(_) => return false,
+                    };
+                    if !meta.file_type().is_dir()
+                        || meta.file_type().is_symlink()
+                        || meta.permissions().mode() & 0o077 != 0
+                    {
+                        return false;
+                    }
+                    let marker = path.join("supervisor-retired.txt");
+                    let marker_meta = match fs::symlink_metadata(&marker) {
+                        Ok(meta) => meta,
+                        Err(_) => return false,
+                    };
+                    marker_meta.file_type().is_file()
+                        && !marker_meta.file_type().is_symlink()
+                        && fs::read_to_string(&marker).is_ok_and(|c| c == "retirement=proven\n")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.sort();
+    dirs
+}
+
+#[test]
+fn early_exit_fallback_requires_positive_unreleased_pre_admission_proof() {
+    for mode in [
+        "authority-pre-admission-exit-listener",
+        "authority-pre-admission-exit-admit-marker",
+        "authority-pre-admission-exit-admitted-marker",
+        "authority-pre-admission-exit-malformed-gate",
+    ] {
+        let root = Root::new(mode);
+        let proof_dir = root.path().join("proof");
+        fs::create_dir_all(&proof_dir).expect("proof dir");
+        let mut args = isolated_args();
+        args.push("--freshly-authenticated-startup".to_string());
+        add_flag(&mut args, "--authority", "/bin/sh");
+        add_flag(
+            &mut args,
+            "--authority-arg",
+            &fixture_script().to_string_lossy(),
+        );
+        add_flag(&mut args, "--authority-arg", mode);
+        add_flag(&mut args, "--authority-arg", "--runtime-dir");
+        add_flag(&mut args, "--authority-arg", "{runtime-dir}");
+        fallback_fixture(
+            &mut args,
+            "fallback-healthy",
+            &proof_dir,
+            &["--lifetime-ms", "150"],
+        );
+        add_flag(&mut args, "--fallback-ready-file", "ready");
+        let mut child = spawn_supervisor(root.path(), &args, &[], &[]);
+        let status = wait_exit(&mut child, Duration::from_secs(10));
+        assert_eq!(
+            status.code(),
+            Some(i32::from(EXIT_AUTH_REQUIRED)),
+            "contradictory pre-admission evidence must fail closed for {mode}"
+        );
+        let map = read_receipt(root.path());
+        assert_eq!(
+            map.get("outcome").map(String::as_str),
+            Some("auth_required"),
+            "{mode}"
+        );
+        assert_eq!(
+            map.get("admission").map(String::as_str),
+            Some("ambiguous"),
+            "{mode}"
+        );
+        assert_eq!(
+            map.get("last_auth_reason").map(String::as_str),
+            Some("admission_ambiguous"),
+            "{mode}"
+        );
+        assert_eq!(
+            map.get("startup_fallback_proof").map(String::as_str),
+            Some("none"),
+            "{mode}"
+        );
+        assert_eq!(
+            map.get("fallback_used").map(String::as_str),
+            Some("0"),
+            "{mode}"
+        );
+        assert!(
+            !launch_path(root.path(), "fallback-1").exists(),
+            "{mode}: contradictory early exit must not launch fallback"
+        );
+        assert!(!proof_dir.join("fallback-ran.txt").exists(), "{mode}");
+    }
+}
+
+#[test]
+fn retired_launch_dirs_have_bounded_retention_and_preserve_active_unproven_unrelated() {
+    let root = Root::new("retention");
+    let retired_names: Vec<String> = (1..=12).map(|i| format!("l-{i:012x}")).collect();
+    for name in &retired_names {
+        fake_launch_dir(root.path(), name, Some("retirement=proven\n"), 0o700);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let active = fake_launch_dir(root.path(), "l-0000000000a1", None, 0o700);
+    let unproven = fake_launch_dir(
+        root.path(),
+        "l-0000000000b1",
+        Some("retirement=unproven\n"),
+        0o700,
+    );
+    let wrong_mode = fake_launch_dir(
+        root.path(),
+        "l-0000000000c1",
+        Some("retirement=proven\n"),
+        0o755,
+    );
+    let unrelated = root.path().join("authority-1");
+    fs::create_dir_all(&unrelated).expect("unrelated dir");
+    fs::write(unrelated.join("keep"), "keep").expect("unrelated file");
+    let outside = root.path().join("outside-target");
+    fs::create_dir_all(&outside).expect("outside target");
+    fs::write(outside.join("keep"), "keep").expect("outside file");
+    let symlink = root.path().join("l-0000000000d1");
+    std::os::unix::fs::symlink(&outside, &symlink).expect("symlink candidate");
+    fs::write(root.path().join("stale.txt"), "keep").expect("unrelated file");
+
+    let mut args = isolated_args();
+    add_flag(&mut args, "--authority", "/bin/false");
+    let mut child = spawn_supervisor(root.path(), &args, &[], &[]);
+    let status = wait_exit(&mut child, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(i32::from(EXIT_AUTH_REQUIRED)));
+
+    // Keep the current retired dir plus the 7 newest synthetic retired dirs.
+    assert_eq!(marker_retired_dirs(root.path()).len(), 8);
+    for name in &retired_names[..5] {
+        assert!(
+            !root.path().join(name).exists(),
+            "oldest retired dir {name} should be pruned"
+        );
+    }
+    for name in &retired_names[5..] {
+        assert!(
+            root.path().join(name).is_dir(),
+            "newest retired dir {name} must be retained"
+        );
+    }
+    assert!(active.is_dir() && !active.join("supervisor-retired.txt").exists());
+    assert!(unproven.is_dir());
+    assert!(wrong_mode.is_dir());
+    assert!(unrelated.join("keep").is_file());
+    assert!(outside.join("keep").is_file());
+    assert!(fs::symlink_metadata(&symlink)
+        .expect("symlink preserved")
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_to_string(root.path().join("stale.txt")).expect("stale"),
+        "keep"
+    );
+
+    // Repeated/concurrent launches stay bounded and never touch unproven or
+    // unrelated entries.
+    let concurrent = Root::new("retention-concurrent");
+    let concurrent_names: Vec<String> = (1..=12).map(|i| format!("l-{i:012x}")).collect();
+    for name in &concurrent_names {
+        fake_launch_dir(concurrent.path(), name, Some("retirement=proven\n"), 0o700);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let c_active = fake_launch_dir(concurrent.path(), "l-0000000000a1", None, 0o700);
+    let c_unproven = fake_launch_dir(
+        concurrent.path(),
+        "l-0000000000b1",
+        Some("retirement=unproven\n"),
+        0o700,
+    );
+    let c_unrelated = concurrent.path().join("authority-1");
+    fs::create_dir_all(&c_unrelated).expect("unrelated dir");
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let mut args = isolated_args();
+        add_flag(&mut args, "--authority", "/bin/false");
+        children.push(spawn_supervisor(concurrent.path(), &args, &[], &[]));
+    }
+    for child in &mut children {
+        let status = wait_exit(child, Duration::from_secs(10));
+        assert_eq!(status.code(), Some(i32::from(EXIT_AUTH_REQUIRED)));
+    }
+    assert!(marker_retired_dirs(concurrent.path()).len() <= 8);
+    assert!(c_active.is_dir() && c_unproven.is_dir() && c_unrelated.is_dir());
+    // One more sequential launch still stays bounded.
+    let mut args = isolated_args();
+    add_flag(&mut args, "--authority", "/bin/false");
+    let mut child = spawn_supervisor(concurrent.path(), &args, &[], &[]);
+    assert_eq!(
+        wait_exit(&mut child, Duration::from_secs(10)).code(),
+        Some(i32::from(EXIT_AUTH_REQUIRED))
+    );
+    assert!(marker_retired_dirs(concurrent.path()).len() <= 8);
+    assert!(c_active.is_dir() && c_unproven.is_dir() && c_unrelated.is_dir());
 }
 
 #[test]

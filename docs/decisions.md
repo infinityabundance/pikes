@@ -5932,3 +5932,194 @@ integration or model is implemented.
   rows are satisfied by presence-only evidence; if protocol handling leaks into
   the reducer/authority beyond typed native semantics; or if source audit is
   represented as live shell execution.
+
+## D79 — Role-specific fallback environment, bounded retired-launch retention and positive early-exit fallback proof
+
+- **Context:** reviewer P0 findings on D74/D75: (1) `spawn_managed` set an
+  absolute `WAYLAND_DISPLAY` for both authority and fallback; a native Hyprland
+  fallback session must not inherit a variable pointing at a nonexistent parent
+  compositor, so the policy must be role-specific and verified with real
+  Hyprland fallback execution; (2) retired per-launch directories had no
+  bounded retention policy; (3) early-exit fallback needed positive evidence
+  that admission was never released, the authority honored the admission
+  contract and processes retired rather than treating unknown startup state as
+  safe.
+- **Decision (role-specific env, `EnvRole`):** only the Pikes
+  authority/session-children role receives an absolute
+  `WAYLAND_DISPLAY=<authority runtime dir>/wayland-0`; the fallback compositor
+  role receives **no** `WAYLAND_DISPLAY`, `WAYLAND_SOCKET` or `HYPRLAND_*`
+  (parent-compositor variables are stripped for both roles). The fallback
+  starts as a native session with the user's real `XDG_RUNTIME_DIR`, HOME,
+  XDG config/data/cache/state, D-Bus/PipeWire and locale preserved, its own
+  fresh private `{runtime-dir}`, and no authority socket/fd/state. Isolated
+  test-fixture mode remains cleared. Receipts unchanged except
+  `startup_fallback_proof`.
+- **Real Hyprland fallback-role verification (guest only, honest scope):**
+  `run_guest` now builds/stages the current Pikes binary, the POSIX sh
+  `authority-pre-admission-exit` fixture and a guest fallback wrapper, runs the
+  real `pikes session-supervisor --freshly-authenticated-startup` inside the
+  pinned QEMU TCG compat guest with stale parent vars set
+  (`WAYLAND_DISPLAY=wayland-nonexistent-parent`, `WAYLAND_SOCKET`, `DISPLAY`,
+  `XAUTHORITY`, `HYPRLAND_INSTANCE_SIGNATURE`, `PIKES_STALE_TOKEN`), and lets
+  the real fallback role launch real pinned Hyprland 0.57.2. The wrapper
+  captures/checks the inherited env, then adds only guest-determinism
+  `HYPRLAND_NO_*` plus guest synthetic DRM/Mesa variables before launching
+  Hyprland. Fresh `compat-court-1798324429` observed
+  `fallback_hyprland_env_verified=yes`, supervisor exit 0,
+  `outcome=fallback_exited_clean`, `admission=pre_admission`,
+  `session_begun=0`, `fallback_used=1`, `fallback_healthy=1`,
+  `startup_fallback_proof=pre_admission_unreleased`, `env_policy=production`,
+  `retirement_check=proven`, `cleanup_retirement=proven`; fallback env
+  forbidden count 0 (`WAYLAND_DISPLAY/WAYLAND_SOCKET/HYPRLAND_*/PIKES_*/DISPLAY/
+  XAUTHORITY`), `XDG_RUNTIME_DIR=/tmp/run`, `HOME=/tmp/home`; real Hyprland
+  ready, socket `wayland-1`, `hyprctl` ok, real `foot` mapped, `grim` PNG 5408
+  B. Scope: synthetic QEMU TCG guest (`virtio-gpu`/VKMS + llvmpipe), no
+  physical GPU/scanout, no host/PAM/login/seatd/logind/VT; the wrapper is a
+  guest harness, not production code.
+- **Decision (bounded retention):** a launch directory gets an exact
+  `supervisor-retired.txt` marker (`retirement=proven\n`, 0600) only after the
+  terminal receipt and a proven process-group cleanup (no managed process or
+  no survivor); unproven cleanup stays unmarked and is never pruned. On
+  start/finish, prune only direct `l-<12hex>` child directories owned by the
+  current euid with mode 0700, a regular non-symlink exact marker, sorted by
+  marker mtime; keep at most `RETIRED_KEEP=8` total (prune to 7 others + the
+  current launch). Bounded scan 512, deletion 32/run, 2,048 entries and depth 8;
+  removal never follows symlinks (unlinks them), never touches the current
+  launch, active/pending-retirement/unproven/wrong-mode/wrong-owner/symlink/
+  non-`l-<12hex>`/unrelated entries, tolerates vanished raced candidates and is
+  fail-closed on any dir/stat/read/remove error. Tests: default
+  `retired_launch_dirs_have_bounded_retention_and_preserve_active_unproven_unrelated`
+  and court retention scenario (12 synthetic retired + active/unproven/wrong-
+  mode/unrelated/symlink + real launches; 8 retained, oldest 5 pruned, all
+  protected entries preserved; concurrent/repeated launches ≤8).
+- **Decision (positive early-exit proof):** fallback eligibility records an
+  explicit `StartupFallbackProof` (`none|spawn_failed|pre_admission_unreleased`)
+  in pure policy; `on_retirement_proven` fails closed (`admission_ambiguous`)
+  unless the proof matches current admission state with `session_begun=0`.
+  Before an early-exit fallback, IO `verify_pre_admission_unreleased` requires
+  all of: exact private gate `pre_admission` marker, no `admit`/`admitted`
+  markers, no release token sent, `session_begun=0`, and no client-facing
+  listener artifact (`wayland-0`, `wayland-0-lock`, `input.sock`) in the
+  authority runtime dir; any contradiction/unreadable/stat error marks
+  admission ambiguous. `release_authority_gate` reaps/re-checks child exit
+  immediately before writing `admit` and `poll_managed` classifies an exit seen
+  during observation without post-hoc release. Spawn failure remains eligible
+  only with fresh-auth proof + configured fallback + attempts remaining and no
+  pre-existing admission evidence (trivial retirement because no child exists).
+  Fixture modes cover contradictory listener/admit-marker/admitted-marker/
+  malformed-gate exits; receipt records `startup_fallback_proof`.
+- **Alternatives rejected:** setting absolute `WAYLAND_DISPLAY` for both roles
+  (native compositor inherits nonexistent parent); relying on session-manager
+  retention only (unbounded launch-dir growth); pruning by age/name without
+  positive retirement proof or while following symlinks; treating every exit
+  before admission as safe fallback; allowing a release written after child
+  exit; adding a new supervisor subsystem/dependency (kept in existing helpers).
+- **Validation (fresh bounded lab artifacts in `docs/evidence.md` D79/D80/D81
+  record):** doctor PASS; fmt/fmt-fix/clippy default+feature PASS; default test
+  **278 passed / 0 failed / 30 ignored** (`test-1798324330`); faults copy+arena
+  **101/101 each** (`faults-1798324379`); app/wm/layer/lock/fallback/omarchy/
+  control-plane courts 2/2,2/2,2/2,4/4,7/7,1/1,4/4; session-fallback-court
+  **13/13** including role env, early-exit proof and retention
+  (`session-fallback-court-1798324410`); compat self-tests/all/gate fresh
+  (`compat-court-1798324429`, `compat-gate-1798324464`); budget PASS (25,758 /
+  26,500 SLOC, `supervisor.rs` 1,738 raw/1,400 SLOC, `session/mod.rs` 6,971 raw,
+  stripped binary 2,873,552 B, ready RSS 4,700 KiB, perf court PASS)
+  (`budget-1798324467`); footprint PASS (stripped 2,873,552 B, hooks absent,
+  baseline RSS 4,680 KiB) (`footprint-1798324500`); bounded integrated smoke
+  **1000/1000** (`faults-extended-1798324501`, wall 12,563 ms, forbidden 0).
+- **Honest non-claims / reverse if:** no physical GPU/DRM/KMS/scanout, no host
+  desktop/login/PAM/seat/logind/VT; real Hyprland fallback-role execution is
+  only the labeled synthetic QEMU TCG guest wrapper result; default court
+  remains a contract fixture; retention is a bounded local keep-last-N policy
+  (not an external session-manager/GC guarantee) and same-uid files are not a
+  security boundary. Reverse if fallback inherits parent-compositor vars,
+  authority loses its absolute socket path, retention deletes active/unproven/
+  unrelated/symlink-target/other-owner resources or grows unbounded, or an
+  early-exit fallback proceeds without all three positive proofs and proven
+  retirement.
+
+## D80 — Explicit behavioral success vocabulary and fresh paired-court provenance for release evidence
+
+- **Context:** reviewer finding on D77: the behavioral predicate matched equal
+  `verified:<outcome>` strings excluding a failure list, so two implementations
+  timing out/erroring identically could count as compatible; and release
+  evidence could come from a structurally valid static comparison report rather
+  than freshly executed paired behavioral courts.
+- **Decision (manifest `compat-requirements/3`, predicate
+  `behavioral:<allowed>`):** active `lab/compat-requirements/requirements-v3.tsv`
+  keeps 88 rows/53 gating (39 `version_ge`, 9 behavioral, 5 exact) and gives
+  each behavioral row an explicit success vocabulary
+  (`transfer_works`, `focus_preserved`, `shortcut_executes`, `displayed`,
+  `color_applied`, `commit_sync_works`, `accepted`, `available`,
+  `query_works`). Compare/gate match only when BOTH sides are
+  `verified:<outcome>` with equal outcomes **in that row's allowed success
+  vocabulary**; any failure/timeout/error/blocked/partial/unknown/blocked or
+  matching non-success outcome is DIFF/UNKNOWN (never pass); mechanism remains
+  ignored so mechanism-different success matches.
+- **Decision (observation v2 / report v4 / gate v2 + provenance):** observations
+  bump to `compat-observation/2` with optional `behavioral_court_run=<run-id>`
+  metadata; report bumps to `compat-compare/4` with
+  `behavioral_court_run_reference/pikes` metadata; gate output bumps to
+  `compat-gate/2` with `behavioral_provenance_failed`,
+  `behavioral_provenance_evidence` and `behavioral_evidence_run_id`. Gate
+  accepts `--behavioral-evidence` carrying `compat-behavioral-evidence/1`:
+  schema, `court_run_id`, timestamps, `court_script_sha256` of the tracked
+  `lab/compat_behavior_court.sh`, `manifest_sha256`, and PASS/OPEN rows. For a
+  required behavioral row whose values MATCH, the gate requires a fresh
+  (completed within `PIKES_COMPAT_BEHAVIOR_MAX_AGE_S=900` s, bounded future
+  skew), valid evidence artifact whose script/manifest hashes match this run,
+  whose run id matches both observations, and whose row is PASS with outcome
+  and both values exactly matching the observations. Missing, stale,
+  forged/mismatched or static report-only evidence FAILs with
+  `required_behavior_provenance_missing`/`_stale`/`_mismatch`; provenance
+  failure also counts behavioral not proven. `compat-behavior` emits an honest
+  all-OPEN `behavioral-evidence.txt`; it does not fake PASS.
+- **Self-tests (harness-contract only):** comparator self-test adds matching
+  timeout/error/fail on both sides -> DIFF; gate self-test (33 cases) adds
+  `req_behavior_both_timeout`, `req_behavior_both_error`,
+  `req_behavior_both_fail` -> FAIL, mechanism-different success -> PASS,
+  `provenance_missing`, `provenance_stale`, `provenance_forged_script`,
+  `provenance_forged_row`, `provenance_runid_mismatch`,
+  `provenance_static_observation`, `provenance_static_report` -> FAIL, and fresh
+  matching paired-court evidence -> PASS.
+- **Fresh evidence:** `compat-court --mode self-test` PASS
+  (`compat-court-1798324426`); `compat-gate --self-test` PASS
+  (`compat-gate-1798324426`, 33 cases); `compat-behavior` OPEN 9/9
+  (`compat-behavior-1798324427`, exit 3); `compat-court --mode all` PASS
+  (`compat-court-1798324429`, 88 rows = 13 MATCH / 67 DIFF / 7 UNKNOWN / 1
+  ARCHITECTURAL_DIFFERENCE, guest real Hyprland RAN plus real supervisor
+  fallback-role env verification yes); real gate `compat-gate-1798324464`
+  **FAIL** honestly: required_total 53, match 13, failed 40 (29 missing values,
+  3 behavioral not proven, 7 unknown, 1 diff), behavioral 0/9 proven,
+  provenance missing, 0 unclassified. No requirement weakened.
+- **Honest non-claims / reverse if:** vocabulary and provenance are same-uid
+  lab checks, not cryptographic attestation or live Omarchy shell evidence;
+  behavioral courts remain OPEN; real gate stays FAIL; protocol minima remain
+  provisional. Reverse if matching failure/timeout outcomes pass, a behavioral
+  row passes without fresh matching paired-court evidence, manifest/script/run
+  id hashes are ignored, unknown predicates default, or self-test fixtures are
+  presented as real Hyprland/Omarchy evidence.
+
+## D81 — Input-source trust test accepts authority-side connection closure without weakening policy
+
+- **Context:** reviewer finding on `tests/input_source.rs` (~line 684): the
+  test assumed writing the untrusted handshake always succeeds, but the
+  authority is entitled to reject and close the connection immediately; the
+  test should accept that connection-closure outcome while still independently
+  verifying rejection and preservation of the trusted input source, without
+  weakening production trust policy.
+- **Decision (test-only):** `FakeBroker` gains fallible send/raw helpers;
+  rejection-expecting sends accept only connection-closure errors
+  (`BrokenPipe`/`ConnectionReset`/`ConnectionAborted`/`NotConnected`/`WriteZero`,
+  EPIPE 32/ECONNRESET 104) and still wait on the authority's rejection counter
+  and state assertions. The lab-hooks `input-source-probe` test accepts either
+  success or a closure write error on stderr while independently asserting
+  `input_source_rejected` increments and the existing trusted source remains
+  connected/active with `input_source_accepted=1`, `pending=0`,
+  `disconnects=0`; trusted input continues delivering. Production
+  `src/session/input_source.rs` and trust policy are unchanged.
+- **Validation:** targeted test run 10 consecutive times inside the bounded
+  lab (`shell-1798324422`, 10/10 PASS) plus full default suite
+  `test-1798324330` 278 passed/0 failed.
+- **Reverse if:** production trust policy is relaxed to satisfy a test, or the
+  test stops independently verifying rejection/trusted-source preservation.

@@ -1,4 +1,4 @@
-schema=compat-observation/1
+schema=compat-observation/2
 role=reference
 reference=fixture-not-hyprland-evidence
 protocol.wl_compositor=6

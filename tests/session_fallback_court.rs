@@ -578,7 +578,8 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
     let stale_runtime_s = stale_runtime.to_string_lossy().into_owned();
     let mut args = base_supervisor_args();
     args.push("--freshly-authenticated-startup".to_string());
-    pre_admission_authority_fixture(&mut args, &[]);
+    let proof_s = run.proof_dir.to_string_lossy().into_owned();
+    pre_admission_authority_fixture(&mut args, &["--proof-dir", &proof_s]);
     fallback_fixture(
         &mut args,
         "fallback-healthy",
@@ -637,6 +638,10 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
         Some("1")
     );
     assert_eq!(
+        receipt.get("startup_fallback_proof").map(String::as_str),
+        Some("pre_admission_unreleased")
+    );
+    assert_eq!(
         receipt.get("fallback_healthy").map(String::as_str),
         Some("1")
     );
@@ -685,10 +690,34 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
         Some(stale_runtime_s.as_str()),
         "user XDG_RUNTIME_DIR must stay preserved for applications/services"
     );
-    assert_eq!(
-        proof.get("WAYLAND_DISPLAY").map(String::as_str),
-        Some(fallback_dir.join("wayland-0").to_string_lossy().as_ref())
+    assert!(
+        !proof.contains_key("WAYLAND_DISPLAY"),
+        "native fallback compositor role must not inherit WAYLAND_DISPLAY: {raw_proof}"
     );
+    assert!(!fallback_dir.join("wayland-0").exists());
+    let (authority_proof, authority_raw) = proof_map(&run.proof_dir.join("authority-ran.txt"));
+    assert_eq!(
+        authority_proof.get("WAYLAND_DISPLAY").map(String::as_str),
+        Some(authority_dir.join("wayland-0").to_string_lossy().as_ref()),
+        "authority role keeps absolute WAYLAND_DISPLAY into its private namespace"
+    );
+    assert_eq!(
+        authority_proof.get("XDG_RUNTIME_DIR").map(String::as_str),
+        Some(stale_runtime_s.as_str()),
+        "authority preserves the user's real XDG_RUNTIME_DIR"
+    );
+    for stale in [
+        "WAYLAND_SOCKET",
+        "DISPLAY",
+        "XAUTHORITY",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "PIKES_STALE_TOKEN",
+    ] {
+        assert!(
+            !authority_proof.contains_key(stale),
+            "stale compositor env {stale} leaked into production authority: {authority_raw}"
+        );
+    }
     assert!(
         !stale_runtime.join("pikes").exists(),
         "no deterministic runtime subdirs in the user runtime dir"
@@ -721,6 +750,7 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
     assert_eq!(proof.get("cwd").map(String::as_str), Some(home_s.as_str()));
     assert_eq!(proof.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
     for stale in [
+        "WAYLAND_DISPLAY",
         "WAYLAND_SOCKET",
         "DISPLAY",
         "XAUTHORITY",
@@ -735,6 +765,17 @@ fn session_fallback_court_startup_fresh_auth_fallback_env_preserved() {
             !proof.contains_key(stale),
             "stale compositor env {stale} leaked into production fallback: {raw_proof}"
         );
+    }
+    for line in raw_proof.lines() {
+        if let Some(rest) = line.strip_prefix("env:") {
+            let key = rest.split('=').next().unwrap_or("");
+            assert!(
+                !(key.starts_with("WAYLAND_")
+                    || key.starts_with("HYPRLAND_")
+                    || key.starts_with("PIKES_")),
+                "parent compositor env leaked into fallback role: {line}"
+            );
+        }
     }
     assert!(
         fallback_dir.join("theme-seen").is_file(),
@@ -1359,6 +1400,10 @@ fn session_fallback_court_spawn_failed_startup_fallback() {
         Some("proven")
     );
     assert_eq!(
+        receipt.get("startup_fallback_proof").map(String::as_str),
+        Some("spawn_failed")
+    );
+    assert_eq!(
         receipt.get("fallback_attempts").map(String::as_str),
         Some("1")
     );
@@ -1508,4 +1553,241 @@ fn session_fallback_court_unique_per_launch_runtime_namespace() {
         started.elapsed().as_millis()
     ));
     write_artifact("runtime-namespace", &summary);
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_early_exit_requires_positive_pre_admission_proof() {
+    let started = Instant::now();
+    let mut summary = String::new();
+    summary.push_str("scenario=early-exit-positive-pre-admission-proof\n");
+    summary.push_str("court_kind=contract-test fixture_job=contradictory-early-exit\n");
+    summary.push_str("real_hyprland=NOT_RUN\n");
+    for mode in [
+        "authority-pre-admission-exit-listener",
+        "authority-pre-admission-exit-admit-marker",
+        "authority-pre-admission-exit-admitted-marker",
+        "authority-pre-admission-exit-malformed-gate",
+    ] {
+        let mut run = SupervisorRun::new(mode);
+        let mut args = isolated_supervisor_args();
+        args.push("--freshly-authenticated-startup".to_string());
+        add_flag(&mut args, "--authority", "/bin/sh");
+        add_flag(
+            &mut args,
+            "--authority-arg",
+            &fixture_script().to_string_lossy(),
+        );
+        add_flag(&mut args, "--authority-arg", mode);
+        add_flag(&mut args, "--authority-arg", "--runtime-dir");
+        add_flag(&mut args, "--authority-arg", "{runtime-dir}");
+        fallback_fixture(
+            &mut args,
+            "fallback-healthy",
+            &run.proof_dir,
+            &["--lifetime-ms", "150"],
+        );
+        add_flag(&mut args, "--fallback-ready-file", "ready");
+        run.spawn(&args);
+        let receipt = run.final_receipt(T, EXIT_AUTH_REQUIRED);
+        assert_eq!(
+            receipt.get("outcome").map(String::as_str),
+            Some("auth_required"),
+            "{mode}"
+        );
+        assert_eq!(
+            receipt.get("admission").map(String::as_str),
+            Some("ambiguous"),
+            "{mode}"
+        );
+        assert_eq!(
+            receipt.get("last_auth_reason").map(String::as_str),
+            Some("admission_ambiguous"),
+            "{mode}"
+        );
+        assert_eq!(
+            receipt.get("startup_fallback_proof").map(String::as_str),
+            Some("none"),
+            "{mode}"
+        );
+        assert_eq!(
+            receipt.get("fallback_used").map(String::as_str),
+            Some("0"),
+            "{mode}"
+        );
+        assert!(!run.dir("fallback-1").exists(), "{mode}");
+        assert!(proof_files(&run.proof_dir).is_empty(), "{mode}");
+        self_assert_bounded_transitions(&receipt);
+        summary.push_str(&format!(
+            "case={mode} result=auth_required_admission_ambiguous\n"
+        ));
+    }
+    summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
+    write_artifact("early-exit-proof", &summary);
+}
+
+fn fake_retired_launch_dir(root: &Path, name: &str, marker: Option<&str>, mode: u32) -> PathBuf {
+    let dir = root.join(name);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .expect("create fake launch dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).expect("fake launch mode");
+    if let Some(content) = marker {
+        let file = dir.join("supervisor-retired.txt");
+        fs::write(&file, content).expect("write fake retired marker");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("fake marker mode");
+    }
+    dir
+}
+
+fn retired_marker_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    let meta = match fs::symlink_metadata(path) {
+                        Ok(meta) => meta,
+                        Err(_) => return false,
+                    };
+                    if !meta.file_type().is_dir()
+                        || meta.file_type().is_symlink()
+                        || meta.permissions().mode() & 0o077 != 0
+                    {
+                        return false;
+                    }
+                    let marker = path.join("supervisor-retired.txt");
+                    let marker_meta = match fs::symlink_metadata(&marker) {
+                        Ok(meta) => meta,
+                        Err(_) => return false,
+                    };
+                    marker_meta.file_type().is_file()
+                        && !marker_meta.file_type().is_symlink()
+                        && fs::read_to_string(&marker).is_ok_and(|c| c == "retirement=proven\n")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.sort();
+    dirs
+}
+
+#[ignore = "run via ./lab/run session-fallback-court (contract court)"]
+#[test]
+fn session_fallback_court_retired_launch_retention_bounded() {
+    let started = Instant::now();
+    let mut summary = String::new();
+    summary.push_str("scenario=retired-launch-directory-bounded-retention\n");
+    summary.push_str("court_kind=contract-test fixture_job=synthetic+real-launches\n");
+    let run = SupervisorRun::new("retention");
+    let names: Vec<String> = (1..=12).map(|i| format!("l-{i:012x}")).collect();
+    for name in &names {
+        fake_retired_launch_dir(&run.root, name, Some("retirement=proven\n"), 0o700);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let active = fake_retired_launch_dir(&run.root, "l-0000000000a1", None, 0o700);
+    let unproven = fake_retired_launch_dir(
+        &run.root,
+        "l-0000000000b1",
+        Some("retirement=unproven\n"),
+        0o700,
+    );
+    let wrong_mode = fake_retired_launch_dir(
+        &run.root,
+        "l-0000000000c1",
+        Some("retirement=proven\n"),
+        0o755,
+    );
+    let unrelated = run.root.join("authority-1");
+    fs::create_dir_all(&unrelated).expect("unrelated dir");
+    fs::write(unrelated.join("keep"), "keep").expect("unrelated file");
+    let outside = run.root.join("outside-target");
+    fs::create_dir_all(&outside).expect("outside target");
+    fs::write(outside.join("keep"), "keep").expect("outside file");
+    let symlink = run.root.join("l-0000000000d1");
+    std::os::unix::fs::symlink(&outside, &symlink).expect("symlink candidate");
+    let mut args = isolated_supervisor_args();
+    add_flag(&mut args, "--authority", "/bin/false");
+    let mut child = Command::new(pikes_bin())
+        .arg("session-supervisor")
+        .arg("--runtime-root")
+        .arg(&run.root)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn retention supervisor");
+    assert_eq!(
+        wait_child_exit(&mut child, T).code(),
+        Some(i32::from(EXIT_AUTH_REQUIRED))
+    );
+    assert_eq!(retired_marker_dirs(&run.root).len(), 8);
+    for (index, name) in names.iter().enumerate() {
+        let exists = run.root.join(name).is_dir();
+        assert_eq!(exists, index >= 5, "retired dir {name} retention mismatch");
+    }
+    assert!(active.is_dir() && !active.join("supervisor-retired.txt").exists());
+    assert!(unproven.is_dir());
+    assert!(wrong_mode.is_dir());
+    assert!(unrelated.join("keep").is_file());
+    assert!(outside.join("keep").is_file());
+    assert!(fs::symlink_metadata(&symlink)
+        .expect("symlink preserved")
+        .file_type()
+        .is_symlink());
+
+    // Concurrent + repeated launches remain bounded and preserve unproven/active.
+    let concurrent = SupervisorRun::new("retention-concurrent");
+    for name in &names {
+        fake_retired_launch_dir(&concurrent.root, name, Some("retirement=proven\n"), 0o700);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let c_active = fake_retired_launch_dir(&concurrent.root, "l-0000000000a1", None, 0o700);
+    let c_unproven = fake_retired_launch_dir(
+        &concurrent.root,
+        "l-0000000000b1",
+        Some("retirement=unproven\n"),
+        0o700,
+    );
+    let c_unrelated = concurrent.root.join("authority-1");
+    fs::create_dir_all(&c_unrelated).expect("unrelated dir");
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let mut args = isolated_supervisor_args();
+        add_flag(&mut args, "--authority", "/bin/false");
+        children.push(
+            Command::new(pikes_bin())
+                .arg("session-supervisor")
+                .arg("--runtime-root")
+                .arg(&concurrent.root)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn concurrent retention supervisor"),
+        );
+    }
+    for child in &mut children {
+        assert_eq!(
+            wait_child_exit(child, T).code(),
+            Some(i32::from(EXIT_AUTH_REQUIRED))
+        );
+    }
+    assert!(retired_marker_dirs(&concurrent.root).len() <= 8);
+    assert!(c_active.is_dir() && c_unproven.is_dir() && c_unrelated.is_dir());
+    summary.push_str(&format!(
+        "fixture_retired=12 retained_retired={}\n",
+        retired_marker_dirs(&run.root).len()
+    ));
+    summary.push_str("active_preserved=yes unproven_preserved=yes wrong_mode_preserved=yes unrelated_preserved=yes symlink_not_followed=yes\n");
+    summary.push_str(&format!(
+        "concurrent_retired_max=<=8 concurrent_retired={}\n",
+        retired_marker_dirs(&concurrent.root).len()
+    ));
+    summary.push_str(&format!("wall_ms={}\n", started.elapsed().as_millis()));
+    write_artifact("retention", &summary);
 }

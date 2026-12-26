@@ -17,37 +17,44 @@
 //!   bounded `/proc` process-group inspection. Process-group termination is
 //!   only the explicitly authorized terminal teardown or
 //!   `--authorized-terminate-unresponsive-ms` path;
-//! - production environment policy (default, D70/D74) applies to BOTH
-//!   authority and fallback: the user's real session `XDG_RUNTIME_DIR`, HOME,
-//!   config/home/themes, D-Bus and PipeWire are preserved unchanged; stale
+//! - production environment policy (default, D70/D74/D79) is role-specific:
+//!   the user's real session `XDG_RUNTIME_DIR`, HOME, config/home/themes,
+//!   D-Bus and PipeWire are preserved unchanged for both roles and stale
 //!   compositor variables (`WAYLAND_*`, `HYPRLAND_*`, `PIKES_*`, `DISPLAY`/
-//!   `XAUTHORITY`, stale desktop/token vars) are stripped. Pikes' internal
-//!   runtime namespace is a unique, atomically created 0700 per-launch
-//!   directory under `--runtime-root` holding logs, pid files, gate, receipts
-//!   and per-generation child runtime subdirs; the child gets its private
-//!   runtime path via `{runtime-dir}` and an absolute `WAYLAND_DISPLAY` while
-//!   `XDG_RUNTIME_DIR` stays the user's. Prior `l-*` dirs are never reused or
-//!   deleted (retention belongs to the session manager). `--isolated-test-env`
-//!   selects the cleared environment + private home/runtime fixture only for
-//!   bounded lab courts.
+//!   `XAUTHORITY`, stale desktop/token vars) are stripped. Only the Pikes
+//!   authority/session-children role receives an absolute
+//!   `WAYLAND_DISPLAY=<runtime-dir>/wayland-0` pointing at its private Pikes
+//!   socket; the fallback compositor role receives no `WAYLAND_DISPLAY` (a
+//!   newly launched native Hyprland session must not inherit a nonexistent
+//!   parent compositor) and starts as a native session with the user's
+//!   `XDG_RUNTIME_DIR` preserved and its own fresh private `{runtime-dir}`.
+//!   Pikes' internal runtime namespace is a unique, atomically created 0700
+//!   per-launch directory under `--runtime-root` holding logs, pid files,
+//!   gate, receipts and per-generation child runtime subdirs. Retired launch
+//!   directories are pruned with a bounded keep-last-N policy only when a
+//!   proven-retirement marker exists (never active/unproven/unrelated dirs).
+//!   `--isolated-test-env` selects the cleared environment + private
+//!   home/runtime fixture only for bounded lab courts.
 //!
 //! Honest scope: contract/lab supervisor only; no login manager/PAM/seat
-//! lifecycle, no host changes and no real Hyprland execution in this lab. A
-//! caller-provided `--freshly-authenticated-startup` flag is a trusted-context
-//! assertion, not a production authentication mechanism.
+//! lifecycle and no host changes. Real Hyprland fallback-role execution occurs
+//! only in the separate pinned QEMU TCG compatibility guest through a guest
+//! wrapper (D79); this process itself stays Hyprland-unaware. A caller-provided
+//! `--freshly-authenticated-startup` flag is a trusted-context assertion, not a
+//! production authentication mechanism.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustix::process::{kill_process_group, Pid, Signal};
 
@@ -84,6 +91,16 @@ const ADMISSION_MARKER_ADMIT: &str = "admit";
 const ADMISSION_MARKER_ADMITTED: &str = "admitted";
 const MAX_ADMISSION_MARKER_BYTES: u64 = 64;
 const PROC_ROOT: &str = "/proc";
+/// Bounded retention for retired per-launch namespaces (D79): keep at most
+/// this many retired launch directories (including the current launch once it
+/// retires); prune only directories with a proven-retirement marker.
+const RETIRED_KEEP: usize = 8;
+const RETIRED_SCAN_LIMIT: usize = 512;
+const RETIRED_PRUNE_LIMIT: usize = 32;
+const RETIRED_REMOVE_BUDGET: usize = 2048;
+const RETIRED_MARKER: &str = "supervisor-retired.txt";
+const RETIRED_MARKER_CONTENT: &str = "retirement=proven\n";
+const CLIENT_LISTENER_ARTIFACTS: [&str; 3] = ["wayland-0", "wayland-0-lock", "input.sock"];
 
 fn usage() -> String {
     "usage: pikes session-supervisor --runtime-root DIR [--receipt PATH] \
@@ -409,10 +426,30 @@ fn expand_arg(raw: &str, session: &FreshSession) -> Result<String, String> {
     Ok(expanded)
 }
 
+/// Role-specific child environment policy (D79). Only the Pikes authority /
+/// session-children role points `WAYLAND_DISPLAY` at its private Pikes socket;
+/// the fallback compositor role starts as a native session and must not
+/// inherit any parent-compositor variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvRole {
+    Authority,
+    Fallback,
+}
+
+impl EnvRole {
+    fn wayland_display(self, session: &FreshSession, isolated_test_env: bool) -> Option<PathBuf> {
+        match self {
+            Self::Authority if !isolated_test_env => Some(session.run_dir.join("wayland-0")),
+            Self::Authority | Self::Fallback => None,
+        }
+    }
+}
+
 /// Stale compositor/session variables removed from the child environment.
 /// `XDG_RUNTIME_DIR` is deliberately preserved (the user's real session
-/// runtime dir); stale `WAYLAND_DISPLAY` is replaced by an absolute path into
-/// the child's own private runtime namespace.
+/// runtime dir). Stale `WAYLAND_DISPLAY`/`WAYLAND_*`/`HYPRLAND_*` and other
+/// parent-compositor variables are stripped for BOTH roles; only the authority
+/// role receives a fresh absolute `WAYLAND_DISPLAY` into its private namespace.
 fn is_stale_compositor_env(key: &str) -> bool {
     matches!(
         key,
@@ -589,6 +626,7 @@ struct Managed {
     status_observed: bool,
     fallback_healthy: bool,
     reaped: bool,
+    exit_clean: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -802,6 +840,7 @@ fn receipt_text(
          fallback_attempts={}\n\
          fallback_used={}\n\
          fallback_healthy={}\n\
+         startup_fallback_proof={}\n\
          last_lock_state={}\n\
          last_auth_reason={auth_reason}\n\
          reauthentication_required={}\n\
@@ -828,6 +867,7 @@ fn receipt_text(
         sup.fallback_attempts,
         u8::from(sup.fallback_attempts > 0),
         u8::from(sup.fallback_healthy),
+        sup.fallback_proof.label(),
         sup.last_lock_state.label(),
         u8::from(sup.last_auth_reason == Some(AuthReason::ReauthenticationRequired)),
         config.probe_interval_ms,
@@ -890,6 +930,126 @@ fn write_receipt(
     fs::rename(&tmp, receipt_path).map_err(|e| format!("publish receipt: {e}"))
 }
 
+fn launch_dir_name_ok(name: &str) -> bool {
+    name.len() == 14
+        && name.starts_with("l-")
+        && name[2..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Proven-retirement marker written only after the terminal receipt and a
+/// fail-closed process-group cleanup proof (no managed process or proven
+/// retirement). A launch directory without this exact marker is never pruned.
+fn write_retired_marker(launch_dir: &Path) -> Result<(), String> {
+    let tmp = launch_dir.join(format!(".{RETIRED_MARKER}.tmp-{}", std::process::id()));
+    fs::write(&tmp, RETIRED_MARKER_CONTENT)
+        .map_err(|e| format!("write retired marker tmp: {e}"))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("retired marker permissions: {e}"))?;
+    fs::rename(&tmp, launch_dir.join(RETIRED_MARKER))
+        .map_err(|e| format!("publish retired marker: {e}"))
+}
+
+fn retired_candidate_mtime(path: &Path, euid: u32) -> Option<SystemTime> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.uid() != euid || meta.permissions().mode() & 0o077 != 0 {
+        return None;
+    }
+    let marker = path.join(RETIRED_MARKER);
+    let marker_meta = fs::symlink_metadata(&marker).ok()?;
+    if !marker_meta.file_type().is_file()
+        || marker_meta.file_type().is_symlink()
+        || marker_meta.uid() != euid
+        || marker_meta.len() > 64
+    {
+        return None;
+    }
+    let content = fs::read_to_string(&marker).ok()?;
+    if content != RETIRED_MARKER_CONTENT {
+        return None;
+    }
+    marker_meta.modified().ok()
+}
+
+/// Bounded, symlink-safe removal of a proven-retired launch directory. Never
+/// follows symlinks (unlinks them), bounded depth/entry/removal budget, and
+/// fail-closed on any metadata/read error (leaving the remainder untouched).
+fn remove_tree_no_follow(path: &Path, depth: u32, budget: &mut usize) -> Result<(), ()> {
+    if depth > 8 || *budget == 0 {
+        return Err(());
+    }
+    *budget -= 1;
+    let meta = fs::symlink_metadata(path).map_err(|_| ())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return fs::remove_file(path).map_err(|_| ());
+    }
+    let mut children = Vec::new();
+    for entry in fs::read_dir(path).map_err(|_| ())? {
+        let entry = entry.map_err(|_| ())?;
+        children.push(entry.path());
+        if children.len() > 256 || *budget == 0 {
+            return Err(());
+        }
+    }
+    for child in children {
+        remove_tree_no_follow(&child, depth + 1, budget)?;
+    }
+    fs::remove_dir(path).map_err(|_| ())
+}
+
+/// Prune only proven-retired launch directories under the Pikes-owned runtime
+/// root, keeping at most `keep` of them newest-first by marker mtime. Active,
+/// pending-retirement/unproven, wrong-owner/mode, symlinked, non-`l-<12hex>`
+/// and unrelated entries are ignored and never deleted. A root/entry read
+/// error stops pruning (fail closed); repeated/concurrent runs tolerate
+/// vanished candidates and never delete the current launch.
+fn prune_retired_launch_dirs(root: &Path, current: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= RETIRED_SCAN_LIMIT {
+            break;
+        }
+        let Ok(entry) = entry else {
+            return;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !launch_dir_name_ok(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if path == current {
+            continue;
+        }
+        if let Some(modified) = retired_candidate_mtime(&path, euid) {
+            candidates.push((modified, path));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    if candidates.len() <= keep {
+        return;
+    }
+    let mut removed = 0usize;
+    let mut budget = RETIRED_REMOVE_BUDGET;
+    for (_, path) in candidates.into_iter().skip(keep) {
+        if removed >= RETIRED_PRUNE_LIMIT || budget == 0 {
+            break;
+        }
+        if remove_tree_no_follow(&path, 0, &mut budget).is_ok() {
+            removed += 1;
+        }
+    }
+}
+
 fn write_pid_file(root: &Path, label: &str, pid: u32) {
     let _ = fs::write(root.join(format!("{label}.pid")), format!("pid={pid}\n"));
 }
@@ -941,6 +1101,13 @@ fn release_authority_gate(m: &mut Managed, sup: &mut SessionSupervisor, now_ms: 
     if m.gate_admit_sent || sup.admission != AdmissionState::PreAdmission {
         return;
     }
+    // Re-check child exit immediately before releasing so a dying authority is
+    // never released post hoc; the caller classifies the observed exit.
+    if let Ok(Some(status)) = m.child.try_wait() {
+        m.reaped = true;
+        m.exit_clean = Some(status.success());
+        return;
+    }
     let Some(dir) = m.gate_dir.clone() else {
         return;
     };
@@ -982,6 +1149,19 @@ fn observe_authority_gate(
             sup.on_admission_ambiguous(now_ms);
         }
     }
+    // An `admit` release token that the supervisor did not write is
+    // contradictory pre-admission evidence; malformed/unreadable is ambiguous.
+    match read_gate_marker(&dir, ADMISSION_MARKER_ADMIT, "admit") {
+        Ok(true) => {
+            if !m.gate_admit_sent {
+                sup.on_admission_ambiguous(now_ms);
+            }
+        }
+        Ok(false) => {}
+        Err(_) => {
+            sup.on_admission_ambiguous(now_ms);
+        }
+    }
     if allow_release {
         release_authority_gate(m, sup, now_ms);
     }
@@ -992,6 +1172,54 @@ fn observe_authority_gate(
         Ok(false) => {}
         Err(_) => {
             sup.on_admission_ambiguous(now_ms);
+        }
+    }
+}
+
+/// Positive pre-admission fallback proof (D79): before permitting an early
+/// exit fallback the supervisor independently confirms that admission was
+/// never released and that the authority honored the admission contract:
+/// the private gate holds only the exact `pre_admission` marker (no
+/// `admit`/`admitted` markers), no release token was sent, no session began,
+/// and no client-facing listener artifact exists in the authority runtime dir.
+/// Any contradiction or I/O uncertainty fails closed as ambiguous.
+fn verify_pre_admission_unreleased(m: &Managed, sup: &mut SessionSupervisor, now_ms: u64) {
+    if sup.admission != AdmissionState::PreAdmission {
+        return;
+    }
+    if sup.session_begun || m.gate_admit_sent {
+        sup.on_admission_ambiguous(now_ms);
+        return;
+    }
+    let Some(dir) = m.gate_dir.as_ref() else {
+        sup.on_admission_ambiguous(now_ms);
+        return;
+    };
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+        _ => {
+            sup.on_admission_ambiguous(now_ms);
+            return;
+        }
+    }
+    let pre = read_gate_marker(dir, ADMISSION_MARKER_PRE, "pre_admission");
+    let admit = read_gate_marker(dir, ADMISSION_MARKER_ADMIT, "admit");
+    let admitted = read_gate_marker(dir, ADMISSION_MARKER_ADMITTED, "admitted");
+    if !(matches!(pre, Ok(true)) && matches!(admit, Ok(false)) && matches!(admitted, Ok(false))) {
+        sup.on_admission_ambiguous(now_ms);
+        return;
+    }
+    for name in CLIENT_LISTENER_ARTIFACTS {
+        match fs::symlink_metadata(m.session.run_dir.join(name)) {
+            Ok(_) => {
+                sup.on_admission_ambiguous(now_ms);
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                sup.on_admission_ambiguous(now_ms);
+                return;
+            }
         }
     }
 }
@@ -1030,7 +1258,11 @@ fn spawn_managed(
     // The child's Wayland socket lives in this generation's private runtime
     // dir and is exposed as absolute WAYLAND_DISPLAY while the user's
     // XDG_RUNTIME_DIR stays inherited. Isolated fixture keeps cleared layout.
-    let wayland_display = (!config.isolated_test_env).then(|| session.run_dir.join("wayland-0"));
+    let role = match kind {
+        ManagedKind::Authority => EnvRole::Authority,
+        ManagedKind::Fallback => EnvRole::Fallback,
+    };
+    let wayland_display = role.wayland_display(&session, config.isolated_test_env);
     let child = spawn_child(
         program,
         args,
@@ -1059,6 +1291,7 @@ fn spawn_managed(
         status_observed: false,
         fallback_healthy: false,
         reaped: false,
+        exit_clean: None,
     })
 }
 
@@ -1074,11 +1307,15 @@ fn poll_managed(
             Ok(Some(status)) => {
                 m.reaped = true;
                 let clean = status.success();
+                m.exit_clean = Some(clean);
                 let now = elapsed_ms(start);
                 if matches!(m.kind, ManagedKind::Authority) {
                     // Drain gate markers already written before classifying the
-                    // death, but never release admission post hoc.
+                    // death, but never release admission post hoc. A definite
+                    // pre-admission fallback additionally requires positive proof
+                    // that no release/client listener existed.
                     observe_authority_gate(m, sup, now, false);
+                    verify_pre_admission_unreleased(m, sup, now);
                 }
                 return Some(match m.kind {
                     ManagedKind::Authority => sup.on_authority_terminated(clean, now),
@@ -1099,6 +1336,14 @@ fn poll_managed(
     match m.kind {
         ManagedKind::Authority => {
             observe_authority_gate(m, sup, now, true);
+            if m.reaped {
+                // Child exited while observing/releasing the gate: classify the
+                // death now without any post-hoc release.
+                observe_authority_gate(m, sup, now, false);
+                verify_pre_admission_unreleased(m, sup, now);
+                let clean = m.exit_clean.unwrap_or(false);
+                return Some(sup.on_authority_terminated(clean, now));
+            }
             if now < m.next_probe_ms {
                 return None;
             }
@@ -1176,6 +1421,26 @@ fn finish(
     now_ms: u64,
 ) -> Result<u8, String> {
     write_receipt(sup, config, paths, outcome, &code.to_string(), now_ms)?;
+    // Mark this launch directory retired only when there is positive proof
+    // that no managed process (or survivor) remains. Spawn-failed/no-child
+    // launches have no managed process; any unproven cleanup stays unmarked
+    // and is therefore never pruned.
+    let retired_ok = paths
+        .cleanup
+        .is_none_or(|r| r.proven && !r.proc_unknown && r.survivors == 0);
+    if retired_ok {
+        if let Err(e) = write_retired_marker(&config.launch_dir) {
+            record_io_error(
+                &config.launch_dir,
+                &format!("write retired marker failed: {e}"),
+            );
+        }
+        prune_retired_launch_dirs(
+            &config.runtime_root,
+            &config.launch_dir,
+            RETIRED_KEEP.saturating_sub(1),
+        );
+    }
     Ok(code)
 }
 
@@ -1183,6 +1448,11 @@ pub fn run_cli(args: &[String]) -> Result<u8, String> {
     let mut config = Config::parse(args)?;
     prepare_private_dir(&config.runtime_root, true)?;
     config.launch_dir = create_launch_dir(&config.runtime_root)?;
+    prune_retired_launch_dirs(
+        &config.runtime_root,
+        &config.launch_dir,
+        RETIRED_KEEP.saturating_sub(1),
+    );
     if config.receipt_path.is_none() {
         config.receipt_path = Some(config.launch_dir.join("supervisor-receipt.txt"));
     }
@@ -1377,6 +1647,7 @@ mod tests {
             status_observed: false,
             fallback_healthy: false,
             reaped: false,
+            exit_clean: None,
         }
     }
 

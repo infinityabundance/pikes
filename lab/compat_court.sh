@@ -2,7 +2,7 @@
 # Differential compatibility court foundation (D68).
 #
 # Runs offline inside the bounded lab container. It defines a version-pinned
-# typed observation schema (`compat-observation/1`), a normalized comparator
+# typed observation schema (`compat-observation/2`), a normalized comparator
 # and fixture-backed self-test, and attempts to execute the real pinned
 # unmodified Hyprland binary as the reference implementation first in the
 # unprivileged container (expected blocked: no DRM/seat/parent Wayland) and
@@ -25,8 +25,11 @@ GUEST=/lab/guest
 MODE=all
 REF_FILE=""
 PIKES_FILE=""
-MANIFEST_REL=lab/compat-requirements/requirements-v2.tsv
+BEHAVIOR_EVIDENCE_FILE=""
+MANIFEST_REL=lab/compat-requirements/requirements-v3.tsv
 MANIFEST_PATH="${PIKES_COMPAT_MANIFEST:-/pikes/$MANIFEST_REL}"
+BEHAVIOR_EVIDENCE_MAX_AGE_S="${PIKES_COMPAT_BEHAVIOR_MAX_AGE_S:-900}"
+BEHAVIOR_EVIDENCE_FILE=""
 
 log() { printf 'compat-court-inner: %s\n' "$*"; }
 receipt() { printf 'PIKES-COMPAT: %s\n' "$*"; }
@@ -43,6 +46,7 @@ while [ $# -gt 0 ]; do
         --mode) [ $# -ge 2 ] || { log "missing --mode value"; exit 2; }; MODE="$2"; shift 2 ;;
         --reference) [ $# -ge 2 ] || { log "missing --reference value"; exit 2; }; REF_FILE="$2"; shift 2 ;;
         --pikes) [ $# -ge 2 ] || { log "missing --pikes value"; exit 2; }; PIKES_FILE="$2"; shift 2 ;;
+        --behavioral-evidence) [ $# -ge 2 ] || { log "missing --behavioral-evidence value"; exit 2; }; BEHAVIOR_EVIDENCE_FILE="$2"; shift 2 ;;
         *) log "unknown argument: $1"; exit 2 ;;
     esac
 done
@@ -54,30 +58,32 @@ esac
 mkdir -p "$OUT"
 
 # ---------------------------------------------------------------------------
-# Typed observation schema: `compat-observation/1`.
-# One `key=value` per line. `schema` and `role` are metadata; all other keys
-# are normalized observations. Values are bounded ASCII tokens without spaces
-# where possible; complex raw evidence stays in separate raw artifact files.
+# Typed observation schema: `compat-observation/2`.
+# One `key=value` per line. `schema`, `role`, `observation`, `reference` and
+# optional `behavioral_court_run` are metadata; all other keys are normalized
+# observations. Values are bounded ASCII tokens without spaces where possible;
+# complex raw evidence stays in separate raw artifact files.
 # ---------------------------------------------------------------------------
 
-# Compare two observation files. Output: schema=compat-compare/3 with
+# Compare two observation files. Output: schema=compat-compare/4 with
 # manifest-classified rows (semantic/behavioral predicates from
-# compat-requirements/2), per-category counts and incompleteness reporting.
+# compat-requirements/3), per-category counts, provenance metadata and
+# incompleteness reporting.
 # Exits 2 on malformed/empty observations, duplicate keys or manifest/schema/
 # predicate violations. Required-row DIFF/UNKNOWN/missing is reported
 # (diagnostic), the release gate in gate_evaluate is what fails closed on those.
 compare_observations() {
     _ref="$1"; _pks="$2"; _out="$3"; _manifest="${4:-$MANIFEST_PATH}"
     if [ ! -f "$_ref" ]; then
-        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=missing_reference_observation\n' > "$_out"
+        printf 'schema=compat-compare/4\nvalidation=FAIL\nincomplete=yes\nerror=missing_reference_observation\n' > "$_out"
         return 2
     fi
     if [ ! -f "$_pks" ]; then
-        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=missing_pikes_observation\n' > "$_out"
+        printf 'schema=compat-compare/4\nvalidation=FAIL\nincomplete=yes\nerror=missing_pikes_observation\n' > "$_out"
         return 2
     fi
     if [ ! -f "$_manifest" ]; then
-        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=missing_classification_manifest\n' > "$_out"
+        printf 'schema=compat-compare/4\nvalidation=FAIL\nincomplete=yes\nerror=missing_classification_manifest\n' > "$_out"
         return 2
     fi
     _tmp="${_out}.combine.$$"
@@ -87,7 +93,8 @@ compare_observations() {
             if (p !~ /^[a-z_]+(:[A-Za-z0-9_.:+\/-]+)?$/) return 0
             np = split(p, pp, ":")
             kind = pp[1]
-            if (kind == "exact" || kind == "behavioral") return np == 1
+            if (kind == "exact") return np == 1
+            if (kind == "behavioral") return np == 2 && pp[2] ~ /^[a-z][a-z0-9_]*([,][a-z][a-z0-9_]*)*$/
             if (kind == "version_ge") return np == 2 && pp[2] ~ /^[0-9]+$/
             return 0
         }
@@ -97,7 +104,7 @@ compare_observations() {
                 if (line ~ /^[[:space:]]*$/) continue
                 if (line ~ /^#/) continue
                 if (line ~ /^schema=/) {
-                    if (line != "schema=compat-requirements/2") fail("manifest_schema_mismatch")
+                    if (line != "schema=compat-requirements/3") fail("manifest_schema_mismatch")
                     nsch++; continue
                 }
                 n = split(line, parts, "\t")
@@ -116,7 +123,7 @@ compare_observations() {
             if (nsch != 1) fail("manifest_missing_or_duplicate_schema")
             if (nr < 1) fail("manifest_empty")
         }
-        function parse_obs(path, vals, keyset, seen, isref,    line, i, k, v, nsch, nrows, rolev, hasmeta) {
+        function parse_obs(path, vals, keyset, seen, isref, meta,    line, i, k, v, nsch, nrows, rolev, hasmeta) {
             nsch = 0; nrows = 0; rolev = ""; hasmeta = 0
             while ((getline line < path) > 0) {
                 if (line == "") fail("malformed_blank_line")
@@ -127,13 +134,18 @@ compare_observations() {
                 if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail("malformed_key")
                 if (v == "") fail("empty_value:" k)
                 if (k == "schema") {
-                    if (v != "compat-observation/1") fail("schema_mismatch")
+                    if (v != "compat-observation/2") fail("schema_mismatch")
                     nsch++; continue
                 }
                 if (v !~ /^[A-Za-z0-9_.:+\/-]+$/) fail("malformed_value:" k)
                 if (k == "role") {
                     if (rolev != "") fail("duplicate_key:role")
                     rolev = v; continue
+                }
+                if (k == "behavioral_court_run") {
+                    if (v !~ /^[A-Za-z0-9_.-]+$/) fail("malformed_provenance_value")
+                    if (k in meta) fail("duplicate_key:" k)
+                    meta[k] = v; seen[k] = 1; hasmeta = 1; continue
                 }
                 if (k == "reference" || k == "observation") {
                     if (k in seen) fail("duplicate_key:" k)
@@ -157,8 +169,10 @@ compare_observations() {
             valid_cat["intentional_exclusion"] = 1
             valid_cat["pikes_advantage"] = 1
             parse_manifest(manifest)
-            parse_obs(ref, rv, rk, seen_r, 1)
-            parse_obs(pks, pv, pk, seen_p, 0)
+            parse_obs(ref, rv, rk, seen_r, 1, meta_r)
+            parse_obs(pks, pv, pk, seen_p, 0, meta_p)
+            printf "@meta\tbehavioral_court_run_reference\t%s\n", (("behavioral_court_run" in meta_r) ? meta_r["behavioral_court_run"] : "-")
+            printf "@meta\tbehavioral_court_run_pikes\t%s\n", (("behavioral_court_run" in meta_p) ? meta_p["behavioral_court_run"] : "-")
             for (k in rk) keys[k] = 1
             for (k in pk) keys[k] = 1
             for (k in keys) printf "%s\t%s\t%s\n", k, (k in rv ? rv[k] : ""), (k in pv ? pv[k] : "")
@@ -166,7 +180,7 @@ compare_observations() {
     ' > "$_tmp" 2>"${_out}.err"; then
         _err="$(head -n1 "${_out}.err" 2>/dev/null || true)"
         rm -f "$_tmp" "${_out}.err"
-        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
+        printf 'schema=compat-compare/4\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
         return 2
     fi
     rm -f "${_out}.err"
@@ -181,7 +195,8 @@ compare_observations() {
             if (p !~ /^[a-z_]+(:[A-Za-z0-9_.:+\/-]+)?$/) return 0
             np = split(p, pp, ":")
             kind = pp[1]
-            if (kind == "exact" || kind == "behavioral") return np == 1
+            if (kind == "exact") return np == 1
+            if (kind == "behavioral") return np == 2 && pp[2] ~ /^[a-z][a-z0-9_]*([,][a-z][a-z0-9_]*)*$/
             if (kind == "version_ge") return np == 2 && pp[2] ~ /^[0-9]+$/
             return 0
         }
@@ -191,7 +206,7 @@ compare_observations() {
                 if (line ~ /^[[:space:]]*$/) continue
                 if (line ~ /^#/) continue
                 if (line ~ /^schema=/) {
-                    if (line != "schema=compat-requirements/2") fail("manifest_schema_mismatch")
+                    if (line != "schema=compat-requirements/3") fail("manifest_schema_mismatch")
                     nsch++; continue
                 }
                 n = split(line, parts, "\t")
@@ -222,8 +237,11 @@ compare_observations() {
             if (i > 0) return substr(rest, 1, i - 1)
             return rest
         }
-        function failure_outcome(o) {
-            return (o == "fail" || o == "failed" || o == "error" || o == "rejected" || o == "unsupported" || o == "missing" || o == "unknown" || o == "unverified" || o == "presence_only" || o == "present" || o == "not_verified")
+        function outcome_allowed(o, arg,    parts, n, i) {
+            if (arg == "") return 0
+            n = split(arg, parts, ",")
+            for (i = 1; i <= n; i++) if (o == parts[i]) return 1
+            return 0
         }
         function status_for(cat, kind, arg, rv, pv,    ro, po) {
             if (rv == "unknown" || pv == "unknown") return "UNKNOWN"
@@ -240,7 +258,7 @@ compare_observations() {
                 if (pv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/) return "DIFF"
                 ro = behavior_outcome(rv); po = behavior_outcome(pv)
                 if (ro == "" || po == "") return "DIFF"
-                if (failure_outcome(ro) || failure_outcome(po)) return "DIFF"
+                if (!outcome_allowed(ro, arg) || !outcome_allowed(po, arg)) return "DIFF"
                 return (ro == po ? "MATCH" : "DIFF")
             }
             return "DIFF"
@@ -257,17 +275,23 @@ compare_observations() {
             cat_order[4] = "intentional_exclusion"
             cat_order[5] = "pikes_advantage"
             parse_manifest(manifest)
-            print "schema=compat-compare/3"
+            print "schema=compat-compare/4"
             print "reference_role=reference"
             print "pikes_role=pikes"
             print "classification_manifest=" mrel
-            print "classification_schema=compat-requirements/2"
+            print "classification_schema=compat-requirements/3"
             print "manifest_sha256=" msha
             n_rows = n_match = n_diff = n_unknown = n_arch = 0
             unclassified = 0
             unclassified_list = ""
+            run_ref = "-"; run_pks = "-"
         }
         {
+            if ($1 == "@meta") {
+                if ($2 == "behavioral_court_run_reference") run_ref = $3
+                else if ($2 == "behavioral_court_run_pikes") run_pks = $3
+                next
+            }
             k = $1; rv = $2; pv = $3
             if (k in seen_row) fail("duplicate_compare_row:" k)
             seen_row[k] = 1
@@ -311,6 +335,8 @@ compare_observations() {
                     if (row_pks_missing[k]) { miss++; miss_list = (miss_list == "" ? k ":pikes" : miss_list "," k ":pikes") }
                 }
             }
+            printf "behavioral_court_run_reference=%s\n", run_ref
+            printf "behavioral_court_run_pikes=%s\n", run_pks
             printf "incompleteness\tunclassified=%d\tunclassified_rows=%s\tmissing_required=%d\tmissing_required_rows=%s\tempty_observation=no\tmalformed=no\tduplicate_keys=no\tschema_match=yes\n", \
                 unclassified, (unclassified_list == "" ? "none" : unclassified_list), miss, (miss_list == "" ? "none" : miss_list)
             printf "summary\trows=%d\tmatch=%d\tdiff=%d\tunknown=%d\tarchitectural_difference=%d\n", n_rows, n_match, n_diff, n_unknown, n_arch
@@ -318,7 +344,7 @@ compare_observations() {
     ' "$_sorted" > "$_rep" 2>"${_out}.err"; then
         _err="$(head -n1 "${_out}.err" 2>/dev/null || true)"
         rm -f "$_sorted" "$_rep" "${_out}.err"
-        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
+        printf 'schema=compat-compare/4\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
         return 2
     fi
     rm -f "${_out}.err"
@@ -341,14 +367,15 @@ run_self_test() {
     fi
     _ok=1
     _expect_row() {
-        _key="$1"; _cat="$2"; _gate="$3"; _pred="$4"; _rv="$5"; _pv="$6"; _st="$7"
-        grep -q "^row	${_key}	${_cat}	${_gate}	${_pred}	${_rv}	${_pv}	${_st}$" "$_sf/compare.txt" || {
-            log "self-test: missing expected row $_key $_cat $_gate $_pred $_rv $_pv $_st"
+        _key="$1"; _cat="$2"; _gate="$3"; _pred="$4"; _rv="$5"; _pv="$6"; _st="$7"; _file="${8:-$_sf/compare.txt}"
+        grep -q "^row	${_key}	${_cat}	${_gate}	${_pred}	${_rv}	${_pv}	${_st}$" "$_file" || {
+            log "self-test: missing expected row $_key $_cat $_gate $_pred $_rv $_pv $_st in $_file"
             _ok=0
         }
     }
-    grep -q '^schema=compat-compare/3$' "$_sf/compare.txt" || { log "self-test: missing compat-compare/3 schema"; _ok=0; }
-    grep -q '^classification_schema=compat-requirements/2$' "$_sf/compare.txt" || { log "self-test: missing compat-requirements/2 schema"; _ok=0; }
+    grep -q '^schema=compat-compare/4$' "$_sf/compare.txt" || { log "self-test: missing compat-compare/4 schema"; _ok=0; }
+    grep -q '^classification_schema=compat-requirements/3$' "$_sf/compare.txt" || { log "self-test: missing compat-requirements/3 schema"; _ok=0; }
+    grep -q '^behavioral_court_run_reference=-$' "$_sf/compare.txt" || { log "self-test: missing behavioral provenance metadata"; _ok=0; }
     grep -q '^category	required_omarchy	rows=' "$_sf/compare.txt" || { log "self-test: missing category summary"; _ok=0; }
     grep -q '^incompleteness	unclassified=' "$_sf/compare.txt" || { log "self-test: missing incompleteness line"; _ok=0; }
     # Semantic version_ge: Pikes 5 >= floor 4 matches reference 6 (not exact equality).
@@ -360,12 +387,12 @@ run_self_test() {
     _expect_row workspace.active required_omarchy yes exact 1 1 MATCH
     _expect_row client.foot.mapped required_app_interop yes exact yes yes MATCH
     # Behavioral mechanism-different equivalence matches; presence-only never matches.
-    _expect_row config.accepted required_omarchy yes behavioral verified:accepted:hyprland-lua-subset verified:accepted:pikes-translation MATCH
-    _expect_row ipc.surface required_omarchy yes behavioral verified:available:hyprland-socket1+socket2 unverified:pikes-native-ctl+adapter DIFF
-    _expect_row ipc.hyprctl required_omarchy yes behavioral verified:query_works:hyprland-hyprctl unverified:unsupported_explicit DIFF
-    _expect_row behavior.subsurface.composition required_app_interop yes behavioral verified:commit_sync_works:reference-subsurface-probe presence_only:wl_subcompositor DIFF
-    _expect_row behavior.layer_shell.stock_shell required_omarchy yes behavioral verified:displayed:reference-omarchy-shell presence_only:waybar-panel DIFF
-    _expect_row behavior.clipboard.transfer required_app_interop yes behavioral verified:transfer_works:reference-clipboard-probe unknown UNKNOWN
+    _expect_row config.accepted required_omarchy yes behavioral:accepted verified:accepted:hyprland-lua-subset verified:accepted:pikes-translation MATCH
+    _expect_row ipc.surface required_omarchy yes behavioral:available verified:available:hyprland-socket1+socket2 unverified:pikes-native-ctl+adapter DIFF
+    _expect_row ipc.hyprctl required_omarchy yes behavioral:query_works verified:query_works:hyprland-hyprctl unverified:unsupported_explicit DIFF
+    _expect_row behavior.subsurface.composition required_app_interop yes behavioral:commit_sync_works verified:commit_sync_works:reference-subsurface-probe presence_only:wl_subcompositor DIFF
+    _expect_row behavior.layer_shell.stock_shell required_omarchy yes behavioral:displayed verified:displayed:reference-omarchy-shell presence_only:waybar-panel DIFF
+    _expect_row behavior.clipboard.transfer required_app_interop yes behavioral:transfer_works verified:transfer_works:reference-clipboard-probe unknown UNKNOWN
     _expect_row recovery.worker_restart pikes_advantage no exact not_applicable_no_worker_architecture supported_preserves_client_connection ARCHITECTURAL_DIFFERENCE
     _expect_row layer.waybar.mapped required_omarchy yes exact yes unknown UNKNOWN
     # A key present on only one side is a compatibility gap (DIFF), not UNKNOWN;
@@ -410,12 +437,25 @@ run_self_test() {
         log "self-test: duplicate observation key was accepted"
         _ok=0
     fi
-    printf 'schema=compat-observation/1\nrole=pikes\nreference=empty-fixture\n' > "$_sf/empty.txt"
+    printf 'schema=compat-observation/2\nrole=pikes\nreference=empty-fixture\n' > "$_sf/empty.txt"
     if compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
         "$_sf/empty.txt" "$_sf/empty-compare.txt" 2>/dev/null; then
         log "self-test: empty observation was accepted"
         _ok=0
     fi
+    # Matching non-success outcomes (timeout/error/fail on both sides) must DIFF.
+    for _bad_outcome in timeout error fail; do
+        sed "s/^config\.accepted=.*/config.accepted=verified:${_bad_outcome}:fixture/" \
+            "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" > "$_sf/ref-${_bad_outcome}.txt"
+        sed "s/^config\.accepted=.*/config.accepted=verified:${_bad_outcome}:fixture/" \
+            "/pikes/lab/compat-fixtures/pikes-contract-fixture.txt" > "$_sf/pks-${_bad_outcome}.txt"
+        if compare_observations "$_sf/ref-${_bad_outcome}.txt" "$_sf/pks-${_bad_outcome}.txt" "$_sf/${_bad_outcome}-compare.txt"; then
+            _expect_row config.accepted required_omarchy yes behavioral:accepted "verified:${_bad_outcome}:fixture" "verified:${_bad_outcome}:fixture" DIFF "$_sf/${_bad_outcome}-compare.txt"
+        else
+            log "self-test: matching non-success outcome ${_bad_outcome} compare failed schema"
+            _ok=0
+        fi
+    done
     if [ "$_ok" = "1" ]; then
         printf 'result=PASS scope=harness-contract-only fixture_backed=yes real_hyprland_execution=no\n' > "$_sf/result.txt"
         receipt "mode=self-test result=PASS scope=harness-contract-only real_hyprland_execution=no"
@@ -432,10 +472,15 @@ run_self_test() {
 gate_evaluate() {
     _ge_cmp="$1"; _ge_manifest="$2"; _ge_out="$3"
     _ge_msha="${4:-$(sha256_of "$_ge_manifest")}"
+    _ge_ev="${5:-}"
+    _ge_now="${6:-$(date +%s)}"
+    _ge_script_sha="${7:-$(sha256_of /pikes/lab/compat_behavior_court.sh)}"
     if ! awk -v cmp="$_ge_cmp" -v manifest="$_ge_manifest" -v out="$_ge_out" \
-        -v mrel="$MANIFEST_REL" -v msha="$_ge_msha" '
+        -v mrel="$MANIFEST_REL" -v msha="$_ge_msha" \
+        -v ev="$_ge_ev" -v now="$_ge_now" -v script_sha="$_ge_script_sha" \
+        -v max_age="$BEHAVIOR_EVIDENCE_MAX_AGE_S" '
         function fail_out(msg) {
-            printf "schema=compat-gate/1\nmanifest=%s\nmanifest_schema=compat-requirements/2\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=%s\n", mrel, msha, msg > out
+            printf "schema=compat-gate/2\nmanifest=%s\nmanifest_schema=compat-requirements/3\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=%s\n", mrel, msha, msg > out
             close(out)
             exit 1
         }
@@ -443,7 +488,8 @@ gate_evaluate() {
             if (p !~ /^[a-z_]+(:[A-Za-z0-9_.:+\/-]+)?$/) return 0
             np = split(p, pp, ":")
             kind = pp[1]
-            if (kind == "exact" || kind == "behavioral") return np == 1
+            if (kind == "exact") return np == 1
+            if (kind == "behavioral") return np == 2 && pp[2] ~ /^[a-z][a-z0-9_]*([,][a-z][a-z0-9_]*)*$/
             if (kind == "version_ge") return np == 2 && pp[2] ~ /^[0-9]+$/
             return 0
         }
@@ -453,7 +499,7 @@ gate_evaluate() {
                 if (line ~ /^[[:space:]]*$/) continue
                 if (line ~ /^#/) continue
                 if (line ~ /^schema=/) {
-                    if (line != "schema=compat-requirements/2") fail_out("manifest_schema_mismatch")
+                    if (line != "schema=compat-requirements/3") fail_out("manifest_schema_mismatch")
                     nsch++; continue
                 }
                 n = split(line, parts, "\t")
@@ -478,6 +524,81 @@ gate_evaluate() {
             if (nr < 1) fail_out("manifest_empty")
             mcount = nr
         }
+        function parse_evidence(path,    line, rc, i, k, v, n, f, nr, passn, opn, nsch, nsum, sum_rows, sum_pass, sum_open, st, out, rv, pv, a) {
+            ev_state = "missing"
+            if (path == "") return
+            rc = (getline line < path)
+            if (rc < 0) return
+            ev_invalid = 0; nr = 0; passn = 0; opn = 0; nsch = 0; nsum = 0
+            ev_run_id = ""; ev_started = 0; ev_completed = 0; ev_started_set = 0; ev_completed_set = 0; ev_script = ""; ev_manifest = ""
+            if (rc == 0) { close(path); ev_state = "invalid"; return }
+            while (1) {
+                if (line == "") ev_invalid = 1
+                else if (index(line, "\t") > 0) {
+                    n = split(line, f, "\t")
+                    if (f[1] == "row") {
+                        if (n != 6) ev_invalid = 1
+                        else {
+                            k = f[2]; st = f[3]; out = f[4]; rv = f[5]; pv = f[6]
+                            if (k in ev_row) ev_invalid = 1
+                            else if (!(k in mcat) || mkind[k] != "behavioral") ev_invalid = 1
+                            else {
+                                ev_row[k] = 1; ev_status[k] = st; ev_outcome[k] = out; ev_ref[k] = rv; ev_pks[k] = pv
+                                if (st == "PASS") {
+                                    if (!outcome_allowed(out, marg[k]) || rv !~ /^verified:/ || pv !~ /^verified:/) ev_invalid = 1
+                                    passn++
+                                } else if (st == "OPEN") {
+                                    if (out != "-" || rv != "-" || pv != "-") ev_invalid = 1
+                                    opn++
+                                } else ev_invalid = 1
+                                nr++
+                            }
+                        }
+                    } else if (f[1] == "summary") {
+                        if (n != 4 || f[2] !~ /^rows=[0-9]+$/ || f[3] !~ /^pass=[0-9]+$/ || f[4] !~ /^open=[0-9]+$/) ev_invalid = 1
+                        else {
+                            split(f[2], a, "="); sum_rows = a[2] + 0
+                            split(f[3], a, "="); sum_pass = a[2] + 0
+                            split(f[4], a, "="); sum_open = a[2] + 0
+                            nsum++
+                        }
+                    } else ev_invalid = 1
+                } else {
+                    i = index(line, "=")
+                    if (i <= 1) ev_invalid = 1
+                    else {
+                        k = substr(line, 1, i - 1); v = substr(line, i + 1)
+                        if (k == "schema") { if (v != "compat-behavioral-evidence/1") ev_invalid = 1; nsch++ }
+                        else if (k == "court_run_id") { if (ev_run_id != "" || v !~ /^[A-Za-z0-9_.-]+$/) ev_invalid = 1; ev_run_id = v }
+                        else if (k == "court_started_at") { if (ev_started_set || v !~ /^[0-9]+$/) ev_invalid = 1; ev_started = v + 0; ev_started_set = 1 }
+                        else if (k == "court_completed_at") { if (ev_completed_set || v !~ /^[0-9]+$/) ev_invalid = 1; ev_completed = v + 0; ev_completed_set = 1 }
+                        else if (k == "court_script_sha256") { if (ev_script != "" || v !~ /^[0-9a-f]+$/ || length(v) != 64) ev_invalid = 1; ev_script = v }
+                        else if (k == "manifest_sha256") { if (ev_manifest != "" || v !~ /^[0-9a-f]+$/ || length(v) != 64) ev_invalid = 1; ev_manifest = v }
+                        else ev_invalid = 1
+                    }
+                }
+                rc = (getline line < path)
+                if (rc <= 0) break
+            }
+            close(path)
+            if (nsch != 1 || nsum != 1 || nr < 1 || ev_run_id == "" || !ev_started_set || !ev_completed_set || ev_script == "" || ev_manifest == "") ev_invalid = 1
+            if (nsum == 1 && (sum_rows != nr || sum_pass != passn || sum_open != opn)) ev_invalid = 1
+            if (ev_invalid) { ev_state = "invalid"; return }
+            if (ev_script != script_sha || ev_manifest != msha) { ev_state = "forged"; return }
+            if (ev_completed < ev_started || ev_completed > now + 60 || (now - ev_completed) > max_age) { ev_state = "stale"; return }
+            ev_state = "valid"
+        }
+        function provenance_reason(k, rv, pv,    ro, po) {
+            if (ev_state == "missing") return "required_behavior_provenance_missing"
+            if (ev_state == "stale") return "required_behavior_provenance_stale"
+            if (ev_state != "valid") return "required_behavior_provenance_mismatch"
+            if (run_ref == "-" || run_pks == "-" || run_ref != ev_run_id || run_pks != ev_run_id) return "required_behavior_provenance_mismatch"
+            if (!(k in ev_row) || ev_status[k] != "PASS") return "required_behavior_provenance_mismatch"
+            ro = behavior_outcome(rv); po = behavior_outcome(pv)
+            if (ro == "" || po == "" || ro != po || !outcome_allowed(ro, marg[k])) return "required_behavior_provenance_mismatch"
+            if (ev_outcome[k] != ro || ev_ref[k] != rv || ev_pks[k] != pv) return "required_behavior_provenance_mismatch"
+            return ""
+        }
         function field_val(fld, key,    a) {
             if (split(fld, a, "=") != 2) fail_out("malformed_count_field:" key)
             if (a[1] != key) fail_out("unexpected_count_field:" key)
@@ -497,8 +618,11 @@ gate_evaluate() {
             if (i > 0) return substr(rest, 1, i - 1)
             return rest
         }
-        function failure_outcome(o) {
-            return (o == "fail" || o == "failed" || o == "error" || o == "rejected" || o == "unsupported" || o == "missing" || o == "unknown" || o == "unverified" || o == "presence_only" || o == "present" || o == "not_verified")
+        function outcome_allowed(o, arg,    parts, n, i) {
+            if (arg == "") return 0
+            n = split(arg, parts, ",")
+            for (i = 1; i <= n; i++) if (o == parts[i]) return 1
+            return 0
         }
         function expected_status(cat, kind, arg, rv, pv,    ro, po) {
             if (rv == "unknown" || pv == "unknown") return "UNKNOWN"
@@ -515,7 +639,7 @@ gate_evaluate() {
                 if (pv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/) return "DIFF"
                 ro = behavior_outcome(rv); po = behavior_outcome(pv)
                 if (ro == "" || po == "") return "DIFF"
-                if (failure_outcome(ro) || failure_outcome(po)) return "DIFF"
+                if (!outcome_allowed(ro, arg) || !outcome_allowed(po, arg)) return "DIFF"
                 return (ro == po ? "MATCH" : "DIFF")
             }
             return "DIFF"
@@ -531,6 +655,10 @@ gate_evaluate() {
             if (kind == "behavioral") {
                 if (rv !~ /^verified:/ || pv !~ /^verified:/) return "required_behavior_not_proven"
                 if (rv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/ || pv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/) return "required_behavior_not_proven"
+                ro = behavior_outcome(rv); po = behavior_outcome(pv)
+                if (ro == "" || po == "") return "required_behavior_not_proven"
+                if (ro != po) return "required_behavior_diff"
+                if (!outcome_allowed(ro, arg)) return "required_behavior_not_proven"
                 return "required_behavior_diff"
             }
             if (st == "DIFF") return "required_diff"
@@ -550,7 +678,10 @@ gate_evaluate() {
             cat_order[5] = "pikes_advantage"
             parse_manifest(manifest)
             if (mreq_total < 1) fail_out("manifest_has_no_required_for_gate_rows")
+            ev_state = "missing"
+            parse_evidence(ev)
             n_schema = 0; n_summary = 0; n_inc = 0; n_ref_role = 0; n_pks_role = 0
+            n_run_ref = 0; n_run_pks = 0
             n_rows = 0; n_cat_lines = 0
             t_match = 0; t_diff = 0; t_unknown = 0; t_arch = 0
             n_manifest_missing = 0
@@ -558,7 +689,7 @@ gate_evaluate() {
             while ((getline line < cmp) > 0) {
                 if (line == "") fail_out("malformed_blank_line_in_compare")
                 if (line ~ /^schema=/) {
-                    if (line != "schema=compat-compare/3") fail_out("compare_schema_mismatch")
+                    if (line != "schema=compat-compare/4") fail_out("compare_schema_mismatch")
                     n_schema++; continue
                 }
                 if (line ~ /^reference_role=/) {
@@ -571,12 +702,22 @@ gate_evaluate() {
                 }
                 if (line ~ /^classification_manifest=/) continue
                 if (line ~ /^classification_schema=/) {
-                    if (line != "classification_schema=compat-requirements/2") fail_out("compare_classification_schema_mismatch")
+                    if (line != "classification_schema=compat-requirements/3") fail_out("compare_classification_schema_mismatch")
                     continue
                 }
                 if (line ~ /^manifest_sha256=/) {
                     if (line != "manifest_sha256=" msha) fail_out("compare_manifest_sha256_mismatch")
                     continue
+                }
+                if (line ~ /^behavioral_court_run_reference=/) {
+                    run_ref = substr(line, length("behavioral_court_run_reference=") + 1)
+                    if (run_ref != "-" && run_ref !~ /^[A-Za-z0-9_.-]+$/) fail_out("malformed_compare_provenance")
+                    n_run_ref++; continue
+                }
+                if (line ~ /^behavioral_court_run_pikes=/) {
+                    run_pks = substr(line, length("behavioral_court_run_pikes=") + 1)
+                    if (run_pks != "-" && run_pks !~ /^[A-Za-z0-9_.-]+$/) fail_out("malformed_compare_provenance")
+                    n_run_pks++; continue
                 }
                 n = split(line, f, "\t")
                 if (f[1] == "row") {
@@ -654,6 +795,7 @@ gate_evaluate() {
             close(cmp)
             if (n_schema != 1) fail_out("missing_or_duplicate_compare_schema")
             if (n_ref_role != 1 || n_pks_role != 1) fail_out("missing_or_duplicate_compare_roles")
+            if (n_run_ref != 1 || n_run_pks != 1) fail_out("missing_or_duplicate_compare_provenance")
             if (n_summary != 1) fail_out("missing_or_duplicate_summary")
             if (n_inc != 1) fail_out("missing_or_duplicate_incompleteness")
             if (n_cat_lines != 5) fail_out("missing_or_duplicate_category_lines")
@@ -687,7 +829,7 @@ gate_evaluate() {
             n_fail = 0; n_missing = 0; n_unclass = 0; n_ng = 0
             opt_nonmatch = 0; int_nonmatch = 0; pikes_nonmatch = 0; other_nonmatch = 0
             req_exact = 0; req_version_ge = 0; req_behavioral = 0
-            behavioral_proven = 0; behavioral_not_proven = 0
+            behavioral_proven = 0; behavioral_not_proven = 0; behavioral_provenance_failed = 0
             for (mi = 1; mi <= mcount; mi++) {
                 k = mlist[mi]
                 if (mgate[k] != "yes") continue
@@ -712,6 +854,17 @@ gate_evaluate() {
                     fail_reason[n_fail] = failure_reason(kind, arg, rv, pv, st)
                     if (kind == "behavioral") behavioral_not_proven++
                 } else {
+                    if (kind == "behavioral") {
+                        pr = provenance_reason(k, rv, pv)
+                        if (pr != "") {
+                            req_fail++; n_fail++
+                            fail_key[n_fail] = k; fail_cat[n_fail] = cat; fail_pred[n_fail] = pred; fail_st[n_fail] = st; fail_rv[n_fail] = rv; fail_pv[n_fail] = pv
+                            fail_reason[n_fail] = pr
+                            behavioral_not_proven++
+                            behavioral_provenance_failed++
+                            continue
+                        }
+                    }
                     req_match++
                     if (kind == "behavioral") behavioral_proven++
                 }
@@ -736,11 +889,11 @@ gate_evaluate() {
             if (missing_manifest > 0) reason = (reason == "none" ? "missing_required_rows" : reason "+missing_required_rows")
             if (n_unclass > 0) reason = (reason == "none" ? "unclassified_rows" : reason "+unclassified_rows")
             failed = (req_fail > 0 || missing_manifest > 0 || n_unclass > 0)
-            printf "schema=compat-gate/1\n" > out
+            printf "schema=compat-gate/2\n" > out
             printf "manifest=%s\n", mrel > out
-            printf "manifest_schema=compat-requirements/2\n" > out
+            printf "manifest_schema=compat-requirements/3\n" > out
             printf "manifest_sha256=%s\n", msha > out
-            printf "compare_schema=compat-compare/3\n" > out
+            printf "compare_schema=compat-compare/4\n" > out
             printf "validation=PASS\n" > out
             printf "required_total=%d\n", required_total > out
             printf "required_match=%d\n", req_match > out
@@ -751,6 +904,9 @@ gate_evaluate() {
             printf "required_behavioral=%d\n", req_behavioral > out
             printf "behavioral_proven=%d\n", behavioral_proven > out
             printf "behavioral_not_proven=%d\n", behavioral_not_proven > out
+            printf "behavioral_provenance_failed=%d\n", behavioral_provenance_failed > out
+            printf "behavioral_provenance_evidence=%s\n", ev_state > out
+            printf "behavioral_evidence_run_id=%s\n", (ev_state == "valid" ? ev_run_id : "-") > out
             printf "missing_required_rows=%d\n", missing_manifest > out
             printf "unclassified_rows=%d\n", n_unclass > out
             printf "optional_nonmatch=%d\n", opt_nonmatch > out
@@ -788,7 +944,7 @@ gate_evaluate() {
         }
     '; then
         if [ ! -s "$_ge_out" ] || ! grep -q '^status=' "$_ge_out" 2>/dev/null; then
-            printf 'schema=compat-gate/1\nmanifest=%s\nmanifest_schema=compat-requirements/2\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=gate_evaluator_error\n' \
+            printf 'schema=compat-gate/2\nmanifest=%s\nmanifest_schema=compat-requirements/3\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=gate_evaluator_error\n' \
                 "$MANIFEST_REL" "$_ge_msha" > "$_ge_out"
         fi
         return 1
@@ -797,13 +953,13 @@ gate_evaluate() {
 }
 
 run_gate() {
-    _g_ref="$1"; _g_pks="$2"; _g_dir="$3"; _g_manifest="${4:-$MANIFEST_PATH}"
+    _g_ref="$1"; _g_pks="$2"; _g_dir="$3"; _g_manifest="${4:-$MANIFEST_PATH}"; _g_ev="${5:-}"
     mkdir -p "$_g_dir"
     _g_cmp="$_g_dir/compare.txt"; _g_gate="$_g_dir/gate.txt"
     _g_msha="$(sha256_of "$_g_manifest")"
     if [ ! -f "$_g_ref" ] || [ ! -f "$_g_pks" ] || [ ! -f "$_g_manifest" ]; then
         {
-            printf 'schema=compat-gate/1\n'
+            printf 'schema=compat-gate/2\n'
             printf 'manifest=%s\n' "$MANIFEST_REL"
             printf 'manifest_sha256=%s\n' "$_g_msha"
             printf 'validation=FAIL\nstatus=FAIL\nreason=missing_input\n'
@@ -815,50 +971,56 @@ run_gate() {
     if [ "$_g_cmp_rc" != "0" ]; then
         _g_err="$(awk -F= '$1 == "error" { print $2; exit }' "$_g_cmp" 2>/dev/null || true)"
         {
-            printf 'schema=compat-gate/1\n'
-            printf 'manifest=%s\nmanifest_schema=compat-requirements/2\nmanifest_sha256=%s\n' "$MANIFEST_REL" "$_g_msha"
-            printf 'compare_schema=compat-compare/3\nvalidation=FAIL\nstatus=FAIL\nreason=observation_validation_failed\ndetail=%s\n' "${_g_err:-compare_failed}"
+            printf 'schema=compat-gate/2\n'
+            printf 'manifest=%s\nmanifest_schema=compat-requirements/3\nmanifest_sha256=%s\n' "$MANIFEST_REL" "$_g_msha"
+            printf 'compare_schema=compat-compare/4\nvalidation=FAIL\nstatus=FAIL\nreason=observation_validation_failed\ndetail=%s\n' "${_g_err:-compare_failed}"
         } > "$_g_gate"
         return 1
     fi
+    _g_script_sha="$(sha256_of /pikes/lab/compat_behavior_court.sh)"
     _g_rc=0
-    gate_evaluate "$_g_cmp" "$_g_manifest" "$_g_gate" "$_g_msha" || _g_rc=$?
+    gate_evaluate "$_g_cmp" "$_g_manifest" "$_g_gate" "$_g_msha" "$_g_ev" "$(date +%s)" "$_g_script_sha" || _g_rc=$?
     return "$_g_rc"
 }
 
 # Generate a complete gate self-test observation pair derived from the tracked
 # manifest. Modes: pass, req_diff, req_version_match, req_version_incompatible,
 # req_behavior_presence_only, req_behavior_match, req_behavior_diff,
+# req_behavior_both_timeout, req_behavior_both_error, req_behavior_both_fail,
 # req_config_equiv, req_config_diff, req_unknown, req_missing_one,
 # req_missing_both, optional_diff, unclassified.
 gate_fixture_gen() {
-    _gm="$1"; _gr="$2"; _gp="$3"
-    awk -F '\t' -v mode="$_gm" -v ref="$_gr" -v pks="$_gp" '
+    _gm="$1"; _gr="$2"; _gp="$3"; _runid="${4:-bc-selftest-$_gm}"
+    awk -F '\t' -v mode="$_gm" -v ref="$_gr" -v pks="$_gp" -v runid="$_runid" '
+        function first_allowed(arg,    p, n) { n = split(arg, p, ","); return p[1] }
         BEGIN {
-            printf "schema=compat-observation/1\nrole=reference\nreference=gate-selftest-fixture-not-hyprland-evidence\n" > ref
-            printf "schema=compat-observation/1\nrole=pikes\nreference=gate-selftest-fixture-not-pikes-evidence\n" > pks
+            printf "schema=compat-observation/2\nrole=reference\nreference=gate-selftest-fixture-not-hyprland-evidence\nbehavioral_court_run=%s\n", runid > ref
+            printf "schema=compat-observation/2\nrole=pikes\nreference=gate-selftest-fixture-not-pikes-evidence\nbehavioral_court_run=%s\n", runid > pks
         }
         /^#/ || /^[[:space:]]*$/ { next }
         /^schema=/ { next }
         {
             k = $1; cat = $2; gate = $3; pred = $4
-            np = split(pred, pp, ":"); kind = pp[1]; arg = (np == 2 ? pp[2] + 0 : 0)
+            np = split(pred, pp, ":"); kind = pp[1]; arg = (np == 2 ? pp[2] : ""); argn = (kind == "version_ge" ? arg + 0 : 0)
             if (cat == "pikes_advantage") { rv = "not_applicable_no_worker_architecture"; pv = "supported_preserves_client_connection" }
             else if (kind == "exact") { rv = "v"; pv = "v" }
-            else if (kind == "version_ge") { rv = arg + 1; pv = arg }
-            else if (kind == "behavioral") { rv = "verified:pass:reference-mechanism"; pv = "verified:pass:pikes-mechanism" }
-            if (mode == "req_diff" && k == "protocol.wl_compositor" && kind == "version_ge") pv = (arg > 0 ? arg - 1 : 0)
-            if (mode == "req_version_match" && k == "protocol.wl_compositor" && kind == "version_ge") { rv = arg + 2; pv = arg }
-            if (mode == "req_version_incompatible" && k == "protocol.wl_compositor" && kind == "version_ge") { rv = arg + 2; pv = (arg > 0 ? arg - 1 : 0) }
+            else if (kind == "version_ge") { rv = argn + 1; pv = argn }
+            else if (kind == "behavioral") { a = first_allowed(arg); rv = "verified:" a ":reference-mechanism"; pv = "verified:" a ":pikes-mechanism" }
+            if (mode == "req_diff" && k == "protocol.wl_compositor" && kind == "version_ge") pv = (argn > 0 ? argn - 1 : 0)
+            if (mode == "req_version_match" && k == "protocol.wl_compositor" && kind == "version_ge") { rv = argn + 2; pv = argn }
+            if (mode == "req_version_incompatible" && k == "protocol.wl_compositor" && kind == "version_ge") { rv = argn + 2; pv = (argn > 0 ? argn - 1 : 0) }
             if (mode == "req_unknown" && k == "protocol.wl_compositor") pv = "unknown"
             if (mode == "req_behavior_presence_only" && k == "config.accepted" && kind == "behavioral") pv = "presence_only:global_only"
-            if (mode == "req_behavior_match" && kind == "behavioral") { rv = "verified:pass:reference-mechanism"; pv = "verified:pass:pikes-mechanism" }
-            if (mode == "req_behavior_diff" && k == "config.accepted" && kind == "behavioral") { rv = "verified:pass:reference-mechanism"; pv = "verified:different:pikes-mechanism" }
+            if (mode == "req_behavior_match" && kind == "behavioral") { a = first_allowed(arg); rv = "verified:" a ":reference-mechanism"; pv = "verified:" a ":pikes-mechanism" }
+            if (mode == "req_behavior_diff" && k == "config.accepted" && kind == "behavioral") { a = first_allowed(arg); rv = "verified:" a ":reference-mechanism"; pv = "verified:different:pikes-mechanism" }
             if (mode == "req_config_equiv" && k == "config.accepted" && kind == "behavioral") { rv = "verified:accepted:hyprland-lua-subset"; pv = "verified:accepted:pikes-translation" }
             if (mode == "req_config_diff" && k == "config.accepted" && kind == "behavioral") { rv = "verified:accepted:hyprland-lua-subset"; pv = "verified:rejected:pikes-none" }
+            if (mode == "req_behavior_both_timeout" && kind == "behavioral") { rv = "verified:timeout:reference-mechanism"; pv = "verified:timeout:pikes-mechanism" }
+            if (mode == "req_behavior_both_error" && kind == "behavioral") { rv = "verified:error:reference-mechanism"; pv = "verified:error:pikes-mechanism" }
+            if (mode == "req_behavior_both_fail" && kind == "behavioral") { rv = "verified:fail:reference-mechanism"; pv = "verified:fail:pikes-mechanism" }
             if (mode == "optional_diff" && (cat == "optional" || cat == "intentional_exclusion")) {
                 if (kind == "exact") pv = "v2"
-                else if (kind == "version_ge") pv = (arg > 0 ? arg - 1 : 0)
+                else if (kind == "version_ge") pv = (argn > 0 ? argn - 1 : 0)
                 else if (kind == "behavioral") pv = "verified:fail:fixture"
             }
             if (mode == "req_missing_one" && k == "protocol.wl_compositor") { printf "%s=%s\n", k, rv > ref; next }
@@ -876,6 +1038,57 @@ gate_fixture_gen() {
     ' "$MANIFEST_PATH"
 }
 
+# Build a paired behavioral-court evidence artifact (`compat-behavioral-evidence/1`)
+# from the generated observation pair for gate self-tests. Harness-contract only.
+gate_evidence_gen() {
+    _ge_mode="$1"; _ge_r="$2"; _ge_p="$3"; _ge_out_ev="$4"; _ge_runid="$5"; _ge_completed="${6:-$(date +%s)}"; _ge_started="${7:-$_ge_completed}"
+    _ev_msha="$(sha256_of "$MANIFEST_PATH")"
+    _ev_ssha="$(sha256_of /pikes/lab/compat_behavior_court.sh)"
+    awk -F '\t' -v mode="$_ge_mode" -v reffile="$_ge_r" -v pksfile="$_ge_p" -v out="$_ge_out_ev" \
+        -v runid="$_ge_runid" -v started="$_ge_started" -v completed="$_ge_completed" \
+        -v msha="$_ev_msha" -v ssha="$_ev_ssha" -v manifest="$MANIFEST_PATH" '
+        function allowed(o, arg,    p, n, i) { n = split(arg, p, ","); for (i = 1; i <= n; i++) if (o == p[i]) return 1; return 0 }
+        function outcome(v,    rest, i) { if (v !~ /^verified:/) return ""; rest = substr(v, 10); i = index(rest, ":"); if (i > 0) return substr(rest, 1, i - 1); return rest }
+        function load_obs(path, arr,    line, i, k, v) {
+            while ((getline line < path) > 0) {
+                i = index(line, "=")
+                if (i > 1) {
+                    k = substr(line, 1, i - 1); v = substr(line, i + 1)
+                    if (k !~ /^(schema|role|reference|observation|behavioral_court_run)$/) arr[k] = v
+                }
+            }
+            close(path)
+        }
+        BEGIN {
+            load_obs(reffile, rv); load_obs(pksfile, pv)
+            printf "schema=compat-behavioral-evidence/1\ncourt_run_id=%s\ncourt_started_at=%s\ncourt_completed_at=%s\ncourt_script_sha256=%s\nmanifest_sha256=%s\n", runid, started, completed, ssha, msha > out
+            rows = 0; pass = 0; open = 0
+            while ((getline line < manifest) > 0) {
+                if (line ~ /^#/ || line ~ /^[[:space:]]*$/ || line ~ /^schema=/) continue
+                n = split(line, f, "\t")
+                if (n != 5) continue
+                k = f[1]; pred = f[4]
+                np = split(pred, pp, ":")
+                if (pp[1] != "behavioral" || np != 2) continue
+                arg = pp[2]
+                st = "OPEN"; outv = "-"; rvv = "-"; pvv = "-"
+                if ((k in rv) && (k in pv)) {
+                    ro = outcome(rv[k]); po = outcome(pv[k])
+                    if (rv[k] ~ /^verified:/ && pv[k] ~ /^verified:/ && ro != "" && ro == po && allowed(ro, arg)) {
+                        st = "PASS"; outv = ro; rvv = rv[k]; pvv = pv[k]
+                    }
+                }
+                if (st == "PASS") pass++; else open++
+                rows++
+                printf "row\t%s\t%s\t%s\t%s\t%s\n", k, st, outv, rvv, pvv > out
+            }
+            close(manifest)
+            printf "summary\trows=%d\tpass=%d\topen=%d\n", rows, pass, open > out
+            close(out)
+        }
+    '
+}
+
 # Gate self-test matrix (a)-(g) + report validation: harness-contract only.
 run_gate_self_test() {
     _gst="$OUT/gate-self-test"
@@ -883,11 +1096,11 @@ run_gate_self_test() {
     : > "$_gst/results.txt"
     _ok=1
     _gst_case() {
-        _name="$1"; _expect="$2"; _ref="$3"; _pks="$4"; _detail="${5:-}"; _manifest="${6:-$MANIFEST_PATH}"
+        _name="$1"; _expect="$2"; _ref="$3"; _pks="$4"; _detail="${5:-}"; _manifest="${6:-$MANIFEST_PATH}"; _evidence="${7:-}"
         _dir="$_gst/cases/$_name"
         mkdir -p "$_dir"
         _rc=0
-        run_gate "$_ref" "$_pks" "$_dir" "$_manifest" || _rc=$?
+        run_gate "$_ref" "$_pks" "$_dir" "$_manifest" "$_evidence" || _rc=$?
         _status="$(awk -F= '$1 == "status" { print $2; exit }' "$_dir/gate.txt" 2>/dev/null || true)"
         _reason="$(awk -F= '$1 == "reason" { print $2; exit }' "$_dir/gate.txt" 2>/dev/null || true)"
         printf 'case=%s expect=%s gate_rc=%s status=%s reason=%s\n' "$_name" "$_expect" "$_rc" "${_status:-none}" "${_reason:-none}" >> "$_gst/results.txt"
@@ -909,57 +1122,90 @@ run_gate_self_test() {
             fi
         fi
     }
-    for _c in pass req_diff req_version_match req_version_incompatible req_behavior_presence_only req_behavior_match req_behavior_diff req_config_equiv req_config_diff req_unknown req_missing_one req_missing_both optional_diff unclassified; do
+    _now="$(date +%s)"
+    for _c in pass req_diff req_version_match req_version_incompatible req_behavior_presence_only req_behavior_match req_behavior_diff req_behavior_both_timeout req_behavior_both_error req_behavior_both_fail req_config_equiv req_config_diff req_unknown req_missing_one req_missing_both optional_diff unclassified; do
         mkdir -p "$_gst/cases/$_c"
-        gate_fixture_gen "$_c" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt"
+        _runid="bc-selftest-${_c}-$$"
+        gate_fixture_gen "$_c" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt" "$_runid"
+        gate_evidence_gen "$_c" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt" "$_gst/cases/$_c/evidence.txt" "$_runid" "$_now"
         _exp=FAIL; _detail=""
         case "$_c" in
             pass|optional_diff|req_version_match|req_behavior_match|req_config_equiv) _exp=PASS ;;
             req_version_incompatible) _detail=required_version_below_requirement ;;
             req_behavior_presence_only) _detail=required_behavior_not_proven ;;
+            req_behavior_both_timeout|req_behavior_both_error|req_behavior_both_fail) _detail=required_behavior_not_proven ;;
             req_behavior_diff) _detail=required_behavior_diff ;;
             req_config_diff) _detail=required_behavior_diff ;;
         esac
-        _gst_case "$_c" "$_exp" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt" "$_detail"
+        _gst_case "$_c" "$_exp" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt" "$_detail" "$MANIFEST_PATH" "$_gst/cases/$_c/evidence.txt"
     done
     _base_ref="$_gst/cases/pass/ref.txt"
     _base_pks="$_gst/cases/pass/pks.txt"
+    _pass_ev="$_gst/cases/pass/evidence.txt"
+    _script_sha="$(sha256_of /pikes/lab/compat_behavior_court.sh)"
+    _msha="$(sha256_of "$MANIFEST_PATH")"
     # (d) empty observation set -> FAIL
     mkdir -p "$_gst/cases/empty"
-    printf 'schema=compat-observation/1\nrole=pikes\nreference=gate-selftest-empty\n' > "$_gst/cases/empty/pks.txt"
-    _gst_case empty FAIL "$_base_ref" "$_gst/cases/empty/pks.txt"
+    printf 'schema=compat-observation/2\nrole=pikes\nreference=gate-selftest-empty\n' > "$_gst/cases/empty/pks.txt"
+    _gst_case empty FAIL "$_base_ref" "$_gst/cases/empty/pks.txt" "" "$MANIFEST_PATH" "$_pass_ev"
     # (e) truncated/malformed/schema mismatch/duplicate/missing role -> FAIL
     mkdir -p "$_gst/cases/schema_mismatch" "$_gst/cases/malformed" "$_gst/cases/duplicate_key" "$_gst/cases/missing_role" "$_gst/cases/truncated"
     sed 's/^schema=.*/schema=compat-observation\/999/' "$_base_pks" > "$_gst/cases/schema_mismatch/pks.txt"
-    _gst_case schema_mismatch FAIL "$_base_ref" "$_gst/cases/schema_mismatch/pks.txt"
+    _gst_case schema_mismatch FAIL "$_base_ref" "$_gst/cases/schema_mismatch/pks.txt" "" "$MANIFEST_PATH" "$_pass_ev"
     { cat "$_base_pks"; printf 'truncated_no_equals\n'; } > "$_gst/cases/malformed/pks.txt"
-    _gst_case malformed FAIL "$_base_ref" "$_gst/cases/malformed/pks.txt"
+    _gst_case malformed FAIL "$_base_ref" "$_gst/cases/malformed/pks.txt" "" "$MANIFEST_PATH" "$_pass_ev"
     { cat "$_base_pks"; printf 'protocol.wl_compositor=v\n'; } > "$_gst/cases/duplicate_key/pks.txt"
-    _gst_case duplicate_key FAIL "$_base_ref" "$_gst/cases/duplicate_key/pks.txt"
+    _gst_case duplicate_key FAIL "$_base_ref" "$_gst/cases/duplicate_key/pks.txt" "" "$MANIFEST_PATH" "$_pass_ev"
     grep -v '^role=' "$_base_pks" > "$_gst/cases/missing_role/pks.txt"
-    _gst_case missing_role FAIL "$_base_ref" "$_gst/cases/missing_role/pks.txt"
-    head -n 5 "$_base_pks" > "$_gst/cases/truncated/pks.txt"
-    _gst_case truncated FAIL "$_base_ref" "$_gst/cases/truncated/pks.txt"
+    _gst_case missing_role FAIL "$_base_ref" "$_gst/cases/missing_role/pks.txt" "" "$MANIFEST_PATH" "$_pass_ev"
+    head -n 4 "$_base_pks" > "$_gst/cases/truncated/pks.txt"
+    _gst_case truncated FAIL "$_base_ref" "$_gst/cases/truncated/pks.txt" "" "$MANIFEST_PATH" "$_pass_ev"
+    # Provenance/freshness: static comparison report alone (no evidence), stale,
+    # forged script/row/run-id and static observation metadata must FAIL; fresh
+    # matching paired-court evidence is accepted (pass case above).
+    _gst_case provenance_missing FAIL "$_base_ref" "$_base_pks" "required_behavior_provenance_missing"
+    sed -e "s/^court_completed_at=.*/court_completed_at=$((_now - 100000))/" \
+        -e "s/^court_started_at=.*/court_started_at=$((_now - 100100))/" \
+        "$_pass_ev" > "$_gst/cases/provenance_missing/stale-evidence.txt"
+    _gst_case provenance_stale FAIL "$_base_ref" "$_base_pks" "required_behavior_provenance_stale" "$MANIFEST_PATH" "$_gst/cases/provenance_missing/stale-evidence.txt"
+    sed 's/^court_script_sha256=.*/court_script_sha256=0000000000000000000000000000000000000000000000000000000000000000/' \
+        "$_pass_ev" > "$_gst/cases/pass/forged-script-evidence.txt"
+    _gst_case provenance_forged_script FAIL "$_base_ref" "$_base_pks" "required_behavior_provenance_mismatch" "$MANIFEST_PATH" "$_gst/cases/pass/forged-script-evidence.txt"
+    awk -F '\t' -v OFS='\t' '$1 == "row" && $2 == "config.accepted" { $5 = "verified:accepted:forged-mechanism" } { print }' \
+        "$_pass_ev" > "$_gst/cases/pass/forged-row-evidence.txt"
+    _gst_case provenance_forged_row FAIL "$_base_ref" "$_base_pks" "required_behavior_provenance_mismatch" "$MANIFEST_PATH" "$_gst/cases/pass/forged-row-evidence.txt"
+    sed 's/^court_run_id=.*/court_run_id=bc-forged-run-1/' "$_pass_ev" > "$_gst/cases/pass/forged-run-evidence.txt"
+    _gst_case provenance_runid_mismatch FAIL "$_base_ref" "$_base_pks" "required_behavior_provenance_mismatch" "$MANIFEST_PATH" "$_gst/cases/pass/forged-run-evidence.txt"
+    grep -v '^behavioral_court_run=' "$_base_ref" > "$_gst/cases/pass/static-ref.txt"
+    grep -v '^behavioral_court_run=' "$_base_pks" > "$_gst/cases/pass/static-pks.txt"
+    _gst_case provenance_static_observation FAIL "$_gst/cases/pass/static-ref.txt" "$_gst/cases/pass/static-pks.txt" "required_behavior_provenance_mismatch" "$MANIFEST_PATH" "$_pass_ev"
     # Inconsistent/truncated compare report must also be rejected by gate_evaluate.
     mkdir -p "$_gst/cases/report_bad_counts" "$_gst/cases/report_truncated"
     awk -F '\t' -v OFS='\t' '$1 == "summary" { $2 = "rows=999" } { print }' \
         "$_gst/cases/pass/compare.txt" > "$_gst/cases/report_bad_counts/compare.txt"
     _rc=0
-    gate_evaluate "$_gst/cases/report_bad_counts/compare.txt" "$MANIFEST_PATH" "$_gst/cases/report_bad_counts/gate.txt" || _rc=$?
+    gate_evaluate "$_gst/cases/report_bad_counts/compare.txt" "$MANIFEST_PATH" "$_gst/cases/report_bad_counts/gate.txt" "$_msha" "$_pass_ev" "$_now" "$_script_sha" || _rc=$?
     _status="$(awk -F= '$1 == "status" { print $2; exit }' "$_gst/cases/report_bad_counts/gate.txt" 2>/dev/null || true)"
     printf 'case=report_bad_counts expect=FAIL gate_rc=%s status=%s\n' "$_rc" "${_status:-none}" >> "$_gst/results.txt"
     if [ "$_rc" = "0" ] || [ "$_status" != "FAIL" ]; then log "gate-self-test: report_bad_counts expected FAIL"; _ok=0; fi
     awk '$1 != "summary"' "$_gst/cases/pass/compare.txt" > "$_gst/cases/report_truncated/compare.txt"
     _rc=0
-    gate_evaluate "$_gst/cases/report_truncated/compare.txt" "$MANIFEST_PATH" "$_gst/cases/report_truncated/gate.txt" || _rc=$?
+    gate_evaluate "$_gst/cases/report_truncated/compare.txt" "$MANIFEST_PATH" "$_gst/cases/report_truncated/gate.txt" "$_msha" "$_pass_ev" "$_now" "$_script_sha" || _rc=$?
     _status="$(awk -F= '$1 == "status" { print $2; exit }' "$_gst/cases/report_truncated/gate.txt" 2>/dev/null || true)"
     printf 'case=report_truncated expect=FAIL gate_rc=%s status=%s\n' "$_rc" "${_status:-none}" >> "$_gst/results.txt"
     if [ "$_rc" = "0" ] || [ "$_status" != "FAIL" ]; then log "gate-self-test: report_truncated expected FAIL"; _ok=0; fi
+    # Static structural compare report alone (no paired-court evidence) FAILs.
+    _rc=0
+    gate_evaluate "$_gst/cases/pass/compare.txt" "$MANIFEST_PATH" "$_gst/cases/provenance_missing/static-gate.txt" "$_msha" "" "$_now" "$_script_sha" || _rc=$?
+    _status="$(awk -F= '$1 == "status" { print $2; exit }' "$_gst/cases/provenance_missing/static-gate.txt" 2>/dev/null || true)"
+    _detail_static="$(grep -c 'required_behavior_provenance_missing' "$_gst/cases/provenance_missing/static-gate.txt" 2>/dev/null || true)"
+    printf 'case=provenance_static_report expect=FAIL gate_rc=%s status=%s\n' "$_rc" "${_status:-none}" >> "$_gst/results.txt"
+    if [ "$_rc" = "0" ] || [ "$_status" != "FAIL" ] || [ "$_detail_static" = "0" ]; then log "gate-self-test: static compare report without evidence expected FAIL"; _ok=0; fi
     # Unknown/unsupported predicate in the manifest fails closed.
     mkdir -p "$_gst/cases/unknown_predicate"
     awk -F '\t' -v OFS='\t' '$1 == "protocol.wl_compositor" { $4 = "fuzzy" } { print }' \
         "$MANIFEST_PATH" > "$_gst/cases/unknown_predicate/manifest.tsv"
-    _gst_case unknown_predicate FAIL "$_base_ref" "$_base_pks" "manifest_invalid_predicate" "$_gst/cases/unknown_predicate/manifest.tsv"
+    _gst_case unknown_predicate FAIL "$_base_ref" "$_base_pks" "manifest_invalid_predicate" "$_gst/cases/unknown_predicate/manifest.tsv" "$_pass_ev"
     if [ "$_ok" = "1" ]; then
         printf 'result=PASS scope=harness-contract-only fixture_backed=yes real_hyprland_execution=no\n' > "$_gst/result.txt"
         receipt "mode=gate-self-test result=PASS scope=harness-contract-only real_hyprland_execution=no"
@@ -1133,6 +1379,20 @@ run_guest() {
     trap 'rm -rf "$_rt"' EXIT
     mkdir -p "$_rt/lib" "$_rt/bin" "$_rt/dri" "$_rt/gbm" "$_rt/glvnd" "$_rt/share"
     chmod 755 "$_rt" "$_rt/lib" "$_rt/bin" "$_rt/dri" "$_rt/gbm" "$_rt/glvnd" "$_rt/share"
+    # Build/stage the current Pikes binary so the real supervisor fallback path
+    # can launch real Hyprland inside the guest with its exact role environment.
+    _pikes_bin=/lab/target/debug/pikes
+    if [ ! -x "$_pikes_bin" ]; then
+        cargo build --locked --offline -j "$CARGO_BUILD_JOBS" --bin pikes > "$_gf/pikes-build.log" 2>&1 || true
+    fi
+    _pikes_stage=no
+    [ -x "$_pikes_bin" ] && _pikes_stage=yes
+    if [ "$_pikes_stage" = "yes" ]; then
+        stage_lib_closure "$_pikes_bin" "$_rt/bin" || true
+        [ -f "$_rt/bin/pikes" ] && mv "$_rt/bin/pikes" "$_rt/pikes-bin" && chmod 755 "$_rt/pikes-bin"
+    fi
+    cp /pikes/lab/session-supervisor-fixture.sh "$_rt/session-supervisor-fixture.sh" 2>/dev/null || true
+    chmod 755 "$_rt/session-supervisor-fixture.sh" 2>/dev/null || true
     # Stage the real binaries and their shared-library closure.
     for _b in /usr/bin/Hyprland /usr/bin/hyprctl /usr/bin/seatd /usr/bin/foot /usr/bin/wayland-info /usr/bin/grim; do
         stage_lib_closure "$_b" "$_rt/bin" || true
@@ -1200,6 +1460,118 @@ run_guest() {
     if [ -d /usr/share/hyprland ]; then
         cp -aL /usr/share/hyprland/. "$_rt/share/hyprland/" 2>/dev/null || true
     fi
+    # Guest fallback-role wrapper: launched BY the real Pikes supervisor as the
+    # fallback compositor role. It captures/checks the exact inherited role
+    # environment, then starts real pinned Hyprland with guest determinism vars
+    # only (never a parent-compositor WAYLAND_DISPLAY/HYPRLAND_* variable).
+    cat > "$_rt/guest-fallback-hyprland.sh" <<'WRAP_EOF'
+#!/bin/sh
+set -u
+R=/mnt/runtime
+runtime_dir=""
+proof_dir=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --runtime-dir) runtime_dir="$2"; shift 2 ;;
+        --proof-dir) proof_dir="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$proof_dir" 2>/dev/null || true
+{
+    printf 'mode=guest-fallback-role\n'
+    printf 'runtime_dir=%s\n' "${runtime_dir:-}"
+    printf 'home=%s\n' "${HOME:-}"
+    printf 'xdg_runtime_dir=%s\n' "${XDG_RUNTIME_DIR:-}"
+    printf 'cwd=%s\n' "$(pwd)"
+    env | LC_ALL=C sort | sed 's/^/env:/'
+} > "$proof_dir/fallback-env.txt" 2>/dev/null || true
+forbidden=no
+if grep -qE '^env:(WAYLAND_|HYPRLAND_|PIKES_|DISPLAY=|XAUTHORITY=)' "$proof_dir/fallback-env.txt" 2>/dev/null; then
+    forbidden=yes
+fi
+printf 'forbidden_env=%s\n' "$forbidden" > "$proof_dir/fallback-precheck.txt"
+# Deterministic guest-only harness vars; never parent compositor discovery.
+export HYPRLAND_NO_CRASHREPORTER=1 HYPRLAND_NO_SD_NOTIFY=1 HYPRLAND_NO_SD_VARS=1 HYPRLAND_NO_RT=1
+state_dir=/tmp/run
+hypr_pid=""
+cleanup() { [ -n "$hypr_pid" ] && kill "$hypr_pid" 2>/dev/null || true; }
+trap cleanup EXIT TERM INT
+"$R/Hyprland" --i-am-really-stupid -c /tmp/home/.config/hypr/hyprland.lua > /tmp/fallback-hypr-run.log 2>&1 &
+hypr_pid=$!
+ready=no
+sig=""
+i=0
+while [ "$i" -lt 90 ]; do
+    sig=$(ls "$state_dir/hypr" 2>/dev/null | head -n1 || true)
+    if [ -n "$sig" ] && [ -d "$state_dir/hypr/$sig" ]; then
+        if XDG_RUNTIME_DIR="$state_dir" HYPRLAND_INSTANCE_SIGNATURE="$sig" "$R/hyprctl" -j version > /tmp/fallback-ctl-version.json 2>/tmp/fallback-ctl-version.err; then
+            ready=yes
+            break
+        fi
+    fi
+    kill -0 "$hypr_pid" 2>/dev/null || break
+    sleep 1
+    i=$((i + 1))
+done
+if [ "$ready" = yes ]; then
+    if [ -n "$runtime_dir" ] && [ -d "$runtime_dir" ]; then : > "$runtime_dir/ready"; fi
+    wl=$(ls "$state_dir"/wayland-* 2>/dev/null | head -n1 || true)
+    socket_name="${wl##*/}"
+    hyprctl_ok=no
+    foot_mapped=no
+    grim_exit=1
+    grim_size=0
+    if [ -n "$socket_name" ]; then
+        XDG_RUNTIME_DIR="$state_dir" HYPRLAND_INSTANCE_SIGNATURE="$sig" "$R/hyprctl" -j workspaces > /tmp/fallback-workspaces.json 2>/tmp/fallback-workspaces.err && hyprctl_ok=ok || hyprctl_ok=fail
+        export HYPRLAND_INSTANCE_SIGNATURE="$sig" WAYLAND_DISPLAY="$socket_name"
+        export TERM=xterm-256color LANG=C.UTF-8 LC_ALL=C.UTF-8 USER=root LOGNAME=root SHELL=/bin/sh
+        [ -f /etc/passwd ] || printf 'root:x:0:0:root:/tmp/home:/bin/sh\n' > /etc/passwd 2>/dev/null || true
+        "$R/foot" --app-id=compat-foot --title=compat-foot -e /bin/sh -c 'sleep 12' > /tmp/fallback-foot.log 2>&1 &
+        foot_pid=$!
+        j=0
+        while [ "$j" -lt 20 ]; do
+            if ! kill -0 "$foot_pid" 2>/dev/null; then break; fi
+            if XDG_RUNTIME_DIR="$state_dir" HYPRLAND_INSTANCE_SIGNATURE="$sig" "$R/hyprctl" clients 2>/dev/null | grep -q 'compat-foot'; then foot_mapped=yes; break; fi
+            sleep 0.5
+            j=$((j + 1))
+        done
+        kill "$foot_pid" 2>/dev/null || true
+        if XDG_RUNTIME_DIR="$state_dir" WAYLAND_DISPLAY="$socket_name" "$R/grim" /tmp/fallback-shot.png > /tmp/fallback-grim.log 2>&1; then grim_exit=0; fi
+        grim_size=$(stat -c %s /tmp/fallback-shot.png 2>/dev/null || echo 0)
+    fi
+    {
+        printf 'mode=guest-fallback-hyprland-result\n'
+        printf 'ready=yes\n'
+        printf 'sig=%s\n' "$sig"
+        printf 'wayland_socket=%s\n' "${socket_name:-missing}"
+        printf 'hyprctl=%s\n' "$hyprctl_ok"
+        printf 'foot_mapped=%s\n' "$foot_mapped"
+        printf 'grim_exit=%s\n' "$grim_exit"
+        printf 'grim_size=%s\n' "$grim_size"
+        printf 'forbidden_env=%s\n' "$forbidden"
+        printf 'xdg_runtime_dir=%s\n' "${XDG_RUNTIME_DIR:-}"
+    } > "$proof_dir/fallback-result.txt"
+    kill "$hypr_pid" 2>/dev/null || true
+    wait "$hypr_pid" 2>/dev/null || true
+    hypr_pid=""
+    exit 0
+else
+    {
+        printf 'mode=guest-fallback-hyprland-result\n'
+        printf 'ready=no\n'
+        printf 'wayland_socket=missing\n'
+        printf 'hyprctl=fail\n'
+        printf 'foot_mapped=no\n'
+        printf 'grim_exit=1\n'
+        printf 'grim_size=0\n'
+        printf 'forbidden_env=%s\n' "$forbidden"
+    } > "$proof_dir/fallback-result.txt"
+    tail -n 20 /tmp/fallback-hypr-run.log > "$proof_dir/fallback-hypr-tail.txt" 2>/dev/null || true
+    exit 1
+fi
+WRAP_EOF
+    chmod 755 "$_rt/guest-fallback-hyprland.sh"
     # Host-side script executed by the immutable guest init through the
     # staged `/mnt/runtime/pikes drm-probe` entry point.
     cat > "$_rt/pikes" <<'GUEST_EOF'
@@ -1423,6 +1795,75 @@ if [ -n "$(ls /tmp/run/hypr/*/hyprland.log 2>/dev/null || true)" ]; then
 fi
 kill "$hypr_pid" 2>/dev/null || true
 sleep 1
+# Supervisor fallback-role real Hyprland verification (D79): run the real
+# Pikes session-supervisor early-exit fallback path in the guest and launch
+# real pinned Hyprland as the fallback compositor role via a wrapper.
+rm -rf /tmp/run/hypr /tmp/run/wayland-* 2>/dev/null || true
+if [ -x "$R/pikes-bin" ]; then
+    sup_root=/tmp/sup-root
+    proof=/tmp/sup-proof
+    rm -rf "$sup_root" "$proof"
+    mkdir -p "$sup_root" "$proof"
+    export WAYLAND_DISPLAY=wayland-nonexistent-parent
+    export WAYLAND_SOCKET=99
+    export DISPLAY=:99
+    export XAUTHORITY=/nonexistent/xauthority
+    export HYPRLAND_INSTANCE_SIGNATURE=stale-parent-hyprland
+    export PIKES_STALE_TOKEN=stale
+    timeout -s TERM 150 "$R/pikes-bin" session-supervisor \
+        --runtime-root "$sup_root" --freshly-authenticated-startup \
+        --authority /bin/sh --authority-arg "$R/session-supervisor-fixture.sh" \
+        --authority-arg authority-pre-admission-exit --authority-arg --runtime-dir --authority-arg '{runtime-dir}' \
+        --fallback /bin/sh --fallback-arg "$R/guest-fallback-hyprland.sh" \
+        --fallback-arg --runtime-dir --fallback-arg '{runtime-dir}' \
+        --fallback-arg --proof-dir --fallback-arg "$proof" \
+        --fallback-ready-file ready --fallback-start-timeout-ms 60000 \
+        --probe-interval-ms 5000 --probe-timeout-ms 500 > /tmp/sup-run.log 2>&1
+    sup_rc=$?
+    say "fallback_supervisor_exit=$sup_rc"
+    rec=""
+    for r in "$sup_root"/l-*/supervisor-receipt.txt; do [ -f "$r" ] && rec="$r" && break; done
+    if [ -n "$rec" ]; then
+        for k in outcome admission session_begun fallback_used fallback_healthy startup_fallback_proof env_policy retirement_check cleanup_retirement; do
+            v=$(awk -F= -v k="$k" '$1 == k { print $2; exit }' "$rec" 2>/dev/null || true)
+            say "fallback_receipt_${k}=${v:-missing}"
+        done
+    else
+        say "fallback_receipt=missing"
+    fi
+    envfile="$proof/fallback-env.txt"
+    if [ -f "$envfile" ]; then
+        say "fallback_env_present=yes"
+        say "fallback_env_wayland_display=$(grep -c '^env:WAYLAND_DISPLAY=' "$envfile" 2>/dev/null || true)"
+        say "fallback_env_wayland_socket=$(grep -c '^env:WAYLAND_SOCKET=' "$envfile" 2>/dev/null || true)"
+        say "fallback_env_hyprland=$(grep -c '^env:HYPRLAND_' "$envfile" 2>/dev/null || true)"
+        say "fallback_env_pikes=$(grep -c '^env:PIKES_' "$envfile" 2>/dev/null || true)"
+        say "fallback_env_display=$(grep -c '^env:DISPLAY=' "$envfile" 2>/dev/null || true)"
+        say "fallback_env_xauthority=$(grep -c '^env:XAUTHORITY=' "$envfile" 2>/dev/null || true)"
+        say "fallback_env_forbidden_total=$(grep -cE '^env:(WAYLAND_|HYPRLAND_|PIKES_|DISPLAY=|XAUTHORITY=)' "$envfile" 2>/dev/null || true)"
+        say "fallback_env_xdg_runtime_dir=$(sed -n 's/^env:XDG_RUNTIME_DIR=//p' "$envfile" | head -n1)"
+        say "fallback_env_home=$(sed -n 's/^env:HOME=//p' "$envfile" | head -n1)"
+    else
+        say "fallback_env_present=no"
+    fi
+    if [ -f "$proof/fallback-precheck.txt" ]; then
+        while IFS= read -r l; do say "fallback_precheck_$l"; done < "$proof/fallback-precheck.txt"
+    fi
+    if [ -f "$proof/fallback-result.txt" ]; then
+        while IFS= read -r l; do say "fallback_result_$l"; done < "$proof/fallback-result.txt"
+    else
+        say "fallback_result=missing"
+    fi
+    if [ "$sup_rc" != "0" ]; then
+        say "fallback_sup_tail=$(tail -n 20 /tmp/sup-run.log 2>/dev/null | tr '\n' ' ' | head -c 600)"
+        for lg in "$sup_root"/l-*/fallback-1.log; do
+            [ -f "$lg" ] && say "fallback_child_log=$(tail -n 20 "$lg" 2>/dev/null | tr '\n' ' ' | head -c 600)"
+        done
+    fi
+    unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY XAUTHORITY HYPRLAND_INSTANCE_SIGNATURE PIKES_STALE_TOKEN
+else
+    say "fallback_supervisor=not_staged"
+fi
 kill "$seatd_pid" 2>/dev/null || true
 say "done"
 exit 0
@@ -1481,7 +1922,7 @@ GUEST_EOF
         _hyprctl_ev="unknown"
         [ -n "$(_rv hyprctl_version)" ] && _hyprctl_ev="verified:query_works:hyprland-hyprctl"
         {
-            printf 'schema=compat-observation/1\n'
+            printf 'schema=compat-observation/2\n'
             printf 'role=reference\n'
             printf 'observation=real_pinned_hyprland_guest\n'
             sed -n "s/^PIKES-COMPAT: global interface: '\([^']*\)', *version: *\([0-9]*\),.*/protocol.\1=\2/p" "$_gf/receipt.txt"
@@ -1508,6 +1949,37 @@ GUEST_EOF
         _gsize="$(_rv grim_size)"
         _gmagic="$(_rv grim_magic)"
         _gihdr="$(_rv grim_ihdr)"
+        _fb_sup="$(_rv fallback_supervisor_exit)"
+        _fb_outcome="$(_rv fallback_receipt_outcome)"
+        _fb_used="$(_rv fallback_receipt_fallback_used)"
+        _fb_proof="$(_rv fallback_receipt_startup_fallback_proof)"
+        _fb_env_policy="$(_rv fallback_receipt_env_policy)"
+        _fb_cleanup="$(_rv fallback_receipt_cleanup_retirement)"
+        _fb_ret="$(_rv fallback_receipt_retirement_check)"
+        _fb_env_present="$(_rv fallback_env_present)"
+        _fb_wd="$(_rv fallback_env_wayland_display)"
+        _fb_ws="$(_rv fallback_env_wayland_socket)"
+        _fb_hypr="$(_rv fallback_env_hyprland)"
+        _fb_pikes="$(_rv fallback_env_pikes)"
+        _fb_disp="$(_rv fallback_env_display)"
+        _fb_xauth="$(_rv fallback_env_xauthority)"
+        _fb_forbidden="$(_rv fallback_env_forbidden_total)"
+        _fb_xdg="$(_rv fallback_env_xdg_runtime_dir)"
+        _fb_home="$(_rv fallback_env_home)"
+        _fb_ready="$(_rv fallback_result_ready)"
+        _fb_sock="$(_rv fallback_result_wayland_socket)"
+        _fb_ctl="$(_rv fallback_result_hyprctl)"
+        _fb_foot="$(_rv fallback_result_foot_mapped)"
+        _fb_grim="$(_rv fallback_result_grim_exit)"
+        _fb_pre="$(_rv fallback_precheck_forbidden_env)"
+        _fb_res_forb="$(_rv fallback_result_forbidden_env)"
+        _fb_ok=yes
+        for _chk in "_fb_sup:0" "_fb_outcome:fallback_exited_clean" "_fb_used:1" "_fb_proof:pre_admission_unreleased" "_fb_env_policy:production" "_fb_cleanup:proven" "_fb_ret:proven" "_fb_env_present:yes" "_fb_wd:0" "_fb_ws:0" "_fb_hypr:0" "_fb_pikes:0" "_fb_disp:0" "_fb_xauth:0" "_fb_forbidden:0" "_fb_ready:yes" "_fb_ctl:ok" "_fb_foot:yes" "_fb_pre:no" "_fb_res_forb:no" "_fb_xdg:/tmp/run" "_fb_home:/tmp/home" "_fb_grim:0"; do
+            _var="${_chk%%:*}"; _want="${_chk#*:}"
+            eval "_got=\${$_var:-}"
+            [ "$_got" = "$_want" ] || _fb_ok=no
+        done
+        case "${_fb_sock:-}" in wayland-*) ;; *) _fb_ok=no ;; esac
         {
             printf 'result=RAN\n'
             printf 'qemu_exit=%s\nobservation=%s\n' "$_qemu_rc" "$_obs"
@@ -1521,10 +1993,31 @@ GUEST_EOF
             printf 'grim_size=%s\n' "${_gsize:-unknown}"
             printf 'grim_magic=%s\n' "${_gmagic:-unknown}"
             printf 'grim_ihdr=%s\n' "${_gihdr:-unknown}"
+            printf 'fallback_hyprland_env_verified=%s\n' "$_fb_ok"
+            printf 'fallback_supervisor_exit=%s\n' "${_fb_sup:-unknown}"
+            printf 'fallback_receipt_outcome=%s\n' "${_fb_outcome:-unknown}"
+            printf 'fallback_receipt_fallback_used=%s\n' "${_fb_used:-unknown}"
+            printf 'fallback_receipt_startup_fallback_proof=%s\n' "${_fb_proof:-unknown}"
+            printf 'fallback_receipt_env_policy=%s\n' "${_fb_env_policy:-unknown}"
+            printf 'fallback_receipt_retirement_check=%s\n' "${_fb_ret:-unknown}"
+            printf 'fallback_receipt_cleanup_retirement=%s\n' "${_fb_cleanup:-unknown}"
+            printf 'fallback_env_forbidden_total=%s\n' "${_fb_forbidden:-unknown}"
+            printf 'fallback_env_xdg_runtime_dir=%s\n' "${_fb_xdg:-unknown}"
+            printf 'fallback_env_wayland_display_count=%s\n' "${_fb_wd:-unknown}"
+            printf 'fallback_env_wayland_socket_count=%s\n' "${_fb_ws:-unknown}"
+            printf 'fallback_env_hyprland_count=%s\n' "${_fb_hypr:-unknown}"
+            printf 'fallback_env_pikes_count=%s\n' "${_fb_pikes:-unknown}"
+            printf 'fallback_result_ready=%s\n' "${_fb_ready:-unknown}"
+            printf 'fallback_result_wayland_socket=%s\n' "${_fb_sock:-unknown}"
+            printf 'fallback_result_hyprctl=%s\n' "${_fb_ctl:-unknown}"
+            printf 'fallback_result_foot_mapped=%s\n' "${_fb_foot:-unknown}"
+            printf 'fallback_result_grim_exit=%s\n' "${_fb_grim:-unknown}"
         } > "$_gf/result.txt"
-        receipt "mode=guest result=RAN qemu_exit=$_qemu_rc observation=$_obs"
-        grep -aE '^PIKES-COMPAT: (drm_node=card[0-9]|render_node=|seatd=|drm_selected=|hyprland_version=|hyprland_binary_sha256=|hyprland_sig=|wayland_socket=|hyprctl_clients=|foot_mapped=|foot_pid=|grim_exit=|grim_size=|grim_magic=|grim_ihdr=|result=)' "$_gf/receipt.txt" 2>/dev/null | head -n 40 || true
-        return 0
+        receipt "mode=guest result=RAN qemu_exit=$_qemu_rc observation=$_obs fallback_hyprland_env_verified=$_fb_ok"
+        grep -aE '^PIKES-COMPAT: (drm_node=card[0-9]|render_node=|seatd=|drm_selected=|hyprland_version=|hyprland_binary_sha256=|hyprland_sig=|wayland_socket=|hyprctl_clients=|foot_mapped=|foot_pid=|grim_exit=|grim_size=|grim_magic=|grim_ihdr=|fallback_result_|fallback_env_|fallback_supervisor_exit=|fallback_receipt_|result=)' "$_gf/receipt.txt" 2>/dev/null | head -n 70 || true
+        [ "$_fb_ok" = "yes" ] && return 0
+        receipt "mode=guest result=FAIL reason=fallback_hyprland_env_verification_failed fallback_ok=$_fb_ok"
+        return 1
     fi
     if [ "$_qemu_rc" = "124" ]; then
         printf 'result=BLOCKED\nreason=guest_timeout_%ss\nqemu_exit=124\n' "$PIKES_GUEST_COMPAT_TIMEOUT" > "$_gf/result.txt"
@@ -1597,7 +2090,7 @@ run_pikes() {
     # Normalize measured observations.
     _obs="$OUT/pikes-observation.txt"
     {
-        printf 'schema=compat-observation/1\n'
+        printf 'schema=compat-observation/2\n'
         printf 'role=pikes\n'
         printf 'observation=measured_in_bounded_lab\n'
         if [ -f "$_pf/wayland-info.txt" ]; then
@@ -1666,6 +2159,11 @@ run_all() {
     _guest_reason="$(awk -F= '$1 == "reason" { print $2; exit }' "$OUT/guest/result.txt" 2>/dev/null || true)"
     _real=no
     if [ "$_guest_rc" = "0" ] && [ "$_guest_result" = "RAN" ]; then _real=yes; fi
+    _guest_fb="$(awk -F= '$1 == "fallback_hyprland_env_verified" { print $2; exit }' "$OUT/guest/result.txt" 2>/dev/null || true)"
+    _guest_fb_sock="$(awk -F= '$1 == "fallback_result_wayland_socket" { print $2; exit }' "$OUT/guest/result.txt" 2>/dev/null || true)"
+    _guest_fb_foot="$(awk -F= '$1 == "fallback_result_foot_mapped" { print $2; exit }' "$OUT/guest/result.txt" 2>/dev/null || true)"
+    _guest_fb_ctl="$(awk -F= '$1 == "fallback_result_hyprctl" { print $2; exit }' "$OUT/guest/result.txt" 2>/dev/null || true)"
+    _guest_fb_forb="$(awk -F= '$1 == "fallback_env_forbidden_total" { print $2; exit }' "$OUT/guest/result.txt" 2>/dev/null || true)"
     ROLE_REF=reference ROLE_PKS=pikes
     _cmp_rc=0
     _cmp_status=fixture_harness_only_reference_unavailable
@@ -1689,9 +2187,14 @@ run_all() {
         printf 'reference_guest=%s\n' "${_guest_result:-NOT_RUN}"
         if [ -n "$_guest_reason" ]; then printf 'reference_guest_reason=%s\n' "$_guest_reason"; fi
         printf 'real_hyprland_executed=%s\n' "$_real"
+        printf 'reference_guest_fallback_hyprland_env=%s\n' "${_guest_fb:-NOT_RUN}"
+        printf 'reference_guest_fallback_wayland_socket=%s\n' "${_guest_fb_sock:-unknown}"
+        printf 'reference_guest_fallback_hyprctl=%s\n' "${_guest_fb_ctl:-unknown}"
+        printf 'reference_guest_fallback_foot_mapped=%s\n' "${_guest_fb_foot:-unknown}"
+        printf 'reference_guest_fallback_forbidden_env_total=%s\n' "${_guest_fb_forb:-unknown}"
         printf 'pikes_observation=%s\n' "$([ "$_pk_rc" = "0" ] && echo PASS || echo FAIL)"
         printf 'differential_comparison=%s\n' "$_cmp_status"
-        printf 'comparison_schema=compat-compare/3\n'
+        printf 'comparison_schema=compat-compare/4\n'
         printf 'comparison_summary=%s\n' "${_cmp_summary:-none}"
         printf 'comparison_classification=%s\n' "${_cmp_classification:-none}"
         printf 'comparison_incompleteness=%s\n' "${_cmp_incomplete:-none}"
@@ -1726,17 +2229,18 @@ case "$MODE" in
         [ -f "$REF_FILE" ] || { receipt "mode=gate result=FAIL reason=missing_reference_file"; exit 2; }
         [ -f "$PIKES_FILE" ] || { receipt "mode=gate result=FAIL reason=missing_pikes_file"; exit 2; }
         _g_rc=0
-        run_gate "$REF_FILE" "$PIKES_FILE" "$OUT" "$MANIFEST_PATH" || _g_rc=$?
+        run_gate "$REF_FILE" "$PIKES_FILE" "$OUT" "$MANIFEST_PATH" "$BEHAVIOR_EVIDENCE_FILE" || _g_rc=$?
         _g_status="$(awk -F= '$1 == "status" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
         _g_reason="$(awk -F= '$1 == "reason" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
         _g_req="$(awk -F= '$1 == "required_total" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
         _g_rf="$(awk -F= '$1 == "required_failed" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
         _g_uc="$(awk -F= '$1 == "unclassified_rows" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
+        _g_prov="$(awk -F= '$1 == "behavioral_provenance_evidence" { print $2; exit }' "$OUT/gate.txt" 2>/dev/null || true)"
         if [ "$_g_rc" = "0" ]; then
-            receipt "mode=gate result=PASS required_total=${_g_req:-unknown} required_failed=${_g_rf:-unknown} unclassified=${_g_uc:-unknown}"
+            receipt "mode=gate result=PASS required_total=${_g_req:-unknown} required_failed=${_g_rf:-unknown} unclassified=${_g_uc:-unknown} provenance=${_g_prov:-unknown}"
             exit 0
         fi
-        receipt "mode=gate result=FAIL reason=${_g_reason:-unknown} required_total=${_g_req:-unknown} required_failed=${_g_rf:-unknown} unclassified=${_g_uc:-unknown}"
+        receipt "mode=gate result=FAIL reason=${_g_reason:-unknown} required_total=${_g_req:-unknown} required_failed=${_g_rf:-unknown} unclassified=${_g_uc:-unknown} provenance=${_g_prov:-unknown}"
         exit 1
         ;;
     gate-self-test) run_gate_self_test ;;

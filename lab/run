@@ -2020,12 +2020,13 @@ cmd_compat_court() {
 
 cmd_compat_gate() {
     need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
-    _self=no; _ref=""; _pks=""
+    _self=no; _ref=""; _pks=""; _ev=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --self-test) _self=yes; shift ;;
             --reference) [ $# -ge 2 ] || die "--reference requires a value"; _ref="$2"; shift 2 ;;
             --pikes) [ $# -ge 2 ] || die "--pikes requires a value"; _pks="$2"; shift 2 ;;
+            --behavioral-evidence) [ $# -ge 2 ] || die "--behavioral-evidence requires a value"; _ev="$2"; shift 2 ;;
             *) die "unknown compat-gate option: $1" ;;
         esac
     done
@@ -2041,6 +2042,11 @@ cmd_compat_gate() {
         cp "$_ref" "$_out/reference-input.txt"
         cp "$_pks" "$_out/pikes-input.txt"
         _args="--mode gate --reference /lab/out/reference-input.txt --pikes /lab/out/pikes-input.txt"
+        if [ -n "$_ev" ]; then
+            [ -f "$_ev" ] || die "behavioral evidence file missing: $_ev"
+            cp "$_ev" "$_out/behavioral-evidence.txt"
+            _args="$_args --behavioral-evidence /lab/out/behavioral-evidence.txt"
+        fi
     fi
     _status=0
     # shellcheck disable=SC2086
@@ -2058,7 +2064,7 @@ cmd_compat_gate() {
     fi
     if [ -f "$_out/gate.txt" ]; then
         log "compat-gate: gate summary:"
-        grep -E '^(schema|manifest|validation|required_|missing_required|unclassified|optional_|intentional_|pikes_|summary|status|reason|detail)' "$_out/gate.txt" | head -n 40 || true
+        grep -E '^(schema|manifest|validation|required_|behavioral_|missing_required|unclassified|optional_|intentional_|pikes_|summary|status|reason|detail)' "$_out/gate.txt" | head -n 40 || true
         if grep -q '^failed	' "$_out/gate.txt" 2>/dev/null; then
             log "compat-gate: failed required rows (first 30):"
             grep '^failed	' "$_out/gate.txt" | head -n 30 || true
@@ -2360,15 +2366,17 @@ commands:
               typed observation normalization/comparison and fixture-backed
               harness self-test (labeled harness contract only when no real
               reference executed)
-  compat-gate [--self-test | --reference PATH --pikes PATH]
+  compat-gate [--self-test | --reference PATH --pikes PATH [--behavioral-evidence PATH]]
               fail-closed release compatibility gate: validates observations
-              and compat-compare/3 report, classifies rows with semantic/
-              behavioral predicates from compat-requirements/2
-              (lab/compat-requirements/requirements-v2.tsv) and fails when any
-              gating required row is DIFF/UNKNOWN/missing, any observed row is
-              UNCLASSIFIED, or observations/reports are empty/incomplete;
-              --self-test runs fixture-only harness contract cases (not
-              Hyprland evidence)
+              and compat-compare/4 report, classifies rows with semantic/
+              behavioral predicates from compat-requirements/3
+              (lab/compat-requirements/requirements-v3.tsv), requires explicit
+              per-row behavioral success outcomes plus fresh paired-court
+              provenance (compat-behavioral-evidence/1) and fails when any
+              gating required row is DIFF/UNKNOWN/missing/non-proven, any
+              observed row is UNCLASSIFIED, or observations/reports are
+              empty/incomplete; --self-test runs fixture-only harness contract
+              cases (not Hyprland evidence)
   compat-behavior  executable behavioral court contracts for required
               behavioral capability rows (clipboard, subsurfaces, global
               shortcuts, focus grab, night light, stock shell layer,

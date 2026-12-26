@@ -96,11 +96,51 @@ case "$mode" in
         # Deterministic pre-admission authority fixture: confirms the private
         # supervisor gate (no client-facing listener ever exists) and exits
         # without admitting a session. Real authority listeners are never
-        # opened by this POSIX sh fixture.
-        mark_pre_admission
+        # opened by this POSIX sh fixture. Proof capture happens before the
+        # marker/exit so the supervisor observes a clean pre-admission death.
         if [ -n "$proof_dir" ]; then
             write_proof "$proof_dir/authority-ran.txt"
         fi
+        mark_pre_admission
+        exit "$exit_code"
+        ;;
+    authority-pre-admission-exit-malformed-gate)
+        # Contradictory/unreadable gate marker fixture: fails closed.
+        if [ -z "${PIKES_ADMISSION_GATE_DIR:-}" ] || [ ! -d "$PIKES_ADMISSION_GATE_DIR" ]; then
+            printf 'fixture: admission gate dir missing\n' >&2
+            exit 65
+        fi
+        tmp="$PIKES_ADMISSION_GATE_DIR/.pre_admission.tmp.$$"
+        printf 'malformed-pre-admission\n' > "$tmp"
+        chmod 600 "$tmp" 2>/dev/null || true
+        mv "$tmp" "$PIKES_ADMISSION_GATE_DIR/pre_admission"
+        exit "$exit_code"
+        ;;
+    authority-pre-admission-exit-listener)
+        # Contradictory early-exit fixture: publishes pre_admission but also
+        # leaves a client-facing listener artifact, so fallback must fail closed.
+        mark_pre_admission
+        if [ -z "$runtime_dir" ] || [ ! -d "$runtime_dir" ]; then
+            printf 'fixture: runtime dir missing\n' >&2
+            exit 65
+        fi
+        : > "$runtime_dir/wayland-0"
+        exit "$exit_code"
+        ;;
+    authority-pre-admission-exit-admit-marker)
+        mark_pre_admission
+        tmp="$PIKES_ADMISSION_GATE_DIR/.admit.tmp.$$"
+        printf 'admit\n' > "$tmp"
+        chmod 600 "$tmp" 2>/dev/null || true
+        mv "$tmp" "$PIKES_ADMISSION_GATE_DIR/admit"
+        exit "$exit_code"
+        ;;
+    authority-pre-admission-exit-admitted-marker)
+        mark_pre_admission
+        tmp="$PIKES_ADMISSION_GATE_DIR/.admitted.tmp.$$"
+        printf 'admitted\n' > "$tmp"
+        chmod 600 "$tmp" 2>/dev/null || true
+        mv "$tmp" "$PIKES_ADMISSION_GATE_DIR/admitted"
         exit "$exit_code"
         ;;
     fallback-healthy)

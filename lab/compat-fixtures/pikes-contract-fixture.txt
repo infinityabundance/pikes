@@ -1,4 +1,4 @@
-schema=compat-observation/1
+schema=compat-observation/2
 role=pikes
 reference=fixture-not-pikes-evidence
 protocol.wl_compositor=5

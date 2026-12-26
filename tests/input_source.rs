@@ -57,12 +57,32 @@ impl FakeBroker {
         self.send(&format!("hello caps={caps} name={name}"));
     }
 
+    fn try_send(&mut self, line: &str) -> std::io::Result<()> {
+        self.stream.write_all(line.as_bytes())?;
+        self.stream.write_all(b"\n")?;
+        self.stream.flush()
+    }
+
     fn send(&mut self, line: &str) {
-        self.stream
-            .write_all(line.as_bytes())
-            .and_then(|_| self.stream.write_all(b"\n"))
-            .and_then(|_| self.stream.flush())
+        self.try_send(line)
             .unwrap_or_else(|e| panic!("send {line:?}: {e}"));
+    }
+
+    /// The authority is entitled to reject and close a connection immediately
+    /// (for example an untrusted peer at accept). Accept that specific
+    /// connection-closure outcome on write while callers still independently
+    /// assert the rejection via authority state/counters.
+    fn send_allowing_closure(&mut self, line: &str) {
+        if let Err(e) = self.try_send(line) {
+            assert!(
+                is_connection_closure(&e),
+                "unexpected send error for {line:?}: {e}"
+            );
+        }
+    }
+
+    fn hello_allowing_closure(&mut self, caps: &str, name: &str) {
+        self.send_allowing_closure(&format!("hello caps={caps} name={name}"));
     }
 
     fn raw(&mut self, bytes: &[u8]) {
@@ -70,9 +90,30 @@ impl FakeBroker {
         self.stream.flush().expect("raw flush");
     }
 
+    fn raw_allowing_closure(&mut self, bytes: &[u8]) {
+        let result = self
+            .stream
+            .write_all(bytes)
+            .and_then(|_| self.stream.flush());
+        if let Err(e) = result {
+            assert!(is_connection_closure(&e), "unexpected raw write error: {e}");
+        }
+    }
+
     fn disconnect(self) {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
+}
+
+fn is_connection_closure(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::WriteZero
+    ) || matches!(error.raw_os_error(), Some(32) | Some(104))
 }
 
 fn wait_status<F: FnMut(&BTreeMap<String, String>) -> bool>(
@@ -269,7 +310,7 @@ fn input_source_rejects_malformed_oversized_and_unauthenticated_like_input() {
 
     // Event before handshake is rejected and drops the source.
     let mut early = FakeBroker::connect(&sess);
-    early.send(&format!("key {KEY_A} pressed"));
+    early.send_allowing_closure(&format!("key {KEY_A} pressed"));
     let st = wait_status(&sess, "event before hello", |s| {
         s.get("input_source_rejected").is_some_and(|v| v == "1")
             && s.get("input_source_connected").is_some_and(|v| v == "0")
@@ -288,7 +329,7 @@ fn input_source_rejects_malformed_oversized_and_unauthenticated_like_input() {
     ] {
         let before = status_u64(&sess.status(), "input_source_rejected");
         let mut broker = FakeBroker::connect(&sess);
-        broker.send(bad);
+        broker.send_allowing_closure(bad);
         wait_status(&sess, "bad hello rejected", |s| {
             status_u64(s, "input_source_rejected") > before
         });
@@ -306,7 +347,7 @@ fn input_source_rejects_malformed_oversized_and_unauthenticated_like_input() {
     wait_source_connected(&sess);
     let mut payload = vec![b'k'; 512];
     payload.extend_from_slice(b"\n");
-    oversized.raw(&payload);
+    oversized.raw_allowing_closure(&payload);
     let st = wait_status(&sess, "oversized line rejected", |s| {
         status_u64(s, "input_source_rejected") > before
             && s.get("input_source_connected").is_some_and(|v| v == "0")
@@ -317,7 +358,7 @@ fn input_source_rejects_malformed_oversized_and_unauthenticated_like_input() {
     let mut malformed = FakeBroker::connect(&sess);
     malformed.hello("keyboard,pointer", "malformed");
     wait_source_connected(&sess);
-    malformed.send("pointer-move not-a-number 4");
+    malformed.send_allowing_closure("pointer-move not-a-number 4");
     let st = wait_status(&sess, "malformed event rejected", |s| {
         s.get("input_source_connected").is_some_and(|v| v == "0")
     });
@@ -689,7 +730,7 @@ fn input_source_trust_policy_is_fail_closed_and_checks_peer_executable() {
     assert_eq!(st["input_source_policy"], "none");
     assert_eq!(st["input_source_trusted_sources"], "0");
     let mut rejected_broker = FakeBroker::connect(&sess);
-    rejected_broker.hello("keyboard,pointer", "should-not-attach");
+    rejected_broker.hello_allowing_closure("keyboard,pointer", "should-not-attach");
     let st = wait_status(&sess, "fail-closed input source rejected", |s| {
         s.get("input_source_rejected").is_some_and(|v| v == "1")
     });
@@ -724,7 +765,7 @@ fn input_source_trust_policy_is_fail_closed_and_checks_peer_executable() {
 
     let rejected_before = status_u64(&sess.status(), "input_source_rejected");
     let probe_exe = env!("CARGO_BIN_EXE_pikes");
-    let status = Command::new(probe_exe)
+    let probe = Command::new(probe_exe)
         .arg("input-source-probe")
         .arg("--socket")
         .arg(sess.input_socket_path())
@@ -732,9 +773,21 @@ fn input_source_trust_policy_is_fail_closed_and_checks_peer_executable() {
         .arg("hello caps=keyboard,pointer name=untrusted-probe")
         .arg("--hold-ms")
         .arg("20")
-        .status()
+        .output()
         .expect("spawn untrusted same-uid probe");
-    assert!(status.success(), "probe exit: {status:?}");
+    if !probe.status.success() {
+        let stderr = String::from_utf8_lossy(&probe.stderr);
+        let closure = stderr.contains("write input line:")
+            && (stderr.contains("Broken pipe")
+                || stderr.contains("Connection reset")
+                || stderr.contains("os error 32")
+                || stderr.contains("os error 104"));
+        assert!(
+            closure,
+            "untrusted probe failed unexpectedly: status={:?} stderr={stderr}",
+            probe.status
+        );
+    }
     let st = wait_status(&sess, "untrusted same-uid probe rejected", |s| {
         status_u64(s, "input_source_rejected") > rejected_before
     });
@@ -764,7 +817,7 @@ fn input_source_trust_policy_is_fail_closed_and_checks_peer_executable() {
     let mut sess = SessionProc::launch_with_input_source_allowlist(1000, 3000, &allow);
     sess.wait_epoch_running(1, T);
     let mut broker = FakeBroker::connect(&sess);
-    broker.hello("keyboard,pointer", "wrong-executable");
+    broker.hello_allowing_closure("keyboard,pointer", "wrong-executable");
     let st = wait_status(&sess, "unlisted executable rejected", |s| {
         s.get("input_source_rejected").is_some_and(|v| v == "1")
     });

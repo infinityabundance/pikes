@@ -3723,11 +3723,13 @@ no nested/physical session evidence.
   lifecycle, authentication, seat acquisition and session termination remain
   delegated to existing Linux/session-manager facilities. In this lab the
   supervisor is exercised with the pinned image, bounded timeouts and a POSIX
-  sh fixture command. **Real Hyprland supervisor/fallback execution is NOT
-  RUN**; see the explicit contract-test vs real-Hyprland definition below.
-  (A separate bounded differential compatibility court now runs the real
-  pinned Hyprland 0.57.2 reference only inside the synthetic QEMU TCG guest;
-  see §35/D68. It does not change this supervisor contract.) The supervisor
+  sh fixture command. The supervisor/fallback command in the default contract
+  court is still a POSIX sh fixture; the separate bounded differential
+  compatibility court now additionally runs the real pinned Hyprland 0.57.2
+  **as the fallback compositor role** under the real in-guest supervisor
+  fallback path inside the synthetic QEMU TCG guest (D79; see §35/D68 and the
+  explicit definition below). Real desktop/login/PAM/seat/DRM supervisor
+  fallback outside that synthetic guest remains **NOT RUN**. The supervisor
   preserves the user's existing `XDG_RUNTIME_DIR`/HOME/config/D-Bus/PipeWire
   for applications and keeps Pikes-owned sockets, state, logs and receipts in
   a unique atomically created private per-launch namespace (D74).
@@ -3750,10 +3752,10 @@ no nested/physical session evidence.
   admission boundary; (3) observe process health and prove retirement; and
   (4) terminate safely or permit an eligible fallback. Environment/runtime
   policy is one small helper and duplicated branches/tests were consolidated.
-  Current lines: `src/core/session_supervisor.rs` 1,076 raw (production SLOC
-  556 + 13 inline policy tests), `src/supervisor.rs` 1,469 raw (production SLOC
-  1,184 + 6 fake-`/proc` unit tests), total 2,545 raw / 1,740 production SLOC;
-  `src/session/mod.rs` remains 6,963 raw.
+  Current lines: `src/core/session_supervisor.rs` 1,146 raw (production SLOC
+  585 + 14 inline policy tests), `src/supervisor.rs` 1,738 raw (production SLOC
+  1,400 + 6 fake-`/proc` unit tests), total 2,884 raw / 1,985 production SLOC;
+  `src/session/mod.rs` remains 6,971 raw.
 - **Deterministic startup admission boundary (D64/D74):** the supervisor creates
   a unique private per-launch namespace (D74: atomically created `l-<12hex>`
   0700 directory under `--runtime-root`) and a private gate directory
@@ -3803,8 +3805,9 @@ no nested/physical session evidence.
   Pikes-owned base; supervisor creates a unique atomically created 0700
   per-launch directory `l-<12hex>` under it holding logs, pid files, receipt,
   errors, gate and per-generation runtime subdirs; repeated/concurrent
-  launches and stale entries never collide; old/sibling/unrelated dirs are
-  never deleted or reused and retention belongs to the session manager),
+  launches and stale entries never collide; active/unproven/sibling/unrelated
+  dirs are never reused or deleted and bounded retention (below) prunes only
+  directories with a proven-retirement marker),
   optional `--receipt PATH` (explicit path is caller-owned; default
   `<launch-dir>/supervisor-receipt.txt`), explicit
   `--freshly-authenticated-startup` trusted-context assertion flag (never read
@@ -3870,12 +3873,21 @@ no nested/physical session evidence.
 
   | Outcome | Fallback | Result / reason |
   |---|---|---|
-  | `SpawnFailed` (no process started) | permitted | fresh-auth + configured + attempts remain + trivial retirement → fallback; missing proof → `startup_unproven`; not configured → `fallback_not_configured`; pre-existing admission evidence → `auth_required`/`admission_ambiguous` |
-  | Confirmed pre-admission unreleased exit | permitted | retirement proof required; then fallback; missing fresh proof/fallback as above |
+  | `SpawnFailed` (no process started) | permitted | fresh-auth + configured + attempts remain + trivial retirement proof (no child exists) → fallback; missing proof → `startup_unproven`; not configured → `fallback_not_configured`; pre-existing admission evidence → `auth_required`/`admission_ambiguous` |
+  | Confirmed pre-admission unreleased exit | permitted | **positive proof required** (D79): exact gate `pre_admission` marker present, no `admit`/`admitted` marker, no release token ever sent (`gate_admit_sent=0`, `session_begun=0`), and no client-facing listener artifact (`wayland-0`, `wayland-0-lock`, `input.sock`) in the authority runtime dir; plus proven process-group retirement; missing/contradictory/unreadable proof → `auth_required`/`admission_ambiguous`; missing fresh proof/fallback as above |
   | Admission released (`Releasing`) or `Admitted` (incl. death before any status poll) | never | `auth_required` (`admission_ambiguous` while releasing, `reauthentication_required` once admitted), exit 3 |
   | `Unknown`/uncertain/malformed/unreadable/contradictory admission evidence | never | `auth_required`/`admission_ambiguous`, exit 3; ambiguity is sticky |
   | Running authority crash after session begun | never | `auth_required`/`reauthentication_required`, exit 3 |
   | Renderer/worker crash | n/a | recovered inside the existing authority session by worker-epoch recovery; not a supervisor fallback |
+
+  The pure policy records the positive basis (`startup_fallback_proof` =
+  `none|spawn_failed|pre_admission_unreleased`) and refuses `on_retirement_proven`
+  unless the proof matches the current admission state with `session_begun=0`.
+  An authority that exits after the supervisor already observed `pre_admission`
+  and released the gate (or with contradiction/unreadable evidence) is
+  ambiguous and never falls back: the supervisor reaps/re-checks the child
+  immediately before writing the `admit` token so a dying authority is never
+  released post hoc.
 
   One fallback attempt only (`FALLBACK_MAX_ATTEMPTS = 1`); fallback failure,
   early exit or health timeout fails closed with
@@ -3918,8 +3930,8 @@ no nested/physical session evidence.
   | Pikes sockets/state | unique, atomically created 0700 per-launch directory `l-<12hex>` under the Pikes-owned `--runtime-root` (bounded `/dev/urandom` nonce + atomic create retry; time/pid/counter fallback); per-generation subdirs `<launch>/authority-1`, `<launch>/fallback-1`; passed explicitly via `{runtime-dir}` |
   | Logs, pid files, gate, receipt, errors | inside the same unique per-launch namespace (unique on repeated/concurrent launches; stale entries are inert and never reused) |
   | PipeWire/D-Bus | existing user services (`DBUS_SESSION_BUS_ADDRESS`, `PIPEWIRE_*`, user `XDG_RUNTIME_DIR` preserved) |
-  | Wayland socket | current compositor session: the generation's private `<runtime-dir>/wayland-0`, exposed to clients as an **absolute** `WAYLAND_DISPLAY` while `XDG_RUNTIME_DIR` remains the user's |
-  | Recovery journal/logs | bounded Pikes-owned storage in the per-launch directory; prior/sibling/unrelated directories are never deleted or reused; retention is the session manager's responsibility |
+  | Wayland socket | **role-specific**: Pikes authority/session-children get the generation's private `<runtime-dir>/wayland-0` as an **absolute** `WAYLAND_DISPLAY`; the fallback compositor role is a native session and receives **no** `WAYLAND_DISPLAY`, `WAYLAND_SOCKET` or `HYPRLAND_*` (no nonexistent parent compositor) while `XDG_RUNTIME_DIR` remains the user's and `{runtime-dir}` is its own fresh private dir |
+  | Recovery journal/logs | bounded Pikes-owned storage in the per-launch directory; launch directories get bounded retention: keep at most the 8 newest proven-retired `l-<12hex>` dirs (exact `supervisor-retired.txt` marker `retirement=proven`, owned by current euid, mode 0700, regular non-symlink); never prune the current launch, active/unproven/pending-retirement dirs, wrong-owner/mode dirs, symlinks, non-`l-<12hex>` or unrelated entries; bounded scan (512)/deletion (32/run, 2,048 entries)/depth, symlink-safe (never follows symlinks), fail-closed on any read/stat/remove error, tolerant of vanished raced candidates and concurrent/repeated launches |
 
   Both the managed authority and the production fallback inherit the real
   desktop session environment: `HOME`, `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/
@@ -3935,9 +3947,13 @@ no nested/physical session evidence.
   `WAYLAND_SOCKET`, `WAYLAND_*`, `HYPRLAND_*`, `PIKES_*`, `DISPLAY`,
   `XAUTHORITY`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`, `SWAYSOCK`,
   `I3SOCK`, `DESKTOP_STARTUP_ID`, `XDG_ACTIVATION_TOKEN` (`XDG_RUNTIME_DIR` is
-  NOT stripped). Both authority and fallback are given an absolute
-  `WAYLAND_DISPLAY=<their private runtime dir>/wayland-0`; stale sockets from
-  the old runtime dir are absent, there is no deterministic
+  NOT stripped). **Role-specific `WAYLAND_DISPLAY` (D79):** only the authority /
+  session-children role receives an absolute
+  `WAYLAND_DISPLAY=<authority runtime dir>/wayland-0`; the fallback compositor
+  role receives no `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`/`HYPRLAND_*` and starts
+  as a native session with the user's `XDG_RUNTIME_DIR` preserved and its own
+  fresh private `{runtime-dir}`. Stale sockets from the old runtime dir are
+  absent, there is no deterministic
   `$XDG_RUNTIME_DIR/pikes/<authority-1|fallback-1>` subdir, and the admission
   gate lives at `<launch>/authority-1/gate`. No authority runtime/socket/fd/
   state is passed to the fallback. The receipt records
@@ -3958,7 +3974,9 @@ no nested/physical session evidence.
   `admission` (`unknown|pre_admission|releasing|admitted|ambiguous|spawn_failed`),
   `health`,
   `session_begun`, `freshly_authenticated_startup`, `fallback_configured`,
-  `fallback_attempts`, `fallback_used`, `fallback_healthy`, `last_lock_state`,
+  `fallback_attempts`, `fallback_used`, `fallback_healthy`,
+  `startup_fallback_proof` (`none|spawn_failed|pre_admission_unreleased`),
+  `last_lock_state`,
   `last_auth_reason`, `reauthentication_required`, `probe_interval_ms`,
   `retirement_check`, `retirement_survivors`, `retirement_proc_unknown`,
   `cleanup_retirement`, `cleanup_survivors`, `cleanup_proc_unknown`,
@@ -3970,7 +3988,7 @@ no nested/physical session evidence.
   namespace. The receipt is outside the authority hot path.
 - **Executable contract court (`./lab/run session-fallback-court`, artifacts
   `lab/artifacts/session-fallback-court-*`):** `tests/session_fallback_court.rs`
-  (features `lock-fixture,lab-hooks`, `#[ignore]` default) runs 11 deterministic
+  (features `lock-fixture,lab-hooks`, `#[ignore]` default) runs 13 deterministic
   labeled contract scenarios with a POSIX sh fixture:
   1. healthy authority → gate pre-admission/release/admitted evidence,
      monitor, healthy/unlocked status, no fallback, clean `ctl quit` shutdown
@@ -3979,9 +3997,11 @@ no nested/physical session evidence.
      preservation/cleanup proof (HOME/config/theme retained; user
      `XDG_RUNTIME_DIR` preserved unchanged; private 0700 per-launch dir under
      `--runtime-root` with 0700 `authority-1`/`fallback-1` subdirs and unique
-     logs; `WAYLAND_DISPLAY` absolute into the child's private namespace;
-     stale `HYPRLAND_*`/`PIKES_*`/`DISPLAY`/old `WAYLAND_DISPLAY` stripped; no
-     stale socket; no `$XDG_RUNTIME_DIR/pikes`), refusal without the explicit
+     logs; **role-specific env:** authority role has absolute
+     `WAYLAND_DISPLAY=<authority-dir>/wayland-0`, fallback role has NO
+     `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`/`HYPRLAND_*`/`PIKES_*`/`DISPLAY`/
+     `XAUTHORITY` and no fallback `wayland-0`; user `XDG_RUNTIME_DIR` preserved;
+     no stale socket; no `$XDG_RUNTIME_DIR/pikes`), refusal without the explicit
      startup proof (env spoof ignored), and refusal of an
      unconfirmed/ambiguous death (`admission_ambiguous`, no fallback);
   3. authority locks and dies between supervisor polls (5 s probe interval) →
@@ -4013,56 +4033,89 @@ no nested/physical session evidence.
   11. repeated/concurrent production launches with the same `--runtime-root`
       and user `XDG_RUNTIME_DIR` create distinct private 0700 per-launch
       namespaces/logs/receipts, preserve the user runtime dir and its existing
-      services unchanged, and ignore stale sibling entries.
+      services unchanged, and ignore stale sibling entries;
+  12. early-exit positive proof matrix: contradictory pre-admission evidence
+      (client listener artifact, external `admit` marker, external `admitted`
+      marker, malformed/unreadable gate marker) with fresh-auth proof →
+      `auth_required`/`admission_ambiguous`, `startup_fallback_proof=none`, no
+      fallback; missing pre-admission evidence and spawn-failed cases remain in
+      the default/other court scenarios;
+  13. bounded retired-launch retention: 12 synthetic old proven-retired dirs +
+      active (no marker), unproven (wrong marker), wrong-mode, unrelated and
+      symlink candidates plus a real launch → only the 7 newest retired dirs
+      remain plus the current retired launch (8 total), active/unproven/wrong-
+      mode/unrelated/symlink target preserved and symlink not followed;
+      concurrent/repeated launches stay ≤8 retired and preserve unproven/active.
   Lab-only authority hooks `--test-session-exit-after-status` and
   `--test-session-stall-status-after` are non-default `lab-hooks`, compiled
   out of production and verified absent by footprint/boundary checks. The
   pre-admission fixture mode `authority-pre-admission-exit` writes only the
   deterministic gate confirmation and exits; it never opens sockets.
-  Default-suite tests: 13 pure policy unit tests (incl. the five-case startup
-  taxonomy: spawn-failed permitted, confirmed pre-admission permitted after
-  retirement proof, releasing/admitted fail closed, unknown/ambiguous fail
-  closed, running crash requires reauth) + 6 fail-closed `/proc` unit tests
-  (fake proc roots) + 13 `tests/session_supervisor.rs` process regressions
-  (unconfirmed death ambiguous, spawn-failed fallback/refusal, confirmed
-  pre-admission no-proof refusal, fresh-auth pre-admission fallback + env
-  preservation, production env preservation/stripping + unique per-launch
-  namespace, repeated/concurrent production launch uniqueness, isolated-test-
-  env fixture mode, production authority absolute `WAYLAND_DISPLAY` resolution
-  with preserved user `XDG_RUNTIME_DIR`, authority death after session start/
+  Default-suite tests: 14 pure policy unit tests (incl. the positive-basis
+  proof test and five-case startup taxonomy: spawn-failed permitted, confirmed
+  pre-admission permitted after retirement proof, releasing/admitted fail
+  closed, unknown/ambiguous fail closed, running crash requires reauth) + 6
+  fail-closed `/proc` unit tests (fake proc roots) + 15
+  `tests/session_supervisor.rs` process regressions (unconfirmed death
+  ambiguous, spawn-failed fallback/refusal, confirmed pre-admission no-proof
+  refusal, fresh-auth pre-admission fallback + role-specific env preservation,
+  production env preservation/stripping + unique per-launch namespace,
+  repeated/concurrent production launch uniqueness, isolated-test-env fixture
+  mode, production authority absolute `WAYLAND_DISPLAY` resolution with
+  preserved user `XDG_RUNTIME_DIR`, authority death after session start/
   admission needs reauth, client connection after admission before status poll
   needs reauth, surviving child retirement fail-closed + cleanup, fallback
-  failure bounded no rollback, argv0 alias, and pre-admission authority refuses
-  Wayland/trusted-locker/input listeners until admitted) plus one static
-  boundary guard.
-- **Exact definition: contract test vs real Hyprland:** the court is a
+  failure bounded no rollback, argv0 alias, pre-admission authority refuses
+  Wayland/trusted-locker/input listeners until admitted, early-exit positive
+  proof contradiction matrix, and bounded retired-launch retention with
+  active/unproven/unrelated preservation) plus one static boundary guard.
+- **Exact definition: contract test vs real Hyprland:** the default court is a
   **labeled contract test** using `lab/session-supervisor-fixture.sh` (POSIX sh,
   no Python, sockets, devices or host effect). It proves supervisor policy,
-  production fallback environment preservation/cleanup, non-destructive health,
-  reauthentication-required and retirement-proof semantics only. It does
-  **not** execute Hyprland, a real desktop session, DRM/KMS/seatd/logind/VT,
+  role-specific production fallback environment preservation/cleanup,
+  non-destructive health, reauthentication-required, positive early-exit
+  proof, bounded retention and retirement-proof semantics only. It does
+  **not** execute a real desktop session, DRM/KMS/seatd/logind/VT,
   PAM/login authentication, a Hyprland IPC compatibility layer, or any host
-  login change. **Real Hyprland investigation (honest outcome):** at the pinned
-  Arch snapshot `extra/hyprland 0.57.2-5` is queryable in the local pacman
-  sync database (read-only `pacman -Si`) but is **not installed** and **NOT
-  RUN**; the image lacks it and its dependency closure, and the unprivileged
-  `--cap-drop=ALL` bounded container has no `/dev/dri`, `/dev/input`,
-  `/run/seatd.sock`, logind/VT/DRM master or host seat. The real Hyprland
-  fallback execution gate remains **OPEN**; no Hyprland execution or
-  compatibility is claimed.
+  login change. **Real Hyprland fallback-role verification (guest only, D79):**
+  the primary unprivileged container still lacks `hyprland` and devices; the
+  separate pinned compat layer only exists in the bounded QEMU TCG guest
+  (§35). `run_guest` now builds/stages the current Pikes binary, the POSIX sh
+  `authority-pre-admission-exit` fixture and a guest fallback-role wrapper,
+  invokes the **real** `pikes session-supervisor --freshly-authenticated-startup`
+  inside the guest with stale parent-compositor variables set
+  (`WAYLAND_DISPLAY=wayland-nonexistent-parent`, `WAYLAND_SOCKET`, `DISPLAY`,
+  `XAUTHORITY`, `HYPRLAND_INSTANCE_SIGNATURE`, `PIKES_STALE_TOKEN`), and lets
+  the real fallback path launch **real pinned Hyprland 0.57.2** via that
+  wrapper. The wrapper captures the inherited fallback env, asserts no
+  `WAYLAND_`/`HYPRLAND_`/`PIKES_`/`DISPLAY`/`XAUTHORITY` var, then adds only
+  guest-determinism `HYPRLAND_NO_*` vars plus the guest synthetic DRM/Mesa
+  entries before launching Hyprland. Observed fresh:
+  `fallback_supervisor_exit=0`, `outcome=fallback_exited_clean`,
+  `admission=pre_admission`, `session_begun=0`, `fallback_used=1`,
+  `startup_fallback_proof=pre_admission_unreleased`, `env_policy=production`,
+  `retirement_check=proven`, `cleanup_retirement=proven`; fallback env
+  `WAYLAND_DISPLAY/WAYLAND_SOCKET/HYPRLAND_*/PIKES_*/DISPLAY/XAUTHORITY` count
+  `0`, `XDG_RUNTIME_DIR=/tmp/run`, `HOME=/tmp/home`; Hyprland ready,
+  Wayland socket `wayland-1`, `hyprctl` ok, real `foot` mapped, `grim` PNG
+  320×240 captured. This is synthetic guest DRM (`virtio-gpu`/VKMS) +
+  `llvmpipe`, QEMU TCG, not physical GPU/scanout, a real login session,
+  PAM/seatd/logind/VT or host desktop; the wrapper is a guest harness and not
+  part of production code. No supervisor/Hyprland execution occurred on the
+  host or in the unprivileged primary container.
 - **Reverse if:** real login/PAM/session-manager integration is introduced
   (must preserve the reauthentication latch and document the trusted startup
-  proof boundary); real Hyprland execution is attempted in a separately
-  authorized seat/DRM environment (label separately, never inferred from this
+  proof boundary); real Hyprland fallback execution is claimed outside the
+  labeled synthetic QEMU TCG guest wrapper result (never inferred from the
   fixture court); the supervisor gains state carryover or authority IPC (must
   re-prove fresh-session isolation and that recovery stays outside the frame/
   input path); the admission gate markers/order or fallback eligibility/
   ambiguity rules change (must keep pre-admission client listeners absent and
-  re-run default tests plus all 11 court scenarios); `/proc` retirement scan
+  re-run default tests plus all 13 court scenarios); `/proc` retirement scan
   semantics change (must keep unknown/unreadable fail-closed with fake-root
   unit coverage); the per-launch runtime namespace, preserved user
-  `XDG_RUNTIME_DIR` or absolute `WAYLAND_DISPLAY` policy changes; or
-  health/retirement thresholds change.
+  `XDG_RUNTIME_DIR`, role-specific `WAYLAND_DISPLAY` or bound-retention policy
+  changes; or health/retirement thresholds change.
 
 ## 31. Integrated 100,000-recovery extended suite contract (`--suite integrated`, D57)
 
@@ -4780,9 +4833,11 @@ no nested/physical session evidence.
   into Hyprland, does not emulate Hyprland IPC, and does not claim equivalence.
   Compatibility means required **behavior** and client-required interoperability
   versions, not byte-identical implementation mechanisms: the active manifest is
-  `compat-requirements/2` with closed predicates `exact`, `version_ge:<min>` and
-  `behavioral`, and the comparator/gate emit `compat-compare/3` (§35.1). The
-  pinned sparse-fixture Omarchy source audit is `docs/compatibility-audit.md`.
+  `compat-requirements/3` with closed predicates `exact`, `version_ge:<min>` and
+  `behavioral:<success_outcome>[,<success_outcome>...]`, and the comparator/
+  gate emit `compat-compare/4` with fresh paired-court provenance enforcement
+  (`compat-behavioral-evidence/1`, D80, §35.1). The pinned sparse-fixture
+  Omarchy source audit is `docs/compatibility-audit.md`.
 - **Pinned reference image/artifacts:** optional layer
   `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2`
   (`sha256:a7c5b81120956684eebed5148195482ef3af6e75f6dc095ded0acb1130a86341`),
@@ -4799,9 +4854,10 @@ no nested/physical session evidence.
   hyprctl `sha256:8c3910b23834c2092294657b2250262b36333a1b2ea85e2e427167f9a82240c9`).
   Primary `PIKES_IMAGE_TAG`/`lab/image.lock` and guest artifacts/`lab/guest.lock`
   are unchanged; cached guest artifacts are hash-verified before boot.
-- **Observation schema (`compat-observation/1`):** one ASCII `key=value` per
+- **Observation schema (`compat-observation/2`):** one ASCII `key=value` per
   line. Metadata keys `schema`, `role` (`reference`|`pikes`),
-  `observation`, `reference` are not compared. Normalized rows:
+  `observation`, `reference` and optional `behavioral_court_run=<run-id>` are
+  not compared. Normalized rows:
   `protocol.<wayland_global>=<version>`, `workspace.count`, `workspace.active`,
   `client.count`, `client.foot.mapped`, `layer.waybar.mapped`,
   `behavior.clipboard.transfer`, `behavior.subsurface.composition`,
@@ -4811,20 +4867,23 @@ no nested/physical session evidence.
   `recovery.worker_restart`. Behavioral rows and config/IPC semantic rows use
   `verified:<outcome>[:<mechanism>]`, `unknown` or explicit unverified/presence
   tokens; raw evidence stays in separate artifact files.
-- **Comparator (`compat-compare/3`, D77):** deterministic sorted TSV rows +
-  per-category summaries + incompleteness lines, classified from the tracked
-  semantic manifest (`lab/compat-requirements/requirements-v2.tsv`,
-  `compat-requirements/2`). A key whose value is the literal token `unknown`
-  on either side is `UNKNOWN`; a key present on only one side is a compatibility
-  gap (`DIFF`, missing shown as `missing`); a `pikes_advantage` row whose
-  reference value is `not_applicable_no_worker_architecture` and Pikes value is
-  `supported*` is `ARCHITECTURAL_DIFFERENCE`, not equivalence. Otherwise the
-  row's closed predicate decides: `exact` (identity equality),
-  `version_ge:<min>` (both sides numeric and >= floor; reference version need
-  not be reproduced), or `behavioral` (both values
-  `verified:<outcome>[:<mechanism>]` with a positive outcome; mechanism is
-  ignored for equivalence, so different implementations can match, while
-  presence-only/object-graph-only/unverified tokens never match and missing
+- **Comparator (`compat-compare/4`, D77/D80):** deterministic sorted TSV rows +
+  per-category summaries + provenance metadata
+  (`behavioral_court_run_reference=`, `behavioral_court_run_pikes=`) +
+  incompleteness lines, classified from the tracked semantic manifest
+  (`lab/compat-requirements/requirements-v3.tsv`, `compat-requirements/3`). A
+  key whose value is the literal token `unknown` on either side is `UNKNOWN`; a
+  key present on only one side is a compatibility gap (`DIFF`, missing shown as
+  `missing`); a `pikes_advantage` row whose reference value is
+  `not_applicable_no_worker_architecture` and Pikes value is `supported*` is
+  `ARCHITECTURAL_DIFFERENCE`, not equivalence. Otherwise the row's closed
+  predicate decides: `exact` (identity equality), `version_ge:<min>` (both
+  sides numeric and >= floor; reference version need not be reproduced), or
+  `behavioral:<allowed>` (both values are `verified:<outcome>` with an outcome
+  explicitly in the row's allowed **success vocabulary** and equal outcomes;
+  mechanism is ignored so different implementations can match; any failure,
+  timeout, error, blocked, partial, unknown or presence-only/object-graph
+  outcome — including two sides matching on a failure — never matches; missing
   evidence fails). Every observed row absent from the manifest is reported
   `UNCLASSIFIED`; missing required manifest rows/sides are reported in
   `incompleteness`; duplicate keys, malformed/truncated/empty observations,
@@ -4833,8 +4892,9 @@ no nested/physical session evidence.
   `incomplete=yes`). `compare` and `all` remain diagnostic: they do not fail on
   required-row DIFF/UNKNOWN/missing, they report them with classification.
   Fixture self-test asserts semantic `version_ge` match, behavioral
-  mechanism-different match, presence-only behavioral `DIFF`, missing-key
-  `DIFF`, unknown semantics, `compat-compare/3` category/incompleteness lines,
+  mechanism-different success match, matching timeout/error/fail non-success
+  `DIFF`, presence-only behavioral `DIFF`, missing-key `DIFF`, unknown
+  semantics, `compat-compare/4` category/provenance/incompleteness lines,
   unknown-predicate rejection and rejection of schema/role/malformed/duplicate/
   empty inputs; it proves only the harness contract and is labeled **NOT
   execution evidence**.
@@ -4847,7 +4907,7 @@ no nested/physical session evidence.
   self-test passes, the guest real-Hyprland run reports `RAN`, the Pikes
   observation passes and the differential comparison succeeds; a blocked
   guest returns BLOCKED (launcher exit 3) with `real_hyprland_executed=no`.
-  `all` is diagnostic: its summary records `comparison_schema=compat-compare/3`,
+  `all` is diagnostic: its summary records `comparison_schema=compat-compare/4`,
   `comparison_classification`, `comparison_incompleteness` and
   `release_gate=separate_command_compat-gate_not_run_by_diagnostic_all`; it
   does not fail on required-row DIFF/UNKNOWN/missing. `./lab/run compat-gate`
@@ -4895,7 +4955,7 @@ no nested/physical session evidence.
     claim is made for the reference in this slice.
 - **Files:** `lab/compat_court.sh`, `lab/compat_behavior_court.sh`,
   `lab/compat-fixtures/{reference,pikes}-contract-fixture.txt`,
-  `lab/compat-requirements/requirements-v2.tsv` (v1 retained as history),
+  `lab/compat-requirements/requirements-v3.tsv` (v1/v2 retained as history),
   `lab/hyprland_image.sh`, `lab/hyprland.lock`, `lab/hyprland-packages.lock`,
   `lab/run` (`compat-image`, `compat-court`, `compat-gate`, `compat-behavior`),
   `lab/manifest.env` compat pins (timeouts, guest compat memory 1024M). No
@@ -4925,12 +4985,11 @@ no nested/physical session evidence.
   verified before boot; or the compat image/layer replaces or mutates the
   primary pinned image/guest locks without a new decision.
 
-### 35.1 Semantic acceptance manifest, report v3 and fail-closed release gate (D72/D77)
+### 35.1 Semantic acceptance manifest, report v4, fresh paired-court provenance and fail-closed release gate (D72/D77/D80)
 
-- **Semantic manifest (`compat-requirements/2`):** active tracked TSV at
-  `lab/compat-requirements/requirements-v2.tsv` (the v1 exact-equality file is
-  retained as history only), header line `schema=compat-requirements/2`, one
-  explicit line per row:
+- **Semantic manifest (`compat-requirements/3`):** active tracked TSV at
+  `lab/compat-requirements/requirements-v3.tsv` (v1/v2 retained as history
+  only), header line `schema=compat-requirements/3`, one explicit line per row:
   `row_id<TAB>category<TAB>required_for_gate<TAB>predicate<TAB>rationale`
   (comments `#` allowed, no header row; rationale non-empty). Closed categories
   are exactly `required_omarchy`, `required_app_interop`, `optional`,
@@ -4938,29 +4997,41 @@ no nested/physical session evidence.
   only for the two required categories. Predicates are the closed set:
   `exact` (identity required), `version_ge:<min>` (numeric version floor for
   client interoperability; the reference version is not reproduced), and
-  `behavioral` (observation value `verified:<outcome>[:<mechanism>]`; mechanism
-  is ignored for equivalence, both sides must be verified positive with equal
-  outcome; `presence_only:`/`present:`/`unverified:`/`object_graph_only:`/
-  `global_only:` or unverified mechanism strings never match; literal `unknown`
-  is UNKNOWN; missing evidence fails). Unknown/unsupported predicates in the
-  manifest fail validation/gate. Every observed row must be listed explicitly;
-  absent rows are `UNCLASSIFIED` and fail the gate; manifest sha256 is recorded
-  in `compat-compare/3`. Rows and rationales are grounded in the pinned
-  Omarchy Quattro `v4.6.3` target profile and the read-only source audit
+  `behavioral:<success_outcome>[,<success_outcome>...]` (each behavioral row
+  names its explicit allowed **success vocabulary**; observation value is
+  `verified:<outcome>[:<mechanism>]`; mechanism is ignored for equivalence, but
+  BOTH sides must have outcomes explicitly in that row's success vocabulary AND
+  equal outcomes; any failure/timeout/error/blocked/partial/unknown outcome —
+  including two sides matching on a failure — never matches; presence-only/
+  object-graph/unverified tokens never match; literal `unknown` is UNKNOWN;
+  missing evidence fails). Unknown/unsupported predicates in the manifest fail
+  validation/gate. Every observed row must be listed explicitly; absent rows
+  are `UNCLASSIFIED` and fail the gate; manifest sha256 is recorded in
+  `compat-compare/4`. Rows and rationales are grounded in the pinned Omarchy
+  Quattro `v4.6.3` target profile and the read-only source audit
   `docs/compatibility-audit.md`; requirement minima are provisional pending
-  live client/shell probes. The v2 manifest currently has 88 rows (21
+  live client/shell probes. The v3 manifest currently has 88 rows (21
   `required_omarchy`, 32 `required_app_interop`, 28 `optional`, 6
   `intentional_exclusion`, 1 `pikes_advantage`; 53 required_for_gate = 39
-  `version_ge`, 9 `behavioral`, 5 `exact`). The three Hyprland-specific
+  `version_ge`, 9 `behavioral:<allowed>`, 5 `exact`). The nine behavioral rows
+  use explicit vocabularies: `behavior.clipboard.transfer:transfer_works`,
+  `behavior.focus_grab.interaction:focus_preserved`,
+  `behavior.global_shortcuts.workflow:shortcut_executes`,
+  `behavior.layer_shell.stock_shell:displayed`,
+  `behavior.night_light.color_adjust:color_applied`,
+  `behavior.subsurface.composition:commit_sync_works`,
+  `config.accepted:accepted`, `ipc.surface:available`,
+  `ipc.hyprctl:query_works`. The three Hyprland-specific
   protocols genuinely used by pinned stock Omarchy are `required_omarchy`
   (`hyprland_global_shortcuts_manager_v1`, `hyprland_focus_grab_manager_v1`,
   and provisionally `hyprland_ctm_control_manager_v1` pending live
   `hyprsunset`/shell confirmation); other Hyprland-private protocols remain
   non-gating exclusions with explicit live-audit notes. `recovery.worker_restart`
   remains `pikes_advantage`/ARCHITECTURAL_DIFFERENCE, not equivalence.
-- **Report v3 (`compat-compare/3`):** metadata (`reference_role`, `pikes_role`,
-  `classification_manifest`, `classification_schema=compat-requirements/2`,
-  `manifest_sha256`), one
+- **Report v4 (`compat-compare/4`):** metadata (`reference_role`, `pikes_role`,
+  `classification_manifest`, `classification_schema=compat-requirements/3`,
+  `manifest_sha256`, `behavioral_court_run_reference=`, `behavioral_court_run_pikes=`),
+  one
   `row<TAB>key<TAB>category<TAB>required_for_gate<TAB>predicate<TAB>
   reference_value<TAB>pikes_value<TAB>status` line per union row (sorted by
   key; unclassified rows use predicate `unclassified`), one
@@ -4978,17 +5049,18 @@ no nested/physical session evidence.
   are reported and/or rejected fail-closed; diagnostic `compare`/`all` do not
   fail on required-row DIFF/UNKNOWN/missing.
 - **Release compatibility gate (`./lab/run compat-gate`):**
-  `compat-gate [--self-test | --reference PATH --pikes PATH]` runs offline in
-  the bounded primary-image container via `lab/compat_court.sh --mode gate`
-  (input copies and `gate.txt`/`compare.txt` saved under
+  `compat-gate [--self-test | --reference PATH --pikes PATH
+  [--behavioral-evidence PATH]]` runs offline in the bounded primary-image
+  container via `lab/compat_court.sh --mode gate` (input copies, optional
+  `behavioral-evidence.txt`, and `gate.txt`/`compare.txt` saved under
   `lab/artifacts/compat-gate-*`). Semantics are fail-closed:
-  1. Validate observations thoroughly: exact `schema=compat-observation/1`,
+  1. Validate observations thoroughly: exact `schema=compat-observation/2`,
      role, non-empty metadata (`observation`/`reference`), at least one row,
      bounded ASCII key/value tokens, no blank/duplicate/malformed/truncated
      lines or duplicate keys; reject empty observations, role/schema mismatch,
      missing sections/keys and unsupported versions.
-  2. Validate the manifest and the generated `compat-compare/3` report:
-     schema/roles/classification schema/manifest sha, closed predicate
+  2. Validate the manifest and the generated `compat-compare/4` report:
+     schema/roles/provenance metadata/classification schema/manifest sha, closed predicate
      validation, allowed categories/statuses, manifest-to-row predicate/
      category/gate-flag consistency, no duplicate rows/category/summary lines,
      consistent raw summary counts, per-category counts and incompleteness
@@ -4999,101 +5071,142 @@ no nested/physical session evidence.
      `required_for_gate=yes` row (`required_omarchy` or
      `required_app_interop`) is `DIFF`, `UNKNOWN`, `missing`, `UNCLASSIFIED`,
      absent, or otherwise non-`MATCH`; behavioral rows additionally require
-     verified positive evidence on both sides (presence-only/global/object-graph
-     evidence or unverified mechanism strings fail as
-     `required_behavior_not_proven`); version rows below floor fail as
+     explicit per-row allowed success outcomes on both sides (presence-only/
+     global/object-graph evidence, unverified mechanism strings or any
+     failure/timeout/error outcome fail as `required_behavior_not_proven`/
+     `required_behavior_diff`) AND **fresh paired-court provenance** (D80): a
+     `compat-behavioral-evidence/1` artifact with matching schema, tracked
+     `lab/compat_behavior_court.sh` sha256, manifest sha256, `court_run_id`
+     matching both observations' `behavioral_court_run` metadata, bounded fresh
+     `court_completed_at` within `PIKES_COMPAT_BEHAVIOR_MAX_AGE_S` (900 s), and a
+     PASS row whose outcome and both values exactly match the observations. A
+     static structural comparison report alone, missing evidence, stale
+     timestamps, script/manifest/run-id mismatch or forged/mismatched row fails
+     `required_behavior_provenance_missing`,
+     `required_behavior_provenance_stale` or
+     `required_behavior_provenance_mismatch`; provenance failure counts as
+     behavioral not proven; version rows below floor fail as
      `required_version_below_requirement`; `unknown` is never pass.
   4. `optional`, `intentional_exclusion` and `pikes_advantage` non-matches are
      reported (`non_gating`) but never gate compatibility.
-  `gate.txt` (`compat-gate/1`) records validation, manifest/compare schema and
+  `gate.txt` (`compat-gate/2`) records validation, manifest/compare schema and
   manifest sha256, `required_total`/`required_match`/`required_failed`/
   `required_missing_value`/`required_exact`/`required_version_ge`/
   `required_behavioral`/`behavioral_proven`/`behavioral_not_proven`/
+  `behavioral_provenance_failed`/`behavioral_provenance_evidence`
+  (`valid|missing|invalid|forged|stale`)/`behavioral_evidence_run_id`/
   `missing_required_rows`/`unclassified_rows`, per-category non-match counts,
   raw summary, per-category counts, each `failed` required row with predicate,
   status, values and reason (`missing_required_value`, `required_diff`,
   `required_unknown`, `required_version_below_requirement`,
-  `required_behavior_not_proven`, `required_behavior_diff`), missing/
+  `required_behavior_not_proven`, `required_behavior_diff`,
+  `required_behavior_provenance_missing`, `required_behavior_provenance_stale`,
+  `required_behavior_provenance_mismatch`), missing/
   unclassified rows, `status` and `reason`. A missing manifest or zero
   `required_for_gate` rows also fails (no vacuous pass).
-- **Gate self-test (`./lab/run compat-gate --self-test`, D72/D77):** fixture-only
+- **Gate self-test (`./lab/run compat-gate --self-test`, D72/D77/D80):** fixture-only
   matrix built from the tracked manifest, explicitly labeled
   `scope=harness-contract-only real_hyprland_execution=no` (**not** Hyprland
   or Pikes execution evidence): pass fixture (all predicates satisfied,
-  version floor at/above min, behavioral mechanism-different verified match) ->
-  PASS; `req_version_match` (reference higher, Pikes at floor) -> PASS vs
-  `req_version_incompatible` (Pikes below floor) -> FAIL; `req_behavior_match`
-  and `req_config_equiv` (mechanism-different `verified:accepted:*`) -> PASS vs
-  `req_behavior_presence_only`, `req_behavior_diff`, `req_config_diff` -> FAIL
-  with expected reasons (`required_behavior_not_proven`/
-  `required_behavior_diff`); required DIFF/UNKNOWN/missing one/both sides ->
-  FAIL; empty/malformed/schema-mismatch/duplicate-key/missing-role/truncated
+  version floor at/above min, behavioral mechanism-different allowed success
+  match, fresh matching paired-court evidence) -> PASS; `req_version_match`
+  (reference higher, Pikes at floor) -> PASS vs `req_version_incompatible`
+  (Pikes below floor) -> FAIL; `req_behavior_match` and `req_config_equiv`
+  (mechanism-different allowed success) -> PASS vs
+  `req_behavior_presence_only`, `req_behavior_diff`, `req_config_diff`,
+  `req_behavior_both_timeout`, `req_behavior_both_error`,
+  `req_behavior_both_fail` -> FAIL (matching non-success outcomes never pass);
+  required DIFF/UNKNOWN/missing one/both sides -> FAIL;
+  empty/malformed/schema-mismatch/duplicate-key/missing-role/truncated
   observations -> FAIL; optional/intentional_exclusion/pikes_advantage
   non-matches -> PASS; unclassified observed row -> FAIL; unknown predicate in
   manifest -> FAIL (`manifest_invalid_predicate`); inconsistent/truncated
-  compare reports rejected by `gate_evaluate`. Results are written to
+  compare reports rejected by `gate_evaluate`; provenance matrix:
+  `provenance_missing` (no evidence), `provenance_stale` (old timestamps),
+  `provenance_forged_script`, `provenance_forged_row`,
+  `provenance_runid_mismatch`, `provenance_static_observation` (no run-id
+  metadata) and `provenance_static_report` (structural pass report alone) all
+  FAIL; fresh matching paired-court evidence PASS. Results are written to
   `gate-self-test/results.txt` with per-case expect/result/status/reason.
-- **Fresh D77/D78 evidence:** `doctor-1798321248` PASS; `sh -n` inside lab PASS
-  for `compat_court.sh`, `compat_behavior_court.sh`, `lab/run`;
-  `compat-court --mode self-test` PASS (`compat-court-1798321568`,
+- **Fresh D80 evidence:** `doctor-1798324467` PASS; `sh -n` inside lab PASS;
+  `compat-court --mode self-test` PASS (`compat-court-1798324426`,
   harness-contract only); `compat-gate --self-test` PASS
-  (`compat-gate-1798321567`, 23 cases incl. semantic version, behavioral
-  presence-only/diff/mechanism-equivalent, config equivalence/diff, unknown
-  predicate; harness-contract only); `compat-court --mode all` PASS
-  (`compat-court-1798321586`, 23 s, container peak 959,889,408 B, `oom_kill=0`):
-  self-test PASS, container BLOCKED (exit 134), guest real Hyprland RAN
-  (73 globals, foot mapped, grim 5616 B PNG 320×240), Pikes observation PASS,
+  (`compat-gate-1798324426`, 33 cases incl. explicit success vocabularies,
+  matching timeout/error/fail FAIL, mechanism-different success PASS,
+  provenance missing/stale/forged/static FAIL and fresh evidence PASS;
+  harness-contract only); `compat-court --mode all` PASS
+  (`compat-court-1798324429`, container peak 1,461,104,640 B, `oom_kill=0`):
+  self-test PASS, container BLOCKED (exit 134), guest real pinned Hyprland
+  0.57.2 RAN (73 globals, foot mapped, grim 5585 B PNG 320×240) **and** real
+  in-guest supervisor fallback-role Hyprland verification
+  `fallback_hyprland_env_verified=yes` (fallback supervisor exit 0,
+  `admission=pre_admission`, `session_begun=0`, `fallback_used=1`,
+  `startup_fallback_proof=pre_admission_unreleased`, `env_policy=production`,
+  `retirement_check=proven`, `cleanup_retirement=proven`; forbidden fallback
+  env count 0 for `WAYLAND_`/`HYPRLAND_`/`PIKES_`/`DISPLAY`/`XAUTHORITY`;
+  `XDG_RUNTIME_DIR=/tmp/run`; Hyprland ready, socket `wayland-1`, `hyprctl`
+  ok, real `foot` mapped, `grim` PNG 5408 B), Pikes observation PASS,
   comparison 88 rows = 13 MATCH / 67 DIFF / 7 UNKNOWN / 1
-  ARCHITECTURAL_DIFFERENCE; per-category: `required_omarchy` 21 rows
-  (3 match, 13 diff, 5 unknown, gate 21), `required_app_interop` 32 rows
+  ARCHITECTURAL_DIFFERENCE; per-category unchanged: `required_omarchy` 21
+  rows (3 match, 13 diff, 5 unknown, gate 21), `required_app_interop` 32 rows
   (10 match, 20 diff, 2 unknown, gate 32), `optional` 28 diff,
   `intentional_exclusion` 6 diff, `pikes_advantage` 1 architectural
-  difference; `compat-behavior` OPEN (`compat-behavior-1798321583`, 9 open,
-  0 pass, source audit lines recorded). Fresh real gate
-  (`compat-gate-1798321612`) **FAIL**: `required_total=53`,
-  `required_match=13`, `required_failed=40` (`29 missing_required_value`,
-  `3 required_behavior_not_proven`, `7 required_unknown`, `1 required_diff`),
-  required predicate totals exact 5 / version_ge 39 / behavioral 9,
-  `behavioral_proven=0`/`behavioral_not_proven=9`, `missing_required_rows=0`,
+  difference; `compat-behavior` OPEN (`compat-behavior-1798324427`, 9 open,
+  0 pass, source audit lines + honest OPEN `behavioral-evidence.txt` recorded).
+  Fresh real gate (`compat-gate-1798324464`) **FAIL** honestly:
+  `required_total=53`, `required_match=13`, `required_failed=40`
+  (`29 missing_required_value`, `3 required_behavior_not_proven`,
+  `7 required_unknown`, `1 required_diff`), required predicate totals exact 5 /
+  version_ge 39 / behavioral 9, `behavioral_proven=0`/
+  `behavioral_not_proven=9`/`behavioral_provenance_failed=0`,
+  `behavioral_provenance_evidence=missing`, `missing_required_rows=0`,
   `unclassified_rows=0`, non-gating `optional_nonmatch=28`/
-  `intentional_exclusion_nonmatch=6`/`pikes_advantage_nonmatch=1`. This is
-  honest failure of the release gate; no requirement was weakened to force a
-  pass.
-- **Files (D72/D77/D78):** `lab/compat-requirements/requirements-v2.tsv`,
-  `lab/compat_court.sh` (manifest v2/predicates, report v3, gate, self-tests),
-  `lab/compat_behavior_court.sh`, `lab/run` (`compat-gate`/`compat-behavior`
-  commands/help), `lab/manifest.env` (`PIKES_COMPAT_GATE_TIMEOUT=300`), docs;
-  no production Rust source or Cargo dependency changed. **Reverse if:**
+  `intentional_exclusion_nonmatch=6`/`pikes_advantage_nonmatch=1`. No
+  requirement was weakened to force a pass.
+- **Files (D72/D77/D78/D80):**
+  `lab/compat-requirements/requirements-v3.tsv` (v2 retained as history),
+  `lab/compat_court.sh` (manifest v3 predicates, observation v2, report v4,
+  evidence provenance, gate v2, self-tests), `lab/compat_behavior_court.sh`
+  (honest `compat-behavioral-evidence/1`), `lab/run`
+  (`compat-gate`/`--behavioral-evidence`), `lab/manifest.env`
+  (`PIKES_COMPAT_GATE_TIMEOUT=300`,
+  `PIKES_COMPAT_BEHAVIOR_MAX_AGE_S=900`), docs. **Reverse if:**
   required rows are downgraded to optional/intentional_exclusion merely to
   pass; unclassified rows are ignored/defaulted; presence-only/object-graph
-  evidence is accepted for a required behavioral row; version floors are
-  silently replaced by exact reference equality or downgraded to force a pass;
-  the gate accepts empty/incomplete/truncated/schema-mismatch observations,
-  unknown predicates or `UNKNOWN`/missing values as pass; diagnostic
-  `compare/all` is confused with the release gate; or harness-contract
-  self-test fixtures are presented as real Hyprland/Omarchy evidence.
+  evidence or matching failure/timeout outcomes are accepted for a required
+  behavioral row; behavioral success is accepted without fresh matching paired
+  court provenance; version floors are silently replaced by exact reference
+  equality or downgraded to force a pass; the gate accepts
+  empty/incomplete/truncated/schema-mismatch observations, unknown predicates or
+  `UNKNOWN`/missing values as pass; diagnostic `compare/all` is confused with
+  the release gate; or harness-contract self-test fixtures are presented as
+  real Hyprland/Omarchy evidence.
 
 ### 35.2 Executable behavioral court contracts (`compat-behavior`, D78)
 
 - **Contracts (closed behavioral evidence keys):** required behavioral rows in
-  `compat-requirements/2` are `behavior.clipboard.transfer`,
+  `compat-requirements/3` are `behavior.clipboard.transfer`,
   `behavior.subsurface.composition`, `behavior.global_shortcuts.workflow`,
   `behavior.focus_grab.interaction`, `behavior.night_light.color_adjust`,
   `behavior.layer_shell.stock_shell`, plus the semantic behavior rows
   `config.accepted`, `ipc.surface` and `ipc.hyprctl`. Acceptance evidence is
-  `verified:<outcome>[:<mechanism>]` in the differential observation; different
-  implementation mechanisms are allowed (e.g. config acceptance via Hyprland Lua
-  vs Pikes translation with the same verified outcome matches), while
-  presence-only/global/object-graph tokens never match. The contract definitions
-  and audit evidence live in `lab/compat_behavior_court.sh` and
+  `verified:<outcome>[:<mechanism>]` in the differential observation with the
+  row's explicit success vocabulary; different implementation mechanisms are
+  allowed (e.g. config acceptance via Hyprland Lua vs Pikes translation with
+  the same `accepted` outcome matches), while presence-only/global/object-graph
+  tokens or failure/timeout/error outcomes never match. Release evidence must
+  also be a fresh `compat-behavioral-evidence/1` paired-court artifact matching
+  the manifest/script hashes, run id and both observation values. The contract
+  definitions and audit evidence live in `lab/compat_behavior_court.sh` and
   `docs/compatibility-audit.md`.
 - **Executable court (`./lab/run compat-behavior`):** runs offline in the
   bounded primary-image container, reads the pinned sparse Omarchy fixture
   read-only, records observed source lines/tool availability and emits one
   `court<TAB>row<TAB>status=...` line per required behavioral row. It returns
   PASS only when every required behavioral row has an executed end-to-end
-  proof; currently all 9 courts are honestly **OPEN** (`compat-behavior-1798321583`,
-  exit 3) because Pikes does not implement clipboard transfer, synchronized
+  proof; currently all 9 courts are honestly **OPEN** (`compat-behavior-1798324427`,
+  exit 3, emits honest OPEN `behavioral-evidence.txt`) because Pikes does not
+  implement clipboard transfer, synchronized
   subsurfaces, global shortcuts/focus-grab/night-light behavior, the stock
   Omarchy shell layer path, validated config translation or Hyprland IPC
   semantics, and the pinned lab image lacks `wl-paste`/`wl-copy`/`hyprsunset`.
