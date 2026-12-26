@@ -14,7 +14,7 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--rollback PATH] [--rollback-arg ARG]...\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>"
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--rollback PATH] [--rollback-arg ARG]...\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR"
     );
     #[cfg(feature = "lab-hooks")]
     eprintln!(
@@ -199,6 +199,20 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("input-source-probe failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "diagnose" => match run_diagnose_command(&rest) {
+            Ok(response) => {
+                print!("{response}");
+                if response.starts_with("ok") {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("diagnose failed: {e}");
                 ExitCode::from(1)
             }
         },
@@ -862,6 +876,21 @@ fn run_drm_wb_probe_command(args: &[String]) -> Result<(), String> {
         let _ = args;
         Err("drm-wb-probe requires the drm-session-court feature".to_string())
     }
+}
+
+fn run_diagnose_command(args: &[String]) -> Result<String, String> {
+    let mut runtime_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--runtime-dir" {
+            runtime_dir = Some(PathBuf::from(take_value(args, &mut i, "--runtime-dir")?));
+        } else {
+            return Err(format!("unknown diagnose argument: {}", args[i]));
+        }
+        i += 1;
+    }
+    let runtime_dir = runtime_dir.ok_or_else(|| "--runtime-dir required".to_string())?;
+    ctl::diagnose(&runtime_dir).map_err(|e| e.to_string())
 }
 
 fn run_ctl_command(args: &[String]) -> Result<String, String> {

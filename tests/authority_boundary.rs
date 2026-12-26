@@ -511,6 +511,10 @@ fn lab_hooks_are_feature_gated_and_absent_from_production_dispatch() {
         control.contains("#[cfg(feature = \"lab-hooks\")]\n        if let Some(response) = self.execute_hook_control"),
         "production control dispatch must only call hooks behind cfg(lab-hooks)"
     );
+    assert!(
+        control.contains("Some(\"diagnose\") =>") && control.contains("self.diagnose_text()"),
+        "read-only diagnose must remain unconditional production control dispatch"
+    );
     let hook_literals = [
         "synthetic-key",
         "synthetic-modifiers",
@@ -560,6 +564,11 @@ fn lab_hooks_are_feature_gated_and_absent_from_production_dispatch() {
     assert!(
         main.contains("#[cfg(feature = \"lab-hooks\")]\n        \"input-source-probe\""),
         "test probe subcommand must be cfg-gated"
+    );
+    assert!(
+        main.contains("\"diagnose\" => match run_diagnose_command(&rest)")
+            && main.contains("fn run_diagnose_command"),
+        "read-only diagnose CLI mode must remain unconditional production dispatch"
     );
 
     let worker =

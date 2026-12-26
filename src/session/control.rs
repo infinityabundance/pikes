@@ -21,6 +21,12 @@ impl SessionState {
                 self.note_test_status_served();
                 response
             }
+            Some("diagnose") => {
+                if parts.next().is_some() {
+                    return "err usage: diagnose\n".to_string();
+                }
+                format!("ok\n{}end\n", self.diagnose_text())
+            }
             Some("omarchy-state") => {
                 if parts.next().is_some() {
                     return "err usage: omarchy-state\n".to_string();

@@ -4346,3 +4346,144 @@ integration or model is implemented.
   and zero forbidden-frame proof); sharding/seed/totals change (re-prove shard
   union and update §31); or hardware presentation replaces llvmpipe scenarios
   (label separately and keep software-path evidence distinct).
+
+## D58 — Stage 1 architecture freeze: version-pinned compatibility profile, positioning and control-plane contract
+
+- **Decision:** freeze the explicit compatibility target and engineering
+  boundaries in documentation rather than adding speculative framework or
+  compatibility shims: `docs/compatibility-profile.md`
+  (`pikes-omarchy-profile/1`, pinned Omarchy Quattro `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`; observed Hyprland package
+  `extra/hyprland 0.57.2-5` at the pinned snapshot, not installed/run),
+  `docs/positioning.md` (adopted reviewer positioning statement verbatim,
+  Arcan 2017 prior-art acknowledgement, layer ownership and the maxim
+  “Malleable by intelligence. Governed by invariants.”) and
+  `docs/control-plane.md` (read-only Observe/Diagnose implemented today;
+  Propose/Validate/Apply+Verify explicitly open with closed typed-contract
+  constraints and a minimal future sequence). Cross-links are added from
+  README/architecture-budget/compatibility.
+- **Why:** reviewers need a single honest, version-pinned list of what Pikes
+  actually includes/excludes for Omarchy/Hyprland, where prior art ends and
+  Pikes's architectural/measured claims begin, and what the future optional
+  diagnostic/model capability is allowed to touch. Without the freeze, small
+  compatibility or AI/control-plane claims could drift into pretend
+  Hyprland emulation, LLM-on-the-frame-path design or unbounded execution
+  surfaces.
+- **Included/excluded content:** profile tables cover Wayland protocol subset
+  (toplevel-only xdg-shell, bounded layer-shell v4, fail-closed session-lock
+  v1, synthetic seat/input, data-device object graph only, popups/subsurfaces/
+  CSD/clipboard/Xwayland/IME/foreign-toplevel/idle/capture/portal/multi-output/
+  fractional-scale explicitly not implemented), fixed opt-in `--wm` tiling/
+  workspaces/focus keybindings, fixed single headless output with no Hyprland
+  monitor/window rules, Pikes-native closed adapter/IPC protocol (explicitly
+  not Hyprland IPC/`hyprctl`/`.socket2.sock`/`omarchy-shell` emulation), only
+  the Pikes-authored minimal Quickshell slice, permanent exclusions (Hyprland
+  C++ plugin ABI, arbitrary Lua in core, visual effects, complete historical
+  config compatibility), explicit bounded-error requirements for unsupported
+  operations, a current evidence/commit mapping and open gates. Acceptance
+  criterion “actual Omarchy shell and supported workflows” is explicitly
+  **OPEN / NOT MET**.
+- **Control-plane boundary:** Observe/Diagnose are read-only and enabled by
+  default; Propose/Validate/Apply+Verify are not implemented; future proposals
+  are closed-enum, evidence-ID, scope, precondition and expected-generation
+  typed, proposal-only by default, generation-checked atomic apply with
+  outcome/rollback records, and forbidden from arbitrary commands/pixels/
+  keystrokes/clipboard/credentials/memory, disabling locks or bypassing
+  buffer-retirement safety. Model execution is optional/not permanently
+  running; zero LLM inference in the frame path, zero LLM dependencies in
+  core, zero unconditional per-frame AI logging and no extra idle wakeups.
+  No automotive/safety-critical certification; Omarchy Quattro is the first
+  flagship integration.
+- **Alternatives rejected:** implementing a Hyprland IPC emulator or plugin
+  shim now (rejected: no tested fixture-shell workflow/evidence yet and no
+  requirement to pretend compatibility); adding a generic diagnostic/control
+  daemon or framework speculatively (rejected: no caller and risks hot-path/
+  idle/resource regressions); describing Pikes as inventing crash-resilient
+  compositing (rejected: Arcan 2017 prior art); claiming actual Omarchy shell
+  support from the minimal Quickshell slice (rejected: fixture shell/plugins/
+  Hyprland are NOT RUN); adding model/runtime dependencies to plan future
+  adaptation (rejected: model must remain optional and outside core).
+- **Risk / honest limits:** this is documentation/positioning freeze, not new
+  compatibility implementation; all existing compatibility gates remain open;
+  the Hyprland package version is an observed pinned-snapshot fact only; no
+  model/control-plane transaction exists yet; no real Omarchy shell, Xwayland,
+  Hyprland execution, production auth/seat/logind or GPU/physical evidence.
+- **Acceptance / reverse if:** fresh fmt/clippy/test/courts/footprint confirm no
+  regression (see `docs/evidence.md` record for D58/D59); update profile tables
+  and gates with any actual shell/compatibility work; a change to included/
+  excluded surfaces, prior-art/positioning claims, control-plane stages or
+  model-optional invariants requires a new decision and updated evidence.
+
+## D59 — Bounded read-only `diagnose` control-plane record and external journal export adapter
+
+- **Decision:** add the first executable bounded control-plane observability
+  piece without any LLM/inference or transaction framework: a production
+  read-only `ctl diagnose` command plus `pikes diagnose --runtime-dir DIR` CLI
+  mode returning a closed, deterministic, ASCII `key=value` record
+  (`diagnose_version=1`, `MAX_DIAGNOSE_BYTES=4096`, 73 fixed fields) over the
+  existing nonblocking bounded `ctl.sock` path. Add an external POSIX sh+awk
+  `lab/journal_export.sh` that consumes that bounded output and emits one
+  compact allowlisted JSON line to stdout or a bounded configured file, with
+  input/output byte caps and strict field/value validation. Reuse existing
+  authority counters/journal and the new allocation-free
+  `Journal::last_matching` scan; do not add crates, threads, timers, daemons,
+  systemd dependencies or mutable state.
+- **Fields and redaction:** the record reports fault/recovery classification
+  (`worker_phase`, `fault_last_class`, latest closed recovery journal event
+  with seq/gen/epoch), component/process identity as opaque
+  identity/presenter/epoch labels and bounded counters (no raw PID, no
+  path, no error string), worker epoch/output epoch and scene
+  generation/ack/presented-seq, outstanding resource ownership summary
+  (in-flight/callbacks/removes/pending scene, snapshots/live bytes, retiring
+  arena slots/arena counters, reader epochs, retired workers/cap), configured
+  identifiers only (`config_wm`, snapshot transport/budget, input-source and
+  trusted-locker policy/counts, theme source), recovery action/outcome and
+  detection/restoration duration counters, journal summary, and truthful lock
+  state/evidence counts. No client titles/app_id/content, input
+  keycodes/commands, pixels/screenshots, clipboard, credentials, env, paths or
+  untrusted error text are emitted; client metadata is omitted by default and
+  treated as untrusted. The authority's control service keeps its existing
+  32 KiB response cap and per-iteration nonblocking budgets; the client helper
+  adds a 64 KiB general cap and 8 KiB diagnose cap.
+- **Adapter behavior:** `lab/journal_export.sh [--input PATH] [--output PATH]
+  [--max-input-bytes N] [--max-output-bytes N]` is not a daemon and runs
+  outside the authority/presentation path. It validates `ok`/`end` framing,
+  required fields, allowlisted fields, numeric fields and
+  `[A-Za-z0-9_.-]+` value characters; unknown/duplicate/malformed fields,
+  invalid characters, unsupported version or oversize input/output fail
+  nonzero with no record; output file writes are atomic via temp+rename and
+  bounded. Values are never passed to shell evaluation, so hostile fields
+  cannot inject commands or create files. Production Omarchy/system-journal
+  consumption is documented as a future pipe/log-shipper/`systemd-cat`
+  wrapper, not implemented.
+- **Alternatives rejected:** emitting free-form status/error strings or
+  journal records to external consumers (rejected: path/title/error/client
+  leak risk and non-closed schema); returning a JSON serializer in the
+  authority/core (rejected: keep authority output simple closed `key=value`
+  and avoid new dependencies; external adapter converts off-path); making the
+  adapter a daemon or wiring systemd in the lab (rejected: adds a process/life
+  cycle surface and violates bounded-lab/no-daemon scope); auto-exporting every
+  frame/recovery event (rejected: unconditional logging/overhead, violates off-
+  hot-path/no-extra-wakeup rule); reporting raw PIDs or paths (rejected:
+  unnecessary/redaction risk); implementing Propose/Validate/Apply now
+  (rejected: scope asks for first observability piece only and no speculative
+  framework).
+- **Risk / honest limits:** read-only off-path observability only; no
+  production journal integration, no real Omarchy shell/Hyprland execution, no
+  Xwayland/PAM/seat/logind/GPU/physical evidence, no model/LLM or
+  Propose/Validate/Apply transaction; the external adapter is offline-tested
+  in the lab only; diagnose schema/fields are a versioned closed contract that
+  requires explicit tests when changed. Existing recovery state machines/hot
+  path are untouched, so bench/full 100k/guest DRM are NOT RUN unless shared
+  behavior changes (stated in `docs/evidence.md`).
+- **Acceptance:** fresh bounded-lab fmt-fix/fmt/clippy (default + feature
+  clippy if needed), default test with new `tests/diagnose.rs`/boundary
+  assertions, existing courts/faults unchanged, footprint checks proving the
+  production no-lab-hooks binary includes `diagnose` and adapter export while
+  hook strings stay absent; fresh results are recorded in `docs/evidence.md`.
+- **Reverse if:** diagnose fields/bounds/redaction change; any untrusted
+  content/path/PID is admitted; adapter gains persistence/daemon behavior or
+  writes outside explicit bounded output; or a real production journal
+  pipeline/Propose/Validate/Apply transaction is introduced (requires new
+  decision, redaction/bounds tests and missing/stalled/malformed-response
+  courts).

@@ -124,6 +124,8 @@ const XDG_TOPLEVEL_STATE_ACTIVATED: u8 = 4;
 const MAX_WM_STATUS_BYTES: usize = 4096;
 /// Upper bound for the native Omarchy adapter state response.
 const MAX_OMARCHY_STATE_BYTES: usize = 16 * 1024;
+/// Upper bound for the redacted structured diagnostic record (`diagnose`).
+pub const MAX_DIAGNOSE_BYTES: usize = 4096;
 /// Bounded xdg_toplevel title/app_id labels retained by the authority for
 /// display to the native adapter (control characters stripped).
 pub(crate) const MAX_TITLE_BYTES: usize = 128;

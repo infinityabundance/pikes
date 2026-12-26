@@ -723,6 +723,22 @@ impl Journal {
         (0..self.len).filter_map(|i| self.record_at(i))
     }
 
+    /// Most recent retained record whose kind satisfies `predicate`, scanning
+    /// newest first. Bounded by `JOURNAL_CAPACITY` and allocation-free.
+    pub fn last_matching<F>(&self, mut predicate: F) -> Option<JournalRecord>
+    where
+        F: FnMut(JournalKind) -> bool,
+    {
+        for i in (0..self.len).rev() {
+            if let Some(record) = self.record_at(i) {
+                if predicate(record.kind) {
+                    return Some(record);
+                }
+            }
+        }
+        None
+    }
+
     /// Bounded read: at most `min(max_records, MAX_SNAPSHOT_RECORDS)` most
     /// recent records in chronological order. Allocates only on this read path.
     pub fn snapshot(&self, max_records: usize) -> JournalSnapshot {

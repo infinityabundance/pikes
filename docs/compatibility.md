@@ -1,5 +1,11 @@
 # Pikes ↔ Omarchy Quattro integration compatibility (M0 audit)
 
+> **Version-pinned profile:** the frozen included/excluded surface tables,
+> current evidence mapping and open gates for this pin are in
+> `docs/compatibility-profile.md` (`pikes-omarchy-profile/1`, D58). This
+> document remains the source audit of observed Omarchy calls/protocols/
+> integration points.
+
 - **Omarchy pin:** tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1` (`lab/omarchy.lock`).
 - **Fixture path in lab:** `/usr/share/omarchy`.
 - **Lab image (M1.5):** `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell` (`lab/image.lock`; id `sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356`; Arch snapshot `2026/12/20`; 358 packages, no Python; adds M1.5 real `quickshell 0.3.2-1` + Qt6 `6.12.1` runtime/QML modules + PAM/polkit libraries; supersedes M1.3 `-m3-layer` (`dced8cf0…`, 334 packages, waybar 0.16.0-3), M1.1 `-m3-app` (`foot 1.29.0-2` + `ttf-dejavu`); `yambar` unavailable at snapshot).

@@ -4006,3 +4006,99 @@ no nested/physical session evidence.
   deterministic shard union proof and update §31/§11); or accelerated `llvmpipe`
   scenarios are replaced by hardware presentation (label separately and keep
   software path evidence distinct).
+
+## 32. Read-only structured diagnostic control plane (`diagnose`) and external journal export adapter (D59)
+
+- **Scope and non-claims:** adds only a production read-only structured
+  diagnostic record and an external POSIX sh+awk export helper. There is no
+  diagnostic/model process, no LLM/inference, no Propose/Validate/Apply
+  transaction, no daemon and no systemd dependency in the authority/core/lab.
+  The record is observational metadata only; it is not a security boundary,
+  not a production journal pipeline and not a compatibility/Hyprland
+  surface. Production/default builds include `diagnose`; `lab-hooks` remains
+  non-default and absent from production.
+- **Authority command (`ctl.sock` and CLI):** production control commands
+  include `diagnose` (extra arguments return `err usage: diagnose`);
+  `pikes diagnose --runtime-dir DIR` is a read-only bounded client wrapper
+  using `ctl::diagnose` (client hard cap 8 KiB; unknown CLI arguments fail).
+  It is not required for desktop operation and uses the existing nonblocking,
+  budgeted control path (8 pending connections, 4 accepts/service per
+  iteration, 4 reads/connection, 16 KiB/iteration write budget, idle 1 s /
+  lifetime 5 s deadlines, 32 KiB response cap, 512-byte command line); no
+  waits, sleeps or blocking IO are added to the authority.
+- **Closed schema (version 1, `diagnose_version=1`), all `key=value` ASCII
+  lines bounded by `MAX_DIAGNOSE_BYTES = 4096` including framing; fixed 73
+  fields:** identity/redaction (`diagnose_version`, `scope=session-authority`,
+  `redaction=closed-numeric-labels`, `component_authority=pikes-session`);
+  worker/presenter (`presentation_mode`, `worker_presenter`, `worker_phase`,
+  `worker_epoch`, `worker_output_epoch`, `worker_retired`, `worker_retired_cap`,
+  `worker_restarts`, `worker_consecutive_failures`, `worker_spawns`,
+  `worker_spawn_refusals`); fault/recovery (`fault_last_class` closed
+  `none|exit|stall|protocol|spawn_failed|worker_error`, `recovery_in_progress`,
+  `recovery_last_event` closed journal recovery-kind label or `none`,
+  `recovery_last_event_seq/gen/epoch`, `recovery_last_detect_us`,
+  `recovery_last_recover_us`, `recovery_restore_watermark`,
+  `recovery_presenter_transitions/failures`, `recovery_fallback_used/reason/epoch`);
+  presentation/scene (`presented_seq`, `scene_generation`,
+  `scene_acked_generation`, `scene_pending`, `restoring`); outstanding
+  resources (`outstanding_in_flight/pending_callbacks/pending_removes/pending_scene_callbacks`,
+  `outstanding_snapshots`, `live_snapshot_bytes`, `retiring_arena_slots`,
+  `arena_bytes/free_bytes/allocations/reuses`, `reader_epoch_entries`);
+  connections/scene counters (`accepted_connections`, `active_connections`,
+  `commits`, `rejected_commits`, `stale_rejected`, `duplicates_ignored`); lock
+  (`lock_phase`, `locked`, `lock_owner_present`, `lock_surfaces`, `lock_outputs`,
+  `lock_outputs_secure`, `lock_rejected_requests`); configured identifiers
+  (`config_wm`, `config_snapshot_transport`, `config_snapshot_budget_bytes`,
+  `config_input_source_enabled/policy/trusted_sources`,
+  `config_trusted_locker_policy/lockers`, `config_theme_source`); bounded
+  journal summary (`journal_capacity/total/stored/dropped/last_seq`). All
+  values are numeric or closed static labels; there are no free-form strings.
+- **Redaction contract:** the record is deterministic for a quiet authority
+  state and contains **no** client titles/app_id/content/focus labels, no
+  input keycodes/command patterns/clipboard, no pixels/screenshots, no
+  credentials, no environment, no runtime/output/file paths, no raw PIDs and
+  no `last_worker_error` text. Worker identity is reported as a stable opaque
+  epoch/component/presenter label plus bounded numeric counters, not a PID.
+  Locked sessions report `lock_phase`/`locked`/lock output evidence truthfully
+  without lock-surface or ordinary client content. Client metadata is treated
+  as untrusted; it is omitted entirely rather than conditionally logged.
+- **External journal export adapter (`lab/journal_export.sh`, POSIX sh +
+  awk):** reads bounded `diagnose` output from stdin or `--input PATH` and
+  writes one compact JSON line (`{"type":"pikes.diagnose",...}`; fixed
+  allowlisted subset of the schema, numeric fields unquoted, string labels
+  quoted) to stdout or atomically via a temporary file to `--output PATH`.
+  Options `--max-input-bytes` (default 8192) and `--max-output-bytes` (default
+  4096) bound input/output. Every line must be `ok`, `end`, or an allowlisted
+  `key=value` with `[A-Za-z0-9_.-]+` value; numeric fields must be unsigned
+  decimals; missing `ok`/`end` framing or required fields, unknown/duplicate/
+  malformed fields, invalid characters, unsupported version or oversize
+  input/output fail with nonzero exit and no record. Values are data only
+  (never evaluated by the shell); hostile values/unknown fields cannot create
+  files or inject shell commands. The adapter runs entirely outside the
+  authority/presentation path, is not a daemon, needs no systemd, and is
+  offline-tested only (a production Omarchy/system-journal integration could
+  pipe its stdout to a log shipper/`systemd-cat` wrapper; not implemented).
+- **Tests (default suite, `tests/diagnose.rs`):** closed schema and size bound;
+  determinism; redaction with hostile client title/app_id and synthetic input;
+  CLI `pikes diagnose` read-only behavior and unknown-arg rejection; locked
+  session truth without content; recovery/epoch/generation/counter agreement
+  with `status`; serving and client presentation progress under six stalled
+  partial-line control readers (near the 8-connection bound); export adapter
+  stdin/file modes, output bound, input bound, hostile-value and unknown-field
+  rejection without shell execution. `tests/authority_boundary.rs` additionally
+  asserts unconditional production dispatch for `diagnose` and absence of lab
+  hook literals; `./lab/run footprint` checks the production default release
+  binary serves `diagnose`, exports it through the adapter, and still contains
+  no hook strings.
+- **Honest non-claims:** no model/LLM or inference; no Propose/Validate/Apply
+  transaction; no real system journal integration; no actual Omarchy shell,
+  Xwayland, real Hyprland execution, production PAM/seat/logind, GPU/physical
+  presentation; read-only diagnose/export does not change recovery state
+  machines or steady-state hot-path behavior.
+- **Reverse if:** the diagnose schema or bounds change (update §32, D58/D59,
+  tests and `docs/evidence.md`); any untrusted/client-derived string or path is
+  added (must have explicit redaction tests and profile/decision review); the
+  adapter gains a persistent/daemon mode or writes outside explicit bounded
+  output (must move outside authority/core and re-prove nonblocking/redaction);
+  or Propose/Validate/Apply transactions are introduced (must record a new
+  decision and focused missing/stalled/malformed-evidence courts).

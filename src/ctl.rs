@@ -7,7 +7,22 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+/// Client-side hard cap for private control responses (authority cap is 32 KiB).
+pub const MAX_CTL_RESPONSE_BYTES: usize = 64 * 1024;
+/// Client-side hard cap specifically for the bounded `diagnose` response.
+pub const MAX_DIAGNOSE_RESPONSE_BYTES: usize = 8 * 1024;
+
 pub fn ctl_request(runtime_dir: &Path, command: &str) -> io::Result<String> {
+    ctl_request_bounded(runtime_dir, command, MAX_CTL_RESPONSE_BYTES)
+}
+
+/// Send one command and read at most `max_bytes` of response. Oversized
+/// responses are an explicit error (never unbounded allocation on the client).
+pub fn ctl_request_bounded(
+    runtime_dir: &Path,
+    command: &str,
+    max_bytes: usize,
+) -> io::Result<String> {
     let path = runtime_dir.join("ctl.sock");
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -16,8 +31,20 @@ pub fn ctl_request(runtime_dir: &Path, command: &str) -> io::Result<String> {
     stream.write_all(b"\n")?;
     stream.shutdown(Shutdown::Write)?;
     let mut out = String::new();
-    stream.read_to_string(&mut out)?;
+    let mut limited = stream.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_string(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ctl response exceeds bound",
+        ));
+    }
     Ok(out)
+}
+
+/// Read-only bounded structured diagnostic record (production control plane).
+pub fn diagnose(runtime_dir: &Path) -> io::Result<String> {
+    ctl_request_bounded(runtime_dir, "diagnose", MAX_DIAGNOSE_RESPONSE_BYTES)
 }
 
 /// Parse the `ok` response body of `status` into key=value pairs.

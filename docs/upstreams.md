@@ -531,7 +531,10 @@ fail-closed session locking; and reproducible bounded courts — and, for P0, a
 separate session supervisor whose emergency fallback only runs from a
 confirmed-unlocked unrecoverable authority while locked/uncertain sessions
 return to trusted authentication. No Arcan code or runtime is used, and no
-compatibility with Arcan/Arcan's shmif or Hyprland is claimed.
+compatibility with Arcan/Arcan's shmif or Hyprland is claimed. The current
+positioning statement, layer ownership and claim scope are recorded in
+`docs/positioning.md`; the version-pinned compatibility profile is
+`docs/compatibility-profile.md`.
 
 ## 4. Omarchy Quattro v4.6.3
 

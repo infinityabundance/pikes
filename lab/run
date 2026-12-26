@@ -786,6 +786,19 @@ cmd_footprint() {
                 i=$((i + 1))
             done
             RSS_KIB=$(awk "/^VmRSS:/{print \$2}" "/proc/$SPID/status" 2>/dev/null || echo 0)
+            "$BIN" ctl --runtime-dir /tmp/prod-run diagnose > /tmp/prod-diag.out 2>&1 || true
+            DIAG_RESPONSE=$(tr "\n" " " < /tmp/prod-diag.out)
+            DIAG_OK=no
+            if grep -q "^ok" /tmp/prod-diag.out && grep -q "^diagnose_version=1$" /tmp/prod-diag.out; then
+                DIAG_OK=yes
+            fi
+            DIAG_BYTES=$(wc -c < /tmp/prod-diag.out | tr -d " ")
+            EXPORT_OK=no
+            if [ "$DIAG_OK" = yes ] && sh /pikes/lab/journal_export.sh --input /tmp/prod-diag.out --output /tmp/prod-diag.json; then
+                if grep -q "\"type\":\"pikes.diagnose\"" /tmp/prod-diag.json && [ "$(wc -c < /tmp/prod-diag.json)" -le 4096 ]; then
+                    EXPORT_OK=yes
+                fi
+            fi
             "$BIN" ctl --runtime-dir /tmp/prod-run synthetic-key 30 pressed > /tmp/prod-ctl.out 2>&1 || true
             "$BIN" ctl --runtime-dir /tmp/prod-run quit >/dev/null 2>&1 || true
             wait "$SPID" 2>/dev/null || true
@@ -805,6 +818,9 @@ cmd_footprint() {
                 printf "prod_supervisor_outcome=%s\n" "$SUP_OUTCOME"
                 printf "prod_supervisor_last_lock_state=%s\n" "$SUP_LOCK"
                 printf "prod_ctl_hook_response=%s\n" "$CTL_RESPONSE"
+                printf "prod_diagnose=%s\n" "$DIAG_OK"
+                printf "prod_diagnose_bytes=%s\n" "$DIAG_BYTES"
+                printf "prod_diagnose_export=%s\n" "$EXPORT_OK"
                 printf "authority_baseline_rss_kib=%s\n" "$RSS_KIB"
             } > "$OUT/footprint.txt"
             cat "$OUT/footprint.txt"'
