@@ -140,16 +140,25 @@ connections, and saturation coalesces lock/unlock scenes boundedly. Lock
 client SIGKILL/disconnect/protocol-error/destroy without valid
 `unlock_and_destroy` **never unlocks**: the session stays locked with the last
 lock content or opaque blank, second lock requests receive `finished`, and
-only the owning lock's valid unlock restores the exact normal scene. Default
-`tests/session_lock.rs` (9 tests, no real apps) and `./lab/run lock-court`
-(3/3: real foot + waybar behind a lock client with PTY/panel/input proofs,
-real `pikes lock-client` process SIGKILL + output monitor, worker
-kills/stale/duplicate/unlock-transition/saturation matrix) establish this in
-the bounded headless software lab. This is a **bounded fail-closed lock
-subset only**: no authentication/PAM UI, no physical input,
+only the owning lock's valid unlock restores the exact normal scene. Lock
+requests require a configured trusted-locker executable on a private
+`<socket>-lock` channel with SO_PEERCRED same-uid matching (default
+fail-closed: no policy rejects all lock requests with no state/display/input
+change); worker retirement/fencing is non-blocking with a bounded
+retired-worker quarantine (never reuses an unreaped epoch's resources); and a
+`Lost` lock can leave only through a new trusted locker's one-shot
+authenticated takeover handshake (real authentication is delegated to the
+trusted locker; the authority owns identity/channel checks and fail-closed
+state). Default `tests/session_lock.rs` (13 tests, no real apps) and
+`./lab/run lock-court` (4/4: real foot + waybar behind a lock client with
+PTY/panel/input proofs, real `pikes lock-client` process SIGKILL + output
+monitor, worker kills/stale/duplicate/unlock-transition/saturation matrix,
+authenticated takeover + quarantine fence) establish this in the bounded
+headless software lab. This is a **bounded fail-closed lock subset only**: no
+PAM implementation or credential handling in the authority (delegated to the
+trusted locker; the fixture credential file is test-only), no physical input,
 seatd/logind/libseat/VT switching, guest-local seat/virtual-device input
-(remaining M1.4 work), lock-client takeover, multi-output evidence or
-GPU/DRM/physical presentation. There is still no hardware GPU/DRM/EGL
+(remaining M1.4 work), multi-output evidence or GPU/DRM/physical presentation. There is still no hardware GPU/DRM/EGL
 presentation, physical seat/input, session-lock beyond the M1.4 subset,
 Xwayland, Omarchy shell integration or diagnostic/model process. The
 Omarchy integration matrix in
@@ -214,7 +223,7 @@ This is not a daily-driver compositor yet.
   includes 10 focused `app_protocol` tests without foot (data-device manager
   v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard, raw
   xdg-shell configure/ack state-machine tests, and D45 unmap/remap identity
-  with fresh remap configure/ack and consumed-watermark checks), **178 passed + 10
+  with fresh remap configure/ack and consumed-watermark checks), **183 passed + 11
   ignored** in total (including M1.3 `layer_shell` tests, M1.4 `session_lock`
   tests and D47 multi-window WM benchmark tests); `app-court` 2/2, FD 12/12,
   RSS delta ≤4 KiB. One terminal only — no broad app compatibility, no
@@ -248,9 +257,10 @@ This is not a daily-driver compositor yet.
   `./lab/run test` includes 12 focused `wm` tests (including the D44
   consumed-key pending-candidate regression and D45 unmap/remap-under-
   saturation/recovery plus reuse/damage counters) and 10 `app_protocol` tests
-  (178 passed + 10 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
-  `layer_court` tests; M1.4 adds 9 `session_lock` tests and 3 ignored
-  `lock_court` tests; D47 adds 6 multi-window WM bench tests, 14 bench total); the extended court's new 100,000-recovery
+  (183 passed + 11 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
+  `layer_court` tests; M1.4 adds 13 `session_lock` tests and 4 ignored
+  `lock_court` tests; D49 adds non-blocking quarantine and trusted-locker/
+  takeover coverage; D47 adds 6 multi-window WM bench tests, 14 bench total); the extended court's new 100,000-recovery
   WM suite (`./lab/run faults-extended --suite wm`, D44) passes
   100,000/100,000 across seven WM courts/four shards (32 sessions, 625.99 s
   test wall, 0 failed invariants; `docs/evidence.md`). D45 (IPC v4) keeps
@@ -315,18 +325,21 @@ This is not a daily-driver compositor yet.
   hidden scene/layout/workspace/focus state. Input is lock-only with D34
   held-state consistency and clean unlock enter; unlock restores the exact
   normal scene and focus. Client loss/destroy/protocol error without valid
-  `unlock_and_destroy` is permanent `Lost` (retained lock content or blank, no
-  second lock, no input focus, no takeover); `destroy` while locked is
-  `invalid_destroy`, premature `unlock_and_destroy` is `invalid_unlock`.
-  Worker fencing on lock grant, stale/duplicate completion rejection, worker
-  SIGKILL recovery at acquisition/locked/client-loss/unlock and bounded
-  saturation coalescing are covered by 9 default tests plus the 3-scenario
-  `./lab/run lock-court` (real foot/waybar + lock-client process SIGKILL +
-  worker-recovery matrix; artifacts `lab/artifacts/lock-court-*` with inner
-  `lock-court-*.txt` summaries). Honest limits: no authentication/PAM UI, no
-  physical input or seatd/logind/libseat/VT switching, no guest-local seat/
-  virtual-device input yet, no lock-client takeover, one headless software
-  output only, no GPU/DRM/physical claim.
+  `unlock_and_destroy` is fail-closed `Lost` (retained lock content or blank,
+  no second lock, no input focus; only a new trusted locker completing the
+  one-shot authenticated takeover handshake can take over and then unlock);
+  `destroy` while locked is `invalid_destroy`, premature `unlock_and_destroy`
+  is `invalid_unlock`. Worker fencing on lock grant is non-blocking with bounded
+  quarantine, stale/duplicate completion rejection, worker SIGKILL recovery
+  at acquisition/locked/client-loss/unlock and bounded saturation coalescing
+  are covered by 13 default tests plus the 4-scenario `./lab/run lock-court`
+  (real foot/waybar + lock-client process SIGKILL + worker-recovery matrix +
+  authenticated takeover/quarantine fence; artifacts `lab/artifacts/lock-court-*`
+  with inner `lock-court-*.txt` summaries). Honest limits: no PAM/password
+  handling in the authority (delegated to the trusted locker; fixture credential
+  file is test-only), no physical input or seatd/logind/libseat/VT switching,
+  no guest-local seat/virtual-device input yet, one headless software output
+  only, no GPU/DRM/physical claim.
 - Bounded structured diagnostic journal (`src/core/journal.rs`, contract
   `docs/contracts.md` §18, decision D33): a closed typed event enum records
   redacted recovery/fault/supervision lifecycle metadata (client connect/
@@ -684,10 +697,10 @@ This is not a daily-driver compositor yet.
   now exercised by M1.3 real waybar + deterministic layer clients and verified
   against the independent scalar oracle. The default session mode remains
   unmanaged stacked toplevels.
-- No session-lock beyond the bounded M1.4 fail-closed subset (no
-  authentication/PAM UI, physical input, seatd/logind/libseat/VT switching,
-  guest-local seat/virtual-device input or lock-client takeover); no idle,
-  portals/capture/screen-sharing or Xwayland.
+- No session-lock beyond the bounded M1.4 fail-closed subset (no PAM/
+  credential handling in the authority—delegated to the trusted locker—no
+  physical input, seatd/logind/libseat/VT switching, or guest-local seat/
+  virtual-device input); no idle, portals/capture/screen-sharing or Xwayland.
 - No Omarchy Quickshell/Hyprland IPC adapter (`./lab/run omarchy` reports SKIP;
   the fixture is sparse and upstream tests rely on Python/Node).
 - No diagnostic/model process and no diagnostic IPC/model proposal path
@@ -842,11 +855,11 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock tests (178 passed + 10 ignored; court/extended targets ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock tests (183 passed + 11 ignored; court/extended targets ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
-./lab/run lock-court  # M1.4 fail-closed ext-session-lock court: real foot/waybar lock/input/unlock, lock-client SIGKILL, worker kills/stale/duplicate/saturation (feature lock-fixture)
+./lab/run lock-court  # M1.4 fail-closed ext-session-lock court: real foot/waybar lock/input/unlock, lock-client SIGKILL, worker kills/stale/duplicate/saturation, authenticated takeover/quarantine fence (feature lock-fixture)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default) or WM-enabled suite (release; receipts)

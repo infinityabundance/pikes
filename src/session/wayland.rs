@@ -46,7 +46,9 @@ use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
-use super::{LayerSurfaceRecord, PikesClientData, SessionState, XdgSurfaceRecord};
+use super::{
+    LayerSurfaceRecord, LockRequestDecision, PikesClientData, SessionState, XdgSurfaceRecord,
+};
 use crate::core::input::{InputDelta, InputRect, InputResult, InputState, Modifiers};
 use crate::core::journal::{JournalEvent, SeatEventKind};
 use crate::core::layer::{
@@ -1747,35 +1749,54 @@ impl Dispatch<ExtSessionLockManagerV1, SessionLockManagerData, SessionState> for
         _manager: &ExtSessionLockManagerV1,
         request: wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request,
         _data: &SessionLockManagerData,
-        _dh: &DisplayHandle,
+        dh: &DisplayHandle,
         data_init: &mut DataInit<'_, SessionState>,
     ) {
         match request {
             wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request::Destroy => {}
             wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request::Lock { id } => {
-                let connection = client
+                let (connection, channel_trusted) = client
                     .get_data::<PikesClientData>()
-                    .map(|data| data.connection)
-                    .unwrap_or(ConnectionId(0));
-                if state.lock_can_accept_request() {
-                    let lock = data_init.init(
-                        id,
-                        SessionLockObjectData {
-                            connection,
-                            rejected: false,
-                        },
-                    );
-                    state.begin_session_lock(&lock, connection);
-                } else {
-                    let lock = data_init.init(
-                        id,
-                        SessionLockObjectData {
-                            connection,
-                            rejected: true,
-                        },
-                    );
-                    lock.finished();
-                    state.note_lock_request_rejected(connection);
+                    .map(|data| (data.connection, data.trusted_locker_channel))
+                    .unwrap_or((ConnectionId(0), false));
+                let (pid, uid) = match client.get_credentials(dh) {
+                    Ok(cred) => (cred.pid, cred.uid),
+                    Err(_) => (0, u32::MAX),
+                };
+                let decision =
+                    state.lock_request_decision(channel_trusted, pid, uid, connection);
+                match decision {
+                    LockRequestDecision::AcceptNew => {
+                        let lock = data_init.init(
+                            id,
+                            SessionLockObjectData {
+                                connection,
+                                rejected: false,
+                            },
+                        );
+                        state.begin_session_lock(&lock, connection);
+                    }
+                    LockRequestDecision::AcceptTakeover => {
+                        let lock = data_init.init(
+                            id,
+                            SessionLockObjectData {
+                                connection,
+                                rejected: false,
+                            },
+                        );
+                        state.begin_takeover_lock(&lock, connection);
+                    }
+                    decision => {
+                        let lock = data_init.init(
+                            id,
+                            SessionLockObjectData {
+                                connection,
+                                rejected: true,
+                            },
+                        );
+                        lock.finished();
+                        state.reject_lock_request(connection, decision);
+                    }
                 }
             }
             _ => {}

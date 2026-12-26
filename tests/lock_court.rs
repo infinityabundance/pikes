@@ -12,6 +12,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -693,7 +694,7 @@ fn lock_court_real_panel_terminal_lock_input_and_unlock_restore() {
     ctl_ok(&sess, "synthetic-pointer-move 160 150");
     wait_quiet(&sess, "pointer over terminal");
     let mut metrics = Metrics::new(&sess);
-    let mut lock = LockFixtureClient::connect(&sess.socket_path, true).expect("lock client");
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock client");
     lock.lock_and_commit(LOCK_COL, 320, 240, T)
         .expect("lock and commit");
     lock.wait_locked(T).expect("locked");
@@ -970,7 +971,7 @@ fn lock_court_process_client_sigkill_loss_and_worker_recovery() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pikes"))
         .arg("lock-client")
         .arg("--socket")
-        .arg(&sess.socket_path)
+        .arg(&sess.lock_socket_path)
         .arg("--color")
         .arg(lock_color_hex)
         .arg("--status")
@@ -1067,7 +1068,8 @@ fn lock_court_process_client_sigkill_loss_and_worker_recovery() {
     sess.wait_output_raw(lock_surface_epoch, &lock_expected, T, "retained lock frame");
 
     // Second lock rejected with finished; ordinary input blocked.
-    let mut second = LockFixtureClient::connect(&sess.socket_path, false).expect("second lock");
+    let mut second =
+        LockFixtureClient::connect(&sess.lock_socket_path, false).expect("second lock");
     second.request_lock().expect("second lock request");
     second.wait_finished(T).expect("second lock finished");
     assert_eq!(second.lock_locked_count(), 0);
@@ -1212,7 +1214,7 @@ fn lock_court_worker_recovery_matrix_stale_duplicate_unlock_and_saturation() {
             ],
         );
         thread::sleep(Duration::from_millis(3));
-        let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("lock");
+        let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
         lock.request_lock().expect("request lock");
         sess.wait_status(
             |s| {
@@ -1451,7 +1453,7 @@ fn lock_court_worker_recovery_matrix_stale_duplicate_unlock_and_saturation() {
         );
         thread::sleep(Duration::from_millis(3));
 
-        let mut lock = LockFixtureClient::connect(&sess.socket_path, false).expect("lock");
+        let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
         lock.request_lock().expect("lock request under saturation");
         sess.wait_status(
             |s| {
@@ -1527,4 +1529,405 @@ fn release_marker(marker: &Path) {
     let mut path = marker.as_os_str().to_os_string();
     path.push(".release");
     fs::write(PathBuf::from(path), b"go\n").expect("write fault release");
+}
+
+fn wait_child_exit(child: &mut Child, timeout: Duration, what: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) => {}
+            Err(e) => panic!("{what}: try_wait: {e}"),
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn lock_client_command(sess: &SessionProc, color: &str, status: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes"));
+    cmd.arg("lock-client")
+        .arg("--socket")
+        .arg(&sess.lock_socket_path)
+        .arg("--color")
+        .arg(color)
+        .arg("--status")
+        .arg(status)
+        .arg("--ctl-socket")
+        .arg(sess.runtime_dir.join("ctl.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+#[ignore = "run via ./lab/run lock-court (requires the lock-fixture binary)"]
+#[test]
+fn lock_court_authenticated_takeover_and_quarantine_fence() {
+    let started = Instant::now();
+    let mut summary = String::new();
+    summary.push_str("scenario=authenticated-trusted-takeover+quarantine-fence\n");
+    summary.push_str(
+        "backend=software-shm-headless output=320x240 backend_scope=software-headless-only\n",
+    );
+
+    // Part 1: real lock-client process loss -> Lost -> rejected untrusted /
+    // unauthenticated takeovers -> valid trusted authenticated takeover -> unlock.
+    {
+        let mut sess = SessionProc::launch(1000, 3000, None);
+        sess.wait_epoch_running(1, T);
+        let mut ordinary =
+            FixtureClient::connect_with_seat(&sess.socket_path, 5).expect("ordinary seat client");
+        ordinary.wait_seat_capabilities(T).expect("seat caps");
+        ordinary.wait_keymap_count(1, T).expect("keymap");
+        ordinary.commit_frame(1, T).expect("ordinary frame 1");
+        sess.wait_output(1, 1, T);
+        ordinary
+            .wait_keyboard_enter_count(1, T)
+            .expect("ordinary enter");
+        let expected_ordinary = expected_output(1);
+        let runtime = &sess.runtime_dir;
+        let lock1 = [0x33, 0x22, 0x11, 0xFF];
+        let lock2 = [0x66, 0x55, 0x44, 0xFF];
+        let status1 = runtime.join("takeover-status1.txt");
+        let input1 = runtime.join("takeover-input1.txt");
+        let mut cmd = lock_client_command(&sess, "#112233", &status1);
+        cmd.arg("--input-proof").arg(&input1);
+        let mut child1 = cmd.spawn().expect("spawn initial lock-client");
+        let lock_pid1 = child1.id();
+        wait_lock_process_locked(&status1, &mut child1);
+        sess.wait_output_raw(1, &full_scene(lock1), T, "initial process lock");
+        wait_status_locked(&sess, "initial process lock confirmed");
+
+        let monitor = OutputMonitor::start(
+            &sess.output_path,
+            vec![
+                expected_ordinary.clone(),
+                full_scene(SECURE_BLANK),
+                full_scene(lock1),
+                full_scene(lock2),
+            ],
+        );
+        thread::sleep(Duration::from_millis(3));
+
+        // SIGKILL the trusted lock client -> Lost with retained lock content.
+        child1.kill().expect("SIGKILL initial lock client");
+        let exit1 = child1.wait().expect("reap initial lock client");
+        assert!(!exit1.success());
+        wait_proc_gone(lock_pid1, STEP_BOUND).expect("initial lock client gone");
+        let lost = sess.wait_status(
+            |s| {
+                s.get("lock_phase").is_some_and(|v| v == "lost")
+                    && s.get("locked").is_some_and(|v| v == "1")
+                    && s.get("lock_retain_on_loss").is_some_and(|v| v == "1")
+            },
+            T,
+            "lost after trusted lock client kill",
+        );
+        assert_eq!(lost["keyboard_focus"], "-");
+        assert_eq!(lost["pointer_focus"], "-");
+        sess.wait_output_raw(1, &full_scene(lock1), T, "retained lock after loss");
+
+        // Worker SIGKILL during Lost/auth-failure keeps fail-closed lock state.
+        let epoch0 = sess.epoch();
+        let worker_pid0 = sess.worker_pid();
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(epoch0 + 1, T);
+        sess.wait_output_raw(
+            epoch0 + 1,
+            &full_scene(lock1),
+            T,
+            "recovered lost lock after worker kill",
+        );
+        let recovered = wait_quiet(&sess, "lost lock worker recovery quiet");
+        assert_ne!(recovered["worker_pid"], worker_pid0.to_string());
+        assert_eq!(recovered["lock_phase"], "lost");
+        let locked_epoch = epoch0 + 1;
+
+        // Untrusted connection (ordinary socket) cannot take over.
+        let mut untrusted =
+            LockFixtureClient::connect(&sess.socket_path, false).expect("untrusted request");
+        untrusted.request_lock().expect("untrusted lock request");
+        untrusted.wait_finished(T).expect("untrusted finished");
+        assert_eq!(untrusted.lock_locked_count(), 0);
+        drop(untrusted);
+
+        // Trusted fixture process without authentication cannot take over.
+        let auth_deny = runtime.join("auth-deny.txt");
+        fs::write(&auth_deny, b"deny-takeover\n").expect("write denied auth file");
+        let mut bad_cases = Vec::new();
+        for (name, auth) in [("missing", None), ("wrong", Some(auth_deny.clone()))] {
+            let status = runtime.join(format!("takeover-{name}-status.txt"));
+            let mut cmd = lock_client_command(&sess, "#2A3B4C", &status);
+            cmd.arg("--takeover");
+            if let Some(auth) = auth {
+                cmd.arg("--auth-file").arg(&auth);
+            }
+            let mut child = cmd.spawn().expect("spawn unauthenticated takeover");
+            let status_out = wait_child_exit(
+                &mut child,
+                STEP_BOUND,
+                &format!("{name} unauthenticated takeover"),
+            );
+            assert!(
+                status_out.success(),
+                "{name} takeover child: {status_out:?}"
+            );
+            let text = lock_process_status(&status);
+            assert!(
+                text.contains("auth-denied"),
+                "{name} auth-denied missing: {text}"
+            );
+            assert!(text.contains("finished"), "{name} finished missing: {text}");
+            assert!(
+                !text.contains("locked"),
+                "{name} unexpectedly locked: {text}"
+            );
+            let st = sess.status();
+            assert_eq!(st["lock_phase"], "lost");
+            assert!(st["lock_takeover_rejected_auth"].parse::<u64>().unwrap() >= 1);
+            bad_cases.push(format!("{name}=auth-denied,finished"));
+        }
+        let st = sess.wait_status(
+            |s| {
+                s.get("lock_phase").is_some_and(|v| v == "lost")
+                    && s.get("active_connection_ids").is_some_and(|v| v == "1")
+                    && s.get("lock_rejected_unauthorized")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_some_and(|v| v >= 1)
+            },
+            T,
+            "failed takeover attempts closed, still lost",
+        );
+        assert_eq!(st["lock_content_layers"], "1");
+        sess.wait_output_raw(
+            locked_epoch,
+            &full_scene(lock1),
+            T,
+            "retained lock after failed takeovers",
+        );
+
+        // Valid authenticated trusted takeover.
+        let auth_ok = runtime.join("auth-ok.txt");
+        fs::write(&auth_ok, b"allow-takeover\n").expect("write valid auth file");
+        fs::set_permissions(&auth_ok, fs::Permissions::from_mode(0o600))
+            .expect("chmod valid auth file");
+        let status_ok = runtime.join("takeover-ok-status.txt");
+        let unlock_file = runtime.join("takeover-unlock.txt");
+        let mut cmd = lock_client_command(&sess, "#445566", &status_ok);
+        cmd.arg("--takeover")
+            .arg("--auth-file")
+            .arg(&auth_ok)
+            .arg("--unlock-file")
+            .arg(&unlock_file);
+        let mut child_ok = cmd.spawn().expect("spawn authenticated takeover");
+        wait_lock_process_locked(&status_ok, &mut child_ok);
+        let ok_text = lock_process_status(&status_ok);
+        assert!(ok_text.contains("auth-ok"), "auth-ok missing: {ok_text}");
+        assert!(
+            ok_text.contains("takeover-challenge"),
+            "challenge missing: {ok_text}"
+        );
+        let takeover_status = sess.wait_status(
+            |s| {
+                s.get("lock_phase").is_some_and(|v| v == "locked")
+                    && s.get("lock_takeovers").is_some_and(|v| v == "1")
+                    && s.get("lock_takeover_authorized").is_some_and(|v| v == "1")
+            },
+            T,
+            "authenticated takeover locked",
+        );
+        assert_eq!(takeover_status["locked"], "1");
+        sess.wait_output_raw(locked_epoch, &full_scene(lock2), T, "takeover lock frame");
+        assert_ne!(
+            sess.read_output().expect("takeover output").1,
+            expected_ordinary
+        );
+
+        // Unlock with the new trusted owner; ordinary scene and input restore.
+        fs::write(&unlock_file, b"unlock\n").expect("write unlock file");
+        let ok_exit = wait_child_exit(&mut child_ok, STEP_BOUND, "authenticated unlock");
+        assert!(ok_exit.success(), "takeover child unlock: {ok_exit:?}");
+        let unlocked = sess.wait_status(
+            |s| {
+                s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                    && s.get("lock_surfaces").is_some_and(|v| v == "0")
+                    && s.get("lock_content_layers").is_some_and(|v| v == "0")
+            },
+            T,
+            "unlocked after authenticated takeover",
+        );
+        assert!(unlocked["active_connection_ids"]
+            .split(',')
+            .any(|id| id == "1"));
+        sess.wait_output_raw(
+            locked_epoch,
+            &expected_ordinary,
+            T,
+            "ordinary restored after takeover unlock",
+        );
+        wait_quiet(&sess, "takeover unlocked quiet");
+        synth_key(&sess, KEY_A);
+        ordinary
+            .wait_key_count(2, T)
+            .expect("ordinary input after takeover unlock");
+        let (samples, invalid, forbidden) = monitor.stop();
+        assert!(samples > 0);
+        assert!(
+            forbidden.is_empty(),
+            "forbidden non-secure frame during takeover: {forbidden:?} invalid={invalid}"
+        );
+        summary.push_str(&format!(
+            "takeover=initial_process_sigkill_lost=true worker_kill_during_lost_epoch={}->{} \
+             untrusted_rejected=true rejected_auth_cases={} \
+             auth_ok=challenge+authorize+takeover+locked+unlock=true lock_takeovers={} \
+             ordinary_restored_exact=true input_after_unlock=true \
+             monitor_samples={} invalid={} forbidden=0\n",
+            epoch0,
+            locked_epoch,
+            bad_cases.join("|"),
+            takeover_status["lock_takeovers"],
+            samples,
+            invalid
+        ));
+        sess.quit();
+    }
+
+    // Part 2: real process lock acquisition fences a paused worker whose child
+    // reaping is held (simulated unkillable D-state) while the authority stays
+    // responsive and keeps the retired epoch's arena slot quarantined.
+    {
+        let hold = std::env::temp_dir().join(format!(
+            "pikes-court-quarantine-hold-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&hold);
+        let mut sess = SessionProc::launch_arena_quarantine_hold(1000, 3000, &hold);
+        sess.wait_epoch_running(1, T);
+        let mut ordinary = FixtureClient::connect(&sess.socket_path).expect("ordinary");
+        ordinary.commit_frame(1, T).expect("frame 1");
+        sess.wait_output(1, 1, T);
+        let epoch0 = sess.epoch();
+        sess.arm_fault("after_import_pause");
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(epoch0 + 1, T);
+        sess.wait_output(epoch0 + 1, 1, T);
+        let seq2 = ordinary.begin_frame(2).expect("frame 2 begin");
+        let marker = sess.wait_fault_marker(T);
+        assert!(marker.exists(), "after_import_pause marker missing");
+        sess.wait_status(
+            |s| {
+                s.get("in_flight").is_some_and(|v| v == "1")
+                    && s.get("pending_callbacks").is_some_and(|v| v == "1")
+            },
+            T,
+            "frame 2 in flight before fence",
+        );
+        fs::write(&hold, b"").expect("create quarantine hold");
+        let status_fence = sess.runtime_dir.join("fence-status.txt");
+        let unlock_fence = sess.runtime_dir.join("fence-unlock.txt");
+        let mut cmd = lock_client_command(&sess, "#CCBBAA", &status_fence);
+        cmd.arg("--unlock-file").arg(&unlock_fence);
+        let mut child = cmd.spawn().expect("spawn fence lock-client");
+        let deadline = Instant::now() + T;
+        let mut max_status_latency = Duration::ZERO;
+        let fenced = loop {
+            let call = Instant::now();
+            let st = sess.status();
+            max_status_latency = max_status_latency.max(call.elapsed());
+            if st["epoch"].parse::<u64>().unwrap_or(0) >= epoch0 + 2
+                && st["lock_phase"] == "engaging"
+                && st["retired_workers"] == "1"
+                && st["quarantine_hold"] == "1"
+            {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "timeout fence status: {st:?}");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(
+            max_status_latency < Duration::from_millis(500),
+            "authority status latency during fence {max_status_latency:?}"
+        );
+        assert!(fenced["arena_retiring_slots"].parse::<u64>().unwrap() >= 1);
+        assert_eq!(fenced["arena_quarantine_reclaims"], "0");
+        sess.wait_output_raw(
+            epoch0 + 2,
+            &full_scene(SECURE_BLANK),
+            T,
+            "secure blank after process fence",
+        );
+        assert_ne!(
+            sess.read_output().expect("output").1,
+            expected_output(2),
+            "paused unlocked frame leaked"
+        );
+        wait_lock_process_locked(&status_fence, &mut child);
+        sess.wait_output_raw(
+            epoch0 + 2,
+            &full_scene(LOCK_COL3),
+            T,
+            "locked after fenced quarantine",
+        );
+        let pinned = sess.status();
+        assert_eq!(pinned["lock_phase"], "locked");
+        assert_eq!(pinned["retired_workers"], "1");
+        assert!(pinned["arena_retiring_slots"].parse::<u64>().unwrap() >= 1);
+        assert_eq!(pinned["arena_quarantine_reclaims"], "0");
+        fs::remove_file(&hold).expect("release quarantine hold");
+        let reaped = sess.wait_status(
+            |s| {
+                s.get("retired_workers").is_some_and(|v| v == "0")
+                    && s.get("arena_retiring_slots").is_some_and(|v| v == "0")
+            },
+            T,
+            "fenced worker reaped after hold release",
+        );
+        assert!(reaped["arena_quarantine_reclaims"].parse::<u64>().unwrap() >= 1);
+        fs::write(&unlock_fence, b"unlock\n").expect("write fence unlock");
+        let exit = wait_child_exit(&mut child, STEP_BOUND, "fence unlock");
+        assert!(exit.success(), "fence lock-client exit: {exit:?}");
+        sess.wait_status(
+            |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+            T,
+            "unlocked after quarantine fence",
+        );
+        sess.wait_output_raw(
+            epoch0 + 2,
+            &expected_output(2),
+            T,
+            "ordinary frame 2 restored after fence quarantine",
+        );
+        ordinary.wait_callback(seq2, T).expect("frame 2 callback");
+        let _ = fs::remove_file(&hold);
+        summary.push_str(&format!(
+            "quarantine_fence=real_sigkill_unreaped_sim=true status_latency_us={} \
+             retired_workers_pinned=true arena_slot_quarantined=true leaked_frame2=false \
+             reap_after_release=true arena_quarantine_reclaims={} unlock_restored_frame2=true\n",
+            max_status_latency.as_micros(),
+            reaped["arena_quarantine_reclaims"]
+        ));
+        sess.quit();
+    }
+
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(90), "elapsed {elapsed:?}");
+    summary.push_str(&format!(
+        "teardown=authority_gone elapsed_ms={} result=PASS\n",
+        elapsed.as_millis()
+    ));
+    write_artifact("takeover-auth", &summary);
+}
+
+fn wait_status_locked(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure").is_some_and(|v| v == "1")
+                && s.get("keyboard_focus") == s.get("lock_surface_keys")
+        },
+        T,
+        what,
+    )
 }

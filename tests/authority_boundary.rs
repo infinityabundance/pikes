@@ -53,6 +53,52 @@ fn assert_no_forbidden_tokens(path: &Path) {
     }
 }
 
+/// Production authority paths must never block on worker/process completion.
+/// Non-blocking `try_wait`/SIGKILL/event-loop polling is required; blocking
+/// `Child::wait`, `waitpid`, thread sleeps or blocking process-status/output
+/// helpers are forbidden in the authority event loop and pure core.
+#[test]
+fn authority_has_no_blocking_process_wait_or_sleep() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let forbidden = [
+        ".wait()",
+        "waitpid",
+        "thread::sleep",
+        "sleep(",
+        ".output()",
+        ".status()",
+    ];
+    let mut files = Vec::new();
+    for rel in ["src/core", "src/session"] {
+        collect_rust_files(&manifest.join(rel), &mut files);
+    }
+    for rel in ["src/ipc.rs", "src/output.rs", "src/ctl.rs"] {
+        files.push(manifest.join(rel));
+    }
+    assert!(!files.is_empty(), "expected authority sources");
+    for file in files {
+        let source = fs::read_to_string(&file).expect("read authority source");
+        for (index, line) in source.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let code = match line.find("//") {
+                Some(cut) => &line[..cut],
+                None => line,
+            };
+            for token in forbidden {
+                assert!(
+                    !code.contains(token),
+                    "{}:{}: production authority must not contain blocking token {token:?}",
+                    file.display(),
+                    index + 1
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn authority_modules_reference_no_renderer_or_drm_types() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

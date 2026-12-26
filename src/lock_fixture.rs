@@ -5,12 +5,23 @@
 //! `ext_session_lock_v1`, creates/acks/commits one lock surface for the single
 //! advertised output, records lock/lock-surface/seat events to optional proof
 //! files, and performs `unlock_and_destroy` when `<unlock-file>` contains
+//! `unlock` when `<unlock-file>` contains
 //! `unlock`. It never reconnects and never imports authority internals.
+//!
+//! Test-only takeover mode (`--takeover --ctl-socket PATH --auth-file PATH`)
+//! performs the authority's documented authenticated-takeover handshake: it
+//! requests a one-shot challenge on the private control socket, checks a local
+//! test credential file (fixture-only local authentication; the authority never
+//! handles credentials) and sends `lock-takeover-authorize NONCE` before
+//! requesting a new lock. Without a valid credential file it never authorizes
+//! and only proves the authority rejects the unauthenticated request.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -297,6 +308,27 @@ fn pump_dispatch(
     Ok(())
 }
 
+fn ctl_exchange(path: &Path, command: &str) -> Result<String, String> {
+    let mut stream =
+        UnixStream::connect(path).map_err(|e| format!("ctl connect {}: {e}", path.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream
+        .write_all(command.as_bytes())
+        .map_err(|e| format!("ctl write: {e}"))?;
+    stream
+        .write_all(b"\n")
+        .map_err(|e| format!("ctl write newline: {e}"))?;
+    stream
+        .shutdown(Shutdown::Write)
+        .map_err(|e| format!("ctl shutdown: {e}"))?;
+    let mut out = String::new();
+    stream
+        .read_to_string(&mut out)
+        .map_err(|e| format!("ctl read: {e}"))?;
+    Ok(out)
+}
+
 fn wait_until<F: FnMut(&LockClientState) -> bool>(
     conn: &Connection,
     queue: &mut EventQueue<LockClientState>,
@@ -325,6 +357,9 @@ pub fn run_lock_client(args: &[String]) -> Result<(), String> {
     let mut status_path: Option<PathBuf> = None;
     let mut input_proof: Option<PathBuf> = None;
     let mut unlock_file: Option<PathBuf> = None;
+    let mut ctl_socket: Option<PathBuf> = None;
+    let mut takeover = false;
+    let mut auth_file: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -350,6 +385,9 @@ pub fn run_lock_client(args: &[String]) -> Result<(), String> {
             "--status" => status_path = Some(PathBuf::from(value("--status")?)),
             "--input-proof" => input_proof = Some(PathBuf::from(value("--input-proof")?)),
             "--unlock-file" => unlock_file = Some(PathBuf::from(value("--unlock-file")?)),
+            "--ctl-socket" => ctl_socket = Some(PathBuf::from(value("--ctl-socket")?)),
+            "--auth-file" => auth_file = Some(PathBuf::from(value("--auth-file")?)),
+            "--takeover" => takeover = true,
             other => return Err(format!("unknown lock-client argument: {other}")),
         }
         i += 1;
@@ -414,9 +452,55 @@ pub fn run_lock_client(args: &[String]) -> Result<(), String> {
     );
 
     let mut state = LockClientState::new(status_path.clone(), input_proof);
+    if takeover {
+        let ctl = ctl_socket
+            .as_ref()
+            .ok_or_else(|| "--ctl-socket required with --takeover".to_string())?;
+        let response = ctl_exchange(ctl, "lock-takeover-challenge")?;
+        let nonce = response
+            .lines()
+            .find_map(|line| {
+                let trimmed = line.trim();
+                let start = trimmed.find("nonce=")? + "nonce=".len();
+                trimmed[start..]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+            .ok_or_else(|| format!("takeover challenge failed: {response}"))?;
+        state.record_status(&format!("takeover-challenge {nonce}"));
+        let authorized = auth_file.as_ref().is_some_and(|path| {
+            fs::read_to_string(path)
+                .map(|text| text.lines().any(|line| line.trim() == "allow-takeover"))
+                .unwrap_or(false)
+        });
+        if authorized {
+            let response = ctl_exchange(ctl, &format!("lock-takeover-authorize {nonce}"))?;
+            if !response.starts_with("ok") {
+                state.record_status("auth-rejected");
+                return Err(format!("takeover authorize failed: {response}"));
+            }
+            state.record_status("auth-ok");
+        } else {
+            state.record_status("auth-denied");
+        }
+    }
     let lock = lock_manager.lock(&qh, ());
-    let lock_surface = lock.get_lock_surface(&surface, &output, &qh, ());
     state.record_status("requested");
+    conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+    // A denied lock request receives `finished` immediately; an accepted one
+    // receives nothing until get_lock_surface. Wait briefly for a rejection so
+    // the fixture never sends get_lock_surface on an already-finished lock.
+    let reject_deadline = Instant::now() + Duration::from_millis(100);
+    while state.finished == 0 && Instant::now() < reject_deadline {
+        pump_dispatch(&conn, &mut event_queue, &mut state)?;
+    }
+    if state.finished > 0 {
+        state.record_status("rejected");
+        conn.flush().map_err(|e| format!("flush rejected: {e:?}"))?;
+        return Ok(());
+    }
+    let lock_surface = lock.get_lock_surface(&surface, &output, &qh, ());
     conn.flush().map_err(|e| format!("flush: {e:?}"))?;
 
     wait_until(
@@ -424,9 +508,14 @@ pub fn run_lock_client(args: &[String]) -> Result<(), String> {
         &mut event_queue,
         &mut state,
         Duration::from_secs(10),
-        "lock surface configure",
-        |s| !s.configures.is_empty(),
+        "lock surface configure or finished",
+        |s| !s.configures.is_empty() || s.finished > 0,
     )?;
+    if state.finished > 0 {
+        state.record_status("rejected");
+        conn.flush().map_err(|e| format!("flush rejected: {e:?}"))?;
+        return Ok(());
+    }
     let (serial, _, _) = state.configures.last().copied().expect("configure");
     lock_surface.ack_configure(serial);
     surface.attach(Some(&buffer), 0, 0);

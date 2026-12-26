@@ -374,9 +374,20 @@ static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 pub struct SessionProc {
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
+    pub lock_socket_path: PathBuf,
     pub output_path: PathBuf,
     child: Child,
     pub pid: u32,
+}
+
+fn default_trusted_lockers() -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from(env!("CARGO_BIN_EXE_pikes"))];
+    if let Ok(exe) = std::env::current_exe() {
+        if !out.contains(&exe) {
+            out.push(exe);
+        }
+    }
+    out
 }
 
 struct LaunchSpec<'a> {
@@ -390,6 +401,8 @@ struct LaunchSpec<'a> {
     presenter: Option<&'a str>,
     wm: bool,
     theme_path: Option<&'a Path>,
+    trusted_lockers: Vec<PathBuf>,
+    quarantine_hold: Option<PathBuf>,
 }
 
 impl<'a> LaunchSpec<'a> {
@@ -405,6 +418,8 @@ impl<'a> LaunchSpec<'a> {
             presenter: None,
             wm: false,
             theme_path: None,
+            trusted_lockers: default_trusted_lockers(),
+            quarantine_hold: None,
         }
     }
 }
@@ -517,6 +532,40 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
+    /// Launch with no trusted-locker policy configured at all (production
+    /// default fail-closed: every lock request must be rejected).
+    pub fn launch_no_trusted_lockers(stall_ms: u64, retire_ms: u64) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.trusted_lockers.clear();
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with an explicit trusted-locker executable allowlist.
+    pub fn launch_with_trusted_lockers(
+        stall_ms: u64,
+        retire_ms: u64,
+        trusted_lockers: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.trusted_lockers = trusted_lockers.to_vec();
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with the test-only deterministic quarantine-hold simulation path.
+    pub fn launch_quarantine_hold(stall_ms: u64, retire_ms: u64, hold_path: &Path) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.quarantine_hold = Some(hold_path.to_path_buf());
+        Self::launch_internal(spec)
+    }
+
+    /// Arena transport with the test-only quarantine-hold simulation path.
+    pub fn launch_arena_quarantine_hold(stall_ms: u64, retire_ms: u64, hold_path: &Path) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.snapshot_transport = Some("arena");
+        spec.quarantine_hold = Some(hold_path.to_path_buf());
+        Self::launch_internal(spec)
+    }
+
     /// Benchmark-only monolith: same authority/protocol/snapshot/compose path
     /// with presentation in-process (no worker process, memfd or IPC).
     pub fn launch_bench_in_process() -> Self {
@@ -545,6 +594,8 @@ impl SessionProc {
             presenter,
             wm,
             theme_path,
+            trusted_lockers,
+            quarantine_hold,
         } = spec;
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -592,12 +643,19 @@ impl SessionProc {
         if let Some(theme_path) = theme_path {
             cmd.arg("--theme").arg(theme_path);
         }
+        for trusted in &trusted_lockers {
+            cmd.arg("--trusted-locker").arg(trusted);
+        }
+        if let Some(hold) = quarantine_hold {
+            cmd.arg("--test-quarantine-hold").arg(hold);
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
         let child = cmd.spawn().expect("spawn pikes session");
         let pid = child.id();
         let socket_path = runtime_dir.join("wayland-0");
+        let lock_socket_path = runtime_dir.join("wayland-0-lock");
         let output_path = runtime_dir.join("headless-0.frame");
         let ready = runtime_dir.join("ready");
         wait_until(
@@ -609,6 +667,7 @@ impl SessionProc {
         Self {
             runtime_dir,
             socket_path,
+            lock_socket_path,
             output_path,
             child,
             pid,

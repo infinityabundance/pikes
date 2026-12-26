@@ -203,6 +203,12 @@ pub enum LockEventKind {
     ClientLost = 8,
     WorkerFenced = 9,
     ProtocolRejected = 10,
+    RejectedUnauthorized = 11,
+    RejectedQuarantine = 12,
+    TakeoverChallenge = 13,
+    TakeoverAuthorized = 14,
+    TakeoverRejected = 15,
+    TakeoverStarted = 16,
 }
 
 /// Closed seat lifecycle event codes with counts only.
@@ -244,6 +250,7 @@ pub enum FaultKind {
 pub enum SpawnRefuseReason {
     NoOutput = 1,
     AlreadyAttached = 2,
+    QuarantineFull = 3,
 }
 
 /// Closed IPC rejection reason codes.

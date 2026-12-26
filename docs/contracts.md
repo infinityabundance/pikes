@@ -14,7 +14,8 @@ deterministic-client court in §21 (the default session mode remains the
 M0/M1 unmanaged stacked-toplevel contract; no broad Hyprland/Quickshell
 compatibility claim). M1.3 adds the bounded layer-shell panel/theme subset in
 §23; M1.4 adds only the bounded fail-closed `ext-session-lock-v1` subset in
-§25 (no authentication/PAM UI, no physical input, no guest-local seat/
+§25 (trusted-locker policy and delegated-authenticated takeover, no PAM/
+credential handling in the authority, no physical input, no guest-local seat/
 virtual-device input yet). M2 Step 0 adds only the compile-only probe
 contract in §12; no runtime accelerated behavior is implemented.
 
@@ -2759,14 +2760,16 @@ full 100k campaign).
   authority-owned `ext-session-lock-v1` **version 1** subset on the fixed
   headless software output. The pinned `wayland-protocols 0.32.8` staging
   protocol XML/API is used (the `staging` cargo feature was already cached in
-  `Cargo.lock`; no new crates or network). This is **session-lock state and
-  secure scene/input isolation only**: there is **no authentication/PAM UI,
-  password or credential handling**, no physical input (evdev/libinput/udev),
-  no seatd/logind/libseat/VT switching, **no guest-local seat management or
-  virtual-device input yet** (explicitly remaining M1.4 work), no GPU/DRM/
-  physical scanout, no multi-output/hotplug, no lock-client takeover/recovery
-  path and no Omarchy lock-plugin/Quickshell compatibility claim. Only the
-  bounded headless lab software SHM worker is used.
+  `Cargo.lock`; no new crates or network). This is **session-lock state,
+  trusted-locker authorization, delegated-authenticated takeover and secure
+  scene/input isolation only**: the authority has **no PAM UI, password or
+  credential handling** (real authentication lives in the trusted locker
+  process; the lab fixture uses a documented test-only local credential
+  file), no physical input (evdev/libinput/udev), no seatd/logind/libseat/VT
+  switching, **no guest-local seat management or virtual-device input yet**
+  (explicitly remaining M1.4 work), no GPU/DRM/physical scanout, no
+  multi-output/hotplug and no Omarchy lock-plugin/Quickshell compatibility
+  claim. Only the bounded headless lab software SHM worker is used.
 - **Advertised protocol/globals and bounds:** the authority creates only
   `ext_session_lock_manager_v1` v1 (`lock`, `destroy`). Clients bind
   `ext_session_lock_v1` v1 (`get_lock_surface`, `unlock_and_destroy`,
@@ -2791,10 +2794,12 @@ full 100k campaign).
   session fail-closed (never auto-unlocked).
 - **Authority-owned lock state machine (survives worker replacement):**
   `SessionLockPhase` is `Unlocked -> Engaging -> Locked -> Unlocked` with a
-  terminal fail-closed `Lost` phase. All lock state (`lock_phase`, owning
-  connection/object, lock surfaces, per-output committed evidence, lock content
-  order, retained secret blank layer, pre-lock WM focus) is authority state and
-  is never held by the worker.
+  fail-closed `Lost` phase that can leave only through the authenticated
+  trusted-locker takeover handshake (never auto-unlock). All lock state
+  (`lock_phase`, owning connection/object, lock surfaces, per-output committed
+  evidence, lock content order, retained secret blank layer, pre-lock WM
+  focus, trusted-locker/owner history) is authority state and is never held by
+  the worker.
   - **Unlocked:** no lock; second-lock requests are accepted (first lock grant
     moves to `Engaging`).
   - **Engaging:** granted lock request. **Immediately** on grant the authority
@@ -2804,8 +2809,9 @@ full 100k campaign).
     presents a lock-only scene (secure blank at the bottom, committed lock
     surfaces above). If the current worker has any restoration in progress,
     coalesced/pending scene, in-flight presentation or queued outbound message,
-    the authority **fences** it (`Event::WorkerFence`: kill current worker,
-    clear queues/in-flight, advance epoch, spawn a replacement) before sending
+    the authority **fences** it (`Event::WorkerFence`: non-blocking SIGKILL and
+    quarantine the current worker, clear queues/in-flight, advance epoch, spawn
+    a replacement without waiting) before sending
     any locked scene, so queued unlocked content cannot publish after the lock
     request. `locked` is sent only when: (a) the current worker epoch is
     `Running`; (b) the current worker has acknowledged/presented a lock scene
@@ -2839,26 +2845,102 @@ full 100k campaign).
     without an active lock is a protocol error (`invalid_unlock`, connection
     terminated) and fails closed; `destroy` after `locked` is
     `invalid_destroy` and fails closed with retained lock content.
-  - **Lost (fail-closed permanent lock):** lock client disconnect/crash,
+  - **Lost (fail-closed lock):** lock client disconnect/crash,
     protocol-error termination, or `destroy` before/after locked without a
     valid `unlock_and_destroy` moves the session to `Lost`. It **never
-    unlocks** and **never restores ordinary content**: last committed lock
-    surface content is retained (`lock_retain_on_loss=1` where present) or the
-    opaque secure blank remains if no lock surface was committed; ordinary
-    input has no focus (`keyboard_focus=-`, `pointer_focus=-`); ordinary
-    clients stay connected/protocol-valid with hidden retained commits;
-    second lock requests receive `finished`; worker recovery restores the
-    retained lock scene. **Takeover/session-termination policy:** no
-    alternative unlock or lock-client takeover is implemented; only the
-    owning lock object's valid `unlock_and_destroy` unlocks, so a lost lock is
-    permanent until the session authority itself is terminated/restarted
-    (fail-closed; restart is external session-management policy, not a lock
-    protocol path). `destroy` before `locked` is accepted as a valid cancel
-    request but leaves the session fail-closed (returns to `Lost` with blank or
-    retained content as applicable). Destroying the active lock surface while
-    `Locked` (lock object still owned) falls back to the opaque secure blank
-    per protocol while the session remains `Locked` and the owner may still
-    call `unlock_and_destroy`.
+    unlocks** and **never restores ordinary content** without the
+    authenticated trusted takeover below: last committed lock surface content
+    is retained (`lock_retain_on_loss=1` where present) or the opaque secure
+    blank remains if no lock surface was committed; ordinary input has no
+    focus (`keyboard_focus=-`, `pointer_focus=-`); ordinary clients stay
+    connected/protocol-valid with hidden retained commits; second/untrusted
+    lock requests receive `finished`; worker recovery restores the retained
+    lock scene. `destroy` before `locked` is accepted as a valid cancel
+    request but leaves the session fail-closed (`Lost` with blank or retained
+    content as applicable); its connection is recorded and barred from
+    takeover. Destroying the active lock surface while `Locked` (lock object
+    still owned) falls back to the opaque secure blank per protocol while the
+    session remains `Locked` and the owner may still call
+    `unlock_and_destroy`.
+  - **Trusted-locker policy (default fail-closed):** every
+    `ext_session_lock_manager_v1.lock` request is authorized by peer identity
+    and channel, not merely by `Unlocked`: (a) the client must be accepted on
+    the authority's private trusted-locker socket (`<socket>-lock`, mode 0600
+    in the 0700 runtime dir) and not the ordinary Wayland socket; (b) the
+    peer credentials (`SO_PEERCRED` pid/uid via the pinned
+    `wayland-server`/`wayland-backend` API) must match the authority euid; and
+    (c) `/proc/<pid>/exe` must resolve to one of the startup
+    `--trusted-locker PATH` executable allowlist entries (canonicalized once,
+    bounded to `MAX_TRUSTED_LOCKERS=8`). The allowlist defaults empty: with
+    no configured trusted locker policy, **all lock requests are rejected with
+    `finished` without entering `Engaging` and without any display, blank,
+    input, scene or client-state change** (`lock_rejected_requests`,
+    `lock_rejected_unauthorized`, status `trusted_locker_policy=none`).
+    Untrusted clients (ordinary socket, wrong exe, wrong uid, unresolvable
+    `/proc/<pid>/exe`) are bounded rejected with the same counters/journal
+    (`session_lock` `rejected_unauthorized` / `rejected_second`). This is a
+    minimal trusted-executable policy, not a sandbox against a compromised
+    same-uid trusted process or its passed descriptors; production trust is
+    the configured locker executable and the authority still owns all lock
+    state, handshake and fail-closed transitions. Lock engagement is also
+    refused fail-closed while the retired-worker quarantine is full
+    (`lock_rejected_quarantine`).
+  - **Authenticated takeover of `Lost` (delegated authentication):** a new
+    trusted locker connection may take over a `Lost` lock only after an
+    explicit one-shot handshake on the private `ctl.sock`: (1)
+    `lock-takeover-challenge` from a trusted-locker peer (SO_PEERCRED + same
+    executable allowlist/uid check) returns `ok nonce=N` (monotonic one-shot
+    nonce, TTL 5 s, bounded to `MAX_TAKEOVER_CHALLENGES=4`, one outstanding
+    per pid); (2) the trusted locker performs the actual user authentication
+    out of band (in production PAM/etc. inside the trusted locker; the
+    authority never sees credentials) and sends `lock-takeover-authorize
+    NONCE` on the same peer identity; any authorize attempt consumes that
+    peer's outstanding challenge, so wrong/expired/duplicate/replayed nonces
+    are rejected and counted (`lock_takeover_rejected_auth`, journal
+    `takeover_rejected`), with bounded authorizations
+    (`MAX_TAKEOVER_AUTHORIZATIONS=4`, TTL 5 s, one per pid); (3) a `lock`
+    request on the trusted-locker socket from the authorized peer pid/uid
+    consumes the one-shot authorization and enters a fresh `Engaging`
+    takeover: old lost lock records/content are retired (old lock keys
+    removed from the core lock scene through a secure-blank-only `LockScene`,
+    snapshots released, old owner connection/object and any barred prior
+    owner connection cannot authorize), the session stays locked with input
+    isolated and the secure blank maintained, and a fresh lock surface
+    configure/ack/commit plus presented secure frame is still required before
+    `locked`; only then can the new owner's `unlock_and_destroy` restore the
+    retained ordinary scene/input. A worker fence during takeover is
+    non-blocking and keeps the blank/lock-only scene; worker kill during
+    takeover/auth failure keeps fail-closed lock state. Untrusted or
+    unauthenticated takeover attempts receive `finished` with no state/display/
+    input change; repeated hostile attempts are bounded and journaled
+    (`takeover_started`/`takeover_rejected`).
+  - **Non-blocking worker retirement and bounded quarantine:** the authority
+    event loop performs **zero blocking worker operations** (static guard in
+    `tests/authority_boundary.rs` forbids `.wait()`, `waitpid`, thread
+    sleeps, `.output()`, `.status()` in production `src/core`, `src/session`,
+    `src/ipc.rs`, `src/output.rs`, `src/ctl.rs`). Worker failure, stall and
+    lock fencing signal `SIGKILL` without waiting and move the child/ipc pair
+    into a bounded retired-worker quarantine list (`MAX_RETIRED_WORKERS=8`),
+    keeping its epoch in `live_reader_epochs` so arena slots, snapshot/epoch
+    mappings and IPC resources are never reused until a non-blocking
+    `try_wait` proves the child reaped (`retired_workers=0`); retired sockets
+    are drained/rejected through existing stale-completion rules. Epoch
+    isolation is preserved: fencing advances the core epoch, clears outbound
+    queues/shadow/in-flight, rotates to a per-epoch output file and rejects
+    old-epoch completions, so a still-alive old worker can never publish an
+    unlocked frame after lock engagement. The quarantine list is polled by
+    event-loop timers (`RETIRED_POLL_INTERVAL=10 ms` bounded wakeups only
+    while unreaped entries exist) and non-blocking dispatch; at the bound new
+    worker spawns are refused fail-closed (`worker_spawn_refused` reason
+    `quarantine_full`, `quarantine_full_refusals`,
+    `quarantine_spawn_waiting`) and lock engagement/takeover is refused
+    (`lock_rejected_quarantine`), with no unbounded growth. When a quarantined
+    child later reaps (or exits), resources are reclaimed and the refused
+    spawn is retried automatically; a permanently unreapable child stays
+    bounded/quarantined and rejected rather than reused or waited on. The
+    lab-only `--test-quarantine-hold PATH` hook defers `try_wait` while a
+    marker file exists to deterministically simulate an unreapable D-state
+    child; it is a test simulation, never set in production.
   - **Incomplete lock / no evidence:** while a lock is granted but no lock
     surface has committed for every output, the authority keeps the lock in
     `Engaging`, shows only the opaque secure blank (or nothing but the worker
@@ -2914,36 +2996,49 @@ full 100k campaign).
   timeout `PIKES_LOCK_COURT_TIMEOUT=480`; offline, bounded, private runtime/
   home; artifacts `lab/artifacts/lock-court-*` with inner summaries
   `lock-court-real-panel-terminal.txt`, `lock-court-process-client-loss.txt`,
-  `lock-court-worker-recovery-matrix.txt` plus console/cgroup metrics.
+  `lock-court-worker-recovery-matrix.txt`,
+  `lock-court-takeover-auth.txt` plus console/cgroup metrics.
   Scenarios: (1) real unmodified `foot` terminal + real unmodified `waybar`
-  Omarchy theme panel behind a deterministic SHM lock client with `wl_seat`:
-  exact lock-frame pixels (320×240 solid lock color, zero panel/terminal pixels),
-  PTY proof file remains unchanged while locked, lock client receives typed
-  keys/pointer/button/axis proof, focus is on the lock surface (ordinary focus
-  cleared), worker SIGKILL while locked restores exact lock pixels on a new
-  epoch with same connections/PIDs/focus, valid unlock restores panel+tiled
-  terminal pixels byte-exactly (FNV hash equal) and the same PTY connection
-  accepts post-unlock input (`ab` → `ab,gh`), panel/foot PIDs/connections
-  unchanged, FD/RSS bounded (`fd_max <= baseline+16`, RSS delta `<=32 MiB`),
-  clean teardown PIDs gone. (2) real `pikes lock-client` fixture process
-  (feature `lock-fixture`) requests/acks/commits/locks, receives input proof
-  from `ctl.sock` synthetic input, is `SIGKILL`ed: authority enters `Lost`,
-  retains exact lock pixels, second lock gets `finished`, ordinary input is
-  `no-focus`/no events, worker `SIGKILL` during `Lost` replaces the worker
-  and restores the retained lock scene with no replacement connections, and a
-  concurrent output monitor observes only the locked frame (forbidden
-  unlocked-frame samples `0`). (3) deterministic matrix: paused unlocked
-  epoch fenced by lock acquisition (forbidden ordinary frame never
-  published), stale-epoch and duplicate-epoch completion injection while
-  locked (`stale_rejected/duplicates_ignored >=1`, callbacks once, lock pixels
+  Omarchy theme panel behind a deterministic trusted lock client with
+  `wl_seat`: exact lock-frame pixels (320×240 solid lock color, zero panel/
+  terminal pixels), PTY proof file remains unchanged while locked, lock
+  client receives typed keys/pointer/button/axis proof, focus is on the lock
+  surface (ordinary focus cleared), worker SIGKILL while locked restores
+  exact lock pixels on a new epoch with same connections/PIDs/focus, valid
+  unlock restores panel+tiled terminal pixels byte-exactly (FNV hash equal)
+  and the same PTY connection accepts post-unlock input (`ab` → `ab,gh`),
+  panel/foot PIDs/connections unchanged, FD/RSS bounded (`fd_max <=
+  baseline+16`, RSS delta `<=32 MiB`), clean teardown PIDs gone. (2) real
+  `pikes lock-client` fixture process (feature `lock-fixture`) on the trusted
+  socket requests/acks/commits/locks, receives input proof from `ctl.sock`
+  synthetic input, is `SIGKILL`ed: authority enters `Lost`, retains exact
+  lock pixels, second lock gets `finished`, ordinary input is `no-focus`/no
+  events, worker `SIGKILL` during `Lost` replaces the worker and restores the
+  retained lock scene with no replacement connections, and a concurrent
+  output monitor observes only the locked frame (forbidden unlocked-frame
+  samples `0`). (3) deterministic matrix: paused unlocked epoch fenced by
+  lock acquisition (forbidden ordinary frame never published), stale-epoch
+  and duplicate-epoch completion injection while locked
+  (`stale_rejected/duplicates_ignored >=1`, callbacks once, lock pixels
   intact), worker `SIGKILL` during an authorized unlock transition (paused
   after import then killed → replacement restores exact retained ordinary
   frame, no partial/lock leak), and `recv_pause` saturation (80 attempts →
   64 accepted in-flight/16 rejected, lock request fences paused epoch, no
   saturated ordinary frame published, unlock converges to latest retained
-  ordinary frame). All monitors assert forbidden-frame count 0 and court runs
-  are bounded in one container with clean teardown.
-- **Default-suite coverage (no real apps):** `tests/session_lock.rs` (9
+  ordinary frame). (4) trusted-locker/takeover/quarantine court: real
+  `pikes lock-client` process lock → `SIGKILL` → `Lost` (worker kill during
+  lost/auth failure keeps fail-closed), untrusted/unauthenticated takeover
+  rejected (`finished`, still `Lost`, retained pixels), missing/wrong test
+  auth file rejected (`auth-denied`), valid test auth (`auth-ok`) completes
+  challenge+authorize+fresh lock surface/commit/lock then unlock restoring
+  exact ordinary scene/input on the same connection with output monitor
+  `forbidden=0`; plus real-process lock acquisition fencing a paused worker
+  while a test quarantine hold keeps one retired child unreaped (authority
+  status latency bounded, arena slot pinned/quarantined, no unlocked frame
+  leak, reaping after hold release reclaims slot, unlock restores frame).
+  All monitors assert forbidden-frame count 0 and court runs are bounded in
+  one container with clean teardown.
+- **Default-suite coverage (no real apps):** `tests/session_lock.rs` (13
   tests) covers normative lock flow/configure/ack/commit/config serial errors
   and the full lock/lock-surface error matrix (commit before first ack, null
   buffer, dimension mismatch, invalid serial, duplicate output, surface role,
@@ -2955,14 +3050,43 @@ full 100k campaign).
   and clean enter); WM+layer/panel precedence and retained tiled/layer scene
   restoration; lock client disconnect/acquisition loss policy and worker
   recovery of lost lock; worker fence, stale completion rejection and exact
-  unlock restore. Pure unit tests in `src/core/lock.rs` (2) cover the bounded
+  unlock restore; trusted-locker policy fail-closed matrix (no policy default,
+  allowlist mismatch, untrusted ordinary socket channel) with no state/
+  display/input change; authenticated takeover matrix (untrusted, trusted
+  without auth, wrong/replayed one-shot nonce, worker kill during takeover,
+  fresh lock surface/commit/lock, second lock rejection, unlock restoration
+  and input restart); non-blocking fence quarantine with arena slot pinning,
+  responsiveness/latency bounds and release/reclaim; quarantine-bound
+  spawn/lock refusal, bounded hostile attempts and recovery after reaping.
+  Pure unit tests in `src/core/lock.rs` (2) cover the bounded
   constants/secure blank key/handshake state machine. Existing app-court,
   wm-court, layer-court, faults, boundary, and default suites remain green.
+- **Budgets and guards (documented and checked):** zero blocking worker
+  operations in production authority paths (static source guard in
+  `tests/authority_boundary.rs`, 9 boundary tests total; separate worker
+  process EGL waits and non-default guest/DRM court harness orchestration are
+  outside the authority event-loop scope and documented in evidence); zero renderer/GPU/
+  DRM/EGL/GBM/libseat tokens in production core/session/ipc/output/ctl
+  (existing boundary guard); zero LLM/model runtime dependency (the optional
+  diagnostic model remains proposal-only/future and absent from this binary);
+  bounded queues/allocations (existing `MAX_IN_FLIGHT=64`,
+  `MAX_LAYERS`, `MAX_LOCK_SURFACES=4`, `MAX_OUTBOUND_WORKER_MESSAGES=256`,
+  journal/snapshot/control/arena bounds, plus new `MAX_RETIRED_WORKERS=8`,
+  `MAX_TRUSTED_LOCKERS=8`, `MAX_TAKEOVER_CHALLENGES=4`,
+  `MAX_TAKEOVER_AUTHORIZATIONS=4`, TTL 5 s); zero idle-wakeup regression
+  (idle benchmark unchanged; RETIRED_POLL_INTERVAL wakeups occur only while
+  a quarantined worker is unreaped). Footprint measured fresh in the bounded
+  lab (see `docs/evidence.md`): release binary 25,866,096 bytes, `ldd` only
+  `libgcc_s.so.1`/`libc.so.6`/`ld-linux`, 64 unique normal Rust dependency
+  crates (70 including build edges), authority RSS baseline ~6.4–7.3 MiB
+  across headless/software courts; no heavyweight verification tooling added.
 
-**Honest remaining M1.4 gaps:** no authentication/PAM input UI or password
-verification (lock client is a test fixture only); no physical keyboard/pointer/
-seat device ownership; no seatd/logind/libseat/VT switching or login session;
-no guest-local seat management or virtual-device input (remaining M1.4 work);
-no lock-client restart/takeover or session-termination command beyond external
-authority process termination; no multi-output lock evidence (one fixed output);
-no GPU/DRM/physical scanout; no nested/physical session evidence.
+**Honest remaining M1.4 gaps:** no PAM implementation, password or credential
+handling in the authority—real authentication is delegated to the trusted
+locker process (the lab fixture's runtime credential file is a test-only
+mechanism, not production authentication); no physical keyboard/pointer/seat
+device ownership; no seatd/logind/libseat/VT switching or login session; no
+guest-local seat management or virtual-device input (remaining M1.4 work); no
+session-termination command beyond external authority process termination;
+no multi-output lock evidence (one fixed output); no GPU/DRM/physical scanout;
+no nested/physical session evidence.

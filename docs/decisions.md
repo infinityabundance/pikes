@@ -3526,3 +3526,92 @@ integration or model is implemented.
   and prove lock survives device/session transitions); or lock content can
   include transparent/ARGB blending (authority blank underlay or opaque
   validation must remain enforced).
+
+## D49 — Non-blocking worker fencing/quarantine and trusted-locker authorization with delegated authenticated takeover
+
+- **Decision:** (a) Authority worker retirement never waits: failure, stall
+  and lock fencing signal `SIGKILL` and move the child/ipc pair into a bounded
+  retired-worker quarantine (`MAX_RETIRED_WORKERS=8`) whose epoch stays in
+  `live_reader_epochs` until a non-blocking `try_wait` proves reaping; the
+  event loop polls with bounded timers (`RETIRED_POLL_INTERVAL=10 ms`) and
+  rejects stale completions through the existing epoch rules. At the bound,
+  new spawns (`worker_spawn_refused` reason `quarantine_full`) and lock
+  engagement/takeover (`lock_rejected_quarantine`) are refused fail-closed and
+  retried after reap; no resource is reused before proven retirement.
+  (b) Session-lock requests require a configured trusted-locker policy,
+  default fail-closed: a separate private `<socket>-lock` channel (mode 0600
+  in a 0700 runtime dir), `SO_PEERCRED` same-uid and `/proc/<pid>/exe` matching
+  a startup `--trusted-locker PATH` allowlist (canonicalized, bounded to 8
+  entries). Empty allowlist rejects every lock request with `finished` and no
+  state/display/input change. (c) A `Lost` lock is recoverable only by a new
+  trusted locker that completes a one-shot challenge→authorize handshake on
+  `ctl.sock` (bounded nonces/authorizations, 5 s TTL, one per pid, consumed on
+  any attempt/takeover) and then requests a fresh lock on the trusted channel;
+  the authority retires the old lock content/records, keeps the session
+  locked with input isolated and only the secure blank until a fresh lock
+  surface configure/ack/commit/secure presentation, and only then allows the
+  new owner's `unlock_and_destroy`. Real user authentication is delegated to
+  the trusted locker (production PAM/etc.); the authority enforces identity,
+  channel, handshake order, one-shot nonce, epoch fence and fail-closed
+  transitions. The lab fixture uses a runtime credential file only for tests;
+  it is not a production authentication mechanism.
+- **Alternatives:** keeping blocking `child.kill()+child.wait()` (rejected:
+  an uninterruptible child can hang the authority and stall input/protocol/
+  lock transitions); sleeping or blocking-reap loops (rejected: same stall and
+  static-guard forbidden); dropping a retired worker's epoch/resources
+  immediately after `SIGKILL` (rejected: an unkillable or slow-exit child
+  could still read/reuse arena slots and publish stale output); unbounded
+  quarantine or evicting old quarantined children with blocking waits
+  (rejected: unbounded growth or authority stall; fail-closed refusal is
+  bounded); trusting any client merely because the session is `Unlocked`
+  (rejected: a hostile client can lock and disconnect into permanent `Lost`);
+  implementing password/PAM parsing in the authority core (rejected: authority
+  stays small and avoids credential handling; compatibility lets the trusted
+  locker own authentication); permanent-unrecoverable `Lost` (rejected as a
+  sole recovery path: a new trusted authenticated locker can take over while
+  the old connection/objects cannot authorize); pid-only or token-in-repo
+  trust (rejected: pid reuse/spoofing and committed secrets; exe allowlist +
+  private channel + same-uid + peer creds is minimal and auditable); adding a
+  new Cargo crate or protocol for auth (rejected: existing `SO_PEERCRED`,
+  `/proc`, pinned `ctl.sock` and `ext-session-lock-v1` suffice).
+- **Risk / honest limits:** the trusted-locker policy is a minimal
+  executable/channel/uid policy, not a sandbox against a compromised same-uid
+  allowed executable or descriptors passed from it; `/proc` must be available
+  for `/proc/<pid>/exe` resolution (unreadable/unknown pid fails closed); the
+  test-only `--test-quarantine-hold` hook simulates an unreapable D-state
+  child deterministically rather than creating a real kernel D-state, while
+  real `SIGKILL` responsiveness is also measured with a paused/blocked worker;
+  the authority still does no credential verification (delegated to the
+  trusted locker), still has no physical input/seatd/logind/VT, no
+  multi-output lock evidence and no GPU/DRM/physical scanout. The takeover
+  handshake is a local trusted-locker control channel, not a public protocol.
+- **Acceptance (fresh bounded-lab artifacts in `docs/evidence.md`):**
+  `./lab/run test` **183 passed + 11 ignored** (78 lib, 10 app_protocol, 9
+  authority_boundary including the new no-blocking-wait static guard, 14
+  bench, 1 faults, 8 hostile, 7 input, 22 integration, 4 journal, 5
+  layer_shell, **13 session_lock**, 12 wm; ignored 2 app_terminal, 1
+  faults_extended, 2 layer_court, **4 lock_court**, 2 wm_court);
+  `./lab/run lock-court` **4/4** (new authenticated-takeover + quarantine-fence
+  scenario, real foot/waybar and process loss/recovery scenarios unchanged);
+  `./lab/run faults` **101/101 copy + 101/101 arena**; app-court 2/2,
+  wm-court 2/2, layer-court 2/2; `./lab/run seam` boundary 9/9 + feature
+  clippy; lock-fixture feature clippy exit 0; bounded headless
+  `faults-extended --shard 0 --shards 100 --debug` **1000/1000** and bounded
+  WM `faults-extended --suite wm --shard 0 --shards 100 --debug`
+  **1000/1000**; short guest synthetic `drm-session-court --count 2` PASS
+  (QEMU TCG/VKMS only, not physical); fmt-fix/fmt/clippy PASS; fresh release
+  footprint 25,866,096
+  bytes, `ldd` only `libgcc_s.so.1`/`libc.so.6`/`ld-linux`, 64 normal / 70
+  all-edge unique Rust crates, authority RSS baseline ~6.4–7.3 MiB. Full
+  100,000-recovery campaign **NOT RUN** (recovery supervision/retirement code
+  changed, so the bounded 1000/1000 shard smoke and 101×2 faults court were
+  run instead; justify the bounded shard and keep the gate open for a full
+  campaign before a recovery milestone claim).
+- **Reverse if:** real authentication integration moves into the authority or
+  a standard Wayland locker-auth protocol is adopted (replace the local
+  control handshake while preserving fail-closed/no-credential handling);
+  multiple trusted locker identities or per-session configuration files are
+  needed (extend the bounded allowlist with explicit config semantics);
+  hardware-supported pidfd/unreapable-child handling becomes available and
+  eliminates the need for the quarantine poll; or multi-output/seatd
+  integration changes lock ownership/evidence rules.

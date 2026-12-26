@@ -19,7 +19,9 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
 use rustix::io::{fcntl_setfd, FdFlags};
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
+use rustix::net::sockopt::socket_peercred;
 use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
+use rustix::process::geteuid;
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
@@ -85,6 +87,20 @@ const SECURE_BLANK_SURFACE: SurfaceKey = SurfaceKey {
     surface: 0,
 };
 const DEFAULT_RETIRE_GRACE_MS: u64 = 3000;
+/// Maximum retired worker processes kept in the non-blocking quarantine list.
+/// A worker is quarantined (and its epoch/resources pinned) from retirement
+/// until `try_wait` proves it reaped; at this bound new worker spawns and new
+/// lock engagement are refused fail-closed until a quarantined worker reaps.
+pub(crate) const MAX_RETIRED_WORKERS: usize = 8;
+/// Poll interval used by the event loop while a quarantined worker is awaiting
+/// non-blocking reap. Bounded timer wakeups only while a retired worker lives.
+const RETIRED_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Maximum configured trusted-locker executable allowlist entries.
+const MAX_TRUSTED_LOCKERS: usize = 8;
+/// Bounded one-shot takeover challenge / authorization tables.
+const MAX_TAKEOVER_CHALLENGES: usize = 4;
+const MAX_TAKEOVER_AUTHORIZATIONS: usize = 4;
+const TAKEOVER_TTL: Duration = Duration::from_secs(5);
 /// xdg_toplevel `state` wire value for `activated` (xdg-shell v1/v5).
 const XDG_TOPLEVEL_STATE_ACTIVATED: u8 = 4;
 /// Upper bound for the one-line status layout description.
@@ -112,8 +128,19 @@ const MAX_CONTROL_REAPS_PER_ITERATION: usize = 2;
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_millis(1000);
 const CONTROL_MAX_LIFETIME: Duration = Duration::from_secs(5);
 
+/// Peer credentials captured at accept time for a private control connection.
+/// Used only to gate authenticated takeover commands; ordinary control
+/// commands keep their existing trusted-local harness semantics.
+#[derive(Clone, Copy, Debug)]
+struct ControlPeer {
+    pid: i32,
+    uid: u32,
+    trusted_locker: bool,
+}
+
 struct ControlConnection {
     stream: UnixStream,
+    peer: Option<ControlPeer>,
     read_buf: [u8; MAX_CONTROL_LINE_BYTES],
     read_len: usize,
     response: Vec<u8>,
@@ -124,9 +151,10 @@ struct ControlConnection {
 }
 
 impl ControlConnection {
-    fn new(stream: UnixStream, now: Instant) -> Self {
+    fn new(stream: UnixStream, peer: Option<ControlPeer>, now: Instant) -> Self {
         Self {
             stream,
+            peer,
             read_buf: [0u8; MAX_CONTROL_LINE_BYTES],
             read_len: 0,
             response: Vec::new(),
@@ -219,6 +247,13 @@ pub struct SessionConfig {
     pub theme_path: Option<PathBuf>,
     /// XRGB output background/root clear color (updated from `theme_path`).
     pub background: [u8; 4],
+    /// Configured trusted-locker executable allowlist (canonical paths). Empty
+    /// defaults fail-closed: every session-lock request is rejected.
+    pub trusted_lockers: Vec<PathBuf>,
+    /// Test-only deterministic simulation hook: while this path exists, retired
+    /// worker processes are kept quarantined without `try_wait` reaping to
+    /// simulate an unreapable (D-state) child. Never set in production.
+    pub test_quarantine_hold: Option<PathBuf>,
 }
 
 impl SessionConfig {
@@ -237,6 +272,8 @@ impl SessionConfig {
             wm_enabled: false,
             theme_path: None,
             background: crate::backend::software::BACKGROUND,
+            trusted_lockers: Vec::new(),
+            test_quarantine_hold: None,
         }
     }
 }
@@ -417,6 +454,17 @@ impl SessionLockPhase {
     }
 }
 
+/// Policy decision for an `ext_session_lock_manager_v1.lock` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockRequestDecision {
+    AcceptNew,
+    AcceptTakeover,
+    RejectUnauthorized,
+    RejectTakeoverUnauthorized,
+    RejectBusy,
+    RejectQuarantine,
+}
+
 /// Authority-owned lock surface protocol state (minimal
 /// `ext_session_lock_surface_v1` subset).
 pub(crate) struct LockSurfaceRecord {
@@ -472,6 +520,8 @@ pub struct PikesClientData {
     pub connection: ConnectionId,
     pub compositor_state: CompositorClientState,
     pub registry: Arc<ClientRegistry>,
+    /// True only for connections accepted on the private trusted-locker socket.
+    pub trusted_locker_channel: bool,
 }
 
 impl fmt::Debug for PikesClientData {
@@ -535,9 +585,30 @@ impl ClientRegistry {
 struct RetiredWorker {
     ipc: Option<OwnedFd>,
     child: Option<Child>,
+    /// Instant at which SIGKILL must be sent (immediate for failure/fence
+    /// retirement; `worker_retire_grace_ms` after a stall retirement).
     deadline: Instant,
     /// Worker epoch this process belongs to (for arena slot quarantine).
     epoch: u64,
+    /// True once SIGKILL has been signalled; the entry then remains quarantined
+    /// until `try_wait` proves the child reaped.
+    sigkill_sent: bool,
+}
+
+/// One-shot takeover challenge issued to a trusted-locker control connection.
+struct TakeoverChallenge {
+    nonce: u64,
+    pid: u32,
+    uid: u32,
+    deadline: Instant,
+}
+
+/// One-shot takeover authorization bound to the peer pid/uid of a new trusted
+/// locker connection. Consumed by the next Lost lock request from that peer.
+struct TakeoverAuthorization {
+    pid: u32,
+    uid: u32,
+    deadline: Instant,
 }
 
 /// An arena slot awaiting retirement. `reader_epochs` lists every worker epoch
@@ -743,6 +814,9 @@ fn arena_slot_reusable(
 
 struct WorkerRuntime {
     child: Option<Child>,
+    /// Epoch whose replacement spawn was refused only because the retired
+    /// quarantine list was full; retried when a quarantined worker reaps.
+    quarantine_spawn_waiting: Option<u64>,
     ipc: Option<OwnedFd>,
     worker_pid: Option<u32>,
     started_at: Option<Instant>,
@@ -760,6 +834,7 @@ impl WorkerRuntime {
     fn new(now: Instant) -> Self {
         Self {
             child: None,
+            quarantine_spawn_waiting: None,
             ipc: None,
             worker_pid: None,
             started_at: None,
@@ -825,6 +900,17 @@ pub struct SessionState {
     secure_blank_layer: Option<Layer>,
     pre_lock_wm_focus: Option<SurfaceKey>,
     lock_rejected_requests: u64,
+    lock_rejected_unauthorized: u64,
+    lock_rejected_quarantine: u64,
+    lock_lost_owner_connection: Option<ConnectionId>,
+    lock_takeover_nonce_next: u64,
+    lock_takeover_challenges: Vec<TakeoverChallenge>,
+    lock_takeover_authorizations: Vec<TakeoverAuthorization>,
+    lock_takeover_challenge_count: u64,
+    lock_takeover_authorized_count: u64,
+    lock_takeover_rejected_auth: u64,
+    lock_takeovers: u64,
+    quarantine_refusals: u64,
     lock_unlocks: u64,
     lock_surface_commits: u64,
     /// Surfaces that have performed at least one wl_surface commit (used for
@@ -2591,6 +2677,10 @@ impl SessionState {
             self.set_last_error("refusing to spawn while a worker is attached");
             return Err("worker already attached".to_string());
         }
+        if self.worker.retired.len() >= MAX_RETIRED_WORKERS {
+            self.note_quarantine_spawn_refused(epoch);
+            return Ok(());
+        }
         let (parent_fd, child_fd) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -2703,8 +2793,131 @@ impl SessionState {
         Ok(())
     }
 
-    fn retire_or_kill_current(&mut self, reason: FailureReason) {
+    fn quarantine_hold_active(&self) -> bool {
+        self.config
+            .test_quarantine_hold
+            .as_deref()
+            .is_some_and(|path| path.exists())
+    }
+
+    /// Non-blocking retire/reap of a worker child/ipc pair. Never waits on the
+    /// child: if the child is conclusively reaped it is released immediately;
+    /// otherwise SIGKILL is signalled (immediately or at the stall grace
+    /// deadline) and the pair is moved into the bounded retired-worker
+    /// quarantine list until a later `try_wait` proves reaping. Returns
+    /// `(had_child, quarantined)`.
+    fn quarantine_or_reap(
+        &mut self,
+        child: Option<Child>,
+        ipc: Option<OwnedFd>,
+        epoch: u64,
+        kill_now: bool,
+    ) -> (bool, bool) {
+        let had_child = child.is_some();
+        let had_ipc = ipc.is_some();
+        let mut child = child;
+        let mut ipc = ipc;
         let now = Instant::now();
+        let hold = self.quarantine_hold_active();
+        let mut alive = false;
+        if let Some(handle) = child.as_mut() {
+            if hold {
+                alive = true;
+            } else {
+                match handle.try_wait() {
+                    Ok(Some(_)) => {
+                        child = None;
+                    }
+                    Ok(None) | Err(_) => {
+                        alive = true;
+                    }
+                }
+            }
+        }
+        if !alive {
+            // No child handle, or the child is proven reaped. No quarantine
+            // entry is needed; the parent IPC end is dropped (peer is gone).
+            drop(ipc);
+            return (had_child, false);
+        }
+        if kill_now {
+            if let Some(handle) = child.as_mut() {
+                let _ = handle.kill();
+            }
+        }
+        let deadline = if kill_now {
+            now
+        } else {
+            now + Duration::from_millis(self.config.worker_retire_grace_ms)
+        };
+        if self.worker.retired.len() >= MAX_RETIRED_WORKERS {
+            // Invariant: spawn is refused at the bound, so a current worker (and
+            // thus another retirement) cannot exist while the list is full. Keep
+            // the defensive counter without ever dropping an unreaped child.
+            self.quarantine_refusals = self.quarantine_refusals.saturating_add(1);
+        }
+        self.worker.retired.push(RetiredWorker {
+            ipc: ipc.take(),
+            child,
+            deadline,
+            epoch,
+            sigkill_sent: kill_now,
+        });
+        let _ = had_ipc;
+        (had_child, true)
+    }
+
+    fn note_quarantine_spawn_refused(&mut self, epoch: WorkerEpoch) {
+        self.spawn_refusals = self.spawn_refusals.saturating_add(1);
+        self.quarantine_refusals = self.quarantine_refusals.saturating_add(1);
+        self.worker.quarantine_spawn_waiting = Some(epoch.0);
+        self.record_journal_at(
+            epoch.0,
+            JournalEvent::WorkerSpawnRefused {
+                reason: SpawnRefuseReason::QuarantineFull,
+                output_epoch: self.output_epoch,
+            },
+        );
+        self.set_last_error(format!(
+            "refusing to spawn worker epoch {}: retired worker quarantine full ({}/{})",
+            epoch.0,
+            self.worker.retired.len(),
+            MAX_RETIRED_WORKERS
+        ));
+    }
+
+    /// Retry a spawn that was refused only because quarantined retired workers
+    /// filled the bound. Called only after a retired entry is conclusively
+    /// reaped; never blocks or spins.
+    fn retry_quarantine_spawn(&mut self) {
+        let Some(epoch) = self.worker.quarantine_spawn_waiting else {
+            return;
+        };
+        if self.worker.retired.len() >= MAX_RETIRED_WORKERS {
+            return;
+        }
+        if self.core.epoch.0 != epoch || self.core.phase != WorkerPhase::Recovering {
+            self.worker.quarantine_spawn_waiting = None;
+            return;
+        }
+        if self.worker.child.is_some() || self.worker.ipc.is_some() {
+            self.worker.quarantine_spawn_waiting = None;
+            return;
+        }
+        self.worker.quarantine_spawn_waiting = None;
+        if let Err(msg) = self.spawn_worker(WorkerEpoch(epoch)) {
+            self.set_last_error(msg);
+            self.record_journal_at(
+                epoch,
+                JournalEvent::WorkerSpawnFailed {
+                    reason: failure_code(FailureReason::SpawnFailed),
+                },
+            );
+            self.handle_worker_failure(WorkerEpoch(epoch), FailureReason::SpawnFailed, 0);
+        }
+    }
+
+    fn retire_or_kill_current(&mut self, reason: FailureReason) {
         // The current epoch can no longer apply pending layer operations.
         // Older epochs remain quarantined via `retired` until reaped.
         self.clear_worker_outbound();
@@ -2713,52 +2926,25 @@ impl SessionState {
         self.worker.worker_pid = None;
         self.worker.started_at = None;
         self.worker.current_fault_marker = None;
-        let code = failure_code(reason);
-        match (self.worker.child.take(), self.worker.ipc.take()) {
-            (Some(mut child), Some(ipc)) => {
-                let alive = matches!(child.try_wait(), Ok(None));
-                if reason == FailureReason::Stall && alive {
-                    while let Some(old) = self.worker.retired.pop() {
-                        kill_and_reap(old);
-                    }
-                    let deadline = now + Duration::from_millis(self.config.worker_retire_grace_ms);
-                    self.worker.retired.push(RetiredWorker {
-                        ipc: Some(ipc),
-                        child: Some(child),
-                        deadline,
-                        epoch: self.core.epoch.0,
-                    });
-                    self.record_journal(JournalEvent::WorkerRetired {
-                        reason: code,
-                        killed: false,
-                    });
-                } else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(ipc);
-                    self.record_journal(JournalEvent::WorkerRetired {
-                        reason: code,
-                        killed: true,
-                    });
-                }
-            }
-            (Some(mut child), None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                self.record_journal(JournalEvent::WorkerRetired {
-                    reason: code,
-                    killed: true,
-                });
-            }
-            (None, Some(ipc)) => {
-                drop(ipc);
-                self.record_journal(JournalEvent::WorkerRetired {
-                    reason: code,
-                    killed: false,
-                });
-            }
-            (None, None) => {}
+        let child = self.worker.child.take();
+        let ipc = self.worker.ipc.take();
+        if child.is_none() && ipc.is_none() {
+            return;
         }
+        let code = failure_code(reason);
+        let had_child = child.is_some();
+        let had_ipc = ipc.is_some();
+        let kill_now = reason != FailureReason::Stall;
+        let (_, quarantined) = self.quarantine_or_reap(child, ipc, self.core.epoch.0, kill_now);
+        let killed = if quarantined {
+            kill_now || !had_ipc
+        } else {
+            had_child
+        };
+        self.record_journal(JournalEvent::WorkerRetired {
+            reason: code,
+            killed,
+        });
     }
 
     fn handle_worker_failure(&mut self, epoch: WorkerEpoch, reason: FailureReason, depth: u32) {
@@ -2929,17 +3115,22 @@ impl SessionState {
                 }
             }
         }
+        let hold = self.quarantine_hold_active();
         if let Some(child) = entry.child.as_mut() {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                entry.child = None;
+            if !hold {
+                if let Ok(Some(_)) = child.try_wait() {
+                    entry.child = None;
+                }
             }
         }
         if entry.ipc.is_none() && entry.child.is_none() {
             keep = false;
         }
-        if keep && Instant::now() >= entry.deadline {
-            kill_and_reap_entry(&mut entry);
-            keep = false;
+        if keep && !entry.sigkill_sent && Instant::now() >= entry.deadline {
+            if let Some(child) = entry.child.as_mut() {
+                let _ = child.kill();
+            }
+            entry.sigkill_sent = true;
         }
         if keep {
             self.worker.retired.push(entry);
@@ -2948,9 +3139,17 @@ impl SessionState {
         }
         self.retired_recv_buf = recv_buf;
         self.flush_arena_retire();
+        if !keep {
+            self.retry_quarantine_spawn();
+        }
     }
 
-    fn accepted_connection(&mut self, listener: &ListeningSocket, display: &mut Display<Self>) {
+    fn accepted_connection(
+        &mut self,
+        listener: &ListeningSocket,
+        trusted_locker_channel: bool,
+        display: &mut Display<Self>,
+    ) {
         loop {
             match listener.accept() {
                 Ok(Some(stream)) => {
@@ -2963,6 +3162,7 @@ impl SessionState {
                         connection,
                         compositor_state: CompositorClientState::default(),
                         registry: self.clients.clone(),
+                        trusted_locker_channel,
                     });
                     match display.handle().insert_client(stream, data) {
                         Ok(_client) => {
@@ -3160,19 +3360,273 @@ impl SessionState {
      * M1.4 authority-owned ext-session-lock state and fail-closed policy.
      */
 
-    pub(super) fn lock_can_accept_request(&self) -> bool {
-        self.lock_phase == SessionLockPhase::Unlocked
+    /// True iff `pid_raw`/`uid` identify a trusted locker process: same uid as
+    /// the authority and `/proc/<pid>/exe` resolves to a configured trusted
+    /// executable path. Empty allowlist is fail-closed (always false).
+    pub(super) fn peer_is_trusted_locker(&self, pid_raw: i32, uid: u32) -> bool {
+        if self.config.trusted_lockers.is_empty() {
+            return false;
+        }
+        if pid_raw <= 0 || uid != geteuid().as_raw() {
+            return false;
+        }
+        let Ok(exe) = fs::read_link(format!("/proc/{pid_raw}/exe")) else {
+            return false;
+        };
+        let exe = fs::canonicalize(&exe).unwrap_or(exe);
+        self.config
+            .trusted_lockers
+            .iter()
+            .any(|allowed| allowed == &exe)
     }
 
-    pub(super) fn note_lock_request_rejected(&mut self, connection: ConnectionId) {
+    fn quarantine_blocks_lock_acceptance(&self) -> bool {
+        if self.config.in_process_presenter {
+            return false;
+        }
+        if self.worker.retired.len() >= MAX_RETIRED_WORKERS {
+            return true;
+        }
+        if self.needs_lock_fence() && self.worker.retired.len() + 1 >= MAX_RETIRED_WORKERS {
+            return true;
+        }
+        false
+    }
+
+    fn prune_takeover_state(&mut self, now: Instant) {
+        self.lock_takeover_challenges
+            .retain(|challenge| now <= challenge.deadline);
+        if self.lock_takeover_challenges.len() > MAX_TAKEOVER_CHALLENGES {
+            let excess = self.lock_takeover_challenges.len() - MAX_TAKEOVER_CHALLENGES;
+            self.lock_takeover_challenges.drain(..excess);
+        }
+        self.lock_takeover_authorizations
+            .retain(|authorization| now <= authorization.deadline);
+        if self.lock_takeover_authorizations.len() > MAX_TAKEOVER_AUTHORIZATIONS {
+            let excess = self.lock_takeover_authorizations.len() - MAX_TAKEOVER_AUTHORIZATIONS;
+            self.lock_takeover_authorizations.drain(..excess);
+        }
+    }
+
+    fn has_takeover_authorization(&self, pid: u32, uid: u32, now: Instant) -> bool {
+        self.lock_takeover_authorizations
+            .iter()
+            .any(|authorization| {
+                authorization.pid == pid
+                    && authorization.uid == uid
+                    && now <= authorization.deadline
+            })
+    }
+
+    fn consume_takeover_authorization(&mut self, pid: u32, uid: u32, now: Instant) -> bool {
+        let Some(index) = self
+            .lock_takeover_authorizations
+            .iter()
+            .position(|authorization| {
+                authorization.pid == pid
+                    && authorization.uid == uid
+                    && now <= authorization.deadline
+            })
+        else {
+            return false;
+        };
+        self.lock_takeover_authorizations.remove(index);
+        true
+    }
+
+    /// Decide a session-lock request from verified peer identity/channel and
+    /// current fail-closed lock state. Consumes a one-shot takeover
+    /// authorization only when a takeover is actually accepted.
+    pub(super) fn lock_request_decision(
+        &mut self,
+        channel_trusted: bool,
+        pid_raw: i32,
+        uid: u32,
+        connection: ConnectionId,
+    ) -> LockRequestDecision {
+        let now = Instant::now();
+        self.prune_takeover_state(now);
+        let phase = self.lock_phase;
+        let trusted = channel_trusted && self.peer_is_trusted_locker(pid_raw, uid);
+        if !trusted {
+            // Untrusted/bad-policy requests never change state or counters that
+            // imply authorization; rejection accounting is recorded by caller.
+            return LockRequestDecision::RejectUnauthorized;
+        }
+        if pid_raw <= 0 {
+            return LockRequestDecision::RejectUnauthorized;
+        }
+        match phase {
+            SessionLockPhase::Unlocked => {
+                if self.quarantine_blocks_lock_acceptance() {
+                    LockRequestDecision::RejectQuarantine
+                } else {
+                    LockRequestDecision::AcceptNew
+                }
+            }
+            SessionLockPhase::Engaging | SessionLockPhase::Locked => {
+                LockRequestDecision::RejectBusy
+            }
+            SessionLockPhase::Lost => {
+                if self.lock_lost_owner_connection == Some(connection) {
+                    return LockRequestDecision::RejectUnauthorized;
+                }
+                let pid = pid_raw as u32;
+                if !self.has_takeover_authorization(pid, uid, now) {
+                    return LockRequestDecision::RejectTakeoverUnauthorized;
+                }
+                if self.quarantine_blocks_lock_acceptance() {
+                    return LockRequestDecision::RejectQuarantine;
+                }
+                if self.consume_takeover_authorization(pid, uid, now) {
+                    LockRequestDecision::AcceptTakeover
+                } else {
+                    LockRequestDecision::RejectTakeoverUnauthorized
+                }
+            }
+        }
+    }
+
+    pub(super) fn reject_lock_request(
+        &mut self,
+        connection: ConnectionId,
+        decision: LockRequestDecision,
+    ) {
         self.lock_rejected_requests = self.lock_rejected_requests.saturating_add(1);
+        let event = match decision {
+            LockRequestDecision::RejectUnauthorized => {
+                self.lock_rejected_unauthorized = self.lock_rejected_unauthorized.saturating_add(1);
+                self.set_last_error("session lock request rejected: untrusted locker");
+                crate::core::journal::LockEventKind::RejectedUnauthorized
+            }
+            LockRequestDecision::RejectTakeoverUnauthorized => {
+                self.lock_takeover_rejected_auth =
+                    self.lock_takeover_rejected_auth.saturating_add(1);
+                self.set_last_error(
+                    "session lock request rejected: authenticated trusted takeover required",
+                );
+                crate::core::journal::LockEventKind::TakeoverRejected
+            }
+            LockRequestDecision::RejectQuarantine => {
+                self.lock_rejected_quarantine = self.lock_rejected_quarantine.saturating_add(1);
+                self.set_last_error(
+                    "session lock request rejected: retired worker quarantine full",
+                );
+                crate::core::journal::LockEventKind::RejectedQuarantine
+            }
+            _ => {
+                self.set_last_error("session lock request rejected: session already locked");
+                crate::core::journal::LockEventKind::RejectedSecond
+            }
+        };
         self.bump_state_generation();
         self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::RejectedSecond,
+            event,
             connection: connection.0,
             count: self.lock_rejected_requests.min(u32::MAX as u64) as u32,
         });
-        self.set_last_error("session lock request rejected: session already locked");
+    }
+
+    fn control_peer_is_trusted(&self, peer: Option<ControlPeer>) -> Option<ControlPeer> {
+        let peer = peer?;
+        if peer.trusted_locker && self.peer_is_trusted_locker(peer.pid, peer.uid) {
+            Some(peer)
+        } else {
+            None
+        }
+    }
+
+    fn issue_takeover_challenge(&mut self, peer: Option<ControlPeer>) -> String {
+        let now = Instant::now();
+        let Some(peer) = self.control_peer_is_trusted(peer) else {
+            self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
+            self.record_journal(JournalEvent::SessionLock {
+                event: crate::core::journal::LockEventKind::TakeoverRejected,
+                connection: 0,
+                count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
+            });
+            return "err unauthorized trusted locker\n".to_string();
+        };
+        if self.lock_phase != SessionLockPhase::Lost {
+            return "err no lost locked session\n".to_string();
+        }
+        self.prune_takeover_state(now);
+        let nonce = self.lock_takeover_nonce_next.max(1);
+        self.lock_takeover_nonce_next = nonce.saturating_add(1);
+        let pid = peer.pid.max(0) as u32;
+        self.lock_takeover_challenges.retain(|c| c.pid != pid);
+        if self.lock_takeover_challenges.len() >= MAX_TAKEOVER_CHALLENGES {
+            self.lock_takeover_challenges.remove(0);
+        }
+        self.lock_takeover_challenges.push(TakeoverChallenge {
+            nonce,
+            pid,
+            uid: peer.uid,
+            deadline: now + TAKEOVER_TTL,
+        });
+        self.lock_takeover_challenge_count = self.lock_takeover_challenge_count.saturating_add(1);
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::TakeoverChallenge,
+            connection: 0,
+            count: self.lock_takeover_challenges.len() as u32,
+        });
+        self.bump_state_generation();
+        format!("ok nonce={nonce}\n")
+    }
+
+    fn authorize_takeover(&mut self, peer: Option<ControlPeer>, nonce: u64) -> String {
+        let now = Instant::now();
+        let Some(peer) = self.control_peer_is_trusted(peer) else {
+            self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
+            self.record_journal(JournalEvent::SessionLock {
+                event: crate::core::journal::LockEventKind::TakeoverRejected,
+                connection: 0,
+                count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
+            });
+            return "err unauthorized trusted locker\n".to_string();
+        };
+        if self.lock_phase != SessionLockPhase::Lost {
+            return "err no lost locked session\n".to_string();
+        }
+        self.prune_takeover_state(now);
+        let pid = peer.pid.max(0) as u32;
+        // One-shot: any authorize attempt consumes this peer's outstanding
+        // challenge, so wrong/duplicate/replayed nonces cannot be retried.
+        let matched = self.lock_takeover_challenges.iter().any(|challenge| {
+            challenge.pid == pid
+                && challenge.uid == peer.uid
+                && challenge.nonce == nonce
+                && now <= challenge.deadline
+        });
+        self.lock_takeover_challenges.retain(|c| c.pid != pid);
+        if !matched {
+            self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
+            self.record_journal(JournalEvent::SessionLock {
+                event: crate::core::journal::LockEventKind::TakeoverRejected,
+                connection: 0,
+                count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
+            });
+            self.bump_state_generation();
+            return "err invalid or expired takeover nonce\n".to_string();
+        }
+        self.lock_takeover_authorizations.retain(|a| a.pid != pid);
+        if self.lock_takeover_authorizations.len() >= MAX_TAKEOVER_AUTHORIZATIONS {
+            self.lock_takeover_authorizations.remove(0);
+        }
+        self.lock_takeover_authorizations
+            .push(TakeoverAuthorization {
+                pid,
+                uid: peer.uid,
+                deadline: now + TAKEOVER_TTL,
+            });
+        self.lock_takeover_authorized_count = self.lock_takeover_authorized_count.saturating_add(1);
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::TakeoverAuthorized,
+            connection: 0,
+            count: self.lock_takeover_authorizations.len() as u32,
+        });
+        self.bump_state_generation();
+        "ok authorized\n".to_string()
     }
 
     pub(super) fn lock_owner_object_is(&self, lock_id: &ObjectId) -> bool {
@@ -3392,18 +3846,14 @@ impl SessionState {
         self.worker.started_at = None;
         self.worker.current_fault_marker = None;
         self.worker.pending_spawn = None;
-        match (self.worker.child.take(), self.worker.ipc.take()) {
-            (Some(mut child), Some(ipc)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(ipc);
-            }
-            (Some(mut child), None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            (None, Some(ipc)) => drop(ipc),
-            (None, None) => {}
+        // Non-blocking fence: signal SIGKILL and quarantine the old child/ipc
+        // epoch until reaped. The epoch stays in `live_reader_epochs` so its
+        // arena slots/resources cannot be recycled while the old worker might
+        // still be alive.
+        let child = self.worker.child.take();
+        let ipc = self.worker.ipc.take();
+        if child.is_some() || ipc.is_some() {
+            let _ = self.quarantine_or_reap(child, ipc, epoch.0, true);
         }
         self.worker.outstanding_since = None;
         self.worker.last_progress = Instant::now();
@@ -3425,6 +3875,9 @@ impl SessionState {
         self.lock_owner = Some(lock.clone());
         self.lock_required_generation = 0;
         self.lock_retain_on_loss = false;
+        self.lock_lost_owner_connection = None;
+        self.lock_takeover_challenges.clear();
+        self.lock_takeover_authorizations.clear();
         self.lock_content_order.clear();
         self.lock_outputs.clear();
         self.lock_surface_records.clear();
@@ -3803,6 +4256,74 @@ impl SessionState {
         });
     }
 
+    /// Begin an authenticated trusted-locker takeover of a Lost lock. The
+    /// previous Locked/Engaging owner is gone; its lock surfaces/content are
+    /// retired (removed from the core lock scene and their snapshots released
+    /// by the secure-blank-only LockScene) while the session stays fail-closed
+    /// (secure blank/lock-only scene, ordinary input still suppressed). A fresh
+    /// lock surface configure/ack/commit and `locked` event are required before
+    /// the new owner can unlock.
+    pub(super) fn begin_takeover_lock(
+        &mut self,
+        lock: &ExtSessionLockV1,
+        connection: ConnectionId,
+    ) {
+        if self.lock_phase != SessionLockPhase::Lost {
+            return;
+        }
+        self.lock_content_order.clear();
+        self.lock_outputs.clear();
+        self.lock_surface_records.clear();
+        self.lock_lost_owner_connection = None;
+        self.lock_takeover_challenges.clear();
+        self.lock_takeover_authorizations.clear();
+        self.lock_phase = SessionLockPhase::Engaging;
+        self.lock_owner_connection = Some(connection);
+        self.lock_owner_object = Some(lock.id());
+        self.lock_owner = Some(lock.clone());
+        self.lock_required_generation = 0;
+        self.lock_retain_on_loss = false;
+        // Input isolation was already active in Lost; keep it active.
+        self.set_lock_input_active(true);
+        let blank = self.ensure_secure_blank_layer();
+        let fence = self.needs_lock_fence();
+        if fence {
+            self.fence_worker_for_lock();
+        }
+        let visible: Vec<Layer> = blank.into_iter().collect();
+        let effects = match self.core.reduce(Event::LockScene {
+            commit: blank,
+            visible,
+            callback_pending: false,
+        }) {
+            Ok(effects) => effects,
+            Err(err) => {
+                self.set_last_error(format!("takeover lock scene rejected: {err:?}"));
+                match self.core.reduce(Event::LockScene {
+                    commit: None,
+                    visible: Vec::new(),
+                    callback_pending: false,
+                }) {
+                    Ok(effects) => effects,
+                    Err(err) => {
+                        self.set_last_error(format!("takeover empty scene rejected: {err:?}"));
+                        Vec::new()
+                    }
+                }
+            }
+        };
+        self.lock_required_generation = self.core.scene_generation;
+        self.lock_takeovers = self.lock_takeovers.saturating_add(1);
+        self.bump_state_generation();
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::TakeoverStarted,
+            connection: connection.0,
+            count: self.lock_takeovers.min(u32::MAX as u64) as u32,
+        });
+        self.apply_effects(effects, 0);
+        self.maybe_confirm_lock();
+    }
+
     pub(super) fn handle_lock_owner_lost(&mut self, connection: ConnectionId, retain: bool) {
         if self.lock_owner_connection != Some(connection) {
             return;
@@ -3815,6 +4336,9 @@ impl SessionState {
         }
         self.lock_phase = SessionLockPhase::Lost;
         self.lock_retain_on_loss = retain;
+        self.lock_lost_owner_connection = Some(connection);
+        self.lock_takeover_challenges.clear();
+        self.lock_takeover_authorizations.clear();
         self.lock_owner = None;
         self.lock_owner_object = None;
         self.lock_owner_connection = None;
@@ -3955,6 +4479,9 @@ impl SessionState {
                         self.lock_owner_object = None;
                         self.lock_owner_connection = None;
                         self.lock_retain_on_loss = false;
+                        self.lock_lost_owner_connection = None;
+                        self.lock_takeover_challenges.clear();
+                        self.lock_takeover_authorizations.clear();
                         self.lock_outputs.clear();
                         self.lock_surface_records.clear();
                         self.lock_content_order.clear();
@@ -5454,7 +5981,13 @@ impl SessionState {
             consider(deadline);
         }
         for retired in &self.worker.retired {
-            consider(retired.deadline);
+            if retired.child.is_some() && !retired.sigkill_sent {
+                consider(retired.deadline);
+            } else {
+                // Non-blocking reap poll timer (bounded wakeups only while a
+                // quarantined worker remains unreaped).
+                consider(now + RETIRED_POLL_INTERVAL);
+            }
         }
         for conn in &self.control_pending {
             consider(conn.deadline);
@@ -5510,32 +6043,35 @@ impl SessionState {
                 self.handle_worker_failure(self.core.epoch, FailureReason::Stall, 0);
             }
         }
-        let mut kill_indices = Vec::new();
+        let hold = self.quarantine_hold_active();
+        let mut remove_indices = Vec::new();
         for (i, retired) in self.worker.retired.iter_mut().enumerate() {
-            let mut done = false;
             if let Some(child) = retired.child.as_mut() {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    retired.child = None;
+                if !hold {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        retired.child = None;
+                    }
                 }
             }
-            if retired.ipc.is_none() && retired.child.is_none() {
-                done = true;
-            }
-            if now >= retired.deadline {
-                kill_and_reap_entry(retired);
-                done = true;
+            let done = retired.ipc.is_none() && retired.child.is_none();
+            if !done && !retired.sigkill_sent && now >= retired.deadline {
+                if let Some(child) = retired.child.as_mut() {
+                    let _ = child.kill();
+                }
+                retired.sigkill_sent = true;
             }
             if done {
-                kill_indices.push(i);
+                remove_indices.push(i);
             }
         }
-        if !kill_indices.is_empty() {
+        if !remove_indices.is_empty() {
             self.reader_epochs_dirty = true;
         }
-        for i in kill_indices.into_iter().rev() {
+        for i in remove_indices.into_iter().rev() {
             self.worker.retired.remove(i);
         }
         self.flush_arena_retire();
+        self.retry_quarantine_spawn();
     }
 
     /// Accept pending control connections without blocking, bounded to
@@ -5556,8 +6092,17 @@ impl SessionState {
                         continue;
                     }
                     self.control_accepted = self.control_accepted.saturating_add(1);
+                    let peer = socket_peercred(&stream).ok().map(|cred| {
+                        let pid = cred.pid.as_raw_pid();
+                        let uid = cred.uid.as_raw();
+                        ControlPeer {
+                            pid,
+                            uid,
+                            trusted_locker: self.peer_is_trusted_locker(pid, uid),
+                        }
+                    });
                     self.control_pending
-                        .push(ControlConnection::new(stream, now));
+                        .push(ControlConnection::new(stream, peer, now));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => {
@@ -5643,7 +6188,7 @@ impl SessionState {
                     conn.response = b"err control line too long\n".to_vec();
                     conn.responded = true;
                 } else if let Some(command) = command {
-                    let response = self.execute_control(&command);
+                    let response = self.execute_control(&command, conn.peer);
                     conn.response = if response.len() > MAX_CONTROL_RESPONSE_BYTES {
                         b"err response too large\n".to_vec()
                     } else {
@@ -5933,6 +6478,19 @@ impl SessionState {
             }
         ));
         out.push_str(&format!("retired_workers={}\n", self.worker.retired.len()));
+        out.push_str(&format!("retired_quarantine_cap={MAX_RETIRED_WORKERS}\n"));
+        out.push_str(&format!(
+            "quarantine_full_refusals={}\n",
+            self.quarantine_refusals
+        ));
+        out.push_str(&format!(
+            "quarantine_hold={}\n",
+            u8::from(self.quarantine_hold_active())
+        ));
+        out.push_str(&format!(
+            "quarantine_spawn_waiting={}\n",
+            self.worker.quarantine_spawn_waiting.unwrap_or(0)
+        ));
         out.push_str(&format!("outbound_queued={}\n", self.worker_outbound.len()));
         out.push_str(&format!("outbound_peak={}\n", self.outbound_peak));
         out.push_str(&format!("ipc_messages={}\n", self.ipc_messages));
@@ -6080,6 +6638,39 @@ impl SessionState {
             "lock_rejected_requests={}\n",
             self.lock_rejected_requests
         ));
+        out.push_str(&format!(
+            "lock_rejected_unauthorized={}\n",
+            self.lock_rejected_unauthorized
+        ));
+        out.push_str(&format!(
+            "lock_rejected_quarantine={}\n",
+            self.lock_rejected_quarantine
+        ));
+        out.push_str(&format!(
+            "trusted_locker_policy={}\n",
+            if self.config.trusted_lockers.is_empty() {
+                "none"
+            } else {
+                "configured"
+            }
+        ));
+        out.push_str(&format!(
+            "trusted_lockers={}\n",
+            self.config.trusted_lockers.len()
+        ));
+        out.push_str(&format!(
+            "lock_takeover_challenges={}\n",
+            self.lock_takeover_challenge_count
+        ));
+        out.push_str(&format!(
+            "lock_takeover_authorized={}\n",
+            self.lock_takeover_authorized_count
+        ));
+        out.push_str(&format!(
+            "lock_takeover_rejected_auth={}\n",
+            self.lock_takeover_rejected_auth
+        ));
+        out.push_str(&format!("lock_takeovers={}\n", self.lock_takeovers));
         out.push_str(&format!("lock_unlocks={}\n", self.lock_unlocks));
         out.push_str(&format!(
             "lock_surface_commits={}\n",
@@ -6125,7 +6716,7 @@ impl SessionState {
         out
     }
 
-    fn execute_control(&mut self, command: &str) -> String {
+    fn execute_control(&mut self, command: &str, peer: Option<ControlPeer>) -> String {
         let mut parts = command.split_whitespace();
         match parts.next() {
             Some("status") => format!("ok\n{}end\n", self.status_text()),
@@ -6304,6 +6895,19 @@ impl SessionState {
                     }
                 }
             }
+            Some("lock-takeover-challenge") => {
+                if parts.next().is_some() {
+                    return "err usage: lock-takeover-challenge\n".to_string();
+                }
+                self.issue_takeover_challenge(peer)
+            }
+            Some("lock-takeover-authorize") => {
+                let nonce = parts.next().and_then(|v| v.parse::<u64>().ok());
+                let (Some(nonce), None) = (nonce, parts.next()) else {
+                    return "err usage: lock-takeover-authorize NONCE\n".to_string();
+                };
+                self.authorize_takeover(peer, nonce)
+            }
             Some("release-fault") => {
                 let result = match &self.worker.current_fault_marker {
                     Some(marker) => {
@@ -6338,17 +6942,26 @@ impl SessionState {
 
     fn cleanup(&mut self) {
         self.clear_worker_outbound();
+        // Non-blocking shutdown: signal SIGKILL and drop handles without
+        // waiting. The authority process is exiting; orphans are reaped by
+        // the container/session init and no resource is reused.
         if let Some(mut child) = self.worker.child.take() {
             let _ = child.kill();
-            let _ = child.wait();
         }
         self.worker.ipc = None;
-        while let Some(entry) = self.worker.retired.pop() {
-            kill_and_reap(entry);
+        while let Some(mut entry) = self.worker.retired.pop() {
+            if let Some(mut child) = entry.child.take() {
+                let _ = child.kill();
+            }
+            drop(entry.ipc.take());
         }
+        let lock_socket_path = self
+            .runtime_dir
+            .join(format!("{}-lock", self.config.socket_name));
         let _ = fs::remove_file(self.runtime_dir.join("ready"));
         let _ = fs::remove_file(self.runtime_dir.join("ctl.sock"));
         let _ = fs::remove_file(self.runtime_dir.join(&self.config.socket_name));
+        let _ = fs::remove_file(&lock_socket_path);
         let _ = fs::remove_file(
             self.runtime_dir
                 .join(format!("{}.lock", self.config.socket_name)),
@@ -6539,22 +7152,6 @@ fn publish_output_symlink(
     Ok(())
 }
 
-fn kill_and_reap(mut worker: RetiredWorker) {
-    if let Some(mut child) = worker.child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    drop(worker.ipc.take());
-}
-
-fn kill_and_reap_entry(worker: &mut RetiredWorker) {
-    if let Some(mut child) = worker.child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    drop(worker.ipc.take());
-}
-
 /// Read a pinned Omarchy `colors.toml` with a strict byte cap and deterministic
 /// parsing. Missing, oversized or malformed input returns `None` (default
 /// background fallback); no shell evaluation or external command is used.
@@ -6574,6 +7171,20 @@ fn load_theme_background(path: &Path) -> Option<[u8; 4]> {
 
 /// Run the session authority event loop until `quit` or a fatal setup error.
 pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
+    if config.trusted_lockers.len() > MAX_TRUSTED_LOCKERS {
+        return Err(format!(
+            "too many --trusted-locker paths: {} > {MAX_TRUSTED_LOCKERS}",
+            config.trusted_lockers.len()
+        ));
+    }
+    // Canonicalize configured trusted-locker executable paths once; an
+    // unresolved path stays as-is (canonicalization failure -> never matches
+    // /proc/<pid>/exe, fail-closed).
+    config.trusted_lockers = config
+        .trusted_lockers
+        .iter()
+        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        .collect();
     let mut theme_background = None;
     if let Some(path) = config.theme_path.clone() {
         if let Some(background) = load_theme_background(&path) {
@@ -6610,6 +7221,18 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     let _ = fs::remove_file(&wayland_path);
     let listener = ListeningSocket::bind_absolute(wayland_path)
         .map_err(|e| format!("bind wayland socket: {e}"))?;
+
+    // Private trusted-locker channel: separate socket with restrictive
+    // permissions (runtime dir is 0700). Connections here are only eligible for
+    // session-lock authorization when their peer executable also matches the
+    // configured trusted-locker allowlist and same-uid policy (fail-closed).
+    let lock_socket_path = config
+        .runtime_dir
+        .join(format!("{}-lock", config.socket_name));
+    let _ = fs::remove_file(&lock_socket_path);
+    let trusted_listener = ListeningSocket::bind_absolute(lock_socket_path.clone())
+        .map_err(|e| format!("bind trusted-locker socket: {e}"))?;
+    let _ = fs::set_permissions(&lock_socket_path, fs::Permissions::from_mode(0o600));
 
     let ctl_path = config.runtime_dir.join("ctl.sock");
     let _ = fs::remove_file(&ctl_path);
@@ -6697,9 +7320,20 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         lock_content_order: Vec::new(),
         lock_required_generation: 0,
         lock_retain_on_loss: false,
+        lock_lost_owner_connection: None,
+        lock_takeover_nonce_next: 1,
+        lock_takeover_challenges: Vec::new(),
+        lock_takeover_authorizations: Vec::new(),
         secure_blank_layer: None,
         pre_lock_wm_focus: None,
         lock_rejected_requests: 0,
+        lock_rejected_unauthorized: 0,
+        lock_rejected_quarantine: 0,
+        lock_takeover_challenge_count: 0,
+        lock_takeover_authorized_count: 0,
+        lock_takeover_rejected_auth: 0,
+        lock_takeovers: 0,
+        quarantine_refusals: 0,
         lock_unlocks: 0,
         lock_surface_commits: 0,
         committed_surfaces: BTreeSet::new(),
@@ -6798,6 +7432,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                 targets.push(PollTarget::Display);
                 pfds.push(PollFd::new(&listener, PollFlags::IN));
                 targets.push(PollTarget::WaylandAccept);
+                pfds.push(PollFd::new(&trusted_listener, PollFlags::IN));
+                targets.push(PollTarget::TrustedLockerAccept);
                 pfds.push(PollFd::new(&state.ctl_listener, PollFlags::IN));
                 targets.push(PollTarget::Control);
                 for conn in &state.control_pending {
@@ -6845,7 +7481,10 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                         Err(e) => state.set_last_error(format!("dispatch: {e}")),
                     },
                     PollTarget::WaylandAccept => {
-                        state.accepted_connection(&listener, &mut display);
+                        state.accepted_connection(&listener, false, &mut display);
+                    }
+                    PollTarget::TrustedLockerAccept => {
+                        state.accepted_connection(&trusted_listener, true, &mut display);
                     }
                     PollTarget::Control => {
                         state.handle_control(Instant::now());
@@ -6881,6 +7520,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
 enum PollTarget {
     Display,
     WaylandAccept,
+    TrustedLockerAccept,
     Control,
     ControlPending,
     WorkerIpc,
@@ -7100,9 +7740,20 @@ mod tests {
             lock_content_order: Vec::new(),
             lock_required_generation: 0,
             lock_retain_on_loss: false,
+            lock_lost_owner_connection: None,
+            lock_takeover_nonce_next: 1,
+            lock_takeover_challenges: Vec::new(),
+            lock_takeover_authorizations: Vec::new(),
             secure_blank_layer: None,
             pre_lock_wm_focus: None,
             lock_rejected_requests: 0,
+            lock_rejected_unauthorized: 0,
+            lock_rejected_quarantine: 0,
+            lock_takeover_challenge_count: 0,
+            lock_takeover_authorized_count: 0,
+            lock_takeover_rejected_auth: 0,
+            lock_takeovers: 0,
+            quarantine_refusals: 0,
             lock_unlocks: 0,
             lock_surface_commits: 0,
             committed_surfaces: BTreeSet::new(),
@@ -7384,6 +8035,7 @@ mod tests {
             child: None,
             deadline: Instant::now() + Duration::from_secs(60),
             epoch: 1,
+            sigkill_sent: true,
         });
         state.reader_epochs_dirty = true;
         state.prune_reader_epochs();
