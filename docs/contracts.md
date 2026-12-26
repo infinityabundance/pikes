@@ -697,8 +697,15 @@ aggregate budget, scene/reducer, callbacks and output writer, but stores
 snapshots in memory (`SnapshotStorage::Memory`), composes from them directly
 into a persistent `FrameComposer` buffer with the same damage/occlusion rules
 as the worker (including skipping output publication and frame-sequence
-increment for fully occluded updates, matching `aa95d77`), and never spawns a
-worker, creates memfds or passes fds. The benchmark exercises five release
+increment for fully occluded updates, matching `aa95d77`, and mirroring the
+D45 ordered-layer model, unchanged-layer reuse, clipped damage recomposition,
+skip decisions and cumulative `PresentedStats` counters for
+`Hello`/`Scene`/`Present`/`Remove`), and never spawns a worker, creates memfds
+or passes fds. With `--wm` it is also the equivalent monolithic control for
+the multi-window WM/transaction benchmark court (§24): same real Wayland
+clients, WM tiling/focus/workspace/configures, atomic `WmTransaction`/`Scene`
+reducer and snapshot copies, with composition/output in-process instead of a
+worker. The benchmark exercises five release
 paths: direct loop, equivalent monolithic Wayland baseline, split `copy`,
 split `mapped` (ablation), and split `arena`; the direct control uses a full
 first frame then per-frame damage and asserts oracle equality. Transports are
@@ -770,8 +777,8 @@ advertised as a supported session or recovery mode.
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds, `arena_retiring_slots=0`, and bounded `reader_epoch_entries <= 2` after verified recovery | All interleavings, physical presentation, GPU fences |
 | `tests/faults_extended.rs` (1 ignored extended target; **two separate 100,000-recovery suites**: headless default and WM-enabled `--suite wm`) | Deterministic contiguous shard partition, long-lived sessions. Headless suite: seven courts (static/continuous/multi/retired-arena/backpressure/output/mixed) as before (`667438e`, `d56f290`, `cfac67b`). WM suite: seven M1.2/D42 courts (`wm_static_tiled` 20k, `wm_continuous_switch` 20k, `wm_multi_tiled` 20k, `wm_retired_arena_hidden` 10k, `wm_transaction_backpressure` 10k, `wm_output_fault_switch` 10k, `wm_mixed_adversarial` 10k) with exact solid tiled-scene oracles, intended==presented==input-routing/layout/configures, hidden-commit isolation, atomic coalesced pending transactions, retired-worker quarantine/reuse, output-fault refusal/retry, configure/ack invalid cases, stale/duplicate rejection and FD/RSS bounds; WM coverage counters in receipt/print. Full WM run PASS 100,000/100,000 across shards 0–3 of 4 (D44) | All interleavings, GPU/DRM/accelerated path, physical presentation, production-SLO latency, broad app compatibility |
-| `tests/bench.rs` (8) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty, end-to-end latency from isolated primitives |
-| **Total `./lab/run test`** | **149 tests** = 69 unit + 10 `app_protocol` + 8 authority_boundary + 8 bench + 1 faults + 8 hostile + 7 input + 22 integration + 4 journal + 12 wm; ignored: 2 `app_terminal`, 1 `faults_extended`, 2 `wm_court` (5 ignored total; foot courts and extended court are invoked separately). With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
+| `tests/bench.rs` (14) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); **new D47 multi-window WM/transaction court `workload9`–`workload14`** (§24) with paired monolithic-control/split-arena/split-copy runs, independent solid-scene output oracles, exact output/snapshot/worker-stat/hidden/WM-counter parity assertions; high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, coalesced/deferred backpressure timing, end-to-end latency from isolated primitives |
+| **Total `./lab/run test`** | **167 tests** = 76 unit + 10 `app_protocol` + 8 authority_boundary + 14 bench + 1 faults + 8 hostile + 7 input + 22 integration + 4 journal + 5 `layer_shell` + 12 wm; ignored: 2 `app_terminal`, 1 `faults_extended`, 2 `layer_court`, 2 `wm_court` (7 ignored total; foot/panel courts and extended court are invoked separately). With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
 
@@ -2674,3 +2681,63 @@ full 100k campaign).
   bounds and bounded theme parser unit tests; `src/core/input.rs` adds layer
   hit-testing/focus tests. Existing app-court, wm-court and D45 paths remain
   green.
+
+## 24. Multi-window WM/transaction benchmark court contract (`tests/bench.rs` `workload9`–`workload14`, `./lab/run bench`)
+
+- **Scope and non-claims:** this is a controlled software headless SHM
+  benchmark court (fixed 320×240 XRGB8888 output, release profile, bounded
+  lab), not GPU/DRM/KMS/physical presentation, seat/input/lock, multi-output,
+  real-desktop frame-rate or production-SLO evidence. Monolithic control is
+  the benchmark-only in-process presenter (`--wm
+  --bench-in-process-presenter`, §8.1) and has no worker recovery. All
+  workloads use deterministic solid XRGB client frames and exact
+  `expected_solid_scene` pixel oracles, not text/glyph rendering.
+- **Controls and equivalence:** each workload runs three paired modes
+  back-to-back in the same bench container: `monolithic_control` (real Wayland
+  clients + same authority protocol/WM reducer/transactions/snapshot copies/
+  composition/output, memory snapshots, no worker process/IPC/memfd/fd), and
+  split `arena`/`copy` (`--wm --snapshot-transport arena|copy`, persistent
+  authority + separate software worker over SOCK_SEQPACKET). The in-process
+  control executes the worker's ordered-layer reuse/damage/occlusion/skip
+  decisions and records the same `PresentedStats` counters, so parity is
+  checked rather than assumed. Clients: `WmPipelinedClient` (real
+  non-reconnecting SHM xdg-toplevel, configurable source size, 4 buffers,
+  solid color by `(client, frame)`, callback/release/latency tracking).
+  Assertions: exact final output oracle; callbacks/releases exactly once; no
+  rejected/stale/duplicate completions; accepted/active connection IDs
+  preserved; worker PID/workers_spawned unchanged; arena `retiring_slots=0`
+  and bounded/free arena; monolithic 0 IPC/fds; split arena 0 IPC fds; split
+  copy one fd per visible layer per scene message; exact cross-mode parity of
+  output frame count, snapshot count/bytes, worker reuse/composed-pixel/full/
+  damage/skipped counters, hidden commits and WM command/accepted counters.
+- **Scenarios (release frame counts):** `workload9` two tiled `160×240`
+  windows, one updating (`600` frames, 8 warmup; 1 reused layer, 38,400-px
+  damage/commit); `workload10` three tiled `106/106/108×240` windows all
+  independently updating (`250` frames/client = 750, 6 warmup; 2 reused, one
+  tile 25,440/25,440/25,920 px per commit); `workload11` four clients on two
+  workspaces (`160×240` tiles), `600` commits + `30` interleaved WM shortcut
+  transactions every 20 commits (`Alt+h/l`, `Alt+Shift+h/l`, `Alt+2/1` via the
+  same private `ctl.sock` synthetic input path in all modes), strict
+  deterministic round-robin commit order; exercises atomic scenes, swap/
+  workspace full recomposes, hidden commits, focus configures; `workload12`
+  sparse `40×30` small updater beside static `160×240` (`800` frames, 8
+  warmup; 1,200-px damage/commit); `workload13` hidden-workspace animation
+  (`2` hidden windows × `400` frames on workspace 1 while workspace 2 shows a
+  static full window; asserts zero output frames, zero scene-generation delta,
+  zero IPC, retained snapshots, and after uncommitted backing overwrite the
+  switch back shows the retained updated colors); `workload14` static
+  three-window idle (`400 ms`, settles 50 ms) asserting zero server/worker
+  CPU, zero context switches, unchanged RSS/FDs/output. Debug runs use
+  reduced bounded frame counts for default-suite function/parity checks;
+  release `./lab/run bench` is the measurement profile, repeated for ≥5 fresh
+  paired samples in `docs/evidence.md`.
+- **Coalesced/deferred backpressure (not paired):** the synchronous in-process
+  monolithic presenter cannot enter D42 deferred/coalesced pending-target
+  state, so this court does not time that path (all final workload11 samples
+  record `wm_tx_deferred=0`, `wm_tx_coalesced=0`). It is covered by
+  `tests/wm.rs` saturation/restoration tests and `tests/faults_extended.rs
+  --suite wm`.
+- **Artifacts:** `./lab/run bench` writes release console/metrics under
+  `lab/artifacts/bench-*`; the D47 evidence record cites five fresh paired
+  samples. No production optimization is claimed; split CPU overhead remains
+  an observed software-headless property.

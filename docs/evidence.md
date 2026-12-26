@@ -3929,3 +3929,163 @@ storage are now implemented).
   `drm-session-court --count 2` TCG run were **NOT RUN** and all guest results
   are synthetic virtual-kernel only. Benchmark rows are informational warm
   release-lab samples, not production SLOs.
+
+## Record: working tree after `730be54` (D47: multi-window WM/transaction benchmark court with fresh paired release measurements)
+
+- **Scope and change:** add a multi-window WM/transaction benchmark court to
+  `tests/bench.rs` (six new tests, `workload9`–`workload14`) and a
+  configurable multi-window solid SHM client `WmPipelinedClient` in
+  `tests/common/mod.rs`; add benchmark-only
+  `SessionProc::launch_bench_in_process_wm`. Make the benchmark-only in-process
+  presenter in `src/session/mod.rs` mirror the worker's ordered layer model,
+  unchanged-layer reuse, clipping-damage/occlusion skip, output-publication
+  rules and `PresentedStats` counters for `Hello`/`Scene`/`Present`/`Remove`
+  (including recording stats), so the monolithic WM control does equivalent
+  work rather than always full-recomposing every `Scene`. This is
+  **benchmark-control-only** code (`--bench-in-process-presenter`, documented
+  as not a session mode in contracts §8.1); normal authority/worker protocol,
+  WM transaction, recovery, composition and output behavior is unchanged. No
+  new crates; `Cargo.lock` unchanged; image/toolchain/Omarchy pins unchanged.
+- **Backend and scope label:** bounded headless Docker lab (4 GiB RAM, 0 swap,
+  2 CPUs, 256 PIDs), **release** bench profile (`--release`), software SHM
+  worker, single fixed **320×240** headless output (matches existing headless/
+  app courts), XRGB8888 SHM clients. All results below are **controlled
+  software headless SHM measurements only**; no GPU/DRM/KMS/EGL/accelerated,
+  physical display/scanout, seat/input/lock, multi-output or real-desktop
+  frame-rate claim. Monolithic control has no recovery and is not a session
+  mode. The release bench runs the five existing single-surface paths plus
+  workloads 2–8 unchanged and the six new WM workloads (14 bench tests).
+- **Workload definitions (fixed, reproducible, output 320×240 XRGB8888):**
+  all clients use the real Wayland socket, non-reconnecting SHM xdg-toplevel
+  clients, 4 buffers/client, deterministic solid XRGB colors by
+  `(client, frame)`, fixed warmup frames excluded from deltas, exact final
+  output compared against the independent `expected_solid_scene` oracle, and
+  all callbacks/releases asserted exactly once. Split paths launch `--wm` with
+  `--snapshot-transport arena` or `copy`; monolithic launches `--wm
+  --bench-in-process-presenter` (in-process memory snapshots, no worker, IPC
+  or fd passing). One paired sample runs all three modes back-to-back in the
+  same bench container/session.
+  - **Workload 9 `workload9_wm_two_window_single_updater`:** 2 tiled windows
+    `160×240` each (`x=0`, `x=160`), both source `160×240`; client 0 updates
+    600 frames after 8 warmup frames, client 1 is static. Exercises the D42/D45
+    complete-scene damage/rect-union path with 1 unchanged layer reused.
+  - **Workload 10 `workload10_wm_three_window_independent_updaters`:** 3 tiled
+    windows `106/106/108×240` (source matches final tile), all three update
+    independently 250 frames each (750 measured commits) after 6 warmup
+    frames/client. Each commit reuses 2 unchanged layers and damage-composes
+    one tile (sum of tile areas per round = 76,800 px = full output).
+  - **Workload 11 `workload11_wm_focus_swap_workspace_transactions`:** 4
+    clients / 2 workspaces (2 tiled `160×240` per workspace), 600 commits after
+    120 warmup commits, with 30 interleaved WM shortcut transactions every 20
+    commits cycling `Alt+h`, `Alt+l`, `Alt+Shift+h`, `Alt+Shift+l`, `Alt+2`,
+    `Alt+1` (focus prev/next, swap prev/next, workspace 2/1) injected through
+    the same private `ctl.sock` synthetic-modifiers/synthetic-key path in all
+    three modes (4 control commands per shortcut, included in both modes).
+    Commit order is strict deterministic round-robin (`submitted % 4`), so the
+    workspace/visibility interleaving is identical for monolithic and split
+    modes. Exercises atomic `Scene` transactions, full recompose on swaps/
+    workspace switches, damage updates, hidden-workspace commits and focus
+    configures. **Coalesced/deferred under worker backpressure is not paired:**
+    the synchronous in-process monolithic presenter has no asynchronous worker
+    queue and cannot enter D42 deferred/coalesced pending-target state; that
+    path is covered functionally by `tests/wm.rs` saturation/restoration tests
+    and `tests/faults_extended.rs --suite wm` (1000/1000 smoke here; prior
+    100,000/100,000 record), not timed by this paired court. In all five final
+    samples this workload had `wm_tx_deferred=0`, `wm_tx_coalesced=0`.
+  - **Workload 12 `workload12_wm_sparse_small_window_updates`:** 2 tiled
+    windows `160×240` tiles; client 0 static large source `160×240`, client 1
+    small source `40×30` at `(160,0)` updates 800 frames after 8 warmup frames.
+    Damage area is 1,200 px (1.56% of the 76,800-px output), unchanged large
+    layer reused; small per-commit work makes fixed IPC/process cost visible.
+  - **Workload 13 `workload13_wm_hidden_workspace_animation`:** 2 tiled hidden
+    windows `160×240` on workspace 1 (both update 400 frames each = 800 hidden
+    commits after 8 warmup each) while workspace 2 shows a static full
+    `320×240` window. Asserts zero published frames (`output_frames=0`),
+    unchanged output header seq/pixels, `scene_generation_delta=0`, zero IPC,
+    `hidden_commits=800`, retained authority snapshot bytes, and after
+    overwriting released SHM backing without commit, switching back shows the
+    retained updated hidden colors exactly.
+  - **Workload 14 `workload14_wm_static_multi_window_idle`:** 3 tiled
+    `106/106/108×240` windows mapped static, settle 50 ms, measure 400 ms idle:
+    asserts server/worker CPU 0 ns, 0 context switches, unchanged RSS/FDs,
+    unchanged output header/pixels, 0 snapshots/frames. Multi-window idle is
+    zero-CPU on all three modes.
+- **Methodology correction (not hidden):** an initial release workload 11
+  sample (`bench-1798246803`) failed the strict output/snapshot/worker-stats
+  parity assertion because the transaction driver skipped clients without a
+  free buffer, making commit-to-transaction ordering depend on mode timing.
+  A first ordering fix (`bench-1798246838`) busy-looped when the next client
+  had no free buffer and was terminated; the final driver targets exactly the
+  next deterministic client (`submitted % n`) and polls when that client has
+  no free buffer. Both intermediate artifacts are discarded and are not cited
+  as passing samples. Five fresh passing samples were taken on the fixed code.
+- **Commands and results (all bounded lab, fresh artifacts, serialized):**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | 4 GiB / 0 swap / 2 CPU / 256 PID, pins/image/Omarchy/rustc 1.100.1, isolation, foot/DejaVu/waybar PASS. | `doctor-1798248277` |
+| `./lab/run fmt-fix`, `./lab/run fmt`, `./lab/run clippy` | **PASS** | Formatting applied/checked; `cargo clippy --all-targets -- -D warnings` exit 0. | `fmt-fix-1798248187`, `fmt-1798248188`, `clippy-1798248189` |
+| `./lab/run test` | **PASS** | **167 passed + 7 ignored**: 76 lib, 10 `app_protocol`, 8 `authority_boundary`, **14 bench** (incl. 6 new WM tests), 1 `faults`, 8 `hostile`, 7 `input`, 22 `integration`, 4 `journal`, 5 `layer_shell`, 12 `wm`; ignored 2 `app_terminal`, 1 `faults_extended`, 2 `layer_court`, 2 `wm_court`; 22 s, peak 64,880,640 B, `oom_kill=0`. | `test-1798248193` |
+| `./lab/run faults` | **PASS** | **101/101 copy** and **101/101 arena** seeded recoveries unchanged (seed `0x50696b6573210001`; arena retiring 0). | `faults-1798248222` |
+| `./lab/run wm-court` | **PASS** | 2/2 real-foot M1.2 courts: proofs `ab`/`cd`, `ef`/`g`; idle recover 2,418 µs, active detect/recover 4,313/27,328 µs; FD 15→18, RSS 6,676→7,004 KiB; elapsed 222 ms. | `wm-court-1798248230` |
+| `./lab/run app-court` | **PASS** | 2/2 M1.1 real unmodified foot courts unchanged (idle/active kill preservation, exact pixels); elapsed 439 ms. | `app-court-1798248234` |
+| `./lab/run layer-court` | **PASS** | 2/2 M1.3 real waybar+foot courts unchanged; idle recover 2,338 µs, active detect/recover 4,368/27,347 µs; FD 16→17, RSS 6,640 KiB; elapsed 202 ms. | `layer-court-1798248238` |
+| explicit authority boundary (`shell -- cargo test --test authority_boundary`) | **PASS** | **8/8** (no renderer/DRM/EGL/GBM/libseat tokens in production authority/core/session/ipc/output/ctl). | `shell-1798248243` |
+| `./lab/run faults-extended --suite wm --shard 0 --shards 100 --debug` | **PASS** | Bounded changed-path WM smoke **1000/1000** (static 200, continuous 200, multi 200, retired 100, backpressure 100, output 100, mixed 100), wall 12,460 ms, peak 34,349,056 B, `oom_kill=0`; not the full 100k campaign. | `faults-extended-1798248247` |
+| `./lab/run drm-session-court --count 2 --max-seconds 60` | **PASS** | Short guest synthetic session court (QEMU TCG, VKMS+virtio-gpu; not physical GPU/R2/R3): seed `20261225`, 2 recoveries, 5 verified frames, oracle exact 640×480, completion faults duplicate+stale_epoch released, disconnect phase ok, result PASS. Run because `src/session/mod.rs` changed (benchmark-only presenter path). | `drm-session-court-1798248263` |
+| `./lab/run bench` ×5 fresh release paired samples | **PASS 14/14 each** | Five back-to-back paired samples (within each run: monolithic, split arena, split copy executing the same workload): `bench-1798248062`, `bench-1798248072`, `bench-1798248079`, `bench-1798248087`, `bench-1798248095` (4–7 s each; exit 0). All parity assertions (output frames, snapshots/bytes, worker reuse/damage/full/skip stats, hidden commits, WM command counters) passed in every sample. | five `bench-17982480*` artifacts above |
+
+- **Fresh single-surface numbers (existing 5000-frame / 200-warmup workload, 1×160×120 over 320×240, release; 5 samples):**
+
+| Path | CPU µs/frame median (range, sd) | client / server medians | p50 / p99 µs medians (range p50 / p99) | overhead vs monolithic median (range) |
+|---|---:|---|---|---|
+| direct | 14.00 (13.88–14.18, sd 0.116) | — | 13.9 / 16.6 (13.8–14.0 / 16.2–20.4) | — |
+| `wayland_monolithic` | 32.30 (32.00–33.31, sd 0.469) | 15.13 / 17.23 | 30.4 / 40.7 (30.4–32.0 / 40.0–48.2) | baseline |
+| split copy | 53.47 (51.34–54.23, sd 1.224) | 17.91 / 35.39 | 44.3 / 65.8 (41.7–45.1 / 63.1–76.0) | +60.7% (59.3–66.6%) |
+| split mapped | 69.61 (68.95–70.92, sd 0.664) | 18.12 / 51.33 | 57.0 / 91.3 (56.8–57.9 / 79.4–95.1) | +116.4% (107.0–117.1%) |
+| split arena | **39.35** (39.28–40.60, sd 0.520) | 17.92 / 21.42 | 32.5 / 51.2 (32.4–34.4 / 44.2–53.5) | **+22.9%** (18.1–25.7%) |
+
+  Client/server columns are medians from the per-sample wayland rows (`client` / `server` for monolithic; `client` / `authority_plus_worker` for split). **Prior single-surface ~39 µs is preserved within run-to-run noise:** fresh arena median **39.35 µs** (39.28–40.60), versus D37/f65e482 **39.06 µs**, D45 **38.64 µs**, and the later fresh ledger sample **42.67 µs** vs monolithic **34.32 µs**. The fresh monolithic median **32.30 µs** is close to D45 **32.88 µs** and lower than the 42.67-pair's 34.32 µs; the current 39.35 vs 42.67 difference is ordinary single-headless-root variance (the four other fresh samples 39.28–40.60 do not reproduce 42.67). No production optimization was made or claimed; the single-surface split CPU budget line remains informational **FAIL** (22.9% median overhead; known IPC/process/scheduling residual).
+
+- **Fresh multi-window paired results (medians and ranges over 5 samples; CPU µs per measured client commit/frame = client + authority/worker; release):**
+
+| Workload / mode | Frames | CPU µs/frame med (range, sd) | client / server medians | frames/s med (range) | p50 / p99 µs med | vol/nonvol ctx per frame med | minflt med | output frames / snapshots / bytes |
+|---|---:|---|---:|---|---:|---|---:|---|
+| W9 two-window, one updater — mono | 600 | **37.73** (35.79–38.71, sd 1.056) | 15.08 / 22.39 | 36,770.6 (35,251.6–39,338.1) | 71.8 / 113.2 | 0.252 / 0.005 | 0 | 600 / 600 / 92,160,000 |
+| W9 — split arena | 600 | **40.98** (40.48–41.58, sd 0.400) | 15.83 / 25.17 | 61,783.6 (61,534.9–62,764.1) | 51.3 / 125.6 | 1.765 / 0.007 | 82 | 600 / 600 / 92,160,000 |
+| W9 — split copy | 600 | **61.90** (59.61–64.02, sd 1.635) | 15.62 / 46.36 | 35,839.0 (34,758.8–38,119.1) | 147.0 / 272.4 | 0.903 / 0.013 | 1 | 600 / 600 / 92,160,000 |
+| W10 three-window, all updaters — mono | 750 | **29.52** (28.44–31.00, sd 0.826) | 10.75 / 18.77 | 48,741.4 (46,112.6–51,090.4) | 180.5 / 279.4 | 0.084 / 0.003 | 835 | 750 / 750 / 76,800,000 |
+| W10 — split arena | 750 | **32.23** (32.03–34.10, sd 0.780) | 11.01 / 21.24 | 84,964.6 (75,135.8–85,811.1) | 273.0 / 611.9 | 0.444 / 0.005 | 589 | 750 / 750 / 76,800,000 |
+| W10 — split copy | 750 | **50.80** (50.00–53.09, sd 1.280) | 12.57 / 38.23 | 44,984.6 (44,249.8–45,975.1) | 718.4 / 884.4 | 0.577 / 0.004 | 672 | 750 / 750 / 76,800,000 |
+| W11 focus/swap/workspace (600 commits + 30 tx) — mono | 600 | **34.04** (33.61–36.05, sd 0.991) | 16.26 / 17.78 | 49,184.7 (46,487.2–50,205.7) | 192.5 / 315.2 | 0.272 / 0.003 | 0 | 320 / 600 / 92,160,000; hidden 300 |
+| W11 — split arena | 600 | **36.12** (35.49–37.19, sd 0.573) | 16.46 / 19.79 | 57,248.3 (53,988.2–58,297.1) | 141.7 / 307.6 | 1.502 / 0.005 | 3 | 320 / 600 / 92,160,000; hidden 300 |
+| W11 — split copy | 600 | **54.45** (53.00–55.53, sd 0.821) | 16.94 / 37.17 | 34,686.4 (32,623.6–36,524.0) | 331.2 / 737.7 | 0.525 / 0.012 | 862 | 320 / 600 / 92,160,000; hidden 300 |
+| W12 sparse small window — mono | 800 | **13.35** (13.27–13.42, sd 0.054) | 3.05 / 10.29 | 84,448.3 (84,127.0–85,295.6) | 42.4 / 57.5 | 0.250 / 0.001 | 0 | 800 / 800 / 3,840,000 |
+| W12 — split arena | 800 | **17.79** (16.08–19.72, sd 1.319) | 3.77 / 14.02 | 139,735.2 (128,480.9–158,202.4) | 125.2 / 271.7 | 0.089 / 0.001 | 65 | 800 / 800 / 3,840,000 |
+| W12 — split copy | 800 | **22.74** (21.99–22.93, sd 0.376) | 3.96 / 18.78 | 97,540.6 (96,032.0–100,060.4) | 316.7 / 394.3 | 0.289 / 0.009 | 4 | 800 / 800 / 3,840,000 |
+| W13 hidden-workspace animation — mono | 800 hidden | **26.47** (26.12–27.24, sd 0.386) | 15.44 / 10.96 | 63,312.4 (62,182.3–65,779.3) | 60.8 / 138.1 | 0.971 / 0.003 | 0 | **0** / 800 / 122,880,000; hidden 800 |
+| W13 — split arena | 800 hidden | **25.75** (25.54–25.98, sd 0.184) | 15.38 / 10.23 | 64,550.2 (61,531.7–65,398.8) | 61.3 / 124.2 | 0.991 / 0.001 | 0 | **0** / 800 / 122,880,000; hidden 800 |
+| W13 — split copy | 800 hidden | **37.08** (36.73–38.18, sd 0.511) | 14.85 / 22.17 | 39,647.3 (37,984.2–40,525.3) | 140.0 / 217.2 | 0.125 / 0.003 | 0 | **0** / 800 / 122,880,000; hidden 800 |
+| W14 static multi-window idle (400 ms) | 0 | **0 CPU ns** all modes | — | — | — | 0 / 0 | 0 | 0 / 0 / 0 |
+
+- **Paired overhead and throughput (medians/ranges of per-sample ratios vs equivalent monolithic control):**
+
+| Workload | split arena overhead % med (range) | split arena throughput ratio med (range) | split copy overhead % med (range) | split copy throughput ratio med (range) |
+|---|---:|---:|---:|---:|
+| W9 two-window single updater | **+8.4%** (7.3–14.5) | **1.69×** (1.57–1.78) | +67.0% (54.0–76.1) | 0.97× (0.90–1.08) |
+| W10 three-window all updaters | **+9.8%** (6.9–13.3) | **1.74×** (1.63–1.80) | +75.8% (62.6–79.8) | 0.92× (0.90–0.98) |
+| W11 focus/swap/workspace + updates | **+5.0%** (0.8–7.5) | **1.17×** (1.10–1.21) | +55.7% (51.9–64.2) | 0.71× (0.69–0.74) |
+| W12 sparse 40×30 updater | **+32.6%** (20.0–47.7) | **1.64×** (1.52–1.87) | +70.3% (65.7–72.1) | 1.16× (1.13–1.17) |
+| W13 hidden-workspace animation | **−1.9%** (−6.1 to −1.1) | **0.99×** (0.98–1.03) | +40.3% (36.6–44.2) | 0.62× (0.61–0.63) |
+| W14 multi-window idle | 0 (both) | — | 0 (both) | — |
+
+  W11 transaction latency (`ctl` shortcut round trip: 4 control commands per shortcut, included in both modes; 30 transactions/sample): monolithic p50 **69.1 µs** (67.3–72.3), p99 116.9 (98.8–126.7); split arena p50 **42.8 µs** (42.5–43.5), p99 93.5 (48.6–648.2); split copy p50 **99.1 µs** (98.1–101.2), p99 141.0 (121.6–180.8). Transaction count delta = 30, accepted WM transactions delta = 630 (=600 commit transactions + 30 shortcut commands), `wm_tx_deferred=0`, `wm_tx_coalesced=0`, stale/duplicate/rejected = 0 in all modes/samples. W11 output frames = 320, scene generation delta = 320, hidden commits = 300, full recomposes = 20 (2 swaps + 2 workspace switches per 6-command cycle), damage recomposes = 300, reused layers = 300, composed pixels = 13,056,000, identical monolithic/arena/copy.
+- **Ablation/attribution and parity:**
+  - W9/W10/W12 (content-only damage workloads) have `worker_full_recomposes=0`, `worker_skipped_composes=0`; damage recomposes equal commits; reused layers equal 1/commit (W9, W12) or 2/commit (W10); composed pixels are exactly 600×38,400, 750×25,600 average (sum 76,800/round), and 800×1,200 respectively. Monolithic, arena and copy matched these counters exactly in all five samples (`parity_worker_stats_equal=1`), along with output frames and snapshot counts/bytes (`parity_output_frames_equal=1`, `parity_snapshots_equal=1`). The monolithic control now executes the same D45 reuse/damage/occlusion/skip rules, not a full-recompose baseline.
+  - Damage reuse is visible vs full output: each W9/W10 update recomposes one tiled window (38,400 px for W9; 25,440/25,440/25,920 px for W10) not the full 76,800-px output; W12 recomposes 1,200 px (1.56%). W13 publishes zero frames and performs zero worker compositions while still copying retained snapshots and completing callbacks.
+  - IPC/transport cost: split arena sends one `Scene`/commit, 0 fds (W9/W10/W12/W13 messages 600/750/800/0; W11 320 messages for 320 scene updates); split copy sends the same messages plus one fd per visible layer per scene (W9 1,200; W10 2,250; W11 640; W12 1,600; W13 0). W13 split copy still costs +40.3% CPU over monolithic/arena despite zero IPC/frames because every hidden commit builds a sealed memfd snapshot in the copy transport; arena reuses slots and is at parity (−1.9%). W12's small commit (~13.4 µs monolithic) exposes the fixed ~4.4 µs arena IPC/process delta as +32.6% relative overhead while throughput is higher from 2-CPU parallelism (1.64×). W9/W10/W11 arena overheads 5.0–9.8% and throughput 1.17–1.74× reflect parallelism with higher total CPU; split copy is slower in wall throughput for W9/W10/W11/W13 (0.62–0.97×) and higher CPU everywhere (+40–76% except W12 +70% with higher wall throughput but higher CPU).
+  - Arena invariants: `arena_retiring_slots=0` after all samples; `arena_free_bytes` stable (W9/W10 66,797,568; W11 66,486,272; W12 66,945,024; W13 66,490,368; W14 unchanged); `arena_allocations` = commits (600/750/600/800/800) and `arena_reuses` 596–600 / 728–731 / 597–600 / 791–800 / 800 depending on warmup/slot reuse timing; no per-frame fd on arena. End RSS/FD medians: W9 mono 5,324 KiB/12 FD, arena 6,112+4,836 KiB/14+5, copy 4,956+4,108/15+5; W10 mono 6,064/14, arena 9,060+7,148/16+5, copy 5,416+4,312/18+5; W11 mono 7,564/16, arena 8,508+5,456/18+5, copy 6,764+4,272/21+5; W12 mono 4,680/12, arena 4,596+3,884/14+5, copy 4,296+3,696/15+5; W13 mono 6,556/14, arena 6,300+4,220/16+5, copy 5,744+3,892/18+5; W14 mono 4,968/14, arena 4,752+3,848/16+5, copy 4,420+4,260/18+5.
+  - No split path regressed versus the equivalent monolithic baseline in correctness/accounting, and no production optimization was attempted: the measured gaps are IPC/process scheduling and transport copy/materialization costs on the software headless path; monolithic remains a benchmark-only in-process control without recovery. The W11/W13 results also confirm the D42/D45 transactional semantics (atomic scenes, full recompose on reorder/workspace switch, hidden commit isolation and retained snapshots) with parity counters and exact oracles.
+- **What this record proves:** the bounded lab now has a dedicated, deterministic, oracle-verified multi-window WM/transaction benchmark court comparing Pikes split arena and copy against an equivalent monolithic Wayland control (with the control executing equivalent reuse/damage/skip logic), and five fresh paired release samples show: (1) the prior single-surface arena ~39 µs result is preserved within normal noise (39.35 µs median vs 39.06 earlier; monolithic 32.30 vs 33.68/32.88 earlier; the 42.67 ledger sample is not reproduced), with informational split-budget FAIL unchanged; (2) damaged multi-window updates reuse unchanged layers and recompose only changed tiles, matching monolithic counters exactly; (3) split arena costs +5–10% CPU on 1/2/3-window update workloads with 1.17–1.74× throughput from parallelism, +32.6% on very small sparse commits, and parity/−1.9% on hidden-workspace animation; split copy costs +40–76% CPU and does not improve wall throughput except on sparse updates; (4) multi-window idle is zero CPU on all modes; (5) default suite 167+7, faults 101/101 copy+arena, wm-court/app-court/layer-court 2/2 each, authority boundary 8/8, bounded WM smoke 1000/1000, short guest session court PASS, fmt/clippy PASS.
+- **What this record does not prove / non-claims:** no GPU/DRM/KMS/VKMS/EGL/accelerated presentation, physical display/scanout, seat/input/lock, multi-output/hotplug, real-desktop frame rate or production SLO claim; all numbers are controlled software SHM headless 320×240 2-CPU release-lab samples. The monolithic control is a benchmark-only in-process presenter (no worker recovery, no IPC, no memfd/arena transport, memory snapshots) and is not a session mode. W11 transaction latency includes four private `ctl.sock` control commands per shortcut (synthetic input path) and is not a protocol-level WM command latency claim. Workloads use deterministic solid colors, not text/glyph rendering; the oracle checks exact solid-scene pixels, not application rendering. Coalesced/deferred WM transactions under backpressure are **not timed** by this paired court (no equivalent monolithic asynchronous queue); they are covered functionally by `tests/wm.rs` and the extended WM smoke/prior 100k campaign. W12's relative overhead is dominated by fixed per-commit IPC/process cost at a 1,200-px damage area and has high per-sample p50 variance (split arena 52.4–213.5 µs); W11 split arena p99 has an outlier sample (797.2 µs). Arena `arena_reuses` varies slightly by sample due to concurrent release/reclaim ordering. No optimization was made, so the known split CPU gap and copy-transport overhead remain.
+- **NOT RUN:** full `./lab/run faults-extended` 100,000-recovery campaigns (headless or WM; bounded WM 1000/1000 smoke ran, production recovery state machines were not changed beyond benchmark-only presenter code); heavyweight device/GPU/guest DRM suites beyond the short `drm-session-court --count 2` run (`drm-court`, `drm-smithay-seam`, `drm-wb-crash`, `drm-image` were not rerun; pins/guest modules unchanged); no performance claim for debug profile (default suite debug runs 14 bench tests only as functional parity checks; release is the measurement profile).

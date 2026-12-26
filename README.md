@@ -181,8 +181,8 @@ This is not a daily-driver compositor yet.
   includes 10 focused `app_protocol` tests without foot (data-device manager
   v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard, raw
   xdg-shell configure/ack state-machine tests, and D45 unmap/remap identity
-  with fresh remap configure/ack and consumed-watermark checks), 161 passed + 7 ignored in
-  total (including M1.3 `layer_shell` tests); `app-court` 2/2, FD 12/12, RSS delta ≤4 KiB. One terminal only — no
+  with fresh remap configure/ack and consumed-watermark checks), 167 passed + 7 ignored in
+  total (including M1.3 `layer_shell` tests and D47 multi-window WM benchmark tests); `app-court` 2/2, FD 12/12, RSS delta ≤4 KiB. One terminal only — no
   broad app compatibility, no clipboard transfer, no popups/subsurface
   composition/CSD, no GPU/seat/lock.
 - **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
@@ -213,8 +213,8 @@ This is not a daily-driver compositor yet.
   `./lab/run test` includes 12 focused `wm` tests (including the D44
   consumed-key pending-candidate regression and D45 unmap/remap-under-
   saturation/recovery plus reuse/damage counters) and 10 `app_protocol` tests
-  (161 passed + 7 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
-  `layer_court` tests); the extended court's new 100,000-recovery
+  (167 passed + 7 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
+  `layer_court` tests; D47 adds 6 multi-window WM bench tests, 14 bench total); the extended court's new 100,000-recovery
   WM suite (`./lab/run faults-extended --suite wm`, D44) passes
   100,000/100,000 across seven WM courts/four shards (32 sessions, 625.99 s
   test wall, 0 failed invariants; `docs/evidence.md`). D45 (IPC v4) keeps
@@ -647,6 +647,35 @@ This is not a daily-driver compositor yet.
 
 ## Performance and workloads
 
+**Latest fresh paired sample (D47, release, bounded 2-CPU software SHM
+headless lab, 320×240 output; not GPU/DRM evidence):** five back-to-back
+paired `./lab/run bench` samples (`bench-1798248062/072/079/087/095`, 14/14
+tests each) report medians: single-surface direct **14.00**, monolithic
+**32.30** (32.00–33.31), split copy **53.47** (51.34–54.23), mapped **69.61**,
+arena **39.35** µs/frame (39.28–40.60; +22.9% median overhead vs monolithic,
+range 18.1–25.7%). The prior single-surface ~39 µs arena result is preserved
+within noise (39.06 D37/f65e482, 38.64 D45; the later 42.67/34.32 ledger
+sample is not reproduced; `split_cpu_budget_5pct` remains informational
+FAIL). New multi-window WM/transaction court (`workload9`–`workload14`, six
+paired tests against an equivalent in-process monolithic control with
+equivalent reuse/damage/skip logic): CPU/frame medians mono/arena/copy —
+two-window single updater **37.73/40.98/61.90** (arena +8.4%, 1.69×
+throughput; copy +67.0%, 0.97×); three-window all updaters
+**29.52/32.23/50.80** (+9.8%, 1.74×; +75.8%, 0.92×); focus/swap/workspace
+interleaved (600 commits + 30 transactions) **34.04/36.12/54.45** (+5.0%,
+1.17×; +55.7%, 0.71×); sparse 40×30 updater **13.35/17.79/22.74** (+32.6%,
+1.64×; +70.3%, 1.16×); hidden-workspace animation (zero output frames/IPC)
+**26.47/25.75/37.08** (−1.9%, 0.99×; +40.3%, 0.62×); static three-window idle
+**0 CPU/0 ctx** all modes. All modes matched exact output/snapshot/worker-
+stat/hidden/WM-counter parity and oracle pixels; damage workloads used
+zero full recomposes and tile-only composed pixels. Full definitions, ranges,
+sd, ctx/minflt/RSS/FD tables and non-claims are in `docs/evidence.md` (D47)
+and `docs/contracts.md` §24; `docs/decisions.md` D47 records methodology and
+coalesced/deferred non-pairing. Coalesced/deferred under backpressure is
+covered functionally by `tests/wm.rs` / `faults-extended --suite wm`, not
+timed here. The D37 history below is retained as prior optimized 5-sample
+context, not the current tree's numbers:
+
 Fresh back-to-back release runs (bounded 2-CPU software SHM headless lab,
 1×160×120 fixture over 320×240; **not GPU/DRM evidence**; baseline 3 samples
 `bench-1798218799/809/813`, optimized 5 samples
@@ -744,14 +773,14 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell tests (161 passed + 7 ignored; court/extended targets ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell tests (167 passed + 7 ignored; court/extended targets ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default) or WM-enabled suite (release; receipts)
-./lab/run bench      # release benchmark + microbenchmarks + workload court (8 tests)
+./lab/run bench      # release benchmark + microbenchmarks + single/multi-window WM workload courts (14 tests)
 ./lab/run oom-court  # disposable 64 MiB cgroup OOM classification court
 ./lab/run reserve-selftest  # budget/headroom formula with mocked small hosts
 ./lab/run fmt        # cargo fmt --check

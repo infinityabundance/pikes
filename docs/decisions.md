@@ -3286,3 +3286,118 @@ integration or model is implemented.
   the theme adapter grows beyond exact `#RRGGBB` keys (introduce a bounded
   validated file contract rather than executing shell/TOML). Keep the
   authority thin/renderer-free and the worker replaceable.
+
+## D47 — Multi-window WM/transaction benchmark court, equivalent monolithic control and fresh paired measurements
+
+- **Decision (reviewer performance discipline):** add a dedicated
+  deterministic multi-window WM/transaction benchmark court (`tests/bench.rs`
+  `workload9`–`workload14`, `WmPipelinedClient` in `tests/common/mod.rs`,
+  `SessionProc::launch_bench_in_process_wm`) that runs equivalent monolithic
+  Wayland control, split arena and split copy back-to-back for six workloads:
+  (9) two-window tiled single updater (damage/rect-union + one reused layer);
+  (10) three-window independently updating tiled scene; (11) focus/swap/
+  workspace WM shortcut transactions interleaved with four-client updates and
+  deterministic round-robin commit ordering; (12) sparse `40×30` small-window
+  update beside a static large tile; (13) hidden-workspace animation with zero
+  publication, retained snapshots and uncommitted backing overwrite; (14)
+  static three-window idle. Each run verifies exact final pixels against the
+  independent `expected_solid_scene` oracle and asserts cross-mode parity of
+  output frame count, snapshot count/bytes, worker reuse/composed-pixel/full/
+  damage/skipped counters, hidden commits and WM transaction counters, plus
+  callbacks/releases, connection identity, worker PID/restart and arena bounds.
+  Extend the benchmark-only in-process presenter (`--bench-in-process-presenter`,
+  §8.1; not a session mode) to mirror the worker's ordered `Hello`/`Scene`/
+  `Present`/`Remove` reuse, clipping-damage/occlusion skip, publication rules
+  and `PresentedStats` recording so the monolithic control is equivalent for
+  WM `Scene` transactions instead of full-recomposing every scene. This is a
+  benchmark-control correction only; normal authority/worker protocol, WM
+  transaction, recovery, composition and output behavior is unchanged. No new
+  crates, no production optimization, no change to pinned image/toolchain/
+  lockfile.
+- **Why:** the D42/D45 transaction implementation changed the WM path to
+  complete atomic `Scene` transactions with worker-side reuse/damage, and the
+  ledger recorded a fresh single-surface headless arena sample of 42.67 µs vs
+  34.32 µs monolithic (later than the 39.06/33.68 record). Measuring that path
+  requires equivalent `Scene` workloads and a control that does the same
+  reuse/damage work; otherwise a full-recompose monolithic control would
+  misstate the split cost. The court is the first paired evidence for
+  multi-window transaction performance and keeps the existing five-path and
+  workload2–8 rows/tests intact (14 bench tests total). It also makes the
+  damage-path attribution explicit from existing counters (`worker_reused_layers`,
+  `worker_composed_pixels`, full/damage/skipped recomposes, snapshot bytes, IPC
+  messages/fds) rather than inferring it from wall time.
+- **Measured outcome (five fresh release paired samples,
+  `bench-1798248062/072/079/087/095`, software SHM headless 320×240, 2 CPUs):**
+  - **Single-surface prior ~39 µs is preserved within noise:** fresh arena
+    median **39.35 µs** (39.28–40.60, sd 0.520), monolithic **32.30**
+    (32.00–33.31), copy 53.47, mapped 69.61; arena overhead +22.9% median
+    (18.1–25.7). Versus earlier 39.06 (D37/f65e482), 38.64 (D45) and the
+    42.67/34.32 ledger sample, the fresh monolithic/arena pair does not
+    reproduce 42.67; the difference is run-to-run single-headless variance,
+    not a changed production path. Informational `split_cpu_budget_5pct`
+    remains FAIL.
+  - **Paired WM results (medians):** W9 mono/arena/copy **37.73/40.98/61.90**
+    µs/frame (arena +8.4%, throughput 1.69×; copy +67.0%, 0.97×); W10
+    **29.52/32.23/50.80** (+9.8%, 1.74×; +75.8%, 0.92×); W11 **34.04/36.12/
+    54.45** (+5.0%, 1.17×; +55.7%, 0.71×) with 30 transactions, zero deferred/
+    coalesced, 320 output frames and 300 hidden commits; W12 **13.35/17.79/
+    22.74** (+32.6% arena, 1.64×; +70.3% copy, 1.16×) where fixed ~4.4 µs
+    IPC/process cost dominates a 1,200-px sparse commit; W13 hidden animation
+    **26.47/25.75/37.08** (arena −1.9%, 0.99×; copy +40.3%, 0.62×) with zero
+    published frames/IPC — copy pays sealed-memfd materialization per hidden
+    commit while arena slot reuse reaches parity; W14 idle **0 CPU/0 ctx** on
+    all modes. Monolithic and split matched exact output/snapshot/worker/
+    hidden/WM counters in every sample; damage workloads had zero full
+    recomposes and the expected tile-only composed pixels; W11 full recomposes
+    (20) occurred only on swaps/workspace switches.
+- **Alternatives:** (a) report only the old single-surface bench (rejected:
+  does not exercise `Scene` transactions, multi-window damage reuse or WM
+  switch/focus/swap paths); (b) keep the old full-recompose in-process `Scene`
+  control and compare against it (rejected: unfair/unrepresentative; it would
+  overstate split savings by omitting the D45 reuse/damage the worker performs);
+  (c) add coalesced/deferred under-backpressure timing to the paired court
+  (rejected for this change: the synchronous in-process monolithic presenter
+  has no asynchronous worker queue and cannot reach D42 deferred/coalesced
+  pending-target state; keep it as functional coverage in `tests/wm.rs` and
+  `faults-extended --suite wm` and mark it not paired); (d) add a production
+  optimization to close the arena overlay (e.g. descriptor-free/delta scene
+  transport or copy-transport reuse) in this change (rejected: the measured
+  gap is fixed IPC/process scheduling plus copy-transport materialization;
+  no production bottleneck justified a safe optimization within this
+  benchmark-first mandate, and any optimization would require full court
+  reruns); (e) use real applications for the workload (rejected for timing
+  determinism: solid SHM clients plus the independent solid-scene oracle give
+  exact pixels and reproducible frame sequences; real foot/waybar courts cover
+  application integration separately).
+- **Risk / honest limits:** software SHM headless 320×240, release profile,
+  solid-color deterministic clients only; no GPU/DRM/VKMS/EGL/accelerated,
+  physical display/scanout, seat/input/lock, multi-output/hotplug or real
+  desktop frame-rate/SLO claim. Monolithic control is benchmark-only, has no
+  recovery and is not a session mode. W11 transaction latency includes the
+  private `ctl.sock` synthetic modifier/key control path in both modes; it is
+  not a protocol WM latency SLO. Coalesced/deferred transactions are not timed.
+  W12 relative overhead is high because the damage area is tiny; W11 split
+  arena p99 has one outlier sample; copy transport's hidden-commit memfd cost
+  and all split CPU overheads are reported rather than hidden. The benchmark
+  court provides no production optimization; `split_cpu_budget_5pct` remains
+  informational FAIL.
+- **Acceptance (fresh bounded-lab artifacts in `docs/evidence.md`):**
+  `doctor-1798248277` PASS; `fmt-fix-1798248187`/`fmt-1798248188`/
+  `clippy-1798248189` PASS; `test-1798248193` **167 passed + 7 ignored** (14
+  bench tests); `faults-1798248222` **101/101 copy and arena**;
+  `wm-court-1798248230` 2/2; `app-court-1798248234` 2/2;
+  `layer-court-1798248238` 2/2; authority boundary `shell-1798248243` 8/8;
+  bounded WM extended smoke `faults-extended-1798248247` **1000/1000**;
+  short guest synthetic `drm-session-court-1798248263` PASS; five release
+  bench samples `bench-1798248062/072/079/087/095` PASS 14/14 each. Full
+  100,000-recovery campaigns, GPU/DRM courts beyond the short guest run, and
+  production optimizations remain **NOT RUN / NOT MADE**.
+- **Reverse if:** a later optimization (e.g. bounded descriptor-free/delta
+  scene transport or hidden-snapshot copy-path improvement) changes the split
+  cost profile — keep this court and the equivalent monolithic control and
+  report fresh paired ablations before/after; or coalesced/deferred WM
+  transactions become a performance claim — add a paired control with an
+  equivalent asynchronous queue or explicitly label that path split-only and
+  unpaired; or deterministic solid-scene workloads stop representing the WM
+  transaction path (add tile/overlap/occlusion cases while preserving exact
+  oracles and parity assertions).

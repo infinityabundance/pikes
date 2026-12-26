@@ -29,14 +29,16 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use common::{
-    expected_empty_output, expected_output, fixture_pixels, FixtureClient, PipelinedClient,
-    SessionProc, FIXTURE_HEIGHT, FIXTURE_WIDTH,
+    expected_empty_output, expected_output, expected_solid_scene, fixture_pixels, parse_wm_layout,
+    FixtureClient, PipelinedClient, SessionProc, SolidLayer, WmPipelinedClient, FIXTURE_HEIGHT,
+    FIXTURE_WIDTH,
 };
 use pikes::arena::{SlotAllocator, ARENA_PAGE};
 use pikes::backend::software::{compose_views_into, layer_rect, FrameComposer, LayerView};
@@ -2443,4 +2445,1755 @@ fn workload8_nanosecond_primitives() {
         if cfg!(debug_assertions) { 2_000 } else { 100_000 }
     );
     run_primitive_benchmarks();
+}
+
+// ---------------------------------------------------------------------------
+// P8 multi-window WM/transaction benchmark court: deterministic tiled scenes
+// with real clients, authority WM transactions and equivalent monolithic
+// in-process Wayland control (arena and copy split transports).
+// ---------------------------------------------------------------------------
+
+const WM_MOD_ALT: u32 = 8;
+const WM_MOD_ALT_SHIFT: u32 = 9;
+const WM_KEY_1: u32 = 2;
+const WM_KEY_2: u32 = 3;
+const WM_KEY_H: u32 = 35;
+const WM_KEY_L: u32 = 38;
+const WM_MAX_PENDING: usize = 32;
+const WM_IDLE_INTERVAL_MS: u64 = 400;
+const WM_TX_CYCLE: [(u32, u32); 6] = [
+    (WM_MOD_ALT, WM_KEY_H),
+    (WM_MOD_ALT, WM_KEY_L),
+    (WM_MOD_ALT_SHIFT, WM_KEY_H),
+    (WM_MOD_ALT_SHIFT, WM_KEY_L),
+    (WM_MOD_ALT, WM_KEY_2),
+    (WM_MOD_ALT, WM_KEY_1),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WmBenchMode {
+    Monolithic,
+    SplitArena,
+    SplitCopy,
+}
+
+impl WmBenchMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Monolithic => "monolithic_control",
+            Self::SplitArena => "split_arena",
+            Self::SplitCopy => "split_copy",
+        }
+    }
+
+    fn transport(self) -> &'static str {
+        match self {
+            Self::Monolithic => "memory",
+            Self::SplitArena => "arena",
+            Self::SplitCopy => "copy",
+        }
+    }
+
+    fn is_split(self) -> bool {
+        !matches!(self, Self::Monolithic)
+    }
+
+    fn launch(self) -> SessionProc {
+        match self {
+            Self::Monolithic => SessionProc::launch_bench_in_process_wm(),
+            Self::SplitArena => SessionProc::launch_wm_with_transport("arena"),
+            Self::SplitCopy => SessionProc::launch_wm_with_transport("copy"),
+        }
+    }
+}
+
+fn wm_color(client: usize, frame: u32) -> [u8; 4] {
+    let h = frame.wrapping_mul(0x9E37_79B1)
+        ^ ((client as u32).wrapping_add(1)).wrapping_mul(0x85EB_CA6B);
+    [
+        (h & 0xFF) as u8,
+        ((h >> 8) & 0xFF) as u8,
+        ((h >> 16) & 0xFF) as u8,
+        0xFF,
+    ]
+}
+
+fn wm_solid_layer(
+    x: i32,
+    y: i32,
+    tile_w: u32,
+    tile_h: u32,
+    src_w: u32,
+    src_h: u32,
+    color: [u8; 4],
+) -> SolidLayer {
+    SolidLayer {
+        x,
+        y,
+        tile_w,
+        tile_h,
+        src_w,
+        src_h,
+        color,
+    }
+}
+
+fn wm_two_scene(frames: [u32; 2]) -> Vec<u8> {
+    expected_solid_scene(&[
+        wm_solid_layer(0, 0, 160, 240, 160, 240, wm_color(0, frames[0])),
+        wm_solid_layer(160, 0, 160, 240, 160, 240, wm_color(1, frames[1])),
+    ])
+}
+
+fn wm_three_scene(frames: [u32; 3]) -> Vec<u8> {
+    expected_solid_scene(&[
+        wm_solid_layer(0, 0, 106, 240, 106, 240, wm_color(0, frames[0])),
+        wm_solid_layer(106, 0, 106, 240, 106, 240, wm_color(1, frames[1])),
+        wm_solid_layer(212, 0, 108, 240, 108, 240, wm_color(2, frames[2])),
+    ])
+}
+
+fn wm_sparse_scene(frames: [u32; 2]) -> Vec<u8> {
+    expected_solid_scene(&[
+        wm_solid_layer(0, 0, 160, 240, 160, 240, wm_color(0, frames[0])),
+        wm_solid_layer(160, 0, 160, 240, 40, 30, wm_color(1, frames[1])),
+    ])
+}
+
+fn wm_full_scene(client: usize, frame: u32) -> Vec<u8> {
+    expected_solid_scene(&[wm_solid_layer(
+        0,
+        0,
+        320,
+        240,
+        320,
+        240,
+        wm_color(client, frame),
+    )])
+}
+
+fn status_u64(status: &BTreeMap<String, String>, key: &str) -> u64 {
+    status
+        .get(key)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn status_delta(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+    key: &str,
+) -> u64 {
+    status_u64(after, key).saturating_sub(status_u64(before, key))
+}
+
+fn wm_status_quiescent(status: &BTreeMap<String, String>) -> bool {
+    status.get("phase").is_some_and(|v| v == "running")
+        && status.get("restoring").is_some_and(|v| v == "0")
+        && status.get("in_flight").is_some_and(|v| v == "0")
+        && status.get("pending_callbacks").is_some_and(|v| v == "0")
+        && status.get("wm_tx_pending").is_some_and(|v| v == "0")
+        && status.get("scene_pending").is_some_and(|v| v == "0")
+        && status.get("scene_generation") == status.get("scene_acked_generation")
+}
+
+fn launch_wm_bench(mode: WmBenchMode) -> SessionProc {
+    let sess = mode.launch();
+    sess.wait_epoch_running(1, T);
+    let status = sess.status();
+    assert_eq!(status["wm_enabled"], "1", "wm not enabled");
+    assert_eq!(
+        status["presenter"],
+        if mode.is_split() {
+            "worker"
+        } else {
+            "in-process"
+        }
+    );
+    if mode.is_split() {
+        assert!(sess.worker_pid() > 0, "split mode requires a worker");
+    } else {
+        assert_eq!(sess.worker_pid(), 0, "monolithic control has no worker");
+    }
+    sess
+}
+
+fn poll_wm_clients(clients: &[WmPipelinedClient], timeout: Duration) -> Result<Vec<bool>, String> {
+    let ts = Timespec {
+        tv_sec: timeout.as_secs() as i64,
+        tv_nsec: timeout.subsec_nanos() as i64,
+    };
+    let mut pfds: Vec<PollFd<'_>> = clients
+        .iter()
+        .map(|c| {
+            PollFd::new(
+                c.connection(),
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )
+        })
+        .collect();
+    let polled = poll(&mut pfds, Some(&ts)).map_err(|e| format!("poll: {e}"))?;
+    if polled == 0 {
+        return Ok(vec![false; clients.len()]);
+    }
+    Ok(pfds
+        .iter()
+        .map(|p| {
+            p.revents()
+                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+        })
+        .collect())
+}
+
+fn wait_wm_client_quiet(client: &mut WmPipelinedClient, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        client.dispatch_pending_and_absorb()?;
+        if client.pending_callbacks() == 0 && !client.has_in_use_buffers() {
+            client.dispatch_pending_and_absorb()?;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timeout waiting wm client quiet: pending={} in_use={}",
+                client.pending_callbacks(),
+                client.has_in_use_buffers()
+            ));
+        }
+        let ready = poll_wm_clients(std::slice::from_ref(client), Duration::from_millis(10))?;
+        if ready[0] {
+            client.read_now()?;
+        }
+    }
+}
+
+fn drain_wm_clients(clients: &mut [WmPipelinedClient]) -> Result<(), String> {
+    for client in clients.iter_mut() {
+        client.dispatch_pending_and_absorb()?;
+    }
+    for _ in 0..8 {
+        let ready = poll_wm_clients(clients, Duration::from_millis(2))?;
+        if !ready.iter().any(|ready| *ready) {
+            break;
+        }
+        for (index, is_ready) in ready.into_iter().enumerate() {
+            if is_ready {
+                clients[index].read_now()?;
+            }
+        }
+    }
+    for client in clients.iter_mut() {
+        client.dispatch_pending_and_absorb()?;
+    }
+    Ok(())
+}
+
+fn wm_map_client(
+    sess: &SessionProc,
+    width: u32,
+    height: u32,
+    buffers: usize,
+    color: [u8; 4],
+    expected_windows: usize,
+    timeout: Duration,
+) -> WmPipelinedClient {
+    let mut client = WmPipelinedClient::connect(&sess.socket_path, width, height, buffers)
+        .expect("wm bench client connect");
+    client.submit_color(color).expect("wm bench initial commit");
+    wait_wm_client_quiet(&mut client, timeout).expect("wm bench initial callback/release");
+    sess.wait_status(
+        |s| {
+            status_u64(s, "wm_windows") as usize == expected_windows
+                && status_u64(s, "in_flight") == 0
+                && status_u64(s, "pending_callbacks") == 0
+        },
+        timeout,
+        &format!("wm bench {expected_windows} windows mapped"),
+    );
+    client
+}
+
+fn wm_shortcut(sess: &SessionProc, mods: u32, key: u32) -> Result<(), String> {
+    let mods_resp = sess.ctl(&format!("synthetic-modifiers {mods} 0 0 0"));
+    if !mods_resp.starts_with("ok") {
+        return Err(format!("synthetic-modifiers failed: {mods_resp}"));
+    }
+    let press = sess.ctl(&format!("synthetic-key {key} pressed"));
+    if !press.contains("consumed") {
+        return Err(format!("shortcut press not consumed: {press}"));
+    }
+    let release = sess.ctl(&format!("synthetic-key {key} released"));
+    if !release.contains("consumed") {
+        return Err(format!("shortcut release not consumed: {release}"));
+    }
+    let reset = sess.ctl("synthetic-modifiers 0 0 0 0");
+    if !reset.starts_with("ok") {
+        return Err(format!("synthetic-modifiers reset failed: {reset}"));
+    }
+    Ok(())
+}
+
+struct WmDriverOutcome {
+    wall: Duration,
+    frames: usize,
+    transactions: usize,
+    latencies_ns: Vec<u64>,
+    tx_latencies_ns: Vec<u64>,
+    last_frames: Vec<u32>,
+}
+
+fn drive_wm_updates(
+    clients: &mut [WmPipelinedClient],
+    batches: &[Vec<u32>],
+    max_pending: usize,
+    timeout: Duration,
+) -> Result<WmDriverOutcome, String> {
+    assert_eq!(clients.len(), batches.len());
+    let n = clients.len();
+    let lat_start: Vec<usize> = clients.iter().map(|c| c.latencies_ns().len()).collect();
+    let mut next_idx = vec![0usize; n];
+    let deadline = Instant::now() + timeout;
+    let wall_start = Instant::now();
+    let mut cursor = 0usize;
+    loop {
+        for client in clients.iter_mut() {
+            client.dispatch_pending_and_absorb()?;
+        }
+        let pending_total: usize = clients.iter().map(|c| c.pending_callbacks()).sum();
+        if pending_total < max_pending {
+            for _ in 0..n {
+                let i = cursor % n;
+                cursor = cursor.wrapping_add(1);
+                if next_idx[i] < batches[i].len() && clients[i].has_free_buffer() {
+                    let frame = batches[i][next_idx[i]];
+                    clients[i].submit_color(wm_color(i, frame))?;
+                    next_idx[i] += 1;
+                }
+            }
+        }
+        let all_submitted = (0..n).all(|i| next_idx[i] == batches[i].len());
+        if all_submitted
+            && clients
+                .iter()
+                .all(|c| c.pending_callbacks() == 0 && !c.has_in_use_buffers())
+        {
+            break;
+        }
+        let pending_now: usize = clients.iter().map(|c| c.pending_callbacks()).sum();
+        let can_submit_more = pending_now < max_pending
+            && (0..n).any(|i| next_idx[i] < batches[i].len() && clients[i].has_free_buffer());
+        if can_submit_more {
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "wm update driver timeout: submitted={next_idx:?} pending={:?}",
+                clients
+                    .iter()
+                    .map(|c| c.pending_callbacks())
+                    .collect::<Vec<_>>()
+            ));
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+        let ready = poll_wm_clients(clients, slice)?;
+        for (i, is_ready) in ready.into_iter().enumerate() {
+            if is_ready {
+                clients[i].read_now()?;
+            }
+        }
+    }
+    let wall = wall_start.elapsed();
+    for client in clients.iter_mut() {
+        client.dispatch_pending_and_absorb()?;
+    }
+    let latencies_ns: Vec<u64> = clients
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| c.latencies_ns()[lat_start[i]..].iter().copied())
+        .collect();
+    let frames = batches.iter().map(|batch| batch.len()).sum();
+    let last_frames = batches
+        .iter()
+        .map(|batch| batch.last().copied().unwrap_or(0))
+        .collect();
+    Ok(WmDriverOutcome {
+        wall,
+        frames,
+        transactions: 0,
+        latencies_ns,
+        tx_latencies_ns: Vec::new(),
+        last_frames,
+    })
+}
+
+fn drive_wm_transactions(
+    sess: &SessionProc,
+    clients: &mut [WmPipelinedClient],
+    start_frames: &[u32],
+    total_commits: usize,
+    transaction_every: usize,
+    max_pending: usize,
+    timeout: Duration,
+) -> Result<WmDriverOutcome, String> {
+    let n = clients.len();
+    assert_eq!(start_frames.len(), n);
+    assert!(n > 0 && transaction_every > 0);
+    let lat_start: Vec<usize> = clients.iter().map(|c| c.latencies_ns().len()).collect();
+    let mut last_frames = start_frames.to_vec();
+    let mut submitted = 0usize;
+    let mut next_tx_at = transaction_every;
+    let mut tx_index = 0usize;
+    let mut tx_latencies_ns = Vec::new();
+    let deadline = Instant::now() + timeout;
+    let wall_start = Instant::now();
+    loop {
+        for client in clients.iter_mut() {
+            client.dispatch_pending_and_absorb()?;
+        }
+        let pending_total: usize = clients.iter().map(|c| c.pending_callbacks()).sum();
+        if submitted < total_commits && pending_total < max_pending {
+            for _ in 0..n {
+                if submitted >= total_commits {
+                    break;
+                }
+                // Deterministic round-robin submission order: the next commit
+                // always targets `submitted % n`, independent of which client
+                // has released a buffer first. This keeps the workspace/commit
+                // interleaving identical for monolithic and split modes.
+                let i = submitted % n;
+                if !clients[i].has_free_buffer() {
+                    break;
+                }
+                last_frames[i] = last_frames[i].wrapping_add(1);
+                let frame = last_frames[i];
+                clients[i].submit_color(wm_color(i, frame))?;
+                submitted += 1;
+                if submitted == next_tx_at && submitted <= total_commits {
+                    let (mods, key) = WM_TX_CYCLE[tx_index % WM_TX_CYCLE.len()];
+                    let tx_start = Instant::now();
+                    wm_shortcut(sess, mods, key)?;
+                    tx_latencies_ns.push(tx_start.elapsed().as_nanos() as u64);
+                    tx_index += 1;
+                    next_tx_at += transaction_every;
+                }
+            }
+        }
+        let all_submitted = submitted == total_commits;
+        let all_tx_issued = next_tx_at > total_commits;
+        if all_submitted
+            && all_tx_issued
+            && clients
+                .iter()
+                .all(|c| c.pending_callbacks() == 0 && !c.has_in_use_buffers())
+            && wm_status_quiescent(&sess.status())
+        {
+            break;
+        }
+        let pending_now: usize = clients.iter().map(|c| c.pending_callbacks()).sum();
+        let can_submit_more = submitted < total_commits
+            && pending_now < max_pending
+            && clients[submitted % n].has_free_buffer();
+        if can_submit_more {
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "wm transaction driver timeout: submitted={submitted}/{total_commits} tx={tx_index} pending={:?}",
+                clients
+                    .iter()
+                    .map(|c| c.pending_callbacks())
+                    .collect::<Vec<_>>()
+            ));
+        }
+        let slice = if all_submitted && all_tx_issued {
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(1))
+        } else {
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(20))
+        };
+        let ready = poll_wm_clients(clients, slice)?;
+        for (i, is_ready) in ready.into_iter().enumerate() {
+            if is_ready {
+                clients[i].read_now()?;
+            }
+        }
+    }
+    let wall = wall_start.elapsed();
+    for client in clients.iter_mut() {
+        client.dispatch_pending_and_absorb()?;
+    }
+    let latencies_ns: Vec<u64> = clients
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| c.latencies_ns()[lat_start[i]..].iter().copied())
+        .collect();
+    Ok(WmDriverOutcome {
+        wall,
+        frames: total_commits,
+        transactions: tx_index,
+        latencies_ns,
+        tx_latencies_ns,
+        last_frames,
+    })
+}
+
+struct WmMetrics {
+    mode: WmBenchMode,
+    wall: Duration,
+    frames: usize,
+    transactions: usize,
+    client_cpu_ns: u64,
+    server_cpu_ns: u64,
+    server_cpu_source: &'static str,
+    server_ticks: u64,
+    server_minflt: u64,
+    server_vol: u64,
+    server_nonvol: u64,
+    latencies_ns: Vec<u64>,
+    tx_latencies_ns: Vec<u64>,
+    idle_authority_rss_kib: u64,
+    idle_worker_rss_kib: u64,
+    end_authority_rss_kib: u64,
+    end_worker_rss_kib: u64,
+    end_authority_fds: usize,
+    end_worker_fds: usize,
+    end_worker_threads: u64,
+    worker_pid: u32,
+    snapshots_created: u64,
+    snapshot_bytes_copied: u64,
+    ipc_messages: u64,
+    ipc_fds_passed: u64,
+    output_frames: u64,
+    hidden_commits: u64,
+    worker_reused_layers: u64,
+    worker_composed_pixels: u64,
+    worker_full_recomposes: u64,
+    worker_damage_recomposes: u64,
+    worker_skipped_composes: u64,
+    wm_commands: u64,
+    wm_tx_accepted: u64,
+    wm_tx_deferred: u64,
+    wm_tx_coalesced: u64,
+    scene_generation_delta: u64,
+    rejected_commits: u64,
+    stale_rejected: u64,
+    duplicates_ignored: u64,
+    arena_allocations: u64,
+    arena_reuses: u64,
+    arena_retiring_slots: u64,
+    arena_free_bytes: u64,
+    accepted_connections: u64,
+    active_connections: u64,
+    active_connection_ids: String,
+    workers_spawned: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_wm_metrics(
+    mode: WmBenchMode,
+    sess: &SessionProc,
+    worker_pid: u32,
+    idle_authority_rss_kib: u64,
+    idle_worker_rss_kib: u64,
+    before: ProcSample,
+    after: ProcSample,
+    wall: Duration,
+    frames: usize,
+    transactions: usize,
+    latencies_ns: Vec<u64>,
+    tx_latencies_ns: Vec<u64>,
+    before_status: &BTreeMap<String, String>,
+    after_status: &BTreeMap<String, String>,
+    before_output_seq: u64,
+    after_output_seq: u64,
+) -> WmMetrics {
+    let window = window_delta(before, after, wall);
+    let end_authority_rss_kib = sess.rss_kib();
+    let end_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let end_authority_fds = sess.fd_count();
+    let end_worker_fds = proc_fd_count(worker_pid);
+    let end_worker_threads = proc_status_kv(worker_pid, "Threads:");
+    WmMetrics {
+        mode,
+        wall,
+        frames,
+        transactions,
+        client_cpu_ns: window.client_cpu_ns,
+        server_cpu_ns: window.server_cpu_ns,
+        server_cpu_source: window.server_cpu_source,
+        server_ticks: window.server_ticks,
+        server_minflt: window.server_minflt,
+        server_vol: window.server_vol,
+        server_nonvol: window.server_nonvol,
+        latencies_ns,
+        tx_latencies_ns,
+        idle_authority_rss_kib,
+        idle_worker_rss_kib,
+        end_authority_rss_kib,
+        end_worker_rss_kib,
+        end_authority_fds,
+        end_worker_fds,
+        end_worker_threads,
+        worker_pid,
+        snapshots_created: status_delta(before_status, after_status, "snapshots_created"),
+        snapshot_bytes_copied: status_delta(before_status, after_status, "snapshot_bytes_copied"),
+        ipc_messages: status_delta(before_status, after_status, "ipc_messages"),
+        ipc_fds_passed: status_delta(before_status, after_status, "ipc_fds_passed"),
+        output_frames: after_output_seq.saturating_sub(before_output_seq),
+        hidden_commits: status_delta(before_status, after_status, "hidden_commits"),
+        worker_reused_layers: status_delta(before_status, after_status, "worker_reused_layers"),
+        worker_composed_pixels: status_delta(before_status, after_status, "worker_composed_pixels"),
+        worker_full_recomposes: status_delta(before_status, after_status, "worker_full_recomposes"),
+        worker_damage_recomposes: status_delta(
+            before_status,
+            after_status,
+            "worker_damage_recomposes",
+        ),
+        worker_skipped_composes: status_delta(
+            before_status,
+            after_status,
+            "worker_skipped_composes",
+        ),
+        wm_commands: status_delta(before_status, after_status, "wm_commands"),
+        wm_tx_accepted: status_delta(before_status, after_status, "wm_tx_accepted"),
+        wm_tx_deferred: status_delta(before_status, after_status, "wm_tx_deferred"),
+        wm_tx_coalesced: status_delta(before_status, after_status, "wm_tx_coalesced"),
+        scene_generation_delta: status_delta(before_status, after_status, "scene_generation"),
+        rejected_commits: status_delta(before_status, after_status, "rejected_commits"),
+        stale_rejected: status_delta(before_status, after_status, "stale_rejected"),
+        duplicates_ignored: status_delta(before_status, after_status, "duplicates_ignored"),
+        arena_allocations: status_delta(before_status, after_status, "arena_allocations"),
+        arena_reuses: status_delta(before_status, after_status, "arena_reuses"),
+        arena_retiring_slots: status_u64(after_status, "arena_retiring_slots"),
+        arena_free_bytes: status_u64(after_status, "arena_free_bytes"),
+        accepted_connections: status_u64(after_status, "accepted_connections"),
+        active_connections: status_u64(after_status, "active_connections"),
+        active_connection_ids: after_status
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default(),
+        workers_spawned: status_u64(after_status, "workers_spawned"),
+    }
+}
+
+fn print_wm_mode(workload: &str, m: &WmMetrics) {
+    let lat = stats_us(&m.latencies_ns);
+    let frames = m.frames.max(1) as f64;
+    let wall_s = m.wall.as_secs_f64().max(1e-9);
+    let fps = m.frames as f64 / wall_s;
+    let client_us = m.client_cpu_ns as f64 / frames / 1000.0;
+    let server_us = m.server_cpu_ns as f64 / frames / 1000.0;
+    let total_us = client_us + server_us;
+    println!(
+        "bench: {workload} mode={} transport={} profile={} frames={} wm_transactions={} wall_ms={:.1} frames_per_sec={:.1} total_cpu_us_per_frame={:.2} client_cpu_us_per_frame={:.2} authority_plus_worker_cpu_us_per_frame={:.2} server_cpu_source={} server_ticks_10ms={} minflt={} voluntary_ctx_per_frame={:.3} nonvoluntary_ctx_per_frame={:.3} idle_authority_rss_kib={} idle_worker_rss_kib={} end_authority_rss_kib={} end_worker_rss_kib={} end_authority_fds={} end_worker_fds={} end_worker_threads={} worker_pid={}",
+        m.mode.label(),
+        m.mode.transport(),
+        profile_name(),
+        m.frames,
+        m.transactions,
+        m.wall.as_secs_f64() * 1000.0,
+        fps,
+        total_us,
+        client_us,
+        server_us,
+        m.server_cpu_source,
+        m.server_ticks,
+        m.server_minflt,
+        m.server_vol as f64 / frames,
+        m.server_nonvol as f64 / frames,
+        m.idle_authority_rss_kib,
+        m.idle_worker_rss_kib,
+        m.end_authority_rss_kib,
+        m.end_worker_rss_kib,
+        m.end_authority_fds,
+        m.end_worker_fds,
+        m.end_worker_threads,
+        m.worker_pid
+    );
+    println!(
+        "bench: {workload} mode={} latency_us p50={:.1} p95={:.1} p99={:.1} max={:.1} mean={:.1}",
+        m.mode.label(),
+        lat.p50_us,
+        lat.p95_us,
+        lat.p99_us,
+        lat.max_us,
+        lat.mean_us
+    );
+    if !m.tx_latencies_ns.is_empty() {
+        let tx = stats_us(&m.tx_latencies_ns);
+        println!(
+            "bench: {workload} mode={} wm_transaction_latency_us p50={:.1} p95={:.1} p99={:.1} max={:.1} mean={:.1} transactions={}",
+            m.mode.label(),
+            tx.p50_us,
+            tx.p95_us,
+            tx.p99_us,
+            tx.max_us,
+            tx.mean_us,
+            m.transactions
+        );
+    }
+    println!(
+        "bench: {workload} mode={} stats output_frames={} hidden_commits={} snapshots_created={} snapshot_bytes_copied={} ipc_messages={} ipc_fds_passed={} worker_reused_layers={} worker_composed_pixels={} worker_full_recomposes={} worker_damage_recomposes={} worker_skipped_composes={} wm_commands={} wm_tx_accepted={} wm_tx_deferred={} wm_tx_coalesced={} scene_generation_delta={} rejected_commits={} stale_rejected={} duplicates_ignored={} arena_allocations={} arena_reuses={} arena_retiring_slots={} arena_free_bytes={} accepted_connections={} active_connections={} active_connection_ids={} workers_spawned={}",
+        m.mode.label(),
+        m.output_frames,
+        m.hidden_commits,
+        m.snapshots_created,
+        m.snapshot_bytes_copied,
+        m.ipc_messages,
+        m.ipc_fds_passed,
+        m.worker_reused_layers,
+        m.worker_composed_pixels,
+        m.worker_full_recomposes,
+        m.worker_damage_recomposes,
+        m.worker_skipped_composes,
+        m.wm_commands,
+        m.wm_tx_accepted,
+        m.wm_tx_deferred,
+        m.wm_tx_coalesced,
+        m.scene_generation_delta,
+        m.rejected_commits,
+        m.stale_rejected,
+        m.duplicates_ignored,
+        m.arena_allocations,
+        m.arena_reuses,
+        m.arena_retiring_slots,
+        m.arena_free_bytes,
+        m.accepted_connections,
+        m.active_connections,
+        m.active_connection_ids,
+        m.workers_spawned
+    );
+}
+
+fn print_wm_idle_mode(workload: &str, m: &WmMetrics) {
+    let secs = m.wall.as_secs_f64().max(1e-9);
+    let cpu_us = m.server_cpu_ns as f64 / 1000.0;
+    println!(
+        "bench: {workload} mode={} transport={} profile={} windows=3 interval_ms={} frames=0 server_worker_cpu_ns={} server_worker_cpu_us={:.1} server_worker_cpu_us_per_sec={:.1} voluntary_ctx_switches={} nonvoluntary_ctx_switches={} authority_rss_kib={} worker_rss_kib={} authority_fds={} worker_fds={} server_cpu_source={} end_authority_rss_kib={} end_worker_rss_kib={} worker_pid={} accepted_connections={} active_connections={}",
+        m.mode.label(),
+        m.mode.transport(),
+        profile_name(),
+        m.wall.as_millis(),
+        m.server_cpu_ns,
+        cpu_us,
+        cpu_us / secs,
+        m.server_vol,
+        m.server_nonvol,
+        m.idle_authority_rss_kib,
+        m.idle_worker_rss_kib,
+        m.end_authority_fds,
+        m.end_worker_fds,
+        m.server_cpu_source,
+        m.end_authority_rss_kib,
+        m.end_worker_rss_kib,
+        m.worker_pid,
+        m.accepted_connections,
+        m.active_connections
+    );
+}
+
+fn assert_wm_clients_complete(clients: &[WmPipelinedClient]) {
+    for (index, client) in clients.iter().enumerate() {
+        assert!(
+            client.all_callbacks_once(),
+            "client {index} callbacks not exactly once"
+        );
+        assert!(
+            client.callback_counts_all_one(),
+            "client {index} duplicate callback"
+        );
+        assert!(
+            client.releases_complete(),
+            "client {index} releases incomplete"
+        );
+    }
+}
+
+fn assert_wm_common_invariants(
+    workload: &str,
+    mode: WmBenchMode,
+    metrics: &WmMetrics,
+    before_status: &BTreeMap<String, String>,
+    after_status: &BTreeMap<String, String>,
+    expected_connections: usize,
+    expected_worker_pid: u32,
+) {
+    assert_eq!(
+        metrics.accepted_connections,
+        expected_connections as u64,
+        "{workload} {} accepted connections",
+        mode.label()
+    );
+    assert_eq!(
+        metrics.active_connections,
+        expected_connections as u64,
+        "{workload} {} active connections",
+        mode.label()
+    );
+    assert_eq!(metrics.rejected_commits, 0, "{workload} rejected commits");
+    assert_eq!(metrics.stale_rejected, 0, "{workload} stale rejected");
+    assert_eq!(metrics.duplicates_ignored, 0, "{workload} duplicates");
+    assert_eq!(
+        metrics.worker_pid, expected_worker_pid,
+        "{workload} worker pid"
+    );
+    assert_eq!(
+        after_status["workers_spawned"], before_status["workers_spawned"],
+        "{workload} worker restarted"
+    );
+    assert_eq!(
+        after_status["active_connection_ids"], before_status["active_connection_ids"],
+        "{workload} connection identity changed"
+    );
+    if mode == WmBenchMode::SplitArena {
+        assert_eq!(
+            metrics.arena_retiring_slots, 0,
+            "{workload} arena quarantined"
+        );
+        assert!(metrics.arena_free_bytes > 0, "{workload} arena exhausted");
+    } else {
+        assert_eq!(metrics.arena_free_bytes, 0);
+        assert_eq!(metrics.arena_retiring_slots, 0);
+    }
+}
+
+fn compare_wm(workload: &str, mono: &WmMetrics, split: &WmMetrics, output_parity: bool) {
+    let mono_lat = stats_us(&mono.latencies_ns);
+    let split_lat = stats_us(&split.latencies_ns);
+    let mono_frames = mono.frames.max(1) as f64;
+    let split_frames = split.frames.max(1) as f64;
+    let mono_cpu = (mono.client_cpu_ns + mono.server_cpu_ns) as f64 / mono_frames / 1000.0;
+    let split_cpu = (split.client_cpu_ns + split.server_cpu_ns) as f64 / split_frames / 1000.0;
+    let cpu_ratio = if mono_cpu > 0.0 {
+        split_cpu / mono_cpu
+    } else {
+        0.0
+    };
+    let overhead_pct = (cpu_ratio - 1.0) * 100.0;
+    let mono_fps = mono.frames as f64 / mono.wall.as_secs_f64().max(1e-9);
+    let split_fps = split.frames as f64 / split.wall.as_secs_f64().max(1e-9);
+    let throughput_ratio = if mono_fps > 0.0 {
+        split_fps / mono_fps
+    } else {
+        0.0
+    };
+    let parity_output = !output_parity || mono.output_frames == split.output_frames;
+    let parity_snapshots = mono.snapshots_created == split.snapshots_created
+        && mono.snapshot_bytes_copied == split.snapshot_bytes_copied;
+    let parity_worker_stats = mono.worker_reused_layers == split.worker_reused_layers
+        && mono.worker_composed_pixels == split.worker_composed_pixels
+        && mono.worker_full_recomposes == split.worker_full_recomposes
+        && mono.worker_damage_recomposes == split.worker_damage_recomposes
+        && mono.worker_skipped_composes == split.worker_skipped_composes;
+    let parity_hidden = mono.hidden_commits == split.hidden_commits;
+    let parity_wm = mono.wm_commands == split.wm_commands
+        && mono.wm_tx_accepted == split.wm_tx_accepted
+        && mono.wm_tx_deferred == split.wm_tx_deferred
+        && mono.wm_tx_coalesced == split.wm_tx_coalesced;
+    println!(
+        "bench: {workload}_compare mode_mono={} mode_split={} frames_mono={} frames_split={} wm_transactions_mono={} wm_transactions_split={} mono_frames_per_sec={:.1} split_frames_per_sec={:.1} throughput_ratio_split_over_mono={:.2}x mono_total_cpu_us_per_frame={:.2} split_total_cpu_us_per_frame={:.2} cpu_ratio={:.2}x overhead_pct={:.1} mono_p50_us={:.1} split_p50_us={:.1} mono_p99_us={:.1} split_p99_us={:.1} mono_vol_ctx_per_frame={:.3} split_vol_ctx_per_frame={:.3} mono_nonvol_ctx_per_frame={:.3} split_nonvol_ctx_per_frame={:.3} parity_output_frames_equal={} parity_snapshots_equal={} parity_worker_stats_equal={} parity_hidden_equal={} parity_wm_equal={}",
+        mono.mode.label(),
+        split.mode.label(),
+        mono.frames,
+        split.frames,
+        mono.transactions,
+        split.transactions,
+        mono_fps,
+        split_fps,
+        throughput_ratio,
+        mono_cpu,
+        split_cpu,
+        cpu_ratio,
+        overhead_pct,
+        mono_lat.p50_us,
+        split_lat.p50_us,
+        mono_lat.p99_us,
+        split_lat.p99_us,
+        mono.server_vol as f64 / mono_frames,
+        split.server_vol as f64 / split_frames,
+        mono.server_nonvol as f64 / mono_frames,
+        split.server_nonvol as f64 / split_frames,
+        u8::from(parity_output),
+        u8::from(parity_snapshots),
+        u8::from(parity_worker_stats),
+        u8::from(parity_hidden),
+        u8::from(parity_wm)
+    );
+    assert!(parity_output, "{workload}: output frame parity failed");
+    assert!(parity_snapshots, "{workload}: snapshot parity failed");
+    assert!(
+        parity_worker_stats,
+        "{workload}: worker composition stats parity failed"
+    );
+    assert!(parity_hidden, "{workload}: hidden commit parity failed");
+    assert!(
+        parity_wm,
+        "{workload}: WM transaction counter parity failed"
+    );
+    assert_eq!(mono.rejected_commits, 0);
+    assert_eq!(split.rejected_commits, 0);
+    assert_eq!(mono.stale_rejected, 0);
+    assert_eq!(split.stale_rejected, 0);
+    assert_eq!(mono.duplicates_ignored, 0);
+    assert_eq!(split.duplicates_ignored, 0);
+}
+
+fn compare_wm_idle(workload: &str, mono: &WmMetrics, split: &WmMetrics) {
+    let secs = mono.wall.as_secs_f64().max(1e-9);
+    let mono_us_s = mono.server_cpu_ns as f64 / 1000.0 / secs;
+    let split_us_s = split.server_cpu_ns as f64 / 1000.0 / secs;
+    let parity = mono.output_frames == split.output_frames
+        && mono.snapshots_created == split.snapshots_created
+        && mono.wm_commands == split.wm_commands
+        && mono.hidden_commits == split.hidden_commits;
+    println!(
+        "bench: {workload}_compare mode_mono={} mode_split={} mono_server_worker_cpu_ns={} split_server_worker_cpu_ns={} mono_cpu_us_per_sec={:.1} split_cpu_us_per_sec={:.1} mono_ctx_switches={} split_ctx_switches={} mono_rss_kib={} split_authority_plus_worker_rss_kib={} parity_output_frames_equal={} parity_snapshots_equal={} parity_wm_equal={} parity_hidden_equal={}",
+        mono.mode.label(),
+        split.mode.label(),
+        mono.server_cpu_ns,
+        split.server_cpu_ns,
+        mono_us_s,
+        split_us_s,
+        mono.server_vol + mono.server_nonvol,
+        split.server_vol + split.server_nonvol,
+        mono.end_authority_rss_kib,
+        split.end_authority_rss_kib + split.end_worker_rss_kib,
+        u8::from(mono.output_frames == split.output_frames),
+        u8::from(mono.snapshots_created == split.snapshots_created),
+        u8::from(mono.wm_commands == split.wm_commands),
+        u8::from(mono.hidden_commits == split.hidden_commits)
+    );
+    assert!(parity, "{workload}: idle parity failed");
+}
+
+fn run_w9_case(mode: WmBenchMode) -> WmMetrics {
+    let mut sess = launch_wm_bench(mode);
+    let worker_pid = sess.worker_pid();
+    let epoch = sess.epoch();
+    let idle_authority_rss_kib = sess.rss_kib();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let mut clients = vec![
+        wm_map_client(&sess, 160, 240, 4, wm_color(0, 0), 1, T),
+        wm_map_client(&sess, 160, 240, 4, wm_color(1, 0), 2, T),
+    ];
+    drain_wm_clients(&mut clients).expect("w9 drain");
+    sess.wait_output_raw(epoch, &wm_two_scene([0, 0]), T, "w9 initial output");
+    let warm: u32 = if cfg!(debug_assertions) { 2 } else { 8 };
+    let frames: u32 = if cfg!(debug_assertions) { 12 } else { 600 };
+    let warm_batches = vec![(1..=warm).collect::<Vec<u32>>(), Vec::new()];
+    drive_wm_updates(&mut clients, &warm_batches, WM_MAX_PENDING, T).expect("w9 warmup");
+    let (before_header, _) =
+        sess.wait_output_raw(epoch, &wm_two_scene([warm, 0]), T, "w9 warm output");
+    let before_status = sess.wait_status(wm_status_quiescent, T, "w9 warm quiescent");
+    let before = proc_sample(&sess, worker_pid);
+    let measured_batches = vec![
+        ((warm + 1)..=(warm + frames)).collect::<Vec<u32>>(),
+        Vec::new(),
+    ];
+    let outcome =
+        drive_wm_updates(&mut clients, &measured_batches, WM_MAX_PENDING, T).expect("w9 measured");
+    let after = proc_sample(&sess, worker_pid);
+    let after_status = sess.wait_status(wm_status_quiescent, T, "w9 measured quiescent");
+    let final_frames = [warm + frames, 0];
+    let expected_final = wm_two_scene(final_frames);
+    let (after_header, final_pixels) =
+        sess.wait_output_raw(epoch, &expected_final, T, "w9 final output");
+    assert_eq!(final_pixels, expected_final);
+    assert_eq!(sess.worker_pid(), worker_pid, "w9 worker changed");
+    assert_wm_clients_complete(&clients);
+    let metrics = build_wm_metrics(
+        mode,
+        &sess,
+        worker_pid,
+        idle_authority_rss_kib,
+        idle_worker_rss_kib,
+        before,
+        after,
+        outcome.wall,
+        outcome.frames,
+        outcome.transactions,
+        outcome.latencies_ns,
+        outcome.tx_latencies_ns,
+        &before_status,
+        &after_status,
+        before_header.seq,
+        after_header.seq,
+    );
+    assert_wm_common_invariants(
+        "workload9_wm_two_window_single_updater",
+        mode,
+        &metrics,
+        &before_status,
+        &after_status,
+        2,
+        worker_pid,
+    );
+    assert_eq!(metrics.frames, frames as usize);
+    assert_eq!(metrics.output_frames, frames as u64);
+    assert_eq!(metrics.worker_reused_layers, frames as u64);
+    assert_eq!(metrics.worker_damage_recomposes, frames as u64);
+    assert_eq!(metrics.worker_full_recomposes, 0);
+    assert_eq!(metrics.worker_skipped_composes, 0);
+    assert_eq!(metrics.worker_composed_pixels, frames as u64 * 160 * 240);
+    assert_eq!(metrics.snapshots_created, frames as u64);
+    assert_eq!(metrics.snapshot_bytes_copied, frames as u64 * 160 * 240 * 4);
+    assert_eq!(metrics.hidden_commits, 0);
+    assert_eq!(metrics.wm_commands, 0);
+    assert_eq!(metrics.wm_tx_accepted, frames as u64);
+    match mode {
+        WmBenchMode::Monolithic => {
+            assert_eq!(metrics.ipc_messages, 0);
+            assert_eq!(metrics.ipc_fds_passed, 0);
+        }
+        WmBenchMode::SplitArena => {
+            assert_eq!(metrics.ipc_messages, frames as u64);
+            assert_eq!(metrics.ipc_fds_passed, 0);
+        }
+        WmBenchMode::SplitCopy => {
+            assert_eq!(metrics.ipc_messages, frames as u64);
+            assert_eq!(metrics.ipc_fds_passed, frames as u64 * 2);
+        }
+    }
+    sess.quit();
+    metrics
+}
+
+#[test]
+fn workload9_wm_two_window_single_updater() {
+    let warm: u32 = if cfg!(debug_assertions) { 2 } else { 8 };
+    let frames: u32 = if cfg!(debug_assertions) { 12 } else { 600 };
+    println!(
+        "bench: workload9_wm_two_window_single_updater profile={} geometry=320x240 headless clients=2 sources=160x240+160x240 buffers=4 frames={frames} warmup={warm} workload=two_window_tiled_single_updater_modes=monolithic_control,split_arena,split_copy",
+        profile_name()
+    );
+    let mono = run_w9_case(WmBenchMode::Monolithic);
+    let arena = run_w9_case(WmBenchMode::SplitArena);
+    let copy = run_w9_case(WmBenchMode::SplitCopy);
+    for metrics in [&mono, &arena, &copy] {
+        print_wm_mode("workload9_wm_two_window_single_updater", metrics);
+    }
+    compare_wm(
+        "workload9_wm_two_window_single_updater",
+        &mono,
+        &arena,
+        true,
+    );
+    compare_wm("workload9_wm_two_window_single_updater", &mono, &copy, true);
+    assert_eq!(mono.frames, frames as usize);
+    assert_eq!(arena.frames, frames as usize);
+    assert_eq!(copy.frames, frames as usize);
+}
+
+fn run_w10_case(mode: WmBenchMode) -> WmMetrics {
+    let mut sess = launch_wm_bench(mode);
+    let worker_pid = sess.worker_pid();
+    let epoch = sess.epoch();
+    let idle_authority_rss_kib = sess.rss_kib();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let mut clients = vec![
+        wm_map_client(&sess, 106, 240, 4, wm_color(0, 0), 1, T),
+        wm_map_client(&sess, 106, 240, 4, wm_color(1, 0), 2, T),
+        wm_map_client(&sess, 108, 240, 4, wm_color(2, 0), 3, T),
+    ];
+    drain_wm_clients(&mut clients).expect("w10 drain");
+    sess.wait_output_raw(epoch, &wm_three_scene([0, 0, 0]), T, "w10 initial output");
+    let warm: u32 = if cfg!(debug_assertions) { 2 } else { 6 };
+    let fpc: u32 = if cfg!(debug_assertions) { 5 } else { 250 };
+    let warm_frames = (1..=warm).collect::<Vec<u32>>();
+    let warm_batches = vec![warm_frames.clone(), warm_frames.clone(), warm_frames];
+    drive_wm_updates(&mut clients, &warm_batches, WM_MAX_PENDING, T).expect("w10 warmup");
+    let (before_header, _) = sess.wait_output_raw(
+        epoch,
+        &wm_three_scene([warm, warm, warm]),
+        T,
+        "w10 warm output",
+    );
+    let before_status = sess.wait_status(wm_status_quiescent, T, "w10 warm quiescent");
+    let before = proc_sample(&sess, worker_pid);
+    let measured: Vec<u32> = ((warm + 1)..=(warm + fpc)).collect();
+    let measured_batches = vec![measured.clone(), measured.clone(), measured];
+    let outcome =
+        drive_wm_updates(&mut clients, &measured_batches, WM_MAX_PENDING, T).expect("w10 measured");
+    let after = proc_sample(&sess, worker_pid);
+    let after_status = sess.wait_status(wm_status_quiescent, T, "w10 measured quiescent");
+    let final_frame = warm + fpc;
+    let expected_final = wm_three_scene([final_frame, final_frame, final_frame]);
+    let (after_header, final_pixels) =
+        sess.wait_output_raw(epoch, &expected_final, T, "w10 final output");
+    assert_eq!(final_pixels, expected_final);
+    assert_eq!(sess.worker_pid(), worker_pid, "w10 worker changed");
+    assert_wm_clients_complete(&clients);
+    let metrics = build_wm_metrics(
+        mode,
+        &sess,
+        worker_pid,
+        idle_authority_rss_kib,
+        idle_worker_rss_kib,
+        before,
+        after,
+        outcome.wall,
+        outcome.frames,
+        outcome.transactions,
+        outcome.latencies_ns,
+        outcome.tx_latencies_ns,
+        &before_status,
+        &after_status,
+        before_header.seq,
+        after_header.seq,
+    );
+    assert_wm_common_invariants(
+        "workload10_wm_three_window_independent_updaters",
+        mode,
+        &metrics,
+        &before_status,
+        &after_status,
+        3,
+        worker_pid,
+    );
+    let total = (fpc * 3) as usize;
+    assert_eq!(metrics.frames, total);
+    assert_eq!(metrics.output_frames, total as u64);
+    assert_eq!(metrics.worker_reused_layers, (fpc as u64) * 6);
+    assert_eq!(metrics.worker_damage_recomposes, total as u64);
+    assert_eq!(metrics.worker_full_recomposes, 0);
+    assert_eq!(metrics.worker_skipped_composes, 0);
+    assert_eq!(metrics.worker_composed_pixels, (fpc as u64) * 76_800);
+    assert_eq!(metrics.snapshots_created, total as u64);
+    assert_eq!(metrics.snapshot_bytes_copied, (fpc as u64) * 307_200);
+    assert_eq!(metrics.hidden_commits, 0);
+    assert_eq!(metrics.wm_commands, 0);
+    assert_eq!(metrics.wm_tx_accepted, total as u64);
+    match mode {
+        WmBenchMode::Monolithic => {
+            assert_eq!(metrics.ipc_messages, 0);
+            assert_eq!(metrics.ipc_fds_passed, 0);
+        }
+        WmBenchMode::SplitArena => {
+            assert_eq!(metrics.ipc_messages, total as u64);
+            assert_eq!(metrics.ipc_fds_passed, 0);
+        }
+        WmBenchMode::SplitCopy => {
+            assert_eq!(metrics.ipc_messages, total as u64);
+            assert_eq!(metrics.ipc_fds_passed, total as u64 * 3);
+        }
+    }
+    sess.quit();
+    metrics
+}
+
+#[test]
+fn workload10_wm_three_window_independent_updaters() {
+    let warm: u32 = if cfg!(debug_assertions) { 2 } else { 6 };
+    let fpc: u32 = if cfg!(debug_assertions) { 5 } else { 250 };
+    println!(
+        "bench: workload10_wm_three_window_independent_updaters profile={} geometry=320x240 headless clients=3 sources=106x240+106x240+108x240 buffers=4 frames_per_client={fpc} total_frames={} warmup={warm} workload=three_window_tiled_all_updating_modes=monolithic_control,split_arena,split_copy",
+        profile_name(),
+        fpc * 3
+    );
+    let mono = run_w10_case(WmBenchMode::Monolithic);
+    let arena = run_w10_case(WmBenchMode::SplitArena);
+    let copy = run_w10_case(WmBenchMode::SplitCopy);
+    for metrics in [&mono, &arena, &copy] {
+        print_wm_mode("workload10_wm_three_window_independent_updaters", metrics);
+    }
+    compare_wm(
+        "workload10_wm_three_window_independent_updaters",
+        &mono,
+        &arena,
+        true,
+    );
+    compare_wm(
+        "workload10_wm_three_window_independent_updaters",
+        &mono,
+        &copy,
+        true,
+    );
+    assert_eq!(mono.frames, (fpc * 3) as usize);
+    assert_eq!(arena.frames, (fpc * 3) as usize);
+    assert_eq!(copy.frames, (fpc * 3) as usize);
+}
+
+fn run_w11_case(mode: WmBenchMode) -> WmMetrics {
+    let mut sess = launch_wm_bench(mode);
+    let worker_pid = sess.worker_pid();
+    let epoch = sess.epoch();
+    let idle_authority_rss_kib = sess.rss_kib();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let mut clients = vec![
+        wm_map_client(&sess, 160, 240, 4, wm_color(0, 0), 1, T),
+        wm_map_client(&sess, 160, 240, 4, wm_color(1, 0), 2, T),
+    ];
+    wm_shortcut(&sess, WM_MOD_ALT, WM_KEY_2).expect("w11 switch ws2 empty");
+    sess.wait_status(
+        |s| {
+            status_u64(s, "workspace") == 2
+                && status_u64(s, "wm_visible") == 0
+                && wm_status_quiescent(s)
+        },
+        T,
+        "w11 ws2 empty",
+    );
+    clients.push(wm_map_client(&sess, 160, 240, 4, wm_color(2, 0), 3, T));
+    clients.push(wm_map_client(&sess, 160, 240, 4, wm_color(3, 0), 4, T));
+    wm_shortcut(&sess, WM_MOD_ALT, WM_KEY_1).expect("w11 back to ws1");
+    let initial_status = sess.wait_status(
+        |s| {
+            status_u64(s, "workspace") == 1
+                && status_u64(s, "wm_visible") == 2
+                && wm_status_quiescent(s)
+        },
+        T,
+        "w11 ws1 restored",
+    );
+    let layout = parse_wm_layout(&initial_status).expect("w11 initial layout");
+    let visible: Vec<_> = layout.iter().filter(|entry| entry.visible).collect();
+    assert_eq!(visible.len(), 2, "w11 initial visible windows");
+    assert_eq!(visible[0].x, 0);
+    assert_eq!(visible[0].tile_w, 160);
+    assert_eq!(visible[1].x, 160);
+    assert_eq!(visible[1].tile_w, 160);
+    drain_wm_clients(&mut clients).expect("w11 drain");
+    sess.wait_output_raw(epoch, &wm_two_scene([0, 0]), T, "w11 initial output");
+    let tx_every: usize = if cfg!(debug_assertions) { 4 } else { 20 };
+    let warm_commits = tx_every * 6;
+    let warm = drive_wm_transactions(
+        &sess,
+        &mut clients,
+        &[0, 0, 0, 0],
+        warm_commits,
+        tx_every,
+        WM_MAX_PENDING,
+        T,
+    )
+    .expect("w11 warmup");
+    let expected_warm = wm_two_scene([warm.last_frames[0], warm.last_frames[1]]);
+    let (before_header, _) = sess.wait_output_raw(epoch, &expected_warm, T, "w11 warm output");
+    let before_status = sess.wait_status(
+        |s| wm_status_quiescent(s) && status_u64(s, "workspace") == 1,
+        T,
+        "w11 warm quiescent",
+    );
+    drain_wm_clients(&mut clients).expect("w11 post-warm drain");
+    let before = proc_sample(&sess, worker_pid);
+    let frames: usize = if cfg!(debug_assertions) { 24 } else { 600 };
+    let outcome = drive_wm_transactions(
+        &sess,
+        &mut clients,
+        &warm.last_frames,
+        frames,
+        tx_every,
+        WM_MAX_PENDING,
+        T,
+    )
+    .expect("w11 measured");
+    let after = proc_sample(&sess, worker_pid);
+    let after_status = sess.wait_status(
+        |s| wm_status_quiescent(s) && status_u64(s, "workspace") == 1,
+        T,
+        "w11 measured quiescent",
+    );
+    let final_layout = parse_wm_layout(&after_status).expect("w11 final layout");
+    let final_visible: Vec<_> = final_layout.iter().filter(|entry| entry.visible).collect();
+    assert_eq!(final_visible.len(), 2, "w11 final visible windows");
+    assert_eq!(final_visible[0].connection, 1);
+    assert_eq!(final_visible[0].x, 0);
+    assert_eq!(final_visible[0].tile_w, 160);
+    assert_eq!(final_visible[1].connection, 2);
+    assert_eq!(final_visible[1].x, 160);
+    assert_eq!(final_visible[1].tile_w, 160);
+    let expected_final = wm_two_scene([outcome.last_frames[0], outcome.last_frames[1]]);
+    let (after_header, final_pixels) =
+        sess.wait_output_raw(epoch, &expected_final, T, "w11 final output");
+    assert_eq!(final_pixels, expected_final);
+    assert_eq!(sess.worker_pid(), worker_pid, "w11 worker changed");
+    assert_wm_clients_complete(&clients);
+    let metrics = build_wm_metrics(
+        mode,
+        &sess,
+        worker_pid,
+        idle_authority_rss_kib,
+        idle_worker_rss_kib,
+        before,
+        after,
+        outcome.wall,
+        outcome.frames,
+        outcome.transactions,
+        outcome.latencies_ns,
+        outcome.tx_latencies_ns,
+        &before_status,
+        &after_status,
+        before_header.seq,
+        after_header.seq,
+    );
+    assert_wm_common_invariants(
+        "workload11_wm_focus_swap_workspace_transactions",
+        mode,
+        &metrics,
+        &before_status,
+        &after_status,
+        4,
+        worker_pid,
+    );
+    assert_eq!(metrics.frames, frames);
+    assert_eq!(metrics.transactions, frames / tx_every);
+    assert_eq!(metrics.wm_commands, outcome.transactions as u64);
+    assert_eq!(
+        metrics.wm_tx_accepted,
+        (frames + outcome.transactions) as u64
+    );
+    assert_eq!(metrics.wm_tx_deferred, 0);
+    assert_eq!(metrics.wm_tx_coalesced, 0);
+    assert_eq!(metrics.snapshots_created, frames as u64);
+    assert!(metrics.output_frames > 0, "w11 no output frames");
+    assert!(metrics.hidden_commits > 0, "w11 no hidden commits");
+    assert!(metrics.worker_reused_layers > 0);
+    assert!(metrics.worker_damage_recomposes > 0);
+    assert!(metrics.worker_full_recomposes > 0);
+    assert!(metrics.worker_composed_pixels > 0);
+    assert!(metrics.scene_generation_delta > 0);
+    match mode {
+        WmBenchMode::Monolithic => {
+            assert_eq!(metrics.ipc_messages, 0);
+            assert_eq!(metrics.ipc_fds_passed, 0);
+        }
+        WmBenchMode::SplitArena => {
+            assert!(metrics.ipc_messages > 0);
+            assert_eq!(metrics.ipc_fds_passed, 0);
+        }
+        WmBenchMode::SplitCopy => {
+            assert!(metrics.ipc_messages > 0);
+            assert!(metrics.ipc_fds_passed > 0);
+        }
+    }
+    sess.quit();
+    metrics
+}
+
+#[test]
+fn workload11_wm_focus_swap_workspace_transactions() {
+    let tx_every: usize = if cfg!(debug_assertions) { 4 } else { 20 };
+    let frames: usize = if cfg!(debug_assertions) { 24 } else { 600 };
+    println!(
+        "bench: workload11_wm_focus_swap_workspace_transactions profile={} geometry=320x240 headless clients=4 workspaces=2 two_tiled_per_ws buffers=4 frames={frames} wm_transactions={} transaction_every={tx_every} cycle=alt_h,alt_l,alt_shift_h,alt_shift_l,alt_2,alt_1 injection=ctl_synthetic_modifiers_and_keys workload=updates_interleaved_with_focus_swap_workspace_modes=monolithic_control,split_arena,split_copy",
+        profile_name(),
+        frames / tx_every
+    );
+    let mono = run_w11_case(WmBenchMode::Monolithic);
+    let arena = run_w11_case(WmBenchMode::SplitArena);
+    let copy = run_w11_case(WmBenchMode::SplitCopy);
+    for metrics in [&mono, &arena, &copy] {
+        print_wm_mode("workload11_wm_focus_swap_workspace_transactions", metrics);
+    }
+    compare_wm(
+        "workload11_wm_focus_swap_workspace_transactions",
+        &mono,
+        &arena,
+        true,
+    );
+    compare_wm(
+        "workload11_wm_focus_swap_workspace_transactions",
+        &mono,
+        &copy,
+        true,
+    );
+    assert_eq!(mono.frames, frames);
+    assert_eq!(arena.frames, frames);
+    assert_eq!(copy.frames, frames);
+    assert_eq!(mono.transactions, frames / tx_every);
+    assert_eq!(arena.transactions, frames / tx_every);
+    assert_eq!(copy.transactions, frames / tx_every);
+}
+
+fn run_w12_case(mode: WmBenchMode) -> WmMetrics {
+    let mut sess = launch_wm_bench(mode);
+    let worker_pid = sess.worker_pid();
+    let epoch = sess.epoch();
+    let idle_authority_rss_kib = sess.rss_kib();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let mut clients = vec![
+        wm_map_client(&sess, 160, 240, 4, wm_color(0, 0), 1, T),
+        wm_map_client(&sess, 40, 30, 4, wm_color(1, 0), 2, T),
+    ];
+    drain_wm_clients(&mut clients).expect("w12 drain");
+    sess.wait_output_raw(epoch, &wm_sparse_scene([0, 0]), T, "w12 initial output");
+    let warm: u32 = if cfg!(debug_assertions) { 2 } else { 8 };
+    let frames: u32 = if cfg!(debug_assertions) { 16 } else { 800 };
+    let warm_batches = vec![Vec::new(), (1..=warm).collect::<Vec<u32>>()];
+    drive_wm_updates(&mut clients, &warm_batches, WM_MAX_PENDING, T).expect("w12 warmup");
+    let (before_header, _) =
+        sess.wait_output_raw(epoch, &wm_sparse_scene([0, warm]), T, "w12 warm output");
+    let before_status = sess.wait_status(wm_status_quiescent, T, "w12 warm quiescent");
+    let before = proc_sample(&sess, worker_pid);
+    let measured_batches = vec![
+        Vec::new(),
+        ((warm + 1)..=(warm + frames)).collect::<Vec<u32>>(),
+    ];
+    let outcome =
+        drive_wm_updates(&mut clients, &measured_batches, WM_MAX_PENDING, T).expect("w12 measured");
+    let after = proc_sample(&sess, worker_pid);
+    let after_status = sess.wait_status(wm_status_quiescent, T, "w12 measured quiescent");
+    let final_frames = [0, warm + frames];
+    let expected_final = wm_sparse_scene(final_frames);
+    let (after_header, final_pixels) =
+        sess.wait_output_raw(epoch, &expected_final, T, "w12 final output");
+    assert_eq!(final_pixels, expected_final);
+    assert_eq!(sess.worker_pid(), worker_pid, "w12 worker changed");
+    assert_wm_clients_complete(&clients);
+    let metrics = build_wm_metrics(
+        mode,
+        &sess,
+        worker_pid,
+        idle_authority_rss_kib,
+        idle_worker_rss_kib,
+        before,
+        after,
+        outcome.wall,
+        outcome.frames,
+        outcome.transactions,
+        outcome.latencies_ns,
+        outcome.tx_latencies_ns,
+        &before_status,
+        &after_status,
+        before_header.seq,
+        after_header.seq,
+    );
+    assert_wm_common_invariants(
+        "workload12_wm_sparse_small_window_updates",
+        mode,
+        &metrics,
+        &before_status,
+        &after_status,
+        2,
+        worker_pid,
+    );
+    assert_eq!(metrics.frames, frames as usize);
+    assert_eq!(metrics.output_frames, frames as u64);
+    assert_eq!(metrics.worker_reused_layers, frames as u64);
+    assert_eq!(metrics.worker_damage_recomposes, frames as u64);
+    assert_eq!(metrics.worker_full_recomposes, 0);
+    assert_eq!(metrics.worker_skipped_composes, 0);
+    assert_eq!(metrics.worker_composed_pixels, frames as u64 * 40 * 30);
+    assert_eq!(metrics.snapshots_created, frames as u64);
+    assert_eq!(metrics.snapshot_bytes_copied, frames as u64 * 40 * 30 * 4);
+    assert_eq!(metrics.hidden_commits, 0);
+    assert_eq!(metrics.wm_commands, 0);
+    assert_eq!(metrics.wm_tx_accepted, frames as u64);
+    match mode {
+        WmBenchMode::Monolithic => {
+            assert_eq!(metrics.ipc_messages, 0);
+            assert_eq!(metrics.ipc_fds_passed, 0);
+        }
+        WmBenchMode::SplitArena => {
+            assert_eq!(metrics.ipc_messages, frames as u64);
+            assert_eq!(metrics.ipc_fds_passed, 0);
+        }
+        WmBenchMode::SplitCopy => {
+            assert_eq!(metrics.ipc_messages, frames as u64);
+            assert_eq!(metrics.ipc_fds_passed, frames as u64 * 2);
+        }
+    }
+    sess.quit();
+    metrics
+}
+
+#[test]
+fn workload12_wm_sparse_small_window_updates() {
+    let warm: u32 = if cfg!(debug_assertions) { 2 } else { 8 };
+    let frames: u32 = if cfg!(debug_assertions) { 16 } else { 800 };
+    println!(
+        "bench: workload12_wm_sparse_small_window_updates profile={} geometry=320x240 headless clients=2 sources=160x240+40x30 buffers=4 frames={frames} warmup={warm} workload=two_window_tiled_small_updater_sparse_damage_modes=monolithic_control,split_arena,split_copy",
+        profile_name()
+    );
+    let mono = run_w12_case(WmBenchMode::Monolithic);
+    let arena = run_w12_case(WmBenchMode::SplitArena);
+    let copy = run_w12_case(WmBenchMode::SplitCopy);
+    for metrics in [&mono, &arena, &copy] {
+        print_wm_mode("workload12_wm_sparse_small_window_updates", metrics);
+    }
+    compare_wm(
+        "workload12_wm_sparse_small_window_updates",
+        &mono,
+        &arena,
+        true,
+    );
+    compare_wm(
+        "workload12_wm_sparse_small_window_updates",
+        &mono,
+        &copy,
+        true,
+    );
+    assert_eq!(mono.frames, frames as usize);
+    assert_eq!(arena.frames, frames as usize);
+    assert_eq!(copy.frames, frames as usize);
+}
+
+fn run_w13_case(mode: WmBenchMode) -> WmMetrics {
+    let mut sess = launch_wm_bench(mode);
+    let worker_pid = sess.worker_pid();
+    let epoch = sess.epoch();
+    let idle_authority_rss_kib = sess.rss_kib();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let mut clients = vec![
+        wm_map_client(&sess, 160, 240, 4, wm_color(0, 0), 1, T),
+        wm_map_client(&sess, 160, 240, 4, wm_color(1, 0), 2, T),
+    ];
+    drain_wm_clients(&mut clients).expect("w13 drain ws1");
+    sess.wait_output_raw(epoch, &wm_two_scene([0, 0]), T, "w13 ws1 initial");
+    wm_shortcut(&sess, WM_MOD_ALT, WM_KEY_2).expect("w13 switch ws2");
+    sess.wait_status(
+        |s| {
+            status_u64(s, "workspace") == 2
+                && status_u64(s, "wm_visible") == 0
+                && wm_status_quiescent(s)
+        },
+        T,
+        "w13 ws2 empty",
+    );
+    clients.push(wm_map_client(&sess, 320, 240, 4, wm_color(2, 0), 3, T));
+    drain_wm_clients(&mut clients).expect("w13 drain ws2");
+    let ws2_expected = wm_full_scene(2, 0);
+    let (ws2_header, _) = sess.wait_output_raw(epoch, &ws2_expected, T, "w13 ws2 initial output");
+    let warm: u32 = if cfg!(debug_assertions) { 2 } else { 8 };
+    let frames: u32 = if cfg!(debug_assertions) { 12 } else { 400 };
+    let warm_frames = (1..=warm).collect::<Vec<u32>>();
+    let warm_batches = vec![warm_frames.clone(), warm_frames, Vec::new()];
+    drive_wm_updates(&mut clients, &warm_batches, WM_MAX_PENDING, T).expect("w13 warmup");
+    let before_status = sess.wait_status(wm_status_quiescent, T, "w13 warm quiescent");
+    let (before_header, before_pixels) = sess.read_output().expect("w13 warm output");
+    assert_eq!(before_header.seq, ws2_header.seq);
+    assert_eq!(before_pixels, ws2_expected);
+    let before = proc_sample(&sess, worker_pid);
+    let measured: Vec<u32> = ((warm + 1)..=(warm + frames)).collect();
+    let measured_batches = vec![measured.clone(), measured, Vec::new()];
+    let outcome =
+        drive_wm_updates(&mut clients, &measured_batches, WM_MAX_PENDING, T).expect("w13 measured");
+    let after = proc_sample(&sess, worker_pid);
+    let after_status = sess.wait_status(wm_status_quiescent, T, "w13 measured quiescent");
+    let (after_header, after_pixels) = sess.read_output().expect("w13 measured output");
+    assert_eq!(
+        after_header.seq, before_header.seq,
+        "w13 hidden update published a frame"
+    );
+    assert_eq!(after_pixels, ws2_expected);
+    assert_eq!(sess.worker_pid(), worker_pid, "w13 worker changed");
+    assert_wm_clients_complete(&clients);
+    let metrics = build_wm_metrics(
+        mode,
+        &sess,
+        worker_pid,
+        idle_authority_rss_kib,
+        idle_worker_rss_kib,
+        before,
+        after,
+        outcome.wall,
+        outcome.frames,
+        outcome.transactions,
+        outcome.latencies_ns,
+        outcome.tx_latencies_ns,
+        &before_status,
+        &after_status,
+        before_header.seq,
+        after_header.seq,
+    );
+    assert_wm_common_invariants(
+        "workload13_wm_hidden_workspace_animation",
+        mode,
+        &metrics,
+        &before_status,
+        &after_status,
+        3,
+        worker_pid,
+    );
+    let total_frames = outcome.frames as u64;
+    assert_eq!(metrics.frames, outcome.frames);
+    assert_eq!(metrics.output_frames, 0);
+    assert_eq!(metrics.hidden_commits, total_frames);
+    assert_eq!(metrics.scene_generation_delta, 0);
+    assert_eq!(metrics.snapshots_created, total_frames);
+    assert_eq!(metrics.snapshot_bytes_copied, total_frames * 160 * 240 * 4);
+    assert_eq!(metrics.worker_reused_layers, 0);
+    assert_eq!(metrics.worker_composed_pixels, 0);
+    assert_eq!(metrics.worker_full_recomposes, 0);
+    assert_eq!(metrics.worker_damage_recomposes, 0);
+    assert_eq!(metrics.worker_skipped_composes, 0);
+    assert_eq!(metrics.ipc_messages, 0);
+    assert_eq!(metrics.ipc_fds_passed, 0);
+    assert_eq!(metrics.wm_commands, 0);
+    assert_eq!(metrics.wm_tx_accepted, total_frames);
+    clients[0]
+        .overwrite_backing_without_commit([0xAA, 0xBB, 0xCC, 0xFF])
+        .expect("w13 overwrite A backing");
+    clients[1]
+        .overwrite_backing_without_commit([0xAA, 0xBB, 0xCC, 0xFF])
+        .expect("w13 overwrite B backing");
+    let final_hidden = warm + frames;
+    let expected_ws1 = wm_two_scene([final_hidden, final_hidden]);
+    wm_shortcut(&sess, WM_MOD_ALT, WM_KEY_1).expect("w13 back ws1");
+    sess.wait_status(
+        |s| {
+            status_u64(s, "workspace") == 1
+                && status_u64(s, "wm_visible") == 2
+                && wm_status_quiescent(s)
+        },
+        T,
+        "w13 ws1 restored",
+    );
+    let (_, restored_pixels) =
+        sess.wait_output_raw(epoch, &expected_ws1, T, "w13 retained hidden output");
+    assert_eq!(restored_pixels, expected_ws1);
+    sess.quit();
+    metrics
+}
+
+#[test]
+fn workload13_wm_hidden_workspace_animation() {
+    let warm: u32 = if cfg!(debug_assertions) { 2 } else { 8 };
+    let frames: u32 = if cfg!(debug_assertions) { 12 } else { 400 };
+    println!(
+        "bench: workload13_wm_hidden_workspace_animation profile={} geometry=320x240 headless clients=3 workspaces=2 visible_ws2_full=320x240 hidden_ws1_two=160x240 buffers=4 frames_per_hidden_client={frames} total_frames={} warmup_per_hidden_client={warm} workload=hidden_workspace_animation_no_publication_modes=monolithic_control,split_arena,split_copy",
+        profile_name(),
+        frames * 2
+    );
+    let mono = run_w13_case(WmBenchMode::Monolithic);
+    let arena = run_w13_case(WmBenchMode::SplitArena);
+    let copy = run_w13_case(WmBenchMode::SplitCopy);
+    for metrics in [&mono, &arena, &copy] {
+        print_wm_mode("workload13_wm_hidden_workspace_animation", metrics);
+    }
+    compare_wm(
+        "workload13_wm_hidden_workspace_animation",
+        &mono,
+        &arena,
+        true,
+    );
+    compare_wm(
+        "workload13_wm_hidden_workspace_animation",
+        &mono,
+        &copy,
+        true,
+    );
+    assert_eq!(mono.frames, (frames * 2) as usize);
+    assert_eq!(arena.frames, (frames * 2) as usize);
+    assert_eq!(copy.frames, (frames * 2) as usize);
+    assert_eq!(mono.output_frames, 0);
+}
+
+fn run_w14_case(mode: WmBenchMode) -> WmMetrics {
+    let mut sess = launch_wm_bench(mode);
+    let worker_pid = sess.worker_pid();
+    let epoch = sess.epoch();
+    let mut clients = vec![
+        wm_map_client(&sess, 106, 240, 4, wm_color(0, 0), 1, T),
+        wm_map_client(&sess, 106, 240, 4, wm_color(1, 0), 2, T),
+        wm_map_client(&sess, 108, 240, 4, wm_color(2, 0), 3, T),
+    ];
+    drain_wm_clients(&mut clients).expect("w14 drain");
+    let expected = wm_three_scene([0, 0, 0]);
+    let (header0, pixels0) = sess.wait_output_raw(epoch, &expected, T, "w14 initial output");
+    assert_eq!(pixels0, expected);
+    let before_status = sess.wait_status(wm_status_quiescent, T, "w14 initial quiescent");
+    std::thread::sleep(Duration::from_millis(50));
+    let idle_authority_rss_kib = sess.rss_kib();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let authority_fds = sess.fd_count();
+    let worker_fds = proc_fd_count(worker_pid);
+    let interval = Duration::from_millis(WM_IDLE_INTERVAL_MS);
+    let before = proc_sample(&sess, worker_pid);
+    std::thread::sleep(interval);
+    let after = proc_sample(&sess, worker_pid);
+    let window = window_delta(before, after, interval);
+    assert_eq!(
+        sess.rss_kib(),
+        idle_authority_rss_kib,
+        "idle authority RSS changed"
+    );
+    assert_eq!(
+        proc_status_kv(worker_pid, "VmRSS:"),
+        idle_worker_rss_kib,
+        "idle worker RSS changed"
+    );
+    assert_eq!(sess.fd_count(), authority_fds, "idle authority FDs changed");
+    assert_eq!(
+        proc_fd_count(worker_pid),
+        worker_fds,
+        "idle worker FDs changed"
+    );
+    assert_eq!(sess.worker_pid(), worker_pid, "idle worker changed");
+    assert!(
+        window.server_cpu_ns <= 10_000_000,
+        "idle server+worker CPU too high: {} ns over {:?}",
+        window.server_cpu_ns,
+        interval
+    );
+    assert!(
+        window.server_vol + window.server_nonvol <= 20,
+        "idle context switches too high: vol={} nonvol={}",
+        window.server_vol,
+        window.server_nonvol
+    );
+    let (header1, pixels1) = sess.read_output().expect("w14 post-idle output");
+    assert_eq!(header1.seq, header0.seq, "idle published a frame");
+    assert_eq!(pixels1, expected);
+    let after_status = sess.status();
+    let metrics = build_wm_metrics(
+        mode,
+        &sess,
+        worker_pid,
+        idle_authority_rss_kib,
+        idle_worker_rss_kib,
+        before,
+        after,
+        interval,
+        0,
+        0,
+        Vec::new(),
+        Vec::new(),
+        &before_status,
+        &after_status,
+        header0.seq,
+        header1.seq,
+    );
+    assert_wm_common_invariants(
+        "workload14_wm_static_multi_window_idle",
+        mode,
+        &metrics,
+        &before_status,
+        &after_status,
+        3,
+        worker_pid,
+    );
+    assert_eq!(metrics.output_frames, 0);
+    assert_eq!(metrics.snapshots_created, 0);
+    assert_eq!(metrics.worker_reused_layers, 0);
+    assert_eq!(metrics.worker_composed_pixels, 0);
+    assert_eq!(metrics.ipc_messages, 0);
+    assert_eq!(metrics.ipc_fds_passed, 0);
+    assert_eq!(metrics.wm_commands, 0);
+    assert_eq!(metrics.hidden_commits, 0);
+    assert_wm_clients_complete(&clients);
+    sess.quit();
+    metrics
+}
+
+#[test]
+fn workload14_wm_static_multi_window_idle() {
+    println!(
+        "bench: workload14_wm_static_multi_window_idle profile={} geometry=320x240 headless clients=3 sources=106x240+106x240+108x240 frames=0 interval_ms={WM_IDLE_INTERVAL_MS} warmup=settle_50ms workload=three_window_tiled_static_idle_modes=monolithic_control,split_arena,split_copy",
+        profile_name()
+    );
+    let mono = run_w14_case(WmBenchMode::Monolithic);
+    let arena = run_w14_case(WmBenchMode::SplitArena);
+    let copy = run_w14_case(WmBenchMode::SplitCopy);
+    for metrics in [&mono, &arena, &copy] {
+        print_wm_idle_mode("workload14_wm_static_multi_window_idle", metrics);
+    }
+    compare_wm_idle("workload14_wm_static_multi_window_idle", &mono, &arena);
+    compare_wm_idle("workload14_wm_static_multi_window_idle", &mono, &copy);
 }

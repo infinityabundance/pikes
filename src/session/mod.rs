@@ -293,10 +293,10 @@ impl SnapshotEntry {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum InProcessRenderOp {
-    Hello,
-    Scene,
+    Hello(Vec<Layer>),
+    Scene(Vec<Layer>),
     Present(Layer),
     Remove(SurfaceKey),
 }
@@ -315,6 +315,45 @@ fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
         format: layer.format,
         stack,
     }
+}
+
+/// Content identity used by the benchmark-only in-process presenter, matching
+/// the worker's unchanged-layer reuse rule (stack ordering is separate).
+fn in_process_meta_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
+    a.surface == b.surface
+        && a.snapshot == b.snapshot
+        && a.generation == b.generation
+        && a.width == b.width
+        && a.height == b.height
+        && a.x == b.x
+        && a.y == b.y
+        && a.tile_width == b.tile_width
+        && a.tile_height == b.tile_height
+        && a.format == b.format
+}
+
+fn in_process_reused_layers(old: &[LayerMeta], next: &[LayerMeta]) -> u32 {
+    let mut remaining: Vec<LayerMeta> = old.to_vec();
+    let mut reused = 0u32;
+    for meta in next {
+        if let Some(index) = remaining
+            .iter()
+            .position(|candidate| in_process_meta_eq(candidate, meta))
+        {
+            remaining.remove(index);
+            reused = reused.saturating_add(1);
+        }
+    }
+    reused
+}
+
+fn in_process_rect_area(rect: Rect, width: u32, height: u32) -> u32 {
+    let clipped = rect.clip_to(width, height);
+    if clipped.is_empty() {
+        return 0;
+    }
+    let area = clipped.width().saturating_mul(clipped.height());
+    u32::try_from(area).unwrap_or(u32::MAX)
 }
 
 pub(crate) struct XdgSurfaceRecord {
@@ -704,7 +743,9 @@ pub struct SessionState {
     next_snapshot_id: u64,
     in_process_frame_seq: u64,
     in_process_composer: FrameComposer,
-    in_process_metas: BTreeMap<SurfaceKey, LayerMeta>,
+    /// Benchmark-only in-process presenter layer metas in presentation order,
+    /// mirroring the worker's ordered imported-layer vector.
+    in_process_layers: Vec<LayerMeta>,
     pub(crate) surfaces: BTreeMap<SurfaceKey, wl_surface::WlSurface>,
     pub(crate) surface_keys: std::collections::HashMap<ObjectId, SurfaceKey>,
     pub(crate) generations: BTreeMap<SurfaceKey, u64>,
@@ -1522,7 +1563,7 @@ impl SessionState {
                 Effect::SendScene { seq, layers } => {
                     let epoch = self.core.epoch;
                     if self.config.in_process_presenter {
-                        if self.render_scene_in_process(epoch, InProcessRenderOp::Scene) {
+                        if self.render_scene_in_process(epoch, InProcessRenderOp::Scene(layers)) {
                             self.dispatch_event(Event::WorkerPresented { epoch, seq }, depth + 1);
                         } else {
                             deferred.push((epoch, FailureReason::Protocol));
@@ -1545,7 +1586,8 @@ impl SessionState {
                     }
                     if self.config.in_process_presenter {
                         if epoch == self.core.epoch {
-                            if self.render_scene_in_process(epoch, InProcessRenderOp::Hello) {
+                            if self.render_scene_in_process(epoch, InProcessRenderOp::Hello(layers))
+                            {
                                 self.dispatch_event(
                                     Event::WorkerPresented { epoch, seq },
                                     depth + 1,
@@ -3937,34 +3979,24 @@ impl SessionState {
     }
 
     /// Benchmark-only in-process composition from authority memory snapshots.
-    /// Uses the same scene, snapshot, callback, damage/occlusion rules and
-    /// output code as the worker path, without memfd creation, descriptor
-    /// transfer or worker IPC.
+    /// Mirrors the worker's ordered layer model, unchanged-layer reuse, damage/
+    /// occlusion decisions, output publication and `PresentedStats` counters,
+    /// without memfd creation, descriptor transfer or worker IPC.
     fn render_scene_in_process(&mut self, epoch: WorkerEpoch, op: InProcessRenderOp) -> bool {
         let mut composer = std::mem::take(&mut self.in_process_composer);
-        if matches!(op, InProcessRenderOp::Hello | InProcessRenderOp::Scene) {
-            composer.invalidate();
-        }
-        let damage = match op {
-            InProcessRenderOp::Hello | InProcessRenderOp::Scene => Rect::EMPTY,
-            InProcessRenderOp::Present(layer) => {
-                let old_rect = self
-                    .in_process_metas
-                    .get(&layer.surface)
-                    .map(layer_rect)
-                    .unwrap_or(Rect::EMPTY);
-                old_rect
-                    .union(layer_rect(&layer_meta_of(&layer, 0)))
-                    .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        let old_metas: Vec<LayerMeta> = self.in_process_layers.clone();
+        let ordered: Vec<Layer> = match &op {
+            InProcessRenderOp::Hello(layers) | InProcessRenderOp::Scene(layers) => layers.clone(),
+            InProcessRenderOp::Present(_) | InProcessRenderOp::Remove(_) => {
+                self.core.visible_layers_ordered()
             }
-            InProcessRenderOp::Remove(surface) => self
-                .in_process_metas
-                .get(&surface)
-                .map(layer_rect)
-                .unwrap_or(Rect::EMPTY)
-                .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT),
         };
-        let ordered = self.core.visible_layers_ordered();
+        let new_metas: Vec<LayerMeta> = ordered
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| layer_meta_of(layer, index as u32))
+            .collect();
+        let mut stats = PresentedStats::skipped(0);
         let mut missing: Option<SnapshotId> = None;
         let mut ok = false;
         let mut publish = true;
@@ -3985,56 +4017,208 @@ impl SessionState {
                 });
             }
             if missing.is_none() {
-                match op {
-                    InProcessRenderOp::Hello | InProcessRenderOp::Scene => {
+                ok = true;
+                match &op {
+                    InProcessRenderOp::Hello(_) => {
+                        composer.invalidate();
                         ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
+                        let reused = in_process_reused_layers(&old_metas, &new_metas);
+                        stats = PresentedStats::full();
+                        stats.reused_layers = reused;
+                    }
+                    InProcessRenderOp::Scene(_) => {
+                        let reused = in_process_reused_layers(&old_metas, &new_metas);
+                        let old_order: Vec<SurfaceKey> =
+                            old_metas.iter().map(|meta| meta.surface).collect();
+                        let new_order: Vec<SurfaceKey> =
+                            new_metas.iter().map(|meta| meta.surface).collect();
+                        if !composer.initialized || old_order != new_order {
+                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
+                            stats = PresentedStats::full();
+                            stats.reused_layers = reused;
+                        } else {
+                            let mut damage = Rect::EMPTY;
+                            for old in &old_metas {
+                                let same = new_metas
+                                    .iter()
+                                    .find(|layer| layer.surface == old.surface)
+                                    .is_some_and(|layer| in_process_meta_eq(old, layer));
+                                if !same {
+                                    damage = damage.union(layer_rect(old));
+                                }
+                            }
+                            for layer in &new_metas {
+                                let same = old_metas
+                                    .iter()
+                                    .find(|old| old.surface == layer.surface)
+                                    .is_some_and(|old| in_process_meta_eq(old, layer));
+                                if !same {
+                                    damage = damage.union(layer_rect(layer));
+                                }
+                            }
+                            let damage = damage.clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+                            if damage.is_empty() {
+                                publish = false;
+                                stats = PresentedStats::skipped(reused);
+                            } else {
+                                let visible = {
+                                    let mut max_changed_new: Option<usize> = None;
+                                    for (index, layer) in new_metas.iter().enumerate() {
+                                        let same = old_metas
+                                            .iter()
+                                            .find(|old| old.surface == layer.surface)
+                                            .is_some_and(|old| in_process_meta_eq(old, layer));
+                                        if !same {
+                                            max_changed_new = Some(
+                                                max_changed_new.map_or(index, |m| m.max(index)),
+                                            );
+                                        }
+                                    }
+                                    let mut max_removed_old: Option<usize> = None;
+                                    for (index, old) in old_metas.iter().enumerate() {
+                                        if !new_metas
+                                            .iter()
+                                            .any(|layer| layer.surface == old.surface)
+                                        {
+                                            max_removed_old = Some(
+                                                max_removed_old.map_or(index, |m| m.max(index)),
+                                            );
+                                        }
+                                    }
+                                    let higher_start = match (max_changed_new, max_removed_old) {
+                                        (Some(changed), Some(removed)) => {
+                                            (changed + 1).max(removed)
+                                        }
+                                        (Some(changed), None) => changed + 1,
+                                        (None, Some(removed)) => removed,
+                                        (None, None) => views.len(),
+                                    }
+                                    .min(views.len());
+                                    !covered_by_opaque_layer(&views[higher_start..], damage)
+                                };
+                                if !visible {
+                                    publish = false;
+                                    stats = PresentedStats::skipped(reused);
+                                } else {
+                                    ok = composer.damage(
+                                        OUTPUT_WIDTH,
+                                        OUTPUT_HEIGHT,
+                                        &views,
+                                        damage,
+                                    );
+                                    publish = ok;
+                                    stats = PresentedStats::damage(
+                                        reused,
+                                        in_process_rect_area(damage, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+                                    );
+                                }
+                            }
+                        }
                     }
                     InProcessRenderOp::Present(layer) => {
-                        if composer.initialized {
-                            let visible = !damage.is_empty() && {
-                                match views
-                                    .iter()
-                                    .position(|view| view.meta.surface == layer.surface)
-                                {
+                        let old_index = old_metas
+                            .iter()
+                            .position(|meta| meta.surface == layer.surface);
+                        let old_meta = old_index.map(|index| old_metas[index]);
+                        let new_index = new_metas
+                            .iter()
+                            .position(|meta| meta.surface == layer.surface);
+                        let new_meta = new_index.map(|index| new_metas[index]);
+                        let reused = u32::from(
+                            old_meta
+                                .zip(new_meta)
+                                .is_some_and(|(old, new)| in_process_meta_eq(&old, &new)),
+                        );
+                        let order_changed = old_index
+                            .zip(new_index)
+                            .is_some_and(|(old, new)| old != new);
+                        if !composer.initialized || order_changed {
+                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
+                            stats = PresentedStats::full();
+                            stats.reused_layers = reused;
+                        } else if reused == 1 {
+                            publish = false;
+                            stats = PresentedStats::skipped(reused);
+                        } else {
+                            let old_rect = old_meta
+                                .map(|meta| layer_rect(&meta))
+                                .unwrap_or(Rect::EMPTY);
+                            let new_rect = new_meta
+                                .map(|meta| layer_rect(&meta))
+                                .unwrap_or(Rect::EMPTY);
+                            let damage = old_rect
+                                .union(new_rect)
+                                .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+                            if damage.is_empty() {
+                                publish = false;
+                                stats = PresentedStats::skipped(reused);
+                            } else {
+                                let visible = match new_index {
                                     Some(index) => {
                                         !covered_by_opaque_layer(&views[index + 1..], damage)
                                     }
                                     None => true,
+                                };
+                                if !visible {
+                                    publish = false;
+                                    stats = PresentedStats::skipped(reused);
+                                } else {
+                                    ok = composer.damage(
+                                        OUTPUT_WIDTH,
+                                        OUTPUT_HEIGHT,
+                                        &views,
+                                        damage,
+                                    );
+                                    publish = ok;
+                                    stats = PresentedStats::damage(
+                                        reused,
+                                        in_process_rect_area(damage, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+                                    );
                                 }
-                            };
-                            if visible {
-                                ok = composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views, damage);
-                            } else {
-                                ok = true;
-                                publish = false;
                             }
-                        } else {
-                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
                         }
                     }
                     InProcessRenderOp::Remove(surface) => {
-                        if composer.initialized {
-                            let higher_start = views
-                                .iter()
-                                .position(|view| view.meta.surface > surface)
-                                .unwrap_or(views.len());
-                            let visible = !damage.is_empty()
-                                && !covered_by_opaque_layer(&views[higher_start..], damage);
-                            if visible {
-                                ok = composer.damage(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views, damage);
-                            } else {
-                                ok = true;
+                        let old_index = old_metas.iter().position(|meta| meta.surface == *surface);
+                        if !composer.initialized {
+                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
+                            stats = PresentedStats::full();
+                        } else if let Some(old_meta) = old_index.map(|index| old_metas[index]) {
+                            let damage = layer_rect(&old_meta).clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+                            if damage.is_empty() {
                                 publish = false;
+                                stats = PresentedStats::skipped(0);
+                            } else {
+                                let higher_start = old_index.unwrap_or(0).min(views.len());
+                                let visible =
+                                    !covered_by_opaque_layer(&views[higher_start..], damage);
+                                if visible {
+                                    ok = composer.damage(
+                                        OUTPUT_WIDTH,
+                                        OUTPUT_HEIGHT,
+                                        &views,
+                                        damage,
+                                    );
+                                    publish = ok;
+                                    stats = PresentedStats::damage(
+                                        0,
+                                        in_process_rect_area(damage, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+                                    );
+                                } else {
+                                    publish = false;
+                                    stats = PresentedStats::skipped(0);
+                                }
                             }
                         } else {
-                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
+                            publish = false;
+                            stats = PresentedStats::skipped(0);
                         }
                     }
                 }
             }
         }
         self.in_process_composer = composer;
-        if !ok {
+        if missing.is_some() || !ok {
             self.in_process_composer.invalidate();
             self.set_last_error(format!(
                 "in-process snapshot missing or not memory-backed: {missing:?}"
@@ -4066,26 +4250,8 @@ impl SessionState {
             }
             self.in_process_frame_seq = frame_seq;
         }
-        match op {
-            InProcessRenderOp::Hello | InProcessRenderOp::Scene => {
-                self.in_process_metas.clear();
-                for (index, layer) in ordered.iter().enumerate() {
-                    self.in_process_metas
-                        .insert(layer.surface, layer_meta_of(layer, index as u32));
-                }
-            }
-            InProcessRenderOp::Present(layer) => {
-                let stack = ordered
-                    .iter()
-                    .position(|item| item.surface == layer.surface)
-                    .unwrap_or(0) as u32;
-                self.in_process_metas
-                    .insert(layer.surface, layer_meta_of(&layer, stack));
-            }
-            InProcessRenderOp::Remove(surface) => {
-                self.in_process_metas.remove(&surface);
-            }
-        }
+        self.in_process_layers = new_metas;
+        self.record_worker_stats(stats);
         true
     }
 
@@ -5303,7 +5469,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         next_snapshot_id: 1,
         in_process_frame_seq: 0,
         in_process_composer: FrameComposer::with_background(config.background),
-        in_process_metas: BTreeMap::new(),
+        in_process_layers: Vec::new(),
         surfaces: BTreeMap::new(),
         surface_keys: std::collections::HashMap::new(),
         generations: BTreeMap::new(),
@@ -5692,7 +5858,7 @@ mod tests {
             next_snapshot_id: 1,
             in_process_frame_seq: 0,
             in_process_composer: FrameComposer::with_background(config.background),
-            in_process_metas: BTreeMap::new(),
+            in_process_layers: Vec::new(),
             surfaces: BTreeMap::new(),
             surface_keys: std::collections::HashMap::new(),
             generations: BTreeMap::new(),
