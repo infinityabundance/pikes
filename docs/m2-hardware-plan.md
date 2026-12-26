@@ -230,6 +230,11 @@ From `docs/smithay-seam.md` (pinned source root
   implemented, tested or working.
 - Software llvmpipe/EGL results (M2 step (a), `333e6d4`) remain a nested
   **contract experiment**, not real accelerated-client or physical evidence.
+- D51's bounded accelerated-to-software presenter fallback falls back from
+  the llvmpipe software-GL worker to the software SHM worker only; it is a
+  recovery/availability policy in the bounded lab, **not** hardware
+  acceleration, device-loss, DRM/KMS scanout, R2/R3 or hardware-court
+  evidence, and does not unblock any M2(b)/(c) stage.
 - VKMS results, if produced later, are **synthetic/contract evidence only**;
   they cannot advertise R3 hardware recovery, physical scanout, real modifier
   support or seat/device-loss behavior.
@@ -703,8 +708,9 @@ Local pinned sources and records:
   §3.6/§3.7/§3.8, §4.1–§4.3, §5).
 - `docs/accelerated-recovery.md` §2–§8 (buffer lifetime, sync, DRM, seat,
   reset, R2/R3 matrices and blocker summary).
-- `docs/upstreams.md`, `docs/contracts.md`, `docs/decisions.md` D15/D25/D26/D27,
-  `docs/evidence.md` (EGL probe and extended court records).
+- `docs/upstreams.md`, `docs/contracts.md` (incl. §27 fallback),
+  `docs/decisions.md` D15/D25/D26/D27/D51, `docs/evidence.md` (EGL probe,
+  fallback court and extended court records).
 - `src/backend/egl_probe.rs`, `src/backend/gles_worker.rs`,
   `src/backend/accelerated_probe.rs`, `tests/authority_boundary.rs`,
   `lab/run`.

@@ -737,6 +737,14 @@ cmd_lock_court() {
         cargo test --locked --offline --features lock-fixture -j "$PIKES_CARGO_JOBS" --test lock_court -- --ignored --test-threads=1 --nocapture
 }
 
+cmd_fallback_court() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir fallback-court)"
+    run_bounded "fallback-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_FALLBACK_COURT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline -j "$PIKES_CARGO_JOBS" --release --features accelerated-gl --test fallback_court -- --ignored --test-threads=1 --nocapture
+}
+
 cmd_bench() {
     require_image; compute_budget; refuse_budget; check_disk
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
@@ -1653,6 +1661,7 @@ case "$cmd" in
     wm-court) cmd_wm_court "$@" ;;
     layer-court) cmd_layer_court "$@" ;;
     lock-court) cmd_lock_court "$@" ;;
+    fallback-court) cmd_fallback_court "$@" ;;
     faults-extended) cmd_faults_extended "$@" ;;
     oom-court) cmd_oom_court "$@" ;;
     reserve-selftest) cmd_reserve_selftest "$@" ;;
@@ -1695,6 +1704,10 @@ commands:
               lock/unlock/input isolation, lock-client SIGKILL loss, worker kills
               at acquisition/locked/unlock/client-loss, stale/duplicate rejection,
               saturation/backpressure and byte-exact restoration
+  fallback-court  run the accelerated-to-software presenter fallback court: real
+              foot/waybar under accelerated-gl (llvmpipe), startup/runtime/lock/
+              lock-engagement failure fallback with connection/scene/input/lock
+              preservation and bounded software failure (non-default accelerated-gl)
   faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
               run a deterministic resumable shard of the 100,000-recovery court
               (headless default; wm = 100,000 recoveries on M1.2/D42 WM paths;

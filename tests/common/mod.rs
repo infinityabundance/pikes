@@ -404,6 +404,7 @@ struct LaunchSpec<'a> {
     trusted_lockers: Vec<PathBuf>,
     quarantine_hold: Option<PathBuf>,
     input_source: bool,
+    test_presenter_fail: Option<&'a str>,
 }
 
 impl<'a> LaunchSpec<'a> {
@@ -422,6 +423,7 @@ impl<'a> LaunchSpec<'a> {
             trusted_lockers: default_trusted_lockers(),
             quarantine_hold: None,
             input_source: false,
+            test_presenter_fail: None,
         }
     }
 }
@@ -439,6 +441,52 @@ impl SessionProc {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
         spec.worker_fault = worker_fault;
         spec.presenter = Some("accelerated");
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with an explicit neutral presenter selection (`software`,
+    /// `accelerated`, `auto`, `guest`).
+    pub fn launch_with_presenter(
+        stall_ms: u64,
+        retire_ms: u64,
+        presenter: &str,
+        worker_fault: Option<&str>,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.worker_fault = worker_fault;
+        spec.presenter = Some(presenter);
+        Self::launch_internal(spec)
+    }
+
+    /// Default software presenter with a bounded test-only spawn/startup
+    /// failure injection (default-suite bounded recovery tests).
+    pub fn launch_with_test_presenter_fail(stall_ms: u64, retire_ms: u64, fail_spec: &str) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.test_presenter_fail = Some(fail_spec);
+        Self::launch_internal(spec)
+    }
+
+    /// Feature-gated accelerated presenter with a bounded test-only
+    /// spawn/startup failure injection.
+    pub fn launch_gl_with_test_presenter_fail(
+        stall_ms: u64,
+        retire_ms: u64,
+        fail_spec: &str,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.presenter = Some("accelerated");
+        spec.test_presenter_fail = Some(fail_spec);
+        Self::launch_internal(spec)
+    }
+
+    /// Feature-gated accelerated presenter with the M1.2/M1.3 WM+theme, for
+    /// real panel/terminal fallback courts.
+    pub fn launch_gl_wm_with_theme(theme_path: &Path, fail_spec: Option<&str>) -> Self {
+        let mut spec = LaunchSpec::new(1000, 3000);
+        spec.presenter = Some("accelerated");
+        spec.wm = true;
+        spec.theme_path = Some(theme_path);
+        spec.test_presenter_fail = fail_spec;
         Self::launch_internal(spec)
     }
 
@@ -614,6 +662,7 @@ impl SessionProc {
             trusted_lockers,
             quarantine_hold,
             input_source,
+            test_presenter_fail,
         } = spec;
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -670,6 +719,9 @@ impl SessionProc {
         if input_source {
             cmd.arg("--input-source");
         }
+        if let Some(fail_spec) = test_presenter_fail {
+            cmd.arg("--test-presenter-fail").arg(fail_spec);
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -715,6 +767,11 @@ impl SessionProc {
     pub fn release_fault(&self) {
         let r = self.ctl("release-fault");
         assert!(r.starts_with("ok"), "release-fault failed: {r}");
+    }
+
+    pub fn set_test_presenter_fail(&self, spec: &str) {
+        let r = self.ctl(&format!("test-presenter-fail {spec}"));
+        assert!(r.starts_with("ok"), "test-presenter-fail failed: {r}");
     }
 
     pub fn worker_pid(&self) -> u32 {

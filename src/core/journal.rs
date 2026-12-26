@@ -13,6 +13,7 @@
 //! pure deterministic state: it contains no clocks, protocol handles, renderer
 //! handles, file descriptors or unsafe code.
 
+use super::presenter::{FallbackReason, PresenterMode};
 use super::{FailureReason, StateError};
 
 /// Fixed capacity of the in-memory journal ring.
@@ -55,6 +56,7 @@ pub enum JournalKind {
     SeatLifecycle,
     WmSceneTransaction,
     SessionLock,
+    PresenterFallback,
 }
 
 impl JournalKind {
@@ -92,6 +94,7 @@ impl JournalKind {
             Self::SeatLifecycle => "seat_lifecycle",
             Self::WmSceneTransaction => "wm_scene_transaction",
             Self::SessionLock => "session_lock",
+            Self::PresenterFallback => "presenter_fallback",
         }
     }
 
@@ -127,6 +130,7 @@ impl JournalKind {
         Self::SeatLifecycle,
         Self::WmSceneTransaction,
         Self::SessionLock,
+        Self::PresenterFallback,
     ];
 }
 
@@ -437,6 +441,12 @@ pub enum JournalEvent {
         connection: u64,
         count: u32,
     },
+    PresenterFallback {
+        from: PresenterMode,
+        to: PresenterMode,
+        reason: FallbackReason,
+        failures: u32,
+    },
 }
 
 impl JournalEvent {
@@ -559,6 +569,15 @@ impl JournalEvent {
             } => (
                 JournalKind::SessionLock,
                 [event as u64, connection, u64::from(count), 0],
+            ),
+            Self::PresenterFallback {
+                from,
+                to,
+                reason,
+                failures,
+            } => (
+                JournalKind::PresenterFallback,
+                [from.code(), to.code(), reason.code(), u64::from(failures)],
             ),
         }
     }

@@ -14,7 +14,9 @@ M1.1 real terminal app court, M1.2 minimal opt-in keyboard WM court, M1.3
 minimal real layer-shell panel/theme court, M1.4 fail-closed secure session
 locking court, a guest-only seat broker/virtual-device kernel input court
 (uinput/evdev inside the disposable QEMU guest, D50/§26), M2 Steps 0/(a), a
-bounded M2(c) guest seam experiment, and M2 pre-work.**
+bounded accelerated-to-software presenter fallback preserving connections/
+scene/input/lock state (D51/§27), a bounded M2(c) guest seam experiment, and
+M2 pre-work.**
 M2 Step 0 added the pinned accelerated lab image and a non-default,
 compile-only Smithay seam probe (`c8b68d2`). M2 step (a) (`333e6d4`) adds a
 non-default, feature-gated **software-GL worker contract experiment**
@@ -228,10 +230,11 @@ This is not a daily-driver compositor yet.
   includes 10 focused `app_protocol` tests without foot (data-device manager
   v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard, raw
   xdg-shell configure/ack state-machine tests, and D45 unmap/remap identity
-  with fresh remap configure/ack and consumed-watermark checks), **189 passed + 11
+  with fresh remap configure/ack and consumed-watermark checks), **199 passed + 11
   ignored** in total (including M1.3 `layer_shell` tests, M1.4 `session_lock`
-  tests, the 5 `input_source` tests, 10 `authority_boundary` tests and D47
-  multi-window WM benchmark tests); `app-court` 2/2, FD 12/12,
+  tests, the 5 `input_source` tests, 10 `authority_boundary` tests, D47
+  multi-window WM benchmark tests and D51 presenter/fallback tests);
+  `app-court` 2/2, FD 12/12,
   RSS delta ≤4 KiB. One terminal only — no broad app compatibility, no
   clipboard transfer, no popups/subsurface composition/CSD, no GPU/seat (and
   only the bounded M1.4 lock subset).
@@ -263,12 +266,14 @@ This is not a daily-driver compositor yet.
   `./lab/run test` includes 12 focused `wm` tests (including the D44
   consumed-key pending-candidate regression and D45 unmap/remap-under-
   saturation/recovery plus reuse/damage counters) and 10 `app_protocol` tests
-  (189 passed + 11 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
+  (199 passed + 11 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
   `layer_court` tests; M1.4 adds 13 `session_lock` tests, 5 `input_source`
   tests and 4 ignored `lock_court` tests; D49 adds non-blocking quarantine and
   trusted-locker/takeover coverage; D50/§26 adds guest-only seat broker/
-  virtual-device kernel input and input-source IPC coverage; D47 adds 6
-  multi-window WM bench tests, 14 bench total); the extended court's new 100,000-recovery
+  virtual-device kernel input and input-source IPC coverage; D51/§27 adds 6
+  `core::presenter` unit tests, 4 `fallback` tests and 6 ignored
+  `fallback_court` scenarios; D47 adds 6 multi-window WM bench tests, 14
+  bench total); the extended court's new 100,000-recovery
   WM suite (`./lab/run faults-extended --suite wm`, D44) passes
   100,000/100,000 across seven WM courts/four shards (32 sessions, 625.99 s
   test wall, 0 failed invariants; `docs/evidence.md`). D45 (IPC v4) keeps
@@ -488,21 +493,51 @@ This is not a daily-driver compositor yet.
   plus layers into an offscreen 320×240 target, reads back with
   `copy_framebuffer` (rows top-to-bottom, output alpha forced `0xFF`) and
   writes the existing output file. The authority stays neutral
-  (`--presenter software|accelerated`, `worker_presenter=` in status, clear
-  error without the feature, authority-boundary tests; now 7 total) and
-  shares the software worker's fault helpers/one-shot duplicate/stale
-  semantics. Feature
-  `tests/accelerated_gl.rs` proves a real-client pixel oracle and two-process
-  ownership (output PID == worker PID != authority PID), 101 seeded recoveries
-  with unchanged connection/callbacks, zero stale/duplicate effects and no new
-  authority full-frame copy (76,800 B/frame snapshot), restore-during-commit,
-  second-client progress plus disconnect, and monolithic-vs-split GL timing
-  (split slower: 303.34 vs 263.79 µs/frame, p50 190.56 vs 146.16 µs).
-  `./lab/run gl-seam` runs feature clippy + GL lib oracle + `egl_probe` lib
-  test + boundary + release `accelerated_gl` (5 tests; newest `gl-seam-1798202070`:
-  23 s, peak 535,330,816 B, `oom_kill=0`). **Software llvmpipe only — no
+  (`--presenter software|accelerated|auto`, `worker_presenter=` in status,
+  clear error without the feature, authority-boundary tests; now 10 total)
+  and shares the software worker's fault helpers/one-shot duplicate/stale
+  semantics. D51 adds whole-scene `Scene`/`SceneArena` support and the
+  configured theme background to the GL worker for lock/WM/theme pixel parity.
+  Feature `tests/accelerated_gl.rs` proves a real-client pixel oracle and
+  two-process ownership (output PID == worker PID != authority PID), 101
+  seeded recoveries with unchanged connection/callbacks, zero stale/duplicate
+  effects and no new authority full-frame copy (76,800 B/frame snapshot),
+  restore-during-commit, second-client progress plus disconnect, and
+  monolithic-vs-split GL timing. `./lab/run gl-seam` runs feature clippy + GL
+  lib oracle + `egl_probe` lib test + boundary + release `accelerated_gl`
+  (5 tests; newest `gl-seam-1798256619`: 22 s, peak 533,319,680 B,
+  `oom_kill=0`, 101/101 recoveries p50 61 ms). **Software llvmpipe only — no
   hardware acceleration, no scanout, not R2/R3**; ARGB blending is not
   byte-exact tested and GL composition is full-frame (occlusion skip only).
+- **Bounded accelerated-to-software presenter fallback** (`./lab/run
+  fallback-court`, `tests/fallback.rs`, `tests/fallback_court.rs`, D51/§27):
+  `--presenter accelerated` (llvmpipe software-GL) is the preferred presenter
+  with automatic one-way fallback to the software SHM worker. Pure
+  deterministic policy (`src/core/presenter.rs`, 6 unit tests): immediate
+  fallback on first failure before a verified `Running` restoration
+  (`startup_failure`), or on 3 consecutive runtime failures without an
+  intervening verified restoration (`consecutive_failures`); a single
+  accelerated crash recovers on accelerated and resets the streak; no
+  flapping/re-promotion; later software failures use the existing bounded
+  `MAX_RESTART_ATTEMPTS=4` -> `Degraded` path. The authority switches only
+  the worker `--presenter` label through the existing failure/epoch/output/
+  `Hello` restoration path, so clients keep their connections/IDs/PIDs, WM/
+  layer/panel/theme/focus state, retained snapshots, callbacks/releases and
+  fail-closed authority-owned lock state; stale completions remain rejected;
+  exact XRGB8888 bytes match between accelerated and software for solid/
+  theme/terminal/lock scenes. Closed journal `presenter_fallback`, status
+  counters (`presenter_preferred`, `worker_presenter`, `presenter_transitions`,
+  `presenter_failures`, `fallback_threshold=3`, `fallback_used`,
+  `fallback_reason`, `fallback_epoch`, `fallback_spawns`) and a bounded
+  test-only `--test-presenter-fail MODE[:KIND][:COUNT]`/ctl hook support the
+  6-scenario `fallback-court` (real foot/waybar: baseline/single-kill/stale,
+  initial and replacement startup failures with connected panel+terminal,
+  repeated runtime failures + bounded software degradation, locked fallback/
+  unlock/locked software degradation, lock-engagement fail-closed convergence;
+  newest `fallback-court-1798256614` 6/6, 5 s). Honest limits: llvmpipe
+  software-GL only (no hardware/DRM/physical/R2/R3), no automatic re-promotion,
+  no Hyprland fallback, no guest fallback target; full 100k/bench NOT RUN
+  (bounded 1000/1000 headless+WM shards and 101x2 faults ran).
 - Integrated guest session court (working tree, **non-default feature
   `drm-session-court`**, D36, `docs/contracts.md` §19): joins the existing
   components inside the bounded QEMU TCG guest: a separate real
@@ -698,8 +733,9 @@ This is not a daily-driver compositor yet.
   synthetic/virtual-kernel only and never satisfy the Hardware court or
   R2/R3.
 - No hardware/nested accelerated DRM/GPU presentation (only the non-default
-  software-GL experiment), DMA-BUF import/leases, fences, direct scanout,
-  presentation-time, fractional scale or multi-output.
+  software-GL experiment and its llvmpipe-to-software fallback; no automatic
+  re-promotion to accelerated and no Hyprland fallback), DMA-BUF import/leases,
+  fences, direct scanout, presentation-time, fractional scale or multi-output.
 - No **physical** seat, keyboard/pointer input, hotplug, touch/tablet,
   relative-pointer, grabs, key repeat timers, full XKB layout/compose database,
   cursor rendering, clipboard/primary selection/DnD data transfer, popups,
@@ -854,28 +890,32 @@ shadow bookkeeping). Even a zero-cost server transport cannot meet 5% on this
 serial workload without changing client release/callback batching, which was
 rejected because it harms real single-buffer pipelining and fault-court
 progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
-- **Suite status (fresh verification for D37):**
-  `./lab/run test` passes **105 tests plus 1 ignored** extended target (48 lib +
-  8 `authority_boundary` + 8 bench + 1 faults + 8 hostile + 7 input + 21
-  integration + 4 journal; 25 s, peak 625,635,328 B, `oom_kill=0`, artifact
-  `test-1798218897`). `./lab/run fmt-fix`, `fmt`, `clippy` pass
-  (`fmt-fix-1798218893`, `fmt-1798218893`, `clippy-1798218894`).
-  `./lab/run faults` passes 101/101 seeded recoveries on copy and 101/101 on
-  arena (FD 12/12 both, arena retiring 0, RSS 0/+4 KiB; `faults-1798218922`).
-  Bounded extended-court smoke `faults-extended --shard 0 --shards 100` passes
-  **1000/1000** across all seven courts (`faults-extended-1798218961`, 4.875 s);
-  the full **100,000/100,000** run remains the prior `cfac67b` record (no
-  recovery state-machine/ownership change here). Because shared
-  composition/output/worker modules changed, `seam` (1 probe + 8 boundary,
-  `seam-1798218927`) and `gl-seam` (1 GL lib + 1 `egl_probe` + 8 boundary + 5
-  release `accelerated_gl` tests, 27 s, `gl-seam-1798218932`) were re-run and
-  pass. Guest DRM courts were not re-run (feature-gated and untouched).
-  `./lab/run bench` passes 8 bench tests; newest optimized artifact
-  `bench-1798218837` (medians/ablation in `docs/evidence.md` and D37). A
+- **Suite status (fresh verification for D51):** `./lab/run doctor` PASS
+  (`doctor-1798256564`); `./lab/run test` passes **199 passed + 11 ignored**
+  (84 lib incl. 6 new presenter unit tests, 10 `app_protocol`, 10
+  `authority_boundary`, 14 bench, **4 new `fallback`**, 1 faults, 8 hostile,
+  7 input, 5 `input_source`, 22 integration, 4 journal, 5 `layer_shell`,
+  13 `session_lock`, 12 wm; 23 s, peak 74,756,096 B, `oom_kill=0`, artifact
+  `test-1798256575`); ignored 2 `app_terminal`, 1 `faults_extended`, 2
+  `layer_court`, 4 `lock_court`, 2 `wm_court`. `./lab/run fmt-fix`, `fmt`,
+  `clippy` pass (`fmt-fix-1798256565`, `fmt-1798256566`, `clippy-1798256567`);
+  feature `accelerated-gl` clippy + GL/egl/boundary/accelerated tests pass in
+  `gl-seam` (`gl-seam-1798256619`, 101/101 recoveries, 22 s, peak
+  533,319,680 B) and `seam` (`seam-1798256641`). `./lab/run faults` passes
+  101/101 copy + 101/101 arena (`faults-1798256598`). New `./lab/run
+  fallback-court` passes **6/6** (`fallback-court-1798256614`, 5 s, peak
+  247,259,136 B); `app-court` 2/2 (`app-court-1798256653`), `wm-court` 2/2
+  (`wm-court-1798256654`), `layer-court` 2/2 (`layer-court-1798256655`),
+  `lock-court` 4/4 (`lock-court-1798256656`). Bounded extended smokes pass
+  **1000/1000** headless debug (`faults-extended-1798256664`) and **1000/1000**
+  WM debug (`faults-extended-1798256674`); the full 100,000/100,000 campaign
+  is **NOT RUN** after the supervisor state-machine change (separate gate).
+  Short guest synthetic `drm-session-court --count 2` passes
+  (`drm-session-court-1798256695`, QEMU TCG/VKMS only, not physical).
+  `./lab/run bench` is NOT RUN (steady-state hot path unchanged). A
   **shared-memory IPC ring is NOT INTRODUCED**; copy remains the default
   transport and no hardware acceleration/GPU/DRM/physical/scanout evidence is
-  claimed. The extended court is separately invoked and not part of routine
-  `./lab/run test`.
+  claimed.
 
 ## Lab usage
 
@@ -885,11 +925,12 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source tests (189 passed + 11 ignored; court/extended targets ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback tests (199 passed + 11 ignored; court/extended targets ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
 ./lab/run lock-court  # M1.4 fail-closed ext-session-lock court: real foot/waybar lock/input/unlock, lock-client SIGKILL, worker kills/stale/duplicate/saturation, authenticated takeover/quarantine fence (feature lock-fixture)
+./lab/run fallback-court  # D51 bounded accelerated-to-software presenter fallback court: real foot/waybar under accelerated-gl (llvmpipe), startup/runtime/lock/lock-engagement fallback, connection/scene/input/lock preservation (non-default accelerated-gl)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
@@ -914,9 +955,14 @@ host. There is no Python anywhere.
 Session/worker options include `--wm` (opt-in minimal keyboard tiling/focus/
 workspace mode; default unmanaged), `--theme PATH` (bounded three-key Omarchy
 `colors.toml` root background; worker `--background RRGGBB|#RRGGBB`), `--snapshot-transport copy|mapped|arena`
-(default `copy`), `--presenter software|accelerated|guest` (default `software`;
-`accelerated` requires the non-default `accelerated-gl` feature and `guest`
-the non-default `drm-session-court` feature with `--snapshot-transport copy`),
+(default `copy`), `--presenter software|accelerated|auto|guest` on `session`
+(default `software`; `accelerated` requires the non-default `accelerated-gl`
+feature and falls back once to software on startup/3-consecutive-failure
+criteria; `auto` resolves accelerated only when compiled with the feature;
+`guest` requires the non-default `drm-session-court` feature with
+`--snapshot-transport copy`; `--test-presenter-fail MODE[:KIND][:COUNT]` is a
+bounded test-only injection hook; `--presenter software|accelerated|guest` on
+`worker`),
 `pikes egl-caps`
 (requires the same feature; read-only capability probe) and worker
 `--arena-fd`; `./lab/run drm-image` builds/caches pinned QEMU guest artifacts
@@ -996,6 +1042,7 @@ src/
   core/layer.rs          # pure M1.3 layer-shell state/geometry/struts/order/stacking (deny unsafe)
   core/theme.rs          # bounded three-key Omarchy colors.toml parser (deny unsafe)
   core/lock.rs           # pure M1.4 ext-session-lock handshake/constants/secure blank key (deny unsafe)
+  core/presenter.rs      # pure neutral presenter mode + bounded one-way fallback policy (deny unsafe)
   arena.rs               # authority-owned persistent snapshot arena
   ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing (reused buffers)
   output.rs              # headless frame file with torn-frame detection
@@ -1031,6 +1078,8 @@ tests/
   session_lock.rs        # M1.4 default-suite ext-session-lock protocol/input/error/client-loss/stale/unlock tests
   lock_court.rs          # ignored M1.4 real-app/process-SIGKILL/worker-recovery/saturation lock court (run via ./lab/run lock-court)
   input_source.rs        # M1.4 default-suite neutral authority input-source IPC protocol/state/lock/focus/isolation tests
+  fallback.rs            # D51 default-suite presenter fallback/status/hook/parser tests (no accelerated feature)
+  fallback_court.rs      # ignored D51 feature-gated real foot/waybar accelerated-to-software fallback court (run via ./lab/run fallback-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery headless + WM-enabled suites (suites, shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing

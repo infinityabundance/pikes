@@ -4372,3 +4372,115 @@ storage are now implemented).
   worker SIGKILL, broker disconnect/restart, lock-only input isolation,
   lock-client loss fail-closed behavior, and bounded FD/RSS all hold; existing
   default/host and guest courts remain green after the guest initramfs change.
+
+## Record: working tree on `81a9764` (D51: bounded accelerated-to-software presenter fallback preserving client connections, scene, input and lock state)
+
+- **Scope and non-claims:** accelerated -> software fallback only; both are
+  headless 320×240 XRGB8888 workers and "accelerated" is still Mesa
+  llvmpipe/surfaceless EGL (non-default `accelerated-gl` feature), **not
+  hardware acceleration**, no DRM/KMS/physical scanout, no physical input/seat
+  manager, no production PAM/lock authentication, no automatic re-promotion
+  to accelerated, no Hyprland fallback and no guest fallback target. No new
+  crates; `Cargo.lock` unchanged; authority boundary 10/10 plus feature clippy
+  clean.
+- **Implementation summary:** pure policy/state machine
+  `src/core/presenter.rs` (`PresenterMode` neutral enum + re-export,
+  `FALLBACK_MAX_CONSECUTIVE_FAILURES=3`, startup-failure immediate,
+  runtime 3-consecutive-failure fallback, reset only on verified Running
+  restoration, one-way no-flap), 6 unit tests; supervisor wiring in
+  `src/session/mod.rs` (`handle_worker_failure` decision before core
+  `WorkerFailed`, `on_worker_running` on restoration completion, current
+  presenter used by `spawn_worker`/status, `fallback_spawns`, bounded
+  test-only hook `--test-presenter-fail MODE[:KIND][:COUNT]` and ctl
+  `test-presenter-fail SPEC|none` with strict parser, closed journal
+  `presenter_fallback`, status `presenter_preferred`, `presenter_transitions`,
+  `presenter_failures`, `fallback_threshold=3`, `fallback_used`,
+  `fallback_reason`, `fallback_epoch`, `fallback_spawns`, `test_presenter_fail`);
+  core journal/status schema; `src/main.rs` `--presenter
+  software|accelerated|auto|guest` and hook flag; accelerated worker parity
+  for lock/WM/layer `Scene`/`SceneArena` transactions and authority-configured
+  theme background (`src/backend/gles_worker.rs`); `tests/common/mod.rs` launch
+  helpers; new `tests/fallback.rs` (4 default tests, no feature) and
+  `tests/fallback_court.rs` (6 feature-gated ignored scenarios with real
+  unmodified foot/waybar); new `./lab/run fallback-court`
+  (`PIKES_FALLBACK_COURT_TIMEOUT=600`, release, `--features accelerated-gl`,
+  artifacts `lab/artifacts/fallback-court-*`); docs contracts §27/D51 etc.
+- **Commands and results (fresh bounded lab, image
+  `pikes-lab-omarchy:4.6.3-2026-12-20-m3-layer`, 4 GiB/0
+  swap/2 CPU/256 PIDs, offline, uid 1000):**
+
+  | Command | Result | Notes | Artifacts |
+  |---|---|---|---|
+  | `./lab/run doctor` | **PASS** | 4 GiB RAM, 0 swap, 2 CPU, 256 PID, no `/dev/kvm`, image pin/rustc 1.100.1/no python | `doctor-1798256564` |
+  | `./lab/run fmt-fix` / `fmt` | **PASS** | repo writable format then check | `fmt-fix-1798256565`, `fmt-1798256566` |
+  | `./lab/run clippy` | **PASS** | default all-targets `-D warnings` | `clippy-1798256567` |
+  | `./lab/run test` | **PASS** | **199 passed + 11 ignored**, 23 s, peak 74,756,096 B, `oom_kill=0` | `test-1798256575` |
+  | `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena**, 2 s, peak 24,150,016 B | `faults-1798256598` |
+  | `./lab/run fallback-court` | **PASS 6/6** | feature accelerated-gl release; 5 s, peak 247,259,136 B, `oom_kill=0` | `fallback-court-1798256614` |
+  | `./lab/run gl-seam` | **PASS** | accelerated-gl clippy + 1 GL lib + 1 `egl_probe` + 10 boundary + 5 release `accelerated_gl` (101/101 recoveries, exact oracle, stale/dup one-shot), 22 s, peak 533,319,680 B | `gl-seam-1798256619` |
+  | `./lab/run seam` | **PASS** | accelerated-seam clippy + 1 probe + 10 boundary, 8 s | `seam-1798256641` |
+  | `./lab/run app-court` | **PASS 2/2** | real foot idle/active recovery unchanged | `app-court-1798256653` |
+  | `./lab/run wm-court` | **PASS 2/2** | real foot minimal WM unchanged | `wm-court-1798256654` |
+  | `./lab/run layer-court` | **PASS 2/2** | real waybar+foot theme/layer unchanged | `layer-court-1798256655` |
+  | `./lab/run lock-court` | **PASS 4/4** | software lock scenarios unchanged | `lock-court-1798256656` |
+  | `./lab/run faults-extended --shard 0 --shards 100 --debug` | **PASS 1000/1000** | bounded headless smoke (7 courts, 9.75 s) | `faults-extended-1798256664` |
+  | `./lab/run faults-extended --suite wm --shard 0 --shards 100 --debug` | **PASS 1000/1000** | bounded WM smoke (7 courts, 12.67 s) | `faults-extended-1798256674` |
+  | `./lab/run drm-session-court --count 2 --max-seconds 60` | **PASS** | synthetic QEMU TCG/VKMS writeback oracle (not physical), 2 recoveries/5 frames, guest wall 5 s, TCG kill->verified 185..199 ms | `drm-session-court-1798256695` |
+  | `./lab/run bench` | **NOT RUN** | steady-state authority/software hot path unchanged; only failure-time supervision/status and feature-gated GL scene/background handling changed | — |
+  | full 100,000-recovery headless+WM campaign | **NOT RUN** | supervisor state machine changed; bounded 1000/1000 headless + WM debug shards and 101x2 faults ran; full campaign remains a separate gate | — |
+
+- **Fallback matrix and counters (all fresh `fallback-court-1798256614` inner
+  artifacts):**
+
+  | Scenario (artifact) | Injection / failure sequence | Mode transition / counters | Connection/scene/input/lock proof |
+  |---|---|---|---|
+  | Baseline + single kill + stale completion (`fallback-court-baseline.txt`) | real foot under accelerated; 1 SIGKILL; armed `before_completion_stale_epoch` on replacement | mixed | epoch 1->2, `fallback_used=0`, `transitions=0`, `presenter_failures=1`, `stale_rejected=1`, `duplicates_ignored=0`; connection `1`/PID unchanged; accelerated pixel hash restored then typed post hash in 397 ms |
+  | Initial startup/readiness fallback (`fallback-court-startup-failure.txt`) | first accelerated spawn exits before Ready (`accelerated:exit_start:1`) | epoch 2, `fallback_reason=startup_failure`, `failures=1`, `transitions=1`, `workers_spawned=2`, `fallback_spawns=1`, `restarts=1` | waybar panel key `1:3` + foot key `2:5`, connections `1,2` unchanged, usable `0,24,320,216`, theme `1a1b26`/file, exact panel regions, typed proof `abc`, one journal `presenter_fallback`, 212 ms |
+  | Replacement startup failures with connected panel+terminal (`fallback-court-replacement-startup-failure.txt`) | real waybar+foot under accelerated; kill + two `exit_start` replacement failures | epoch 4, `failures=3`, `transitions=1`, `workers_spawned=4`, `fallback_spawns=1`, `restarts=3` | connections `1,2` and PIDs unchanged, layout/theme/usable area retained, accelerated pre hash `0x5bf941888da4cb10` == software restored hash exact, post typing hash `0xabcd7f7d43982243`, proof `abc,d`, 628 ms |
+  | Runtime repeated failures + software failure bound (`fallback-court-runtime-failure.txt`) | real foot active; kill accelerated, kill paused `before_ready_pause` replacement during recovery, refuse next accelerated spawn; later software hook 4 spawn refusals | epoch 4, `fallback_reason=consecutive_failures`, `failures=3`, `threshold=3`, `transitions=1`, `fallback_spawns=1`, `workers_spawned=3`; then degraded `restarts 3->7`, `consecutive_failures=5`, `worker_pid=0` | connection `1`/PID unchanged; accelerated pre hash `0x9b1434513489d999` == software restored hash exact; typing continues `abc->d`; no re-promotion, clients retained, 922 ms |
+  | Locked fallback + unlock + locked software degradation (`fallback-court-locked-fallback.txt`) | real foot hidden under trusted lock; kill accelerated + two refused spawns while locked; second lock then software hook 4 refusals | locked fallback epoch 4, `failures=3`, `transitions=1`, `fallback_spawns=1`; second degrade bounded `consecutive_failures=5`, transitions stays 1 | lock pixels hash `c1f6817258a23325` restored exact `equal=true`; output monitor allowed lock/blank only, `forbidden=0` (samples 15/invalid 138 and 1/327); input lock-only proof, terminal proof unchanged; unlock restores ordinary hash and `abc,d`; locked software degrade stays `lock_phase=locked`, `locked=1`, connections `1,2,3` unchanged, no ordinary leak, 646 ms |
+  | Lock-engagement failure (`fallback-court-lock-engagement-fallback.txt`) | paused unlocked frame (`after_import_pause`) fenced by lock request; three refused accelerated spawns during engagement | epoch 2->6, `fallback_reason=consecutive_failures`, `streak_failures=3`, `preferred_failures=4`, `transitions=1` | `engaging`, `locked=1` (authority lock active), `lock_surfaces=0`, secure blank restored exact; monitor allowed blank/lock plus legacy ordinary only epoch<=2, `forbidden=0` (85 samples); then lock handshake exact lock hash `c1f6817258a23325`; unlock restores ordinary (`0x029c0a9dba38f476`), proof `abc,xe`, connections `1,2` unchanged, 520 ms |
+
+- **Default-suite details (`test-1798256575`):** **199 passed + 11 ignored** =
+  84 lib (incl. 6 new `core::presenter` unit tests) + 10 `app_protocol` +
+  10 `authority_boundary` + 14 `bench` + **4 new `fallback`** + 1 `faults` +
+  8 `hostile` + 7 `input` + 5 `input_source` + 22 `integration` + 4 `journal`
+  + 5 `layer_shell` + 13 `session_lock` + 12 `wm`; ignored: 2 `app_terminal`,
+  1 `faults_extended`, 2 `layer_court`, 4 `lock_court`, 2 `wm_court` (11). The
+  new `tests/fallback.rs` (no accelerated feature) covers software status and
+  single-kill non-fallback, bounded software hook degradation with
+  `workers_spawned=0`/`presenter_failures=5`/becomes degraded, strict bounded
+  spec parser, and `--presenter auto` resolving to software without the
+  feature. Feature clippy + GL/boundary tests ran in `gl-seam`, and
+  `tests/fallback_court.rs` compiles with no warnings under
+  `--features accelerated-gl` release.
+- **Stale/retired and lock safety:** fallback uses the existing failure epoch
+  advance + D49 quarantine; `fallback-court` asserts
+  `stale_rejected=0`/`duplicates_ignored=0` in fallback scenarios except the
+  explicit accelerated stale-completion baseline where exactly one stale
+  completion is rejected (`stale_rejected=1`), `gl-seam` re-proves the
+  accelerated duplicate/stale one-shot matrix and 101 recoveries, and the
+  lock monitors prove no ordinary frame is published across lock fallback,
+  lock engagement fallback and locked software degradation. Exact normalized
+  oracle: both presenters XRGB8888 alpha `0xFF`, accelerated/software byte
+  equality verified for solid lock, theme panel+terminal and terminal frames;
+  no alpha/format normalization difference was needed or observed.
+- **What this record proves:** in the bounded headless lab, a persistent
+  authority can start with `--presenter accelerated` (llvmpipe software-GL),
+  render real unmodified foot/waybar (including WM/theme/lock scenes), and on
+  immediate startup/readiness failure or three consecutive runtime/recovery
+  failures switch once to the software worker while keeping every client
+  connection/ID/PID, exact scene pixels, WM/layer/theme/exclusive layout,
+  input, callbacks/releases and authority-owned lock fail-closed state intact;
+  normal single-crash accelerated recovery stays accelerated and stale
+  accelerated completions are rejected; software failure after fallback is
+  bounded/degraded with clients retained; `--presenter auto`/software behavior
+  remains compatible; existing 101×2 faults, 1000/1000 headless+WM bounded
+  shards, real app/WM/layer/lock courts, gl-seam/seam and guest synthetic
+  session court remain green after the supervisor state-machine change.
+- **Honest remaining gaps:** llvmpipe software-GL only (no hardware/DRM/
+  physical GPU/R2/R3, no scanout); no automatic re-promotion to accelerated;
+  guest presenter has no fallback; quarantine-full fallback refusal is covered
+  by D49 tests rather than a dedicated fallback court; full 100,000 campaign
+  and bench are NOT RUN (reasons above); no physical seat/input, production
+  seat manager, PAM/credential handling or Omarchy/Hyprland fallback.

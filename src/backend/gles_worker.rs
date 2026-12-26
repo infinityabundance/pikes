@@ -49,6 +49,21 @@ fn configure_software_gl_env() {
     std::env::set_var("MESA_SHADER_CACHE_DISABLE", "true");
 }
 
+/// True when two layer metas describe identical imported content and
+/// placement (stack order is tracked by the ordered layer vector).
+fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
+    a.surface == b.surface
+        && a.snapshot == b.snapshot
+        && a.generation == b.generation
+        && a.width == b.width
+        && a.height == b.height
+        && a.x == b.x
+        && a.y == b.y
+        && a.tile_width == b.tile_width
+        && a.tile_height == b.tile_height
+        && a.format == b.format
+}
+
 /// A GL texture imported from an authority snapshot plus its placement
 /// metadata. Holds no authority resources beyond the immutable pixel copy
 /// already uploaded to GL.
@@ -64,16 +79,7 @@ impl GlesLayer {
     }
 
     fn meta_eq_content(&self, meta: &LayerMeta) -> bool {
-        self.meta.surface == meta.surface
-            && self.meta.snapshot == meta.snapshot
-            && self.meta.generation == meta.generation
-            && self.meta.width == meta.width
-            && self.meta.height == meta.height
-            && self.meta.x == meta.x
-            && self.meta.y == meta.y
-            && self.meta.tile_width == meta.tile_width
-            && self.meta.tile_height == meta.tile_height
-            && self.meta.format == meta.format
+        meta_content_eq(&self.meta, meta)
     }
 
     /// True when this layer is a valid opaque XRGB8888 layer for occlusion
@@ -112,8 +118,14 @@ impl std::fmt::Debug for GlesCompositor {
 
 impl GlesCompositor {
     /// Create a surfaceless software-GL context and an offscreen XRGB8888
-    /// render target of `width x height`.
+    /// render target of `width x height` with the default background color.
     pub fn new(width: u32, height: u32) -> WorkerResult<Self> {
+        Self::new_with_background(width, height, BACKGROUND)
+    }
+
+    /// Create a surfaceless software-GL context with an explicit XRGB8888
+    /// output background (theme-derived in the production authority path).
+    pub fn new_with_background(width: u32, height: u32, background: [u8; 4]) -> WorkerResult<Self> {
         if width == 0 || height == 0 {
             return Err("zero offscreen target dimension".to_string());
         }
@@ -160,8 +172,14 @@ impl GlesCompositor {
             .upscale_filter(TextureFilter::Nearest)
             .map_err(|e| format!("GL upscale filter: {e}"))?;
 
+        let background_pixels = [background[0], background[1], background[2], background[3]];
         let background = renderer
-            .import_memory(&BACKGROUND, Fourcc::Xrgb8888, Size::from((1, 1)), false)
+            .import_memory(
+                &background_pixels,
+                Fourcc::Xrgb8888,
+                Size::from((1, 1)),
+                false,
+            )
             .map_err(|e| format!("GL background import: {e}"))?;
         let target = Offscreen::<GlesTexture>::create_buffer(
             &mut renderer,
@@ -651,6 +669,116 @@ impl GlesWorker {
         )
     }
 
+    fn handle_scene(
+        &mut self,
+        seq: u64,
+        metas: Vec<LayerMeta>,
+        fds: Vec<OwnedFd>,
+    ) -> WorkerResult<Option<String>> {
+        self.fault.hit(FaultPoint::Recv, self.epoch)?;
+        if fds.len() != metas.len() {
+            return Err("scene fd count mismatch".to_string());
+        }
+        if metas.len() > MAX_LAYERS {
+            return Err("scene layer limit exceeded".to_string());
+        }
+        let mut old = std::mem::take(&mut self.layers);
+        let mut next = Vec::with_capacity(metas.len());
+        let mut seen: Vec<SurfaceKey> = Vec::with_capacity(metas.len());
+        let mut reused = 0u32;
+        for (meta, fd) in metas.into_iter().zip(fds) {
+            if seen.contains(&meta.surface) {
+                return Err("duplicate scene surface".to_string());
+            }
+            seen.push(meta.surface);
+            if let Some(index) = old.iter().position(|layer| layer.meta_eq_content(&meta)) {
+                let layer = old.remove(index);
+                next.push(GlesLayer {
+                    texture: layer.texture,
+                    meta,
+                });
+                reused = reused.saturating_add(1);
+                drop(fd);
+            } else {
+                next.push(self.load_layer(&meta, fd)?);
+            }
+        }
+        self.layers = next;
+        self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
+        self.render_full()?;
+        let mut stats = PresentedStats::full();
+        stats.reused_layers = reused;
+        self.report_presentation(seq, stats)
+    }
+
+    fn handle_scene_arena(
+        &mut self,
+        seq: u64,
+        layers: Vec<ArenaLayer>,
+        fds: Vec<OwnedFd>,
+    ) -> WorkerResult<Option<String>> {
+        self.fault.hit(FaultPoint::Recv, self.epoch)?;
+        if !fds.is_empty() {
+            return Err("scene arena fd count mismatch".to_string());
+        }
+        if layers.len() > MAX_LAYERS {
+            return Err("scene layer limit exceeded".to_string());
+        }
+        let mut old = std::mem::take(&mut self.layers);
+        let mut next = Vec::with_capacity(layers.len());
+        let mut seen: Vec<SurfaceKey> = Vec::with_capacity(layers.len());
+        let mut reused = 0u32;
+        for layer in layers {
+            if seen.contains(&layer.meta.surface) {
+                return Err("duplicate scene surface".to_string());
+            }
+            seen.push(layer.meta.surface);
+            let need = layer
+                .meta
+                .pixel_len()
+                .ok_or_else(|| "invalid snapshot length".to_string())?;
+            let offset = usize::try_from(layer.offset)
+                .map_err(|_| "arena offset out of range".to_string())?;
+            let len =
+                usize::try_from(layer.len).map_err(|_| "arena length out of range".to_string())?;
+            if len != need {
+                return Err("arena slice out of bounds".to_string());
+            }
+            if self
+                .arena
+                .as_ref()
+                .and_then(|arena| arena.slice(offset, len))
+                .is_none()
+            {
+                return Err("arena slice out of bounds".to_string());
+            }
+            if let Some(index) = old
+                .iter()
+                .position(|candidate| candidate.meta_eq_content(&layer.meta))
+            {
+                let prior = old.remove(index);
+                next.push(GlesLayer {
+                    texture: prior.texture,
+                    meta: layer.meta,
+                });
+                reused = reused.saturating_add(1);
+            } else {
+                next.push(self.load_layer_arena(
+                    &layer.meta,
+                    layer.offset,
+                    layer.len,
+                    Vec::new(),
+                )?);
+            }
+        }
+        self.layers = next;
+        self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
+        self.render_full()?;
+        let mut stats = PresentedStats::full();
+        stats.reused_layers = reused;
+        self.report_presentation(seq, stats)
+    }
+
     fn handle_remove(&mut self, seq: u64, surface: SurfaceKey) -> WorkerResult<()> {
         let old_index = self
             .layers
@@ -746,8 +874,21 @@ impl GlesWorker {
                         return Ok(());
                     }
                 }
-                Message::Scene { .. } | Message::SceneArena { .. } => {
-                    return Err("scene transactions are unsupported by the GL worker".to_string());
+                Message::Scene { epoch, seq, layers } => {
+                    if epoch != self.epoch {
+                        return Err("scene epoch mismatch".to_string());
+                    }
+                    if self.handle_scene(seq, layers, fds)?.is_some() {
+                        return Ok(());
+                    }
+                }
+                Message::SceneArena { epoch, seq, layers } => {
+                    if epoch != self.epoch {
+                        return Err("scene arena epoch mismatch".to_string());
+                    }
+                    if self.handle_scene_arena(seq, layers, fds)?.is_some() {
+                        return Ok(());
+                    }
                 }
                 Message::Remove {
                     epoch,
@@ -793,7 +934,8 @@ pub fn run_gles_worker(opts: WorkerOptions) -> Result<(), String> {
         }
         None => None,
     };
-    let compositor = GlesCompositor::new(OUTPUT_WIDTH, OUTPUT_HEIGHT)?;
+    let compositor =
+        GlesCompositor::new_with_background(OUTPUT_WIDTH, OUTPUT_HEIGHT, opts.background)?;
     let mut worker = GlesWorker {
         epoch: opts.epoch,
         ipc,

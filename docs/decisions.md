@@ -3707,3 +3707,133 @@ integration or model is implemented.
   the neutral input-source IPC is replaced by a standard seat protocol (must
   keep bounded validation, same-uid/private channel authentication, D34
   held-state release and lock isolation).
+
+## D51 — Bounded accelerated-to-software presenter fallback preserving client connections, scene, input and lock state
+
+- **Decision:** add a bounded, one-way accelerated-to-software presenter
+  fallback owned by the persistent session authority and driven by a pure
+  deterministic policy module (`src/core/presenter.rs`). "Accelerated" here is
+  still the non-default `accelerated-gl` Mesa llvmpipe/surfaceless-EGL worker
+  from M2 step (a); this is **not hardware acceleration**, no GPU/DRM/KMS/
+  physical scanout and no R2/R3 claim. The authority remains renderer-neutral
+  (`PresenterMode` is a neutral label passed as `--presenter` to the worker;
+  no renderer/DRM/EGL/GBM/seat token enters core/session/ipc/output/ctl; no new
+  crates). Preference plumbing: existing `--presenter accelerated` now means
+  "preferred accelerated with automatic software fallback"; `--presenter
+  auto` resolves to accelerated only when compiled with `accelerated-gl` and to
+  software otherwise (default remains `software`); `software` and `guest`
+  preferences never fall back. The benchmark-only in-process presenter is
+  unchanged.
+- **Policy/thresholds/state machine (deterministic, bounded):**
+  `FALLBACK_MAX_CONSECUTIVE_FAILURES = 3`. All `FailureReason` variants count
+  (`Exit`, `Stall`, `Protocol`, `SpawnFailed`, `WorkerError`). Before the
+  preferred accelerated presenter has ever reached a verified `Running`
+  restoration (the existing restoration-completed transition), the first
+  failure (spawn refusal or a worker that exits/stalls/fails protocol before
+  Ready) immediately falls back (`StartupFailure`, bounded at 1 attempt).
+  After it has been healthy, a single crash followed by successful recovery
+  resets the consecutive streak and stays accelerated; fallback occurs on the
+  third consecutive failure without an intervening verified `Running`
+  restoration (`ConsecutiveFailures`), so normal isolated recoveries do not
+  fall back (the 101-recovery accelerated court is unaffected). Failure is
+  evaluated in `SessionState::handle_worker_failure` for the current epoch
+  after the existing stale-epoch guard and before the core `WorkerFailed`
+  transition; the current presenter switches once to software, the normal
+  epoch advance/output rotation/`Hello` restoration path restores the
+  authority-owned scene into the software worker, and `spawn_worker` simply
+  passes `--presenter software`. Once fallen back, there is no re-promotion
+  (no flapping); later software failures are governed by the existing bounded
+  core `MAX_RESTART_ATTEMPTS=4` -> `Degraded` path with clients retained. No
+  unbounded restart loop exists; the D49 non-blocking retirement/quarantine
+  bound and retry-on-reap behavior are reused unchanged. The closed journal
+  gains `presenter_fallback` (from/to presenter codes, reason code, consecutive
+  failure count, replacement epoch); status exposes `presenter_preferred`,
+  `worker_presenter`, `presenter_transitions`, `presenter_failures`,
+  `fallback_threshold`, `fallback_used`, `fallback_reason`, `fallback_epoch`,
+  `fallback_spawns` and `test_presenter_fail` alongside existing `epoch`,
+  `workers_spawned`, `restarts`, `consecutive_failures`, `retired_workers` and
+  quarantine counters. A bounded test-only hook `--test-presenter-fail
+  MODE[:KIND][:COUNT]` / ctl `test-presenter-fail SPEC|none` (KIND
+  `spawn|exit_start`, strictly parsed, no shell/path evaluation, off by
+  default) provides deterministic startup/runtime failure injection.
+- **Why software fallback preserves connections:** the authority owns every
+  accepted Wayland connection, protocol object, committed scene snapshot, WM/
+  layer/theme layout, input focus/held state, lock state and worker epoch;
+  workers are replaceable render-only processes. Switching presenter changes
+  only the next worker process's neutral `--presenter` argument inside the
+  existing failure -> epoch advance -> per-epoch output rotation -> `Hello`
+  restoration path. Clients never reconnect, keep the same `ConnectionId`,
+  surface/xdg/configure state and PIDs; hidden snapshots, WM workspaces/focus,
+  layer/panel exclusive zones/theme, callbacks/releases/watermarks and lock
+  state are authority-owned and survive exactly like a normal worker kill.
+  Stale/old-epoch completions remain rejected by epoch filtering; lock scenes
+  are rebuilt from authority state so fallback while `Engaging`/`Locked`/`Lost`
+  stays fail-closed (secure blank/lock content only, input lock-only), and a
+  valid unlock restores the retained ordinary scene. Both presenters emit
+  XRGB8888 with output alpha `0xFF` and the accelerated composer now supports
+  the existing whole-scene `Scene`/`SceneArena` transactions and configured
+  theme background (`GlesCompositor::new_with_background`), giving byte-exact
+  accelerated/software oracle equality for deterministic lock/theme/panel/
+  terminal scenes.
+- **Alternatives rejected:** (a) terminating/restarting the authority or
+  reconnecting clients on accelerated failure (rejected: destroys accepted
+  connections, scene, input and lock state; violates the product goal); (b)
+  performing fallback inside the worker process (rejected: a failed worker
+  cannot own clients/protocol/lock state or be trusted to restore the scene;
+  it is render-only); (c) falling back on any single runtime crash (rejected:
+  breaks normal accelerated recovery and unnecessary churn; the 101-recovery
+  court proves isolated crashes recover); (d) wall-clock failure-window
+  counting in the pure core (rejected: introduces clocks/nondeterminism and
+  would misclassify long-lived recovered sessions; only the pure consecutive
+  failure count is used); (e) unbounded retries or bidirectional auto
+  re-promotion/flapping (rejected: bounds are smaller and stable; software
+  remains the stable fallback; re-promotion is deferred); (f) interpreting
+  fallback as hardware-GPU failure or claiming acceleration (rejected: honest
+  llvmpipe-software-GL only); (g) putting renderer selection/resource types
+  into the authority (rejected: keeps neutral label boundary); (h) adding a new
+  protocol/config crate for fallback (rejected: existing flags/status/journal
+  suffice).
+- **Risk / honest limits:** accelerated is llvmpipe software-GL only (no
+  hardware, DRM/KMS scanout, physical output or R2/R3); no automatic
+  re-promotion to accelerated; guest presenter has no fallback target;
+  quarantine-full fallback refusal relies on the existing D49 bounded
+  quarantine path (covered by D49 tests, not a dedicated fallback-court
+  scenario); the test hook is test-only and not a production mechanism; no
+  PAM/lock-auth/physical-seat/Hyprland fallback is implemented; the GL
+  `Scene` path fully recomposes (no incremental damage optimization for GL
+  scenes); the full 100,000-recovery campaign is NOT RUN after this supervisor
+  state-machine change (bounded 1000/1000 headless and WM shards + 101x2
+  faults ran instead).
+- **Acceptance (fresh bounded-lab artifacts in `docs/evidence.md`):**
+  `./lab/run doctor` PASS (`doctor-1798256564`); fmt-fix/fmt/clippy PASS
+  (`fmt-fix-1798256565`, `fmt-1798256566`, `clippy-1798256567`); default
+  `./lab/run test` **199 passed + 11 ignored** (`test-1798256575`, 23 s,
+  peak 74,756,096 B, `oom_kill=0`; 84 lib incl. 6 new presenter unit tests,
+  10 app_protocol, 10 authority_boundary, 14 bench, **4 new fallback**,
+  1 faults, 8 hostile, 7 input, 5 input_source, 22 integration, 4 journal,
+  5 layer_shell, 13 session_lock, 12 wm; ignored 2 app_terminal,
+  1 faults_extended, 2 layer_court, 4 lock_court, 2 wm_court); new
+  `./lab/run fallback-court` **6/6** (`fallback-court-1798256614`) covering
+  baseline/stale/single-kill non-fallback, initial and replacement startup/
+  readiness fallback with real foot/waybar, runtime repeated failures +
+  bounded software failure, locked fallback/unlock/locked software
+  degradation and lock-engagement failure fail-closed convergence; `gl-seam`
+  PASS (`gl-seam-1798256619`: accelerated-gl clippy + 1 GL lib + 1 egl_probe +
+  10 boundary + 5 release `accelerated_gl`, including 101/101 recoveries and
+  stale/duplicate one-shot); `seam` PASS (`seam-1798256641`); `faults`
+  **101/101 copy + 101/101 arena** (`faults-1798256598`); app-court 2/2
+  (`app-court-1798256653`), wm-court 2/2 (`wm-court-1798256654`), layer-court
+  2/2 (`layer-court-1798256655`), lock-court 4/4 (`lock-court-1798256656`);
+  bounded headless extended shard 0/100 **1000/1000** (`faults-extended-1798256664`)
+  and bounded WM extended shard 0/100 **1000/1000** (`faults-extended-1798256674`)
+  debug; short guest synthetic `drm-session-court --count 2 --max-seconds 60`
+  PASS (`drm-session-court-1798256695`, QEMU TCG/VKMS only, not physical);
+  bench NOT RUN (steady-state authority/software hot path unchanged; only
+  failure-time supervision/status fields and feature-gated GL scene/background
+  handling changed).
+- **Reverse if:** a hardware-accelerated backend is introduced (policy/evidence
+  must cover real device loss/fences without claiming llvmpipe results); a
+  re-promotion or bounded-retry policy is requested (must preserve no-flap and
+  prove repeated switch safety); time-window failure criteria become necessary
+  (requires deterministic clock policy outside pure core); or presenter
+  selection becomes part of a public protocol/config surface.

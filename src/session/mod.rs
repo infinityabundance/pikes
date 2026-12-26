@@ -63,6 +63,10 @@ use crate::core::lock::{
     output_slot_for_index, LockSurfaceError, LockSurfaceHandshake, LOCK_OUTPUT_COUNT,
     MAX_LOCK_SURFACES, SECURE_BLANK_COLOR,
 };
+pub use crate::core::presenter::PresenterMode;
+use crate::core::presenter::{
+    FallbackReason, PresenterFallback, PresenterOutcome, FALLBACK_MAX_CONSECUTIVE_FAILURES,
+};
 use crate::core::theme::{
     parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex, MAX_THEME_BYTES,
 };
@@ -239,15 +243,92 @@ pub enum SnapshotTransport {
     Arena,
 }
 
-/// Presentation worker mode. `Accelerated` selects the feature-gated seam
-/// presenter (a software-GL nested contract experiment); the authority still
-/// owns all protocol, scene, snapshot and epoch state.
+/// Test-only presenter failure injection kind. Never set unless explicitly
+/// requested by the lab court; bounded and deterministic (no shell/path
+/// evaluation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PresenterMode {
-    Software,
-    Accelerated,
-    /// Feature-gated guest presentation worker mode (synthetic court only).
-    Guest,
+pub enum TestPresenterFailKind {
+    /// `spawn_worker` refuses before starting a worker process.
+    Spawn,
+    /// The spawned worker exits before Ready (`exit_start` fault).
+    ExitStart,
+}
+
+impl TestPresenterFailKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn",
+            Self::ExitStart => "exit_start",
+        }
+    }
+}
+
+/// Bounded test-only fault injected into spawns of one presenter mode.
+/// `remaining` decrements for each matching spawn attempt until exhausted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TestPresenterFail {
+    pub mode: PresenterMode,
+    pub kind: TestPresenterFailKind,
+    pub remaining: u32,
+}
+
+impl TestPresenterFail {
+    /// Parse `MODE[:KIND][:COUNT]` with MODE software|accelerated|guest,
+    /// KIND spawn|exit_start, COUNT a positive bounded counter (default 1).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut parts = spec.split(':');
+        let mode = match parts.next() {
+            Some("software") => PresenterMode::Software,
+            Some("accelerated") => PresenterMode::Accelerated,
+            Some("guest") => PresenterMode::Guest,
+            Some(other) => return Err(format!("unknown presenter mode in test fault: {other}")),
+            None => return Err("empty test presenter fault spec".to_string()),
+        };
+        let second = parts.next();
+        let third = parts.next();
+        if parts.next().is_some() {
+            return Err(format!("invalid test presenter fault spec: {spec}"));
+        }
+        let parse_kind = |value: &str| match value {
+            "spawn" => Some(TestPresenterFailKind::Spawn),
+            "exit_start" | "exit" => Some(TestPresenterFailKind::ExitStart),
+            _ => None,
+        };
+        let parse_count = |value: &str| {
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|count| *count > 0)
+                .ok_or_else(|| format!("invalid test presenter fault count: {value}"))
+        };
+        let (kind, remaining) = match (second, third) {
+            (None, None) => (TestPresenterFailKind::Spawn, 1),
+            (Some(value), None) => match parse_kind(value) {
+                Some(kind) => (kind, 1),
+                None => (TestPresenterFailKind::Spawn, parse_count(value)?),
+            },
+            (Some(kind), Some(count)) => {
+                let kind = parse_kind(kind)
+                    .ok_or_else(|| format!("unknown test presenter fault kind: {kind}"))?;
+                (kind, parse_count(count)?)
+            }
+            _ => unreachable!("split parts exhausted"),
+        };
+        Ok(Self {
+            mode,
+            kind,
+            remaining,
+        })
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.mode.label(),
+            self.kind.label(),
+            self.remaining
+        )
+    }
 }
 
 /// Deterministic output-establishment failure injection for tests.
@@ -307,6 +388,8 @@ pub struct SessionConfig {
     /// Bind the optional private `input.sock` input-source IPC. Default off:
     /// the synthetic `ctl.sock` hooks remain the only default lab input path.
     pub input_source_enabled: bool,
+    /// Test-only bounded presenter failure injection (never set in production).
+    pub test_presenter_fail: Option<TestPresenterFail>,
 }
 
 impl SessionConfig {
@@ -328,6 +411,7 @@ impl SessionConfig {
             trusted_lockers: Vec::new(),
             test_quarantine_hold: None,
             input_source_enabled: false,
+            test_presenter_fail: None,
         }
     }
 }
@@ -882,6 +966,7 @@ struct WorkerRuntime {
     outstanding_since: Option<Instant>,
     last_progress: Instant,
     shadow: WorkerSceneShadow,
+    test_presenter_fail: Option<TestPresenterFail>,
 }
 
 impl WorkerRuntime {
@@ -900,6 +985,7 @@ impl WorkerRuntime {
             outstanding_since: None,
             last_progress: now,
             shadow: WorkerSceneShadow::default(),
+            test_presenter_fail: None,
         }
     }
 }
@@ -1002,6 +1088,10 @@ pub struct SessionState {
     next_surface_id: u64,
     started: Instant,
     worker: WorkerRuntime,
+    /// Bounded presenter preference/fallback state (authority-owned).
+    presenter: PresenterFallback,
+    /// Software worker spawns performed after a presenter fallback.
+    fallback_spawns: u64,
     ctl_listener: UnixListener,
     control_pending: Vec<ControlConnection>,
     /// Other pending control connections while `service_control` holds the
@@ -1769,6 +1859,7 @@ impl SessionState {
             self.detect_at = None;
             self.worker.outstanding_since = None;
             self.worker.last_progress = now;
+            self.presenter.on_worker_running();
             self.record_journal(JournalEvent::RestorationCompleted {
                 seq: self.core.presented_seq,
                 detect_us: self.last_detect_us,
@@ -2743,6 +2834,31 @@ impl SessionState {
             self.note_quarantine_spawn_refused(epoch);
             return Ok(());
         }
+        let current_presenter = self.presenter.current();
+        let mut forced_exit_start = false;
+        if let Some(fail) = self.worker.test_presenter_fail {
+            if fail.mode == current_presenter && fail.remaining > 0 {
+                let remaining = fail.remaining.saturating_sub(1);
+                self.worker.test_presenter_fail = if remaining == 0 {
+                    None
+                } else {
+                    Some(TestPresenterFail { remaining, ..fail })
+                };
+                match fail.kind {
+                    TestPresenterFailKind::Spawn => {
+                        let msg = format!(
+                            "injected presenter spawn failure: presenter={} remaining={remaining}",
+                            current_presenter.label()
+                        );
+                        self.set_last_error(msg.clone());
+                        return Err(msg);
+                    }
+                    TestPresenterFailKind::ExitStart => {
+                        forced_exit_start = true;
+                    }
+                }
+            }
+        }
         let (parent_fd, child_fd) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -2779,19 +2895,26 @@ impl SessionState {
         let child_arena_raw = child_arena.as_ref().map(|fd| fd.as_raw_fd());
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
 
-        let fault = self
-            .worker
-            .pending_fault
-            .take()
-            .or_else(|| self.config.worker_fault.clone());
+        let fault = if forced_exit_start {
+            Some(crate::backend::worker::FAULT_EXIT_START.to_string())
+        } else {
+            self.worker
+                .pending_fault
+                .take()
+                .or_else(|| self.config.worker_fault.clone())
+        };
         let injected_fault = fault.as_deref().map(fault_kind);
         self.worker.fault_counter = self.worker.fault_counter.saturating_add(1);
-        let marker = fault.as_ref().map(|_| {
-            self.runtime_dir.join(format!(
-                "fault-{}-{}.marker",
-                epoch.0, self.worker.fault_counter
-            ))
-        });
+        let marker = if forced_exit_start {
+            None
+        } else {
+            fault.as_ref().map(|_| {
+                self.runtime_dir.join(format!(
+                    "fault-{}-{}.marker",
+                    epoch.0, self.worker.fault_counter
+                ))
+            })
+        };
 
         let mut cmd = Command::new(exe);
         cmd.arg("worker")
@@ -2808,11 +2931,7 @@ impl SessionState {
                 SnapshotTransport::Arena => "arena",
             })
             .arg("--presenter")
-            .arg(match self.config.presenter_mode {
-                PresenterMode::Software => "software",
-                PresenterMode::Accelerated => "accelerated",
-                PresenterMode::Guest => "guest",
-            })
+            .arg(current_presenter.label())
             .arg("--background")
             .arg(xrgb_bytes_to_hex(self.config.background));
         if let Some(raw) = child_arena_raw {
@@ -2842,6 +2961,9 @@ impl SessionState {
         self.worker.outstanding_since = None;
         self.worker.last_progress = now;
         self.workers_spawned = self.workers_spawned.saturating_add(1);
+        if self.presenter.fallback_used() && self.presenter.current() == PresenterMode::Software {
+            self.fallback_spawns = self.fallback_spawns.saturating_add(1);
+        }
         if let Some(kind) = injected_fault {
             self.record_journal_at(epoch.0, JournalEvent::WorkerFaultInjected { fault: kind });
         }
@@ -3027,6 +3149,33 @@ impl SessionState {
         self.recovering_from_failure = true;
         self.worker.pending_spawn = None;
         self.retire_or_kill_current(reason);
+        if let Some(next_epoch) = self.core.epoch.0.checked_add(1) {
+            if let PresenterOutcome::Fallback {
+                from,
+                to,
+                reason: fallback_reason,
+                failures,
+                epoch: fallback_epoch,
+            } = self.presenter.on_worker_failed(reason, next_epoch)
+            {
+                self.record_journal_at(
+                    fallback_epoch,
+                    JournalEvent::PresenterFallback {
+                        from,
+                        to,
+                        reason: fallback_reason,
+                        failures,
+                    },
+                );
+                self.set_last_error(format!(
+                    "presenter fallback {} -> {}: {} after {} failure(s)",
+                    from.label(),
+                    to.label(),
+                    fallback_reason.label(),
+                    failures
+                ));
+            }
+        }
         self.dispatch_event(Event::WorkerFailed { epoch, reason }, depth);
         self.prune_reader_epochs();
     }
@@ -6786,11 +6935,45 @@ impl SessionState {
         ));
         out.push_str(&format!(
             "worker_presenter={}\n",
-            match self.config.presenter_mode {
-                PresenterMode::Software => "software",
-                PresenterMode::Accelerated => "accelerated",
-                PresenterMode::Guest => "guest",
-            }
+            self.presenter.current().label()
+        ));
+        out.push_str(&format!(
+            "presenter_preferred={}\n",
+            self.presenter.preferred().label()
+        ));
+        out.push_str(&format!(
+            "presenter_transitions={}\n",
+            self.presenter.transitions()
+        ));
+        out.push_str(&format!(
+            "presenter_failures={}\n",
+            self.presenter.preferred_failures()
+        ));
+        out.push_str(&format!(
+            "fallback_threshold={FALLBACK_MAX_CONSECUTIVE_FAILURES}\n"
+        ));
+        out.push_str(&format!(
+            "fallback_used={}\n",
+            u8::from(self.presenter.fallback_used())
+        ));
+        out.push_str(&format!(
+            "fallback_reason={}\n",
+            self.presenter
+                .fallback_reason()
+                .map(FallbackReason::label)
+                .unwrap_or("-")
+        ));
+        out.push_str(&format!(
+            "fallback_epoch={}\n",
+            self.presenter.fallback_epoch().unwrap_or(0)
+        ));
+        out.push_str(&format!("fallback_spawns={}\n", self.fallback_spawns));
+        out.push_str(&format!(
+            "test_presenter_fail={}\n",
+            self.worker
+                .test_presenter_fail
+                .map(|fail| fail.label())
+                .unwrap_or_else(|| "-".to_string())
         ));
         out.push_str(&format!("epoch={}\n", self.core.epoch.0));
         out.push_str(&format!(
@@ -7429,6 +7612,23 @@ impl SessionState {
                     }
                 }
             }
+            Some("test-presenter-fail") => {
+                let spec = parts.next().unwrap_or("");
+                if parts.next().is_some() {
+                    return "err usage: test-presenter-fail MODE[:KIND][:COUNT]|none\n".to_string();
+                }
+                if spec.is_empty() || spec == "none" || spec == "off" {
+                    self.worker.test_presenter_fail = None;
+                    return "ok test-presenter-fail cleared\n".to_string();
+                }
+                match TestPresenterFail::parse(spec) {
+                    Ok(fail) => {
+                        self.worker.test_presenter_fail = Some(fail);
+                        format!("ok test-presenter-fail {spec}\n")
+                    }
+                    Err(e) => format!("err {e}\n"),
+                }
+            }
             Some("quit") => {
                 self.quitting = true;
                 "ok bye\n".to_string()
@@ -7874,7 +8074,13 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         clients: Arc::new(ClientRegistry::new()),
         next_surface_id: 1,
         started: now,
-        worker: WorkerRuntime::new(now),
+        worker: {
+            let mut worker = WorkerRuntime::new(now);
+            worker.test_presenter_fail = config.test_presenter_fail;
+            worker
+        },
+        presenter: PresenterFallback::new(config.presenter_mode),
+        fallback_spawns: 0,
         ctl_listener,
         control_pending: Vec::new(),
         control_in_service: 0,
@@ -8318,6 +8524,8 @@ mod tests {
             next_surface_id: 1,
             started: now,
             worker: WorkerRuntime::new(now),
+            presenter: PresenterFallback::new(config.presenter_mode),
+            fallback_spawns: 0,
             ctl_listener,
             control_pending: Vec::new(),
             control_in_service: 0,

@@ -9,6 +9,7 @@ pub mod input;
 pub mod journal;
 pub mod layer;
 pub mod lock;
+pub mod presenter;
 pub mod theme;
 pub mod wm;
 

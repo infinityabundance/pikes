@@ -7,6 +7,7 @@ use pikes::core::theme::{parse_hex_rgb, rgb_to_xrgb_bytes};
 use pikes::ctl;
 use pikes::session::{
     run_session, OutputFault, OutputFaultStage, PresenterMode, SessionConfig, SnapshotTransport,
+    TestPresenterFail,
 };
 
 #[cfg(feature = "lock-fixture")]
@@ -14,7 +15,7 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|guest] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--trusted-locker PATH]... [--test-quarantine-hold PATH] [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|fence|stale] (internal guest worker)\n  pikes drm-smithay-seam (requires the drm-smithay-seam feature; guest Smithay DRM seam probe)\n  pikes drm-smithay-seam-worker --sock-fd FD --epoch N --frame N (internal guest seam worker)\n  pikes drm-session-court [--seed N --count N --max-seconds N --fault-matrix] [--keeper-pending] (requires the drm-session-court feature)\n  pikes drm-session-client --socket PATH (internal guest client fixture)\n  pikes drm-session-oracle --socket PATH --width W --height H (internal guest writeback oracle)\n  pikes drm-session-keeper --socket PATH --ready PATH --release PATH --status PATH --width W --height H --slots N (internal guest source-fb keeper)\n  pikes drm-wb-crash [--case-id ID --point P --action A --source-owner O --wb-owner O --wb-target T --holder-fd 0|1 --max-seconds N] (requires the drm-session-court feature)\n  pikes drm-wb-actor --point P --action A ... (internal guest writeback-crash actor)\n  pikes drm-wb-keeper --ready PATH --release PATH ... (internal guest writeback-crash resource keeper)\n  pikes drm-wb-probe (internal guest writeback-crash replacement probe)\n  pikes lock-client --socket PATH --color #RRGGBB [--width W --height H] [--status PATH] [--input-proof PATH] [--unlock-file PATH] (requires the lock-fixture feature)
+        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--worker-fault NAME] [--fault-output-rotate STAGE[:COUNT|always]] [--trusted-locker PATH]... [--test-quarantine-hold PATH] [--test-presenter-fail MODE[:KIND][:COUNT]] [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest] [--fault NAME --fault-marker PATH]\n  pikes egl-caps (requires the accelerated-gl feature)\n  pikes drm-probe (requires the drm-court feature; reads /mnt/runtime/court-config in the guest)\n  pikes drm-court-run [--seed N --count N --max-seconds N] (requires the drm-court feature)\n  pikes drm-court-worker --sock-fd FD --epoch N [--task present|atomic|syncobj|fence|stale] (internal guest worker)\n  pikes drm-smithay-seam (requires the drm-smithay-seam feature; guest Smithay DRM seam probe)\n  pikes drm-smithay-seam-worker --sock-fd FD --epoch N --frame N (internal guest seam worker)\n  pikes drm-session-court [--seed N --count N --max-seconds N --fault-matrix] [--keeper-pending] (requires the drm-session-court feature)\n  pikes drm-session-client --socket PATH (internal guest client fixture)\n  pikes drm-session-oracle --socket PATH --width W --height H (internal guest writeback oracle)\n  pikes drm-session-keeper --socket PATH --ready PATH --release PATH --status PATH --width W --height H --slots N (internal guest source-fb keeper)\n  pikes drm-wb-crash [--case-id ID --point P --action A --source-owner O --wb-owner O --wb-target T --holder-fd 0|1 --max-seconds N] (requires the drm-session-court feature)\n  pikes drm-wb-actor --point P --action A ... (internal guest writeback-crash actor)\n  pikes drm-wb-keeper --ready PATH --release PATH ... (internal guest writeback-crash resource keeper)\n  pikes drm-wb-probe (internal guest writeback-crash replacement probe)\n  pikes lock-client --socket PATH --color #RRGGBB [--width W --height H] [--status PATH] [--input-proof PATH] [--unlock-file PATH] (requires the lock-fixture feature)
         pikes seat-court [--seed N --count N --max-seconds N] (requires the seat-court feature; guest only)
         pikes seat-broker --input-socket PATH [--name NAME] [--width W --height H] [--ready PATH] [--stats PATH] (internal guest seat broker)
         pikes seat-client --socket PATH [--proof PATH] (internal guest client fixture)\n  pikes ctl --runtime-dir DIR <status|arm-fault NAME|arm-output-fault STAGE[:COUNT|always]|release-fault|quit>"
@@ -223,6 +224,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut theme_path: Option<PathBuf> = None;
     let mut trusted_lockers: Vec<PathBuf> = Vec::new();
     let mut test_quarantine_hold: Option<PathBuf> = None;
+    let mut test_presenter_fail: Option<TestPresenterFail> = None;
     let mut input_source_enabled = false;
     let mut i = 0;
     while i < args.len() {
@@ -261,6 +263,13 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                 presenter_mode = match take_value(args, &mut i, "--presenter")?.as_str() {
                     "software" => PresenterMode::Software,
                     "accelerated" => PresenterMode::Accelerated,
+                    "auto" => {
+                        if cfg!(feature = "accelerated-gl") {
+                            PresenterMode::Accelerated
+                        } else {
+                            PresenterMode::Software
+                        }
+                    }
                     "guest" => PresenterMode::Guest,
                     other => return Err(format!("unknown --presenter: {other}")),
                 }
@@ -285,6 +294,13 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                     &mut i,
                     "--test-quarantine-hold",
                 )?))
+            }
+            "--test-presenter-fail" => {
+                test_presenter_fail = Some(TestPresenterFail::parse(&take_value(
+                    args,
+                    &mut i,
+                    "--test-presenter-fail",
+                )?)?)
             }
             "--input-source" => input_source_enabled = true,
             other => return Err(format!("unknown session argument: {other}")),
@@ -323,6 +339,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     config.theme_path = theme_path;
     config.trusted_lockers = trusted_lockers;
     config.test_quarantine_hold = test_quarantine_hold;
+    config.test_presenter_fail = test_presenter_fail;
     config.input_source_enabled = input_source_enabled;
     run_session(config)
 }
