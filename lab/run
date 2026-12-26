@@ -2085,6 +2085,46 @@ cmd_compat_gate() {
     return 1
 }
 
+cmd_compat_behavior() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    [ $# -eq 0 ] || die "compat-behavior takes no options"
+    require_image; compute_budget; refuse_budget; check_disk
+    _out="$(artifact_dir compat-behavior)"
+    mkdir -p "$_out"
+    _status=0
+    run_bounded "compat-behavior" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_COMPAT_GATE_TIMEOUT" "$_out" "ro" -- \
+        sh /pikes/lab/compat_behavior_court.sh || _status=$?
+    _receipt="$_out/receipt.txt"
+    if [ -f "$_out/console.log" ]; then
+        grep -a '^PIKES-COMPAT:' "$_out/console.log" 2>/dev/null | tr -d '\r' > "$_receipt" || true
+    fi
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_out/metrics.txt" 2>/dev/null || true)"
+    log "compat-behavior: container_exit=$_status timed_out=${_timed:-no}"
+    if [ -f "$_out/behavior.txt" ]; then
+        log "compat-behavior: court contracts:"
+        sed -n '1,80p' "$_out/behavior.txt" || true
+    fi
+    if [ -f "$_receipt" ]; then
+        log "compat-behavior: receipt lines ($(wc -l < "$_receipt")):"
+        head -n 40 "$_receipt" || true
+    fi
+    log "compat-behavior: artifacts: $_out"
+    if [ "$_timed" = "yes" ]; then
+        log "compat-behavior: FAIL: container timed out after ${PIKES_COMPAT_GATE_TIMEOUT}s"
+        return 1
+    fi
+    if [ "$_status" = "0" ]; then
+        log "compat-behavior: PASS (all required behavioral courts proven)"
+        return 0
+    fi
+    if [ "$_status" = "3" ]; then
+        log "compat-behavior: OPEN (required behavioral courts not yet proven; presence/global evidence is not a pass)"
+        return 3
+    fi
+    log "compat-behavior: FAIL (exit=$_status)"
+    return 1
+}
+
 cmd_oom_court() {
     need_cmd docker
     require_image; compute_budget; refuse_budget; check_disk
@@ -2214,6 +2254,7 @@ case "$cmd" in
     compat-image) cmd_compat_image "$@" ;;
     compat-court) cmd_compat_court "$@" ;;
     compat-gate) cmd_compat_gate "$@" ;;
+    compat-behavior) cmd_compat_behavior "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
     clean)   cmd_clean "$@" ;;
     shell)   cmd_shell "$@" ;;
@@ -2321,12 +2362,18 @@ commands:
               reference executed)
   compat-gate [--self-test | --reference PATH --pikes PATH]
               fail-closed release compatibility gate: validates observations
-              and compat-compare/2 report, classifies rows from
-              lab/compat-requirements/requirements-v1.tsv and fails when any
+              and compat-compare/3 report, classifies rows with semantic/
+              behavioral predicates from compat-requirements/2
+              (lab/compat-requirements/requirements-v2.tsv) and fails when any
               gating required row is DIFF/UNKNOWN/missing, any observed row is
               UNCLASSIFIED, or observations/reports are empty/incomplete;
               --self-test runs fixture-only harness contract cases (not
               Hyprland evidence)
+  compat-behavior  executable behavioral court contracts for required
+              behavioral capability rows (clipboard, subsurfaces, global
+              shortcuts, focus grab, night light, stock shell layer,
+              config/IPC semantic behavior); reports honest OPEN until real
+              end-to-end probes execute (presence is never a pass)
   omarchy     alias for omarchy-court (pinned Omarchy shell slice court)
   shell -- .. run a command inside the bounded container (source read-only)
   clean [--image] [--target] [--cargo]   remove only pikes-lab resources

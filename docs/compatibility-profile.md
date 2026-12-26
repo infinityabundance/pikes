@@ -39,7 +39,15 @@
   `PIKES_IMAGE_TAG`/`lab/image.lock` unchanged).
 - **Scope:** Part A statuses are bounded-lab evidence only; software/headless
   presentation and synthetic input are not hardware/physical claims. The
-  observed Omarchy surface audit remains `docs/compatibility.md`.
+  observed Omarchy surface audit remains `docs/compatibility.md`; the pinned
+  sparse-fixture source audit (observed facts vs hypotheses, Hyprland-specific
+  protocol reclassification, Lua/IPC/plugin dependencies) is
+  `docs/compatibility-audit.md` (**source inspection only; live unmodified
+  Omarchy shell execution is NOT RUN**). Compatibility acceptance uses
+  semantic/behavioral predicates (`compat-requirements/2`): protocol versions
+  are floors (`version_ge:<min>`), behavioral capabilities require explicit
+  end-to-end `verified:<outcome>[:<mechanism>]` evidence, and presence of a
+  global/object graph is never behavioral compatibility.
 
 # Part A — Laboratory profile (`pikes-omarchy-lab-profile/1`, implemented today)
 
@@ -59,8 +67,8 @@ and updated evidence.
 | `zwlr_layer_shell_v1` v4 | **SUPPORTED subset** | Panel/background/bottom/top/overlay, `set_layer`, `destroy`, `on_demand`, top/left/right/left-right/top-sides anchors; no v5 exclusive-edge, no popups/popup grabs, no IME/input-method, no output selection/removal/`closed`. |
 | `zxdg_output_manager_v1` v3 | **SUPPORTED subset** | Output name/metadata for real `waybar` detection; single fixed output. |
 | `ext_session_lock_manager_v1` v1, `ext_session_lock_v1` v1, `ext_session_lock_surface_v1` v1 | **SUPPORTED fail-closed subset** | Authority-owned `Unlocked`/`Engaging`/`Locked`/`Lost`, opaque secure blank, per-output committed evidence plus separate verified-secure presentation evidence (D62), input isolation, fail-closed client-loss, trusted-locker executable/channel policy, delegated-auth one-shot takeover. No PAM/credentials in authority; no multi-output. |
-| `wl_data_device_manager` v3 object graph | **PARTIAL — object graph only** | `wl_data_source`/`wl_data_device` exist so real `foot` initializes; **no selection/primary offers, data transfer, DnD or clipboard contents**. |
-| `wl_subcompositor` v1 | **PRESENCE ONLY** | Global exists from Smithay state; synchronized subsurface composition is not implemented. |
+| `wl_data_device_manager` v3 object graph | **PARTIAL — object graph only, NOT behavioral compatibility** | `wl_data_source`/`wl_data_device` exist so real `foot` initializes; **no selection/primary offers, data transfer, DnD or clipboard contents**. Required behavioral row `behavior.clipboard.transfer` is **UNKNOWN/OPEN**; the protocol global/version row alone is not acceptance. |
+| `wl_subcompositor` v1 | **PRESENCE ONLY, NOT behavioral compatibility** | Global exists from Smithay state; synchronized subsurface composition is not implemented. Required behavioral row `behavior.subsurface.composition` is **UNKNOWN/OPEN**. |
 
 **Needed for real applications / fixture shell — NOT IMPLEMENTED today:**
 `xdg_popup`/popup grabs, subsurfaces, client-side decorations
@@ -171,7 +179,7 @@ command/query, or open an emulation socket. Verified behavior:
 | Read-only diagnostic control plane + schema + journal export fixture | `src/core/diagnose.rs` (canonical schema), `ctl diagnose`/`pikes diagnose`, `pikes diagnose --schema`, `lab/journal_export.sh`, `tests/diagnose.rs` | D58/D59 + D62, `docs/contracts.md` §32/§33, `docs/evidence.md` records; open gates in Part B |
 | Canonical six-operation control protocol + reversible layout transaction slice (session/layout-generation-bound, explicit window targets, confirmation levels) | `src/core/control.rs` (typed schema/JSON), `src/core/control_presentation.rs` (presentation-only descriptions/capabilities), `src/session/control_plane.rs`, `src/session/window_identity.rs`, `src/control_cli.rs`, `pikes capabilities|inspect|events|validate|apply|rollback`, `tests/control_plane.rs`, `tests/control_plane_court.rs` | D63/D66/D69, `docs/contracts.md` §34, `docs/control-plane.md`, `./lab/run control-plane-court` 3/3, `docs/evidence.md` records; only one reversible layout action (`layout.move_window`) slice implemented; local same-UID trust only, no delegated agent permissions, `scanout_kernel_confirmed` unavailable on software headless |
 | Permanent architecture regression budgets (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying, dependencies, binary size, control-plane interference) | `lab/budgets.env`, `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs` (`control_plane_interference_bound`), `./lab/run budget`/`footprint`, `docs/architecture-budget.md` | D67/D71, `budget-1798316487` PASS, `footprint-1798316519` PASS, `bench-1798316522` 15/15; gates are lab regression bounds, not hardware/real-time guarantees |
-| Differential compatibility court foundation | `lab/compat_court.sh`, `lab/compat-fixtures/*`, `lab/hyprland_image.sh`, `lab/hyprland.lock`, `./lab/run compat-image`/`compat-court` | D68, `docs/contracts.md` §35, `compat-court-1798311480` (guest real Hyprland RAN + Pikes observation; 82 rows: 9 MATCH / 71 DIFF / 1 UNKNOWN / 1 ARCHITECTURAL_DIFFERENCE), fixture self-test PASS (harness contract only); real Omarchy shell/workflows still open |
+| Differential compatibility court foundation + semantic/behavioral gate | `lab/compat_court.sh`, `lab/compat_behavior_court.sh`, `lab/compat-fixtures/*`, `lab/compat-requirements/requirements-v2.tsv`, `lab/hyprland_image.sh`, `lab/hyprland.lock`, `./lab/run compat-image`/`compat-court`/`compat-gate`/`compat-behavior` | D68/D72/D77/D78, `docs/contracts.md` §35/§35.1/§35.2, `docs/compatibility-audit.md`; fresh real observation pair `compat-court-1798321586` (guest real Hyprland RAN + Pikes observation; 88 rows = 13 MATCH / 67 DIFF / 7 UNKNOWN / 1 ARCHITECTURAL_DIFFERENCE); gate `compat-gate-1798321612` **FAIL** (53 required, 13 MATCH, 40 failed; behavioral 9 required, 0 proven); comparator/gate self-tests PASS (harness contract only); `compat-behavior` OPEN 9/9; real Omarchy shell/workflows still OPEN |
 
 # Part B — Target compatibility profile (`pikes-omarchy-target-profile/1`, release requirement)
 
@@ -273,7 +281,7 @@ integration and visual effects are realized outside the persistent authority.
 | Xwayland | Stock X11 applications integrated | **OPEN** — not implemented | Gate OPEN |
 | Visual effects (animations/rounding/blur/opacity/shadows) | Renderer/presenter-owned effects accepted where required by compatibility and within performance budgets; not core state | **OPEN** — not implemented; **not excluded from Pikes**; ownership is renderer/presenter/adapter only | No visual court/budget claim; gate OPEN |
 | Real Hyprland execution/fallback | Supervisor starts/stops real Hyprland fallback safely with fresh-auth startup proof, deterministic pre-admission proof, reauth after admission, fail-closed retirement proof, preserved env | **PARTIAL / gate OPEN** — real unmodified pinned Hyprland 0.57.2 reference executes in a bounded QEMU TCG guest (virtio-gpu + llvmpipe; foot mapped; grim 320×240 PNG); unprivileged-container attempt is BLOCKED (`CBackend::create() failed!`, exit 134); real supervisor/fallback integration remains NOT RUN/contract-only | `docs/contracts.md` §35/D68, `compat-court-1798311480`; `./lab/run session-fallback-court` 11/11 contract; D60/D64/D65/D74/D75/§30; gate OPEN |
-| Differential compatibility court + release gate | Version-pinned typed observations/comparator for identical workflow fixtures against real Hyprland and Pikes, classified explicitly from the versioned manifest into required_omarchy/required_app_interop/optional/intentional_exclusion/pikes_advantage; fail-closed release gate rejects required-row DIFF/UNKNOWN/missing and empty/incomplete/unclassified observations | **GATE FAIL (honest)** — harness self-test + gate self-test PASS (fixture-only, not Hyprland evidence); real reference + Pikes observation measured (`compat-court-1798317020`): 82 rows = 9 MATCH, 71 DIFF, 1 UNKNOWN, 1 ARCHITECTURAL_DIFFERENCE; classification manifest 82 rows (14 required_omarchy, 30 required_app_interop, 28 optional, 9 intentional_exclusion, 1 pikes_advantage); release gate `compat-gate-1798317039` **FAIL**: 44 required_for_gate rows, 9 MATCH, 35 failed (12 required_omarchy + 23 required_app_interop; 26 missing values, 8 DIFF, 1 UNKNOWN), 0 unclassified; Omarchy shell/config/keybinding/layer fixtures still OPEN | `docs/contracts.md` §35.1/D72, `docs/evidence.md`, `lab/compat-requirements/requirements-v1.tsv`; full workflow matrix gate **OPEN / FAIL** |
+| Differential compatibility court + release gate | Version-pinned typed observations/comparator for identical workflow fixtures against real Hyprland and Pikes, classified explicitly from the versioned manifest into required_omarchy/required_app_interop/optional/intentional_exclusion/pikes_advantage; semantic predicates (`exact`, `version_ge:<min>`, `behavioral`) and fail-closed release gate rejects required-row DIFF/UNKNOWN/missing/non-proven behavior and empty/incomplete/unclassified observations | **GATE FAIL (honest)** — harness self-tests PASS (fixture-only, not Hyprland evidence); fresh real reference + Pikes observation (`compat-court-1798321586`, guest RAN, real Hyprland 0.57.2): 88 rows = 13 MATCH, 67 DIFF, 7 UNKNOWN, 1 ARCHITECTURAL_DIFFERENCE; classification manifest `compat-requirements/2` 88 rows (21 required_omarchy, 32 required_app_interop, 28 optional, 6 intentional_exclusion, 1 pikes_advantage); release gate `compat-gate-1798321612` **FAIL**: 53 required_for_gate rows (39 version_ge, 9 behavioral, 5 exact), 13 MATCH, 40 failed (29 missing values, 3 behavioral not proven, 7 UNKNOWN, 1 DIFF); 0 unclassified; behavioral required rows 0/9 proven; 3 Hyprland-specific protocols provisionally reclassified required_omarchy per pinned source audit; `compat-behavior` OPEN 9/9; Omarchy shell/config/keybinding/layer behavioral courts still OPEN | `docs/contracts.md` §35.1/§35.2, D72/D77/D78, `docs/compatibility-audit.md`, `docs/evidence.md`, `lab/compat-requirements/requirements-v2.tsv`, `lab/compat_behavior_court.sh`; full workflow matrix gate **OPEN / FAIL** |
 | Omarchy lock plugin / PAM lock UI | Real Omarchy lock UI works over fail-closed lock protocol and trusted auth | **OPEN** — only Pikes `ext-session-lock-v1` subset + test locker; no PAM UI/plugin | `tests/session_lock.rs`, `./lab/run lock-court` 4/4 (subset); gate OPEN |
 | Production PAM/login/seat/logind/VT/physical input | Real session/auth/seat lifecycle and physical devices | **OPEN** — not implemented; guest seat/uinput fixture is synthetic | D50/§26; gates OPEN |
 | GPU/DRM/KMS/physical scanout | Hardware presentation and physical output evidence | **OPEN** — headless software + pinned llvmpipe software-GL fallback only; guest VKMS is synthetic guest evidence | `docs/evidence.md`; gates OPEN |
@@ -284,21 +292,27 @@ integration and visual effects are realized outside the persistent authority.
 
 The target acceptance criterion ("actual Omarchy shell and supported workflows"
 plus stock acceptance tests) is **OPEN / NOT MET**. The classified release
-compatibility gate is currently **FAIL** (`compat-gate-1798317039`, fresh real
-observation pair `compat-court-1798317020`): 44 gating required rows
-(`required_omarchy` 14 + `required_app_interop` 30), only 9 MATCH, 35 failed
-(12 `required_omarchy`, 23 `required_app_interop`: 26 missing on the Pikes
-observation/side, 8 value/version DIFF, 1 UNKNOWN `layer.waybar.mapped`),
-0 unclassified; `optional` 28 DIFF, `intentional_exclusion` 9 DIFF and
+compatibility gate is currently **FAIL** (`compat-gate-1798321612`, fresh real
+observation pair `compat-court-1798321586`): 53 gating required rows
+(`required_omarchy` 21 + `required_app_interop` 32), only 13 MATCH, 40 failed
+(29 missing values, 3 behavioral not proven, 7 UNKNOWN, 1 DIFF; 18
+`required_omarchy` failures and 22 `required_app_interop` failures),
+0 unclassified; `optional` 28 DIFF, `intentional_exclusion` 6 DIFF and
 `pikes_advantage` 1 ARCHITECTURAL_DIFFERENCE are reported but non-gating.
-Open required rows include core protocol versions/coverage
-(`wl_compositor` 5 vs 6, `xdg_wm_base` 1 vs 7, `wl_seat` 5 vs 9,
-`zwlr_layer_shell_v1` 4 vs 5; missing text-input/capture/screencopy/dl
-protocols, xwayland_shell, decoration, dmabuf, viewporter/fractional scale,
-primary selection, idle/foreign-toplevel/output/layer/capture protocols), the
-Omarchy layer/panel row (`layer.waybar.mapped` UNKNOWN), workspace
-model/count, Hyprland config acceptance (`config.accepted`), and
-Hyprland IPC/`hyprctl` surfaces (`ipc.surface`, `ipc.hyprctl`). Open gates are
+Semantic `version_ge` rows matched where Pikes meets the provisional floor
+(e.g. `wl_compositor` 5>=4 vs reference 6, `xdg_wm_base` 1>=1 vs 7,
+`wl_seat` 5>=5 vs 9, `zwlr_layer_shell_v1` 4>=4 vs 5); those version matches
+are **not** behavioral claims (clipboard/subsurface/layer behavioral rows
+remain UNKNOWN/not proven). Required behavioral rows (9: clipboard transfer,
+subsurface composition, global shortcuts workflow, focus grab interaction,
+night light color adjust, stock-shell layer behavior, config acceptance, IPC
+surface/hyprctl semantic) are 0 proven; `config.accepted`/`ipc.*` are DIFF
+`required_behavior_not_proven`. Missing required rows are still 29 protocol
+globals (text-input/capture/screencopy/idle/foreign-toplevel/output/layer/
+capture/decoration/dmabuf/viewporter/fractional-scale/primary-selection/
+xwayland_shell and the three reclassified Hyprland-specific protocols), plus
+`workspace.count` DIFF, `layer.waybar.mapped` UNKNOWN, and the open behavioral
+courts (`./lab/run compat-behavior` OPEN 9/9). Open gates are
 the open rows above plus: Wayland app surface completeness; Xwayland; production
 PAM/login/seat/logind/VT; real Hyprland fallback integration (reference-only guest execution exists); GPU/physical validation;
 Hyprland config/Lua-subset/IPC translation; Quickshell/fixture shell/plugins;
@@ -328,12 +342,16 @@ inference or provider integration; no Propose/proposal-engine or general
 Propose/Validate/Apply config transaction framework (only the P1 closed
 six-operation local control protocol and its single reversible layout action
 slice are implemented); the differential compatibility court is a foundation
-(comparator/fixtures + classification manifest + one guest-real reference
-observation) and its fail-closed release gate is currently **FAIL** (44
-required_for_gate rows: 9 MATCH, 35 failed; 0 unclassified); the classification
-manifest is an initial taxonomy tied to the pinned target profile and must
-evolve with observed Omarchy dependencies, and harness/gate self-tests are
-fixture contracts only (not Hyprland/Omarchy evidence); no claim of inventing compositor crash recovery
+(comparator/fixtures + semantic/behavioral classification manifest
+`compat-requirements/2` + one guest-real reference observation) and its
+fail-closed release gate is currently **FAIL** (53 required_for_gate rows:
+13 MATCH, 40 failed, behavioral 0/9 proven; 0 unclassified); the pinned
+Omarchy audit is source inspection of a sparse fixture, not live shell
+functionality; behavioral court contracts are OPEN (9/9) and presence of
+protocols/object graphs is not behavioral compatibility; the manifest is a
+provisional taxonomy/minima tied to the pinned target profile and must evolve
+with live shell/client evidence, and harness/gate self-tests are fixture
+contracts only (not Hyprland/Omarchy evidence); no claim of inventing compositor crash recovery
 (Arcan 2017 prior art); no automotive/safety-critical certification.**
 Drop-in compatibility is a target until achieved.
 
@@ -347,8 +365,13 @@ Drop-in compatibility is a target until achieved.
   renderer/presenter with explicit ownership, bounds and performance budget.
 - Fail-closed/explicit bounded errors for unsupported operations are part of
   both profiles; compatibility must never be faked. Required rows may not be
-downgraded to optional/intentional_exclusion merely to pass the release gate;
-  manifest/category changes require a decision, evidence and the gate re-run.
+  downgraded to optional/intentional_exclusion merely to pass the release gate;
+  manifest/category/predicate changes require a decision, evidence and the gate
+  re-run. Adding a required behavioral row requires an executable behavioral
+  court contract and real end-to-end evidence; presence-only/global/object-graph
+  observations never satisfy a behavioral row. Version floors are provisional
+  client-interoperability minima, not reproduction of Hyprland's advertised
+  versions or proof of behavior.
 - Part A describes the bounded lab only; Part B is a release requirement and
   is not a production-readiness, Hyprland-emulation or security-certification
   claim until its gates have fresh evidence.

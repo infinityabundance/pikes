@@ -6420,3 +6420,102 @@ storage are now implemented).
   `perf-court` (covered by budget) and full 100k are NOT RUN as justified
   above; the synthetic guest DRM court remains TCG-only and is not a
   control-plane confirmation source.
+
+## Record: working tree on `a35a2b6` (D77/D78 behavioral/semantic acceptance predicates, pinned Omarchy source audit and stricter release gate)
+
+- **Scope of change (lab/docs/tests only, no production Rust authority
+  growth, no new AI ops):** `lab/compat-requirements/requirements-v2.tsv`
+  (`compat-requirements/2`, 88 rows, closed predicates `exact` /
+  `version_ge:<min>` / `behavioral`), `lab/compat_court.sh` (manifest v2,
+  report `compat-compare/3`, predicate evaluation, gate reason fields,
+  expanded self-tests), `lab/compat-fixtures/*` (harness contract fixtures),
+  `lab/compat_behavior_court.sh` + `./lab/run compat-behavior` (executable
+  behavioral court contracts), `docs/compatibility-audit.md` (new read-only
+  pinned Omarchy source audit), `docs/compatibility-profile.md`,
+  `docs/contracts.md` §35/§35.1/§35.2, `docs/decisions.md` D77/D78, `README.md`,
+  this record. No Omarchy fixture changes; no Python; no installs; no host
+  test/build commands.
+- **Pinned Omarchy source audit (read-only inside bounded primary image via
+  `./lab/run shell`; sparse fixture v4.6.3 `470ba00c...`):** observed facts vs
+  hypotheses recorded in `docs/compatibility-audit.md`. Source evidence:
+  - Global shortcuts: `shell/shell.qml:1877,1884,1886` watches
+    `default/omarchy/shortcuts` and registers `GlobalShortcut`; Quickshell
+    `Hyprland/_GlobalShortcuts` + binary `hyprland_global_shortcuts_manager_v1`
+    -> **required_omarchy** (reclassified, `version_ge:1` + behavioral row).
+  - Focus grab: `shell/Ui/PopupCard.qml:89` and
+    `shell/plugins/dock/DockWindow.qml:395` use `HyprlandFocusGrab`; Quickshell
+    `Hyprland/_FocusGrab` + binary `hyprland_focus_grab_manager_v1` ->
+    **required_omarchy** (reclassified).
+  - Night light: `shell/plugins/services/nightlight/Service.qml:51-54,60` and
+    `bin/omarchy-toggle-nightlight` call `hyprctl hyprsunset`; Quickshell does
+    not bind CTM; `hyprsunset` not installed in pinned image; real Hyprland
+    0.57.2 guest exposes `hyprland_ctm_control_manager_v1` v2 -> **provisional
+    required_omarchy** pending live `hyprsunset`/shell confirmation (hypothesis).
+  - Other observed dependencies: `PanelWindow` layer shell (bar/dock/
+    background/overlay/lock), `WlSessionLock`/`WlSessionLockSurface` +
+    `Quickshell.Services.Pam`, `IdleMonitor`, `Quickshell.Wayland
+    ToplevelManager`, `ScreencopyView`, clipboard plugin `wl-paste`/
+    `wl-copy` (both missing in image), `omarchy-shell-<md5>.sock` IPC framing,
+    `Hyprland` `.socket.sock`/`.socket2.sock`, `hyprctl` queries/dispatch/
+    eval/hyprsunset, 4,524-line Hyprland Lua config subset using dofile/require/
+    io.popen/os.execute/hl.dsp.*/`o.*` helpers. `hyprland_toplevel_mapping_manager_v1`
+    remains provisional exclusion pending live shell check.
+- **Artifacts/tool checks:** manifest v2 structural check inside lab: `rows=88
+  bad=0`; `sh -n` PASS inside lab (`shell-1798321565`) for
+  `compat_court.sh`, `compat_behavior_court.sh`, `lab/run`.
+- **Commands actually run (fresh bounded Docker artifacts under `lab/artifacts/`):**
+
+  | Command | Result | Key evidence |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | image/rustc/Omarchy pins, limits/isolation verified (`doctor-1798321248`) |
+  | `./lab/run compat-court --mode self-test` | **PASS** | fixture-only harness contract; semantic version match, behavioral mechanism-equivalent match, presence-only DIFF, unknown predicate reject (`compat-court-1798321568`) |
+  | `./lab/run compat-gate --self-test` | **PASS** | 23 fixture cases: pass, optional_diff, req_version_match, req_behavior_match, req_config_equiv PASS; req_version_incompatible, req_behavior_presence_only, req_behavior_diff, req_config_diff, req_unknown, missing one/both, unclassified, empty/malformed/schema/duplicate/missing-role/truncated, report_bad_counts/report_truncated, unknown_predicate FAIL with expected reasons (`compat-gate-1798321567`, harness-contract only) |
+  | `./lab/run compat-behavior` | **OPEN (exit 3)** | 9 behavioral court contracts all OPEN, 0 PASS; source audit lines recorded; `wl-paste=no`, `wl-copy=no`, `hyprsunset=no`, `waybar=yes`, `quickshell=yes`; no fake pass (`compat-behavior-1798321583`) |
+  | `./lab/run compat-court --mode all` | **PASS (diagnostic)** | 23 s, peak 959,889,408 B, `oom_kill=0`; self-test PASS, container BLOCKED exit 134, guest real pinned Hyprland 0.57.2 RAN (73 globals, foot mapped, grim 5616 B PNG 320×240), Pikes observation PASS; comparison `compat-compare/3`: 88 rows = 13 MATCH / 67 DIFF / 7 UNKNOWN / 1 ARCHITECTURAL_DIFFERENCE (`compat-court-1798321586`) |
+  | `./lab/run compat-gate --reference lab/artifacts/compat-court-1798321586/reference-observation.txt --pikes lab/artifacts/compat-court-1798321586/pikes-observation.txt` | **FAIL (honest)** | required_total=53 (exact 5 / version_ge 39 / behavioral 9), required_match=13, required_failed=40 (29 missing values, 3 behavioral not proven, 7 UNKNOWN, 1 DIFF), behavioral_proven=0/not_proven=9, missing_required_rows=0, unclassified_rows=0, non-gating optional=28/intentional=6/pikes_advantage=1 (`compat-gate-1798321612`) |
+  | `./lab/run fmt` / `fmt-fix` / `clippy` / `test` | **NOT RUN** | no Rust source, Cargo manifest or Rust test changed (lab/docs/manifest-only diff); no new dependency |
+  | existing app/wm/layer/lock/fallback/omarchy/control-plane/session-fallback courts, faults, bench, full 100k | **NOT RUN** | authority/worker/IPC/recovery code unchanged; no production Rust surface touched |
+
+- **Per-category semantic/behavioral results (`compat-gate-1798321612`):**
+  `required_omarchy` 21 rows (3 match, 13 diff, 5 unknown, gate 21);
+  `required_app_interop` 32 rows (10 match, 20 diff, 2 unknown, gate 32);
+  `optional` 28 diff; `intentional_exclusion` 6 diff; `pikes_advantage` 1
+  architectural difference. Matches include semantic version floors
+  (`wl_compositor` 5>=4 vs ref 6, `xdg_wm_base` 1>=1 vs 7, `wl_seat` 5>=5 vs
+  9, `zwlr_layer_shell_v1` 4>=4 vs 5) plus shared versions and
+  `client.count`/`client.foot.mapped`/`workspace.active`; these are **not**
+  behavioral claims. Behavioral rows are 0/9 proven: 6 are UNKNOWN (`unknown`)
+  and `config.accepted`/`ipc.surface`/`ipc.hyprctl` are DIFF
+  `required_behavior_not_proven`; `layer.waybar.mapped` and `workspace.count`
+  remain UNKNOWN/DIFF; 29 required protocol globals are missing on Pikes,
+  including the three reclassified Hyprland-specific protocols.
+- **Self-test matrix (harness-contract only, not Hyprland/Omarchy evidence):**
+  presence-only evidence for required behavioral row -> FAIL
+  (`required_behavior_not_proven`); behavioral `verified:pass:*` with different
+  mechanisms -> PASS; semantic `version_ge` reference higher/Pikes at floor ->
+  MATCH PASS vs Pikes below floor -> FAIL
+  (`required_version_below_requirement`); config mechanism-different
+  `verified:accepted:hyprland-lua-subset` vs `verified:accepted:pikes-translation`
+  -> PASS vs `verified:rejected` -> FAIL (`required_behavior_diff`); unknown
+  predicate -> FAIL (`manifest_invalid_predicate`); empty/incomplete/malformed/
+  duplicate/schema mismatch -> FAIL; optional/intentional/advantage non-matches
+  -> PASS (non-gating).
+- **What this proves:** the release-compatibility requirement model now
+  distinguishes identity, client-required protocol version floors, and
+  end-to-end behavioral evidence; mechanism-different but behavior-equivalent
+  observations can match; presence/object-graph-only evidence explicitly fails
+  required behavioral rows; the pinned sparse Omarchy fixture's actual
+  dependencies for the three Hyprland-specific protocols were audited with
+  exact file paths; behavioral court contracts are executable and honestly OPEN.
+- **Honest non-claims / remaining unverified:** source audit is a read-only
+  sparse-fixture inspection, **not** live unmodified Omarchy shell/plugin/
+  config/IPC/theme/PAM execution (live execution still NOT RUN); `hyprsunset`
+  and `wl-clipboard` are not installed; CTM and toplevel-mapping dependencies
+  are provisional pending live checks; Lua minimal subset and per-client
+  protocol minima remain provisional; behavioral courts are 9/9 OPEN (no
+  clipboard transfer, synchronized subsurface composition, global shortcut
+  workflow, focus grab interaction, night light color transform, stock Omarchy
+  shell layer behavior, validated config translation or Hyprland IPC semantic
+  behavior proven under Pikes); real waybar layer-court is separate subset
+  evidence only; git history not rewritten; gate remains honestly FAIL. No
+  model/API/provider integration added.

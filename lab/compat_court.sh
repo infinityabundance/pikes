@@ -25,7 +25,7 @@ GUEST=/lab/guest
 MODE=all
 REF_FILE=""
 PIKES_FILE=""
-MANIFEST_REL=lab/compat-requirements/requirements-v1.tsv
+MANIFEST_REL=lab/compat-requirements/requirements-v2.tsv
 MANIFEST_PATH="${PIKES_COMPAT_MANIFEST:-/pikes/$MANIFEST_REL}"
 
 log() { printf 'compat-court-inner: %s\n' "$*"; }
@@ -60,45 +60,55 @@ mkdir -p "$OUT"
 # where possible; complex raw evidence stays in separate raw artifact files.
 # ---------------------------------------------------------------------------
 
-# Compare two observation files. Output: schema=compat-compare/2 with
-# manifest-classified rows, per-category counts and incompleteness reporting.
-# Exits 2 on malformed/empty observations, duplicate keys or manifest/schema
-# violations. Required-row DIFF/UNKNOWN/missing is reported (diagnostic), the
-# release gate in gate_evaluate is what fails closed on those.
+# Compare two observation files. Output: schema=compat-compare/3 with
+# manifest-classified rows (semantic/behavioral predicates from
+# compat-requirements/2), per-category counts and incompleteness reporting.
+# Exits 2 on malformed/empty observations, duplicate keys or manifest/schema/
+# predicate violations. Required-row DIFF/UNKNOWN/missing is reported
+# (diagnostic), the release gate in gate_evaluate is what fails closed on those.
 compare_observations() {
     _ref="$1"; _pks="$2"; _out="$3"; _manifest="${4:-$MANIFEST_PATH}"
     if [ ! -f "$_ref" ]; then
-        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=missing_reference_observation\n' > "$_out"
+        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=missing_reference_observation\n' > "$_out"
         return 2
     fi
     if [ ! -f "$_pks" ]; then
-        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=missing_pikes_observation\n' > "$_out"
+        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=missing_pikes_observation\n' > "$_out"
         return 2
     fi
     if [ ! -f "$_manifest" ]; then
-        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=missing_classification_manifest\n' > "$_out"
+        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=missing_classification_manifest\n' > "$_out"
         return 2
     fi
     _tmp="${_out}.combine.$$"
     if ! awk -v ref="$_ref" -v pks="$_pks" -v manifest="$_manifest" '
         function fail(msg) { print msg > "/dev/stderr"; exit 2 }
-        function parse_manifest(path,    line, parts, k, cat, gate, rat, n, nsch, nr) {
+        function valid_predicate(p,    pp, np, kind) {
+            if (p !~ /^[a-z_]+(:[A-Za-z0-9_.:+\/-]+)?$/) return 0
+            np = split(p, pp, ":")
+            kind = pp[1]
+            if (kind == "exact" || kind == "behavioral") return np == 1
+            if (kind == "version_ge") return np == 2 && pp[2] ~ /^[0-9]+$/
+            return 0
+        }
+        function parse_manifest(path,    line, parts, k, cat, gate, pred, rat, n, nsch, nr) {
             nsch = 0; nr = 0
             while ((getline line < path) > 0) {
                 if (line ~ /^[[:space:]]*$/) continue
                 if (line ~ /^#/) continue
                 if (line ~ /^schema=/) {
-                    if (line != "schema=compat-requirements/1") fail("manifest_schema_mismatch")
+                    if (line != "schema=compat-requirements/2") fail("manifest_schema_mismatch")
                     nsch++; continue
                 }
                 n = split(line, parts, "\t")
-                if (n != 4) fail("manifest_malformed_line")
-                k = parts[1]; cat = parts[2]; gate = parts[3]; rat = parts[4]
+                if (n != 5) fail("manifest_malformed_line")
+                k = parts[1]; cat = parts[2]; gate = parts[3]; pred = parts[4]; rat = parts[5]
                 if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail("manifest_invalid_row_id")
                 if (k in mcat) fail("manifest_duplicate_row_id:" k)
                 if (!(cat in valid_cat)) fail("manifest_invalid_category:" k)
                 if (gate != "yes" && gate != "no") fail("manifest_invalid_gate_flag:" k)
                 if (gate == "yes" && cat != "required_omarchy" && cat != "required_app_interop") fail("manifest_gate_category_mismatch:" k)
+                if (!valid_predicate(pred)) fail("manifest_invalid_predicate:" k)
                 if (rat == "") fail("manifest_missing_rationale:" k)
                 mcat[k] = cat; mgate[k] = gate; mrow[k] = 1; nr++
             }
@@ -156,7 +166,7 @@ compare_observations() {
     ' > "$_tmp" 2>"${_out}.err"; then
         _err="$(head -n1 "${_out}.err" 2>/dev/null || true)"
         rm -f "$_tmp" "${_out}.err"
-        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
+        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
         return 2
     fi
     rm -f "${_out}.err"
@@ -167,31 +177,73 @@ compare_observations() {
     _rep="${_out}.rep.$$"
     if ! awk -F '\t' -v manifest="$_manifest" -v mrel="$MANIFEST_REL" -v msha="$_msha" '
         function fail(msg) { print msg > "/dev/stderr"; exit 2 }
-        function parse_manifest(path,    line, parts, k, cat, gate, rat, n, nsch, nr) {
+        function valid_predicate(p,    pp, np, kind) {
+            if (p !~ /^[a-z_]+(:[A-Za-z0-9_.:+\/-]+)?$/) return 0
+            np = split(p, pp, ":")
+            kind = pp[1]
+            if (kind == "exact" || kind == "behavioral") return np == 1
+            if (kind == "version_ge") return np == 2 && pp[2] ~ /^[0-9]+$/
+            return 0
+        }
+        function parse_manifest(path,    line, parts, k, cat, gate, pred, rat, n, nsch, nr, pp, np) {
             nsch = 0; nr = 0
             while ((getline line < path) > 0) {
                 if (line ~ /^[[:space:]]*$/) continue
                 if (line ~ /^#/) continue
                 if (line ~ /^schema=/) {
-                    if (line != "schema=compat-requirements/1") fail("manifest_schema_mismatch")
+                    if (line != "schema=compat-requirements/2") fail("manifest_schema_mismatch")
                     nsch++; continue
                 }
                 n = split(line, parts, "\t")
-                if (n != 4) fail("manifest_malformed_line")
-                k = parts[1]; cat = parts[2]; gate = parts[3]; rat = parts[4]
+                if (n != 5) fail("manifest_malformed_line")
+                k = parts[1]; cat = parts[2]; gate = parts[3]; pred = parts[4]; rat = parts[5]
                 if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail("manifest_invalid_row_id")
                 if (k in mcat) fail("manifest_duplicate_row_id:" k)
                 if (!(cat in valid_cat)) fail("manifest_invalid_category:" k)
                 if (gate != "yes" && gate != "no") fail("manifest_invalid_gate_flag:" k)
                 if (gate == "yes" && cat != "required_omarchy" && cat != "required_app_interop") fail("manifest_gate_category_mismatch:" k)
+                if (!valid_predicate(pred)) fail("manifest_invalid_predicate:" k)
                 if (rat == "") fail("manifest_missing_rationale:" k)
-                mcat[k] = cat; mgate[k] = gate; mrow[k] = 1; nr++
+                np = split(pred, pp, ":")
+                mcat[k] = cat; mgate[k] = gate; mpred[k] = pred
+                mkind[k] = pp[1]; marg[k] = (np == 2 ? pp[2] : "")
+                mrow[k] = 1; nr++
                 mlist[nr] = k
             }
             close(path)
             if (nsch != 1) fail("manifest_missing_or_duplicate_schema")
             if (nr < 1) fail("manifest_empty")
             mcount = nr
+        }
+        function behavior_outcome(v,    rest, i) {
+            if (v !~ /^verified:/) return ""
+            rest = substr(v, 10)
+            i = index(rest, ":")
+            if (i > 0) return substr(rest, 1, i - 1)
+            return rest
+        }
+        function failure_outcome(o) {
+            return (o == "fail" || o == "failed" || o == "error" || o == "rejected" || o == "unsupported" || o == "missing" || o == "unknown" || o == "unverified" || o == "presence_only" || o == "present" || o == "not_verified")
+        }
+        function status_for(cat, kind, arg, rv, pv,    ro, po) {
+            if (rv == "unknown" || pv == "unknown") return "UNKNOWN"
+            if (cat == "pikes_advantage" && rv == "not_applicable_no_worker_architecture" && pv ~ /^supported/) return "ARCHITECTURAL_DIFFERENCE"
+            if (rv == "" || pv == "" || rv == "missing" || pv == "missing") return "DIFF"
+            if (kind == "exact") return (rv == pv ? "MATCH" : "DIFF")
+            if (kind == "version_ge") {
+                if (rv !~ /^[0-9]+$/ || pv !~ /^[0-9]+$/) return "DIFF"
+                if ((rv + 0) < (arg + 0) || (pv + 0) < (arg + 0)) return "DIFF"
+                return "MATCH"
+            }
+            if (kind == "behavioral") {
+                if (rv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/) return "DIFF"
+                if (pv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/) return "DIFF"
+                ro = behavior_outcome(rv); po = behavior_outcome(pv)
+                if (ro == "" || po == "") return "DIFF"
+                if (failure_outcome(ro) || failure_outcome(po)) return "DIFF"
+                return (ro == po ? "MATCH" : "DIFF")
+            }
+            return "DIFF"
         }
         BEGIN {
             valid_cat["required_omarchy"] = 1
@@ -205,11 +257,11 @@ compare_observations() {
             cat_order[4] = "intentional_exclusion"
             cat_order[5] = "pikes_advantage"
             parse_manifest(manifest)
-            print "schema=compat-compare/2"
+            print "schema=compat-compare/3"
             print "reference_role=reference"
             print "pikes_role=pikes"
             print "classification_manifest=" mrel
-            print "classification_schema=compat-requirements/1"
+            print "classification_schema=compat-requirements/2"
             print "manifest_sha256=" msha
             n_rows = n_match = n_diff = n_unknown = n_arch = 0
             unclassified = 0
@@ -221,13 +273,9 @@ compare_observations() {
             seen_row[k] = 1
             if (rv == "") row_ref_missing[k] = 1
             if (pv == "") row_pks_missing[k] = 1
-            if (k in mcat) { cat = mcat[k]; gate = mgate[k] }
-            else { cat = "UNCLASSIFIED"; gate = "no" }
-            if (rv == "unknown" || pv == "unknown") status = "UNKNOWN"
-            else if (cat == "pikes_advantage" && rv == "not_applicable_no_worker_architecture" && pv ~ /^supported/) status = "ARCHITECTURAL_DIFFERENCE"
-            else if (rv == "" || pv == "") status = "DIFF"
-            else if (rv == pv) status = "MATCH"
-            else status = "DIFF"
+            if (k in mcat) { cat = mcat[k]; gate = mgate[k]; kind = mkind[k]; arg = marg[k]; pred = mpred[k] }
+            else { cat = "UNCLASSIFIED"; gate = "no"; kind = "exact"; arg = ""; pred = "unclassified" }
+            status = status_for(cat, kind, arg, rv, pv)
             if (status == "MATCH") n_match++
             else if (status == "DIFF") n_diff++
             else if (status == "UNKNOWN") n_unknown++
@@ -244,7 +292,7 @@ compare_observations() {
                 unclassified++
                 unclassified_list = (unclassified_list == "" ? k : unclassified_list "," k)
             }
-            printf "row\t%s\t%s\t%s\t%s\t%s\t%s\n", k, cat, gate, (rv == "" ? "missing" : rv), (pv == "" ? "missing" : pv), status
+            printf "row\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", k, cat, gate, pred, (rv == "" ? "missing" : rv), (pv == "" ? "missing" : pv), status
         }
         END {
             for (i = 1; i <= 5; i++) {
@@ -270,7 +318,7 @@ compare_observations() {
     ' "$_sorted" > "$_rep" 2>"${_out}.err"; then
         _err="$(head -n1 "${_out}.err" 2>/dev/null || true)"
         rm -f "$_sorted" "$_rep" "${_out}.err"
-        printf 'schema=compat-compare/2\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
+        printf 'schema=compat-compare/3\nvalidation=FAIL\nincomplete=yes\nerror=%s\n' "${_err:-compare_error}" > "$_out"
         return 2
     fi
     rm -f "${_out}.err"
@@ -293,37 +341,53 @@ run_self_test() {
     fi
     _ok=1
     _expect_row() {
-        _key="$1"; _cat="$2"; _gate="$3"; _rv="$4"; _pv="$5"; _st="$6"
-        grep -q "^row	${_key}	${_cat}	${_gate}	${_rv}	${_pv}	${_st}$" "$_sf/compare.txt" || {
-            log "self-test: missing expected row $_key $_cat $_gate $_rv $_pv $_st"
+        _key="$1"; _cat="$2"; _gate="$3"; _pred="$4"; _rv="$5"; _pv="$6"; _st="$7"
+        grep -q "^row	${_key}	${_cat}	${_gate}	${_pred}	${_rv}	${_pv}	${_st}$" "$_sf/compare.txt" || {
+            log "self-test: missing expected row $_key $_cat $_gate $_pred $_rv $_pv $_st"
             _ok=0
         }
     }
-    grep -q '^schema=compat-compare/2$' "$_sf/compare.txt" || { log "self-test: missing compat-compare/2 schema"; _ok=0; }
+    grep -q '^schema=compat-compare/3$' "$_sf/compare.txt" || { log "self-test: missing compat-compare/3 schema"; _ok=0; }
+    grep -q '^classification_schema=compat-requirements/2$' "$_sf/compare.txt" || { log "self-test: missing compat-requirements/2 schema"; _ok=0; }
     grep -q '^category	required_omarchy	rows=' "$_sf/compare.txt" || { log "self-test: missing category summary"; _ok=0; }
     grep -q '^incompleteness	unclassified=' "$_sf/compare.txt" || { log "self-test: missing incompleteness line"; _ok=0; }
-    _expect_row protocol.wl_compositor required_app_interop yes 6 5 DIFF
-    _expect_row protocol.xdg_wm_base required_app_interop yes 6 1 DIFF
-    _expect_row protocol.zwlr_layer_shell_v1 required_omarchy yes 4 4 MATCH
-    _expect_row workspace.count required_omarchy yes 10 3 DIFF
-    _expect_row workspace.active required_omarchy yes 1 1 MATCH
-    _expect_row client.foot.mapped required_app_interop yes yes yes MATCH
-    _expect_row config.accepted required_omarchy yes hyprland-lua-subset colors-toml-3key DIFF
-    _expect_row ipc.surface required_omarchy yes hyprland-socket1+socket2 pikes-native-ctl+adapter DIFF
-    _expect_row ipc.hyprctl required_omarchy yes supported unsupported_explicit DIFF
-    _expect_row recovery.worker_restart pikes_advantage no not_applicable_no_worker_architecture supported_preserves_client_connection ARCHITECTURAL_DIFFERENCE
-    _expect_row layer.waybar.mapped required_omarchy yes yes unknown UNKNOWN
+    # Semantic version_ge: Pikes 5 >= floor 4 matches reference 6 (not exact equality).
+    _expect_row protocol.wl_compositor required_app_interop yes version_ge:4 6 5 MATCH
+    _expect_row protocol.xdg_wm_base required_app_interop yes version_ge:1 6 1 MATCH
+    _expect_row protocol.zwlr_layer_shell_v1 required_omarchy yes version_ge:4 4 4 MATCH
+    _expect_row protocol.wl_seat required_app_interop yes version_ge:5 9 5 MATCH
+    _expect_row workspace.count required_omarchy yes exact 10 3 DIFF
+    _expect_row workspace.active required_omarchy yes exact 1 1 MATCH
+    _expect_row client.foot.mapped required_app_interop yes exact yes yes MATCH
+    # Behavioral mechanism-different equivalence matches; presence-only never matches.
+    _expect_row config.accepted required_omarchy yes behavioral verified:accepted:hyprland-lua-subset verified:accepted:pikes-translation MATCH
+    _expect_row ipc.surface required_omarchy yes behavioral verified:available:hyprland-socket1+socket2 unverified:pikes-native-ctl+adapter DIFF
+    _expect_row ipc.hyprctl required_omarchy yes behavioral verified:query_works:hyprland-hyprctl unverified:unsupported_explicit DIFF
+    _expect_row behavior.subsurface.composition required_app_interop yes behavioral verified:commit_sync_works:reference-subsurface-probe presence_only:wl_subcompositor DIFF
+    _expect_row behavior.layer_shell.stock_shell required_omarchy yes behavioral verified:displayed:reference-omarchy-shell presence_only:waybar-panel DIFF
+    _expect_row behavior.clipboard.transfer required_app_interop yes behavioral verified:transfer_works:reference-clipboard-probe unknown UNKNOWN
+    _expect_row recovery.worker_restart pikes_advantage no exact not_applicable_no_worker_architecture supported_preserves_client_connection ARCHITECTURAL_DIFFERENCE
+    _expect_row layer.waybar.mapped required_omarchy yes exact yes unknown UNKNOWN
     # A key present on only one side is a compatibility gap (DIFF), not UNKNOWN;
     # only the explicit token `unknown` is UNKNOWN.
     grep -v '^protocol\.wl_shm=' "/pikes/lab/compat-fixtures/pikes-contract-fixture.txt" > "$_sf/pikes-missing.txt"
     if compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
         "$_sf/pikes-missing.txt" "$_sf/missing-compare.txt"; then
-        grep -q '^row	protocol\.wl_shm	required_app_interop	yes	2	missing	DIFF$' "$_sf/missing-compare.txt" || {
+        grep -q '^row	protocol\.wl_shm	required_app_interop	yes	version_ge:1	2	missing	DIFF$' "$_sf/missing-compare.txt" || {
             log "self-test: missing key was not classified DIFF"
             _ok=0
         }
     else
         log "self-test: missing-key fixture compare failed schema"
+        _ok=0
+    fi
+    # Unknown/unsupported predicate in the manifest fails closed.
+    awk -F '\t' -v OFS='\t' '$1 == "protocol.wl_compositor" { $4 = "fuzzy" } { print }' \
+        "$MANIFEST_PATH" > "$_sf/bad-predicate-manifest.tsv"
+    if compare_observations "/pikes/lab/compat-fixtures/reference-contract-fixture.txt" \
+        "/pikes/lab/compat-fixtures/pikes-contract-fixture.txt" "$_sf/bad-predicate-compare.txt" \
+        "$_sf/bad-predicate-manifest.tsv" 2>/dev/null; then
+        log "self-test: unknown predicate was accepted"
         _ok=0
     fi
     # Schema/role mismatch, malformed lines, duplicate keys and empty sets fail closed.
@@ -371,29 +435,41 @@ gate_evaluate() {
     if ! awk -v cmp="$_ge_cmp" -v manifest="$_ge_manifest" -v out="$_ge_out" \
         -v mrel="$MANIFEST_REL" -v msha="$_ge_msha" '
         function fail_out(msg) {
-            printf "schema=compat-gate/1\nmanifest=%s\nmanifest_schema=compat-requirements/1\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=%s\n", mrel, msha, msg > out
+            printf "schema=compat-gate/1\nmanifest=%s\nmanifest_schema=compat-requirements/2\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=%s\n", mrel, msha, msg > out
             close(out)
             exit 1
         }
-        function parse_manifest(path,    line, parts, k, cat, gate, rat, n, nsch, nr) {
+        function valid_predicate(p,    pp, np, kind) {
+            if (p !~ /^[a-z_]+(:[A-Za-z0-9_.:+\/-]+)?$/) return 0
+            np = split(p, pp, ":")
+            kind = pp[1]
+            if (kind == "exact" || kind == "behavioral") return np == 1
+            if (kind == "version_ge") return np == 2 && pp[2] ~ /^[0-9]+$/
+            return 0
+        }
+        function parse_manifest(path,    line, parts, k, cat, gate, pred, rat, n, nsch, nr, pp, np) {
             nsch = 0; nr = 0; mreq_total = 0
             while ((getline line < path) > 0) {
                 if (line ~ /^[[:space:]]*$/) continue
                 if (line ~ /^#/) continue
                 if (line ~ /^schema=/) {
-                    if (line != "schema=compat-requirements/1") fail_out("manifest_schema_mismatch")
+                    if (line != "schema=compat-requirements/2") fail_out("manifest_schema_mismatch")
                     nsch++; continue
                 }
                 n = split(line, parts, "\t")
-                if (n != 4) fail_out("manifest_malformed_line")
-                k = parts[1]; cat = parts[2]; gate = parts[3]; rat = parts[4]
+                if (n != 5) fail_out("manifest_malformed_line")
+                k = parts[1]; cat = parts[2]; gate = parts[3]; pred = parts[4]; rat = parts[5]
                 if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail_out("manifest_invalid_row_id")
                 if (k in mcat) fail_out("manifest_duplicate_row_id:" k)
                 if (!(cat in valid_cat)) fail_out("manifest_invalid_category:" k)
                 if (gate != "yes" && gate != "no") fail_out("manifest_invalid_gate_flag:" k)
                 if (gate == "yes" && cat != "required_omarchy" && cat != "required_app_interop") fail_out("manifest_gate_category_mismatch:" k)
+                if (!valid_predicate(pred)) fail_out("manifest_invalid_predicate:" k)
                 if (rat == "") fail_out("manifest_missing_rationale:" k)
-                mcat[k] = cat; mgate[k] = gate; mrow[k] = 1; nr++
+                np = split(pred, pp, ":")
+                mcat[k] = cat; mgate[k] = gate; mpred[k] = pred
+                mkind[k] = pp[1]; marg[k] = (np == 2 ? pp[2] : "")
+                mrow[k] = 1; nr++
                 mlist[nr] = k
                 if (gate == "yes") mreq_total++
             }
@@ -414,12 +490,51 @@ gate_evaluate() {
             if (substr(fld, 1, i - 1) != key) fail_out("unexpected_text_field:" key)
             return substr(fld, i + 1)
         }
-        function expected_status(cat, rv, pv) {
+        function behavior_outcome(v,    rest, i) {
+            if (v !~ /^verified:/) return ""
+            rest = substr(v, 10)
+            i = index(rest, ":")
+            if (i > 0) return substr(rest, 1, i - 1)
+            return rest
+        }
+        function failure_outcome(o) {
+            return (o == "fail" || o == "failed" || o == "error" || o == "rejected" || o == "unsupported" || o == "missing" || o == "unknown" || o == "unverified" || o == "presence_only" || o == "present" || o == "not_verified")
+        }
+        function expected_status(cat, kind, arg, rv, pv,    ro, po) {
             if (rv == "unknown" || pv == "unknown") return "UNKNOWN"
             if (cat == "pikes_advantage" && rv == "not_applicable_no_worker_architecture" && pv ~ /^supported/) return "ARCHITECTURAL_DIFFERENCE"
             if (rv == "missing" || pv == "missing" || rv == "" || pv == "") return "DIFF"
-            if (rv == pv) return "MATCH"
+            if (kind == "exact") return (rv == pv ? "MATCH" : "DIFF")
+            if (kind == "version_ge") {
+                if (rv !~ /^[0-9]+$/ || pv !~ /^[0-9]+$/) return "DIFF"
+                if ((rv + 0) < (arg + 0) || (pv + 0) < (arg + 0)) return "DIFF"
+                return "MATCH"
+            }
+            if (kind == "behavioral") {
+                if (rv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/) return "DIFF"
+                if (pv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/) return "DIFF"
+                ro = behavior_outcome(rv); po = behavior_outcome(pv)
+                if (ro == "" || po == "") return "DIFF"
+                if (failure_outcome(ro) || failure_outcome(po)) return "DIFF"
+                return (ro == po ? "MATCH" : "DIFF")
+            }
             return "DIFF"
+        }
+        function failure_reason(kind, arg, rv, pv, st) {
+            if (st == "UNKNOWN") return "required_unknown"
+            if (st == "ARCHITECTURAL_DIFFERENCE") return "required_architectural_difference"
+            if (kind == "version_ge") {
+                if (pv ~ /^[0-9]+$/ && (pv + 0) < (arg + 0)) return "required_version_below_requirement"
+                if (rv !~ /^[0-9]+$/ || pv !~ /^[0-9]+$/) return "required_version_unparseable"
+                return "required_diff"
+            }
+            if (kind == "behavioral") {
+                if (rv !~ /^verified:/ || pv !~ /^verified:/) return "required_behavior_not_proven"
+                if (rv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/ || pv !~ /^verified:[A-Za-z0-9_.+\/-]+(:[A-Za-z0-9_.+\/-]+)?$/) return "required_behavior_not_proven"
+                return "required_behavior_diff"
+            }
+            if (st == "DIFF") return "required_diff"
+            return "required_nonmatch"
         }
         BEGIN {
             FS = "\t"
@@ -443,7 +558,7 @@ gate_evaluate() {
             while ((getline line < cmp) > 0) {
                 if (line == "") fail_out("malformed_blank_line_in_compare")
                 if (line ~ /^schema=/) {
-                    if (line != "schema=compat-compare/2") fail_out("compare_schema_mismatch")
+                    if (line != "schema=compat-compare/3") fail_out("compare_schema_mismatch")
                     n_schema++; continue
                 }
                 if (line ~ /^reference_role=/) {
@@ -454,11 +569,19 @@ gate_evaluate() {
                     if (line != "pikes_role=pikes") fail_out("compare_pikes_role_mismatch")
                     n_pks_role++; continue
                 }
-                if (line ~ /^classification_manifest=/ || line ~ /^classification_schema=/ || line ~ /^manifest_sha256=/) continue
+                if (line ~ /^classification_manifest=/) continue
+                if (line ~ /^classification_schema=/) {
+                    if (line != "classification_schema=compat-requirements/2") fail_out("compare_classification_schema_mismatch")
+                    continue
+                }
+                if (line ~ /^manifest_sha256=/) {
+                    if (line != "manifest_sha256=" msha) fail_out("compare_manifest_sha256_mismatch")
+                    continue
+                }
                 n = split(line, f, "\t")
                 if (f[1] == "row") {
-                    if (n != 7) fail_out("malformed_compare_row")
-                    k = f[2]; cat = f[3]; gate = f[4]; rv = f[5]; pv = f[6]; st = f[7]
+                    if (n != 8) fail_out("malformed_compare_row")
+                    k = f[2]; cat = f[3]; gate = f[4]; pred = f[5]; rv = f[6]; pv = f[7]; st = f[8]
                     if (k !~ /^[A-Za-z_][A-Za-z0-9_.-]*$/) fail_out("invalid_row_key")
                     if (k in seen_row) fail_out("duplicate_compare_row:" k)
                     seen_row[k] = 1
@@ -469,13 +592,17 @@ gate_evaluate() {
                     if (rv != "missing" && rv !~ /^[A-Za-z0-9_.:+\/-]+$/) fail_out("malformed_row_value:" k)
                     if (pv != "missing" && pv !~ /^[A-Za-z0-9_.:+\/-]+$/) fail_out("malformed_row_value:" k)
                     if (k in mcat) {
+                        if (pred != mpred[k]) fail_out("row_predicate_manifest_mismatch:" k)
                         if (cat != mcat[k]) fail_out("row_category_manifest_mismatch:" k)
                         if (gate != mgate[k]) fail_out("row_gate_manifest_mismatch:" k)
+                        kind = mkind[k]; arg = marg[k]
                     } else {
                         if (cat != "UNCLASSIFIED") fail_out("unlisted_row_not_unclassified:" k)
                         if (gate != "no") fail_out("unlisted_row_gate_flag_invalid:" k)
+                        if (pred != "unclassified") fail_out("unlisted_row_predicate_invalid:" k)
+                        kind = "exact"; arg = ""
                     }
-                    if (st != expected_status(cat, rv, pv)) fail_out("inconsistent_row_status:" k)
+                    if (st != expected_status(cat, kind, arg, rv, pv)) fail_out("inconsistent_row_status:" k)
                     r_key[++n_rows] = k
                     r_cat[k] = cat; r_gate[k] = gate; r_rv[k] = rv; r_pv[k] = pv; r_st[k] = st
                     if (st == "MATCH") t_match++
@@ -559,26 +686,35 @@ gate_evaluate() {
             req_match = 0; req_fail = 0; req_missing_value = 0; missing_manifest = 0
             n_fail = 0; n_missing = 0; n_unclass = 0; n_ng = 0
             opt_nonmatch = 0; int_nonmatch = 0; pikes_nonmatch = 0; other_nonmatch = 0
+            req_exact = 0; req_version_ge = 0; req_behavioral = 0
+            behavioral_proven = 0; behavioral_not_proven = 0
             for (mi = 1; mi <= mcount; mi++) {
                 k = mlist[mi]
                 if (mgate[k] != "yes") continue
+                kind = mkind[k]; arg = marg[k]; pred = mpred[k]
+                if (kind == "exact") req_exact++
+                else if (kind == "version_ge") req_version_ge++
+                else if (kind == "behavioral") req_behavioral++
                 if (!(k in seen_row)) {
                     missing_manifest++
                     miss_key[++n_missing] = k
+                    if (kind == "behavioral") behavioral_not_proven++
                     continue
                 }
                 cat = r_cat[k]; rv = r_rv[k]; pv = r_pv[k]; st = r_st[k]
                 if (rv == "missing" || pv == "missing") {
                     req_fail++; req_missing_value++; n_fail++
-                    fail_key[n_fail] = k; fail_cat[n_fail] = cat; fail_st[n_fail] = st; fail_rv[n_fail] = rv; fail_pv[n_fail] = pv; fail_reason[n_fail] = "missing_required_value"
+                    fail_key[n_fail] = k; fail_cat[n_fail] = cat; fail_pred[n_fail] = pred; fail_st[n_fail] = st; fail_rv[n_fail] = rv; fail_pv[n_fail] = pv; fail_reason[n_fail] = "missing_required_value"
+                    if (kind == "behavioral") behavioral_not_proven++
                 } else if (st != "MATCH") {
                     req_fail++; n_fail++
-                    fail_key[n_fail] = k; fail_cat[n_fail] = cat; fail_st[n_fail] = st; fail_rv[n_fail] = rv; fail_pv[n_fail] = pv
-                    if (st == "UNKNOWN") fail_reason[n_fail] = "required_unknown"
-                    else if (st == "DIFF") fail_reason[n_fail] = "required_diff"
-                    else if (st == "ARCHITECTURAL_DIFFERENCE") fail_reason[n_fail] = "required_architectural_difference"
-                    else fail_reason[n_fail] = "required_nonmatch"
-                } else req_match++
+                    fail_key[n_fail] = k; fail_cat[n_fail] = cat; fail_pred[n_fail] = pred; fail_st[n_fail] = st; fail_rv[n_fail] = rv; fail_pv[n_fail] = pv
+                    fail_reason[n_fail] = failure_reason(kind, arg, rv, pv, st)
+                    if (kind == "behavioral") behavioral_not_proven++
+                } else {
+                    req_match++
+                    if (kind == "behavioral") behavioral_proven++
+                }
             }
             for (i = 1; i <= n_rows; i++) {
                 k = r_key[i]; cat = r_cat[k]; st = r_st[k]
@@ -602,14 +738,19 @@ gate_evaluate() {
             failed = (req_fail > 0 || missing_manifest > 0 || n_unclass > 0)
             printf "schema=compat-gate/1\n" > out
             printf "manifest=%s\n", mrel > out
-            printf "manifest_schema=compat-requirements/1\n" > out
+            printf "manifest_schema=compat-requirements/2\n" > out
             printf "manifest_sha256=%s\n", msha > out
-            printf "compare_schema=compat-compare/2\n" > out
+            printf "compare_schema=compat-compare/3\n" > out
             printf "validation=PASS\n" > out
             printf "required_total=%d\n", required_total > out
             printf "required_match=%d\n", req_match > out
             printf "required_failed=%d\n", req_fail > out
             printf "required_missing_value=%d\n", req_missing_value > out
+            printf "required_exact=%d\n", req_exact > out
+            printf "required_version_ge=%d\n", req_version_ge > out
+            printf "required_behavioral=%d\n", req_behavioral > out
+            printf "behavioral_proven=%d\n", behavioral_proven > out
+            printf "behavioral_not_proven=%d\n", behavioral_not_proven > out
             printf "missing_required_rows=%d\n", missing_manifest > out
             printf "unclassified_rows=%d\n", n_unclass > out
             printf "optional_nonmatch=%d\n", opt_nonmatch > out
@@ -623,7 +764,7 @@ gate_evaluate() {
                     c, c_rows[c] + 0, c_match[c] + 0, c_diff[c] + 0, c_unknown[c] + 0, c_arch[c] + 0, c_gate[c] + 0 > out
             }
             for (i = 1; i <= n_fail; i++) {
-                printf "failed\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", fail_key[i], fail_cat[i], "yes", fail_st[i], fail_rv[i], fail_pv[i], fail_reason[i] > out
+                printf "failed\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", fail_key[i], fail_cat[i], "yes", fail_pred[i], fail_st[i], fail_rv[i], fail_pv[i], fail_reason[i] > out
             }
             for (i = 1; i <= n_missing; i++) {
                 printf "missing_required\t%s\t%s\tboth\n", miss_key[i], (miss_key[i] in mcat ? mcat[miss_key[i]] : "UNCLASSIFIED") > out
@@ -647,7 +788,7 @@ gate_evaluate() {
         }
     '; then
         if [ ! -s "$_ge_out" ] || ! grep -q '^status=' "$_ge_out" 2>/dev/null; then
-            printf 'schema=compat-gate/1\nmanifest=%s\nmanifest_schema=compat-requirements/1\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=gate_evaluator_error\n' \
+            printf 'schema=compat-gate/1\nmanifest=%s\nmanifest_schema=compat-requirements/2\nmanifest_sha256=%s\nvalidation=FAIL\nstatus=FAIL\nreason=validation_failed\ndetail=gate_evaluator_error\n' \
                 "$MANIFEST_REL" "$_ge_msha" > "$_ge_out"
         fi
         return 1
@@ -675,8 +816,8 @@ run_gate() {
         _g_err="$(awk -F= '$1 == "error" { print $2; exit }' "$_g_cmp" 2>/dev/null || true)"
         {
             printf 'schema=compat-gate/1\n'
-            printf 'manifest=%s\nmanifest_schema=compat-requirements/1\nmanifest_sha256=%s\n' "$MANIFEST_REL" "$_g_msha"
-            printf 'compare_schema=compat-compare/2\nvalidation=FAIL\nstatus=FAIL\nreason=observation_validation_failed\ndetail=%s\n' "${_g_err:-compare_failed}"
+            printf 'manifest=%s\nmanifest_schema=compat-requirements/2\nmanifest_sha256=%s\n' "$MANIFEST_REL" "$_g_msha"
+            printf 'compare_schema=compat-compare/3\nvalidation=FAIL\nstatus=FAIL\nreason=observation_validation_failed\ndetail=%s\n' "${_g_err:-compare_failed}"
         } > "$_g_gate"
         return 1
     fi
@@ -686,7 +827,9 @@ run_gate() {
 }
 
 # Generate a complete gate self-test observation pair derived from the tracked
-# manifest. Modes: pass, req_diff, req_unknown, req_missing_one,
+# manifest. Modes: pass, req_diff, req_version_match, req_version_incompatible,
+# req_behavior_presence_only, req_behavior_match, req_behavior_diff,
+# req_config_equiv, req_config_diff, req_unknown, req_missing_one,
 # req_missing_both, optional_diff, unclassified.
 gate_fixture_gen() {
     _gm="$1"; _gr="$2"; _gp="$3"
@@ -698,13 +841,26 @@ gate_fixture_gen() {
         /^#/ || /^[[:space:]]*$/ { next }
         /^schema=/ { next }
         {
-            k = $1; cat = $2; gate = $3
-            rv = "v"; pv = "v"
+            k = $1; cat = $2; gate = $3; pred = $4
+            np = split(pred, pp, ":"); kind = pp[1]; arg = (np == 2 ? pp[2] + 0 : 0)
             if (cat == "pikes_advantage") { rv = "not_applicable_no_worker_architecture"; pv = "supported_preserves_client_connection" }
-            if (mode == "req_diff" && k == "protocol.wl_compositor") pv = "v2"
+            else if (kind == "exact") { rv = "v"; pv = "v" }
+            else if (kind == "version_ge") { rv = arg + 1; pv = arg }
+            else if (kind == "behavioral") { rv = "verified:pass:reference-mechanism"; pv = "verified:pass:pikes-mechanism" }
+            if (mode == "req_diff" && k == "protocol.wl_compositor" && kind == "version_ge") pv = (arg > 0 ? arg - 1 : 0)
+            if (mode == "req_version_match" && k == "protocol.wl_compositor" && kind == "version_ge") { rv = arg + 2; pv = arg }
+            if (mode == "req_version_incompatible" && k == "protocol.wl_compositor" && kind == "version_ge") { rv = arg + 2; pv = (arg > 0 ? arg - 1 : 0) }
             if (mode == "req_unknown" && k == "protocol.wl_compositor") pv = "unknown"
-            if (mode == "optional_diff" && cat == "optional") pv = "v2"
-            if (mode == "optional_diff" && cat == "intentional_exclusion") pv = "v2"
+            if (mode == "req_behavior_presence_only" && k == "config.accepted" && kind == "behavioral") pv = "presence_only:global_only"
+            if (mode == "req_behavior_match" && kind == "behavioral") { rv = "verified:pass:reference-mechanism"; pv = "verified:pass:pikes-mechanism" }
+            if (mode == "req_behavior_diff" && k == "config.accepted" && kind == "behavioral") { rv = "verified:pass:reference-mechanism"; pv = "verified:different:pikes-mechanism" }
+            if (mode == "req_config_equiv" && k == "config.accepted" && kind == "behavioral") { rv = "verified:accepted:hyprland-lua-subset"; pv = "verified:accepted:pikes-translation" }
+            if (mode == "req_config_diff" && k == "config.accepted" && kind == "behavioral") { rv = "verified:accepted:hyprland-lua-subset"; pv = "verified:rejected:pikes-none" }
+            if (mode == "optional_diff" && (cat == "optional" || cat == "intentional_exclusion")) {
+                if (kind == "exact") pv = "v2"
+                else if (kind == "version_ge") pv = (arg > 0 ? arg - 1 : 0)
+                else if (kind == "behavioral") pv = "verified:fail:fixture"
+            }
             if (mode == "req_missing_one" && k == "protocol.wl_compositor") { printf "%s=%s\n", k, rv > ref; next }
             if (mode == "req_missing_both" && k == "protocol.wl_compositor") next
             printf "%s=%s\n", k, rv > ref
@@ -727,11 +883,11 @@ run_gate_self_test() {
     : > "$_gst/results.txt"
     _ok=1
     _gst_case() {
-        _name="$1"; _expect="$2"; _ref="$3"; _pks="$4"
+        _name="$1"; _expect="$2"; _ref="$3"; _pks="$4"; _detail="${5:-}"; _manifest="${6:-$MANIFEST_PATH}"
         _dir="$_gst/cases/$_name"
         mkdir -p "$_dir"
         _rc=0
-        run_gate "$_ref" "$_pks" "$_dir" "$MANIFEST_PATH" || _rc=$?
+        run_gate "$_ref" "$_pks" "$_dir" "$_manifest" || _rc=$?
         _status="$(awk -F= '$1 == "status" { print $2; exit }' "$_dir/gate.txt" 2>/dev/null || true)"
         _reason="$(awk -F= '$1 == "reason" { print $2; exit }' "$_dir/gate.txt" 2>/dev/null || true)"
         printf 'case=%s expect=%s gate_rc=%s status=%s reason=%s\n' "$_name" "$_expect" "$_rc" "${_status:-none}" "${_reason:-none}" >> "$_gst/results.txt"
@@ -746,14 +902,25 @@ run_gate_self_test() {
                 _ok=0
             fi
         fi
+        if [ -n "$_detail" ]; then
+            if ! grep -q -- "$_detail" "$_dir/gate.txt" 2>/dev/null; then
+                log "gate-self-test: case $_name missing expected detail $_detail"
+                _ok=0
+            fi
+        fi
     }
-    for _c in pass req_diff req_unknown req_missing_one req_missing_both optional_diff unclassified; do
+    for _c in pass req_diff req_version_match req_version_incompatible req_behavior_presence_only req_behavior_match req_behavior_diff req_config_equiv req_config_diff req_unknown req_missing_one req_missing_both optional_diff unclassified; do
         mkdir -p "$_gst/cases/$_c"
         gate_fixture_gen "$_c" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt"
-        _exp=FAIL
-        [ "$_c" = "pass" ] && _exp=PASS
-        [ "$_c" = "optional_diff" ] && _exp=PASS
-        _gst_case "$_c" "$_exp" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt"
+        _exp=FAIL; _detail=""
+        case "$_c" in
+            pass|optional_diff|req_version_match|req_behavior_match|req_config_equiv) _exp=PASS ;;
+            req_version_incompatible) _detail=required_version_below_requirement ;;
+            req_behavior_presence_only) _detail=required_behavior_not_proven ;;
+            req_behavior_diff) _detail=required_behavior_diff ;;
+            req_config_diff) _detail=required_behavior_diff ;;
+        esac
+        _gst_case "$_c" "$_exp" "$_gst/cases/$_c/ref.txt" "$_gst/cases/$_c/pks.txt" "$_detail"
     done
     _base_ref="$_gst/cases/pass/ref.txt"
     _base_pks="$_gst/cases/pass/pks.txt"
@@ -788,6 +955,11 @@ run_gate_self_test() {
     _status="$(awk -F= '$1 == "status" { print $2; exit }' "$_gst/cases/report_truncated/gate.txt" 2>/dev/null || true)"
     printf 'case=report_truncated expect=FAIL gate_rc=%s status=%s\n' "$_rc" "${_status:-none}" >> "$_gst/results.txt"
     if [ "$_rc" = "0" ] || [ "$_status" != "FAIL" ]; then log "gate-self-test: report_truncated expected FAIL"; _ok=0; fi
+    # Unknown/unsupported predicate in the manifest fails closed.
+    mkdir -p "$_gst/cases/unknown_predicate"
+    awk -F '\t' -v OFS='\t' '$1 == "protocol.wl_compositor" { $4 = "fuzzy" } { print }' \
+        "$MANIFEST_PATH" > "$_gst/cases/unknown_predicate/manifest.tsv"
+    _gst_case unknown_predicate FAIL "$_base_ref" "$_base_pks" "manifest_invalid_predicate" "$_gst/cases/unknown_predicate/manifest.tsv"
     if [ "$_ok" = "1" ]; then
         printf 'result=PASS scope=harness-contract-only fixture_backed=yes real_hyprland_execution=no\n' > "$_gst/result.txt"
         receipt "mode=gate-self-test result=PASS scope=harness-contract-only real_hyprland_execution=no"
@@ -1299,12 +1471,15 @@ GUEST_EOF
         _ipc="unknown"
         case "$_socks" in *".socket.sock"*) _ipc="hyprland-socket1" ;; esac
         case "$_socks" in *".socket2.sock"*) _ipc="${_ipc}+socket2" ;; esac
+        if [ "$_ipc" != "unknown" ]; then _ipcsurf="verified:available:$_ipc"; else _ipcsurf="unknown"; fi
         if grep -q '^PIKES-COMPAT: hyprctl_configerrors=' "$_gf/receipt.txt" 2>/dev/null; then
             _ce="$(printf '%s' "$(_rv hyprctl_configerrors)" | tr -d '[:space:]')"
-            if [ -z "$_ce" ]; then _cfg="hyprland-lua-minimal-no-configerrors"; else _cfg="configerrors_present"; fi
+            if [ -z "$_ce" ]; then _cfg="verified:accepted:hyprland-lua-minimal-no-configerrors"; else _cfg="verified:rejected:configerrors_present"; fi
         else
             _cfg="unknown"
         fi
+        _hyprctl_ev="unknown"
+        [ -n "$(_rv hyprctl_version)" ] && _hyprctl_ev="verified:query_works:hyprland-hyprctl"
         {
             printf 'schema=compat-observation/1\n'
             printf 'role=reference\n'
@@ -1316,8 +1491,14 @@ GUEST_EOF
             printf 'client.foot.mapped=%s\n' "$_fm"
             printf 'config.accepted=%s\n' "$_cfg"
             printf 'layer.waybar.mapped=unknown\n'
-            printf 'ipc.surface=%s\n' "$_ipc"
-            printf 'ipc.hyprctl=supported_measured\n'
+            printf 'ipc.surface=%s\n' "$_ipcsurf"
+            printf 'ipc.hyprctl=%s\n' "$_hyprctl_ev"
+            printf 'behavior.clipboard.transfer=unknown\n'
+            printf 'behavior.subsurface.composition=unknown\n'
+            printf 'behavior.global_shortcuts.workflow=unknown\n'
+            printf 'behavior.focus_grab.interaction=unknown\n'
+            printf 'behavior.night_light.color_adjust=unknown\n'
+            printf 'behavior.layer_shell.stock_shell=unknown\n'
             printf 'recovery.worker_restart=not_applicable_no_worker_architecture\n'
         } > "$_obs"
         _hver="$(_rv hyprland_version)"
@@ -1448,9 +1629,15 @@ run_pikes() {
             printf 'client.foot.mapped=unknown\n'
         fi
         printf 'layer.waybar.mapped=unknown\n'
-        printf 'config.accepted=default-session-no-config-fixture\n'
-        printf 'ipc.surface=pikes-native-ctl+adapter\n'
-        printf 'ipc.hyprctl=unsupported_explicit\n'
+        printf 'config.accepted=unverified:default-session-no-config-fixture\n'
+        printf 'ipc.surface=unverified:not_hyprland_surface:pikes-native-ctl+adapter\n'
+        printf 'ipc.hyprctl=unverified:unsupported_explicit:pikes-native-only\n'
+        printf 'behavior.clipboard.transfer=unknown\n'
+        printf 'behavior.subsurface.composition=unknown\n'
+        printf 'behavior.global_shortcuts.workflow=unknown\n'
+        printf 'behavior.focus_grab.interaction=unknown\n'
+        printf 'behavior.night_light.color_adjust=unknown\n'
+        printf 'behavior.layer_shell.stock_shell=unknown\n'
         printf 'recovery.worker_restart=supported_preserves_client_connection\n'
     } > "$_obs"
     printf 'result=PASS observation=%s\n' "$_obs" > "$_pf/result.txt"
@@ -1504,7 +1691,7 @@ run_all() {
         printf 'real_hyprland_executed=%s\n' "$_real"
         printf 'pikes_observation=%s\n' "$([ "$_pk_rc" = "0" ] && echo PASS || echo FAIL)"
         printf 'differential_comparison=%s\n' "$_cmp_status"
-        printf 'comparison_schema=compat-compare/2\n'
+        printf 'comparison_schema=compat-compare/3\n'
         printf 'comparison_summary=%s\n' "${_cmp_summary:-none}"
         printf 'comparison_classification=%s\n' "${_cmp_classification:-none}"
         printf 'comparison_incompleteness=%s\n' "${_cmp_incomplete:-none}"

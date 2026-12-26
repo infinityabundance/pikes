@@ -1538,7 +1538,7 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   1000 smoke and all courts pass); real Hyprland / actual Omarchy shell /
   Xwayland / PAM / physical GPU **NOT RUN (gates OPEN)**.
 
-## Differential compatibility court and release gate status (D68/D72)
+## Differential compatibility court and release gate status (D68/D72/D77/D78)
 
 - **Pinned optional reference layer:** `./lab/run compat-image` builds/verifies
   the optional `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2`
@@ -1556,35 +1556,59 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   mapped, and a real `grim` 320×240 PNG (5585 B, valid magic/IHDR). This is
   synthetic guest DRM/software rendering, **not** physical GPU/scanout or an
   Omarchy session.
-- **Differential harness and classification:** `./lab/run compat-court --mode self-test|reference|guest|pikes|compare|all`
-  defines `compat-observation/1`, a manifest-classified comparator
-  (`compat-compare/2`) and fixture-backed harness self-test (labeled
+- **Semantic/behavioral differential harness and classification:**
+  `./lab/run compat-court --mode self-test|reference|guest|pikes|compare|all`
+  defines `compat-observation/1`, a predicate-aware comparator
+  (`compat-compare/3`) and fixture-backed harness self-test (labeled
   harness-contract-only, **not** Hyprland evidence). The tracked
-  `lab/compat-requirements/requirements-v1.tsv` (`compat-requirements/1`)
-  explicitly classifies all 82 observed row ids into `required_omarchy` (14),
-  `required_app_interop` (30), `optional` (28), `intentional_exclusion` (9)
-  and `pikes_advantage` (1), with 44 `required_for_gate=yes`; unclassified rows
-  are reported and fail the gate. Fresh `--mode all`
-  (`compat-court-1798317020`, 18 s, peak 1,215,819,776 B, `oom_kill=0`):
-  self-test PASS, container BLOCKED, guest RAN, Pikes observation PASS,
-  diagnostic comparison **82 rows: 9 MATCH, 71 DIFF, 1 UNKNOWN, 1
-  ARCHITECTURAL_DIFFERENCE** (`recovery.worker_restart` is a Pikes
-  architecture advantage, not equivalence). Real Omarchy shell/plugins/config/
-  IPC/Xwayland, real supervisor fallback integration and performance
-  comparison remain **NOT RUN / OPEN**.
+  `lab/compat-requirements/requirements-v2.tsv` (`compat-requirements/2`)
+  explicitly classifies all 88 observed row ids into `required_omarchy` (21),
+  `required_app_interop` (32), `optional` (28), `intentional_exclusion` (6)
+  and `pikes_advantage` (1), with 53 `required_for_gate=yes` (39
+  `version_ge:<min>`, 9 `behavioral`, 5 `exact`). Acceptance is behavioral and
+  client-required version interoperability, not identical implementation:
+  `version_ge` floors allow Pikes to differ from Hyprland's advertised version;
+  `behavioral` requires explicit `verified:<outcome>[:<mechanism>]` end-to-end
+  evidence on both sides, ignores mechanism differences, and never accepts
+  presence-only/object-graph/global tokens. Unknown/unsupported predicates,
+  missing evidence and unclassified rows fail the gate. Fresh `--mode all`
+  (`compat-court-1798321586`, 23 s, peak 959,889,408 B, `oom_kill=0`):
+  self-test PASS, container BLOCKED, guest real Hyprland 0.57.2 RAN, Pikes
+  observation PASS, diagnostic comparison **88 rows: 13 MATCH, 67 DIFF,
+  7 UNKNOWN, 1 ARCHITECTURAL_DIFFERENCE** (`recovery.worker_restart` is a
+  Pikes architecture advantage, not equivalence). Real Omarchy shell/plugins/
+  config/IPC/Xwayland, real supervisor fallback integration and performance
+  comparison remain **NOT RUN / OPEN**. Pinned sparse-fixture source audit
+  (`docs/compatibility-audit.md`) provisionally reclassifies
+  `hyprland_global_shortcuts_manager_v1` and
+  `hyprland_focus_grab_manager_v1` as `required_omarchy` (observed stock shell
+  use) and `hyprland_ctm_control_manager_v1` as provisional `required_omarchy`
+  pending live `hyprsunset`/shell confirmation.
 - **Fail-closed release compatibility gate:** `./lab/run compat-gate [--self-test | --reference PATH --pikes PATH]`
-  validates observation/report schema, manifest classification and counts, and
-  fails when any gating required row is DIFF/UNKNOWN/missing, any observed row
-  is UNCLASSIFIED, or inputs/reports are empty/incomplete/truncated/
-  inconsistent; optional/intentional_exclusion/pikes_advantage non-matches are
-  reported non-gating. Gate self-test
-  (`compat-gate-1798317017`) PASS (15 fixture cases, harness-contract only).
-  Fresh gate on the real observation pair (`compat-gate-1798317039`) is
-  **FAIL** (honest open state): required_total=44, required_match=9,
-  required_failed=35 (26 missing values, 8 DIFF, 1 UNKNOWN), unclassified=0
-  (12 `required_omarchy` + 23 `required_app_interop` failures). No requirement
-  was weakened to force a pass; see `docs/contracts.md` §35.1, D72 and
+  validates observations/report schema, manifest predicates/classification and
+  counts, and fails when any gating required row is DIFF/UNKNOWN/missing/
+  behavior-not-proven/version-below-floor, any observed row is UNCLASSIFIED,
+  or inputs/reports are empty/incomplete/truncated/inconsistent;
+  optional/intentional_exclusion/pikes_advantage non-matches are reported
+  non-gating. Gate self-test (`compat-gate-1798321567`) PASS (23 fixture cases
+  covering semantic version, behavioral presence-only fail, mechanism-
+  equivalent pass, config equivalence/diff and unknown predicate, harness-
+  contract only). Fresh gate on the real observation pair
+  (`compat-gate-1798321612`) is **FAIL** (honest open state):
+  required_total=53, required_match=13, required_failed=40 (29 missing values,
+  3 behavioral not proven, 7 UNKNOWN, 1 DIFF), behavioral 0/9 proven,
+  unclassified=0 (18 `required_omarchy` + 22 `required_app_interop` failures).
+  No requirement was weakened to force a pass; see `docs/contracts.md`
+  §35.1/§35.2, D72/D77/D78, `docs/compatibility-audit.md` and
   `docs/evidence.md`.
+- **Executable behavioral court contracts:** `./lab/run compat-behavior`
+  runs one contract per required behavioral capability (clipboard, subsurfaces,
+  global shortcuts, focus grab, night light, stock-shell layer, config/IPC
+  semantic) against the pinned fixture read-only and reports honest statuses.
+  It is currently **OPEN 9/9, 0 PASS** (`compat-behavior-1798321583`, exit 3):
+  no end-to-end behavioral probe is proven for Pikes yet and presence/global
+  evidence is never a pass. Real waybar Pikes layer-court is separate subset
+  evidence, not stock Omarchy shell behavior.
 
 ## Lab usage
 
@@ -1607,7 +1631,8 @@ host. There is no Python anywhere.
 ./lab/run session-fallback-court  # P0 simplified session-supervisor contract court (11 scenarios): fresh-auth startup fallback + production env preservation/user XDG_RUNTIME_DIR ownership, reauth after lock/session start, non-destructive missed probes, retirement proof/stubborn survivor, fallback failure bounded, authorized hung termination, spawn-failed taxonomy, unique per-launch runtime namespace (feature lock-fixture,lab-hooks; labeled contract test, NOT real Hyprland execution)
 ./lab/run compat-image  # explicit bounded network phase: build/verify optional pinned Hyprland 0.57.2 reference layer (primary image unchanged)
 ./lab/run compat-court [--mode self-test|reference|guest|pikes|compare|all]  # differential compatibility court foundation: fixture self-test (harness only), real pinned Hyprland container/guest attempt, Pikes observation, manifest-classified typed comparison (diagnostic)
-./lab/run compat-gate [--self-test | --reference PATH --pikes PATH]  # fail-closed release compatibility gate: required-row DIFF/UNKNOWN/missing, unclassified rows, or empty/incomplete/malformed observations/reports FAIL; --self-test is fixture-only harness contract
+./lab/run compat-gate [--self-test | --reference PATH --pikes PATH]  # fail-closed release compatibility gate (compat-requirements/2 predicates, compat-compare/3): required-row DIFF/UNKNOWN/missing/behavior-not-proven/version-below-floor, unclassified rows, or empty/incomplete/malformed observations/reports FAIL; --self-test is fixture-only harness contract
+./lab/run compat-behavior  # executable behavioral court contracts for required behavioral rows; reports honest OPEN until real end-to-end probes execute (presence is never a pass)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
@@ -1673,9 +1698,11 @@ than hidden; not physical GPU/R2/R3);
 layer (explicit bounded network phase; primary image unchanged) and
 `./lab/run compat-court --mode ...` runs the differential compatibility
 foundation (offline; fixture self-test, container reference attempt, bounded
-QEMU TCG guest real-Hyprland reference, Pikes observation, manifest-classified
-diagnostic comparison), and `./lab/run compat-gate ...` runs the fail-closed
-release compatibility gate (or fixture-only gate self-test).
+QEMU TCG guest real-Hyprland reference, Pikes observation, semantic/behavioral
+manifest-classified diagnostic comparison), `./lab/run compat-gate ...` runs the
+fail-closed release compatibility gate (or fixture-only gate self-test), and
+`./lab/run compat-behavior` runs the executable behavioral court contracts
+(honest OPEN/contract-only status; presence is never a pass).
 `./lab/run bench` runs all five paths
 including `wayland_split_arena`, `./lab/run app-court` runs the bounded offline
 unmodified `foot` terminal app court (idle and active `restore_pause`

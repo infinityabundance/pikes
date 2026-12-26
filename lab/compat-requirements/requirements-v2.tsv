@@ -1,0 +1,123 @@
+# Pikes compatibility requirement classification manifest (semantic/behavioral).
+#
+# Schema: compat-requirements/2
+# Format (TSV, no header row):
+#   row_id<TAB>category<TAB>required_for_gate<TAB>predicate<TAB>rationale
+# Categories (closed set): required_omarchy, required_app_interop, optional,
+#   intentional_exclusion, pikes_advantage
+# required_for_gate must be yes for required_omarchy/required_app_interop rows
+# that gate release compatibility; optional/intentional_exclusion/
+# pikes_advantage rows are always non-gating.
+#
+# Predicates (closed set; unknown/unsupported predicates fail validation):
+#   exact
+#     Identity required; Pikes value must equal the reference value.
+#   version_ge:<min>
+#     Protocol/interoperability version requirement. Both sides must carry a
+#     numeric version and advertise at least <min>. The reference version is
+#     NOT required to be reproduced; the version actually required for client
+#     interoperability is the acceptance floor.
+#   behavioral
+#     End-to-end behavioral evidence. Observation value grammar is
+#     verified:<outcome>[:<mechanism>]. Mechanism is ignored for equivalence
+#     (different implementations may match), both sides must be verified with a
+#     positive (non-failure) outcome, and the outcomes must agree. Presence-only
+#     or object-graph-only tokens (presence_only:, present:, unverified:,
+#     object_graph_only:, global_only:) or unverified mechanism strings never
+#     match; literal `unknown` is UNKNOWN; missing evidence fails.
+#
+# Every observed differential row must appear explicitly. An observed row that
+# is absent here is reported UNCLASSIFIED and fails the release compatibility
+# gate. Rationales are grounded in the pinned Omarchy Quattro v4.6.3 sparse
+# fixture and the source audit in docs/compatibility-audit.md; live unmodified
+# Omarchy shell execution remains NOT RUN and requirement minima are
+# provisional pending live client/shell probes.
+schema=compat-requirements/2
+behavior.clipboard.transfer	required_app_interop	yes	behavioral	End-to-end clipboard behavior: actual clipboard content transferred between unmodified applications (stock Omarchy clipboard plugin uses wl-paste/wl-copy plus wl_data_device/data-control); presence of the data-device object graph or global alone is not proof.
+behavior.focus_grab.interaction	required_omarchy	yes	behavioral	Dock and popup interaction preserves expected focus behavior when the stock Omarchy shell uses HyprlandFocusGrab (shell/Ui/PopupCard.qml:89, shell/plugins/dock/DockWindow.qml:395); thin protocol handler translates into typed native focus semantics, authority retains focus invariants.
+behavior.global_shortcuts.workflow	required_omarchy	yes	behavioral	Unmodified Omarchy shortcut workflow executes (shell/shell.qml:1886 GlobalShortcut over default/omarchy/shortcuts); Quickshell requires hyprland_global_shortcuts_manager_v1; behavior outcome, not protocol object presence, is acceptance.
+behavior.layer_shell.stock_shell	required_omarchy	yes	behavioral	Stock Omarchy shell displays and behaves correctly on layer shell (PanelWindow bar/dock/background/overlay/lock surfaces); real waybar Pikes layer-court is separate subset evidence, not stock Omarchy shell behavior.
+behavior.night_light.color_adjust	required_omarchy	yes	behavioral	Actual color adjustment through the supported renderer/backend (Omarchy nightlight service invokes hyprctl hyprsunset temperature; hyprsunset/CTM consumer not installed in the pinned sparse fixture); color transform belongs in renderer/backend, not authority.
+behavior.subsurface.composition	required_app_interop	yes	behavioral	Correct subsurface composition, positioning and synchronized commits for real toolkits/applications; wl_subcompositor presence-only is explicitly not behavioral compatibility.
+client.count	required_app_interop	yes	exact	Real unmodified Wayland clients must map as observable windows in the shared workflow; same workload fixture count is identity.
+client.foot.mapped	required_app_interop	yes	exact	Real unmodified foot terminal must map under both implementations for the shared fixture.
+config.accepted	required_omarchy	yes	behavioral	Validated Hyprland config translation (including the required Lua subset) is target workflow 7/8; acceptance is resulting behavior (verified:<outcome>:<mechanism>) with differing mechanisms allowed, not byte-identical config surface equality; unsupported keys must fail explicitly.
+ipc.hyprctl	required_omarchy	yes	behavioral	hyprctl query/command translation for observed Omarchy shell/plugins is target workflow 4; semantic equivalence of observable query/command workflows is required, different internal implementation allowed.
+ipc.surface	required_omarchy	yes	behavioral	Hyprland .socket/.socket2 IPC/event surface and observed shell IPC workflows needed by Omarchy shell/plugins are target workflow 4; observable workflow outcome is required, mechanism may differ.
+layer.waybar.mapped	required_omarchy	yes	exact	Layer-shell panel mapping is required for Omarchy shell/bar target workflow 3/5; same fixture panel must map under both implementations.
+protocol.ext_background_effect_manager_v1	optional	no	version_ge:1	Background blur/effect extension is optional visual-effects functionality, not required for Omarchy v4.6.3 compatibility.
+protocol.ext_data_control_manager_v1	required_app_interop	yes	version_ge:1	Clipboard-manager data-control interoperability for stock Omarchy utilities (clipboard/primary transfer, target workflow 10); protocol version prerequisite only, behavioral clipboard evidence is independent.
+protocol.ext_foreign_toplevel_image_capture_source_manager_v1	required_app_interop	yes	version_ge:1	Window image-capture source for portal/screenshot workflows (capture target workflow 10).
+protocol.ext_foreign_toplevel_list_v1	required_app_interop	yes	version_ge:1	Standard foreign-toplevel export for task lists/portals (target workflow 10).
+protocol.ext_idle_notifier_v1	required_omarchy	yes	version_ge:1	Idle notification drives Omarchy idle/lock UI (Quickshell IdleMonitor in shell/plugins/services/idle/Service.qml:273 and lock Service.qml:889; target workflow 5).
+protocol.ext_image_copy_capture_manager_v1	required_app_interop	yes	version_ge:1	Standard screencopy/capture for portals and stock screenshot workflows (target workflow 10).
+protocol.ext_output_image_capture_source_manager_v1	required_app_interop	yes	version_ge:1	Output capture source for standard image-copy capture (target workflow 10).
+protocol.ext_session_lock_manager_v1	required_omarchy	yes	version_ge:1	Fail-closed session-lock surface protocol needed by Omarchy lock UI (Quickshell WlSessionLock/WlSessionLockSurface in shell/plugins/lock/Service.qml:492,526; target workflow 5/13).
+protocol.ext_workspace_manager_v1	optional	no	version_ge:1	Standard workspace protocol not observed as the pinned Omarchy shell workspace path (shell uses Quickshell.Hyprland workspace IPC); Hyprland IPC/config translation owns the target workspace workflow.
+protocol.hyprland_ctm_control_manager_v1	required_omarchy	yes	version_ge:1	PROVISIONAL reclassification from intentional_exclusion: pinned Omarchy nightlight service invokes hyprctl hyprsunset temperature (shell/plugins/services/nightlight/Service.qml:51,60; bin/omarchy-toggle-nightlight) and real Hyprland 0.57.2 exposes this v2 global; hyprsunset consumer is not installed in the pinned sparse fixture, so live shell/hyprsunset confirmation is pending. Thin handler maps into renderer/backend color transforms; renderer owns the transform, authority does not.
+protocol.hyprland_focus_grab_manager_v1	required_omarchy	yes	version_ge:1	Reclassified from intentional_exclusion based on pinned Omarchy source: Quickshell.Hyprland HyprlandFocusGrab is used by stock shell popups (shell/Ui/PopupCard.qml:89) and dock menu (shell/plugins/dock/DockWindow.qml:395) and requires hyprland_focus_grab_manager_v1; live unmodified shell execution pending. Low-level focus invariant remains authority-owned.
+protocol.hyprland_global_shortcuts_manager_v1	required_omarchy	yes	version_ge:1	Reclassified from intentional_exclusion based on pinned Omarchy source: shell/shell.qml:1886 registers GlobalShortcut entries from default/omarchy/shortcuts and Quickshell requires hyprland_global_shortcuts_manager_v1; live unmodified shell execution pending.
+protocol.hyprland_input_capture_manager_v1	intentional_exclusion	no	version_ge:1	Hyprland-private input-capture protocol; no stock Omarchy shell consumer observed in the pinned sparse fixture (screenshot workflows use screen capture paths), standard capture/input workflows remain separate requirements; re-audit if live shell shows a consumer.
+protocol.hyprland_lock_notifier_v1	intentional_exclusion	no	version_ge:1	Hyprland-private lock-notification protocol; pinned Omarchy lock uses ext-session-lock-v1 via WlSessionLock and no lock_notifier consumer was observed; lock state is served over authority/adapter contracts and ext-session-lock.
+protocol.hyprland_surface_manager_v1	intentional_exclusion	no	version_ge:1	Hyprland-private surface-effect protocol; Quickshell supports attached HyprlandWindow surface extensions but no stock Omarchy shell use of HyprlandWindow/visibleMask was observed; renderer/adapter own supported effects without Hyprland-private ABIs.
+protocol.hyprland_toplevel_export_manager_v1	intentional_exclusion	no	version_ge:1	Hyprland-private toplevel-export protocol; no stock Omarchy shell consumer observed (shell restart cover uses ScreencopyView; standard wlr/ext capture covers required screenshot workflows); re-audit if live shell uses window previews.
+protocol.hyprland_toplevel_mapping_manager_v1	intentional_exclusion	no	version_ge:1	Hyprland-private toplevel mapping protocol; Quickshell binary binds it and shell reads HyprlandToplevel.wayland (shell/plugins/dock/Dock.qml:100) while standard foreign-toplevel protocols cover ToplevelManager, but live unmodified shell execution is needed to confirm whether this private mapping is genuinely required; provisional exclusion, pending live audit.
+protocol.hyprland_workspace_image_capture_source_manager_v1	intentional_exclusion	no	version_ge:1	Hyprland-private workspace capture-source protocol excluded; standard ext/wlr capture protocols cover supported capture workflows.
+protocol.org_kde_kwin_server_decoration_manager	optional	no	version_ge:1	Legacy KDE server-decoration fallback; xdg-decoration is the required application-interop path.
+protocol.vicinae_hotkey_manager_v1	optional	no	version_ge:1	Third-party launcher hotkey protocol; not required by pinned Omarchy default workflows.
+protocol.wl_compositor	required_app_interop	yes	version_ge:4	Core surface composition protocol required by every Wayland app; >=4 is the provisional floor for bound/damage semantics (Pikes advertises 5, reference 6; client version probe pending).
+protocol.wl_data_device_manager	required_app_interop	yes	version_ge:3	Clipboard and drag-and-drop protocol required by stock apps (target workflow 10); version floor only; behavioral clipboard transfer is a separate required row.
+protocol.wl_drm	optional	no	version_ge:1	Legacy buffer protocol; modern apps and the accelerated path use zwp_linux_dmabuf_v1.
+protocol.wl_output	required_app_interop	yes	version_ge:4	Output geometry/scale/mode/name discovery required by apps and monitor workflows; <=4 observed on both sides.
+protocol.wl_seat	required_app_interop	yes	version_ge:5	Keyboard/pointer seat protocol required by all real apps and Omarchy input workflows; >=5 provisional floor (Pikes 5, reference 9).
+protocol.wl_shm	required_app_interop	yes	version_ge:1	Shared-memory buffers required by software and real Wayland clients; v1 core is the floor.
+protocol.wl_subcompositor	required_app_interop	yes	version_ge:1	Subsurface composition used by real toolkits and applications; version floor only; behavioral subsurface composition is a separate required row.
+protocol.wp_alpha_modifier_v1	optional	no	version_ge:1	Per-surface alpha/opacity modifier is optional visual-effects functionality, not core compatibility.
+protocol.wp_color_manager_v1	optional	no	version_ge:1	Advanced color/HDR management is not required by pinned Omarchy v4.6.3 default workflows.
+protocol.wp_commit_timing_manager_v1	optional	no	version_ge:1	Commit-timing optimization is not required for compatibility correctness.
+protocol.wp_content_type_manager_v1	optional	no	version_ge:1	Content-type hints are optional presentation metadata.
+protocol.wp_cursor_shape_manager_v1	required_app_interop	yes	version_ge:1	Cursor-shape negotiation used by real applications and shell surfaces.
+protocol.wp_drm_lease_device_v1	optional	no	version_ge:1	DRM lease protocol for specialized VR/direct-display clients; not required by pinned workflows.
+protocol.wp_fifo_manager_v1	optional	no	version_ge:1	FIFO barrier presentation optimization is not required for compatibility.
+protocol.wp_fractional_scale_manager_v1	required_app_interop	yes	version_ge:1	Fractional-scale/viewporter support is listed in target Wayland completeness (workflow 10).
+protocol.wp_linux_drm_syncobj_manager_v1	optional	no	version_ge:1	Explicit-sync optimization is not required for core app compatibility; the physical GPU path remains a separate gate.
+protocol.wp_pointer_warp_v1	optional	no	version_ge:1	Pointer-warp extension is optional for compatibility.
+protocol.wp_presentation	optional	no	version_ge:1	Presentation feedback/timing is optional and not required for functional compatibility.
+protocol.wp_security_context_manager_v1	optional	no	version_ge:1	Sandbox client security-context protocol is optional for pinned workflows.
+protocol.wp_single_pixel_buffer_manager_v1	required_app_interop	yes	version_ge:1	Common solid-color buffer helper used by real toolkits and shell surfaces.
+protocol.wp_tearing_control_manager_v1	optional	no	version_ge:1	Tearing-control optimization is optional and not required for compatibility.
+protocol.wp_viewporter	required_app_interop	yes	version_ge:1	Viewport scaling/cropping required by apps and the fractional-scale path (workflow 10).
+protocol.xdg_activation_v1	required_app_interop	yes	version_ge:1	Client activation/focus handoff required by real apps and shell launchers.
+protocol.xdg_system_bell_v1	optional	no	version_ge:1	System-bell extension is optional for compatibility.
+protocol.xdg_toplevel_tag_manager_v1	optional	no	version_ge:1	Toplevel tag metadata extension is optional for compatibility.
+protocol.xdg_wm_base	required_app_interop	yes	version_ge:1	xdg-shell toplevel/popup contract required by every stock app; v1 core is the version floor, while popup/configure behavior remains an open behavioral gap in the lab profile and is not implied compatible by this version row.
+protocol.xdg_wm_dialog_v1	required_app_interop	yes	version_ge:1	Modal dialog role extension used by stock GTK/Qt applications.
+protocol.xwayland_shell_v1	required_omarchy	yes	version_ge:1	Xwayland integration for stock X11 applications/configurations is explicit target workflow 11.
+protocol.xx_hotkey_manager_v1	optional	no	version_ge:1	Third-party hotkey protocol optional; not required by pinned Omarchy default workflows.
+protocol.zwlr_data_control_manager_v1	required_app_interop	yes	version_ge:1	Clipboard-manager data-control interoperability required by stock Omarchy clipboard workflows; version floor only, behavioral clipboard transfer is separate.
+protocol.zwlr_foreign_toplevel_manager_v1	required_omarchy	yes	version_ge:1	Foreign-toplevel window list used by Quickshell Wayland ToplevelManager (shell/services/AppLibrary.qml:279, shell/plugins/bar/widgets/ActiveWindow.qml:12) and Omarchy bar/dock task UI (target workflows 2/5).
+protocol.zwlr_gamma_control_manager_v1	optional	no	version_ge:1	Gamma/night-light legacy control is not the observed stock Omarchy nightlight path (nightlight uses hyprctl hyprsunset); optional control surface.
+protocol.zwlr_layer_shell_v1	required_omarchy	yes	version_ge:4	Layer-shell panels/bars/OSD are required for Omarchy shell target workflow 3/5; >=4 provisional floor (Pikes 4, reference 5); behavioral stock-shell layer court is a separate required row.
+protocol.zwlr_output_manager_v1	required_omarchy	yes	version_ge:1	Output/monitor management protocol for the monitor configuration subset (target workflow 3).
+protocol.zwlr_output_power_manager_v1	optional	no	version_ge:1	Output power/DPMS extension is optional for compatibility.
+protocol.zwlr_screencopy_manager_v1	required_omarchy	yes	version_ge:1	Real Omarchy screenshot workflow (shell restart-cover.qml ScreencopyView; grim/wlr-screencopy) requires capture support (target workflow 5/10).
+protocol.zwlr_virtual_pointer_manager_v1	optional	no	version_ge:1	Virtual-pointer injection is used by testing/tools, not a stock app requirement.
+protocol.zwp_idle_inhibit_manager_v1	required_omarchy	yes	version_ge:1	Clients inhibit idle during media/desktop workflows required by target desktop behavior.
+protocol.zwp_input_method_manager_v2	optional	no	version_ge:1	IME engine protocol is optional; text-input client protocols v1/v3 are required for IME/text-input interop (Omarchy default fcitx5 config exists but shell/input-method workflow pending).
+protocol.zwp_keyboard_shortcuts_inhibit_manager_v1	required_app_interop	yes	version_ge:1	Keyboard-shortcuts inhibit used by browsers/VMs and stock apps (workflow 10).
+protocol.zwp_linux_dmabuf_v1	required_app_interop	yes	version_ge:1	DMA-BUF buffer sharing required by accelerated/stock apps (target workflow 10/13).
+protocol.zwp_pointer_constraints_v1	required_app_interop	yes	version_ge:1	Pointer lock/constraints required by browsers, games and real apps.
+protocol.zwp_pointer_gestures_v1	optional	no	version_ge:1	Touchpad gesture protocol is optional for pinned app compatibility.
+protocol.zwp_primary_selection_device_manager_v1	required_app_interop	yes	version_ge:1	Primary-selection clipboard required by stock apps (target workflow 10); version floor only, behavioral transfer evidence separate.
+protocol.zwp_relative_pointer_manager_v1	required_app_interop	yes	version_ge:1	Relative pointer motion required by games/3D apps.
+protocol.zwp_tablet_manager_v2	optional	no	version_ge:1	Tablet/touch devices are required only as actually needed by the pinned release; no observed tablet workflow yet.
+protocol.zwp_text_input_manager_v1	required_app_interop	yes	version_ge:1	Legacy text-input/IME client protocol used by stock toolkits (workflow 10).
+protocol.zwp_text_input_manager_v3	required_app_interop	yes	version_ge:1	Modern text-input/IME client protocol required by stock apps and shell (workflow 10).
+protocol.zwp_virtual_keyboard_manager_v1	optional	no	version_ge:1	Virtual-keyboard injection is used by testing/tools, not a stock app requirement.
+protocol.zxdg_decoration_manager_v1	required_app_interop	yes	version_ge:1	xdg-decoration negotiation for client/server decorations required by stock apps/CSD (workflow 10).
+protocol.zxdg_exporter_v2	optional	no	version_ge:1	Session/sandbox export protocol is optional for pinned workflows.
+protocol.zxdg_importer_v2	optional	no	version_ge:1	Session/sandbox import protocol is optional for pinned workflows.
+protocol.zxdg_output_manager_v1	required_app_interop	yes	version_ge:3	Output name/description/geometry protocol used by panels and real apps (Pikes 3, reference 3).
+recovery.worker_restart	pikes_advantage	no	exact	Replaceable-worker recovery preserving client connections is a Pikes architecture advantage; the reference has no worker architecture, so ARCHITECTURAL_DIFFERENCE is not compatibility equivalence.
+workspace.active	required_omarchy	yes	exact	Active workspace selection is core Omarchy workspace behavior (target workflow 2); same fixture identity.
+workspace.count	required_omarchy	yes	exact	Workspace count/switch behavior required by Omarchy workspace workflows (target workflow 2); fixed default count differences are a real behavioral gap, not a mechanism detail.
