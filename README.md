@@ -53,11 +53,12 @@ separate authority-state/layout/presentation generations, bounded rollback
 history, session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
 `accepted`/`presented_worker_confirmed`/`scanout_kernel_confirmed`
-confirmation levels; `docs/contracts.md` §32/§33/§34, D58/D59/D62/D63/D66/D69). Permanent architecture regression budgets
+confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
-dependencies, binary size, control-plane interference) are documented in
-`docs/architecture-budget.md` and gated by `./lab/run budget`/`footprint` and
-`tests/architecture_budget.rs` (D67). The optional Propose/model/LLM stage,
+dependencies, binary size, control-plane interference and repeated statistical
+performance targets) are documented in `docs/architecture-budget.md` and gated
+by `./lab/run budget`/`footprint`/`perf-court` and
+`tests/architecture_budget.rs` (D67/D73). The optional Propose/model/LLM stage,
 general config transactions and an agent proposal engine are NOT IMPLEMENTED.
 
 **Current milestone: M0 vertical slice plus M1 headless synthetic seat/input,
@@ -299,19 +300,26 @@ This is not a daily-driver compositor yet.
   presentation evidence) and `tests/control_plane.rs` 6 default tests pass.
 - **Permanent architecture budgets and presentation extraction** (`lab/budgets.env`,
   `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs`,
-  `docs/architecture-budget.md`, `./lab/run budget`/`footprint`, D67/D71):
+  `tests/perf_court.rs`, `docs/architecture-budget.md`,
+  `./lab/run budget`/`footprint`/`perf-court`, D67/D71/D73):
   executable regression gates for trusted production SLOC (25,305 SLOC/34
   files; total ≤26,500, per-module ≤6,000, focused control budgets), authority
-  ready RSS (4,400–4,516 KiB vs 6,144 KiB budget), 400 ms idle CPU/context
-  switches (observed 0/0), steady-state arena allocations/copying (minflt 0,
-  one slot per frame, zero retiring slots, exact snapshot volume), dependency
-  count (64 normal/70 all/125 lock packages), binary size (28,004,520 B
-  unstripped / 2,835,952 B stripped vs 30,000,000/3,145,728 B budgets) and
-  release control-plane interference (2 sustained readers; concurrent frame
-  p99 within conservative 5×+50 ms bound; synthetic-key dispatch within
-  250 ms). Trusted authority artifact footprint is distinguished from complete
-  deployment footprint (split authority+worker RSS ~8.2 MiB idle) in
-  `docs/architecture-budget.md`. Prose/schema descriptions and capabilities
+  ready RSS (4,604–4,616 KiB fresh vs 6,144 KiB budget), 400 ms idle CPU/
+  context switches (observed 0/0), steady-state arena allocations/copying
+  (minflt 0, one slot per frame, zero retiring slots, exact snapshot volume),
+  dependency count (64 normal/70 all/125 lock packages), binary size
+  (28,004,520 B unstripped / 2,835,952 B stripped vs 30,000,000/3,145,728 B
+  budgets), release control-plane interference outer safety ceilings (2
+  sustained readers; concurrent frame p99 within conservative 5×+50 ms bound;
+  synthetic-key dispatch within 250 ms) and D73 tightened statistical targets
+  (5 patterns × 5 interleaved paired trials: frame p50 delta ≤1 ms, p99 delta
+  ≤2 ms, concurrent frame p99 ≤5 ms, input p99 ≤2 ms, control p99 ≤2 ms with
+  0 errors, ≥1,000 frames/s and ≥5,000 control requests/s; observed worst
+  fresh frame p99 ~0.62 ms / input p99 ~0.61 ms / control p99 ~0.68 ms, zero
+  errors; fairness investigation found no material starvation and left D35
+  budgets unchanged). Trusted authority artifact footprint is distinguished
+  from complete deployment footprint (split authority+worker RSS ~8.2 MiB idle)
+  in `docs/architecture-budget.md`. Prose/schema descriptions and capabilities
   rendering live in presentation-only `src/core/control_presentation.rs`;
   typed validation and canonical JSON stay in the authority. These are lab
   regression bounds, not hardware or real-time guarantees.
@@ -1760,6 +1768,7 @@ tests/
   faults_extended.rs     # ignored 100,000-recovery headless, WM-enabled and integrated new-path suites (suites, shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
+  perf_court.rs          # ignored D73 repeated interleaved paired statistical control-plane performance court (run via ./lab/run perf-court / budget)
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock
   session-supervisor-fixture.sh # P0 POSIX sh contract fixture: fallback-* and stubborn process-group survivor authority (NOT real Hyprland, no host effect)
   journal_export.sh      # external bounded/redacted POSIX sh+awk diagnose->JSON lab export fixture consuming `pikes diagnose --schema` (offline-tested, not a daemon, not a production protocol)

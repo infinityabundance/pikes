@@ -6017,3 +6017,194 @@ storage are now implemented).
   complete set of future observed requirements and must evolve; optional
   DIFF rows are non-gating by decision, not support; the real release gate is
   OPEN / FAIL.
+
+## Record: repeated statistical control-plane performance court with tighter latency targets and fairness investigation (D73, working tree on 59279b0)
+
+- **Scope of change:** no production Rust source, Cargo manifest/lock,
+  protocol or shared authority/event-loop behavior changed. Added
+  `tests/perf_court.rs` (ignored bounded statistical court: 5 patterns × 5
+  interleaved paired trials, 100 frames + 100 input samples per phase, real
+  Wayland SHM client over release software/arena authority+worker, separate
+  reader noise/load driver threads using public bounded `pikes::ctl`); updated
+  `lab/budgets.env` (`PERF_COURT_*` tighter targets + outer ceilings retained),
+  `lab/budget.sh` (runs perf court with `--ignored --exact`), `lab/run`
+  (`perf-court` command/help/dispatch), `lab/manifest.env`
+  (`PIKES_PERF_COURT_TIMEOUT=600`); docs
+  `architecture-budget.md`, `contracts.md` §34/§36, `decisions.md` D73,
+  `control-plane.md`, `README.md`. No new dependency, no Python, offline bounded
+  lab only.
+- **Commands actually run (all through `./lab/run` inside the bounded Docker
+  lab; no host cargo/tests/installs; no Python; offline execution):**
+
+  | Command | Result | Fresh artifact / notes |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | `doctor-1798317695`; 4 GiB/0 swap/2 CPU/256 PID, uid/gid 1000, no devices/network/Python, pinned image/Omarchy v4.6.3, fresh |
+  | `./lab/run fmt-fix` / `fmt` | **PASS** | `fmt-fix-1798317558`, `fmt-1798317560` |
+  | `./lab/run clippy` | **PASS** | default `--all-targets -D warnings` incl. new `tests/perf_court.rs`; `clippy-1798317561` |
+  | `./lab/run shell -- cargo clippy --locked --offline --features lock-fixture,lab-hooks,accelerated-gl --all-targets -- -D warnings` | **PASS** | feature clippy; `shell-1798317561` |
+  | `./lab/run shell -- sh -n /pikes/lab/run` and `... /pikes/lab/budget.sh` | **PASS** | `shell-1798317696` |
+  | `./lab/run test` | **PASS** | **270 passed / 0 failed / 25 ignored** (new ignored perf court included), 29 s container, peak 357,191,680 B, `oom_kill=0` (`test-1798317580`) |
+  | `./lab/run faults` | **PASS** | `faults-1798317614`: copy **101/101**, arena **101/101** |
+  | `./lab/run app-court` / `wm-court` / `layer-court` / `lock-court` | **PASS** | 2/2, 2/2, 2/2, 4/4 (`app-court-1798317616`, `wm-court-1798317617`, `layer-court-1798317617`, `lock-court-1798317618`) |
+  | `./lab/run fallback-court` / `omarchy-court` / `control-plane-court` / `session-fallback-court` | **PASS** | 7/7, 1/1, **3/3**, 9/9 (`fallback-court-1798317619`, `omarchy-court-1798317623`, `control-plane-court-1798317624`, `session-fallback-court-1798317625`) |
+  | `./lab/run perf-court` ×5 fresh after final formatting/refactor | **PASS 5/5** | `perf-court-1798317565`, `-1798317568`, `-1798317569`, `-1798317571`, `-1798317572`; each 25 paired trials, 1 passed/0 failed/1 ignored in ~1.2 s test, container 1 s, peak ~29–30 MB, `oom_kill=0`; all `perf_court: budget=PASS` |
+  | `./lab/run budget` | **PASS** | `budget-1798317650`, 5 s, peak 67,219,456 B, `oom_kill=0`; SLOC 25,305/34 files; deps 64/70/125; binary 28,004,520/2,835,952 B; ready RSS 4,604 KiB; idle 0 ns/0 switches; arena minflt 0, 5,200 slots, 0 retiring, 384,000,000 snapshot bytes; outer interference 598 ok/0 err PASS; **perf-court tighter targets PASS** |
+  | `./lab/run footprint` | **PASS** | `footprint-1798317662`, peak 67,133,440 B; unstripped **28,004,520 B**, stripped **2,835,952 B**, savings **25,168,568 B**; deps 64/70; hooks absent; hook flags rejected; supervisor fail-closed exit 3 `auth_required`/`unknown`; diagnose 1815 B/schema/export yes; baseline RSS **4,616 KiB** |
+  | `./lab/run bench` | **PASS** | **15/15** release tests, 5 s, peak 30,101,504 B, `oom_kill=0` (`bench-1798317662`); arena/idle budgets PASS; outer interference 637 ok/0 err, frame p50/p99 116.2/257.1 → 181.3/273.4 µs, input 42.5→58.0 µs |
+  | bounded integrated smoke 1000/1000 | **NOT RUN** | no production authority/control/event-loop change; diff is new test + lab budget/launcher + budgets/docs; perf-court exercises the unchanged shared authority/worker session |
+  | `./lab/run drm-session-court --count 2` | **NOT RUN** | only test/lab/budgets/docs changed; no shared authority/IPC hot path changed |
+  | full 100,000-recovery campaigns | **NOT RUN** | recovery/epoch/fencing/worker IPC state machines unchanged |
+
+- **Methodology (exact):** `tests/perf_court.rs::control_plane_performance_court`
+  launches one `--wm` release authority + software presentation worker over
+  `arena` transport, connects a real `WmFixtureClient` with seat, commits an
+  initial solid frame and waits quiescent/keyboard focus. It runs 5 patterns ×
+  5 trials; trial order alternates baseline-first/concurrent-first per
+  pattern+trial. Each phase measures 100 deterministic unique 320×240 solid
+  frames and 100 synthetic-key press/release samples (50 pairs). **Frame
+  latency** = `Instant::now()` before `commit_solid` until an independent
+  observer reads a checksummed published output header whose full pixel slot
+  matches the independently predicted solid scene (includes Wayland commit,
+  snapshot/IPC, worker composition/output write, callback/release waits and
+  verification; header changes polled with yield/20 µs backoff, full frame read
+  only on change). **Input dispatch latency** = start before `ctl synthetic-key`
+  press/release until the real Wayland client records the key event. **Control
+  load patterns:** `single_reader` 1 mixed request thread (inspect
+  workspace/scene/renderer/resources/policies/recovery/metrics, inspect
+  surface --explain, events since 0, validate layout.move_window);
+  `multi_reader` 4 mixed threads; `large_response` 3 threads cycling
+  capabilities/inspect scene/resources/recovery/events; `many_connections` 6
+  large-response threads (near 8-slot cap); `connection_churn` 1 legitimate
+  mixed reader + 1 noise thread holding 3 partial/idle connections recycled at
+  300 ms and issuing oversized-line (640 B), garbage bytes, truncated
+  `status`/`journal`/unknown-command connections. Reader threads use
+  `pikes::ctl::control_request` (one bounded request per connection), validate
+  the canonical envelope on first response and check bounded JSON envelopes
+  thereafter; transport failures/non-canonical responses count as legitimate
+  errors; noise drops are counted separately. Per-phase authority+worker CPU is
+  summed per-task `schedstat` ns (fallback `/proc` ticks×10 ms), context
+  switches from `/proc/<pid>/status`, and driver-process CPU from
+  `CLOCK_PROCESS_CPUTIME_ID`. Reported metrics: per-trial and pooled
+  p50/p95/p99/max, per-trial mean/sd/min/max spreads, response bytes, noise
+  attempts, CPU/context switches, invariants (worker PID unchanged, accepted/
+  active connections 1, zero rejected/stale/duplicate commits,
+  `control_pending=0`, FD growth ≤8).
+- **Representative per-trial results (`perf-court-1798317572/console.log`;
+  frame/input latencies in µs; order B=baseline_first, C=concurrent_first;
+  `ctl` is concurrent pooled p99 µs):**
+
+  | Pattern | Trial/order | Frame p50 B→C | Frame p99 B→C | Input p99 B→C | Control p99 | Control ok/err |
+  |---|---|---|---|---|---|---|
+  | single_reader | 0/B | 89.8→103.2 | 241.6→199.9 | 20.4→48.9 | 73.9 | 641/0 |
+  | single_reader | 1/C | 79.7→93.0 | 128.9→619.6 | 22.3→46.8 | 79.4 | 655/0 |
+  | single_reader | 2/B | 78.8→95.2 | 127.9→139.8 | 27.5→49.9 | 70.4 | 684/0 |
+  | single_reader | 3/C | 79.8→94.0 | 116.7→167.4 | 34.4→68.7 | 71.6 | 656/0 |
+  | single_reader | 4/B | 78.7→81.2 | 124.6→144.8 | 32.8→66.0 | 52.5 | 653/0 |
+  | multi_reader | 0/C | 83.3→203.0 | 173.5→486.9 | 36.3→278.2 | 155.9 | 2177/0 |
+  | multi_reader | 1/B | 82.6→181.2 | 122.1→281.0 | 37.5→183.5 | 117.6 | 2193/0 |
+  | multi_reader | 2/C | 86.2→200.6 | 141.9→390.0 | 35.8→142.7 | 133.4 | 2284/0 |
+  | multi_reader | 3/B | 83.7→191.2 | 144.6→688.3 | 37.1→154.3 | 125.4 | 2263/0 |
+  | multi_reader | 4/C | 89.7→187.0 | 140.7→639.2 | 42.3→162.7 | 122.2 | 2269/0 |
+  | large_response | 0/B | 81.4→258.0 | 152.6→416.7 | 34.9→161.5 | 308.7 | 1121/0 |
+  | large_response | 1/C | 81.7→225.5 | 133.0→482.6 | 32.8→325.3 | 387.6 | 1082/0 |
+  | large_response | 2/B | 81.3→260.3 | 125.1→465.4 | 32.7→268.5 | 277.9 | 1135/0 |
+  | large_response | 3/C | 83.4→239.5 | 128.8→424.8 | 26.9→208.2 | 301.9 | 1067/0 |
+  | large_response | 4/B | 81.3→242.1 | 127.3→478.3 | 36.3→293.4 | 284.6 | 1147/0 |
+  | many_connections | 0/C | 91.3→282.0 | 149.2→662.8 | 37.6→639.8 | 675.4 | 1468/0 |
+  | many_connections | 1/B | 85.6→308.9 | 120.9→534.4 | 44.6→694.7 | 667.7 | 1480/0 |
+  | many_connections | 2/C | 82.5→276.3 | 132.8→559.7 | 34.2→424.6 | 536.9 | 1431/0 |
+  | many_connections | 3/B | 82.4→309.9 | 139.1→621.7 | 22.0→529.6 | 649.4 | 1486/0 |
+  | many_connections | 4/C | 90.7→291.2 | 130.0→688.0 | 71.6→422.9 | 724.5 | 1449/0 |
+  | connection_churn | 0/B | 90.1→92.3 | 157.2→173.5 | 20.3→50.3 | 77.3 | 618/0 (noise 19) |
+  | connection_churn | 1/C | 89.5→105.6 | 138.3→163.0 | 32.5→86.4 | 71.3 | 691/0 (noise 21) |
+  | connection_churn | 2/B | 88.6→97.5 | 124.3→297.8 | 30.4→53.6 | 68.2 | 634/0 (noise 20) |
+  | connection_churn | 3/C | 84.5→94.6 | 124.4→189.6 | 60.6→56.7 | 78.2 | 649/0 (noise 20) |
+  | connection_churn | 4/B | 85.1→97.3 | 136.2→180.8 | 56.4→61.0 | 77.3 | 620/0 (noise 21) |
+
+- **Aggregated results (`perf-court-1798317572`; pooled p50/p95/p99/max µs;
+  CPU ms/frame and context switches mean; min throughput):**
+
+  | Pattern | Pooled base frame p50/p99 | Pooled conc frame p50/p95/p99/max | Conc frame p99 mean±sd [min–max] | Frame p50/p99 delta max | Pooled input p99 base→conc | Control p99 (ok/err) | Frames/s min | Ctrl req/s min | CPU base→conc | Ctx sw base→conc |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | single_reader | 79.8/153.4 | 93.8/139.0/185.8/1581.7 | 254.3±205.6 [139.8–619.6] | 16.4/490.7 µs | 34.4→66.0 | 69.3 (3289/0) | 6471.5 | 36,361.6 | 0.0515→0.1523 | 403.4→693.8 |
+  | multi_reader | 83.7/142.1 | 193.1/267.3/543.3/761.8 | 497.1±169.6 [281.0–688.3] | 119.8/543.7 µs | 42.3→180.2 | 128.8 (11186/0) | 3925.0 | 64,089.0 | 0.0537→0.3280 | 407.0→122.2 |
+  | large_response | 81.7/133.0 | 249.7/367.9/478.3/533.0 | 453.6±30.7 [416.7–482.6] | 179.0/351.0 µs | 34.9→281.2 | 303.3 (5552/0) | 3330.1 | 27,270.0 | 0.0511→0.4077 | 403.4→145.0 |
+  | many_connections | 85.2/138.3 | 293.3/492.5/621.7/970.2 | 613.3±65.6 [534.4–688.0] | 227.5/558.0 µs | 44.1→607.0 | 649.0 (7314/0) | 2792.7 | 26,308.3 | 0.0531→0.5518 | 405.4→131.0 |
+  | connection_churn | 88.2/149.3 | 97.2/153.5/192.7/323.0 | 200.9±55.1 [163.0–297.8] | 16.1/173.6 µs | 42.1→66.9 | 72.8 (3212/0) | 6771.9 | 34,827.9 | 0.0526→0.1656 | 405.4→527.2 |
+
+  Response bytes: mixed/churn max 12,846–13,039 B; large/many max **19,950 B**
+  (capabilities = 81.2% of 24 KiB bound, 60.9% of 32 KiB global cap). Noise:
+  `connection_churn` ~19–21 attempts/trial (partial/idle recycled at 300 ms,
+  garbage/oversized/truncated included); never counted as legitimate errors.
+  Invariants: worker PID unchanged, accepted/active connections 1, rejected/
+  stale/duplicate commits 0, `control_pending=0`, FD 14→14; all 25 trials
+  alternated order as designed.
+
+- **Five-run stability and target derivation (fresh runs
+  `1798317565/1798317568/1798317569/1798317571/1798317572`, worst observed
+  across all 5 patterns × 5 runs):** frame p50 delta **227.5 µs** (target
+  1,000,000 ns, 4.4× margin), frame p99 delta **595.8 µs** (target 2,000,000
+  ns, 3.4×), pooled frame p99 **621.7 µs** / worst-trial frame p99 **727.9 µs**
+  (target 5,000,000 ns, 8.0×/6.9×; outer ~51 ms), pooled input p99 **607.0 µs**
+  / worst-trial input p99 **694.7 µs** (target 2,000,000 ns, 3.3×/2.9×; outer
+  250 ms), pooled control p99 **679.7 µs** / worst-trial **740.5 µs** (target
+  2,000,000 ns, 2.9×/2.7×; 0 errors), minimum throughput **2,792.7 frames/s**
+  (target 1,000/s, 2.8×) and **24,826.2 control requests/s** (target 5,000/s,
+  5.0×). Targets were also validated over earlier derivation batches; all
+  fresh 5 runs plus the budget-invoked run passed. Outer ceilings
+  `INTERFERENCE_P99_MULTIPLIER=5`, `INTERFERENCE_ADD_NS=50000000`,
+  `INPUT_DISPATCH_MAX_NS=250000000` remain unchanged.
+- **Fairness investigation (no fix/ablation because no material interference):**
+  sustained control reads at the highest tested pressure (`many_connections`, 6
+  concurrent large-response readers near slot cap) raised pooled frame p50
+  85.2→293.3 µs and p99 138.3→621.7 µs and input p99 44.1→607.0 µs while
+  control p99 was 649.0 µs with 7,314 ok/0 err and ≥2,792.7 frames/s /
+  ≥26,308 control req/s. All absolute tails stayed sub-millisecond (worst
+  pooled p99 0.62 ms frame / 0.61 ms input / 0.65 ms control), far below a
+  16.7 ms 60 Hz frame budget; CPU rose from ~0.053 to ~0.552 ms/frame for the
+  extra bounded control work; context switches were 405→131 mean for
+  `many_connections` (control traffic keeps poll ready) and 403→694 for
+  `single_reader`. No worker/connection change, no slot leak, no FD growth, no
+  legitimate control errors. D35 per-iteration budgets and event-loop ordering
+  were left unchanged; idle-deadline reaping/full-slot fairness remains covered
+  by `tests/input.rs::control_plane_churn_is_bounded_and_idle_slots_are_reaped`.
+  Speculative fixes considered and rejected on this data: reduce serviced
+  connections/iteration 4→2, reduce write budget 16→8 KiB, or defer response
+  rendering across iterations — none is justified by the measured tails and
+  each would change D35 semantics without demonstrated benefit.
+- **Fresh budget/footprint/bench numbers from this change:**
+  - `budget-1798317650`: 34 files, **25,305 SLOC** (`session/mod.rs` 5,662
+    SLOC/6,963 raw; `control.rs` 2,183; `control_presentation.rs` 407;
+    `control_plane.rs` 1,728; `control_cli.rs` 725); deps **64 normal / 70 all /
+    125 lock packages**; binary **28,004,520 B** unstripped / **2,835,952 B**
+    stripped; ready RSS **4,604 KiB**; idle **0 ns / 0 switches**; arena
+    **minflt 0**, 5,200 slots (200+5,000), 0 retiring, 384,000,000 snapshot
+    bytes; outer interference 598 ok/0 err, base frame p50/p99 114.7/254.8 µs →
+    concurrent 179.5/266.7 µs (allowed 51,273.8 µs), input p99 42.0→54.0 µs
+    (limit 250,000 µs) PASS; perf-court tighter targets **PASS**.
+  - `footprint-1798317662`: unstripped **28,004,520 B**, stripped **2,835,952
+    B**, savings **25,168,568 B**; deps 64/70; hooks absent; hook flags
+    rejected; supervisor fail-closed exit 3 `auth_required`/
+    `last_lock_state=unknown`; diagnose 1815 B + schema + export yes; baseline
+    RSS **4,616 KiB**; budget PASS.
+  - `bench-1798317662`: **15/15** release tests; arena/idle budgets PASS; outer
+    interference 637 ok/0 err, base frame p50/p99 116.2/257.1 µs → concurrent
+    181.3/273.4 µs (allowed 51,285.6 µs), input p99 42.5→58.0 µs (limit
+    250,000 µs) PASS; steady-state arena minflt 0, 5,200 slots, 0 retiring,
+    384,000,000 snapshot bytes; mapped minflt 107,500.
+- **What this proves / honest non-claims:** inside the bounded software-headless
+  lab container, repeated interleaved paired measurements across five control
+  patterns show sustained control-plane load (including near-slot-cap
+  large-response readers and partial/idle/garbage connection noise) has
+  sub-millisecond absolute impact on frame presentation, input dispatch and
+  control requests with zero legitimate errors, and permanent tighter targets
+  derived from repeated runs gate regressions while outer safety ceilings stay
+  documented. Remaining unverified/not claimed: no hardware GPU/DRM/KMS/
+  physical scanout or real-time/frame-deadline guarantee; software SHM/arena
+  only; "large response" is 19,950 B capabilities (near its 24 KiB bound), not
+  a literal 32 KiB response; slow-reader response blocking is bounded by the
+  32 KiB cap/16 KiB-per-iteration write budget and partial-line slot occupancy
+  until D35 deadlines remains documented trust caveat; no mutation writes mixed
+  into the frame oracle; bounded integrated 1000/1000, guest
+  `drm-session-court --count 2` and full 100k are NOT RUN because no production
+  authority/worker/IPC/state-machine code changed; no AI/model feature added.

@@ -919,6 +919,14 @@ cmd_control_plane_court() {
         cargo test --locked --offline --features lock-fixture,lab-hooks -j "$PIKES_CARGO_JOBS" --test control_plane_court -- --ignored --test-threads=1 --nocapture
 }
 
+cmd_perf_court() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir perf-court)"
+    run_bounded "perf-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_PERF_COURT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --release --test perf_court -- --ignored --test-threads=1 --nocapture
+}
+
 cmd_session_fallback_court() {
     require_image; compute_budget; refuse_budget; check_disk
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
@@ -2181,6 +2189,7 @@ case "$cmd" in
     fallback-court) cmd_fallback_court "$@" ;;
     omarchy-court) cmd_omarchy_court "$@" ;;
     control-plane-court) cmd_control_plane_court "$@" ;;
+    perf-court) cmd_perf_court "$@" ;;
     session-fallback-court) cmd_session_fallback_court "$@" ;;
     faults-extended) cmd_faults_extended "$@" ;;
     oom-court) cmd_oom_court "$@" ;;
@@ -2249,6 +2258,13 @@ commands:
               presented-verified milestones, worker recovery, byte-exact
               rollback, hostile requests and stalled-reader fairness (real foot
               + deterministic SHM fixtures)
+  perf-court  run the bounded statistical control-plane performance court
+              (release): repeated interleaved paired trials of baseline vs
+              sustained control-plane reader/large-response/churn patterns on
+              the same software-headless arena session, reporting per-trial and
+              aggregated frame/input/control latency, throughput, CPU and
+              context-switch spreads and gating tighter regression targets
+              (lab regression bounds, not real-time/hardware guarantees)
   session-fallback-court  run the P0 separate session-supervisor contract
               court: fresh-auth startup fallback (contract-only), production
               fallback environment preservation, non-destructive health probes,

@@ -121,6 +121,9 @@ cargo test --locked --offline --features lab-hooks --release -j "$CARGO_BUILD_JO
 cargo test --locked --offline --features lab-hooks --release -j "$CARGO_BUILD_JOBS" --test bench -- --exact --test-threads=1 --nocapture workload5_static_desktop_idle
 cargo test --locked --offline --features lab-hooks --release -j "$CARGO_BUILD_JOBS" --test bench -- --exact --test-threads=1 --nocapture control_plane_interference_bound
 
+# --- Tighter statistical performance court targets (D73) -------------------
+cargo test --locked --offline --features lab-hooks --release -j "$CARGO_BUILD_JOBS" --test perf_court -- --ignored --exact --test-threads=1 --nocapture control_plane_performance_court
+
 if [ "$FAIL" = "0" ]; then
     printf 'budget_verdict=PASS\n'
 else

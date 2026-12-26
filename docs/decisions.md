@@ -5470,3 +5470,124 @@ integration or model is implemented.
   accepted; `UNKNOWN`/missing is treated as pass; diagnostic compare is
   conflated with the release gate; or self-test fixtures are presented as
   real Hyprland/Omarchy evidence.
+
+## D73 — Repeated statistical control-plane performance court, tighter latency targets and fairness investigation
+
+- **Context:** the reviewer accepted the measured control-plane interference
+  results as encouraging but found the `5×baseline + 50 ms` / `250 ms` outer
+  thresholds too forgiving for performance ambitions, and asked specifically
+  for repeated statistically meaningful measurements and investigation of
+  control-request fairness under sustained agent activity ("intelligence
+  should have negligible impact on the user's perceived responsiveness").
+- **Decision (court and methodology):** add `tests/perf_court.rs`
+  (ignored in the default suite), `./lab/run perf-court` and
+  `PIKES_PERF_COURT_TIMEOUT=600`, and invoke the same court from
+  `./lab/run budget` so both gates fail on target breach. The court is offline,
+  release-profile, bounded, deterministic in inputs and color sequence, adds
+  no dependency and uses no Python. One `--wm` release authority + software
+  worker on the arena transport serves a real Wayland SHM client committing
+  deterministic 320×240 solid frames plus synthetic-key press/release dispatch
+  via lab-hooks. Five control-load patterns run five interleaved paired trials
+  each (baseline-first/concurrent-first alternation; 100 frames and 100 input
+  samples per phase): `single_reader` (1 mixed reader), `multi_reader` (4 mixed
+  readers), `large_response` (3 readers cycling `capabilities`/scene/
+  resources/recovery/events; measured max response 19,950 B = 81% of the
+  24 KiB capabilities bound and 61% of the 32 KiB global cap),
+  `many_connections` (6 large-response readers near the 8-slot cap) and
+  `connection_churn` (1 legitimate mixed reader + noise holding partial/idle
+  connections and issuing garbage/oversized/truncated commands). Reader/noise
+  threads are separate driver threads using the public bounded `pikes::ctl`
+  client; legitimate reader errors are transport failures or non-canonical
+  envelopes (noise drops are counted separately). Frame latency is defined as
+  commit start → independent observer reads a checksummed published output
+  header whose pixels equal the independently predicted solid frame (includes
+  Wayland commit, snapshot/IPC, worker composition/output, callback/release
+  waits and pixel verification); input latency is synthetic-key ctl round-trip
+  → real client key event; control latency/throughput/errors/bytes, per-task
+  `schedstat` CPU (with `/proc` ticks fallback), context switches and driver
+  CPU are recorded. The court prints per-trial and pooled p50/p95/p99/max plus
+  per-trial mean/sd/min/max spreads and asserts worker PID/connection/commit/
+  slot/FD invariants.
+- **Decision (tighter targets, outer ceilings retained):** keep the existing
+  `tests/bench.rs::control_plane_interference_bound` outer catastrophic safety
+  ceilings unchanged (`5×baseline + 50 ms`, `250 ms` input). Add tighter
+  targets in `lab/budgets.env` (`PERF_COURT_*`): pooled and worst-trial frame
+  p50 delta ≤ 1 ms; frame p99 delta ≤ 2 ms; concurrent frame p99 ≤ 5 ms;
+  concurrent input p99 ≤ 2 ms; control p99 ≤ 2 ms with 0 legitimate errors;
+  minimum throughput ≥ 1,000 frames/s and ≥ 5,000 control requests/s.
+  Targets are derived from repeated-run distributions, not one sample. Fresh
+  five-run validation (`perf-court-1798317565/1798317568/1798317569/1798317571/1798317572`,
+  all PASS) observed worst values: frame p50 delta 227.5 µs (4.4× margin),
+  frame p99 delta 595.8 µs (3.4×), pooled/worst-trial frame p99 621.7/727.9 µs
+  (8.0×/6.9×; outer allowance ~51 ms), input p99 607.0/694.7 µs (3.3×/2.9×;
+  outer 250 ms), control p99 679.7/740.5 µs (2.9×/2.7×), 0 errors, minimum
+  2,792.7 frames/s (2.8×), 24,826.2 control requests/s (5.0×).
+- **Fairness investigation and outcome (no production change):** sustained
+  control reads up to six concurrent large-response readers and partial/idle
+  connection noise showed no material starvation of frame presentation or
+  input dispatch: representative `perf-court-1798317572` baseline→concurrent
+  frame p50/p99 was 85.2/138.3 → 293.3/621.7 µs (worst pattern
+  `many_connections`), input p99 44.1 → 607.0 µs, control p99 649.0 µs with
+  7,314/0 requests, ≥ 2,792.7 frames/s and ≥ 26,308 control requests/s;
+  authority+worker CPU rose from ~0.053 to ~0.552 ms/frame for the extra
+  bounded control work (baseline ~0.051–0.054 ms/frame across all patterns),
+  context switches mean 405→131 for `many_connections` (control traffic keeps
+  the loop poll-ready instead of sleeping) and 403→694 for `single_reader`.
+  The absolute tails stayed sub-millisecond and far below a 16.7 ms 60 Hz
+  frame budget; zero legitimate control errors occurred; slots drained
+  (`control_pending=0`), worker/client identity stayed unchanged, and FD count
+  stayed 14→14. D35 per-iteration budgets (8 slots, 4 accepts and 4 serviced
+  connections/iteration round-robin, 4 read calls/connection, 16 KiB writes/
+  iteration, 2 reaps/iteration, 1 s idle / 5 s lifetime) and event-loop
+  ordering were therefore left unchanged. No ablation/fix was applied because
+  measurement showed negligible interference; speculative service-cap or
+  write-budget reductions were rejected as unnecessary risk. Idle deadline
+  reaping and post-reap service remain covered by the existing D35 regression
+  `tests/input.rs::control_plane_churn_is_bounded_and_idle_slots_are_reaped`.
+- **Alternatives rejected:** keeping only the outer 50 ms/250 ms ceilings
+  (rejected: too forgiving per reviewer); single-sample tighter thresholds
+  (rejected: flaky/unjustified); gating on a ratio to a noisy baseline p99
+  (rejected: additive deltas + absolute ceilings derived from repeated runs are
+  clearer and stable); mutating D35 budgets pre-emptively (rejected: no
+  measured starvation; production hot loop untouched); using external
+  subprocess CLI clients for load (rejected: process-fork noise/less
+  deterministic; separate driver threads use the same public bounded client);
+  adding a slow-reader >32 KiB response or mutation writes to the frame phase
+  (rejected: responses are bounded ≤32 KiB and fit the socket buffer;
+  mutations would disturb the deterministic frame oracle and are covered by
+  the control-plane court); adding allocator/hot-path instrumentation
+  (rejected: production impact).
+- **Validation (fresh bounded lab artifacts in `docs/evidence.md` D73 record):**
+  doctor PASS; fmt-fix/fmt PASS; default clippy + feature clippy
+  (`lock-fixture,lab-hooks,accelerated-gl`) PASS; `./lab/run test` 270
+  passed/0 failed/25 ignored (new ignored perf court included); faults 101/101
+  copy + 101/101 arena; app/wm/layer/lock/fallback/omarchy/control-plane/
+  session-fallback courts PASS (2/2, 2/2, 2/2, 4/4, 7/7, 1/1, 3/3, 9/9);
+  perf-court fresh 5-run validation PASS; `budget-1798317650` PASS (includes
+  perf court now actually executing with `--ignored`; SLOC 25,305/34 files,
+  deps 64/70/125, binary 28,004,520/2,835,952 B, ready RSS 4,604 KiB, idle
+  0 ns/0 switches, arena minflt 0, outer interference 598 ok/0 err PASS);
+  `footprint-1798317662` PASS (RSS 4,616 KiB); `bench-1798317662` 15/15 PASS
+  (outer interference 637 ok/0 err, frame p50/p99 116.2/257.1 → 181.3/273.4 µs,
+  input 42.5→58.0 µs). `./lab/run perf-court` was run 5 times fresh after the
+  final refactor and earlier 5+ times during target derivation; all passed.
+- **Honest non-claims / NOT RUN:** no production Rust source, Cargo manifest/
+  lock or shared authority/control/event-loop behavior changed — only the new
+  test, lab launcher/budget/script, budgets and docs. Consequently bounded
+  integrated smoke 1000/1000, short synthetic guest
+  `drm-session-court --count 2` and full 100k extended campaigns are **NOT
+  RUN** (recovery/epoch/fencing/worker IPC state machines and authority hot
+  path unchanged); guest/DRM/physical GPU and real Omarchy shell remain
+  out of scope. Perf targets are lab release regression bounds for the
+  bounded software-headless SHM/arena container, not real-time, hardware or
+  production SLO guarantees; "large response" measured 19,950 B (capabilities
+  near its 24 KiB bound), not a literal 32 KiB response; slow-reader response
+  blocking is bounded by the 32 KiB response cap/per-iteration write budget,
+  and partial-line slot occupancy until the D35 deadlines remains a documented
+  trust caveat; no AI/model feature was added.
+- **Reverse if:** tighter targets are relaxed without repeated-measurement
+  evidence; interference breaches them or the outer ceilings; legitimate
+  control errors, slot leaks, worker/connection changes or FD growth appear;
+  the perf court becomes flaky, hides noise/errors or is dropped from the
+  budget gate; or any D35/event-loop fairness change is made without updated
+  ablation, contract and court evidence.

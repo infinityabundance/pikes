@@ -9,7 +9,7 @@ gates, not hardware, performance or real-time guarantees**.
 Single source for numeric budgets: `lab/budgets.env`. Default-suite gates:
 `tests/architecture_budget.rs`, `tests/authority_boundary.rs`,
 `tests/control_plane.rs`, `tests/bench.rs`. Lab gates: `./lab/run budget`,
-`./lab/run footprint`, `./lab/run bench`.
+`./lab/run footprint`, `./lab/run bench`, `./lab/run perf-court` (D73).
 
 ## Permanent budgets
 
@@ -20,12 +20,13 @@ Single source for numeric budgets: `lab/budgets.env`. Default-suite gates:
 | Unbounded queues/allocations | All authority queues/tables/rings bounded; no per-frame allocation on the presenter policy path | Existing bounds (`MAX_LAYERS`, `MAX_LOCK_SURFACES=4`, `MAX_OUTBOUND_WORKER_MESSAGES=256`, journal 128, control 8/512/512-byte line/24 KiB capabilities/32 KiB response, arena 64 MiB) plus `MAX_INPUT_PENDING=2`, `MAX_TRUSTED_INPUT_SOURCES=8`, `FALLBACK_FAILURE_RING_CAPACITY=8` fixed array; no `Vec`/`Instant`/`std::time` in `core::presenter` failure budget (`authority_modularization_budget_is_bounded`) |
 | LLM/diagnostic model dependency | Zero LLM/model runtime dependency in the authority/compositor binary; diagnostic process remains future/proposal-only | No crate in `Cargo.toml`/`Cargo.lock`; default release binary strings footprint check; boundary tests |
 | Trusted production code size | Non-empty, non-comment physical source lines before the first inline `#[cfg(test)]` module across `src/**/*.rs`, excluding `src/backend/**` (feature-gated workers/probes/courts) and `src/lock_fixture.rs` (non-default fixture). **Total ≤ 26,500 SLOC; each module ≤ 6,000 SLOC**; focused control budgets: `src/core/control.rs ≤ 2,300`, `src/core/control_presentation.rs ≤ 450`, `src/session/control_plane.rs ≤ 1,850`, `src/control_cli.rs ≤ 800`; `src/session/mod.rs` raw ≤ 7,000 lines | `tests/architecture_budget.rs::production_source_size_budgets_hold` (prints per-file top contributors); `./lab/run budget` (same awk rule). Current: 34 files, **25,305 SLOC** (top: `session/mod.rs` 5,662, `core/control.rs` 2,183, `session/wayland.rs` 1,829, `session/control_plane.rs` 1,728, `core/mod.rs` 1,443); `src/session/mod.rs` 6,963 raw |
-| Authority memory consumption | Default release authority ready RSS ≤ **6,144 KiB** (worker running, no clients); idle RSS stable over the window | `./lab/run budget` (`AUTHORITY_READY_RSS_KIB_BUDGET`) and `./lab/run footprint` budget lines. Fresh: **4,516 KiB** ready (`budget-1798316487`) / **4,400 KiB** baseline (`footprint-1798316519`); existing idle RSS no-growth assertions in `tests/bench.rs` |
-| Idle CPU consumption | Over a 400 ms idle window: authority CPU ≤ **10,000,000 ns** and ≤ **20** context switches (libtest bench: server+worker ≤ 10 ms/≤20 switches, same values); observed quiescent value is 0 | `./lab/run budget` ready-idle measurement and `tests/bench.rs::workload5_static_desktop_idle` + `workload14_wm_static_multi_window_idle` with `bench: idle_cpu_budget ... budget=PASS`. Fresh: **0 ns / 0 switches** in both monolithic and split runs (`budget-1798316487`, `bench-1798316522`) |
-| Normal-frame allocations and copying | Serial arena steady-state path: **minflt = 0**, one arena slot allocation per frame including warmup (`arena_allocations == warmup + frames`), **zero retiring/quarantined slots**, snapshot copy volume exactly one snapshot per frame (`SNAPSHOT_BYTES = 76,800` bytes/frame), damage recomposition/reuse stats asserted by WM workloads. No allocator counter is compiled into production; these counters + `/proc` minor faults are the documented allocation-copy proxy metrics. `copy`/`mapped` minor faults are known non-arena costs recorded, not hidden | `tests/bench.rs::monolithic_vs_split_worker_same_backend` asserts `STEADY_STATE_MINFLT_ARENA_BUDGET` and existing slot/retiring/snapshot assertions and prints `bench: steady_state_allocation_budget ... PASS`. Fresh: arena `minflt=0`, `arena_allocations=5200` (=200+5000), `arena_retiring_slots=0`, `snapshot_bytes=384,000,000` (=5000×76,800); mapped known loss `minflt=105,000` (`budget-1798316487`, `bench-1798316522`) |
-| Dependency count | Unique normal-edge crates ≤ **64**; all-edge crates ≤ **70**; `Cargo.lock` packages ≤ **130**; no new direct dependency in this change | `./lab/run budget` (`cargo tree --edges normal/all`, lock count) and `tests/architecture_budget.rs::dependency_and_protocol_freeze_budgets_hold`. Fresh: **64 normal / 70 all / 125 lock packages** |
-| Binary size | Default no-feature release (`debug = 1` retained for lab): unstripped ≤ **30,000,000 B**; stripped deployment copy ≤ **3,145,728 B** (3 MiB) | `./lab/run footprint` and `./lab/run budget` budget checks. Fresh: unstripped **28,004,520 B** (26.71 MiB), stripped **2,835,952 B** (2.70 MiB), strip savings 25,168,568 B (`footprint-1798316519`, `budget-1798316487`). Previous checkout: 27,994,552 / 2,825,112 B (+9,968 / +10,840 B this change for layout-generation stamps, explicit window-id fields/action schema and production env-policy handling; see extraction note) |
-| Control-plane interference with frame deadlines | Sustained concurrent control-plane reads (`inspect` workspace/scene/metrics, `events`, `validate`) over the private socket must not stall frame observation or input dispatch beyond conservative lab thresholds: concurrent frame p99 ≤ `5 × baseline p99 + 50 ms`, concurrent frame p50 ≤ `5 × baseline p50 + 50 ms`, concurrent synthetic-key dispatch p99 ≤ `250 ms`; worker/connection identity unchanged, zero stale/duplicate/rejected commits, readers make progress | `tests/bench.rs::control_plane_interference_bound` (release; 60 sequential frames/phase on the same session/arena backend, 2 reader threads, 5 input samples). Fresh release: 592 ok/0 error control requests; base frame p50/p99 116.7/283.7 µs, concurrent 176.0/292.3 µs (allowed p99 51,418.7 µs); input p99 45.6→53.8 µs (limit 250,000 µs); PASS (`budget-1798316487`, full bench `bench-1798316522`: 592 ok/0 err, base 115.5/289.2 µs, concurrent 179.5/291.1 µs, input 41.9→54.2 µs). Conservative regression bound, not a hard real-time claim |
+| Authority memory consumption | Default release authority ready RSS ≤ **6,144 KiB** (worker running, no clients); idle RSS stable over the window | `./lab/run budget` (`AUTHORITY_READY_RSS_KIB_BUDGET`) and `./lab/run footprint` budget lines. Fresh: **4,604 KiB** ready (`budget-1798317650`) / **4,616 KiB** baseline (`footprint-1798317662`); existing idle RSS no-growth assertions in `tests/bench.rs` |
+| Idle CPU consumption | Over a 400 ms idle window: authority CPU ≤ **10,000,000 ns** and ≤ **20** context switches (libtest bench: server+worker ≤ 10 ms/≤20 switches, same values); observed quiescent value is 0 | `./lab/run budget` ready-idle measurement and `tests/bench.rs::workload5_static_desktop_idle` + `workload14_wm_static_multi_window_idle` with `bench: idle_cpu_budget ... budget=PASS`. Fresh: **0 ns / 0 switches** in both monolithic and split runs (`budget-1798317650`, `bench-1798317662`) |
+| Normal-frame allocations and copying | Serial arena steady-state path: **minflt = 0**, one arena slot allocation per frame including warmup (`arena_allocations == warmup + frames`), **zero retiring/quarantined slots**, snapshot copy volume exactly one snapshot per frame (`SNAPSHOT_BYTES = 76,800` bytes/frame), damage recomposition/reuse stats asserted by WM workloads. No allocator counter is compiled into production; these counters + `/proc` minor faults are the documented allocation-copy proxy metrics. `copy`/`mapped` minor faults are known non-arena costs recorded, not hidden | `tests/bench.rs::monolithic_vs_split_worker_same_backend` asserts `STEADY_STATE_MINFLT_ARENA_BUDGET` and existing slot/retiring/snapshot assertions and prints `bench: steady_state_allocation_budget ... PASS`. Fresh: arena `minflt=0`, `arena_allocations=5200` (=200+5000), `arena_retiring_slots=0`, `snapshot_bytes=384,000,000` (=5000×76,800); mapped known loss `minflt=107,500` (`bench-1798317662`; budget `budget-1798317650` same arena assertions PASS) |
+| Dependency count | Unique normal-edge crates ≤ **64**; all-edge crates ≤ **70**; `Cargo.lock` packages ≤ **130**; no new direct dependency in this change | `./lab/run budget` (`cargo tree --edges normal/all`, lock count) and `tests/architecture_budget.rs::dependency_and_protocol_freeze_budgets_hold`. Fresh: **64 normal / 70 all / 125 lock packages** (`budget-1798317650`, `footprint-1798317662`) |
+| Binary size | Default no-feature release (`debug = 1` retained for lab): unstripped ≤ **30,000,000 B**; stripped deployment copy ≤ **3,145,728 B** (3 MiB) | `./lab/run footprint` and `./lab/run budget` budget checks. Fresh: unstripped **28,004,520 B** (26.71 MiB), stripped **2,835,952 B** (2.70 MiB), strip savings 25,168,568 B (`footprint-1798317662`, `budget-1798317650`). Previous checkout: 27,994,552 / 2,825,112 B; D69 grew +9,968/+10,840 B for layout-generation stamps, explicit window-id fields/action schema and production env-policy handling; D73 changes no production source (binary bytes unchanged) |
+| Control-plane interference outer safety ceilings | Retained catastrophic safety limits only: sustained concurrent control-plane reads (`inspect` workspace/scene/metrics, `events`, `validate`) must not stall frame observation or input dispatch beyond `5 × baseline p99 + 50 ms` (frame p50/p99) and `250 ms` synthetic-key dispatch; worker/connection identity unchanged, zero stale/duplicate/rejected commits, readers make progress. Tighter statistical targets are the separate D73 perf-court row below | `tests/bench.rs::control_plane_interference_bound` (release; 60 sequential frames/phase on the same session/arena backend, 2 reader threads, 5 input samples). Fresh release: budget `budget-1798317650` 598 ok/0 err, base frame p50/p99 114.7/254.8 µs → concurrent 179.5/266.7 µs (allowed p99 51,273.8 µs), input p99 42.0→54.0 µs (limit 250,000 µs); full bench `bench-1798317662` 637 ok/0 err, base 116.2/257.1 µs → concurrent 181.3/273.4 µs, input 42.5→58.0 µs. Both PASS. Conservative regression bounds, not hard real-time claims |
+| Statistical control-plane performance targets (D73) | Repeated interleaved paired trials (baseline vs sustained control-plane load from separate reader/noise threads, release arena session, real SHM client): 5 patterns × 5 trials, 100 frames/phase, 100 input samples/phase (`single_reader`, `multi_reader` 4 readers, `large_response` 3 readers, `many_connections` 6 readers near slot cap, `connection_churn` legitimate reader + partial/idle/garbage/oversized noise). Tight targets: pooled + worst-trial frame p50 delta ≤ **1 ms**, frame p99 delta ≤ **2 ms**, concurrent frame p99 ≤ **5 ms**; concurrent input p99 ≤ **2 ms**; control request p99 ≤ **2 ms**, **0** legitimate reader errors; ≥ **1,000 frames/s** and ≥ **5,000 control requests/s** minimum throughput. Outer safety ceilings above remain. Worker/connection identity unchanged, zero rejected/stale/duplicate commits, control slots drained, no FD leak | `tests/perf_court.rs::control_plane_performance_court` (`./lab/run perf-court`; also run by `./lab/run budget`), budget keys `PERF_COURT_*` in `lab/budgets.env`. Fresh 5-run validation (`perf-court-1798317565/1798317568/1798317569/1798317571/1798317572`) all PASS: worst observed across 5 runs frame p50 delta **227.5 µs** (4.4× margin), frame p99 delta **595.8 µs** (3.4×), pooled frame p99 **621.7 µs** / worst trial **727.9 µs** (8.0×/6.9×), input p99 **607.0 µs** pooled / **694.7 µs** worst trial (3.3×/2.9×), control p99 **679.7 µs** pooled / **740.5 µs** worst trial (2.9×/2.7×), **0** errors, min **2,793 frames/s** (2.8×) and **24,826 control req/s** (5.0×). Lab release regression targets only; software headless SHM/arena; not real-time/hardware |
 | Idle wakeups | Timer wakeups only for real deadlines (pending spawn, stall, quarantine reap, control idle/lifetime, input pending handshake); presenter policy work occurs only on failure and verified-restoration transitions, never per frame | `next_timeout` computes earliest deadline; `monotonic_ms()` sampled on transitions/status only; `on_worker_failed`/`on_worker_running` transition calls; idle CPU budget above |
 | Production hook compile-out | Synthetic input/fault-injection commands and test-only flags are not compiled into default/production builds; no hook strings in the production binary | `Cargo.toml` `default = []`, non-default `lab-hooks`; `tests/authority_boundary.rs::lab_hooks_are_feature_gated_and_absent_from_production_dispatch`; `./lab/run footprint` checks `grep -aqF` against the default release binary |
 | Protocol adapters and fixtures compartmentalized | Authority orchestration stays in `src/session/mod.rs`; control protocol/status/input-source/lock-auth/trust/hooks/snapshot/in-process composition are focused modules; shell adapter is separate `pikes omarchy-adapter`; replaceable workers/fixtures stay under `src/backend` behind non-default features | `authority_modularization_budget_is_bounded` requires `src/session/mod.rs <= 7000` lines and focused modules present |
@@ -37,9 +38,10 @@ Single source for numeric budgets: `lab/budgets.env`. Default-suite gates:
 ## Budget measurement commands
 
 ```sh
-./lab/run budget      # source/deps/size/RSS/idle gates + allocation/idle/interference benches
+./lab/run budget      # source/deps/size/RSS/idle gates + allocation/idle/interference benches + perf court
 ./lab/run footprint   # release default no-hooks binary/deps/hooks/RSS/diagnose + budget lines
 ./lab/run bench       # full same-backend benchmark suite incl. allocation, idle, interference
+./lab/run perf-court  # repeated paired statistical control-plane performance court (D73)
 ./lab/run test        # default suite incl. tests/architecture_budget.rs and control-plane tests
 ./lab/run shell -- cargo test --locked --offline --test architecture_budget -- --nocapture
 ```
@@ -94,11 +96,7 @@ handling (measured before and after in `footprint-1798316519`).
 
 ## Measured production artifact (default no-feature release build)
 
-Commands: `./lab/run footprint` and `./lab/run budget` (bounded container,
-offline, release profile with `debug = 1` as retained in `Cargo.toml`; a copy
-is stripped with `strip`). Fresh result in
-`lab/artifacts/footprint-1798316519/footprint.txt` and
-`lab/artifacts/budget-1798316487/console.log`:
+Commands: `./lab/run footprint`, `./lab/run budget` and `./lab/run perf-court` (bounded container, offline, release profile with `debug = 1` as retained in `Cargo.toml`; a copy is stripped with `strip`). Fresh result in `lab/artifacts/footprint-1798317662/footprint.txt`, `lab/artifacts/budget-1798317650/console.log` and `lab/artifacts/perf-court-1798317572/console.log`:
 
 | Measurement | Value |
 |---|---|
@@ -117,17 +115,89 @@ is stripped with `strip`). Fresh result in
 | Production read-only canonical schema | `prod_diagnose_schema=yes` (`pikes diagnose --schema`, 76 fields) |
 | Production export fixture on `diagnose` + schema output | `prod_diagnose_export=yes` (`lab/journal_export.sh --schema ...`; lab fixture, not production protocol) |
 | Production supervisor fail-closed check (`--authority /bin/false`) | exit 3, `outcome=auth_required`, `last_lock_state=unknown` |
-| Authority baseline RSS (ready, worker running, no clients) | **4,400 KiB** (`VmRSS`, footprint) / **4,516 KiB** (budget ready gate); budget ≤ 6,144 KiB |
-| Idle authority CPU/context switches (400 ms) | 0 ns CPU, 0 context switches (`budget-1798316487`, `bench-1798316522`) |
-| Steady-state normal-frame allocation/copy budget | arena minflt 0, 5,200 arena slots for 200 warmup + 5,000 frames, 0 retiring slots, 384,000,000 snapshot bytes (5,000 × 76,800) — PASS (`budget-1798316487`, `bench-1798316522`) |
-| Control-plane interference (release) | 2 concurrent inspect/events/validate readers, 60 frames/phase: 592 ok/0 err; frame p50/p99 116.7/283.7 µs → 176.0/292.3 µs (allowed p99 51,418.7 µs); input p99 45.6 → 53.8 µs (limit 250,000 µs) — PASS (`budget-1798316487`; full bench `bench-1798316522`: 592 ok/0 err, 115.5/289.2 → 179.5/291.1 µs, input 41.9 → 54.2 µs) |
-| Full bench suite | **15/15** release tests, 4 s, peak 30,662,656 B, `oom_kill=0` (`bench-1798316522`) |
+| Authority baseline RSS (ready, worker running, no clients) | **4,616 KiB** (`VmRSS`, footprint `footprint-1798317662`) / **4,604 KiB** (budget ready gate `budget-1798317650`); budget ≤ 6,144 KiB |
+| Idle authority CPU/context switches (400 ms) | 0 ns CPU, 0 context switches (`budget-1798317650`, `bench-1798317662`) |
+| Steady-state normal-frame allocation/copy budget | arena minflt 0, 5,200 arena slots for 200 warmup + 5,000 frames, 0 retiring slots, 384,000,000 snapshot bytes (5,000 × 76,800) — PASS (`budget-1798317650`, `bench-1798317662`) |
+| Control-plane interference outer ceilings (release) | 2 concurrent inspect/events/validate readers, 60 frames/phase: budget `budget-1798317650` 598 ok/0 err, frame p50/p99 114.7/254.8 µs → 179.5/266.7 µs (allowed p99 51,273.8 µs), input p99 42.0 → 54.0 µs (limit 250,000 µs); full bench `bench-1798317662` 637 ok/0 err, 116.2/257.1 → 181.3/273.4 µs, input 42.5 → 58.0 µs — PASS |
+| Statistical perf court (release) | 5 patterns × 5 interleaved paired trials, 100 frames + 100 inputs/phase: `perf-court-1798317572` budget PASS; worst across fresh 5-run validation (`...565/568/569/571/572`): frame p99 pooled 621.7 µs / worst trial 727.9 µs (≤5 ms), p50 delta 227.5 µs (≤1 ms), p99 delta 595.8 µs (≤2 ms), input p99 607.0/694.7 µs (≤2 ms), control p99 679.7/740.5 µs (≤2 ms), 0 errors, min 2,792.7 frames/s (≥1,000), 24,826 control req/s (≥5,000) |
+| Full bench suite | **15/15** release tests, 4 s, peak 30,101,504 B, `oom_kill=0` (`bench-1798317662`) |
 
-Fresh measurement `footprint-1798316519` / `budget-1798316487` / `bench-1798316522`
-(D66/D67/D71; supersedes `footprint-1798310339` and earlier numbers; historical
-numbers are retained in `docs/evidence.md`). Release debug information is
+Fresh measurement `footprint-1798317662` / `budget-1798317650` /
+`bench-1798317662` / `perf-court-1798317565..1798317572` (D66/D67/D71/D73;
+supersedes `footprint-1798316519`, `budget-1798316487` and `bench-1798316522`;
+historical numbers are retained in `docs/evidence.md`). Release debug information is
 deliberately retained for the lab (`debug = 1`); stripping is a deployment step
 rather than a change to the lab release profile.
+
+### Statistical performance court and fairness findings (D73)
+
+The reviewer accepted the earlier interference measurements as encouraging but
+noted the outer threshold was too forgiving for performance ambitions. D73
+retains the outer catastrophic ceilings above and adds a dedicated repeated
+measurement court (`tests/perf_court.rs`, `./lab/run perf-court`, also invoked
+by `./lab/run budget`; artifacts `lab/artifacts/perf-court-*`, release profile,
+offline, no new dependencies, no Python). One bounded release authority +
+software worker on the same arena backend serves a real Wayland SHM client
+committing 320×240 deterministic solid frames; synthetic-key press/release
+dispatch uses the lab-hooks ctl path. Five control-load patterns run in five
+interleaved paired trials each (baseline-first/concurrent-first alternation):
+`single_reader` (1 mixed reader), `multi_reader` (4 mixed readers),
+`large_response` (3 readers cycling `capabilities`/scene/resources/recovery/
+events; max measured response 19,950 B = 81% of the 24 KiB capabilities bound,
+61% of the 32 KiB global cap), `many_connections` (6 large-response readers
+near the 8-slot cap) and `connection_churn` (one legitimate reader plus noise
+holding partial/idle connections and issuing garbage/oversized/truncated
+commands). Reader/noise threads live in the driver process (separate from
+authority and worker) and use the public bounded `pikes::ctl` client; a
+legitimate request error is any transport failure or non-canonical envelope.
+Each phase measures 100 frames and 100 input dispatch samples. Frame latency
+is commit start → independent observer reads a checksummed published output
+header whose pixels match the independently predicted solid frame (includes
+Wayland commit, snapshot/IPC, worker composition/output, callback/release
+waits and pixel verification); input latency is synthetic-key ctl round-trip
+→ real client key event; control latency/throughput/errors/response bytes are
+measured per reader; authority+worker CPU (per-task `schedstat` ns, `/proc`
+ticks fallback), context switches and driver CPU are recorded.
+
+Representative fresh aggregate (`perf-court-1798317572/console.log`; per-trial
+lines and 5-run spreads are in the artifacts and `docs/evidence.md`):
+
+| Pattern | Frame p50 base→conc (µs) | Frame p99 base→conc (µs) | Input p99 base→conc (µs) | Control p99 (µs) | Control ok/err | Frames/s min | Control req/s min | CPU base→conc (ms/frame) | Ctx sw base→conc mean |
+|---|---|---|---|---|---|---|---|---|---|
+| `single_reader` | 81.4→93.3 | 147.9→254.3 | 34.4→66.0 | 69.3 | 3,289/0 | 6,471.5 | 36,361.6 | 0.0515→0.1523 | 403.4→693.8 |
+| `multi_reader` | 85.1→192.6 | 144.6→497.1 | 42.3→180.2 | 128.8 | 11,186/0 | 3,925.0 | 64,089.0 | 0.0537→0.3280 | 407.0→122.2 |
+| `large_response` | 81.8→245.1 | 133.4→453.6 | 34.9→281.2 | 303.3 | 5,552/0 | 3,330.1 | 27,270.0 | 0.0511→0.4077 | 403.4→145.0 |
+| `many_connections` | 86.5→293.7 | 134.4→613.3 | 44.1→607.0 | 649.0 | 7,314/0 | 2,792.7 | 26,308.3 | 0.0531→0.5518 | 405.4→131.0 |
+| `connection_churn` | 87.6→97.5 | 136.1→200.9 | 42.1→66.9 | 72.8 | 3,212/0 | 6,771.9 | 34,827.9 | 0.0526→0.1656 | 405.4→527.2 |
+
+**Fairness investigation (no production change):** across all patterns,
+including six concurrent large-response readers and partial/idle connection
+noise, sustained control reads did not starve frame presentation or input
+dispatch: worst pooled frame p99 was 621.7 µs (0.62 ms) and worst pooled input
+p99 607 µs, with zero legitimate control errors and control p99 679.7 µs.
+D35 per-iteration fairness budgets remain `8` connection slots, `4`
+accepts/iteration, `4` serviced connections/iteration in round-robin order,
+`4` read calls/connection, `16 KiB` writes/iteration, `2` reaps/iteration and
+1 s idle / 5 s lifetime deadlines; no event-loop ordering or budget change was
+made because measurements showed negligible perceived-responsiveness impact
+and no starvation. The existing
+`tests/input.rs::control_plane_churn_is_bounded_and_idle_slots_are_reaped`
+regression continues to cover full-slot idle reaping and post-reap service.
+
+**Targets vs outer ceilings and repeated-run margin:** the outer bench safety
+ceilings (`5×baseline + 50 ms` frame, `250 ms` input) stay unchanged. Tighter
+`PERF_COURT_*` targets are gated by both `./lab/run perf-court` and
+`./lab/run budget`, derived from repeated runs (fresh 5-run validation
+`perf-court-1798317565/1798317568/1798317569/1798317571/1798317572`, all PASS;
+worst observed across those runs in parentheses): pooled and worst-trial frame
+p50 delta ≤ 1 ms (227.5 µs, 4.4× margin); frame p99 delta ≤ 2 ms (595.8 µs,
+3.4×); concurrent frame p99 ≤ 5 ms (621.7 µs pooled / 727.9 µs worst trial,
+8.0×/6.9×; outer bench allowance ~51 ms); input p99 ≤ 2 ms (607.0/694.7 µs,
+3.3×/2.9×; outer 250 ms); control p99 ≤ 2 ms (679.7/740.5 µs, 2.9×/2.7×),
+zero errors; minimum throughput ≥ 1,000 frames/s (2,792.7) and ≥ 5,000 control
+requests/s (24,826.2). These remain lab release regression targets for the
+software-headless container, not real-time, hardware, GPU or production SLO
+guarantees.
 
 ### Trusted authority footprint vs complete deployment footprint (D71)
 
@@ -171,5 +241,9 @@ Target compatibility profile (stock Omarchy acceptance tests, Hyprland config/
 validated Lua subset/`hyprctl`/IPC/event translation via an external adapter,
 Quickshell integration, renderer-owned visual effects) remains OPEN. These
 budgets are regression gates for the bounded lab, not hardware or real-time
-guarantees. See `docs/contracts.md` §30/§32/§33/§34, `docs/decisions.md`
-D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68, `docs/evidence.md` and `README.md`.
+guarantees; the D73 perf court measures only the software-headless SHM/arena
+path in the bounded container and is not a production SLO, real-time or
+physical-GPU claim, and adds no AI/model feature. See
+`docs/contracts.md` §30/§32/§33/§34/§36, `docs/decisions.md`
+D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73, `docs/evidence.md` and
+`README.md`.

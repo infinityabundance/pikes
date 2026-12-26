@@ -410,6 +410,27 @@ Response/record bounds: request 400 B, response 32 KiB, capabilities 24 KiB,
 inspect 32 KiB, events 32 KiB/64 records, mutation 16 KiB, history 16
 transactions, scene layers 32 reported, windows 16 reported.
 
+### Performance and fairness (D73, §36)
+
+The control plane remains off the frame/input hot path and nonblocking. D73
+adds a repeated statistical court (`./lab/run perf-court`, also run by
+`./lab/run budget`; `tests/perf_court.rs`, artifacts
+`lab/artifacts/perf-court-*`) that compares baseline vs sustained control
+reader/large-response/connection-churn patterns over five interleaved paired
+trials each on the same release software-headless arena session. Tighter
+regression targets (frame p50/p99 delta, absolute frame/input/control p99,
+zero legitimate errors, minimum throughput) are in `lab/budgets.env`
+(`PERF_COURT_*`); the original `5×baseline + 50 ms` / `250 ms` bench bounds
+remain outer safety ceilings. Measured interference was negligible (worst
+pattern `many_connections`: six concurrent large-response readers, frame p99
+~0.62 ms, input p99 ~0.61 ms, control p99 ~0.65 ms, zero errors across fresh
+runs), so the D35 per-iteration budgets and event-loop ordering were left
+unchanged rather than applying a speculative fairness change; worker/client
+identity, slot drain and FD invariants held. This is bounded lab release
+regression evidence for the software-headless path only — not a real-time,
+hardware or production SLO guarantee, and not a security boundary against a
+compromised same-UID process.
+
 ## Invariants enforced today (and required to remain)
 
 - Zero LLM/model inference in the frame path; zero LLM crates/runtime
