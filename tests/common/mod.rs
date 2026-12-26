@@ -2106,6 +2106,41 @@ impl FixtureClient {
         }
         Ok(())
     }
+
+    /// Drain already-available server events without blocking. A long-lived
+    /// client that stops reading eventually fills the connection buffers and
+    /// would be disconnected by the Wayland backend's bounded outbound queue.
+    pub fn drain_events(&mut self) -> Result<(), String> {
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let Some(guard) = self.event_queue.prepare_read() else {
+                break;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let zero = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&zero)), Ok(n) if n > 0);
+            if !ready {
+                drop(guard);
+                break;
+            }
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(e) => return Err(format!("read: {e:?}")),
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

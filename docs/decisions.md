@@ -4216,3 +4216,133 @@ integration or model is implemented.
   carryover/authority IPC (must re-prove fresh-session isolation and off-path
   ownership); thresholds/freshness policy changes (re-run pure tests + all
   court scenarios and boundary/footprint checks).
+
+## D57 — Integrated 100,000-recovery extended campaign covering lock, fallback, layer, input-source and Omarchy paths
+
+- **Decision:** add a separate `--suite integrated` seven-court suite (exactly
+  100,000 recoveries) to `tests/faults_extended.rs` and run it in release mode
+  as the P0 integrated recovery gate on the current tree. The suite is separate
+  from legacy `--suite headless` (default), `--suite wm` and `--suite all`, so
+  all legacy determinism, sharding, receipt names and default behavior remain
+  intact. `--suite integrated` compiles `lab-hooks,accelerated-gl` so bounded
+  real accelerated-`llvmpipe` fallback supervision scenarios run alongside pure
+  policy and software-worker supervision; production remains feature-default
+  `[]` with lab hooks compiled out. No new crate, `Cargo.lock` change, Python,
+  history rewrite or push; no production authority/worker code changed.
+- **Court design and counts (100,000 total):** `integrated_lock_cycles`
+  15,000 (lock engage/secure blank/locked commit, idle and active/recovering
+  worker kills, fail-closed exact lock restore, trusted unlock, exact ordinary
+  restore, input isolation, stale/duplicate injection rejection, connection
+  identity); `integrated_lock_loss_takeover` 10,000 (trusted client loss ->
+  permanent lost secure state, untrusted/unauthenticated/second-lock rejection,
+  authenticated trusted takeover with fresh lock surface, kills during Lost/
+  takeover, no unlock without auth); `integrated_fallback_policy` 15,000 (pure
+  deterministic failure-rate 5/60 s, consecutive, startup, slow and no-flap
+  transitions; real authority supervision with software worker kill/restore
+  preserving connections/scene/lock; 16 bounded real accelerated-`llvmpipe`
+  startup/consecutive/locked/failure-rate scenarios across 4 shards with no
+  flap); `integrated_layer_panel` 15,000 (panel/overlay fixtures, exclusive-zone
+  retiling, theme colors, exact stacking oracle, hidden-workspace updates,
+  switch-back, overlay unmap/remap, worker kills and bounded saturation extra
+  session); `integrated_input_source` 15,000 (trusted broker attach/replace/
+  detach/held-key release/malformed/stalled-pending attempts, handshake-before-
+  replace, worker kills unlocked/locked, ordinary/lock isolation, identity
+  changes, bounded pending); `integrated_omarchy_adapter` 10,000 (adapter state
+  and command consistency across worker kills, locked command rejection,
+  workspace/focus/theme/window updates, authority layout invariants);
+  `integrated_mixed_adversarial` 20,000 (seeded workspace/focus/swap/hidden,
+  configure/ack valid+invalid, lock/unlock, layer transitions, client churn/
+  remap, saturation deferral/coalescing, boundary worker kills, output faults,
+  input events; intended == presented == input routing and strict per-frame
+  `(epoch, seq)` oracle).
+- **Assertions and sharding:** deterministic contiguous per-court ranges
+  `[total*S/N, total*(S+1)/N)` seeded by the existing `SplitMix64` base+court+
+  global index; release default; `--max-seconds` duration cap writes an honest
+  `INCOMPLETE` receipt; receipt name
+  `faults-extended-integrated-shard-<S>-of-<N>.json`. Each court validates
+  intended/presented pixels (exact scene or exact allowed lock/secure-blank
+  frames with zero forbidden-frame counter), connection identity/counts,
+  callbacks/releases once, stale/duplicate rejection, layout/focus/configure/
+  lock/input-source/adapter invariants, and status counter deltas against hit
+  counters. Receipts include per-court counts/observed deltas, latency
+  percentiles, FD/RSS trends, resources and new-path `integrated` hit counters.
+- **Campaign results (fresh release artifacts, current tree on `bbe39d2` +
+  working tree):** shards 0–3 of 4 PASS each 25,000/25,000: total
+  **100,000/100,000**, 0 failures, 0 remaining, 0 forbidden/unlocked/mixed
+  frames, 52 long-lived sessions, test wall 389,579 ms (6m29.6 s), container
+  wall 104/99/97/97 s; artifacts `faults-extended-1798293764`,
+  `-1798293873`, `-1798293972`, `-1798294069`. Key hit totals: lock cycles
+  15,000; lock loss cycles 10,000; worker kills idle/active 15,033/7,515 (lock
+  courts) plus input 15,000 and mixed 20,558; lock stale/duplicate injections
+  5,004; takeover attempts/rejections/successes 30,000/40,000/10,000;
+  authenticated challenges 20,000, auth rejections 30,000, unauthorized
+  rejections 10,000, second-lock rejections 10,000, unlock/lock-surface commits
+  34,674/49,678, isolated input checks 7,860; fallback policy cases 15,000,
+  triggers 9,054 (rate 3,046/consecutive 3,018/startup 2,990), slow 2,976,
+  no-flap 15,000, authority locked/unlocked recoveries 3,697/11,303, real
+  accelerated scenarios/fallbacks/no-flap 16/16/4; layer maps 8,140, zone
+  changes 3,721, theme checks 7,537, hidden checks 5,563, unmap/remaps 5,943,
+  stacking checks 15,008, recovery checks 15,004, saturation checks 4, layer
+  forbidden 0; input-source attaches 3,775, replacements 1,892, rejections
+  11,359, detaches 1,870, pending checks 3,832, handshake checks 5,674, events
+  65,040, disconnects 5,659, policy checks 4, locked checks 1,815, held releases
+  1,892, accepted 5,667; Omarchy observations 11,963, commands 4,879, locked
+  rejected 3,918, workspace/focus/window updates 2,850/2,029/2,002, theme
+  checks 11,993, locked checks 1,959, recovery checks 10,000; mixed workspace
+  switches 5,258, focus swaps 9,024, hidden updates 6,703, configure invalid/
+  valid 2,207/4,526, lock cycles 2,203, layer transitions 2,185, client churn
+  4,382, saturation checks/deferrals/coalesced 2,249 each, worker kills 20,558,
+  boundary kills 2,225, output faults 2,227, input events 44,406, frame checks
+  60,115, remaps 2,191, mixed forbidden 0. FD counts were constant per court
+  (14/14/14/23/15–16/17/25); RSS spans bounded (max 968 KiB in mixed, next 316
+  KiB layer, 192 KiB Omarchy; all others ≤48 KiB); `forbidden_frames_total=0`
+  in all 28 court receipts. OOM kill 0, timed_out=no; peak container memory
+  79–80 MB for cached shards (shard 0 compiled release, 460,201,984 B), pids
+  peak ≤29.
+- **Gate evidence on the same tree:** `fmt`/`clippy` PASS (`fmt-1798294291`,
+  `clippy-1798294307`), feature-gated clippy
+  `--features lab-hooks,accelerated-gl --all-targets -D warnings` PASS
+  (`shell-1798294562`); `test` 236 passed + 19 ignored
+  (`test-1798294314`); `faults` 101/101 copy + 101/101 arena
+  (`faults-1798294355`); app/wm/layer courts 2/2 each (`1798294362`/`-363`),
+  lock 4/4 (`-364`), fallback 7/7 (`-368`), omarchy 1/1 (`-374`),
+  session-fallback 7/7 (`-376`); bounded integrated debug smoke
+  `--shard 0 --shards 100 --max-seconds 180` PASS 1000/1000
+  (`faults-extended-1798294390`). Guest DRM/seat courts (`drm-session-court`,
+  `seat-court`, `drm-court`, `drm-smithay-seam`, `drm-wb-crash`), `bench`,
+  `footprint` and previous full headless/WM 100k reruns are NOT RUN with
+  stated reason: no production authority/worker code changed; integrated 100k
+  is the required P0 gate and legacy suites remain preserved. Real Hyprland
+  execution remains NOT RUN/OPEN.
+- **Test-harness fixes during campaign (not production bugs):** release
+  shard attempts exposed that long-lived fixture clients that never read their
+  Wayland socket are eventually killed by pinned `wayland-backend` with
+  `ConnectionClosed` when its bounded outbound buffer (4 KiB internal cap plus
+  socket buffer) cannot flush under sustained focus/configure events; added a
+  nonblocking `FixtureClient::drain_events` and used existing
+  `WmFixtureClient::drain_now` in integrated loops so fixtures model reading
+  clients. Also fixed the mixed-court output oracle to advance its `(epoch,
+  seq)` position across legitimate lock frames (validated with `verify`)
+  instead of misclassifying the restored lock frame as a mixed/unlocked frame
+  when unlock presentation lagged status, and applied two clippy cleanups.
+  All production invariants were kept strict; no assertion was weakened.
+  Earlier failed attempts are not counted as campaign results; all numbers
+  above are from the fresh final artifacts.
+- **Honest non-claims:** 100,000 recoveries use deterministic software
+  headless SHM fixtures and synthetic input-source brokers, not real
+  `foot`/`waybar`/`Quickshell` at 100k scale; real apps are covered by
+  app/wm/layer/lock/fallback/omarchy courts separately. Accelerated scenarios
+  exercise the bounded software-GL (`llvmpipe`) feature path only, not hardware
+  GPU/DRM/KMS scanout; no physical input/seat/logind/VT/PAM/login; no real
+  Hyprland execution; no LLM/model integration; no production code change or
+  performance claim.
+- **Acceptance:** fresh integrated 100,000/100,000 release receipts with zero
+  failures/forbidden frames, all court assertions and expected==observed
+  counters, constant/bounded FD/RSS and bounded resources, plus the fresh test,
+  faults and real/fixture court gates above.
+- **Reverse if:** production lock/fallback/layer/input-source/Omarchy authority
+  or worker behavior changes (re-run integrated 100k on the new tree and
+  refresh evidence); fixture pacing/oracle logic changes (revalidate receipts
+  and zero forbidden-frame proof); sharding/seed/totals change (re-prove shard
+  union and update §31); or hardware presentation replaces llvmpipe scenarios
+  (label separately and keep software-path evidence distinct).

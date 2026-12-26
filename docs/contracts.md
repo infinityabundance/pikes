@@ -834,12 +834,15 @@ full 100k campaign).
 
 ## 11. Extended fault court lab contract (`./lab/run faults-extended`)
 
-- Entry point: `./lab/run faults-extended [--suite headless|wm|all]
+- Entry point: `./lab/run faults-extended [--suite headless|wm|integrated|all]
   [--shard S] [--shards N] [--max-seconds SEC] [--timeout SEC] [--debug]`.
   `--suite` defaults to `headless` (legacy compatibility) or
   `PIKES_COURT_SUITE` (default `headless` in `lab/manifest.env`); `wm` selects
-  the 100,000-recovery WM-enabled suite and `all` runs both 100,000-recovery
-  suites for the same shard partition (200,000 expected). Release build is the
+  the 100,000-recovery WM-enabled suite, `integrated` selects the separate
+  100,000-recovery integrated extended suite covering the new lock/fallback/
+  layer/input-source/Omarchy paths (D57, §31), and `all` runs the legacy
+  headless and WM 100,000-recovery suites for the same shard partition
+  (200,000 expected; integrated is not part of `all`). Release build is the
   default; `--debug` selects the debug profile; `--timeout` bounds the container
   invocation (default `PIKES_EXTENDED_TIMEOUT=7200` from `lab/manifest.env`).
   The target test is `#[ignore]` so `./lab/run test` reports it as ignored and
@@ -856,12 +859,14 @@ full 100k campaign).
   JSON receipt with `status: "INCOMPLETE"` and completed/remaining counts, and
   exits non-zero. Receipts live at
   `PIKES_ARTIFACT_DIR/faults-extended-shard-<S>-of-<N>.json` (headless legacy
-  name), `faults-extended-wm-shard-<S>-of-<N>.json` (`wm`) or
+  name), `faults-extended-wm-shard-<S>-of-<N>.json` (`wm`),
+  `faults-extended-integrated-shard-<S>-of-<N>.json` (`integrated`) or
   `faults-extended-all-shard-<S>-of-<N>.json` (`all`) and include `suite`,
   profile, seed base, shard/shards, max_seconds, wall_ms, per-court status,
   counts/observed deltas, latency percentiles (p50/p95/p99/max), FD/RSS trend
   maxima, snapshots/reader-epoch/outbound/arena-retiring/arena-free/arena
-  reuse/reclaim counters, WM coverage/observed counters, and session counts.
+  reuse/reclaim counters, WM coverage/observed counters, integrated new-path
+  hit counters, and session counts.
 - Sessions and hooks: each court uses one long-lived authority session per
   shard (mixed uses two per shard: copy for even global indices, arena for
   odd); sessions are counted in the receipt. The output court arms deterministic
@@ -3883,3 +3888,121 @@ no nested/physical session evidence.
   or authority IPC (must re-prove fresh-session isolation and that recovery
   remains outside the frame/input path); or thresholds/freshness semantics
   change (re-run the pure unit tests and all 7 court scenarios).
+
+## 31. Integrated 100,000-recovery extended suite contract (`--suite integrated`, D57)
+
+- **Purpose and boundary:** `./lab/run faults-extended --suite integrated`
+  exercises the new-path authorities introduced after the earlier headless/WM
+  100,000 campaigns: fail-closed locking and takeover, presenter fallback policy
+  and real bounded accelerated-`llvmpipe` supervision, layer-shell panel/zone/
+  stacking/reuse-damage, trusted input-source replacement/handshake/isolation,
+  the native Omarchy adapter, and seeded mixed adversarial WM/lock/layer/input/
+  saturation/output-fault/recovery combinations. It is a separate suite (not
+  part of `--suite all`) and preserves the legacy `headless` default, `wm` and
+  `all` behavior. The target is `tests/faults_extended.rs` `extended_court_shards`
+  (`#[ignore]`). The `integrated` suite compiles the non-default
+  `lab-hooks,accelerated-gl` features so bounded real accelerated-to-software
+  supervision scenarios run alongside pure policy and software supervision; no
+  production hooks are enabled in default builds.
+- **Deterministic courts (100,000 total, release default):**
+  1. `integrated_lock_cycles` (15,000): lock engage -> lock-surface configure/
+     ack/commit -> secure blank/locked output -> worker kill (seeded idle and
+     active/recovering with `restore_pause`) -> fail-closed restore of exact lock
+     content -> trusted unlock -> exact ordinary scene restore; asserts no
+     unlocked/forbidden frame leak (exact pixel monitor at lock, paused, restored
+     and unlocked boundaries), locked input isolation, stale/duplicate
+     completion injection rejected/ignored, connection identity and accepted
+     connection counts preserved, no extra connections.
+  2. `integrated_lock_loss_takeover` (10,000): trusted lock-client loss ->
+     permanent lost/secure state; untrusted/unauthenticated/second-lock requests
+     rejected; authenticated trusted-locker takeover with fresh lock surface and
+     `locked` event succeeds; worker kills during Lost and takeover boundaries;
+     no unlock without auth; exact ordinary restore after authorized unlock;
+     bounded request/surface/connection accounting.
+  3. `integrated_fallback_policy` (15,000): pure deterministic presenter policy
+     cases (failure-rate 5/60 s window, 3 consecutive, startup-immediate, slow
+     separated failures, no-flap) plus real authority supervision recoveries
+     (software worker kill/restore preserving connections, scene and lock
+     state); with `accelerated-gl`, bounded real accelerated (`llvmpipe`)
+     startup/consecutive/locked/failure-rate scenarios assert transition count,
+     fallback reason, one-way software no-flap, preserved connections/scene/lock
+     and exact output. Hit counters distinguish pure policy, authority
+     supervision and real accelerated scenarios.
+  4. `integrated_layer_panel` (15,000): layer-shell panel and overlay fixtures
+     with exclusive-zone retiling, deterministic Omarchy theme colors,
+     stacking oracle checks, hidden-workspace updates, workspace switch-back,
+     overlay unmap/remap with fresh configure/ack, worker kill in each mode,
+     and an extra bounded saturation/unmap/remap session; asserts exact layered
+     scene, panel retained across recovery/switches, legal callbacks/releases,
+     no forbidden mixed frame, and unchanged connection identities.
+  5. `integrated_input_source` (15,000): trusted input-source fixture broker
+     attach/replace/detach/held-key release/malformed/stalled-pending attempts,
+     handshake-before-replace invariants, worker kills while unlocked and
+     locked, held-key release consistency, ordinary/lock input isolation, broker
+     identity changes and bounded pending slots; asserts authority status
+     accepted/rejected/disconnect/event counters equal test expectations each
+     iteration and connection/scene isolation.
+  6. `integrated_omarchy_adapter` (10,000): native Omarchy adapter state and
+     commands (`--once`, workspace/focus commands) across worker kills, lock
+     states (commands rejected while locked), workspace/focus/theme/window
+     updates; asserts adapter state matches authority layout/focus/theme/lock/
+     window invariants, no reconnect/ownership errors, exact output per update.
+  7. `integrated_mixed_adversarial` (20,000): seeded combinations of workspace
+     switches, focus/swap, hidden updates, configure/ack invalid and valid cases,
+     lock/unlock cycles (including input isolation and hidden commits), layer/
+     panel transitions, client destroy/disconnect/remap, saturation deferral/
+     coalescing, worker kills at idle/restore boundaries, output faults and
+     input-source events; asserts intended == presented == input routing, no
+     mixed-workspace/unlocked frame (strict `(epoch, seq)` per-frame oracle),
+     no stale/duplicate acceptance, legal callbacks/releases, and bounded
+     resources/queues/epoch metadata.
+- **Assertions and evidence:** every recovery asserts exact scene pixels (or
+  exact allowed lock/secure-blank frames with zero forbidden-frame counter),
+  connection identity/counts, callback/release once validity, stale/duplicate
+  rejection, layout/focus/configure/ack or adapter/lock/input-source invariants
+  as applicable; zero forbidden-frame counters are checked across all courts.
+  Each court records new-path hit counters (`integrated` object) in the receipt
+  and validates status deltas against hit counters at session finish. Receipts
+  include per-court `expected/completed/remaining/status/sessions/wall_ms`,
+  commits/callbacks/releases/overwrites, observed status deltas, latency
+  percentiles, FD/RSS trends and per-court hit counters.
+- **Flag and sharding contract:**
+  `./lab/run faults-extended --suite integrated [--shard S] [--shards N]
+  [--max-seconds SEC] [--timeout SEC] [--debug]`; deterministic contiguous
+  global-index ranges as in §11 (courts have static totals; shard `S` of `N`
+  owns `[total*S/N, total*(S+1)/N)` per court using the same `SplitMix64`
+  seeding scheme); fresh receipt path
+  `PIKES_ARTIFACT_DIR/faults-extended-integrated-shard-<S>-of-<N>.json`.
+  `--max-seconds` yields an honest `INCOMPLETE` receipt with remaining counts
+  and non-zero exit; release is the default profile. Legacy headless/wm/all
+  flags, receipt names and defaults are unchanged.
+- **Verified execution (fresh bounded lab, current tree on `bbe39d2` + working
+  tree changes, D57):** shards 0–3 of 4 `--suite integrated --shards 4
+  --timeout 3600` (release) each PASS 25,000/25,000 (total 100,000/100,000,
+  0 failed, 0 remaining, 0 forbidden frames, 52 long-lived sessions; test wall
+  389,579 ms / 6m29.6 s; container wall 104/99/97/97 s; artifacts
+  `faults-extended-1798293764`, `-1798293873`, `-1798293972`, `-1798294069`).
+  Bounded integrated smoke `--shard 0 --shards 100 --debug --max-seconds 180`
+  PASS 1000/1000 (`faults-extended-1798294390`). Gate results on the same tree:
+  `test` 236 passed + 19 ignored (`test-1798294314`), `faults` 101/101 copy +
+  101/101 arena (`faults-1798294355`), app/wm/layer courts 2/2 each, lock 4/4,
+  fallback 7/7, omarchy 1/1, session-fallback 7/7. No production authority/
+  worker code changed for this campaign; test-only fixture pacing/oracle fixes
+  are recorded in D57 and `docs/evidence.md`.
+- **Honest non-claims:** the 100,000 recoveries use deterministic software
+  headless SHM fixture clients and synthetic input-source brokers, not real
+  `foot`/`waybar`/`Quickshell` at 100k scale; those real applications are
+  covered separately by app/layer/lock/fallback/omarchy courts. Accelerated
+  fallback scenarios use the pinned software-GL (`llvmpipe`) feature path only,
+  not hardware GPU/DRM/KMS/scanout; no physical seat/input/logind/VT/PAM,
+  no real Hyprland execution, and no model/LLM integration. Guest DRM/seat
+  courts and the previous headless/WM 100k reruns were NOT RUN on this tree
+  because production authority/worker code is unchanged (stated reasons in
+  `docs/evidence.md`).
+- **Reverse if:** production lock/fallback/layer/input-source/Omarchy authority
+  code changes after this record (re-run the integrated campaign on the new
+  tree and refresh court counts/evidence); fixture-only code changes invalidate
+  the receipt or court coverage; sharding/seed/total math changes (re-run
+  deterministic shard union proof and update §31/§11); or accelerated `llvmpipe`
+  scenarios are replaced by hardware presentation (label separately and keep
+  software path evidence distinct).

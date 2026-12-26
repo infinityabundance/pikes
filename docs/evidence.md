@@ -4848,3 +4848,127 @@ storage are now implemented).
   are policy not a kernel security boundary; no durable audit/disk log beyond
   the bounded local receipt; `bench` and full 100k campaigns NOT RUN (stated
   reasons).
+
+## Record: working tree on `bbe39d2` (P0 integrated 100,000-recovery extended campaign covering lock, fallback, layer, input-source and Omarchy paths; D57)
+
+- **Scope and code state:** HEAD `bbe39d2` plus working-tree changes (no
+  history rewrite, no push, no new Cargo crate, `Cargo.lock` unchanged, no
+  Python anywhere, no production authority/worker source change; the only
+  source changes are in test/lab/doc files). Adds `--suite integrated` to
+  `tests/faults_extended.rs` (seven integrated courts, 100,000 recoveries),
+  `FixtureClient::drain_events` in `tests/common/mod.rs` for reading-client
+  fixture pacing, lab selection `lab/run`/`lab/manifest.env` (integrated suite
+  compiles non-default `lab-hooks,accelerated-gl`; legacy `headless` default,
+  `wm` and `all` unchanged). Production builds remain feature-default `[]`,
+  lab hooks compiled out. Docs updated: `docs/contracts.md` §11/§31,
+  `docs/decisions.md` D57, `README.md`, this record.
+- **Campaign design (100,000 recoveries, deterministic, sharded, release,
+  fresh artifacts):**
+
+| Court | Recoveries | Seeded new-path coverage and assertions |
+|---|---:|---|
+| `integrated_lock_cycles` | 15,000 | Lock engage/lock-surface configure-ack-commit/secure blank/locked, idle + active/recovering worker kills, fail-closed exact lock restore, trusted unlock, exact ordinary restore, locked input isolation, stale/duplicate injection rejection, connection identity and accepted counts; exact lock/ordinary pixels and no unlocked/forbidden frame leak |
+| `integrated_lock_loss_takeover` | 10,000 | Trusted client loss -> permanent Lost secure state, rejected untrusted/unauthenticated/second-lock requests, authenticated trusted takeover with fresh lock surface + `locked`, worker kills during Lost/takeover, no unlock without auth, exact ordinary restore after authorized unlock, connection/count stability |
+| `integrated_fallback_policy` | 15,000 | Pure policy cases (failure-rate 5/60 s, 3 consecutive, startup-immediate, slow separated, no-flap) + real authority supervision recoveries preserving connections/scene/lock + bounded real accelerated-`llvmpipe` startup/consecutive/locked/failure-rate scenarios (16 across campaign) asserting one-way software transition, reason, no flap |
+| `integrated_layer_panel` | 15,000 | Layer-shell panel/overlay fixtures, exclusive-zone retiling, theme colors, exact stacking oracle, hidden-workspace updates, switch-back, overlay unmap/remap with configure/ack, worker kill recovery per mode, bounded extra saturation/unmap/remap session; panel/switches retained, no forbidden mixed frame |
+| `integrated_input_source` | 15,000 | Trusted broker attach/replace/detach/held-key release/malformed/stalled-pending attempts, handshake-before-replace invariants, worker kills unlocked and locked, held-key release consistency, ordinary/lock isolation, broker identity changes, bounded pending slots; status accepted/rejected/disconnect/event deltas equal expectations |
+| `integrated_omarchy_adapter` | 10,000 | Native adapter state/commands across worker kills, locked command rejection, workspace/focus/theme/window updates; adapter JSON matches authority layout/focus/theme/lock/windows; exact output per update; no reconnect/ownership errors |
+| `integrated_mixed_adversarial` | 20,000 | Seeded workspace switches, focus/swap, hidden updates, configure/ack valid+invalid, lock/unlock cycles, layer transitions, client churn/remap, saturation deferral/coalescing, boundary worker kills, output faults, input-source events; intended==presented==input-routing, strict per-frame `(epoch, seq)` oracle, zero mixed/unlocked frame, no stale/duplicate acceptance, legal callbacks/releases, bounded resources |
+
+  All courts use a long-lived authority session per shard (52 sessions total),
+  deterministic contiguous global-index slices `[total*S/N,
+  total*(S+1)/N)` seeded by the existing `SplitMix64` base+court+index scheme,
+  release default and receipt prefix
+  `faults-extended-integrated-shard-<S>-of-<N>.json`. `--max-seconds` would
+  stop with honest `INCOMPLETE`/remaining counts and non-zero exit (the
+  campaign used 0 for full runs; the debug smoke used `--max-seconds 180`).
+- **Executed commands and results (all inside bounded offline Docker lab;
+  heavy jobs serialized; quotes only from fresh `lab/artifacts/`):**
+
+| Command | Result | Artifact(s) / notes |
+|---|---|---|
+| `./lab/run faults-extended --suite integrated --shard 0 --shards 4 --timeout 3600` | **PASS** | 25,000/25,000, wall 97,684 ms, container 104 s, peak 460,201,984 B, `oom_kill=0`, `timed_out=no`; `faults-extended-1798293764` |
+| `... --shard 1 --shards 4 --timeout 3600` | **PASS** | 25,000/25,000, wall 98,318 ms, container 99 s, peak 79,060,992 B; `faults-extended-1798293873` |
+| `... --shard 2 --shards 4 --timeout 3600` | **PASS** | 25,000/25,000, wall 96,928 ms, container 97 s, peak 79,994,880 B; `faults-extended-1798293972` |
+| `... --shard 3 --shards 4 --timeout 3600` | **PASS** | 25,000/25,000, wall 96,649 ms, container 97 s, peak 79,708,160 B; `faults-extended-1798294069` |
+| `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 900 --max-seconds 180` | **PASS** | bounded integrated smoke 1000/1000, wall 12.04 s, `oom_kill=0`; `faults-extended-1798294390` |
+| `./lab/run test` | **PASS** | **236 passed + 0 failed + 19 ignored**; `test-1798294314` |
+| `./lab/run faults` | **PASS** | **101/101 copy + 101/101 arena**; `faults-1798294355` |
+| `./lab/run app-court` | **PASS** | 2/2 (`app-court-1798294362`) |
+| `./lab/run wm-court` | **PASS** | 2/2 (`wm-court-1798294363`) |
+| `./lab/run layer-court` | **PASS** | 2/2 (`layer-court-1798294363`) |
+| `./lab/run lock-court` | **PASS** | 4/4 (`lock-court-1798294364`) |
+| `./lab/run fallback-court` | **PASS** | 7/7 release (`fallback-court-1798294368`) |
+| `./lab/run omarchy-court` | **PASS** | 1/1 (`omarchy-court-1798294374`) |
+| `./lab/run session-fallback-court` | **PASS** | 7/7 contract court (`session-fallback-court-1798294376`) |
+| `./lab/run fmt` / `./lab/run clippy` | **PASS** | `fmt-1798294291`, `clippy-1798294307` (default features, `-D warnings`) |
+| `./lab/run shell -- cargo clippy --locked --offline --features lab-hooks,accelerated-gl --all-targets -- -D warnings` | **PASS** | feature-gated clippy in bounded container; `shell-1798294562` |
+| guest DRM/seat courts (`drm-session-court`, `seat-court`, `drm-court`, `drm-smithay-seam`, `drm-wb-crash`) | **NOT RUN** | production authority/worker code unchanged; no shared authority/recovery change; previous guest evidence remains separate |
+| previous full headless/WM 100k reruns | **NOT RUN** | integrated 100k is the required P0 gate; legacy suites/defaults preserved; prior headless (`cfac67b`/`6682ef4`) and WM (`6682ef4`) records remain |
+| `bench`, `footprint` | **NOT RUN** | no production code or hot-path/packaging change; not a performance/packaging claim |
+| real Hyprland execution | **NOT RUN (gate OPEN)** | unchanged from D56/§30 |
+
+- **Campaign totals:** **100,000/100,000 completed, 0 failed, 0 remaining**;
+  389,579 ms total test wall (6m29.6 s); container wall 104+99+97+97 s;
+  `forbidden_frames_total=0` in all 28 court receipts (lock/layer/mixed
+  forbidden frame counters all zero); zero unexpected reconnections/connection
+  identity changes; `oom_kill=0`, `timed_out=no`; pids peak ≤ 29; shard
+  container CPU throttled 3 periods/5,749 us in compile shard, 0 in cached
+  shards.
+- **Per-court aggregate (summed over 4 shards; latencies are worst shard
+  headline values):**
+
+| Court | Completed | Wall sum ms | recover p99/max µs | kill->verified max ms | FD range | RSS range KiB (span) | Key hit counters |
+|---|---:|---:|---:|---:|---|---|---|
+| `integrated_lock_cycles` | 15,000 | 66,888 | 1,940 / 2,848 | 5 | 14–14 | 5,652–5,840 (44) | lock cycles 15,000, kills idle/active 10,034/4,966, stale/dup injections 5,004, isolated input checks 3,842, surface commits 20,004, unlocks 15,000 |
+| `integrated_lock_loss_takeover` | 10,000 | 50,780 | 894 / 1,167 | 7 | 14–14 | 5,752–5,848 (40) | loss cycles 10,000, takeover attempts/rejections/successes 30,000/40,000/10,000, challenges 20,000, auth rejections 30,000, unauthorized 10,000, second-lock 10,000, rejected requests 30,000, surface commits 20,000 |
+| `integrated_fallback_policy` | 15,000 | 24,400 | 1,717 / 2,036 | 2 | 14–14 | 5,488–5,836 (32) | policy cases/triggers 15,000/9,054 (rate 3,046, consecutive 3,018, startup 2,990), slow 2,976, no-flap 15,000, authority recoveries 11,303, locked 3,697, real accelerated scenarios/fallbacks/no-flap 16/16/4 |
+| `integrated_layer_panel` | 15,000 | 28,328 | 1,783 / 2,209 | 3 | 23–23 | 5,792–6,184 (316) | maps 3,766, zone changes 3,721, theme checks 7,537, hidden checks 5,563, unmap/remaps 3,758, stacking checks 15,008, recovery checks 15,004, saturation checks 4, forbidden 0 |
+| `integrated_input_source` | 15,000 | 32,640 | 1,812 / 2,104 | 2 | 15–16 | 5,628–5,840 (48) | attaches 3,771, replacements 1,892, rejections 11,359, detaches 1,870, pending checks 3,832, handshake checks 5,674, worker kills 15,000, locked checks 1,815, held releases 1,892, policy checks 4, events 20,634, disconnects 5,659 |
+| `integrated_omarchy_adapter` | 10,000 | 28,558 | 1,805 / 2,277 | 5 | 17–17 | 5,932–6,320 (192) | observations 11,963, commands 4,879, locked rejected 3,918, workspace/focus/window updates 2,850/2,029/2,002, theme checks 11,993, locked checks 1,959, recovery checks 10,000 |
+| `integrated_mixed_adversarial` | 20,000 | 157,974 | 25,746 / 25,956 | 27 | 25–25 | 5,948–7,036 (968) | workspace switches 5,258, focus swaps 9,024, hidden updates 6,703, configure invalid/valid 2,207/4,526, lock cycles 2,203, layer transitions 2,185, client churn 4,382, saturation checks/deferrals/coalesced 2,249 each, worker kills 20,558, boundary kills 2,225, output faults 2,227, input events 44,406, frame checks 60,115, remaps 2,191, forbidden 0 |
+
+  Aggregate new-path hit totals also include lock unlocks 34,674, lock
+  surface commits 49,678, input-source accepted 5,667, input-source events
+  65,040, layer maps 8,140, layer unmap/remaps 5,943, forbidden total 0,
+  presenter failures 62,225. Per-court expected==observed deltas (commits,
+  callbacks, releases, spawns, restarts, spawn refusals, output failures,
+  accepted connections, rejected/stale/duplicate counters, lock/input-source
+  status counters) all matched; resources remained bounded (`snapshots_max`
+  0/1/2/4 by court, arena/retiring/outbound/reader-epoch maxima 0).
+- **Bugs found/fixed:** no production authority/worker bug was found and no
+  production code was changed. Test-harness corrections needed during release
+  shard bring-up (all retained as regressions in the new suite): (1)
+  long-lived fixture clients that never read their Wayland socket were
+  eventually disconnected by pinned `wayland-backend` with
+  `ConnectionClosed` (write side bounded outbound buffer could not flush under
+  sustained idle focus/configure traffic); added nonblocking
+  `FixtureClient::drain_events` and used `WmFixtureClient::drain_now` in
+  integrated loops so fixtures model reading clients. (2) The mixed-court
+  output oracle was advanced across legitimate lock frames with `verify` so a
+  lagging unlock presentation cannot misclassify the restored lock frame as a
+  mixed/unlocked leak. (3) Clippy cleanups (`>` bound, range contains,
+  `too_many_arguments` allow). No assertion was weakened; the final campaign
+  re-ran from fresh artifacts after fixes. Earlier failed bring-up attempts are
+  explicitly not counted as campaign results.
+- **What this proves:** on the current tree, 100,000 deterministic release
+  recoveries across the seven integrated courts preserve client connections
+  and exact presented scene (including fail-closed lock content, authorized
+  takeover, layer/panel stacking, input-source isolation and Omarchy adapter
+  consistency), reject stale/duplicate/invalid protocol inputs, preserve lock
+  input isolation and one-way fallback policy (including bounded real
+  software-GL accelerated supervision), and stay within bounded FD/RSS/queue/
+  snapshot resources while recording all new-path hit counters; plus fresh
+  default tests, fault court and real-app/contract courts pass as tabulated.
+- **What this does not prove / honest non-claims:** 100,000-scale integrated
+  recoveries use deterministic software headless SHM fixture clients and
+  synthetic input-source brokers, not real `foot`/`waybar`/`Quickshell` at 100k
+  scale (real apps are covered separately by app/wm/layer/lock/fallback/omarchy
+  courts; the single shell/Quickshell slice is not exercised 100k times).
+  Accelerated fallback scenarios exercise only the bounded pinned software-GL
+  (`llvmpipe`) path (16 scenarios across the campaign), not hardware GPU/DRM/
+  KMS scanout or physical output; no physical input/seat broker/kernel evdev,
+  no logind/VT/PAM/login integration, no real Hyprland execution, and no model/
+  LLM integration. Guest DRM/seat courts, full previous headless/WM 100k
+  reruns, bench and footprint were NOT RUN with the stated reasons; this
+  record is not a performance or hardware-compatibility claim.

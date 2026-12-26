@@ -29,7 +29,9 @@ locking court, a guest-only seat broker/virtual-device kernel input court
 bounded accelerated-to-software presenter fallback preserving connections/
 scene/input/lock state (D51/§27), a bounded P0 separate session-supervisor
 fallback/rollback contract with locked/uncertain auth-required policy and a
-labeled contract-only Hyprland handoff (D56/§30), a bounded M2(c) guest seam
+labeled contract-only Hyprland handoff (D56/§30), a P0 integrated
+100,000-recovery extended campaign covering lock, fallback, layer,
+input-source and Omarchy paths (D57/§31), a bounded M2(c) guest seam
 experiment, and M2 pre-work.**
 M2 Step 0 added the pinned accelerated lab image and a non-default,
 compile-only Smithay seam probe (`c8b68d2`). M2 step (a) (`333e6d4`) adds a
@@ -456,15 +458,21 @@ This is not a daily-driver compositor yet.
   reconciled, and removal acknowledgements advance the presentation watermark;
   second clients keep progressing; 101 seeded recoveries run on **both copy and
   arena transports** in the fault court with constant FD count and bounded RSS.
-  The separately invoked extended court has two independent 100,000-recovery
+  The separately invoked extended court has three independent 100,000-recovery
   suites: the legacy headless default passes **100,000/100,000** across seven
-  courts and four deterministic shards (32 long-lived sessions, superseded
-  headless records `667438e`/`d56f290`/`cfac67b`), and the new
+  court and four deterministic shards (32 long-lived sessions, superseded
+  headless records `667438e`/`d56f290`/`cfac67b`), the new
   **WM-enabled suite** (`./lab/run faults-extended --suite wm`, D44) passes
   **100,000/100,000** across seven WM courts/four shards (32 sessions,
   625.99 s test wall, 0 failed invariants, 2,164 invalid configure/ack cases,
   42,204 hidden commits/checks, 83,386 workspace switches, 11,106
-  pending-window kills; software headless only).
+  pending-window kills), and the separate **integrated suite**
+  (`./lab/run faults-extended --suite integrated`, D57) passes
+  **100,000/100,000** on the current tree across seven new-path courts/four
+  shards (100,000 recoveries, 52 sessions, 389.58 s test wall, 0 forbidden/
+  unlocked/mixed frames, 0 failed invariants; deterministic software headless
+  SHM fixtures + synthetic input brokers; software-GL `llvmpipe` fallback
+  scenarios; software headless only).
 - Snapshot transport selection: `--snapshot-transport copy|mapped|arena`
   (default `copy`; worker `--arena-fd` for arena). The arena transport creates
   one authority memfd sized from the snapshot budget (capped at 64 MiB), maps
@@ -1153,8 +1161,8 @@ host. There is no Python anywhere.
 ./lab/run session-fallback-court  # P0 separate session-supervisor contract court (7 scenarios): fresh-session fallback/rollback, locked/lost/unknown fail-closed auth-required handoff, bounded receipts, POSIX sh fixture fallback (feature lock-fixture,lab-hooks; labeled contract test, NOT real Hyprland execution)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
-./lab/run faults-extended [--suite headless|wm|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
-                     # separately invoked 100,000-recovery headless (default) or WM-enabled suite (release; receipts)
+./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
+                     # separately invoked 100,000-recovery headless (default), WM-enabled or integrated new-path suite (release; receipts)
 ./lab/run bench      # release benchmark + microbenchmarks + single/multi-window WM workload courts (14 tests)
 ./lab/run oom-court  # disposable 64 MiB cgroup OOM classification court
 ./lab/run reserve-selftest  # budget/headroom formula with mocked small hosts
@@ -1247,11 +1255,15 @@ artifacts under `lab/artifacts/seat-court-*`, timeout
 `PIKES_SEAT_COURT_TIMEOUT=480`), and
 `./lab/run faults` runs the seeded court on copy and arena. `./lab/run faults-extended` runs deterministic contiguous
 shards (`--shard S --shards N`) for `--suite headless` (default; 100,000
-headless recoveries) or `--suite wm` (100,000 WM-enabled recoveries across the
-seven M1.2/D42 courts) or `--suite all` (both, 200,000) and writes
+headless recoveries), `--suite wm` (100,000 WM-enabled recoveries across the
+seven M1.2/D42 courts), `--suite integrated` (D57/§31; 100,000 new-path
+recoveries across seven integrated lock/fallback/layer/input-source/Omarchy/
+mixed courts, compiled with `lab-hooks,accelerated-gl`), or `--suite all`
+(legacy headless+WM, 200,000; integrated is separate) and writes
 `faults-extended-shard-<S>-of-<N>.json` / `faults-extended-wm-shard-...json` /
-`faults-extended-all-shard-...json` receipts with per-court counters and WM
-coverage counters under the artifact directory; `--max-seconds` stops after the
+`faults-extended-integrated-shard-...json` / `faults-extended-all-shard-...json`
+receipts with per-court counters, WM coverage and integrated new-path hit
+counters under the artifact directory; `--max-seconds` stops after the
 current recovery with an `INCOMPLETE` non-zero receipt, and
 `PIKES_EXTENDED_TIMEOUT=7200` bounds each shard (`--timeout` overrides;
 `--debug` selects the debug profile). `./lab/run image` and
@@ -1323,7 +1335,7 @@ tests/
   session_supervisor.rs  # default-suite supervisor fail-closed startup/argv0 alias process tests
   session_fallback_court.rs # ignored P0 contract court: fresh-session fallback/rollback + locked/lost/unknown fail-closed (run via ./lab/run session-fallback-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
-  faults_extended.rs     # ignored 100,000-recovery headless + WM-enabled suites (suites, shards, duration cap, receipts)
+  faults_extended.rs     # ignored 100,000-recovery headless, WM-enabled and integrated new-path suites (suites, shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock

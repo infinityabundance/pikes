@@ -1,4 +1,4 @@
-//! Extended recovery court (two independent 100,000-recovery suites).
+//! Extended recovery court (three independent 100,000-recovery suites).
 //!
 //! Invoked only through `./lab/run faults-extended ...`; the test is `#[ignore]`
 //! so the routine `./lab/run test` suite stays fast.
@@ -10,7 +10,15 @@
 //!   the M1.2/D42 tiled scene, workspace/focus/swap, hidden retention, retired
 //!   arena reuse, atomic transaction saturation/backpressure, output
 //!   establishment failures and mixed transitions on real Wayland clients.
-//! - `all`: run both suites for the same shard partition (200,000 recoveries).
+//! - `integrated`: seven integrated new-path courts (100,000 recoveries)
+//!   covering fail-closed session lock cycles and authenticated takeover, the
+//!   presenter failure-rate/fallback policy and authority supervision,
+//!   layer-shell panel stacking/exclusive zones/theme, trusted input-source
+//!   handshake/replacement/isolation, native Omarchy adapter state/commands,
+//!   and mixed adversarial combinations of the new paths (D57).
+//! - `all`: run both legacy suites for the same shard partition (200,000
+//!   recoveries); the integrated suite is selected explicitly with
+//!   `--suite integrated`.
 //!
 //! Shard/resume semantics:
 //! - `PIKES_COURT_SHARD` (0-based, default 0) and `PIKES_COURT_SHARDS`
@@ -27,7 +35,8 @@
 //!   receipt with completed/remaining counts and exits non-zero.
 //! - A JSON receipt is written to `$PIKES_ARTIFACT_DIR` (or the current
 //!   directory) as `faults-extended-shard-<S>-of-<N>.json` (headless, legacy
-//!   name), `faults-extended-wm-shard-<S>-of-<N>.json` or
+//!   name), `faults-extended-wm-shard-<S>-of-<N>.json`,
+//!   `faults-extended-integrated-shard-<S>-of-<N>.json` or
 //!   `faults-extended-all-shard-<S>-of-<N>.json`.
 //!
 //! All statuses are honest: PASS means the full requested shard count completed
@@ -40,18 +49,25 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
+use std::net::Shutdown;
 use std::ops::Range;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{
-    expected_empty_output, expected_solid_scene, fixture_pixels, parse_wm_layout, solid_pixels,
-    FixtureClient, PipelinedClient, SessionProc, SolidLayer, SolidPipelinedClient, WmFixtureClient,
-    WmLayoutEntry, FIXTURE_HEIGHT, FIXTURE_STRIDE, FIXTURE_WIDTH,
+    expected_empty_output, expected_output, expected_solid_scene, fixture_pixels,
+    parse_layer_layout, parse_usable_area, parse_wm_layout, solid_pixels, wait_until,
+    FixtureClient, FixtureLayer, LayerFixtureClient, LockFixtureClient, PipelinedClient,
+    SessionProc, SolidLayer, SolidPipelinedClient, WmFixtureClient, WmLayoutEntry, FIXTURE_HEIGHT,
+    FIXTURE_STRIDE, FIXTURE_WIDTH,
 };
-use pikes::core::OUTPUT_WIDTH;
+use pikes::core::presenter::{FallbackReason, PresenterFallback, PresenterMode, PresenterOutcome};
+use pikes::core::theme::{parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex};
+use pikes::core::{FailureReason, OUTPUT_WIDTH};
 use pikes::output::OutputHeader;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::process::{kill_process, Pid, Signal};
@@ -132,9 +148,73 @@ impl Court {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntegratedCourt {
+    LockCycles,
+    LockLossTakeover,
+    FallbackPolicy,
+    LayerPanel,
+    InputSource,
+    OmarchyAdapter,
+    MixedAdversarial,
+}
+
+impl IntegratedCourt {
+    const ALL: [IntegratedCourt; 7] = [
+        IntegratedCourt::LockCycles,
+        IntegratedCourt::LockLossTakeover,
+        IntegratedCourt::FallbackPolicy,
+        IntegratedCourt::LayerPanel,
+        IntegratedCourt::InputSource,
+        IntegratedCourt::OmarchyAdapter,
+        IntegratedCourt::MixedAdversarial,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            IntegratedCourt::LockCycles => "integrated_lock_cycles",
+            IntegratedCourt::LockLossTakeover => "integrated_lock_loss_takeover",
+            IntegratedCourt::FallbackPolicy => "integrated_fallback_policy",
+            IntegratedCourt::LayerPanel => "integrated_layer_panel",
+            IntegratedCourt::InputSource => "integrated_input_source",
+            IntegratedCourt::OmarchyAdapter => "integrated_omarchy_adapter",
+            IntegratedCourt::MixedAdversarial => "integrated_mixed_adversarial",
+        }
+    }
+
+    fn total(self) -> u64 {
+        match self {
+            IntegratedCourt::LockCycles => 15_000,
+            IntegratedCourt::LockLossTakeover => 10_000,
+            IntegratedCourt::FallbackPolicy => 15_000,
+            IntegratedCourt::LayerPanel => 15_000,
+            IntegratedCourt::InputSource => 15_000,
+            IntegratedCourt::OmarchyAdapter => 10_000,
+            IntegratedCourt::MixedAdversarial => 20_000,
+        }
+    }
+
+    fn id(self) -> u64 {
+        match self {
+            IntegratedCourt::LockCycles => 21,
+            IntegratedCourt::LockLossTakeover => 22,
+            IntegratedCourt::FallbackPolicy => 23,
+            IntegratedCourt::LayerPanel => 24,
+            IntegratedCourt::InputSource => 25,
+            IntegratedCourt::OmarchyAdapter => 26,
+            IntegratedCourt::MixedAdversarial => 27,
+        }
+    }
+}
+
+fn seed_for_integrated(court: IntegratedCourt, global_index: u64) -> u64 {
+    seed_for_id(court.id(), global_index)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Suite {
     Headless,
     Wm,
+    Integrated,
     All,
 }
 
@@ -143,8 +223,9 @@ impl Suite {
         match raw {
             "headless" => Suite::Headless,
             "wm" => Suite::Wm,
+            "integrated" => Suite::Integrated,
             "all" => Suite::All,
-            other => panic!("PIKES_COURT_SUITE must be headless|wm|all, got {other:?}"),
+            other => panic!("PIKES_COURT_SUITE must be headless|wm|integrated|all, got {other:?}"),
         }
     }
 
@@ -152,6 +233,7 @@ impl Suite {
         match self {
             Suite::Headless => "headless",
             Suite::Wm => "wm",
+            Suite::Integrated => "integrated",
             Suite::All => "all",
         }
     }
@@ -162,6 +244,10 @@ impl Suite {
 
     fn runs_wm(self) -> bool {
         matches!(self, Suite::Wm | Suite::All)
+    }
+
+    fn runs_integrated(self) -> bool {
+        matches!(self, Suite::Integrated)
     }
 }
 
@@ -449,6 +535,200 @@ impl WmCounts {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct IntegratedCounts {
+    // Expected status-backed counters (verified against status deltas).
+    lock_unlocks: u64,
+    lock_takeovers: u64,
+    lock_takeover_authorized: u64,
+    lock_takeover_rejected_auth: u64,
+    lock_takeover_challenges: u64,
+    lock_rejected_requests: u64,
+    lock_rejected_unauthorized: u64,
+    lock_surface_commits: u64,
+    input_source_accepted: u64,
+    input_source_rejected: u64,
+    input_source_disconnects: u64,
+    input_source_events: u64,
+    presenter_failures: u64,
+    // New-path hit counters.
+    lock_cycles: u64,
+    lock_loss_cycles: u64,
+    lock_worker_kills_idle: u64,
+    lock_worker_kills_active: u64,
+    lock_stale_duplicate_injections: u64,
+    lock_forbidden_frames: u64,
+    lock_loss_events: u64,
+    lock_takeover_attempts: u64,
+    lock_takeover_rejections: u64,
+    lock_takeover_successes: u64,
+    lock_unauthorized_rejections: u64,
+    lock_auth_rejections: u64,
+    lock_second_lock_rejections: u64,
+    lock_input_isolated_checks: u64,
+    fallback_policy_cases: u64,
+    fallback_policy_triggers: u64,
+    fallback_policy_rate_triggers: u64,
+    fallback_policy_consecutive_triggers: u64,
+    fallback_policy_startup_triggers: u64,
+    fallback_policy_slow_checks: u64,
+    fallback_policy_no_flap_checks: u64,
+    fallback_authority_recoveries: u64,
+    fallback_authority_locked_recoveries: u64,
+    fallback_real_accelerated_scenarios: u64,
+    fallback_real_accelerated_fallbacks: u64,
+    fallback_real_accelerated_no_flap: u64,
+    layer_maps: u64,
+    layer_zone_changes: u64,
+    layer_theme_checks: u64,
+    layer_hidden_checks: u64,
+    layer_unmap_remaps: u64,
+    layer_stacking_checks: u64,
+    layer_recovery_checks: u64,
+    layer_saturation_checks: u64,
+    layer_forbidden_frames: u64,
+    input_source_attaches: u64,
+    input_source_replacements: u64,
+    input_source_rejections_hit: u64,
+    input_source_detaches_hit: u64,
+    input_source_pending_checks: u64,
+    input_source_handshake_checks: u64,
+    input_source_worker_kills: u64,
+    input_source_locked_checks: u64,
+    input_source_held_releases: u64,
+    input_source_policy_checks: u64,
+    omarchy_observations: u64,
+    omarchy_commands: u64,
+    omarchy_commands_locked_rejected: u64,
+    omarchy_workspace_updates: u64,
+    omarchy_focus_updates: u64,
+    omarchy_window_updates: u64,
+    omarchy_theme_checks: u64,
+    omarchy_locked_checks: u64,
+    omarchy_recovery_checks: u64,
+    mixed_workspace_switches: u64,
+    mixed_focus_swaps: u64,
+    mixed_hidden_events: u64,
+    mixed_configure_invalid: u64,
+    mixed_lock_cycles: u64,
+    mixed_layer_transitions: u64,
+    mixed_client_churn: u64,
+    mixed_saturation_checks: u64,
+    mixed_saturation_deferrals: u64,
+    mixed_saturation_coalesced: u64,
+    mixed_worker_kills: u64,
+    mixed_boundary_kills: u64,
+    mixed_output_faults: u64,
+    mixed_input_events: u64,
+    mixed_frame_checks: u64,
+    mixed_forbidden_frames: u64,
+    mixed_stale_duplicate_rejections: u64,
+    mixed_configure_valid: u64,
+    mixed_remaps: u64,
+}
+
+impl IntegratedCounts {
+    fn merge(&mut self, other: &IntegratedCounts) {
+        macro_rules! merge_fields {
+            ($($field:ident),* $(,)?) => {
+                $(self.$field += other.$field;)*
+            };
+        }
+        merge_fields!(
+            lock_unlocks,
+            lock_takeovers,
+            lock_takeover_authorized,
+            lock_takeover_rejected_auth,
+            lock_takeover_challenges,
+            lock_rejected_requests,
+            lock_rejected_unauthorized,
+            lock_surface_commits,
+            input_source_accepted,
+            input_source_rejected,
+            input_source_disconnects,
+            input_source_events,
+            presenter_failures,
+            lock_cycles,
+            lock_loss_cycles,
+            lock_worker_kills_idle,
+            lock_worker_kills_active,
+            lock_stale_duplicate_injections,
+            lock_forbidden_frames,
+            lock_loss_events,
+            lock_takeover_attempts,
+            lock_takeover_rejections,
+            lock_takeover_successes,
+            lock_unauthorized_rejections,
+            lock_auth_rejections,
+            lock_second_lock_rejections,
+            lock_input_isolated_checks,
+            fallback_policy_cases,
+            fallback_policy_triggers,
+            fallback_policy_rate_triggers,
+            fallback_policy_consecutive_triggers,
+            fallback_policy_startup_triggers,
+            fallback_policy_slow_checks,
+            fallback_policy_no_flap_checks,
+            fallback_authority_recoveries,
+            fallback_authority_locked_recoveries,
+            fallback_real_accelerated_scenarios,
+            fallback_real_accelerated_fallbacks,
+            fallback_real_accelerated_no_flap,
+            layer_maps,
+            layer_zone_changes,
+            layer_theme_checks,
+            layer_hidden_checks,
+            layer_unmap_remaps,
+            layer_stacking_checks,
+            layer_recovery_checks,
+            layer_saturation_checks,
+            layer_forbidden_frames,
+            input_source_attaches,
+            input_source_replacements,
+            input_source_rejections_hit,
+            input_source_detaches_hit,
+            input_source_pending_checks,
+            input_source_handshake_checks,
+            input_source_worker_kills,
+            input_source_locked_checks,
+            input_source_held_releases,
+            input_source_policy_checks,
+            omarchy_observations,
+            omarchy_commands,
+            omarchy_commands_locked_rejected,
+            omarchy_workspace_updates,
+            omarchy_focus_updates,
+            omarchy_window_updates,
+            omarchy_theme_checks,
+            omarchy_locked_checks,
+            omarchy_recovery_checks,
+            mixed_workspace_switches,
+            mixed_focus_swaps,
+            mixed_hidden_events,
+            mixed_configure_invalid,
+            mixed_lock_cycles,
+            mixed_layer_transitions,
+            mixed_client_churn,
+            mixed_saturation_checks,
+            mixed_saturation_deferrals,
+            mixed_saturation_coalesced,
+            mixed_worker_kills,
+            mixed_boundary_kills,
+            mixed_output_faults,
+            mixed_input_events,
+            mixed_frame_checks,
+            mixed_forbidden_frames,
+            mixed_stale_duplicate_rejections,
+            mixed_configure_valid,
+            mixed_remaps,
+        );
+    }
+
+    fn forbidden_frames(&self) -> u64 {
+        self.lock_forbidden_frames + self.layer_forbidden_frames + self.mixed_forbidden_frames
+    }
+}
+
 #[derive(Default)]
 struct Latencies {
     detect_us: Vec<u64>,
@@ -620,6 +900,7 @@ struct CourtStats {
     arena_reuses: u64,
     arena_allocations: u64,
     wm: WmCounts,
+    integrated: IntegratedCounts,
     wall_ms: u128,
 }
 
@@ -629,6 +910,10 @@ impl CourtStats {
     }
 
     fn new_wm(court: WmCourt, expected: u64) -> Self {
+        Self::new_named(court.name(), expected)
+    }
+
+    fn new_integrated(court: IntegratedCourt, expected: u64) -> Self {
         Self::new_named(court.name(), expected)
     }
 
@@ -654,6 +939,7 @@ impl CourtStats {
             arena_reuses: 0,
             arena_allocations: 0,
             wm: WmCounts::default(),
+            integrated: IntegratedCounts::default(),
             wall_ms: 0,
         }
     }
@@ -6836,8 +7122,4850 @@ fn run_wm_mixed_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtS
 }
 
 // ---------------------------------------------------------------------------
-// Reporting and receipts.
+// Integrated new-path suite (D57). Seven courts, 100,000 recoveries total.
 // ---------------------------------------------------------------------------
+
+const INTEGRATED_THEME_PATH: &str = "/usr/share/omarchy/themes/tokyo-night/colors.toml";
+const INT_KEY_A: u32 = 30;
+const INT_KEY_B: u32 = 48;
+const INT_KEY_X: u32 = 45;
+const INT_KEY_1: u32 = 2;
+const INT_KEY_2: u32 = 3;
+const INT_MOD_ALT: u32 = 8;
+const INT_ANCHOR_TOP_LEFT: u32 = 1 | 4;
+const INT_ANCHOR_TOP_SIDES: u32 = 1 | 4 | 8;
+const SECURE_BLANK: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
+const INT_SAT_ATTEMPTS: usize = 66; // > MAX_IN_FLIGHT (64)
+
+#[derive(Clone)]
+struct ThemeExpect {
+    bg: [u8; 4],
+    bg_hex: String,
+    fg_hex: String,
+    accent_hex: String,
+}
+
+fn load_theme(path: &Path) -> ThemeExpect {
+    let text = fs::read_to_string(path).expect("read pinned theme");
+    let colors = parse_omarchy_colors(&text).expect("parse pinned theme");
+    let bg = rgb_to_xrgb_bytes(colors.background);
+    let fg = rgb_to_xrgb_bytes(colors.foreground);
+    let accent = rgb_to_xrgb_bytes(colors.accent);
+    let _ = (fg, accent);
+    ThemeExpect {
+        bg,
+        bg_hex: xrgb_bytes_to_hex(bg),
+        fg_hex: xrgb_bytes_to_hex(fg),
+        accent_hex: xrgb_bytes_to_hex(accent),
+    }
+}
+
+fn integrated_scene_bg(bg: [u8; 4], layers: &[SolidLayer]) -> Vec<u8> {
+    let mut out = vec![0u8; (OUTPUT_WIDTH * 240 * 4) as usize];
+    let base = [bg[0], bg[1], bg[2], 0xFF];
+    for chunk in out.as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&base);
+    }
+    for layer in layers {
+        let w = layer.tile_w.min(layer.src_w) as i32;
+        let h = layer.tile_h.min(layer.src_h) as i32;
+        for oy in layer.y..layer.y.saturating_add(h) {
+            if !(0..240).contains(&oy) {
+                continue;
+            }
+            for ox in layer.x..layer.x.saturating_add(w) {
+                if ox < 0 || ox >= OUTPUT_WIDTH as i32 {
+                    continue;
+                }
+                let i = ((oy as usize) * OUTPUT_WIDTH as usize + ox as usize) * 4;
+                out[i] = layer.color[0];
+                out[i + 1] = layer.color[1];
+                out[i + 2] = layer.color[2];
+                out[i + 3] = 0xFF;
+            }
+        }
+    }
+    out
+}
+
+fn int_full_scene(color: [u8; 4]) -> Vec<u8> {
+    expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: OUTPUT_WIDTH,
+        tile_h: 240,
+        src_w: OUTPUT_WIDTH,
+        src_h: 240,
+        color,
+    }])
+}
+
+fn int_color(seed: u64, avoid: &[[u8; 4]]) -> [u8; 4] {
+    let v = mix64(seed);
+    let mut color = [
+        ((v & 0xFF) as u8) | 1,
+        (((v >> 8) & 0xFF) as u8) | 1,
+        (((v >> 16) & 0xFF) as u8) | 1,
+        0xFF,
+    ];
+    while avoid.contains(&color) || color == SECURE_BLANK {
+        color[0] = color[0].wrapping_add(0x35);
+        color[1] ^= 0x29;
+        color[2] = color[2].wrapping_add(0x47);
+    }
+    color
+}
+
+fn int_ctl_ok(sess: &SessionProc, command: &str) -> String {
+    let response = sess.ctl(command);
+    assert!(
+        response.starts_with("ok"),
+        "ctl {command:?} failed: {response}"
+    );
+    response
+}
+
+fn int_synth_modifiers(sess: &SessionProc, depressed: u32) {
+    let response = int_ctl_ok(sess, &format!("synthetic-modifiers {depressed} 0 0 0"));
+    assert!(
+        response.contains("applied") || response.contains("no-focus"),
+        "modifiers unexpected: {response}"
+    );
+}
+
+fn int_synth_key(sess: &SessionProc, keycode: u32) -> String {
+    let press = int_ctl_ok(sess, &format!("synthetic-key {keycode} pressed"));
+    let release = int_ctl_ok(sess, &format!("synthetic-key {keycode} released"));
+    assert!(
+        press.contains("applied") || press.contains("consumed") || press.contains("no-focus"),
+        "key press {keycode} unexpected: {press}"
+    );
+    assert!(
+        release.contains("applied") || release.contains("consumed") || release.contains("no-focus"),
+        "key release {keycode} unexpected: {release}"
+    );
+    press
+}
+
+fn int_shortcut(sess: &SessionProc, depressed: u32, keycode: u32, counts: &mut Counts) {
+    int_synth_modifiers(sess, depressed);
+    let press = int_ctl_ok(sess, &format!("synthetic-key {keycode} pressed"));
+    assert!(
+        press.contains("consumed"),
+        "bound key {keycode} press not consumed: {press}"
+    );
+    let release = int_ctl_ok(sess, &format!("synthetic-key {keycode} released"));
+    assert!(
+        release.contains("consumed"),
+        "bound key {keycode} release not consumed: {release}"
+    );
+    int_synth_modifiers(sess, 0);
+    counts.wm_commands += 1;
+}
+
+fn int_wait_phase(sess: &SessionProc, phase: &str, what: &str) -> BTreeMap<String, String> {
+    let expect_locked = phase != "unlocked";
+    fast_wait_status(sess, what, T, |s| {
+        field(s, "lock_phase") == phase
+            && field(s, "locked") == if expect_locked { "1" } else { "0" }
+    })
+}
+
+fn int_wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
+    fast_wait_status(sess, what, T, |s| {
+        field(s, "phase") == "running"
+            && field(s, "restoring") == "0"
+            && field(s, "in_flight") == "0"
+            && field(s, "pending_callbacks") == "0"
+            && field(s, "pending_removes") == "0"
+            && field(s, "retired_workers") == "0"
+    })
+}
+
+fn int_wait_allow_output(
+    sess: &SessionProc,
+    min_epoch: u64,
+    allowed: &[Vec<u8>],
+    what: &str,
+) -> OutputHeader {
+    let deadline = Instant::now() + T;
+    loop {
+        if let Some((header, pixels)) = sess.read_output() {
+            if header.epoch >= min_epoch && header.seq > 0 && allowed.iter().any(|p| p == &pixels) {
+                return header;
+            }
+        }
+        if Instant::now() >= deadline {
+            let got = sess.read_output();
+            let header = got.as_ref().map(|(h, _)| h);
+            let sample = got.as_ref().map(|(_, p)| p[..p.len().min(4)].to_vec());
+            let want: Vec<u8> = allowed
+                .first()
+                .map(|p| p[..p.len().min(4)].to_vec())
+                .unwrap_or_default();
+            let st = sess.status();
+            panic!(
+                "timeout waiting for allowed output {what}: header={header:?} got={sample:?} want={want:?} phase={} lock_phase={} locked={} restoring={} in_flight={} state_gen={} scene_gen={} last_error={} accepted={} active={} presenter={}",
+                field(&st, "phase"),
+                field(&st, "lock_phase"),
+                field(&st, "locked"),
+                field(&st, "restoring"),
+                field(&st, "in_flight"),
+                field(&st, "scene_acked_generation"),
+                field(&st, "scene_generation"),
+                field(&st, "last_worker_error"),
+                field(&st, "accepted_connections"),
+                field(&st, "active_connection_ids"),
+                field(&st, "worker_presenter")
+            );
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn int_wait_output_pixels(
+    sess: &SessionProc,
+    min_epoch: u64,
+    expected: &[u8],
+    what: &str,
+) -> OutputHeader {
+    int_wait_allow_output(sess, min_epoch, &[expected.to_vec()], what)
+}
+
+fn int_check_output_allowed(
+    sess: &SessionProc,
+    allowed: &[Vec<u8>],
+    forbidden: &mut u64,
+    what: &str,
+) {
+    if let Some((header, pixels)) = sess.read_output() {
+        if !allowed.iter().any(|p| p == &pixels) {
+            *forbidden += 1;
+            panic!(
+                "{what}: forbidden frame observed at epoch {} seq {} (bytes sample {:?})",
+                header.epoch,
+                header.seq,
+                &pixels[..pixels.len().min(8)]
+            );
+        }
+    } else {
+        panic!("{what}: output unreadable while checking allowed frames");
+    }
+}
+
+fn int_parse_nonce(response: &str) -> u64 {
+    response
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            let start = trimmed.find("nonce=")? + "nonce=".len();
+            trimmed[start..]
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .unwrap_or_else(|| panic!("missing ctl nonce in {response:?}"))
+}
+
+fn int_key_press_release(sess: &SessionProc, key: u32) {
+    int_synth_key(sess, key);
+}
+
+fn int_connect_seat(sess: &SessionProc) -> FixtureClient {
+    let mut client = FixtureClient::connect_with_seat(&sess.socket_path, 5).expect("seat client");
+    client.wait_seat_capabilities(T).expect("seat caps");
+    client.wait_keymap_count(1, T).expect("keymap");
+    client
+}
+
+fn int_commit_fixture(client: &mut FixtureClient, frame: u32, counts: &mut Counts, what: &str) {
+    let before_release = client.released_count();
+    let seq = client
+        .begin_frame(frame)
+        .unwrap_or_else(|e| panic!("{what}: begin frame {frame}: {e}"));
+    client
+        .wait_callback(seq, T)
+        .unwrap_or_else(|e| panic!("{what}: callback: {e}"));
+    assert_eq!(client.callback_count(seq), 1, "{what}: callback once");
+    client
+        .wait_released(before_release + 1, T)
+        .unwrap_or_else(|e| panic!("{what}: release: {e}"));
+    assert_eq!(
+        client.released_count(),
+        before_release + 1,
+        "{what}: release count"
+    );
+    counts.commits += 1;
+    counts.callbacks += 1;
+    counts.releases += 1;
+}
+
+fn int_assert_status_deltas(
+    baseline: &BTreeMap<String, String>,
+    final_status: &BTreeMap<String, String>,
+    hits: &IntegratedCounts,
+    what: &str,
+) {
+    let checks: [(&str, u64, u64); 12] = [
+        (
+            "lock_unlocks",
+            hits.lock_unlocks,
+            delta(baseline, final_status, "lock_unlocks"),
+        ),
+        (
+            "lock_takeovers",
+            hits.lock_takeovers,
+            delta(baseline, final_status, "lock_takeovers"),
+        ),
+        (
+            "lock_takeover_authorized",
+            hits.lock_takeover_authorized,
+            delta(baseline, final_status, "lock_takeover_authorized"),
+        ),
+        (
+            "lock_takeover_rejected_auth",
+            hits.lock_takeover_rejected_auth,
+            delta(baseline, final_status, "lock_takeover_rejected_auth"),
+        ),
+        (
+            "lock_takeover_challenges",
+            hits.lock_takeover_challenges,
+            delta(baseline, final_status, "lock_takeover_challenges"),
+        ),
+        (
+            "lock_rejected_requests",
+            hits.lock_rejected_requests,
+            delta(baseline, final_status, "lock_rejected_requests"),
+        ),
+        (
+            "lock_rejected_unauthorized",
+            hits.lock_rejected_unauthorized,
+            delta(baseline, final_status, "lock_rejected_unauthorized"),
+        ),
+        (
+            "lock_surface_commits",
+            hits.lock_surface_commits,
+            delta(baseline, final_status, "lock_surface_commits"),
+        ),
+        (
+            "input_source_accepted",
+            hits.input_source_accepted,
+            delta(baseline, final_status, "input_source_accepted"),
+        ),
+        (
+            "input_source_rejected",
+            hits.input_source_rejected,
+            delta(baseline, final_status, "input_source_rejected"),
+        ),
+        (
+            "input_source_disconnects",
+            hits.input_source_disconnects,
+            delta(baseline, final_status, "input_source_disconnects"),
+        ),
+        (
+            "input_source_events",
+            hits.input_source_events,
+            delta(baseline, final_status, "input_source_events"),
+        ),
+    ];
+    for (key, expected, observed) in checks {
+        assert_eq!(
+            observed, expected,
+            "{what}: integrated status delta {key} expected {expected} observed {observed}"
+        );
+    }
+}
+
+fn int_finish_session(
+    court: &mut CourtStats,
+    counts: Counts,
+    baseline: &BTreeMap<String, String>,
+    final_status: &BTreeMap<String, String>,
+    trend: TrendCollector,
+    hits: &IntegratedCounts,
+    what: &str,
+) {
+    assert_observed_matches(&observed_delta(baseline, final_status), &counts, what);
+    int_assert_status_deltas(baseline, final_status, hits, what);
+    finish_session(court, counts, baseline, final_status, trend, what);
+}
+
+struct FakeBroker {
+    stream: UnixStream,
+}
+
+impl FakeBroker {
+    fn connect(sess: &SessionProc) -> Self {
+        let stream = UnixStream::connect(sess.input_socket_path()).expect("connect input.sock");
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        Self { stream }
+    }
+
+    fn hello(&mut self, caps: &str, name: &str) {
+        self.send(&format!("hello caps={caps} name={name}"));
+    }
+
+    fn send(&mut self, line: &str) {
+        self.stream
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stream.write_all(b"\n"))
+            .and_then(|_| self.stream.flush())
+            .unwrap_or_else(|e| panic!("send {line:?}: {e}"));
+    }
+
+    fn raw(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).expect("raw write");
+        self.stream.flush().expect("raw flush");
+    }
+
+    fn disconnect(self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+fn int_run_adapter(sess: &SessionProc, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_pikes"))
+        .arg("omarchy-adapter")
+        .arg("--runtime-dir")
+        .arg(&sess.runtime_dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pikes omarchy-adapter");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn int_adapter_once(sess: &SessionProc) -> String {
+    let (ok, stdout, stderr) = int_run_adapter(sess, &["--once"]);
+    assert!(ok, "adapter --once failed: {stderr}");
+    assert!(
+        stdout.starts_with("{\"type\":\"state\""),
+        "unexpected adapter state: {stdout}"
+    );
+    stdout
+}
+
+fn int_assert_no_forbidden(hits: &IntegratedCounts, what: &str) {
+    assert_eq!(
+        hits.forbidden_frames(),
+        0,
+        "{what}: forbidden/leaked frames observed: lock={} layer={} mixed={}",
+        hits.lock_forbidden_frames,
+        hits.layer_forbidden_frames,
+        hits.mixed_forbidden_frames
+    );
+}
+
+// Court 21: fail-closed lock cycles with worker kill (idle and active/
+// recovering), exact lock/ordinary restoration, input isolation and stale/
+// duplicate completion rejection while locked.
+fn run_integrated_lock_cycles(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    wait_running_epoch(&sess, 1, "integrated lock initial running");
+    let baseline = sess.status();
+    let mut counts = Counts::default();
+    let mut hits = IntegratedCounts::default();
+    let mut ordinary = int_connect_seat(&sess);
+    counts.accepted_connections += 1;
+    let mut ordinary_frame = 1u32;
+    int_commit_fixture(
+        &mut ordinary,
+        ordinary_frame,
+        &mut counts,
+        "lock ordinary initial",
+    );
+    let init = int_wait_output_pixels(
+        &sess,
+        1,
+        &expected_output(ordinary_frame),
+        "lock ordinary initial",
+    );
+    let ordinary_id = sess.status()["active_connection_ids"].clone();
+    assert_eq!(ordinary_id, "1", "lock ordinary connection id");
+    assert_eq!(init.pid, field_u64(&baseline, "worker_pid") as u32);
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_integrated(
+            IntegratedCourt::LockCycles,
+            global_index,
+        ));
+        let mode = rng.next() % 3;
+        let lock_color = int_color(rng.next(), &[SECURE_BLANK]);
+        let lock_color2 = int_color(rng.next(), &[SECURE_BLANK, lock_color]);
+        let hidden_commit = (rng.next() & 3) == 0;
+        let input_check = (rng.next() & 3) == 0;
+        let trigger = Instant::now();
+        let mut lock =
+            LockFixtureClient::connect(&sess.lock_socket_path, input_check).expect("lock client");
+        counts.accepted_connections += 1;
+        lock.request_lock().expect("request lock");
+        lock.get_lock_surface().expect("get lock surface");
+        let configure = lock.wait_lock_configure(T).expect("lock configure");
+        assert_ne!(configure.serial, 0, "lock configure serial");
+        assert_eq!((configure.width, configure.height), (320, 240));
+        assert_eq!(lock.lock_locked_count(), 0, "locked before commit");
+        let engaging = fast_wait_status(&sess, "lock engaging", T, |s| {
+            field(s, "lock_phase") == "engaging"
+                && field(s, "locked") == "1"
+                && field_u64(s, "lock_outputs_secure") == 0
+        });
+        let _ = engaging;
+        int_wait_output_pixels(
+            &sess,
+            current_epoch,
+            &int_full_scene(SECURE_BLANK),
+            "secure blank while engaging",
+        );
+        lock.ack_configure(configure.serial).expect("ack configure");
+        lock.commit_lock_solid(lock_color, 320, 240, T)
+            .expect("lock commit");
+        lock.wait_locked(T).expect("locked event");
+        assert_eq!(lock.lock_locked_count(), 1, "locked once");
+        let locked = fast_wait_status(&sess, "lock locked", T, |s| {
+            field(s, "lock_phase") == "locked"
+                && field(s, "locked") == "1"
+                && field_u64(s, "lock_outputs_secure") == 1
+                && field_u64(s, "lock_content_layers") == 1
+        });
+        assert_eq!(field_u64(&locked, "lock_surfaces"), 1);
+        hits.lock_surface_commits += 1;
+        int_wait_output_pixels(
+            &sess,
+            current_epoch,
+            &int_full_scene(lock_color),
+            "lock content output",
+        );
+        let mut allowed = vec![int_full_scene(SECURE_BLANK), int_full_scene(lock_color)];
+        int_check_output_allowed(&sess, &allowed, &mut hits.lock_forbidden_frames, "locked");
+        if input_check {
+            lock.wait_keyboard_enter_count(1, T)
+                .expect("lock keyboard enter");
+            let focus = fast_wait_status(&sess, "lock focus", T, |s| {
+                field(s, "lock_surface_keys") != "-"
+                    && field(s, "keyboard_focus") == field(s, "lock_surface_keys")
+            });
+            assert_ne!(field(&focus, "lock_surface_keys"), "-");
+            let ordinary_before = ordinary.key_events().len();
+            let lock_before = lock.key_events().len();
+            int_key_press_release(&sess, INT_KEY_A);
+            lock.wait_key_count(lock_before + 2, T)
+                .expect("lock receives keys");
+            ordinary
+                .pump(Duration::from_millis(5))
+                .expect("ordinary pump");
+            assert_eq!(
+                ordinary.key_events().len(),
+                ordinary_before,
+                "ordinary key leaked while locked"
+            );
+            hits.lock_input_isolated_checks += 1;
+        }
+        if hidden_commit {
+            ordinary_frame += 1;
+            int_commit_fixture(
+                &mut ordinary,
+                ordinary_frame,
+                &mut counts,
+                "lock hidden ordinary commit",
+            );
+            counts.hidden_commits += 1;
+            int_check_output_allowed(
+                &sess,
+                &allowed,
+                &mut hits.lock_forbidden_frames,
+                "hidden commit while locked",
+            );
+            int_wait_output_pixels(
+                &sess,
+                current_epoch,
+                &int_full_scene(lock_color),
+                "locked after hidden commit",
+            );
+        }
+        let t_kill = Instant::now();
+        let mut restored_lock_color = lock_color;
+        match mode {
+            0 => {
+                counts.spawns += 1;
+                counts.restarts += 1;
+                kill_pid(current_pid);
+                let next = current_epoch + 1;
+                let st = wait_running_epoch(&sess, next, "lock idle kill recovery");
+                assert_eq!(field(&st, "lock_phase"), "locked");
+                assert_eq!(field(&st, "locked"), "1");
+                assert_eq!(field_u64(&st, "lock_outputs_secure"), 1);
+                assert!(field(&st, "active_connection_ids").contains(&ordinary_id));
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "lock idle replacement pid");
+                current_epoch = next;
+                current_pid = pid;
+                hits.lock_worker_kills_idle += 1;
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &int_full_scene(lock_color),
+                    "lock restored after idle kill",
+                );
+            }
+            1 => {
+                counts.spawns += 1;
+                counts.restarts += 1;
+                sess.arm_fault("restore_pause");
+                kill_pid(current_pid);
+                let next = current_epoch + 1;
+                let marker = wait_marker_for_epoch(&sess, next, "lock restore_pause marker");
+                let paused = fast_wait_status(&sess, "lock paused restore", T, |s| {
+                    field_u64(s, "epoch") == next
+                        && field(s, "phase") == "recovering"
+                        && field(s, "restoring") == "1"
+                });
+                assert_eq!(field(&paused, "lock_phase"), "locked");
+                int_check_output_allowed(
+                    &sess,
+                    &allowed,
+                    &mut hits.lock_forbidden_frames,
+                    "locked restore paused",
+                );
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &int_full_scene(lock_color),
+                    "lock content while restore paused",
+                );
+                release_marker(&marker);
+                let st = wait_running_epoch(&sess, next, "lock restore_pause recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "lock restore_pause replacement pid");
+                current_epoch = next;
+                current_pid = pid;
+                hits.lock_worker_kills_active += 1;
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &int_full_scene(lock_color),
+                    "lock restored after active kill",
+                );
+            }
+            _ => {
+                let fault = if rng.next() & 1 == 0 {
+                    "before_completion_duplicate"
+                } else {
+                    "before_completion_stale_epoch"
+                };
+                counts.spawns += 1;
+                counts.restarts += 1;
+                sess.arm_fault(fault);
+                kill_pid(current_pid);
+                let next = current_epoch + 1;
+                let st = wait_running_epoch(&sess, next, "lock completion fault replacement");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "lock completion fault replacement pid");
+                current_epoch = next;
+                current_pid = pid;
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &int_full_scene(lock_color),
+                    "lock restored before stale/duplicate injection",
+                );
+                let (seq, released_before) = lock
+                    .begin_lock_solid(lock_color2, 320, 240)
+                    .expect("lock update begin");
+                let marker = wait_marker_path(&sess, "lock stale/duplicate marker");
+                release_marker(&marker);
+                lock.wait_callback_and_release(seq, released_before, T)
+                    .expect("lock update callback/release");
+                assert_eq!(lock.callback_count(seq), 1, "lock update callback once");
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &int_full_scene(lock_color2),
+                    "lock update after stale/duplicate",
+                );
+                if fault == "before_completion_duplicate" {
+                    counts.dups += 1;
+                } else {
+                    counts.stale += 1;
+                }
+                fast_wait_status(&sess, "lock stale/dup counters", T, |s| {
+                    field_u64(s, "stale_rejected") == counts.stale
+                        && field_u64(s, "duplicates_ignored") == counts.dups
+                        && field_u64(s, "in_flight") == 0
+                        && field_u64(s, "pending_callbacks") == 0
+                });
+                hits.lock_surface_commits += 1;
+                hits.lock_stale_duplicate_injections += 1;
+                hits.lock_worker_kills_idle += 1;
+                restored_lock_color = lock_color2;
+                allowed = vec![
+                    int_full_scene(SECURE_BLANK),
+                    int_full_scene(restored_lock_color),
+                ];
+            }
+        }
+        let verified_ms = t_kill.elapsed().as_millis() as u64;
+        assert_eq!(
+            restored_lock_color,
+            if mode == 2 { lock_color2 } else { lock_color }
+        );
+        let quiet_locked = fast_wait_status(&sess, "lock post-kill quiet", T, |s| {
+            field(s, "lock_phase") == "locked"
+                && field(s, "phase") == "running"
+                && field(s, "restoring") == "0"
+                && field(s, "in_flight") == "0"
+                && field(s, "pending_callbacks") == "0"
+                && field(s, "retired_workers") == "0"
+        });
+        assert_eq!(field(&quiet_locked, "lock_surfaces"), "1");
+        assert_eq!(field_u64(&quiet_locked, "lock_content_layers"), 1);
+        lock.unlock_and_destroy().expect("unlock and destroy");
+        int_wait_phase(&sess, "unlocked", "lock unlocked");
+        hits.lock_unlocks += 1;
+        hits.lock_cycles += 1;
+        int_wait_output_pixels(
+            &sess,
+            current_epoch,
+            &expected_output(ordinary_frame),
+            "ordinary restored after unlock",
+        );
+        let unlocked = fast_wait_status(&sess, "lock unlock quiet", T, |s| {
+            field(s, "lock_phase") == "unlocked"
+                && field_u64(s, "lock_surfaces") == 0
+                && field_u64(s, "lock_content_layers") == 0
+                && field_u64(s, "lock_outputs_secure") == 0
+        });
+        assert!(field(&unlocked, "active_connection_ids").contains(&ordinary_id));
+        drop(lock);
+        let clean = fast_wait_status(&sess, "lock connection cleanup", T, |s| {
+            field_u64(s, "active_connections") == 1
+                && field(s, "active_connection_ids") == ordinary_id
+                && field_u64(s, "accepted_connections") == counts.accepted_connections
+        });
+        assert_eq!(field(&clean, "phase"), "running");
+        court.observe_status(&clean, false);
+        court.record_recovery(
+            field_u64(&clean, "last_detect_us"),
+            field_u64(&clean, "last_recover_us"),
+            verified_ms,
+        );
+        ordinary
+            .drain_events()
+            .unwrap_or_else(|e| panic!("lock ordinary drain: {e}"));
+        let _ = trigger;
+        trend.maybe_sample(ordinal as u64, &sess);
+    }
+    let final_status = int_wait_quiet(&sess, "integrated lock final quiet");
+    int_finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        &hits,
+        "integrated_lock_cycles",
+    );
+    court.integrated.merge(&hits);
+    int_assert_no_forbidden(&hits, "integrated_lock_cycles");
+    assert!(hits.lock_cycles > 0, "lock cycles hit counter");
+    assert!(hits.lock_surface_commits > 0);
+    sess.quit();
+}
+
+// Court 22: trusted lock-client loss -> permanent lost secure state, rejected
+// untrusted/unauthenticated takeovers, authenticated trusted takeover and
+// unlock, worker kills during lost/takeover, bounded second-lock rejection.
+fn run_integrated_lock_loss_takeover(
+    range: Range<u64>,
+    deadline: &Deadline,
+    court: &mut CourtStats,
+) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    wait_running_epoch(&sess, 1, "integrated loss initial running");
+    let baseline = sess.status();
+    let mut counts = Counts::default();
+    let mut hits = IntegratedCounts::default();
+    let mut ordinary = int_connect_seat(&sess);
+    counts.accepted_connections += 1;
+    let mut ordinary_frame = 1u32;
+    int_commit_fixture(
+        &mut ordinary,
+        ordinary_frame,
+        &mut counts,
+        "loss ordinary initial",
+    );
+    int_wait_output_pixels(
+        &sess,
+        1,
+        &expected_output(ordinary_frame),
+        "loss ordinary initial",
+    );
+    let ordinary_id = sess.status()["active_connection_ids"].clone();
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_integrated(
+            IntegratedCourt::LockLossTakeover,
+            global_index,
+        ));
+        let lock_color1 = int_color(rng.next(), &[SECURE_BLANK]);
+        let lock_color2 = int_color(rng.next(), &[SECURE_BLANK, lock_color1]);
+        let hidden_commit = (rng.next() & 3) == 0;
+        let kill_lost = (rng.next() & 1) == 0;
+        let kill_takeover = (rng.next() & 3) == 0;
+        let trigger = Instant::now();
+        let mut lock =
+            LockFixtureClient::connect(&sess.lock_socket_path, false).expect("loss lock client");
+        counts.accepted_connections += 1;
+        let _ = lock
+            .lock_and_commit(lock_color1, 320, 240, T)
+            .expect("loss initial lock");
+        lock.wait_locked(T).expect("loss initial locked");
+        int_wait_output_pixels(
+            &sess,
+            current_epoch,
+            &int_full_scene(lock_color1),
+            "loss initial lock output",
+        );
+        hits.lock_surface_commits += 1;
+        // Trusted locker loss without unlocking -> permanent fail-closed lost.
+        drop(lock);
+        let lost = fast_wait_status(&sess, "lock client loss", T, |s| {
+            field(s, "lock_phase") == "lost"
+                && field(s, "locked") == "1"
+                && field(s, "lock_owner") == "-"
+                && field(s, "keyboard_focus") == "-"
+                && field(s, "pointer_focus") == "-"
+                && field_u64(s, "lock_content_layers") == 1
+                && field_u64(s, "active_connections") == 1
+        });
+        assert_eq!(field(&lost, "active_connection_ids"), ordinary_id);
+        hits.lock_loss_events += 1;
+        hits.lock_loss_cycles += 1;
+        int_wait_output_pixels(
+            &sess,
+            current_epoch,
+            &int_full_scene(lock_color1),
+            "retained lost lock output",
+        );
+        let allowed_lost = vec![int_full_scene(SECURE_BLANK), int_full_scene(lock_color1)];
+        int_check_output_allowed(
+            &sess,
+            &allowed_lost,
+            &mut hits.lock_forbidden_frames,
+            "lost retained",
+        );
+        if hidden_commit {
+            ordinary_frame += 1;
+            int_commit_fixture(
+                &mut ordinary,
+                ordinary_frame,
+                &mut counts,
+                "loss hidden ordinary commit",
+            );
+            counts.hidden_commits += 1;
+            int_wait_output_pixels(
+                &sess,
+                current_epoch,
+                &int_full_scene(lock_color1),
+                "lost after hidden ordinary commit",
+            );
+        }
+        // Ordinary input has no focus in Lost.
+        let ordinary_keys_before = ordinary.key_events().len();
+        let press = int_ctl_ok(&sess, &format!("synthetic-key {INT_KEY_A} pressed"));
+        assert!(press.contains("no-focus"), "lost press: {press}");
+        let release = int_ctl_ok(&sess, &format!("synthetic-key {INT_KEY_A} released"));
+        assert!(release.contains("no-focus"), "lost release: {release}");
+        ordinary
+            .pump(Duration::from_millis(2))
+            .expect("ordinary pump");
+        assert_eq!(
+            ordinary.key_events().len(),
+            ordinary_keys_before,
+            "lost input leaked"
+        );
+        assert_eq!(sess.status()["keys_down"], "0");
+        // Untrusted channel attempt rejected.
+        let mut untrusted = LockFixtureClient::connect(&sess.socket_path, false)
+            .expect("untrusted takeover client");
+        counts.accepted_connections += 1;
+        untrusted.request_lock().expect("untrusted lock request");
+        untrusted.wait_finished(T).expect("untrusted finished");
+        assert_eq!(untrusted.lock_locked_count(), 0);
+        drop(untrusted);
+        fast_wait_status(&sess, "untrusted cleanup", T, |s| {
+            field_u64(s, "active_connections") == 1
+                && field(s, "active_connection_ids") == ordinary_id
+        });
+        hits.lock_takeover_attempts += 1;
+        hits.lock_takeover_rejections += 1;
+        hits.lock_unauthorized_rejections += 1;
+        // Trusted connection without authenticated takeover rejected.
+        let mut no_auth = LockFixtureClient::connect(&sess.lock_socket_path, false)
+            .expect("no-auth takeover client");
+        counts.accepted_connections += 1;
+        no_auth.request_lock().expect("no-auth lock request");
+        no_auth.wait_finished(T).expect("no-auth finished");
+        assert_eq!(no_auth.lock_locked_count(), 0);
+        drop(no_auth);
+        fast_wait_status(&sess, "no-auth cleanup", T, |s| {
+            field_u64(s, "active_connections") == 1
+                && field(s, "active_connection_ids") == ordinary_id
+        });
+        hits.lock_takeover_attempts += 1;
+        hits.lock_takeover_rejections += 1;
+        hits.lock_auth_rejections += 1;
+        hits.lock_takeover_rejected_auth += 1;
+        assert_eq!(sess.status()["lock_phase"], "lost");
+        // Wrong nonce consumes the one-shot challenge; replay is rejected.
+        let challenge = int_ctl_ok(&sess, "lock-takeover-challenge");
+        let nonce = int_parse_nonce(&challenge);
+        hits.lock_takeover_challenges += 1;
+        let wrong = sess.ctl("lock-takeover-authorize 0");
+        assert!(!wrong.starts_with("ok"), "wrong nonce accepted: {wrong}");
+        let replay = sess.ctl(&format!("lock-takeover-authorize {nonce}"));
+        assert!(
+            !replay.starts_with("ok"),
+            "replayed nonce accepted: {replay}"
+        );
+        hits.lock_auth_rejections += 2;
+        hits.lock_takeover_rejections += 2;
+        hits.lock_takeover_rejected_auth += 2;
+        assert_eq!(sess.status()["lock_phase"], "lost");
+        if kill_lost {
+            counts.spawns += 1;
+            counts.restarts += 1;
+            let t = Instant::now();
+            kill_pid(current_pid);
+            let next = current_epoch + 1;
+            let st = wait_running_epoch(&sess, next, "lost worker kill recovery");
+            let pid = field_u64(&st, "worker_pid") as u32;
+            assert_ne!(pid, current_pid, "lost worker replacement pid");
+            current_epoch = next;
+            current_pid = pid;
+            assert_eq!(field(&st, "lock_phase"), "lost");
+            assert_eq!(field(&st, "locked"), "1");
+            int_wait_output_pixels(
+                &sess,
+                current_epoch,
+                &int_full_scene(lock_color1),
+                "lost restored after worker kill",
+            );
+            let _ = t;
+            hits.lock_worker_kills_idle += 1;
+        }
+        // Valid authenticated trusted takeover with a fresh lock surface.
+        let challenge = int_ctl_ok(&sess, "lock-takeover-challenge");
+        let nonce = int_parse_nonce(&challenge);
+        hits.lock_takeover_challenges += 1;
+        int_ctl_ok(&sess, &format!("lock-takeover-authorize {nonce}"));
+        hits.lock_takeover_authorized += 1;
+        let mut new_lock =
+            LockFixtureClient::connect(&sess.lock_socket_path, false).expect("takeover locker");
+        counts.accepted_connections += 1;
+        new_lock.request_lock().expect("takeover lock request");
+        let engaging = fast_wait_status(&sess, "takeover engaging", T, |s| {
+            field(s, "lock_phase") == "engaging"
+                && field_u64(s, "lock_takeovers") == hits.lock_takeovers + 1
+                && field_u64(s, "lock_content_layers") == 0
+        });
+        let _ = engaging;
+        hits.lock_takeovers += 1;
+        hits.lock_takeover_attempts += 1;
+        hits.lock_takeover_successes += 1;
+        int_wait_output_pixels(
+            &sess,
+            current_epoch,
+            &int_full_scene(SECURE_BLANK),
+            "takeover secure blank",
+        );
+        if kill_takeover {
+            counts.spawns += 1;
+            counts.restarts += 1;
+            kill_pid(current_pid);
+            let next = current_epoch + 1;
+            let st = wait_running_epoch(&sess, next, "takeover worker kill recovery");
+            let pid = field_u64(&st, "worker_pid") as u32;
+            assert_ne!(pid, current_pid, "takeover kill replacement pid");
+            current_epoch = next;
+            current_pid = pid;
+            assert_eq!(field(&st, "lock_phase"), "engaging");
+            assert_eq!(field_u64(&st, "lock_surfaces"), 0);
+            int_wait_output_pixels(
+                &sess,
+                current_epoch,
+                &int_full_scene(SECURE_BLANK),
+                "takeover blank after kill",
+            );
+            hits.lock_worker_kills_active += 1;
+        }
+        new_lock.get_lock_surface().expect("takeover lock surface");
+        let configure = new_lock.wait_lock_configure(T).expect("takeover configure");
+        new_lock
+            .ack_configure(configure.serial)
+            .expect("takeover ack");
+        new_lock
+            .commit_lock_solid(lock_color2, 320, 240, T)
+            .expect("takeover commit");
+        new_lock.wait_locked(T).expect("takeover locked");
+        int_wait_output_pixels(
+            &sess,
+            current_epoch,
+            &int_full_scene(lock_color2),
+            "takeover lock frame",
+        );
+        hits.lock_surface_commits += 1;
+        let locked = fast_wait_status(&sess, "takeover locked", T, |s| {
+            field(s, "lock_phase") == "locked"
+                && field(s, "locked") == "1"
+                && field_u64(s, "lock_takeovers") == hits.lock_takeovers
+                && field_u64(s, "lock_takeover_authorized") == hits.lock_takeover_authorized
+        });
+        assert_eq!(field_u64(&locked, "lock_unlocks"), hits.lock_unlocks);
+        // Second lock while locked rejected with finished.
+        let mut second =
+            LockFixtureClient::connect(&sess.lock_socket_path, false).expect("second lock client");
+        counts.accepted_connections += 1;
+        second.request_lock().expect("second lock request");
+        second.wait_finished(T).expect("second lock finished");
+        assert_eq!(second.lock_locked_count(), 0);
+        drop(second);
+        hits.lock_rejected_requests += 3;
+        hits.lock_rejected_unauthorized += 1;
+        hits.lock_second_lock_rejections += 1;
+        let before_unlock = sess.status();
+        assert!(field_u64(&before_unlock, "lock_rejected_requests") >= hits.lock_rejected_requests);
+        // New owner unlock restores exact ordinary scene and connection.
+        new_lock.unlock_and_destroy().expect("takeover unlock");
+        int_wait_phase(&sess, "unlocked", "takeover unlocked");
+        hits.lock_unlocks += 1;
+        int_wait_output_pixels(
+            &sess,
+            current_epoch,
+            &expected_output(ordinary_frame),
+            "ordinary restored after takeover unlock",
+        );
+        drop(new_lock);
+        let clean = fast_wait_status(&sess, "takeover cleanup", T, |s| {
+            field(s, "lock_phase") == "unlocked"
+                && field_u64(s, "active_connections") == 1
+                && field(s, "active_connection_ids") == ordinary_id
+                && field_u64(s, "accepted_connections") == counts.accepted_connections
+        });
+        assert_eq!(field_u64(&clean, "lock_surfaces"), 0);
+        assert_eq!(field_u64(&clean, "lock_content_layers"), 0);
+        let verified_ms = trigger.elapsed().as_millis() as u64;
+        court.observe_status(&clean, false);
+        court.record_recovery(
+            field_u64(&clean, "last_detect_us"),
+            field_u64(&clean, "last_recover_us"),
+            verified_ms,
+        );
+        ordinary
+            .drain_events()
+            .unwrap_or_else(|e| panic!("loss ordinary drain: {e}"));
+        trend.maybe_sample(ordinal as u64, &sess);
+    }
+    let final_status = int_wait_quiet(&sess, "integrated loss final quiet");
+    int_finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        &hits,
+        "integrated_lock_loss_takeover",
+    );
+    court.integrated.merge(&hits);
+    int_assert_no_forbidden(&hits, "integrated_lock_loss_takeover");
+    assert!(hits.lock_loss_cycles > 0);
+    assert!(hits.lock_takeover_successes > 0);
+    assert!(hits.lock_takeover_rejections > 0);
+    sess.quit();
+}
+
+fn fallback_policy_case(kind: u64, rng: &mut SplitMix64, hits: &mut IntegratedCounts) {
+    hits.fallback_policy_cases += 1;
+    match kind % 5 {
+        0 => {
+            // Rapid restore->crash cycles: 5 failures in the 60 s window trigger
+            // the failure-rate budget even though each prior recovery succeeded.
+            let mut policy = PresenterFallback::new(PresenterMode::Accelerated);
+            policy.on_worker_running();
+            let base = mix64(rng.next()) % 10_000;
+            let mut epoch = 2u64;
+            for i in 0..5u64 {
+                let outcome = policy.on_worker_failed(FailureReason::Exit, epoch, base + i * 1_000);
+                if i < 4 {
+                    assert_eq!(outcome, PresenterOutcome::Stay);
+                    assert!(!policy.fallback_used());
+                    policy.on_worker_running();
+                } else {
+                    match outcome {
+                        PresenterOutcome::Fallback {
+                            from,
+                            to,
+                            reason,
+                            failures,
+                            epoch: fallback_epoch,
+                        } => {
+                            assert_eq!(from, PresenterMode::Accelerated);
+                            assert_eq!(to, PresenterMode::Software);
+                            assert_eq!(reason, FallbackReason::FailureRate);
+                            assert_eq!(failures, 5);
+                            assert_eq!(fallback_epoch, epoch);
+                        }
+                        PresenterOutcome::Stay => panic!("failure rate did not trigger fallback"),
+                    }
+                }
+                epoch += 1;
+            }
+            assert!(policy.fallback_used());
+            assert_eq!(policy.current(), PresenterMode::Software);
+            assert_eq!(policy.fallback_reason(), Some(FallbackReason::FailureRate));
+            assert_eq!(policy.transitions(), 1);
+            for _ in 0..3 {
+                let again = policy.on_worker_failed(FailureReason::Stall, epoch, base + 10_000);
+                assert_eq!(again, PresenterOutcome::Stay, "fallback flapped");
+                epoch += 1;
+            }
+            assert_eq!(policy.transitions(), 1);
+            hits.fallback_policy_triggers += 1;
+            hits.fallback_policy_rate_triggers += 1;
+            hits.fallback_policy_no_flap_checks += 1;
+        }
+        1 => {
+            // Three consecutive failures without a verified restoration.
+            let mut policy = PresenterFallback::new(PresenterMode::Accelerated);
+            policy.on_worker_running();
+            let base = mix64(rng.next()) % 10_000;
+            let mut epoch = 2u64;
+            for i in 0..3u64 {
+                let outcome = policy.on_worker_failed(FailureReason::Stall, epoch, base + i * 10);
+                if i < 2 {
+                    assert_eq!(outcome, PresenterOutcome::Stay);
+                    assert!(!policy.fallback_used());
+                } else {
+                    match outcome {
+                        PresenterOutcome::Fallback {
+                            reason, failures, ..
+                        } => {
+                            assert_eq!(reason, FallbackReason::ConsecutiveFailures);
+                            assert_eq!(failures, 3);
+                        }
+                        PresenterOutcome::Stay => panic!("consecutive failures did not fall back"),
+                    }
+                }
+                epoch += 1;
+            }
+            assert_eq!(policy.current(), PresenterMode::Software);
+            assert_eq!(policy.transitions(), 1);
+            for _ in 0..3 {
+                assert_eq!(
+                    policy.on_worker_failed(FailureReason::Exit, epoch, base + 10_000),
+                    PresenterOutcome::Stay,
+                    "fallback flapped"
+                );
+                epoch += 1;
+            }
+            hits.fallback_policy_triggers += 1;
+            hits.fallback_policy_consecutive_triggers += 1;
+            hits.fallback_policy_no_flap_checks += 1;
+        }
+        2 => {
+            // Startup failure before any verified running restoration.
+            let mut policy = PresenterFallback::new(PresenterMode::Accelerated);
+            let base = mix64(rng.next()) % 10_000;
+            let outcome = policy.on_worker_failed(FailureReason::SpawnFailed, 2, base);
+            match outcome {
+                PresenterOutcome::Fallback {
+                    from,
+                    to,
+                    reason,
+                    failures,
+                    epoch,
+                } => {
+                    assert_eq!(from, PresenterMode::Accelerated);
+                    assert_eq!(to, PresenterMode::Software);
+                    assert_eq!(reason, FallbackReason::StartupFailure);
+                    assert_eq!(failures, 1);
+                    assert_eq!(epoch, 2);
+                }
+                PresenterOutcome::Stay => panic!("startup failure did not fall back"),
+            }
+            assert_eq!(policy.transitions(), 1);
+            assert_eq!(
+                policy.on_worker_failed(FailureReason::Exit, 3, base + 1),
+                PresenterOutcome::Stay
+            );
+            hits.fallback_policy_triggers += 1;
+            hits.fallback_policy_startup_triggers += 1;
+            hits.fallback_policy_no_flap_checks += 1;
+        }
+        3 => {
+            // Isolated failures separated by more than the 60 s window stay
+            // accelerated permanently (no flapping).
+            let mut policy = PresenterFallback::new(PresenterMode::Accelerated);
+            policy.on_worker_running();
+            let base = mix64(rng.next()) % 10_000;
+            for i in 0..5u64 {
+                let now = base + i * 60_001;
+                assert_eq!(
+                    policy.on_worker_failed(FailureReason::Exit, 2 + i, now),
+                    PresenterOutcome::Stay,
+                    "slow separated failure triggered fallback"
+                );
+                policy.on_worker_running();
+            }
+            assert_eq!(policy.current(), PresenterMode::Accelerated);
+            assert_eq!(policy.transitions(), 0);
+            assert!(!policy.fallback_used());
+            hits.fallback_policy_slow_checks += 1;
+            hits.fallback_policy_no_flap_checks += 1;
+        }
+        _ => {
+            // Software/guest preferences have no fallback target and never
+            // transition; every FailureReason counts toward the same policy.
+            let preferred = if rng.next() & 1 == 0 {
+                PresenterMode::Software
+            } else {
+                PresenterMode::Guest
+            };
+            let mut policy = PresenterFallback::new(preferred);
+            policy.on_worker_running();
+            for (i, reason) in [
+                FailureReason::Exit,
+                FailureReason::Stall,
+                FailureReason::Protocol,
+                FailureReason::SpawnFailed,
+                FailureReason::WorkerError,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    policy.on_worker_failed(reason, 2 + i as u64, i as u64 * 1000),
+                    PresenterOutcome::Stay
+                );
+            }
+            assert_eq!(policy.current(), preferred);
+            assert_eq!(policy.transitions(), 0);
+            assert!(!policy.fallback_used());
+            hits.fallback_policy_no_flap_checks += 1;
+        }
+    }
+}
+
+#[cfg(feature = "accelerated-gl")]
+fn run_fallback_real_accelerated(hits: &mut IntegratedCounts) {
+    // 1. Startup/readiness failure falls back immediately to software; a
+    // client connects and commits on the fallback with exact output.
+    {
+        let mut sess =
+            SessionProc::launch_gl_with_test_presenter_fail(1000, 3000, "accelerated:exit_start:1");
+        let status = fast_wait_status(&sess, "real fallback startup", T, |s| {
+            field(s, "phase") == "running"
+                && field(s, "worker_presenter") == "software"
+                && field(s, "fallback_used") == "1"
+                && field(s, "fallback_reason") == "startup_failure"
+        });
+        assert_eq!(field(&status, "presenter_preferred"), "accelerated");
+        assert_eq!(field_u64(&status, "presenter_transitions"), 1);
+        assert_eq!(field_u64(&status, "fallback_spawns"), 1);
+        let mut counts = Counts::default();
+        let mut client =
+            FixtureClient::connect(&sess.socket_path).expect("fallback startup client");
+        counts.accepted_connections += 1;
+        int_commit_fixture(&mut client, 1, &mut counts, "real fallback startup commit");
+        let epoch = field_u64(&sess.status(), "epoch");
+        int_wait_output_pixels(
+            &sess,
+            epoch,
+            &expected_output(1),
+            "real startup fallback output",
+        );
+        sess.quit();
+    }
+    // 2. Runtime consecutive failures while unlocked preserve connections and exact scene.
+    {
+        let mut sess = SessionProc::launch_gl(1000, 3000, None);
+        sess.wait_epoch_running(1, T);
+        let mut client =
+            FixtureClient::connect(&sess.socket_path).expect("fallback runtime client");
+        int_commit_fixture(
+            &mut client,
+            1,
+            &mut Counts::default(),
+            "real fallback runtime initial",
+        );
+        int_wait_output_pixels(&sess, 1, &expected_output(1), "real runtime initial output");
+        sess.set_test_presenter_fail("accelerated:2");
+        sess.kill_worker(Signal::KILL);
+        let status = fast_wait_status(&sess, "real fallback consecutive", T, |s| {
+            field(s, "phase") == "running"
+                && field(s, "worker_presenter") == "software"
+                && field(s, "fallback_used") == "1"
+                && field(s, "fallback_reason") == "consecutive_failures"
+        });
+        assert_eq!(field_u64(&status, "presenter_transitions"), 1);
+        assert_eq!(field_u64(&status, "accepted_connections"), 1);
+        let epoch = field_u64(&status, "epoch");
+        int_wait_output_pixels(
+            &sess,
+            epoch,
+            &expected_output(1),
+            "real consecutive fallback output",
+        );
+        int_commit_fixture(
+            &mut client,
+            2,
+            &mut Counts::default(),
+            "real fallback runtime commit",
+        );
+        int_wait_output_pixels(
+            &sess,
+            epoch,
+            &expected_output(2),
+            "real fallback post-cur commit",
+        );
+        sess.quit();
+    }
+    // 3. Runtime fallback while locked preserves fail-closed lock and exact unlock scene.
+    {
+        let mut sess = SessionProc::launch_gl(1000, 3000, None);
+        sess.wait_epoch_running(1, T);
+        let mut client = FixtureClient::connect(&sess.socket_path).expect("fallback locked client");
+        int_commit_fixture(
+            &mut client,
+            1,
+            &mut Counts::default(),
+            "real fallback locked initial",
+        );
+        int_wait_output_pixels(&sess, 1, &expected_output(1), "real locked initial output");
+        let lock_color = [0x12, 0x34, 0x56, 0xFF];
+        let mut lock =
+            LockFixtureClient::connect(&sess.lock_socket_path, false).expect("real lock");
+        let _ = lock
+            .lock_and_commit(lock_color, 320, 240, T)
+            .expect("real lock commit");
+        lock.wait_locked(T).expect("real lock locked");
+        int_wait_output_pixels(&sess, 1, &int_full_scene(lock_color), "real lock output");
+        sess.set_test_presenter_fail("accelerated:2");
+        sess.kill_worker(Signal::KILL);
+        let status = fast_wait_status(&sess, "real fallback locked", T, |s| {
+            field(s, "phase") == "running"
+                && field(s, "worker_presenter") == "software"
+                && field(s, "fallback_used") == "1"
+                && field(s, "lock_phase") == "locked"
+        });
+        assert_eq!(field(&status, "fallback_reason"), "consecutive_failures");
+        let epoch = field_u64(&status, "epoch");
+        int_wait_output_pixels(
+            &sess,
+            epoch,
+            &int_full_scene(lock_color),
+            "real locked fallback output",
+        );
+        int_check_output_allowed(
+            &sess,
+            &[int_full_scene(lock_color), int_full_scene(SECURE_BLANK)],
+            &mut hits.lock_forbidden_frames,
+            "real locked fallback",
+        );
+        lock.unlock_and_destroy().expect("real lock unlock");
+        fast_wait_status(&sess, "real unlock", T, |s| {
+            field(s, "lock_phase") == "unlocked"
+        });
+        int_wait_output_pixels(&sess, epoch, &expected_output(1), "real unlocked restore");
+        sess.quit();
+    }
+    // 4. Failure-rate budget across five crash->restore->activity cycles, then
+    // a software failure stays on software with one transition (no flap).
+    {
+        let mut sess = SessionProc::launch_gl(1000, 3000, None);
+        sess.wait_epoch_running(1, T);
+        let mut client = FixtureClient::connect(&sess.socket_path).expect("fallback rate client");
+        int_commit_fixture(&mut client, 1, &mut Counts::default(), "real rate initial");
+        int_wait_output_pixels(&sess, 1, &expected_output(1), "real rate initial output");
+        let mut epoch = 1u64;
+        let mut frame = 1u32;
+        for i in 0..5u64 {
+            sess.kill_worker(Signal::KILL);
+            epoch += 1;
+            let st = fast_wait_status(&sess, "real rate recovery", T, |s| {
+                field(s, "phase") == "running"
+                    && field(s, "restoring") == "0"
+                    && field(s, "worker_pid") != "0"
+                    && field(s, "fallback_used") == if i == 4 { "1" } else { "0" }
+            });
+            if i == 4 {
+                assert_eq!(field(&st, "fallback_reason"), "failure_rate");
+                assert_eq!(field(&st, "worker_presenter"), "software");
+                assert_eq!(field_u64(&st, "presenter_transitions"), 1);
+            } else {
+                assert_eq!(field(&st, "worker_presenter"), "accelerated");
+            }
+            int_wait_output_pixels(
+                &sess,
+                epoch,
+                &expected_output(frame),
+                "real rate restore output",
+            );
+            frame += 1;
+            int_commit_fixture(
+                &mut client,
+                frame,
+                &mut Counts::default(),
+                "real rate activity",
+            );
+            int_wait_output_pixels(
+                &sess,
+                epoch,
+                &expected_output(frame),
+                "real rate activity output",
+            );
+        }
+        sess.kill_worker(Signal::KILL);
+        let after = fast_wait_status(&sess, "real rate software", T, |s| {
+            field(s, "phase") == "running" && field(s, "fallback_used") == "1"
+        });
+        assert_eq!(field(&after, "worker_presenter"), "software");
+        assert_eq!(field_u64(&after, "presenter_transitions"), 1);
+        hits.fallback_real_accelerated_no_flap += 1;
+        sess.quit();
+    }
+    hits.fallback_real_accelerated_scenarios += 4;
+    hits.fallback_real_accelerated_fallbacks += 4;
+}
+
+// Court 23: presenter failure-rate/fallback policy (pure deterministic
+// transitions) plus real authority supervision recoveries (software worker
+// kill/restore preserving connections, scene and lock state), with bounded
+// real accelerated fallback scenarios when compiled with accelerated-gl.
+fn run_integrated_fallback_policy(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    wait_running_epoch(&sess, 1, "integrated fallback initial running");
+    let baseline = sess.status();
+    assert_eq!(field(&baseline, "presenter_preferred"), "software");
+    assert_eq!(field(&baseline, "worker_presenter"), "software");
+    let mut counts = Counts::default();
+    let mut hits = IntegratedCounts::default();
+    let mut ordinary = int_connect_seat(&sess);
+    counts.accepted_connections += 1;
+    let ordinary_frame = 1u32;
+    int_commit_fixture(
+        &mut ordinary,
+        ordinary_frame,
+        &mut counts,
+        "fallback ordinary initial",
+    );
+    int_wait_output_pixels(
+        &sess,
+        1,
+        &expected_output(ordinary_frame),
+        "fallback ordinary initial",
+    );
+    let ordinary_id = sess.status()["active_connection_ids"].clone();
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_integrated(
+            IntegratedCourt::FallbackPolicy,
+            global_index,
+        ));
+        let kind = rng.next() % 5;
+        fallback_policy_case(kind, &mut rng, &mut hits);
+        let locked_mode = (rng.next() & 3) == 0;
+        let restore_pause = (rng.next() & 1) == 0;
+        let trigger = Instant::now();
+        let t_kill = Instant::now();
+        if locked_mode {
+            let lock_color = int_color(rng.next(), &[SECURE_BLANK]);
+            let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false)
+                .expect("fallback lock client");
+            counts.accepted_connections += 1;
+            let _ = lock
+                .lock_and_commit(lock_color, 320, 240, T)
+                .expect("fallback lock commit");
+            lock.wait_locked(T).expect("fallback lock locked");
+            hits.lock_surface_commits += 1;
+            int_wait_output_pixels(
+                &sess,
+                current_epoch,
+                &int_full_scene(lock_color),
+                "fallback lock frame",
+            );
+            counts.spawns += 1;
+            counts.restarts += 1;
+            hits.presenter_failures += 1;
+            kill_pid(current_pid);
+            let next = current_epoch + 1;
+            let st = wait_running_epoch(&sess, next, "fallback locked recovery");
+            assert_eq!(field(&st, "lock_phase"), "locked");
+            assert_eq!(field(&st, "locked"), "1");
+            assert_eq!(field(&st, "worker_presenter"), "software");
+            let pid = field_u64(&st, "worker_pid") as u32;
+            assert_ne!(pid, current_pid, "fallback locked pid");
+            current_epoch = next;
+            current_pid = pid;
+            int_wait_output_pixels(
+                &sess,
+                current_epoch,
+                &int_full_scene(lock_color),
+                "fallback locked restored",
+            );
+            let verified_ms = t_kill.elapsed().as_millis() as u64;
+            lock.unlock_and_destroy().expect("fallback unlock");
+            int_wait_phase(&sess, "unlocked", "fallback unlocked");
+            hits.lock_unlocks += 1;
+            int_wait_output_pixels(
+                &sess,
+                current_epoch,
+                &expected_output(ordinary_frame),
+                "fallback ordinary after unlock",
+            );
+            drop(lock);
+            fast_wait_status(&sess, "fallback lock cleanup", T, |s| {
+                field_u64(s, "active_connections") == 1
+                    && field(s, "active_connection_ids") == ordinary_id
+                    && field_u64(s, "accepted_connections") == counts.accepted_connections
+            });
+            hits.fallback_authority_locked_recoveries += 1;
+            court.record_recovery(
+                field_u64(&sess.status(), "last_detect_us"),
+                field_u64(&sess.status(), "last_recover_us"),
+                verified_ms,
+            );
+        } else {
+            counts.spawns += 1;
+            counts.restarts += 1;
+            hits.presenter_failures += 1;
+            if restore_pause {
+                sess.arm_fault("restore_pause");
+                kill_pid(current_pid);
+                let next = current_epoch + 1;
+                let marker = wait_marker_for_epoch(&sess, next, "fallback restore marker");
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &expected_output(ordinary_frame),
+                    "fallback old frame while paused",
+                );
+                release_marker(&marker);
+                let st = wait_running_epoch(&sess, next, "fallback restore recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "fallback restore pid");
+                current_epoch = next;
+                current_pid = pid;
+            } else {
+                kill_pid(current_pid);
+                let next = current_epoch + 1;
+                let st = wait_running_epoch(&sess, next, "fallback idle recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "fallback idle pid");
+                current_epoch = next;
+                current_pid = pid;
+            }
+            let st = int_wait_quiet(&sess, "fallback quiet");
+            assert_eq!(field(&st, "worker_presenter"), "software");
+            assert_eq!(field(&st, "presenter_preferred"), "software");
+            assert_eq!(field_u64(&st, "presenter_transitions"), 0);
+            assert_eq!(field_u64(&st, "fallback_used"), 0);
+            assert_eq!(field(&st, "fallback_reason"), "-");
+            int_wait_output_pixels(
+                &sess,
+                current_epoch,
+                &expected_output(ordinary_frame),
+                "fallback ordinary restored",
+            );
+            let verified_ms = t_kill.elapsed().as_millis() as u64;
+            assert!(field(&st, "active_connection_ids").contains(&ordinary_id));
+            hits.fallback_authority_recoveries += 1;
+            court.record_recovery(
+                field_u64(&st, "last_detect_us"),
+                field_u64(&st, "last_recover_us"),
+                verified_ms,
+            );
+        }
+        ordinary
+            .drain_events()
+            .unwrap_or_else(|e| panic!("fallback ordinary drain: {e}"));
+        let _ = trigger;
+        trend.maybe_sample(ordinal as u64, &sess);
+    }
+    let final_status = int_wait_quiet(&sess, "integrated fallback final quiet");
+    int_finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        &hits,
+        "integrated_fallback_policy",
+    );
+    court.integrated.merge(&hits);
+    assert!(hits.fallback_policy_cases > 0);
+    assert!(hits.fallback_policy_triggers > 0);
+    assert!(hits.fallback_authority_recoveries + hits.fallback_authority_locked_recoveries > 0);
+    sess.quit();
+
+    #[cfg(feature = "accelerated-gl")]
+    {
+        let mut real_hits = IntegratedCounts::default();
+        run_fallback_real_accelerated(&mut real_hits);
+        int_assert_no_forbidden(&real_hits, "integrated_fallback_policy_real");
+        assert!(real_hits.fallback_real_accelerated_scenarios >= 4);
+        court.integrated.merge(&real_hits);
+        court.sessions += 4;
+    }
+}
+
+fn int_layer_expected_scene(
+    theme: &ThemeExpect,
+    panel_color: [u8; 4],
+    zone: u32,
+    overlay_color: Option<[u8; 4]>,
+    win_colors: &[[u8; 4]; 2],
+    ws_zero: usize,
+) -> Vec<u8> {
+    let mut layers = Vec::new();
+    if ws_zero == 0 {
+        layers.push(SolidLayer {
+            x: 0,
+            y: zone as i32,
+            tile_w: 160,
+            tile_h: 240 - zone,
+            src_w: 160,
+            src_h: 216,
+            color: win_colors[0],
+        });
+        layers.push(SolidLayer {
+            x: 160,
+            y: zone as i32,
+            tile_w: 160,
+            tile_h: 240 - zone,
+            src_w: 160,
+            src_h: 216,
+            color: win_colors[1],
+        });
+    }
+    layers.push(SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: zone,
+        src_w: 320,
+        src_h: 24,
+        color: panel_color,
+    });
+    if let Some(color) = overlay_color {
+        layers.push(SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 100,
+            tile_h: 50,
+            src_w: 100,
+            src_h: 50,
+            color,
+        });
+    }
+    integrated_scene_bg(theme.bg, &layers)
+}
+
+fn int_layer_saturation_scene(window: [u8; 4], panel: Option<([u8; 4], u32, u32)>) -> Vec<u8> {
+    let mut layers = Vec::new();
+    let zone = panel.as_ref().map(|p| p.1).unwrap_or(0);
+    layers.push(SolidLayer {
+        x: 0,
+        y: zone as i32,
+        tile_w: 320,
+        tile_h: 240 - zone,
+        src_w: 160,
+        src_h: 120,
+        color: window,
+    });
+    if let Some((color, panel_zone, panel_src_h)) = panel {
+        layers.push(SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: panel_zone,
+            src_w: 320,
+            src_h: panel_src_h,
+            color,
+        });
+    }
+    expected_solid_scene(&layers)
+}
+
+fn int_layer_saturation_extra() -> IntegratedCounts {
+    let mut hits = IntegratedCounts::default();
+    let mut sess = SessionProc::launch_wm_with_transport_and_timing(5000, 3000, "copy");
+    wait_running_epoch(&sess, 1, "layer sat initial running");
+    let window_color = [0x22, 0x33, 0x44, 0xFF];
+    let panel_color = [0x1A, 0x2B, 0x3C, 0xFF];
+    let panel_color2 = [0x3C, 0x2B, 0x1A, 0xFF];
+    let mut client =
+        SolidPipelinedClient::connect(&sess.socket_path, 160, 120, 8).expect("layer sat client");
+    client
+        .submit_solid(window_color)
+        .expect("layer sat initial submit");
+    wait_until(
+        || {
+            let _ = client.pump(Duration::from_millis(2));
+            client.processed_callbacks() >= 1
+        },
+        T,
+        "layer sat initial callback",
+    )
+    .expect("layer sat initial presented");
+    let mut panel = LayerFixtureClient::connect(
+        &sess.socket_path,
+        FixtureLayer::Top,
+        "pikes-sat-panel",
+        false,
+    )
+    .expect("layer sat panel");
+    panel.set_anchor(INT_ANCHOR_TOP_SIDES);
+    panel.set_size(0, 24);
+    panel.set_exclusive_zone(24);
+    panel.set_keyboard_interactivity(0);
+    let cfg = panel.handshake(T).expect("layer sat panel handshake");
+    assert_eq!((cfg.width, cfg.height), (320, 24));
+    panel
+        .commit_solid(panel_color, 320, 24, T)
+        .expect("layer sat panel commit");
+    let panel_key = {
+        let deadline = Instant::now() + T;
+        loop {
+            let st = sess.status();
+            let layers = parse_layer_layout(&st).expect("layer sat layout");
+            if layers.len() == 1 && layers[0].mapped && layers[0].configured {
+                break layers[0].key();
+            }
+            assert!(Instant::now() < deadline, "layer sat panel timeout: {st:?}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    let expected_before = int_layer_saturation_scene(window_color, Some((panel_color, 24, 24)));
+    int_wait_output_pixels(&sess, 1, &expected_before, "layer sat initial output");
+    let quiet = wait_wm_quiet(&sess, "layer sat initial quiet");
+    let gen_before = field_u64(&quiet, "scene_generation");
+    let usable_before = field(&quiet, "usable_area").to_string();
+    let deferred_before = field_u64(&quiet, "wm_tx_deferred");
+    let coalesced_before = field_u64(&quiet, "wm_tx_coalesced");
+    sess.arm_fault("recv_pause");
+    kill_pid(field_u64(&quiet, "worker_pid") as u32);
+    let st_paused = wait_running_epoch(&sess, 2, "layer sat paused");
+    assert!(field_u64(&st_paused, "worker_pid") > 0);
+    let restored_hdr = int_wait_output_pixels(&sess, 2, &expected_before, "layer sat restored");
+    let _ = wait_wm_quiet(&sess, "layer sat restored quiet");
+    let mut prev = window_color;
+    let mut try_colors = Vec::with_capacity(INT_SAT_ATTEMPTS);
+    for i in 0..INT_SAT_ATTEMPTS {
+        let v = mix64(0x5151_5151 ^ i as u64);
+        let mut c = [
+            ((v & 0xFF) as u8) | 1,
+            (((v >> 8) & 0xFF) as u8) | 1,
+            (((v >> 16) & 0xFF) as u8) | 1,
+            0xFF,
+        ];
+        while c == prev || c == panel_color || c == panel_color2 {
+            c[0] = c[0].wrapping_add(0x35);
+        }
+        try_colors.push(c);
+        prev = c;
+    }
+    let released_before = client.release_total();
+    let callbacks_before = client.processed_callbacks();
+    let mut idx = 0usize;
+    let mut marker_seen = false;
+    let submit_deadline = Instant::now() + T;
+    while idx < INT_SAT_ATTEMPTS {
+        client
+            .dispatch_pending_and_absorb()
+            .expect("layer sat dispatch");
+        while client.has_free_buffer() && idx < INT_SAT_ATTEMPTS {
+            client
+                .submit_solid(try_colors[idx])
+                .expect("layer sat submit");
+            idx += 1;
+            if !marker_seen {
+                let _ = wait_marker_for_epoch(&sess, 2, "layer sat recv marker");
+                marker_seen = true;
+            }
+        }
+        if idx < INT_SAT_ATTEMPTS {
+            assert!(Instant::now() < submit_deadline, "layer sat submit timeout");
+            client
+                .pump(Duration::from_millis(1))
+                .expect("layer sat pump");
+        }
+    }
+    let saturated = loop {
+        client
+            .dispatch_pending_and_absorb()
+            .expect("layer sat drain");
+        let st = sess.status();
+        if field_u64(&st, "in_flight") == 64
+            && field_u64(&st, "pending_callbacks") == 64
+            && field_u64(&st, "rejected_commits") >= (INT_SAT_ATTEMPTS - 64) as u64
+            && client.release_total().saturating_sub(released_before) == INT_SAT_ATTEMPTS as u64
+            && client.processed_callbacks() - callbacks_before == INT_SAT_ATTEMPTS - 64
+            && client.pending_callbacks() == 64
+        {
+            break st;
+        }
+        assert!(
+            Instant::now() < submit_deadline,
+            "layer sat state timeout: {st:?}"
+        );
+        client
+            .pump(Duration::from_millis(1))
+            .expect("layer sat drain pump");
+    };
+    assert_eq!(field_u64(&saturated, "scene_generation"), gen_before + 64);
+    assert_eq!(field(&saturated, "usable_area"), usable_before);
+    // Unmap the panel and issue a fresh remap handshake while still saturated:
+    // both coalesce into the bounded pending target without touching accepted
+    // state or publishing an intermediate frame.
+    panel.unmap().expect("layer sat panel unmap");
+    let deferred = sess.status();
+    assert_eq!(field(&deferred, "wm_tx_pending"), "1");
+    assert_eq!(field_u64(&deferred, "wm_tx_deferred"), deferred_before + 1);
+    assert_eq!(field(&deferred, "usable_area"), usable_before);
+    assert_eq!(field_u64(&deferred, "scene_generation"), gen_before + 64);
+    assert_eq!(
+        sess.read_output().expect("layer sat deferred output").0.seq,
+        restored_hdr.seq
+    );
+    let cfgs = panel.configure_count();
+    panel.set_anchor(INT_ANCHOR_TOP_SIDES);
+    panel.set_size(0, 24);
+    panel.set_exclusive_zone(24);
+    panel.set_keyboard_interactivity(0);
+    panel
+        .state_only_commit()
+        .expect("layer sat remap state commit");
+    let coalesced = sess.status();
+    assert_eq!(field(&coalesced, "wm_tx_pending"), "1");
+    assert_eq!(field_u64(&coalesced, "wm_tx_deferred"), deferred_before + 2);
+    assert_eq!(
+        field_u64(&coalesced, "wm_tx_coalesced"),
+        coalesced_before + 1
+    );
+    assert_eq!(field(&coalesced, "usable_area"), usable_before);
+    let marker = wait_marker_for_epoch(&sess, 2, "layer sat release marker");
+    release_marker(&marker);
+    let converged = fast_wait_status(&sess, "layer sat converged", T, |s| {
+        field(s, "phase") == "running"
+            && field(s, "restoring") == "0"
+            && field_u64(s, "in_flight") == 0
+            && field_u64(s, "pending_callbacks") == 0
+            && field(s, "wm_tx_pending") == "0"
+            && field(s, "scene_generation") == field(s, "scene_acked_generation")
+            && field_u64(s, "retired_workers") == 0
+    });
+    assert_eq!(field_u64(&converged, "scene_generation"), gen_before + 65);
+    assert_eq!(field_u64(&converged, "wm_tx_deferred"), deferred_before + 2);
+    assert_eq!(
+        field_u64(&converged, "wm_tx_coalesced"),
+        coalesced_before + 1
+    );
+    panel
+        .wait_configure_count(cfgs + 1, T)
+        .expect("layer sat remap configure");
+    let remap_cfg = panel.last_configure().expect("layer sat remap configure");
+    panel
+        .ack_configure(remap_cfg.serial)
+        .expect("layer sat remap ack");
+    panel
+        .commit_solid(panel_color2, 320, 24, T)
+        .expect("layer sat remap commit");
+    wait_layer_mapped(&sess, &panel_key, true, "layer sat remapped");
+    wait_solid_complete(&mut client, "layer sat client drain");
+    assert_eq!(
+        client.processed_callbacks(),
+        client.submitted_frames() as usize
+    );
+    assert_eq!(client.release_total(), client.submitted_frames());
+    let expected_final = int_layer_saturation_scene(try_colors[63], Some((panel_color2, 24, 24)));
+    int_wait_output_pixels(&sess, 2, &expected_final, "layer sat final output");
+    hits.layer_saturation_checks += 1;
+    hits.layer_unmap_remaps += 1;
+    hits.layer_maps += 1;
+    hits.layer_stacking_checks += 1;
+    hits.layer_recovery_checks += 1;
+    hits.layer_forbidden_frames += 0;
+    int_assert_no_forbidden(&hits, "layer_saturation_extra");
+    sess.quit();
+    hits
+}
+
+#[allow(clippy::too_many_arguments)]
+fn int_layer_wait_layouts(
+    sess: &SessionProc,
+    zone: u32,
+    overlay_mapped: bool,
+    ws_zero: usize,
+    panel_key: &str,
+    overlay_key: &str,
+    win_keys: &[String; 2],
+    what: &str,
+) -> BTreeMap<String, String> {
+    let deadline = Instant::now() + T;
+    loop {
+        let st = sess.status();
+        let layers = parse_layer_layout(&st).expect("parse layer layout");
+        let wm = parse_wm_layout(&st).expect("parse wm layout");
+        let panel_ok = layers.len() == 2
+            && layers.iter().any(|e| {
+                e.key() == panel_key
+                    && e.layer == 2
+                    && e.exclusive_zone == zone as i32
+                    && e.req_h == zone
+                    && e.mapped
+                    && e.configured
+                    && e.width == 320
+                    && e.height == zone
+                    && e.x == 0
+                    && e.y == 0
+            });
+        let overlay_ok = layers.iter().any(|e| {
+            e.key() == overlay_key
+                && e.layer == 3
+                && e.mapped == overlay_mapped
+                && (!overlay_mapped
+                    || (e.configured && e.width == 100 && e.height == 50 && e.x == 0 && e.y == 0))
+        });
+        let usable_ok = parse_usable_area(&st).ok() == Some((0, zone as i32, 320, 240 - zone));
+        let wm_ok = wm.len() == 2
+            && wm.iter().any(|e| e.key() == win_keys[0])
+            && wm.iter().any(|e| e.key() == win_keys[1])
+            && wm.iter().all(|e| {
+                let visible = ws_zero == 0;
+                e.visible == visible
+                    && e.src_w == 160
+                    && e.src_h == 216
+                    && (!visible
+                        || (e.x == if e.key() == win_keys[0] { 0 } else { 160 }
+                            && e.y == zone as i32
+                            && e.tile_w == 160
+                            && e.tile_h == 240 - zone
+                            && e.configured_w == 160
+                            && e.configured_h == 240 - zone))
+            });
+        if st.get("phase").map(String::as_str) == Some("running")
+            && field_u64(&st, "workspace") == (ws_zero as u64) + 1
+            && panel_ok
+            && overlay_ok
+            && usable_ok
+            && wm_ok
+        {
+            return st;
+        }
+        if Instant::now() >= deadline {
+            panic!("{what}: layer/WM layout timeout; status={st:?}");
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn int_kill_recover_scene(
+    sess: &SessionProc,
+    counts: &mut Counts,
+    expected: &[u8],
+    restore_pause: bool,
+    epoch: &mut u64,
+    pid: &mut u32,
+    forbidden: Option<&mut u64>,
+    what: &str,
+) -> u64 {
+    let t0 = Instant::now();
+    counts.spawns += 1;
+    counts.restarts += 1;
+    if restore_pause {
+        sess.arm_fault("restore_pause");
+        kill_pid(*pid);
+        let next = *epoch + 1;
+        let marker = wait_marker_for_epoch(sess, next, &format!("{what} marker"));
+        let allowed = vec![expected.to_vec()];
+        if let Some(f) = forbidden {
+            int_check_output_allowed(sess, &allowed, f, &format!("{what} paused"));
+        }
+        int_wait_output_pixels(sess, *epoch, expected, &format!("{what} paused output"));
+        release_marker(&marker);
+        let st = wait_running_epoch(sess, next, &format!("{what} recovery"));
+        let new_pid = field_u64(&st, "worker_pid") as u32;
+        assert_ne!(new_pid, *pid, "{what}: replacement pid");
+        *epoch = next;
+        *pid = new_pid;
+    } else {
+        kill_pid(*pid);
+        let next = *epoch + 1;
+        let st = wait_running_epoch(sess, next, &format!("{what} recovery"));
+        let new_pid = field_u64(&st, "worker_pid") as u32;
+        assert_ne!(new_pid, *pid, "{what}: replacement pid");
+        *epoch = next;
+        *pid = new_pid;
+    }
+    int_wait_output_pixels(sess, *epoch, expected, &format!("{what} restored"));
+    t0.elapsed().as_millis() as u64
+}
+
+// Court 24: layer-shell panel/layer clients, exclusive zones, theme colors,
+// workspace/hidden transitions, unmap/remap, exact stacking oracle and worker
+// kill recovery (plus a bounded saturation unmap/remap subcase per shard).
+fn run_integrated_layer_panel(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let theme_path = Path::new(INTEGRATED_THEME_PATH);
+    assert!(theme_path.exists(), "pinned theme missing");
+    let theme = load_theme(theme_path);
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch_wm_with_theme(theme_path);
+    wait_running_epoch(&sess, 1, "integrated layer initial running");
+    let baseline = sess.status();
+    assert_eq!(field(&baseline, "theme_background"), theme.bg_hex);
+    assert_eq!(field(&baseline, "theme_foreground"), theme.fg_hex);
+    assert_eq!(field(&baseline, "theme_accent"), theme.accent_hex);
+    assert_eq!(field(&baseline, "theme_source"), "file");
+    let mut counts = Counts::default();
+    let mut hits = IntegratedCounts::default();
+    let panel_color = [0x1A, 0x2B, 0x3C, 0xFF];
+    let mut overlay_color = [0x91, 0xA2, 0xB3, 0xFF];
+    let mut win_colors = [[0x70u8, 0x80, 0x90, 0xFF], [0x74, 0x84, 0x94, 0xFF]];
+    let mut current_zone = 24u32;
+    let mut overlay_mapped = true;
+    let mut panel = LayerFixtureClient::connect(
+        &sess.socket_path,
+        FixtureLayer::Top,
+        "pikes-int-panel",
+        false,
+    )
+    .expect("integrated panel");
+    panel.set_anchor(INT_ANCHOR_TOP_SIDES);
+    panel.set_size(0, 24);
+    panel.set_exclusive_zone(24);
+    panel.set_keyboard_interactivity(0);
+    let cfg = panel.handshake(T).expect("panel handshake");
+    assert_eq!((cfg.width, cfg.height), (320, 24));
+    panel
+        .commit_solid(panel_color, 320, 24, T)
+        .expect("panel commit");
+    counts.accepted_connections += 1;
+    counts.commits += 1;
+    counts.callbacks += 1;
+    counts.releases += 1;
+    hits.layer_maps += 1;
+    let mut overlay = LayerFixtureClient::connect(
+        &sess.socket_path,
+        FixtureLayer::Overlay,
+        "pikes-int-overlay",
+        false,
+    )
+    .expect("integrated overlay");
+    overlay.set_anchor(INT_ANCHOR_TOP_LEFT);
+    overlay.set_size(100, 50);
+    overlay.set_exclusive_zone(0);
+    overlay.set_keyboard_interactivity(0);
+    let ocfg = overlay.handshake(T).expect("overlay handshake");
+    assert_eq!((ocfg.width, ocfg.height), (100, 50));
+    overlay
+        .commit_solid(overlay_color, 100, 50, T)
+        .expect("overlay commit");
+    counts.accepted_connections += 1;
+    counts.commits += 1;
+    counts.callbacks += 1;
+    counts.releases += 1;
+    hits.layer_maps += 1;
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("layer win a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("layer win b");
+    counts.accepted_connections += 2;
+    a.commit_solid(win_colors[0], 160, 216, T)
+        .expect("layer win a commit");
+    counts.commits += 1;
+    counts.callbacks += 1;
+    counts.releases += 1;
+    b.commit_solid(win_colors[1], 160, 216, T)
+        .expect("layer win b commit");
+    counts.commits += 1;
+    counts.callbacks += 1;
+    counts.releases += 1;
+    let (panel_key, overlay_key, win_keys) = {
+        let deadline = Instant::now() + T;
+        loop {
+            let st = sess.status();
+            let layers = parse_layer_layout(&st).expect("layer layout");
+            let wm = parse_wm_layout(&st).expect("wm layout");
+            if layers.len() == 2 && layers.iter().all(|e| e.mapped && e.configured) && wm.len() == 2
+            {
+                let panel_key = layers
+                    .iter()
+                    .find(|e| e.layer == 2)
+                    .expect("panel entry")
+                    .key();
+                let overlay_key = layers
+                    .iter()
+                    .find(|e| e.layer == 3)
+                    .expect("overlay entry")
+                    .key();
+                break (panel_key, overlay_key, [wm[0].key(), wm[1].key()]);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "layer initial layout timeout: {st:?}"
+            );
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    let conn_ids = sess.status()["active_connection_ids"].clone();
+    let initial_expected = int_layer_expected_scene(
+        &theme,
+        panel_color,
+        current_zone,
+        Some(overlay_color),
+        &win_colors,
+        0,
+    );
+    int_layer_wait_layouts(
+        &sess,
+        current_zone,
+        true,
+        0,
+        &panel_key,
+        &overlay_key,
+        &win_keys,
+        "layer initial",
+    );
+    int_wait_output_pixels(&sess, 1, &initial_expected, "layer initial output");
+    hits.layer_theme_checks += 1;
+    hits.layer_stacking_checks += 1;
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_integrated(
+            IntegratedCourt::LayerPanel,
+            global_index,
+        ));
+        let action = rng.next() % 4;
+        let restore_pause = (rng.next() & 1) == 0;
+        let hidden_update = (rng.next() & 1) == 0;
+        let t0 = Instant::now();
+        let verified_ms;
+        match action {
+            0 => {
+                // Workspace switch hides windows; panel/overlay retained across
+                // recovery; hidden window update shown on workspace switch back.
+                int_shortcut(&sess, INT_MOD_ALT, INT_KEY_2, &mut counts);
+                let hidden_expected = int_layer_expected_scene(
+                    &theme,
+                    panel_color,
+                    current_zone,
+                    Some(overlay_color),
+                    &win_colors,
+                    1,
+                );
+                int_layer_wait_layouts(
+                    &sess,
+                    current_zone,
+                    true,
+                    1,
+                    &panel_key,
+                    &overlay_key,
+                    &win_keys,
+                    "layer ws2",
+                );
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &hidden_expected,
+                    "layer hidden ws2 scene",
+                );
+                hits.layer_hidden_checks += 1;
+                verified_ms = int_kill_recover_scene(
+                    &sess,
+                    &mut counts,
+                    &hidden_expected,
+                    restore_pause,
+                    &mut current_epoch,
+                    &mut current_pid,
+                    Some(&mut hits.layer_forbidden_frames),
+                    "layer hidden recovery",
+                );
+                hits.layer_recovery_checks += 1;
+                hits.layer_stacking_checks += 1;
+                if hidden_update {
+                    let new_color =
+                        int_color(rng.next(), &[panel_color, overlay_color, win_colors[1]]);
+                    a.commit_solid(new_color, 160, 216, T)
+                        .expect("layer hidden window update");
+                    counts.commits += 1;
+                    counts.callbacks += 1;
+                    counts.releases += 1;
+                    counts.hidden_commits += 1;
+                    win_colors[0] = new_color;
+                    fast_wait_status(&sess, "layer hidden update counted", T, |s| {
+                        field_u64(s, "hidden_commits") == counts.hidden_commits
+                            && field_u64(s, "scene_generation") > 0
+                    });
+                    int_wait_output_pixels(
+                        &sess,
+                        current_epoch,
+                        &hidden_expected,
+                        "layer hidden update kept hidden output",
+                    );
+                    hits.layer_hidden_checks += 1;
+                }
+                int_shortcut(&sess, INT_MOD_ALT, INT_KEY_1, &mut counts);
+                let visible_expected = int_layer_expected_scene(
+                    &theme,
+                    panel_color,
+                    current_zone,
+                    Some(overlay_color),
+                    &win_colors,
+                    0,
+                );
+                int_layer_wait_layouts(
+                    &sess,
+                    current_zone,
+                    true,
+                    0,
+                    &panel_key,
+                    &overlay_key,
+                    &win_keys,
+                    "layer ws1 back",
+                );
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &visible_expected,
+                    "layer ws1 restored scene",
+                );
+            }
+            1 => {
+                // Exclusive zone change retiles windows atomically.
+                let new_zone = if current_zone == 24 { 12 } else { 24 };
+                let before_cfgs = panel.configure_count();
+                panel.set_exclusive_zone(new_zone as i32);
+                panel.set_size(0, new_zone);
+                panel.state_only_commit().expect("panel state-only commit");
+                panel
+                    .wait_configure_count(before_cfgs + 1, T)
+                    .expect("panel reconfigure");
+                let cfg = panel.last_configure().expect("panel configure");
+                assert_eq!((cfg.width, cfg.height), (320, new_zone));
+                panel.ack_configure(cfg.serial).expect("panel ack");
+                current_zone = new_zone;
+                let expected = int_layer_expected_scene(
+                    &theme,
+                    panel_color,
+                    current_zone,
+                    Some(overlay_color),
+                    &win_colors,
+                    0,
+                );
+                int_layer_wait_layouts(
+                    &sess,
+                    current_zone,
+                    true,
+                    0,
+                    &panel_key,
+                    &overlay_key,
+                    &win_keys,
+                    "layer zone change",
+                );
+                int_wait_output_pixels(&sess, current_epoch, &expected, "layer zone scene");
+                hits.layer_zone_changes += 1;
+                hits.layer_theme_checks += 1;
+                hits.layer_stacking_checks += 1;
+                verified_ms = int_kill_recover_scene(
+                    &sess,
+                    &mut counts,
+                    &expected,
+                    restore_pause,
+                    &mut current_epoch,
+                    &mut current_pid,
+                    Some(&mut hits.layer_forbidden_frames),
+                    "layer zone recovery",
+                );
+                hits.layer_recovery_checks += 1;
+            }
+            2 => {
+                // Unmap and remap overlay with fresh configure/ack; stacking
+                // oracle checks no intermediate mixed frame is presented.
+                overlay.unmap().expect("overlay unmap");
+                int_layer_wait_layouts(
+                    &sess,
+                    current_zone,
+                    false,
+                    0,
+                    &panel_key,
+                    &overlay_key,
+                    &win_keys,
+                    "layer overlay unmapped",
+                );
+                let without = int_layer_expected_scene(
+                    &theme,
+                    panel_color,
+                    current_zone,
+                    None,
+                    &win_colors,
+                    0,
+                );
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &without,
+                    "layer overlay unmapped output",
+                );
+                overlay.set_anchor(INT_ANCHOR_TOP_LEFT);
+                overlay.set_size(100, 50);
+                overlay.set_exclusive_zone(0);
+                overlay.set_keyboard_interactivity(0);
+                let ocfg = overlay.handshake(T).expect("overlay remap handshake");
+                assert_eq!((ocfg.width, ocfg.height), (100, 50));
+                let new_color = int_color(
+                    rng.next(),
+                    &[panel_color, win_colors[0], win_colors[1], overlay_color],
+                );
+                overlay
+                    .commit_solid(new_color, 100, 50, T)
+                    .expect("overlay remap commit");
+                counts.commits += 1;
+                counts.callbacks += 1;
+                counts.releases += 1;
+                overlay_color = new_color;
+                overlay_mapped = true;
+                hits.layer_maps += 1;
+                let expected = int_layer_expected_scene(
+                    &theme,
+                    panel_color,
+                    current_zone,
+                    Some(overlay_color),
+                    &win_colors,
+                    0,
+                );
+                int_layer_wait_layouts(
+                    &sess,
+                    current_zone,
+                    true,
+                    0,
+                    &panel_key,
+                    &overlay_key,
+                    &win_keys,
+                    "layer overlay remapped",
+                );
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &expected,
+                    "layer overlay remapped output",
+                );
+                hits.layer_unmap_remaps += 1;
+                hits.layer_stacking_checks += 1;
+                verified_ms = int_kill_recover_scene(
+                    &sess,
+                    &mut counts,
+                    &expected,
+                    restore_pause,
+                    &mut current_epoch,
+                    &mut current_pid,
+                    Some(&mut hits.layer_forbidden_frames),
+                    "layer remap recovery",
+                );
+                hits.layer_recovery_checks += 1;
+            }
+            _ => {
+                let expected = int_layer_expected_scene(
+                    &theme,
+                    panel_color,
+                    current_zone,
+                    if overlay_mapped {
+                        Some(overlay_color)
+                    } else {
+                        None
+                    },
+                    &win_colors,
+                    0,
+                );
+                int_layer_wait_layouts(
+                    &sess,
+                    current_zone,
+                    overlay_mapped,
+                    0,
+                    &panel_key,
+                    &overlay_key,
+                    &win_keys,
+                    "layer plain",
+                );
+                int_wait_output_pixels(&sess, current_epoch, &expected, "layer plain output");
+                hits.layer_theme_checks += 1;
+                hits.layer_stacking_checks += 1;
+                verified_ms = int_kill_recover_scene(
+                    &sess,
+                    &mut counts,
+                    &expected,
+                    restore_pause,
+                    &mut current_epoch,
+                    &mut current_pid,
+                    Some(&mut hits.layer_forbidden_frames),
+                    "layer plain recovery",
+                );
+                hits.layer_recovery_checks += 1;
+            }
+        }
+        let st = int_wait_quiet(&sess, "layer quiet");
+        assert_eq!(field_u64(&st, "active_connections"), 4);
+        assert_eq!(field(&st, "active_connection_ids"), conn_ids.as_str());
+        assert_eq!(
+            field_u64(&st, "accepted_connections"),
+            counts.accepted_connections
+        );
+        assert_eq!(field(&st, "theme_background"), theme.bg_hex);
+        assert_eq!(field(&st, "theme_foreground"), theme.fg_hex);
+        assert_eq!(field(&st, "theme_accent"), theme.accent_hex);
+        court.observe_status(&st, false);
+        court.record_recovery(
+            field_u64(&st, "last_detect_us"),
+            field_u64(&st, "last_recover_us"),
+            verified_ms.max(t0.elapsed().as_millis() as u64),
+        );
+        a.drain_now().expect("layer win a drain");
+        b.drain_now().expect("layer win b drain");
+        trend.maybe_sample(ordinal as u64, &sess);
+    }
+    let final_status = int_wait_quiet(&sess, "integrated layer final quiet");
+    int_finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        &hits,
+        "integrated_layer_panel",
+    );
+    court.integrated.merge(&hits);
+    int_assert_no_forbidden(&hits, "integrated_layer_panel");
+    assert!(hits.layer_zone_changes > 0);
+    assert!(hits.layer_unmap_remaps > 0);
+    assert!(hits.layer_theme_checks > 0);
+    assert!(hits.layer_stacking_checks > 0);
+    sess.quit();
+    let extra = int_layer_saturation_extra();
+    court.integrated.merge(&extra);
+    court.sessions += 1;
+    assert!(extra.layer_saturation_checks > 0);
+    int_assert_no_forbidden(&extra, "integrated_layer_panel_saturation");
+}
+
+// Court 25: trusted input-source broker attach/replace/detach/stall/malformed
+// attempts, handshake-before-replace invariants, held-key release consistency,
+// lock input isolation and worker kills while locked/unlocked.
+fn run_integrated_input_source(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch_with_input_source(1000, 3000);
+    wait_running_epoch(&sess, 1, "integrated input initial running");
+    let baseline = sess.status();
+    assert_eq!(field(&baseline, "input_source_enabled"), "1");
+    assert_eq!(field(&baseline, "input_source_policy"), "configured");
+    let mut counts = Counts::default();
+    let mut hits = IntegratedCounts::default();
+    let mut ordinary = int_connect_seat(&sess);
+    counts.accepted_connections += 1;
+    int_commit_fixture(&mut ordinary, 1, &mut counts, "input ordinary initial");
+    int_wait_output_pixels(&sess, 1, &expected_output(1), "input ordinary initial");
+    let ordinary_id = sess.status()["active_connection_ids"].clone();
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+    let mut active: Option<FakeBroker> = None;
+    let mut active_name = String::new();
+    let mut expected_client_keys = 0usize;
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_integrated(
+            IntegratedCourt::InputSource,
+            global_index,
+        ));
+        if active.is_none() {
+            let mut broker = FakeBroker::connect(&sess);
+            let name = format!("seat-{global_index}-a");
+            broker.hello("keyboard,pointer", &name);
+            fast_wait_status(&sess, "input attach", T, |s| {
+                field(s, "input_source_connected") == "1" && field(s, "input_source_name") == name
+            });
+            hits.input_source_accepted += 1;
+            hits.input_source_attaches += 1;
+            active = Some(broker);
+            active_name = name;
+        }
+        let action = rng.next() % 8;
+        let restore_pause = (rng.next() & 1) == 0;
+        let trigger = Instant::now();
+        let mut locked_kill = false;
+        let mut t_kill = Instant::now();
+        match action {
+            0 => {
+                let broker = active.as_mut().expect("active broker");
+                broker.send(&format!("key {INT_KEY_A} pressed"));
+                broker.send(&format!("key {INT_KEY_A} released"));
+                hits.input_source_events += 2;
+                expected_client_keys += 2;
+                ordinary
+                    .wait_key_count(expected_client_keys, T)
+                    .expect("input delivered key A");
+            }
+            1 => {
+                let broker = active.as_mut().expect("active broker");
+                broker.send(&format!("key {INT_KEY_A} pressed"));
+                hits.input_source_events += 1;
+                expected_client_keys += 1;
+                wait_status_exact(&sess, "input held key", T, |s| field(s, "keys_down") == "1");
+                ordinary
+                    .wait_key_count(expected_client_keys, T)
+                    .expect("input held press");
+                let name = format!("seat-{global_index}-b");
+                let mut replacement = FakeBroker::connect(&sess);
+                replacement.hello("keyboard,pointer", &name);
+                fast_wait_status(&sess, "input replacement", T, |s| {
+                    field(s, "input_source_name") == name
+                        && field(s, "input_source_connected") == "1"
+                        && field(s, "keys_down") == "0"
+                });
+                hits.input_source_accepted += 1;
+                hits.input_source_disconnects += 1;
+                hits.input_source_replacements += 1;
+                hits.input_source_held_releases += 1;
+                expected_client_keys += 1;
+                ordinary
+                    .wait_key_count(expected_client_keys, T)
+                    .expect("input old held release");
+                assert_eq!(
+                    ordinary.key_events().last().map(|e| (e.key, e.state)),
+                    Some((INT_KEY_A, 0)),
+                    "replacement must release old held key"
+                );
+                active = Some(replacement);
+                active_name = name;
+            }
+            2 => {
+                let before_rejected = hits.input_source_rejected;
+                let mut partial1 = FakeBroker::connect(&sess);
+                wait_status_exact(&sess, "input pending 1", T, |s| {
+                    field(s, "input_source_pending") == "1"
+                });
+                let mut partial2 = FakeBroker::connect(&sess);
+                wait_status_exact(&sess, "input pending 2", T, |s| {
+                    field(s, "input_source_pending") == "2"
+                });
+                let excess = FakeBroker::connect(&sess);
+                fast_wait_status(&sess, "input pending excess", T, |s| {
+                    field_u64(s, "input_source_rejected") > before_rejected
+                });
+                drop(excess);
+                partial1.raw(b"");
+                partial2.raw(b"");
+                partial1.disconnect();
+                partial2.disconnect();
+                fast_wait_status(&sess, "input pending drained", T, |s| {
+                    field(s, "input_source_pending") == "0"
+                        && field_u64(s, "input_source_rejected") == before_rejected + 3
+                });
+                hits.input_source_rejected += 3;
+                hits.input_source_rejections_hit += 3;
+                hits.input_source_pending_checks += 1;
+                let broker = active.as_mut().expect("active broker");
+                broker.send(&format!("key {INT_KEY_B} pressed"));
+                broker.send(&format!("key {INT_KEY_B} released"));
+                hits.input_source_events += 2;
+                expected_client_keys += 2;
+                ordinary
+                    .wait_key_count(expected_client_keys, T)
+                    .expect("active broker works after pending churn");
+            }
+            3 => {
+                let mut bad = FakeBroker::connect(&sess);
+                bad.send("hello caps=touch name=bad");
+                fast_wait_status(&sess, "input bad hello rejected", T, |s| {
+                    field_u64(s, "input_source_rejected") == hits.input_source_rejected + 1
+                });
+                hits.input_source_rejected += 1;
+                hits.input_source_rejections_hit += 1;
+                hits.input_source_handshake_checks += 1;
+                let st = sess.status();
+                assert_eq!(field(&st, "input_source_connected"), "1");
+                assert_eq!(field(&st, "input_source_name"), active_name);
+                drop(bad);
+            }
+            4 => {
+                let broker = active.as_mut().expect("active broker");
+                broker.send("pointer-move not-a-number 4");
+                fast_wait_status(&sess, "input malformed active rejected", T, |s| {
+                    field(s, "input_source_connected") == "0"
+                        && field_u64(s, "input_source_rejected") == hits.input_source_rejected + 1
+                        && field_u64(s, "input_source_disconnects")
+                            == hits.input_source_disconnects + 1
+                });
+                hits.input_source_rejected += 1;
+                hits.input_source_rejections_hit += 1;
+                hits.input_source_disconnects += 1;
+                hits.input_source_handshake_checks += 1;
+                active = None;
+                active_name.clear();
+            }
+            5 => {
+                let broker = active.take().expect("active broker");
+                broker.disconnect();
+                fast_wait_status(&sess, "input detached", T, |s| {
+                    field(s, "input_source_connected") == "0"
+                        && field_u64(s, "input_source_disconnects")
+                            == hits.input_source_disconnects + 1
+                });
+                hits.input_source_disconnects += 1;
+                hits.input_source_detaches_hit += 1;
+                let name = format!("seat-{global_index}-c");
+                let mut fresh = FakeBroker::connect(&sess);
+                fresh.hello("keyboard,pointer", &name);
+                fast_wait_status(&sess, "input reconnect", T, |s| {
+                    field(s, "input_source_connected") == "1"
+                        && field(s, "input_source_name") == name
+                });
+                hits.input_source_accepted += 1;
+                hits.input_source_attaches += 1;
+                fresh.send(&format!("key {INT_KEY_B} pressed"));
+                fresh.send(&format!("key {INT_KEY_B} released"));
+                hits.input_source_events += 2;
+                expected_client_keys += 2;
+                ordinary
+                    .wait_key_count(expected_client_keys, T)
+                    .expect("input after reconnect");
+                active = Some(fresh);
+                active_name = name;
+            }
+            6 => {
+                let lock_color = int_color(rng.next(), &[SECURE_BLANK]);
+                let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true)
+                    .expect("input lock client");
+                counts.accepted_connections += 1;
+                let _ = lock
+                    .lock_and_commit(lock_color, 320, 240, T)
+                    .expect("input lock commit");
+                lock.wait_locked(T).expect("input lock locked");
+                hits.lock_surface_commits += 1;
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &int_full_scene(lock_color),
+                    "input lock frame",
+                );
+                lock.wait_keyboard_enter_count(1, T)
+                    .expect("input lock keyboard enter");
+                let ordinary_before = ordinary.key_events().len();
+                {
+                    let broker = active.as_mut().expect("active broker");
+                    broker.send(&format!("key {INT_KEY_B} pressed"));
+                    broker.send(&format!("key {INT_KEY_B} released"));
+                }
+                hits.input_source_events += 2;
+                lock.wait_key_count(2, T)
+                    .expect("input lock receives broker keys");
+                ordinary
+                    .pump(Duration::from_millis(5))
+                    .expect("ordinary pump");
+                assert_eq!(
+                    ordinary.key_events().len(),
+                    ordinary_before,
+                    "locked input leaked"
+                );
+                hits.lock_input_isolated_checks += 1;
+                hits.input_source_locked_checks += 1;
+                // Worker kill while locked: lock state, lock scene and the
+                // active broker survive; no unlock on broker state changes.
+                t_kill = Instant::now();
+                counts.spawns += 1;
+                counts.restarts += 1;
+                hits.presenter_failures += 1;
+                let next = current_epoch + 1;
+                if restore_pause {
+                    sess.arm_fault("restore_pause");
+                    kill_pid(current_pid);
+                    let marker = wait_marker_for_epoch(&sess, next, "input lock restore marker");
+                    int_wait_output_pixels(
+                        &sess,
+                        current_epoch,
+                        &int_full_scene(lock_color),
+                        "input lock paused output",
+                    );
+                    release_marker(&marker);
+                } else {
+                    kill_pid(current_pid);
+                }
+                let st = wait_running_epoch(&sess, next, "input lock kill recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "input lock replacement pid");
+                assert_eq!(field(&st, "lock_phase"), "locked");
+                assert_eq!(field(&st, "input_source_connected"), "1");
+                assert_eq!(field(&st, "input_source_name"), active_name);
+                current_epoch = next;
+                current_pid = pid;
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &int_full_scene(lock_color),
+                    "input lock restored",
+                );
+                lock.unlock_and_destroy().expect("input lock unlock");
+                int_wait_phase(&sess, "unlocked", "input lock unlocked");
+                hits.lock_unlocks += 1;
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &expected_output(1),
+                    "input ordinary restored",
+                );
+                drop(lock);
+                fast_wait_status(&sess, "input lock cleanup", T, |s| {
+                    field_u64(s, "active_connections") == 1
+                        && field(s, "active_connection_ids") == ordinary_id
+                        && field_u64(s, "accepted_connections") == counts.accepted_connections
+                });
+                hits.input_source_worker_kills += 1;
+                locked_kill = true;
+            }
+            _ => {
+                let stalled = FakeBroker::connect(&sess);
+                wait_status_exact(&sess, "input stalled pending", T, |s| {
+                    field(s, "input_source_pending") == "1"
+                });
+                hits.input_source_pending_checks += 1;
+                hits.input_source_handshake_checks += 1;
+                {
+                    let broker = active.as_mut().expect("active broker");
+                    broker.send(&format!("key {INT_KEY_A} pressed"));
+                    broker.send(&format!("key {INT_KEY_A} released"));
+                }
+                hits.input_source_events += 2;
+                expected_client_keys += 2;
+                ordinary
+                    .wait_key_count(expected_client_keys, T)
+                    .expect("active works with stalled pending");
+                t_kill = Instant::now();
+                counts.spawns += 1;
+                counts.restarts += 1;
+                hits.presenter_failures += 1;
+                if restore_pause {
+                    sess.arm_fault("restore_pause");
+                }
+                kill_pid(current_pid);
+                let next = current_epoch + 1;
+                if restore_pause {
+                    let marker = wait_marker_for_epoch(&sess, next, "input stalled restore marker");
+                    int_wait_output_pixels(
+                        &sess,
+                        current_epoch,
+                        &expected_output(1),
+                        "input stalled paused output",
+                    );
+                    release_marker(&marker);
+                }
+                let st = wait_running_epoch(&sess, next, "input stalled recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "input stalled replacement pid");
+                current_epoch = next;
+                current_pid = pid;
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &expected_output(1),
+                    "input restored with stalled pending",
+                );
+                drop(stalled);
+                fast_wait_status(&sess, "input stalled drained", T, |s| {
+                    field(s, "input_source_pending") == "0"
+                        && field_u64(s, "input_source_rejected") == hits.input_source_rejected + 1
+                });
+                hits.input_source_rejected += 1;
+                hits.input_source_rejections_hit += 1;
+                hits.input_source_worker_kills += 1;
+                locked_kill = true;
+            }
+        }
+        if !locked_kill {
+            let expected = expected_output(1);
+            t_kill = Instant::now();
+            counts.spawns += 1;
+            counts.restarts += 1;
+            hits.presenter_failures += 1;
+            if restore_pause {
+                sess.arm_fault("restore_pause");
+                kill_pid(current_pid);
+                let next = current_epoch + 1;
+                let marker = wait_marker_for_epoch(&sess, next, "input restore marker");
+                int_wait_output_pixels(&sess, current_epoch, &expected, "input paused output");
+                release_marker(&marker);
+                let st = wait_running_epoch(&sess, next, "input restore recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "input restore replacement pid");
+                current_epoch = next;
+                current_pid = pid;
+            } else {
+                kill_pid(current_pid);
+                let next = current_epoch + 1;
+                let st = wait_running_epoch(&sess, next, "input idle recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "input idle replacement pid");
+                current_epoch = next;
+                current_pid = pid;
+            }
+            int_wait_output_pixels(
+                &sess,
+                current_epoch,
+                &expected,
+                "input ordinary restored after kill",
+            );
+            hits.input_source_worker_kills += 1;
+        }
+        let verified_ms = t_kill.elapsed().as_millis() as u64;
+        let st = int_wait_quiet(&sess, "input quiet");
+        assert_eq!(field_u64(&st, "active_connections"), 1);
+        assert_eq!(field(&st, "active_connection_ids"), ordinary_id);
+        assert_eq!(
+            field_u64(&st, "accepted_connections"),
+            counts.accepted_connections
+        );
+        if active.is_some() {
+            assert_eq!(field(&st, "input_source_connected"), "1");
+            assert_eq!(field(&st, "input_source_name"), active_name);
+        } else {
+            assert_eq!(field(&st, "input_source_connected"), "0");
+        }
+        assert_eq!(
+            field_u64(&st, "input_source_accepted"),
+            hits.input_source_accepted
+        );
+        assert_eq!(
+            field_u64(&st, "input_source_rejected"),
+            hits.input_source_rejected
+        );
+        assert_eq!(
+            field_u64(&st, "input_source_disconnects"),
+            hits.input_source_disconnects
+        );
+        assert_eq!(
+            field_u64(&st, "input_source_events"),
+            hits.input_source_events
+        );
+        court.observe_status(&st, false);
+        court.record_recovery(
+            field_u64(&st, "last_detect_us"),
+            field_u64(&st, "last_recover_us"),
+            verified_ms,
+        );
+        ordinary
+            .drain_events()
+            .unwrap_or_else(|e| panic!("input ordinary drain: {e}"));
+        let _ = trigger;
+        trend.maybe_sample(ordinal as u64, &sess);
+    }
+    let final_status = int_wait_quiet(&sess, "integrated input final quiet");
+    int_finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        &hits,
+        "integrated_input_source",
+    );
+    if let Some(broker) = active.take() {
+        broker.disconnect();
+    }
+    assert!(hits.input_source_replacements > 0);
+    assert!(hits.input_source_rejections_hit > 0);
+    assert!(hits.input_source_pending_checks > 0);
+    assert!(hits.input_source_locked_checks > 0);
+    assert!(hits.input_source_held_releases > 0);
+    sess.quit();
+
+    // Bounded fail-closed policy check on a separate no-policy session.
+    let mut fail_closed = SessionProc::launch_input_source_no_policy(1000, 3000);
+    fail_closed.wait_epoch_running(1, T);
+    let base = fail_closed.status();
+    assert_eq!(field(&base, "input_source_policy"), "none");
+    let mut rejected = FakeBroker::connect(&fail_closed);
+    rejected.hello("keyboard,pointer", "untrusted");
+    fast_wait_status(&fail_closed, "input no-policy reject", T, |s| {
+        field_u64(s, "input_source_rejected") == 1 && field(s, "input_source_connected") == "0"
+    });
+    let st = fail_closed.status();
+    assert_eq!(field_u64(&st, "input_source_accepted"), 0);
+    assert_eq!(field_u64(&st, "input_source_pending"), 0);
+    drop(rejected);
+    fail_closed.quit();
+    hits.input_source_policy_checks += 1;
+    court.integrated.merge(&hits);
+    court.sessions += 1;
+}
+
+fn wait_status_exact<F>(
+    sess: &SessionProc,
+    what: &str,
+    timeout: Duration,
+    mut pred: F,
+) -> BTreeMap<String, String>
+where
+    F: FnMut(&BTreeMap<String, String>) -> bool,
+{
+    fast_wait_status(sess, what, timeout, |s| pred(s))
+}
+
+fn int_omarchy_scene(theme: &ThemeExpect, colors: &[[u8; 4]; 2], ws_zero: usize) -> Vec<u8> {
+    let mut layers = Vec::new();
+    if ws_zero == 0 {
+        layers.push(SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 160,
+            src_h: 240,
+            color: colors[0],
+        });
+        layers.push(SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 160,
+            src_h: 240,
+            color: colors[1],
+        });
+    }
+    integrated_scene_bg(theme.bg, &layers)
+}
+
+fn int_omarchy_wait_layout(
+    sess: &SessionProc,
+    ws_zero: usize,
+    focus: usize,
+    keys: &[String; 2],
+    what: &str,
+) -> BTreeMap<String, String> {
+    let deadline = Instant::now() + T;
+    loop {
+        let st = sess.status();
+        let layout = parse_wm_layout(&st).expect("omarchy wm layout");
+        let focus_key = if ws_zero == 0 {
+            keys[focus].clone()
+        } else {
+            "-".to_string()
+        };
+        let layout_ok = layout.len() == 2
+            && layout.iter().any(|e| e.key() == keys[0])
+            && layout.iter().any(|e| e.key() == keys[1])
+            && layout.iter().all(|e| {
+                let id = if e.key() == keys[0] { 0 } else { 1 };
+                let visible = ws_zero == 0;
+                e.workspace == 1
+                    && e.src_w == 160
+                    && e.src_h == 240
+                    && e.visible == visible
+                    && e.focused == (id == focus)
+                    && e.x == if id == 0 { 0 } else { 160 }
+                    && e.y == 0
+                    && e.tile_w == 160
+                    && e.tile_h == 240
+                    && (!visible
+                        || (e.configured_w == 160
+                            && e.configured_h == 240
+                            && e.configured_active == (id == focus)))
+            });
+        if st.get("phase").map(String::as_str) == Some("running")
+            && field_u64(&st, "workspace") == (ws_zero as u64) + 1
+            && field(&st, "wm_focus") == focus_key
+            && field(&st, "keyboard_focus") == focus_key
+            && layout_ok
+        {
+            return st;
+        }
+        if Instant::now() >= deadline {
+            panic!("{what}: omarchy layout timeout; status={st:?}");
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn int_check_adapter_state(
+    state: &str,
+    theme: &ThemeExpect,
+    ws_zero: usize,
+    focus: usize,
+    keys: &[String; 2],
+    colors: &[[u8; 4]; 2],
+    titles: &[String; 2],
+    apps: &[String; 2],
+    locked: bool,
+    what: &str,
+) {
+    assert!(state.contains("\"wm\":true"), "{what}: wm flag: {state}");
+    assert!(
+        state.contains(&format!("\"workspace\":{}", ws_zero + 1)),
+        "{what}: workspace: {state}"
+    );
+    assert!(state.contains("\"workspaceCount\":3"));
+    let windows_on_ws = if ws_zero == 0 { 2 } else { 0 };
+    assert!(
+        state.contains(&format!(
+            "\"id\":{},\"active\":true,\"windows\":{windows_on_ws}",
+            ws_zero + 1
+        )),
+        "{what}: active workspace entry: {state}"
+    );
+    if ws_zero == 0 {
+        assert!(
+            state.contains(&format!("\"focus\":{{\"id\":\"{}\"", keys[focus])),
+            "{what}: focus key: {state}"
+        );
+    } else {
+        assert!(
+            state.contains("\"focus\":null"),
+            "{what}: null focus: {state}"
+        );
+    }
+    let theme_part = format!(
+        "\"theme\":{{\"source\":\"file\",\"background\":\"#{}\",\"foreground\":\"#{}\",\"accent\":\"#{}\"}}",
+        theme.bg_hex, theme.fg_hex, theme.accent_hex
+    );
+    assert!(state.contains(&theme_part), "{what}: theme part: {state}");
+    assert!(
+        state.contains(&format!(
+            "\"locked\":{locked},\"lockPhase\":\"{}\"",
+            if locked { "locked" } else { "unlocked" }
+        )),
+        "{what}: lock state: {state}"
+    );
+    for id in 0..2 {
+        let visible = ws_zero == 0;
+        let marker = format!(
+            "\"id\":\"{}\",\"workspace\":1,\"x\":{},\"y\":0,\"width\":160,\"height\":240,\"focused\":{},\"visible\":{visible},\"appId\":\"{}\",\"title\":\"{}\"",
+            keys[id],
+            if id == 0 { 0 } else { 160 },
+            id == focus,
+            apps[id],
+            titles[id]
+        );
+        assert!(
+            state.contains(&marker),
+            "{what}: window {id} marker: {state}"
+        );
+        let _ = colors[id];
+    }
+    assert!(
+        state.contains("\"windowsTotal\":2"),
+        "{what}: windowsTotal: {state}"
+    );
+}
+
+// Court 26: native Omarchy adapter state/command consistency across worker
+// kills, lock rejection, workspace/focus/theme/window updates.
+fn run_integrated_omarchy_adapter(range: Range<u64>, deadline: &Deadline, court: &mut CourtStats) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let theme_path = Path::new(INTEGRATED_THEME_PATH);
+    assert!(theme_path.exists(), "pinned theme missing");
+    let theme = load_theme(theme_path);
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch_wm_with_theme(theme_path);
+    wait_running_epoch(&sess, 1, "integrated omarchy initial running");
+    let baseline = sess.status();
+    assert_eq!(field(&baseline, "theme_background"), theme.bg_hex);
+    assert_eq!(field(&baseline, "theme_foreground"), theme.fg_hex);
+    assert_eq!(field(&baseline, "theme_accent"), theme.accent_hex);
+    assert_eq!(field(&baseline, "theme_source"), "file");
+    let mut counts = Counts::default();
+    let mut hits = IntegratedCounts::default();
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("omarchy a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("omarchy b");
+    counts.accepted_connections += 2;
+    let mut apps = ["pikes.alpha".to_string(), "pikes.beta".to_string()];
+    let mut titles = ["alpha-title".to_string(), "beta-title".to_string()];
+    let mut colors = [[0x11u8, 0x22, 0x33, 0xFF], [0x44, 0x55, 0x66, 0xFF]];
+    a.set_title(&titles[0]);
+    a.set_app_id(&apps[0]);
+    b.set_title(&titles[1]);
+    b.set_app_id(&apps[1]);
+    a.commit_solid(colors[0], 160, 240, T)
+        .expect("omarchy a commit");
+    counts.commits += 1;
+    counts.callbacks += 1;
+    counts.releases += 1;
+    b.commit_solid(colors[1], 160, 240, T)
+        .expect("omarchy b commit");
+    counts.commits += 1;
+    counts.callbacks += 1;
+    counts.releases += 1;
+    let keys = {
+        let deadline = Instant::now() + T;
+        loop {
+            let st = sess.status();
+            let layout = parse_wm_layout(&st).expect("omarchy layout");
+            if layout.len() == 2 {
+                break [layout[0].key(), layout[1].key()];
+            }
+            assert!(
+                Instant::now() < deadline,
+                "omarchy initial layout timeout: {st:?}"
+            );
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    let win_keys = [keys[0].clone(), keys[1].clone()];
+    let mut current_ws = 0usize;
+    let mut focus = 1usize;
+    let st = int_omarchy_wait_layout(&sess, current_ws, focus, &win_keys, "omarchy initial");
+    let _ = st;
+    let expected = int_omarchy_scene(&theme, &colors, current_ws);
+    int_wait_output_pixels(&sess, 1, &expected, "omarchy initial output");
+    let initial_state = int_adapter_once(&sess);
+    hits.omarchy_observations += 1;
+    hits.omarchy_theme_checks += 1;
+    int_check_adapter_state(
+        &initial_state,
+        &theme,
+        current_ws,
+        focus,
+        &win_keys,
+        &colors,
+        &titles,
+        &apps,
+        false,
+        "omarchy initial",
+    );
+    let conn_ids = sess.status()["active_connection_ids"].clone();
+    let mut current_epoch = 1u64;
+    let mut current_pid = field_u64(&baseline, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_integrated(
+            IntegratedCourt::OmarchyAdapter,
+            global_index,
+        ));
+        let action = rng.next() % 5;
+        let restore_pause = (rng.next() & 1) == 0;
+        let trigger = Instant::now();
+        let mut locked_kill = false;
+        let mut t_kill = Instant::now();
+        match action {
+            0 => {
+                let target_ws = (current_ws + 1 + (rng.next() % 2) as usize) % 3;
+                let (ok, stdout, stderr) =
+                    int_run_adapter(&sess, &["--workspace", &(target_ws + 1).to_string()]);
+                assert!(ok, "adapter workspace command failed: {stderr}");
+                assert!(stdout.contains(&format!("ok wm-workspace {}", target_ws + 1)));
+                current_ws = target_ws;
+                counts.wm_commands += 1;
+                hits.omarchy_commands += 1;
+                hits.omarchy_workspace_updates += 1;
+                int_omarchy_wait_layout(&sess, current_ws, focus, &win_keys, "omarchy ws");
+                let expected = int_omarchy_scene(&theme, &colors, current_ws);
+                int_wait_output_pixels(&sess, current_epoch, &expected, "omarchy ws output");
+            }
+            1 => {
+                if current_ws != 0 {
+                    let (ok, _, stderr) = int_run_adapter(&sess, &["--workspace", "1"]);
+                    assert!(ok, "adapter workspace 1 failed: {stderr}");
+                    current_ws = 0;
+                    counts.wm_commands += 1;
+                    hits.omarchy_commands += 1;
+                    hits.omarchy_workspace_updates += 1;
+                    int_omarchy_wait_layout(
+                        &sess,
+                        current_ws,
+                        focus,
+                        &win_keys,
+                        "omarchy back ws1",
+                    );
+                    let expected = int_omarchy_scene(&theme, &colors, current_ws);
+                    int_wait_output_pixels(
+                        &sess,
+                        current_epoch,
+                        &expected,
+                        "omarchy back ws1 output",
+                    );
+                }
+                let dir = if rng.next() & 1 == 0 { "next" } else { "prev" };
+                let (ok, stdout, stderr) = int_run_adapter(&sess, &["--focus", dir]);
+                assert!(ok, "adapter focus command failed: {stderr}");
+                assert!(stdout.contains(&format!("ok wm-focus {dir}")));
+                focus = 1 - focus;
+                counts.wm_commands += 1;
+                hits.omarchy_commands += 1;
+                hits.omarchy_focus_updates += 1;
+                int_omarchy_wait_layout(&sess, current_ws, focus, &win_keys, "omarchy focus");
+                let expected = int_omarchy_scene(&theme, &colors, current_ws);
+                int_wait_output_pixels(&sess, current_epoch, &expected, "omarchy focus output");
+            }
+            2 => {
+                let id = (rng.next() & 1) as usize;
+                let title = format!("win-{global_index}-{id}");
+                let app = format!("pikes.dyn{id}");
+                let new_color = int_color(rng.next(), &colors);
+                match id {
+                    0 => {
+                        a.set_title(&title);
+                        a.set_app_id(&app);
+                        a.commit_solid(new_color, 160, 240, T)
+                            .expect("omarchy a update");
+                    }
+                    _ => {
+                        b.set_title(&title);
+                        b.set_app_id(&app);
+                        b.commit_solid(new_color, 160, 240, T)
+                            .expect("omarchy b update");
+                    }
+                }
+                counts.commits += 1;
+                counts.callbacks += 1;
+                counts.releases += 1;
+                if current_ws != 0 {
+                    counts.hidden_commits += 1;
+                }
+                colors[id] = new_color;
+                titles[id] = title;
+                apps[id] = app;
+                hits.omarchy_window_updates += 1;
+                let expected = int_omarchy_scene(&theme, &colors, current_ws);
+                int_omarchy_wait_layout(&sess, current_ws, focus, &win_keys, "omarchy update");
+                int_wait_output_pixels(&sess, current_epoch, &expected, "omarchy update output");
+            }
+            3 => {
+                // Pure observation of authority state via the adapter.
+                let expected = int_omarchy_scene(&theme, &colors, current_ws);
+                int_wait_output_pixels(&sess, current_epoch, &expected, "omarchy observe output");
+                hits.omarchy_theme_checks += 1;
+            }
+            _ => {
+                let lock_color = int_color(rng.next(), &[SECURE_BLANK]);
+                let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false)
+                    .expect("omarchy lock client");
+                counts.accepted_connections += 1;
+                let _ = lock
+                    .lock_and_commit(lock_color, 320, 240, T)
+                    .expect("omarchy lock commit");
+                lock.wait_locked(T).expect("omarchy lock locked");
+                hits.lock_surface_commits += 1;
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &int_full_scene(lock_color),
+                    "omarchy lock frame",
+                );
+                // Adapter state remains truthful while locked; commands rejected.
+                let locked_state = int_adapter_once(&sess);
+                hits.omarchy_observations += 1;
+                assert!(locked_state.contains("\"locked\":true"));
+                assert!(locked_state.contains("\"lockPhase\":\"locked\""));
+                assert!(locked_state.contains(&format!("\"workspace\":{}", current_ws + 1)));
+                assert!(locked_state.contains("\"windowsTotal\":2"));
+                for (args, needle) in [
+                    (["--workspace", "2"], "locked"),
+                    (["--focus", "next"], "locked"),
+                ] {
+                    let (ok, out, err) = int_run_adapter(&sess, &args);
+                    assert!(!ok, "adapter command must fail while locked: {args:?}");
+                    assert!(
+                        out.contains(needle) || err.contains(needle),
+                        "unexpected locked command error: out={out} err={err}"
+                    );
+                    hits.omarchy_commands_locked_rejected += 1;
+                }
+                hits.omarchy_locked_checks += 1;
+                t_kill = Instant::now();
+                counts.spawns += 1;
+                counts.restarts += 1;
+                hits.presenter_failures += 1;
+                let next = current_epoch + 1;
+                if restore_pause {
+                    sess.arm_fault("restore_pause");
+                    kill_pid(current_pid);
+                    let marker = wait_marker_for_epoch(&sess, next, "omarchy lock restore marker");
+                    int_wait_output_pixels(
+                        &sess,
+                        current_epoch,
+                        &int_full_scene(lock_color),
+                        "omarchy lock paused output",
+                    );
+                    release_marker(&marker);
+                } else {
+                    kill_pid(current_pid);
+                }
+                let st = wait_running_epoch(&sess, next, "omarchy lock recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, current_pid, "omarchy lock replacement pid");
+                assert_eq!(field(&st, "lock_phase"), "locked");
+                current_epoch = next;
+                current_pid = pid;
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &int_full_scene(lock_color),
+                    "omarchy lock restored",
+                );
+                lock.unlock_and_destroy().expect("omarchy lock unlock");
+                int_wait_phase(&sess, "unlocked", "omarchy unlocked");
+                hits.lock_unlocks += 1;
+                let expected = int_omarchy_scene(&theme, &colors, current_ws);
+                int_wait_output_pixels(
+                    &sess,
+                    current_epoch,
+                    &expected,
+                    "omarchy ordinary restored",
+                );
+                drop(lock);
+                fast_wait_status(&sess, "omarchy lock cleanup", T, |s| {
+                    field_u64(s, "active_connections") == 2
+                        && field(s, "active_connection_ids") == conn_ids.as_str()
+                        && field_u64(s, "accepted_connections") == counts.accepted_connections
+                });
+                hits.omarchy_recovery_checks += 1;
+                locked_kill = true;
+            }
+        }
+        if !locked_kill {
+            let expected = int_omarchy_scene(&theme, &colors, current_ws);
+            t_kill = Instant::now();
+            hits.presenter_failures += 1;
+            let _ = int_kill_recover_scene(
+                &sess,
+                &mut counts,
+                &expected,
+                restore_pause,
+                &mut current_epoch,
+                &mut current_pid,
+                None,
+                "omarchy recovery",
+            );
+            hits.omarchy_recovery_checks += 1;
+        }
+        let verified_ms = t_kill.elapsed().as_millis() as u64;
+        let st = int_wait_quiet(&sess, "omarchy quiet");
+        assert_eq!(field_u64(&st, "active_connections"), 2);
+        assert_eq!(field(&st, "active_connection_ids"), conn_ids.as_str());
+        assert_eq!(
+            field_u64(&st, "accepted_connections"),
+            counts.accepted_connections
+        );
+        assert_eq!(field(&st, "theme_background"), theme.bg_hex);
+        let state = int_adapter_once(&sess);
+        hits.omarchy_observations += 1;
+        hits.omarchy_theme_checks += 1;
+        int_check_adapter_state(
+            &state,
+            &theme,
+            current_ws,
+            focus,
+            &win_keys,
+            &colors,
+            &titles,
+            &apps,
+            false,
+            "omarchy post-recovery",
+        );
+        court.observe_status(&st, false);
+        court.record_recovery(
+            field_u64(&st, "last_detect_us"),
+            field_u64(&st, "last_recover_us"),
+            verified_ms.max(trigger.elapsed().as_millis() as u64),
+        );
+        a.drain_now().expect("omarchy a drain");
+        b.drain_now().expect("omarchy b drain");
+        trend.maybe_sample(ordinal as u64, &sess);
+    }
+    let final_status = int_wait_quiet(&sess, "integrated omarchy final quiet");
+    int_finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        &hits,
+        "integrated_omarchy_adapter",
+    );
+    court.integrated.merge(&hits);
+    assert!(hits.omarchy_observations > 0);
+    assert!(hits.omarchy_commands > 0);
+    assert!(hits.omarchy_commands_locked_rejected > 0);
+    assert!(hits.omarchy_workspace_updates > 0);
+    assert!(hits.omarchy_focus_updates > 0);
+    assert!(hits.omarchy_window_updates > 0);
+    assert!(hits.omarchy_theme_checks > 0);
+    sess.quit();
+}
+
+struct IntMixed {
+    sess: SessionProc,
+    model: WmTestModel,
+    a: WmFixtureClient,
+    b: WmFixtureClient,
+    c: WmFixtureClient,
+    panel: LayerFixtureClient,
+    panel_color: [u8; 4],
+    broker: FakeBroker,
+    counts: Counts,
+    wm: WmCounts,
+    hits: IntegratedCounts,
+    pos: WmOutputPos,
+    current_epoch: u64,
+    current_pid: u32,
+    conn_ids: String,
+    panel_key: String,
+    baseline: BTreeMap<String, String>,
+}
+
+impl IntMixed {
+    fn new() -> Self {
+        let sess = SessionProc::launch_with_input_source_wm(5000, 3000);
+        wait_running_epoch(&sess, 1, "integrated mixed initial running");
+        let baseline = sess.status();
+        let mut counts = Counts::default();
+        let mut wm = WmCounts::default();
+        let mut hits = IntegratedCounts::default();
+        let colors = vec![
+            wm_fresh_color([0x14, 0x24, 0x34, 0xFF], None),
+            wm_fresh_color([0x44, 0x54, 0x64, 0xFF], None),
+            wm_fresh_color([0x74, 0x84, 0x94, 0xFF], None),
+            wm_fresh_color([0xA4, 0xB4, 0xC4, 0xFF], None),
+            wm_fresh_color([0xC4, 0xD4, 0xE4, 0xFF], None),
+        ];
+        let mut model = WmTestModel::new(colors);
+        let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("mixed a");
+        let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("mixed b");
+        let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("mixed c");
+        counts.accepted_connections += 3;
+        model.map(0);
+        wm_visible_commit(&sess, &mut a, model.colors[0], &mut counts, "mixed a map");
+        let st = wait_wm_layout(&sess, &model, "mixed a layout");
+        wm_capture_keys(&mut model, &st);
+        model.map(1);
+        wm_visible_commit(&sess, &mut b, model.colors[1], &mut counts, "mixed b map");
+        let st = wait_wm_layout(&sess, &model, "mixed b layout");
+        wm_capture_keys(&mut model, &st);
+        wm_switch_workspace(&sess, 1, &mut counts);
+        model.switch(1);
+        wm.workspace_switches += 1;
+        hits.mixed_workspace_switches += 1;
+        let _ = wait_wm_layout(&sess, &model, "mixed ws2 empty");
+        model.map(2);
+        wm_visible_commit(&sess, &mut c, model.colors[2], &mut counts, "mixed c map");
+        let st = wait_wm_layout(&sess, &model, "mixed c layout");
+        wm_capture_keys(&mut model, &st);
+        wm_switch_workspace(&sess, 0, &mut counts);
+        model.switch(0);
+        wm.workspace_switches += 1;
+        hits.mixed_workspace_switches += 1;
+        let _ = wait_wm_layout(&sess, &model, "mixed back ws1");
+        // Layer panel (zone 0, Top) is retained across all transitions.
+        let panel_color = [0x1A, 0x2B, 0x3C, 0xFF];
+        let mut panel = LayerFixtureClient::connect(
+            &sess.socket_path,
+            FixtureLayer::Top,
+            "pikes-mixed-panel",
+            false,
+        )
+        .expect("mixed panel");
+        panel.set_anchor(INT_ANCHOR_TOP_SIDES);
+        panel.set_size(0, 24);
+        panel.set_exclusive_zone(0);
+        panel.set_keyboard_interactivity(0);
+        let cfg = panel.handshake(T).expect("mixed panel handshake");
+        assert_eq!((cfg.width, cfg.height), (320, 24));
+        panel
+            .commit_solid(panel_color, 320, 24, T)
+            .expect("mixed panel commit");
+        counts.accepted_connections += 1;
+        counts.commits += 1;
+        counts.callbacks += 1;
+        counts.releases += 1;
+        hits.layer_maps += 1;
+        let panel_key = {
+            let deadline = Instant::now() + T;
+            loop {
+                let st = sess.status();
+                let layers = parse_layer_layout(&st).expect("mixed layer layout");
+                if layers.len() == 1 && layers[0].mapped && layers[0].configured {
+                    break layers[0].key();
+                }
+                assert!(Instant::now() < deadline, "mixed panel timeout: {st:?}");
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let mut broker = FakeBroker::connect(&sess);
+        broker.hello("keyboard,pointer", "mixed-seat");
+        fast_wait_status(&sess, "mixed broker attach", T, |s| {
+            field(s, "input_source_connected") == "1"
+                && field(s, "input_source_name") == "mixed-seat"
+        });
+        hits.input_source_accepted += 1;
+        hits.input_source_attaches += 1;
+        let mut mixed = Self {
+            sess,
+            model,
+            a,
+            b,
+            c,
+            panel,
+            panel_color,
+            broker,
+            counts,
+            wm,
+            hits,
+            pos: WmOutputPos::default(),
+            current_epoch: 1,
+            current_pid: field_u64(&baseline, "worker_pid") as u32,
+            conn_ids: String::new(),
+            panel_key,
+            baseline,
+        };
+        let st = wait_wm_quiet(&mixed.sess, "mixed initial quiet");
+        assert_eq!(field_u64(&st, "snapshots"), 4);
+        mixed.conn_ids = field(&st, "active_connection_ids").to_string();
+        assert_eq!(field_u64(&st, "active_connections"), 4);
+        let expected = mixed.scene(Some(mixed.panel_color));
+        mixed.verify(Some(1), &expected, "mixed initial output");
+        mixed
+            .a
+            .overwrite_backing(wm_junk_color(mixed.model.colors[0]), WM_W, WM_H)
+            .expect("mixed overwrite a");
+        mixed
+            .b
+            .overwrite_backing(wm_junk_color(mixed.model.colors[1]), WM_W, WM_H)
+            .expect("mixed overwrite b");
+        mixed
+            .c
+            .overwrite_backing(wm_junk_color(mixed.model.colors[2]), WM_W, WM_H)
+            .expect("mixed overwrite c");
+        mixed.counts.overwrites += 3;
+        mixed
+    }
+
+    fn scene(&self, panel: Option<[u8; 4]>) -> Vec<u8> {
+        let n = self.model.order[self.model.current].len();
+        let mut layers = Vec::with_capacity(n + 1);
+        for (index, id) in self.model.order[self.model.current].iter().enumerate() {
+            let (x, tile_w, tile_h) = wm_tile(n, index);
+            layers.push(SolidLayer {
+                x,
+                y: 0,
+                tile_w,
+                tile_h,
+                src_w: WM_W,
+                src_h: WM_H,
+                color: self.model.colors[*id],
+            });
+        }
+        if let Some(color) = panel {
+            layers.push(SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 320,
+                tile_h: 24,
+                src_w: 320,
+                src_h: 24,
+                color,
+            });
+        }
+        expected_solid_scene(&layers)
+    }
+
+    fn verify(&mut self, epoch: Option<u64>, expected: &[u8], what: &str) -> OutputHeader {
+        let header = wm_verify_output(
+            &self.sess,
+            epoch,
+            expected,
+            &mut self.pos,
+            &mut self.counts,
+            &mut self.wm,
+            what,
+        );
+        self.hits.mixed_frame_checks += 1;
+        header
+    }
+
+    fn layout(&self, what: &str) -> BTreeMap<String, String> {
+        wait_wm_layout(&self.sess, &self.model, what)
+    }
+
+    fn commit_visible(&mut self, id: usize, color: [u8; 4], what: &str) {
+        match id {
+            0 => wm_visible_commit(&self.sess, &mut self.a, color, &mut self.counts, what),
+            1 => wm_visible_commit(&self.sess, &mut self.b, color, &mut self.counts, what),
+            2 => wm_visible_commit(&self.sess, &mut self.c, color, &mut self.counts, what),
+            _ => panic!("mixed visible commit unexpected id {id}"),
+        };
+        self.model.colors[id] = color;
+        let expected = self.scene(Some(self.panel_color));
+        self.verify(Some(self.current_epoch), &expected, what);
+        match id {
+            0 => self.a.overwrite_backing(wm_junk_color(color), WM_W, WM_H),
+            1 => self.b.overwrite_backing(wm_junk_color(color), WM_W, WM_H),
+            _ => self.c.overwrite_backing(wm_junk_color(color), WM_W, WM_H),
+        }
+        .unwrap_or_else(|e| panic!("{what}: overwrite backing: {e}"));
+        self.counts.overwrites += 1;
+        let st = wait_wm_quiet(&self.sess, what);
+        assert_wm_layout(&self.model, &st, what);
+    }
+
+    fn hidden(&mut self, id: usize, color: [u8; 4], what: &str) {
+        let pos = self.pos;
+        match id {
+            0 => wm_hidden_commit(
+                &self.sess,
+                &mut self.a,
+                &mut self.model,
+                0,
+                color,
+                pos,
+                &mut self.counts,
+                &mut self.wm,
+                true,
+                what,
+            ),
+            1 => wm_hidden_commit(
+                &self.sess,
+                &mut self.b,
+                &mut self.model,
+                1,
+                color,
+                pos,
+                &mut self.counts,
+                &mut self.wm,
+                true,
+                what,
+            ),
+            _ => wm_hidden_commit(
+                &self.sess,
+                &mut self.c,
+                &mut self.model,
+                2,
+                color,
+                pos,
+                &mut self.counts,
+                &mut self.wm,
+                true,
+                what,
+            ),
+        }
+        self.hits.mixed_hidden_events += 1;
+    }
+
+    fn switch(&mut self, ws: usize, verify_output: bool, what: &str) -> BTreeMap<String, String> {
+        wm_switch_workspace(&self.sess, ws, &mut self.counts);
+        self.model.switch(ws);
+        self.wm.workspace_switches += 1;
+        self.hits.mixed_workspace_switches += 1;
+        let st = self.layout(what);
+        if verify_output {
+            let expected = self.scene(Some(self.panel_color));
+            self.verify(Some(self.current_epoch), &expected, what);
+        }
+        st
+    }
+
+    fn kill_idle_restore(&mut self, what: &str) -> (Instant, BTreeMap<String, String>) {
+        self.counts.spawns += 1;
+        self.counts.restarts += 1;
+        self.hits.mixed_worker_kills += 1;
+        self.hits.presenter_failures += 1;
+        let t0 = Instant::now();
+        kill_pid(self.current_pid);
+        let next_epoch = self.current_epoch + 1;
+        let st = wait_running_epoch(&self.sess, next_epoch, what);
+        let expected = self.scene(Some(self.panel_color));
+        let header = self.verify(Some(next_epoch), &expected, what);
+        let worker_pid = field_u64(&st, "worker_pid") as u32;
+        assert_ne!(worker_pid, self.current_pid, "{what}: worker pid unchanged");
+        assert_eq!(header.pid, worker_pid, "{what}: recovered pid");
+        self.current_epoch = next_epoch;
+        self.current_pid = worker_pid;
+        let quiet = wait_wm_quiet(&self.sess, what);
+        (t0, quiet)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn pause_restore(
+        &mut self,
+        what: &str,
+    ) -> (
+        Instant,
+        u64,
+        u32,
+        PathBuf,
+        BTreeMap<String, String>,
+        OutputHeader,
+    ) {
+        self.sess.arm_fault("restore_pause");
+        self.counts.spawns += 1;
+        self.counts.restarts += 1;
+        self.hits.mixed_worker_kills += 1;
+        self.hits.presenter_failures += 1;
+        let t0 = Instant::now();
+        kill_pid(self.current_pid);
+        let next_epoch = self.current_epoch + 1;
+        let marker = wait_marker_for_epoch(&self.sess, next_epoch, what);
+        let paused = fast_wait_status(&self.sess, what, T, |s| {
+            field_u64(s, "epoch") == next_epoch
+                && field(s, "phase") == "recovering"
+                && field(s, "restoring") == "1"
+                && field_u64(s, "worker_pid") > 0
+        });
+        let paused_pid = field_u64(&paused, "worker_pid") as u32;
+        assert_ne!(paused_pid, self.current_pid, "{what}: paused pid");
+        let expected = self.scene(Some(self.panel_color));
+        let paused_hdr = self.verify(Some(next_epoch), &expected, what);
+        assert_eq!(paused_hdr.pid, paused_pid, "{what}: paused output pid");
+        (t0, next_epoch, paused_pid, marker, paused, paused_hdr)
+    }
+
+    fn end_iteration(
+        &mut self,
+        ordinal: u64,
+        verified_ms: u64,
+        court: &mut CourtStats,
+        trend: &mut TrendCollector,
+        what: &str,
+    ) {
+        let quiet = wait_wm_quiet(&self.sess, what);
+        assert_stable_fields(&quiet, &self.counts, 4, &self.conn_ids, 4, what);
+        assert_wm_layout(&self.model, &quiet, what);
+        assert_eq!(field(&quiet, "phase"), "running");
+        assert_eq!(field(&quiet, "wm_tx_pending"), "0");
+        assert_eq!(field(&quiet, "scene_pending"), "0");
+        assert_eq!(field(&quiet, "pending_scene_callbacks"), "0");
+        assert_eq!(
+            field(&quiet, "scene_generation"),
+            field(&quiet, "scene_acked_generation")
+        );
+        assert_eq!(field(&quiet, "input_source_connected"), "1");
+        let focused_id = self.model.focus[self.model.current].expect("mixed focused id");
+        let focused_key = self.model.keys[focused_id].clone();
+        assert_eq!(field(&quiet, "wm_focus"), focused_key);
+        assert_eq!(field(&quiet, "keyboard_focus"), focused_key);
+        let before_a = self.a.key_count();
+        let before_b = self.b.key_count();
+        let before_c = self.c.key_count();
+        self.broker.send(&format!("key {INT_KEY_X} pressed"));
+        self.broker.send(&format!("key {INT_KEY_X} released"));
+        self.hits.mixed_input_events += 2;
+        self.hits.input_source_events += 2;
+        match focused_id {
+            0 => self
+                .a
+                .wait_key_count(before_a + 2, T)
+                .expect("mixed a broker keys"),
+            1 => self
+                .b
+                .wait_key_count(before_b + 2, T)
+                .expect("mixed b broker keys"),
+            2 => self
+                .c
+                .wait_key_count(before_c + 2, T)
+                .expect("mixed c broker keys"),
+            _ => panic!("mixed unexpected focused id {focused_id}"),
+        }
+        self.a.drain_now().expect("mixed a drain");
+        self.b.drain_now().expect("mixed b drain");
+        self.c.drain_now().expect("mixed c drain");
+        if focused_id != 0 {
+            assert_eq!(self.a.key_count(), before_a, "mixed unfocused a leaked key");
+        }
+        if focused_id != 1 {
+            assert_eq!(self.b.key_count(), before_b, "mixed unfocused b leaked key");
+        }
+        if focused_id != 2 {
+            assert_eq!(self.c.key_count(), before_c, "mixed unfocused c leaked key");
+        }
+        court.observe_status(&quiet, false);
+        court.record_recovery(
+            field_u64(&quiet, "last_detect_us"),
+            field_u64(&quiet, "last_recover_us"),
+            verified_ms,
+        );
+        trend.maybe_sample(ordinal, &self.sess);
+    }
+}
+
+// Court 27: mixed adversarial combinations of the new paths: workspace/focus/
+// swap, hidden animation, lock/unlock, layer/panel transitions, churn/remap,
+// configure/ack invalid cases, saturation/backpressure deferral/coalescing,
+// worker kill boundaries, output faults and input-source events.
+fn run_integrated_mixed_adversarial(
+    range: Range<u64>,
+    deadline: &Deadline,
+    court: &mut CourtStats,
+) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let mut m = IntMixed::new();
+    let len = range_len(&range);
+    let mut trend = TrendCollector::new(len);
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_integrated(
+            IntegratedCourt::MixedAdversarial,
+            global_index,
+        ));
+        let kind = rng.next() % 9;
+        let what = format!("integrated mixed kind {kind} iter {global_index}");
+        match kind {
+            0 => {
+                if m.model.current != 0 {
+                    m.switch(0, true, &format!("{what} to ws1"));
+                }
+                let focus_id = m.model.focus[0].expect("mixed ws1 focus");
+                let color = wm_seeded_color(rng.next(), Some(m.model.colors[focus_id]));
+                m.commit_visible(focus_id, color, &format!("{what} live update"));
+                let pre = wait_wm_quiet(&m.sess, &what);
+                let gen0 = field_u64(&pre, "scene_generation");
+                let swap_next = (rng.next() & 1) == 0;
+                wm_swap(&m.sess, swap_next, &mut m.counts);
+                m.model.swap_step(swap_next);
+                m.wm.swap_commands += 1;
+                m.hits.mixed_focus_swaps += 1;
+                let _ = m.layout(&format!("{what} swap layout"));
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(
+                    Some(m.current_epoch),
+                    &expected,
+                    &format!("{what} swap output"),
+                );
+                let st_swap = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&st_swap, "scene_generation"), gen0 + 1);
+                assert_wm_layout(&m.model, &st_swap, &what);
+                let old_focus = m.model.focus[0].expect("mixed old focus");
+                let focus_next = (rng.next() & 1) == 0;
+                wm_focus(&m.sess, focus_next, &mut m.counts);
+                m.model.focus_step(focus_next);
+                m.wm.focus_commands += 1;
+                m.hits.mixed_focus_swaps += 1;
+                let st_focus = wait_wm_layout(&m.sess, &m.model, &format!("{what} focus"));
+                let new_focus = m.model.focus[0].expect("mixed new focus");
+                assert_ne!(new_focus, old_focus, "{what}: focus did not change");
+                match new_focus {
+                    0 => {
+                        m.a.wait_toplevel_configure(160, 240, true, T)
+                            .expect("mixed a active configure")
+                    }
+                    1 => {
+                        m.b.wait_toplevel_configure(160, 240, true, T)
+                            .expect("mixed b active configure")
+                    }
+                    _ => panic!("{what}: bad focus"),
+                }
+                match old_focus {
+                    0 => {
+                        m.a.wait_toplevel_configure(160, 240, false, T)
+                            .expect("mixed a inactive configure")
+                    }
+                    1 => {
+                        m.b.wait_toplevel_configure(160, 240, false, T)
+                            .expect("mixed b inactive configure")
+                    }
+                    _ => panic!("{what}: bad old focus"),
+                }
+                m.hits.mixed_configure_valid += 2;
+                assert_eq!(field_u64(&st_focus, "scene_generation"), gen0 + 1);
+                let (t0, quiet) = m.kill_idle_restore(&format!("{what} recovery"));
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen0 + 1);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            1 => {
+                if m.model.current != 1 {
+                    m.switch(1, true, &format!("{what} to ws2"));
+                }
+                let pre = wait_wm_quiet(&m.sess, &what);
+                let gen0 = field_u64(&pre, "scene_generation");
+                let c1 = wm_seeded_color(rng.next(), Some(m.model.colors[0]));
+                m.hidden(0, c1, &format!("{what} hidden a"));
+                let c2 = wm_seeded_color(rng.next(), Some(m.model.colors[1]));
+                m.hidden(1, c2, &format!("{what} hidden b"));
+                assert_eq!(field_u64(&m.sess.status(), "scene_generation"), gen0);
+                let (t0, quiet) = m.kill_idle_restore(&format!("{what} recovery"));
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen0);
+                m.switch(0, true, &format!("{what} back ws1"));
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            2 => {
+                let lock_color = int_color(rng.next(), &[SECURE_BLANK]);
+                let mut lock = LockFixtureClient::connect(&m.sess.lock_socket_path, true)
+                    .expect("mixed lock client");
+                m.counts.accepted_connections += 1;
+                let _ = lock
+                    .lock_and_commit(lock_color, 320, 240, T)
+                    .expect("mixed lock commit");
+                lock.wait_locked(T).expect("mixed lock locked");
+                m.hits.lock_surface_commits += 1;
+                int_wait_output_pixels(
+                    &m.sess,
+                    m.current_epoch,
+                    &int_full_scene(lock_color),
+                    "mixed lock frame",
+                );
+                m.verify(
+                    Some(m.current_epoch),
+                    &int_full_scene(lock_color),
+                    "mixed lock frame verify",
+                );
+                let allowed = vec![int_full_scene(lock_color), int_full_scene(SECURE_BLANK)];
+                int_check_output_allowed(
+                    &m.sess,
+                    &allowed,
+                    &mut m.hits.mixed_forbidden_frames,
+                    "mixed locked",
+                );
+                let before_a = m.a.key_count();
+                let before_b = m.b.key_count();
+                let before_c = m.c.key_count();
+                m.broker.send(&format!("key {INT_KEY_X} pressed"));
+                m.broker.send(&format!("key {INT_KEY_X} released"));
+                m.hits.input_source_events += 2;
+                m.hits.mixed_input_events += 2;
+                lock.wait_key_count(2, T).expect("mixed lock broker keys");
+                m.a.drain_now().expect("mixed a drain");
+                m.b.drain_now().expect("mixed b drain");
+                m.c.drain_now().expect("mixed c drain");
+                assert_eq!(m.a.key_count(), before_a, "mixed locked a leak");
+                assert_eq!(m.b.key_count(), before_b, "mixed locked b leak");
+                assert_eq!(m.c.key_count(), before_c, "mixed locked c leak");
+                m.hits.lock_input_isolated_checks += 1;
+                let hidden_id = m.model.focus[m.model.current].expect("mixed lock hidden focus");
+                let new_color = wm_seeded_color(rng.next(), Some(m.model.colors[hidden_id]));
+                match hidden_id {
+                    0 => {
+                        m.a.commit_solid(new_color, WM_W, WM_H, T)
+                            .expect("mixed lock hidden a")
+                    }
+                    1 => {
+                        m.b.commit_solid(new_color, WM_W, WM_H, T)
+                            .expect("mixed lock hidden b")
+                    }
+                    _ => {
+                        m.c.commit_solid(new_color, WM_W, WM_H, T)
+                            .expect("mixed lock hidden c")
+                    }
+                };
+                m.counts.commits += 1;
+                m.counts.callbacks += 1;
+                m.counts.releases += 1;
+                m.counts.hidden_commits += 1;
+                m.hits.mixed_hidden_events += 1;
+                m.model.colors[hidden_id] = new_color;
+                fast_wait_status(&m.sess, "mixed lock hidden commit counted", T, |s| {
+                    field_u64(s, "hidden_commits") == m.counts.hidden_commits
+                });
+                int_check_output_allowed(
+                    &m.sess,
+                    &allowed,
+                    &mut m.hits.mixed_forbidden_frames,
+                    "mixed locked hidden commit",
+                );
+                int_wait_output_pixels(
+                    &m.sess,
+                    m.current_epoch,
+                    &int_full_scene(lock_color),
+                    "mixed locked after hidden commit",
+                );
+                m.counts.spawns += 1;
+                m.counts.restarts += 1;
+                m.hits.mixed_worker_kills += 1;
+                m.hits.presenter_failures += 1;
+                let t_kill = Instant::now();
+                let restore_pause = (rng.next() & 1) == 0;
+                let next_epoch = m.current_epoch + 1;
+                if restore_pause {
+                    m.sess.arm_fault("restore_pause");
+                    kill_pid(m.current_pid);
+                    let marker =
+                        wait_marker_for_epoch(&m.sess, next_epoch, "mixed lock restore marker");
+                    int_wait_output_pixels(
+                        &m.sess,
+                        m.current_epoch,
+                        &int_full_scene(lock_color),
+                        "mixed lock paused output",
+                    );
+                    release_marker(&marker);
+                } else {
+                    kill_pid(m.current_pid);
+                }
+                let st = wait_running_epoch(&m.sess, next_epoch, "mixed lock recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, m.current_pid, "mixed lock replacement pid");
+                assert_eq!(field(&st, "lock_phase"), "locked");
+                m.current_epoch = next_epoch;
+                m.current_pid = pid;
+                int_wait_output_pixels(
+                    &m.sess,
+                    m.current_epoch,
+                    &int_full_scene(lock_color),
+                    "mixed lock restored",
+                );
+                m.verify(
+                    Some(m.current_epoch),
+                    &int_full_scene(lock_color),
+                    "mixed lock restored verify",
+                );
+                let verified_ms = t_kill.elapsed().as_millis() as u64;
+                lock.unlock_and_destroy().expect("mixed lock unlock");
+                int_wait_phase(&m.sess, "unlocked", "mixed unlocked");
+                m.hits.lock_unlocks += 1;
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(
+                    Some(m.current_epoch),
+                    &expected,
+                    &format!("{what} unlock restore"),
+                );
+                drop(lock);
+                fast_wait_status(&m.sess, "mixed lock cleanup", T, |s| {
+                    field_u64(s, "active_connections") == 4
+                        && field(s, "active_connection_ids") == m.conn_ids.as_str()
+                        && field_u64(s, "accepted_connections") == m.counts.accepted_connections
+                });
+                m.hits.mixed_lock_cycles += 1;
+                m.end_iteration(ordinal as u64, verified_ms, court, &mut trend, &what);
+            }
+            3 => {
+                let new_color = wm_seeded_color(rng.next(), Some(m.panel_color));
+                m.panel
+                    .commit_solid(new_color, 320, 24, T)
+                    .expect("mixed panel update");
+                m.counts.commits += 1;
+                m.counts.callbacks += 1;
+                m.counts.releases += 1;
+                m.panel_color = new_color;
+                m.hits.layer_maps += 1;
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(
+                    Some(m.current_epoch),
+                    &expected,
+                    &format!("{what} panel update"),
+                );
+                m.panel.unmap().expect("mixed panel unmap");
+                wait_layer_mapped(&m.sess, &m.panel_key, false, "mixed panel unmap");
+                let without = m.scene(None);
+                m.verify(
+                    Some(m.current_epoch),
+                    &without,
+                    &format!("{what} panel unmapped"),
+                );
+                m.panel.set_anchor(INT_ANCHOR_TOP_SIDES);
+                m.panel.set_size(0, 24);
+                m.panel.set_exclusive_zone(0);
+                m.panel.set_keyboard_interactivity(0);
+                let cfg = m.panel.handshake(T).expect("mixed panel remap handshake");
+                assert_eq!((cfg.width, cfg.height), (320, 24));
+                let remap_color = wm_seeded_color(rng.next(), Some(new_color));
+                m.panel
+                    .commit_solid(remap_color, 320, 24, T)
+                    .expect("mixed panel remap commit");
+                m.counts.commits += 1;
+                m.counts.callbacks += 1;
+                m.counts.releases += 1;
+                m.panel_color = remap_color;
+                m.hits.layer_maps += 1;
+                m.hits.layer_unmap_remaps += 1;
+                m.hits.mixed_layer_transitions += 1;
+                wait_layer_mapped(&m.sess, &m.panel_key, true, "mixed panel remap");
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(
+                    Some(m.current_epoch),
+                    &expected,
+                    &format!("{what} panel remapped"),
+                );
+                let (t0, _) = m.kill_idle_restore(&format!("{what} recovery"));
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            4 => {
+                let tmp_color = wm_seeded_color(rng.next(), Some(m.model.colors[3]));
+                let mut temp = WmFixtureClient::connect(&m.sess.socket_path, true)
+                    .expect("mixed temp connect");
+                m.counts.accepted_connections += 1;
+                m.model.map(3);
+                m.model.colors[3] = tmp_color;
+                wm_visible_commit(
+                    &m.sess,
+                    &mut temp,
+                    tmp_color,
+                    &mut m.counts,
+                    "mixed temp map",
+                );
+                let st = wait_wm_layout(&m.sess, &m.model, "mixed temp layout");
+                wm_capture_keys(&mut m.model, &st);
+                temp.overwrite_backing(wm_junk_color(tmp_color), WM_W, WM_H)
+                    .expect("mixed temp overwrite");
+                m.counts.overwrites += 1;
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(Some(m.current_epoch), &expected, "mixed temp output");
+                let (t0, next_epoch, _paused_pid, marker, _paused, paused_hdr) =
+                    m.pause_restore(&format!("{what} paused"));
+                temp.destroy_surface().expect("mixed temp destroy");
+                m.model.remove(3);
+                let st = m.layout(&format!("{what} destroy layout"));
+                assert_eq!(field(&st, "restoring"), "1");
+                assert_eq!(field(&st, "scene_pending"), "1");
+                assert_eq!(field_u64(&st, "active_connections"), 5);
+                assert_eq!(
+                    m.sess.read_output().expect("mixed paused output").0.seq,
+                    paused_hdr.seq
+                );
+                release_marker(&marker);
+                let expected = m.scene(Some(m.panel_color));
+                let final_hdr = m.verify(
+                    Some(next_epoch),
+                    &expected,
+                    &format!("{what} destroy final"),
+                );
+                assert_eq!(final_hdr.seq, paused_hdr.seq + 1);
+                let st_run = wait_running_epoch(&m.sess, next_epoch, &format!("{what} run"));
+                let pid = field_u64(&st_run, "worker_pid") as u32;
+                assert_ne!(pid, m.current_pid, "mixed churn pid");
+                m.current_epoch = next_epoch;
+                m.current_pid = pid;
+                drop(temp);
+                fast_wait_status(&m.sess, "mixed churn cleanup", T, |s| {
+                    field_u64(s, "active_connections") == 4
+                        && field(s, "active_connection_ids") == m.conn_ids.as_str()
+                });
+                m.hits.mixed_client_churn += 1;
+                // Fresh connection remaps a new window id3, then is disconnected.
+                let tmp2 = wm_seeded_color(rng.next(), Some(m.model.colors[3]));
+                let mut temp2 = WmFixtureClient::connect(&m.sess.socket_path, true)
+                    .expect("mixed temp2 connect");
+                m.counts.accepted_connections += 1;
+                m.model.map(3);
+                m.model.colors[3] = tmp2;
+                wm_visible_commit(&m.sess, &mut temp2, tmp2, &mut m.counts, "mixed temp2 map");
+                let st = wait_wm_layout(&m.sess, &m.model, "mixed temp2 layout");
+                wm_capture_keys(&mut m.model, &st);
+                temp2
+                    .overwrite_backing(wm_junk_color(tmp2), WM_W, WM_H)
+                    .expect("mixed temp2 overwrite");
+                m.counts.overwrites += 1;
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(Some(m.current_epoch), &expected, "mixed temp2 output");
+                drop(temp2);
+                m.model.remove(3);
+                fast_wait_status(&m.sess, "mixed temp2 cleanup", T, |s| {
+                    field_u64(s, "active_connections") == 4
+                        && field(s, "active_connection_ids") == m.conn_ids.as_str()
+                        && field_u64(s, "accepted_connections") == m.counts.accepted_connections
+                });
+                let _ = m.layout(&format!("{what} temp2 removed layout"));
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(
+                    Some(m.current_epoch),
+                    &expected,
+                    &format!("{what} temp2 removed"),
+                );
+                m.hits.mixed_client_churn += 1;
+                m.hits.mixed_remaps += 1;
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            5 => {
+                let pre = wait_wm_quiet(&m.sess, &what);
+                let gen0 = field_u64(&pre, "scene_generation");
+                let mut raw = RawXdgClient::connect(&m.sess.socket_path)
+                    .unwrap_or_else(|e| panic!("{what}: raw connect: {e}"));
+                m.counts.accepted_connections += 1;
+                if rng.next() & 1 == 0 {
+                    raw.commit_solid(WM_RAW_COLOR)
+                        .unwrap_or_else(|e| panic!("{what}: raw commit: {e}"));
+                    let error = raw
+                        .wait_protocol_error(T)
+                        .unwrap_or_else(|| panic!("{what}: missing unconfigured_buffer error"));
+                    assert_eq!(error, (3, "xdg_surface".to_string()));
+                } else {
+                    let serial = raw.initial_serial();
+                    match rng.next() % 3 {
+                        0 => raw.ack_serial(0).expect("raw ack 0"),
+                        1 => raw
+                            .ack_serial(serial.wrapping_add(1000))
+                            .expect("raw never-sent ack"),
+                        _ => {
+                            raw.ack_serial(serial).expect("raw valid ack");
+                            raw.ack_serial(serial).expect("raw duplicate ack");
+                        }
+                    }
+                    let error = raw
+                        .wait_protocol_error(T)
+                        .unwrap_or_else(|| panic!("{what}: missing invalid_serial error"));
+                    assert_eq!(error, (4, "xdg_surface".to_string()));
+                }
+                m.hits.mixed_configure_invalid += 1;
+                m.wm.configure_invalid_cases += 1;
+                drop(raw);
+                fast_wait_status(&m.sess, "mixed raw cleanup", T, |s| {
+                    field_u64(s, "active_connections") == 4
+                        && field(s, "active_connection_ids") == m.conn_ids.as_str()
+                        && field_u64(s, "accepted_connections") == m.counts.accepted_connections
+                });
+                let after = wait_wm_quiet(&m.sess, &what);
+                assert_eq!(field_u64(&after, "commits"), field_u64(&pre, "commits"));
+                assert_eq!(field_u64(&after, "snapshots"), field_u64(&pre, "snapshots"));
+                assert_eq!(field_u64(&after, "scene_generation"), gen0);
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(
+                    Some(m.current_epoch),
+                    &expected,
+                    &format!("{what} raw output"),
+                );
+                let (t0, quiet) = m.kill_idle_restore(&format!("{what} recovery"));
+                assert_eq!(field_u64(&quiet, "scene_generation"), gen0);
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            6 => {
+                if m.model.current != 0 {
+                    m.switch(0, true, &format!("{what} to ws1"));
+                }
+                let init_color = wm_seeded_color(rng.next(), Some(m.model.colors[4]));
+                let mut client = SolidPipelinedClient::connect(&m.sess.socket_path, WM_W, WM_H, 8)
+                    .expect("mixed sat client");
+                m.counts.accepted_connections += 1;
+                m.model.map(4);
+                m.model.colors[4] = init_color;
+                client
+                    .submit_solid(init_color)
+                    .expect("mixed sat initial submit");
+                wait_until(
+                    || {
+                        let _ = client.pump(Duration::from_millis(2));
+                        client.processed_callbacks() >= 1
+                    },
+                    T,
+                    "mixed sat initial callback",
+                )
+                .expect("mixed sat initial presented");
+                m.counts.commits += 1;
+                m.counts.callbacks += 1;
+                m.counts.releases += 1;
+                let st = wait_wm_layout(&m.sess, &m.model, "mixed sat layout");
+                wm_capture_keys(&mut m.model, &st);
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(Some(m.current_epoch), &expected, "mixed sat initial output");
+                let quiet = wait_wm_quiet(&m.sess, "mixed sat initial quiet");
+                let gen0 = field_u64(&quiet, "scene_generation");
+                m.sess.arm_fault("recv_pause");
+                m.counts.spawns += 1;
+                m.counts.restarts += 1;
+                m.hits.mixed_worker_kills += 1;
+                m.hits.presenter_failures += 1;
+                let t0 = Instant::now();
+                kill_pid(m.current_pid);
+                let paused_epoch = m.current_epoch + 1;
+                let st_paused = wait_running_epoch(&m.sess, paused_epoch, "mixed sat paused");
+                let paused_pid = field_u64(&st_paused, "worker_pid") as u32;
+                assert_ne!(paused_pid, m.current_pid, "mixed sat paused pid");
+                m.current_epoch = paused_epoch;
+                m.current_pid = paused_pid;
+                let restored_expected = m.scene(Some(m.panel_color));
+                m.verify(Some(paused_epoch), &restored_expected, "mixed sat restored");
+                let verified_ms = t0.elapsed().as_millis() as u64;
+                let _ = wait_wm_quiet(&m.sess, "mixed sat restored quiet");
+                let visible_before = m.scene(Some(m.panel_color));
+                let mut prev = m.model.colors[4];
+                let mut try_colors = Vec::with_capacity(INT_SAT_ATTEMPTS);
+                for i in 0..INT_SAT_ATTEMPTS {
+                    let color = wm_seeded_color(rng.next().wrapping_add(i as u64), Some(prev));
+                    try_colors.push(color);
+                    prev = color;
+                }
+                let submitted_before = client.submitted_frames();
+                let released_before = client.release_total();
+                let callbacks_before = client.processed_callbacks();
+                let mut idx = 0usize;
+                let mut marker_seen = false;
+                let submit_deadline = Instant::now() + T;
+                while idx < INT_SAT_ATTEMPTS {
+                    client
+                        .dispatch_pending_and_absorb()
+                        .expect("mixed sat dispatch");
+                    while client.has_free_buffer() && idx < INT_SAT_ATTEMPTS {
+                        client
+                            .submit_solid(try_colors[idx])
+                            .expect("mixed sat submit");
+                        idx += 1;
+                        if !marker_seen {
+                            let _ = wait_marker_for_epoch(
+                                &m.sess,
+                                paused_epoch,
+                                "mixed sat recv marker",
+                            );
+                            marker_seen = true;
+                        }
+                    }
+                    if idx < INT_SAT_ATTEMPTS {
+                        assert!(Instant::now() < submit_deadline, "mixed sat submit timeout");
+                        client
+                            .pump(Duration::from_millis(1))
+                            .expect("mixed sat pump");
+                    }
+                }
+                let saturated = loop {
+                    client
+                        .dispatch_pending_and_absorb()
+                        .expect("mixed sat drain");
+                    let st = m.sess.status();
+                    let released = client.release_total().saturating_sub(released_before);
+                    let rejected = field_u64(&st, "rejected_commits");
+                    if rejected == m.counts.rejected + (INT_SAT_ATTEMPTS - 64) as u64
+                        && field_u64(&st, "in_flight") == 64
+                        && field_u64(&st, "pending_callbacks") == 64
+                        && released == INT_SAT_ATTEMPTS as u64
+                        && client.processed_callbacks() - callbacks_before == INT_SAT_ATTEMPTS - 64
+                        && client.pending_callbacks() == 64
+                    {
+                        break st;
+                    }
+                    assert!(
+                        Instant::now() < submit_deadline,
+                        "mixed sat state timeout: {st:?}"
+                    );
+                    client
+                        .pump(Duration::from_millis(1))
+                        .expect("mixed sat drain pump");
+                };
+                assert_eq!(
+                    client.submitted_frames() - submitted_before,
+                    INT_SAT_ATTEMPTS as u64
+                );
+                assert_eq!(field_u64(&saturated, "scene_generation"), gen0 + 64);
+                let sat_out = m.sess.read_output().expect("mixed sat output");
+                assert_eq!(sat_out.0.seq, m.pos.seq);
+                assert_eq!(sat_out.0.epoch, m.pos.epoch);
+                assert!(sat_out.1 == visible_before);
+                let swap_next = (rng.next() & 1) == 0;
+                wm_swap(&m.sess, swap_next, &mut m.counts);
+                m.model.swap_step(!swap_next);
+                m.wm.swap_commands += 1;
+                m.hits.mixed_focus_swaps += 1;
+                let st1 = m.sess.status();
+                assert_eq!(field(&st1, "wm_tx_pending"), "1");
+                assert_eq!(field_u64(&st1, "scene_generation"), gen0 + 64);
+                m.hits.mixed_saturation_deferrals += 1;
+                wm_focus(&m.sess, true, &mut m.counts);
+                m.model.focus_step(false);
+                m.wm.focus_commands += 1;
+                m.hits.mixed_focus_swaps += 1;
+                let st2 = m.sess.status();
+                assert_eq!(field(&st2, "wm_tx_pending"), "1");
+                assert_eq!(field_u64(&st2, "scene_generation"), gen0 + 64);
+                assert_eq!(
+                    field_u64(&st2, "wm_tx_coalesced"),
+                    field_u64(&st1, "wm_tx_coalesced") + 1
+                );
+                m.hits.mixed_saturation_coalesced += 1;
+                let marker =
+                    wait_marker_for_epoch(&m.sess, paused_epoch, "mixed sat release marker");
+                release_marker(&marker);
+                m.model.colors[4] = try_colors[63];
+                let intended = m.scene(Some(m.panel_color));
+                fast_wait_status(&m.sess, "mixed sat converged", T, |s| {
+                    field(s, "phase") == "running"
+                        && field(s, "restoring") == "0"
+                        && field_u64(s, "in_flight") == 0
+                        && field_u64(s, "pending_callbacks") == 0
+                        && field(s, "wm_tx_pending") == "0"
+                        && field(s, "scene_generation") == field(s, "scene_acked_generation")
+                        && field_u64(s, "retired_workers") == 0
+                });
+                let final_hdr =
+                    m.verify(Some(paused_epoch), &intended, "mixed sat converged output");
+                assert_eq!(final_hdr.pid, paused_pid);
+                wait_solid_complete(&mut client, "mixed sat drain");
+                assert_eq!(
+                    client.processed_callbacks(),
+                    client.submitted_frames() as usize
+                );
+                assert_eq!(client.release_total(), client.submitted_frames());
+                m.counts.commits += 64;
+                m.counts.rejected += (INT_SAT_ATTEMPTS - 64) as u64;
+                m.counts.callbacks += INT_SAT_ATTEMPTS as u64;
+                m.counts.releases += INT_SAT_ATTEMPTS as u64;
+                drop(client);
+                m.model.remove(4);
+                fast_wait_status(&m.sess, "mixed sat cleanup", T, |s| {
+                    field_u64(s, "active_connections") == 4
+                        && field(s, "active_connection_ids") == m.conn_ids.as_str()
+                        && field_u64(s, "accepted_connections") == m.counts.accepted_connections
+                });
+                let _ = m.layout("mixed sat temp removed layout");
+                let expected = m.scene(Some(m.panel_color));
+                m.verify(
+                    Some(paused_epoch),
+                    &expected,
+                    "mixed sat temp removed output",
+                );
+                m.hits.mixed_saturation_checks += 1;
+                m.end_iteration(ordinal as u64, verified_ms, court, &mut trend, &what);
+            }
+            7 => {
+                let stages = ["create", "invalidate", "publish"];
+                let stage = stages[(rng.next() % 3) as usize];
+                let armed = m.sess.ctl(&format!("arm-output-fault {stage}"));
+                assert!(
+                    armed.starts_with("ok"),
+                    "mixed arm-output-fault failed: {armed}"
+                );
+                let refused_epoch = m.current_epoch + 1;
+                let retry_epoch = refused_epoch + 1;
+                m.counts.spawns += 1;
+                m.counts.restarts += 2;
+                m.counts.spawn_refusals += 1;
+                m.counts.output_failures += 1;
+                m.hits.mixed_worker_kills += 1;
+                m.hits.mixed_output_faults += 1;
+                m.hits.presenter_failures += 1;
+                let needle = format!("refusing to spawn worker epoch {refused_epoch}");
+                let t0 = Instant::now();
+                kill_pid(m.current_pid);
+                let refused = fast_wait_status(&m.sess, "mixed output refusal", T, |s| {
+                    field(s, "phase") == "recovering"
+                        && field_u64(s, "epoch") == retry_epoch
+                        && field_u64(s, "spawn_refusals") == m.counts.spawn_refusals
+                        && field_u64(s, "output_failures") == m.counts.output_failures
+                        && field_u64(s, "worker_pid") == 0
+                        && field(s, "last_worker_error").contains(&needle)
+                        && field(s, "last_worker_error")
+                            .contains("no output established for that epoch")
+                });
+                assert_eq!(field_u64(&refused, "output_epoch"), retry_epoch);
+                assert_eq!(field_u64(&refused, "workers_spawned"), m.counts.spawns);
+                let st = wait_running_epoch(&m.sess, retry_epoch, "mixed output recovery");
+                let expected = m.scene(Some(m.panel_color));
+                let header = m.verify(Some(retry_epoch), &expected, "mixed output recovery");
+                let pid = field_u64(&st, "worker_pid") as u32;
+                assert_ne!(pid, m.current_pid, "mixed output pid");
+                assert_eq!(header.pid, pid);
+                assert_eq!(field_u64(&st, "output_epoch"), retry_epoch);
+                m.current_epoch = retry_epoch;
+                m.current_pid = pid;
+                m.end_iteration(
+                    ordinal as u64,
+                    t0.elapsed().as_millis() as u64,
+                    court,
+                    &mut trend,
+                    &what,
+                );
+            }
+            8 => {
+                let sub = rng.next() % 4;
+                let trigger = Instant::now();
+                match sub {
+                    0 => {
+                        m.sess.arm_fault("before_ready_pause");
+                        m.counts.spawns += 1;
+                        m.counts.restarts += 1;
+                        m.hits.mixed_worker_kills += 1;
+                        m.hits.mixed_boundary_kills += 1;
+                        m.hits.presenter_failures += 1;
+                        kill_pid(m.current_pid);
+                        let next = m.current_epoch + 1;
+                        let _marker = wait_marker_for_epoch(&m.sess, next, "mixed submit marker");
+                        let paused = fast_wait_status(&m.sess, "mixed submit paused", T, |s| {
+                            field_u64(s, "epoch") == next && field_u64(s, "worker_pid") > 0
+                        });
+                        let paused_pid = field_u64(&paused, "worker_pid") as u32;
+                        assert_ne!(paused_pid, m.current_pid, "mixed submit paused pid");
+                        m.counts.spawns += 1;
+                        m.counts.restarts += 1;
+                        m.hits.presenter_failures += 1;
+                        kill_pid(paused_pid);
+                        let final_epoch = next + 1;
+                        let st = wait_running_epoch(&m.sess, final_epoch, "mixed submit recovery");
+                        let pid = field_u64(&st, "worker_pid") as u32;
+                        assert_ne!(pid, paused_pid, "mixed submit final pid");
+                        assert_ne!(pid, m.current_pid, "mixed submit old pid");
+                        m.current_epoch = final_epoch;
+                        m.current_pid = pid;
+                        let expected = m.scene(Some(m.panel_color));
+                        m.verify(
+                            Some(final_epoch),
+                            &expected,
+                            "mixed submit recovered output",
+                        );
+                        m.end_iteration(
+                            ordinal as u64,
+                            trigger.elapsed().as_millis() as u64,
+                            court,
+                            &mut trend,
+                            &what,
+                        );
+                    }
+                    1 => {
+                        let target = 1 - m.model.current;
+                        let (t0, next, paused_pid, _marker, paused, paused_hdr) =
+                            m.pause_restore(&format!("{what} handoff paused"));
+                        let gen_paused = field_u64(&paused, "scene_generation");
+                        let st = m.switch(target, false, &format!("{what} switch restoring"));
+                        assert_eq!(field(&st, "restoring"), "1");
+                        assert_eq!(field(&st, "scene_pending"), "1");
+                        assert_eq!(field_u64(&st, "scene_generation"), gen_paused + 1);
+                        assert_eq!(
+                            m.sess.read_output().expect("mixed handoff output").0.seq,
+                            paused_hdr.seq
+                        );
+                        m.counts.spawns += 1;
+                        m.counts.restarts += 1;
+                        m.hits.mixed_boundary_kills += 1;
+                        m.hits.presenter_failures += 1;
+                        m.wm.pending_window_kills += 1;
+                        kill_pid(paused_pid);
+                        let final_epoch = next + 1;
+                        let st_run =
+                            wait_running_epoch(&m.sess, final_epoch, "mixed handoff recovery");
+                        let final_pid = field_u64(&st_run, "worker_pid") as u32;
+                        assert_ne!(final_pid, paused_pid, "mixed handoff pid");
+                        let expected = m.scene(Some(m.panel_color));
+                        let final_hdr =
+                            m.verify(Some(final_epoch), &expected, "mixed handoff final");
+                        assert_eq!(final_hdr.pid, final_pid);
+                        m.current_epoch = final_epoch;
+                        m.current_pid = final_pid;
+                        m.end_iteration(
+                            ordinal as u64,
+                            t0.elapsed().as_millis() as u64,
+                            court,
+                            &mut trend,
+                            &what,
+                        );
+                    }
+                    2 => {
+                        let focus_id =
+                            m.model.focus[m.model.current].expect("mixed after_flip focus");
+                        m.sess.arm_fault("after_completion_pause");
+                        m.counts.spawns += 1;
+                        m.counts.restarts += 1;
+                        m.hits.mixed_worker_kills += 1;
+                        m.hits.mixed_boundary_kills += 1;
+                        m.hits.presenter_failures += 1;
+                        kill_pid(m.current_pid);
+                        let mid = m.current_epoch + 1;
+                        let st = wait_running_epoch(&m.sess, mid, "mixed after_flip arm");
+                        let mid_pid = field_u64(&st, "worker_pid") as u32;
+                        assert_ne!(mid_pid, m.current_pid, "mixed after_flip arm pid");
+                        m.current_epoch = mid;
+                        m.current_pid = mid_pid;
+                        let old_expected = m.scene(Some(m.panel_color));
+                        m.verify(Some(mid), &old_expected, "mixed after_flip arm restore");
+                        let new_color = wm_seeded_color(rng.next(), Some(m.model.colors[focus_id]));
+                        let (seq, released_before) = match focus_id {
+                            0 => {
+                                m.a.begin_solid(new_color, WM_W, WM_H)
+                                    .expect("after_flip begin a")
+                            }
+                            1 => {
+                                m.b.begin_solid(new_color, WM_W, WM_H)
+                                    .expect("after_flip begin b")
+                            }
+                            _ => {
+                                m.c.begin_solid(new_color, WM_W, WM_H)
+                                    .expect("after_flip begin c")
+                            }
+                        };
+                        match focus_id {
+                            0 => {
+                                m.a.wait_released(released_before + 1, T)
+                                    .expect("after_flip release a")
+                            }
+                            1 => {
+                                m.b.wait_released(released_before + 1, T)
+                                    .expect("after_flip release b")
+                            }
+                            _ => {
+                                m.c.wait_released(released_before + 1, T)
+                                    .expect("after_flip release c")
+                            }
+                        }
+                        let _marker = wait_marker_path(&m.sess, "mixed after_flip marker");
+                        m.model.colors[focus_id] = new_color;
+                        let new_expected = m.scene(Some(m.panel_color));
+                        m.verify(
+                            Some(m.current_epoch),
+                            &new_expected,
+                            "mixed after_flip paused new frame",
+                        );
+                        m.counts.spawns += 1;
+                        m.counts.restarts += 1;
+                        m.hits.presenter_failures += 1;
+                        kill_pid(m.current_pid);
+                        let final_epoch = m.current_epoch + 1;
+                        let st2 =
+                            wait_running_epoch(&m.sess, final_epoch, "mixed after_flip recovery");
+                        let pid = field_u64(&st2, "worker_pid") as u32;
+                        assert_ne!(pid, m.current_pid, "mixed after_flip final pid");
+                        m.current_epoch = final_epoch;
+                        m.current_pid = pid;
+                        let final_expected = m.scene(Some(m.panel_color));
+                        m.verify(
+                            Some(final_epoch),
+                            &final_expected,
+                            "mixed after_flip recovered",
+                        );
+                        match focus_id {
+                            0 => {
+                                m.a.wait_callback(seq, T).expect("after_flip cb a");
+                                assert_eq!(m.a.callback_count(seq), 1);
+                            }
+                            1 => {
+                                m.b.wait_callback(seq, T).expect("after_flip cb b");
+                                assert_eq!(m.b.callback_count(seq), 1);
+                            }
+                            _ => {
+                                m.c.wait_callback(seq, T).expect("after_flip cb c");
+                                assert_eq!(m.c.callback_count(seq), 1);
+                            }
+                        }
+                        m.counts.commits += 1;
+                        m.counts.callbacks += 1;
+                        m.counts.releases += 1;
+                        m.end_iteration(
+                            ordinal as u64,
+                            trigger.elapsed().as_millis() as u64,
+                            court,
+                            &mut trend,
+                            &what,
+                        );
+                    }
+                    _ => {
+                        let focus_id =
+                            m.model.focus[m.model.current].expect("mixed retiring focus");
+                        m.sess.arm_fault("before_completion_stale_exit");
+                        m.counts.spawns += 1;
+                        m.counts.restarts += 1;
+                        m.hits.mixed_worker_kills += 1;
+                        m.hits.mixed_boundary_kills += 1;
+                        m.hits.presenter_failures += 1;
+                        kill_pid(m.current_pid);
+                        let mid = m.current_epoch + 1;
+                        let st = wait_running_epoch(&m.sess, mid, "mixed retiring arm");
+                        let mid_pid = field_u64(&st, "worker_pid") as u32;
+                        assert_ne!(mid_pid, m.current_pid, "mixed retiring arm pid");
+                        m.current_epoch = mid;
+                        m.current_pid = mid_pid;
+                        let old_expected = m.scene(Some(m.panel_color));
+                        m.verify(Some(mid), &old_expected, "mixed retiring arm restore");
+                        let new_color = wm_seeded_color(rng.next(), Some(m.model.colors[focus_id]));
+                        let (seq, released_before) = match focus_id {
+                            0 => {
+                                m.a.begin_solid(new_color, WM_W, WM_H)
+                                    .expect("retiring begin a")
+                            }
+                            1 => {
+                                m.b.begin_solid(new_color, WM_W, WM_H)
+                                    .expect("retiring begin b")
+                            }
+                            _ => {
+                                m.c.begin_solid(new_color, WM_W, WM_H)
+                                    .expect("retiring begin c")
+                            }
+                        };
+                        match focus_id {
+                            0 => {
+                                m.a.wait_released(released_before + 1, T)
+                                    .expect("retiring release a")
+                            }
+                            1 => {
+                                m.b.wait_released(released_before + 1, T)
+                                    .expect("retiring release b")
+                            }
+                            _ => {
+                                m.c.wait_released(released_before + 1, T)
+                                    .expect("retiring release c")
+                            }
+                        }
+                        let marker = wait_marker_path(&m.sess, "mixed retiring marker");
+                        release_marker(&marker);
+                        m.model.colors[focus_id] = new_color;
+                        match focus_id {
+                            0 => {
+                                m.a.wait_callback(seq, T).expect("retiring cb a");
+                                assert_eq!(m.a.callback_count(seq), 1);
+                            }
+                            1 => {
+                                m.b.wait_callback(seq, T).expect("retiring cb b");
+                                assert_eq!(m.b.callback_count(seq), 1);
+                            }
+                            _ => {
+                                m.c.wait_callback(seq, T).expect("retiring cb c");
+                                assert_eq!(m.c.callback_count(seq), 1);
+                            }
+                        }
+                        m.counts.spawns += 1;
+                        m.counts.restarts += 1;
+                        m.hits.mixed_worker_kills += 1;
+                        m.hits.presenter_failures += 1;
+                        let final_epoch = mid + 1;
+                        let st2 =
+                            wait_running_epoch(&m.sess, final_epoch, "mixed retiring recovery");
+                        let final_pid = field_u64(&st2, "worker_pid") as u32;
+                        assert_ne!(final_pid, mid_pid, "mixed retiring final pid");
+                        m.current_epoch = final_epoch;
+                        m.current_pid = final_pid;
+                        let new_expected = m.scene(Some(m.panel_color));
+                        let final_hdr =
+                            m.verify(Some(final_epoch), &new_expected, "mixed retiring final");
+                        assert_eq!(final_hdr.pid, final_pid);
+                        m.counts.commits += 1;
+                        m.counts.callbacks += 1;
+                        m.counts.releases += 1;
+                        m.end_iteration(
+                            ordinal as u64,
+                            trigger.elapsed().as_millis() as u64,
+                            court,
+                            &mut trend,
+                            &what,
+                        );
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    let final_status = wait_wm_quiet(&m.sess, "integrated mixed final quiet");
+    assert_eq!(field_u64(&final_status, "active_connections"), 4);
+    let IntMixed {
+        mut sess,
+        baseline,
+        counts,
+        wm,
+        hits,
+        ..
+    } = m;
+    int_finish_session(
+        court,
+        counts,
+        &baseline,
+        &final_status,
+        trend,
+        &hits,
+        "integrated_mixed_adversarial",
+    );
+    court.wm.merge(&wm);
+    court.integrated.merge(&hits);
+    int_assert_no_forbidden(&hits, "integrated_mixed_adversarial");
+    assert!(hits.mixed_workspace_switches > 0);
+    assert!(hits.mixed_focus_swaps > 0);
+    assert!(hits.mixed_hidden_events > 0);
+    assert!(hits.mixed_configure_invalid > 0);
+    assert!(hits.mixed_lock_cycles > 0);
+    assert!(hits.mixed_layer_transitions > 0);
+    assert!(hits.mixed_client_churn > 0);
+    assert!(hits.mixed_saturation_checks > 0);
+    assert!(hits.mixed_worker_kills > 0);
+    assert!(hits.mixed_boundary_kills > 0);
+    assert!(hits.mixed_output_faults > 0);
+    assert!(hits.mixed_input_events > 0);
+    assert!(hits.mixed_frame_checks > 0);
+    sess.quit();
+}
+
+fn wait_layer_mapped(sess: &SessionProc, key: &str, mapped: bool, what: &str) {
+    let deadline = Instant::now() + T;
+    loop {
+        let st = sess.status();
+        let layers = parse_layer_layout(&st).expect("layer layout");
+        if layers.len() == 1 && layers[0].key() == key && layers[0].mapped == mapped {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("{what}: layer mapped state timeout; status={st:?}");
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
 
 fn percentile(sorted: &[u64], p: u64) -> u64 {
     if sorted.is_empty() {
@@ -6953,6 +12081,79 @@ fn print_court(c: &CourtStats) {
         c.wm.wm_commands_observed,
         c.wm.coalesced_scene_observed
     );
+    let i = &c.integrated;
+    println!(
+        "faults-extended: court={} integrated lock_cycles={} lock_loss_cycles={} lock_worker_kills_idle={} lock_worker_kills_active={} lock_forbidden_frames={} lock_stale_dup_injections={} lock_loss_events={} lock_takeover_attempts={} lock_takeover_rejections={} lock_takeover_successes={} lock_unauthorized_rejections={} lock_auth_rejections={} lock_second_lock_rejections={} lock_input_isolated={} fallback_policy_cases={} fallback_policy_triggers={} fallback_policy_rate={} fallback_policy_consecutive={} fallback_policy_startup={} fallback_policy_slow={} fallback_policy_no_flap={} fallback_authority={} fallback_authority_locked={} fallback_real_accelerated={} layer_maps={} layer_zone_changes={} layer_theme_checks={} layer_hidden_checks={} layer_unmap_remaps={} layer_stacking_checks={} layer_recovery_checks={} layer_forbidden_frames={} input_source_attaches={} input_source_replacements={} input_source_pending={} input_source_handshake={} input_source_worker_kills={} input_source_locked={} input_source_held_releases={} input_source_policy={} omarchy_observations={} omarchy_commands={} omarchy_commands_locked_rejected={} omarchy_workspace_updates={} omarchy_focus_updates={} omarchy_window_updates={} omarchy_theme_checks={} omarchy_locked_checks={} omarchy_recovery_checks={} mixed_workspace_switches={} mixed_focus_swaps={} mixed_hidden_events={} mixed_configure_invalid={} mixed_lock_cycles={} mixed_layer_transitions={} mixed_client_churn={} mixed_saturation_checks={} mixed_saturation_deferrals={} mixed_saturation_coalesced={} mixed_worker_kills={} mixed_boundary_kills={} mixed_output_faults={} mixed_input_events={} mixed_frame_checks={} mixed_forbidden_frames={} mixed_configure_valid={} mixed_remaps={} forbidden_frames_total={}",
+        c.name,
+        i.lock_cycles,
+        i.lock_loss_cycles,
+        i.lock_worker_kills_idle,
+        i.lock_worker_kills_active,
+        i.lock_forbidden_frames,
+        i.lock_stale_duplicate_injections,
+        i.lock_loss_events,
+        i.lock_takeover_attempts,
+        i.lock_takeover_rejections,
+        i.lock_takeover_successes,
+        i.lock_unauthorized_rejections,
+        i.lock_auth_rejections,
+        i.lock_second_lock_rejections,
+        i.lock_input_isolated_checks,
+        i.fallback_policy_cases,
+        i.fallback_policy_triggers,
+        i.fallback_policy_rate_triggers,
+        i.fallback_policy_consecutive_triggers,
+        i.fallback_policy_startup_triggers,
+        i.fallback_policy_slow_checks,
+        i.fallback_policy_no_flap_checks,
+        i.fallback_authority_recoveries,
+        i.fallback_authority_locked_recoveries,
+        i.fallback_real_accelerated_scenarios,
+        i.layer_maps,
+        i.layer_zone_changes,
+        i.layer_theme_checks,
+        i.layer_hidden_checks,
+        i.layer_unmap_remaps,
+        i.layer_stacking_checks,
+        i.layer_recovery_checks,
+        i.layer_forbidden_frames,
+        i.input_source_attaches,
+        i.input_source_replacements,
+        i.input_source_pending_checks,
+        i.input_source_handshake_checks,
+        i.input_source_worker_kills,
+        i.input_source_locked_checks,
+        i.input_source_held_releases,
+        i.input_source_policy_checks,
+        i.omarchy_observations,
+        i.omarchy_commands,
+        i.omarchy_commands_locked_rejected,
+        i.omarchy_workspace_updates,
+        i.omarchy_focus_updates,
+        i.omarchy_window_updates,
+        i.omarchy_theme_checks,
+        i.omarchy_locked_checks,
+        i.omarchy_recovery_checks,
+        i.mixed_workspace_switches,
+        i.mixed_focus_swaps,
+        i.mixed_hidden_events,
+        i.mixed_configure_invalid,
+        i.mixed_lock_cycles,
+        i.mixed_layer_transitions,
+        i.mixed_client_churn,
+        i.mixed_saturation_checks,
+        i.mixed_saturation_deferrals,
+        i.mixed_saturation_coalesced,
+        i.mixed_worker_kills,
+        i.mixed_boundary_kills,
+        i.mixed_output_faults,
+        i.mixed_input_events,
+        i.mixed_frame_checks,
+        i.mixed_forbidden_frames,
+        i.mixed_configure_valid,
+        i.mixed_remaps,
+        i.forbidden_frames()
+    );
 }
 
 fn write_receipt(
@@ -6968,6 +12169,7 @@ fn write_receipt(
     let prefix = match cfg.suite {
         Suite::Headless => "faults-extended".to_string(),
         Suite::Wm => "faults-extended-wm".to_string(),
+        Suite::Integrated => "faults-extended-integrated".to_string(),
         Suite::All => "faults-extended-all".to_string(),
     };
     let path = cfg.receipt_dir.join(format!(
@@ -6988,7 +12190,7 @@ fn write_receipt(
     out.push_str(&format!("  \"completed_recoveries\": {completed_total},\n"));
     out.push_str(&format!("  \"remaining_recoveries\": {remaining_total},\n"));
     out.push_str("  \"courts\": [\n");
-    for (i, c) in courts.iter().enumerate() {
+    for (idx, c) in courts.iter().enumerate() {
         let (d50, d95, d99, dmax) = latency_stats(&c.latencies.detect_us);
         let (r50, r95, r99, rmax) = latency_stats(&c.latencies.recover_us);
         let (k50, k95, k99, kmax) = latency_stats(&c.latencies.kill_ms);
@@ -7118,7 +12320,7 @@ fn write_receipt(
             c.arena_allocations
         ));
         out.push_str(&format!(
-            "      \"wm\": {{\"workspace_switches\": {}, \"focus_commands\": {}, \"swap_commands\": {}, \"pending_window_kills\": {}, \"hidden_commits\": {}, \"hidden_isolated_checks\": {}, \"configure_cases\": {}, \"configure_invalid_cases\": {}, \"mixed_frame_checks\": {}, \"layout_checks\": {}, \"tx_accepted_observed\": {}, \"tx_deferred_observed\": {}, \"tx_coalesced_observed\": {}, \"hidden_commits_observed\": {}, \"wm_commands_observed\": {}, \"coalesced_scene_observed\": {}}}\n",
+            "      \"wm\": {{\"workspace_switches\": {}, \"focus_commands\": {}, \"swap_commands\": {}, \"pending_window_kills\": {}, \"hidden_commits\": {}, \"hidden_isolated_checks\": {}, \"configure_cases\": {}, \"configure_invalid_cases\": {}, \"mixed_frame_checks\": {}, \"layout_checks\": {}, \"tx_accepted_observed\": {}, \"tx_deferred_observed\": {}, \"tx_coalesced_observed\": {}, \"hidden_commits_observed\": {}, \"wm_commands_observed\": {}, \"coalesced_scene_observed\": {}}},\n",
             c.wm.workspace_switches,
             c.wm.focus_commands,
             c.wm.swap_commands,
@@ -7136,8 +12338,98 @@ fn write_receipt(
             c.wm.wm_commands_observed,
             c.wm.coalesced_scene_observed
         ));
+        let i = &c.integrated;
+        out.push_str(&format!(
+            "      \"integrated\": {{\"lock_cycles\": {}, \"lock_loss_cycles\": {}, \"lock_worker_kills_idle\": {}, \"lock_worker_kills_active\": {}, \"lock_forbidden_frames\": {}, \"lock_stale_duplicate_injections\": {}, \"lock_loss_events\": {}, \"lock_takeover_attempts\": {}, \"lock_takeover_rejections\": {}, \"lock_takeover_successes\": {}, \"lock_unauthorized_rejections\": {}, \"lock_auth_rejections\": {}, \"lock_second_lock_rejections\": {}, \"lock_input_isolated_checks\": {}, \"lock_unlocks\": {}, \"lock_takeovers\": {}, \"lock_takeover_authorized\": {}, \"lock_takeover_rejected_auth\": {}, \"lock_takeover_challenges\": {}, \"lock_rejected_requests\": {}, \"lock_rejected_unauthorized\": {}, \"lock_surface_commits\": {}, \"fallback_policy_cases\": {}, \"fallback_policy_triggers\": {}, \"fallback_policy_rate_triggers\": {}, \"fallback_policy_consecutive_triggers\": {}, \"fallback_policy_startup_triggers\": {}, \"fallback_policy_slow_checks\": {}, \"fallback_policy_no_flap_checks\": {}, \"fallback_authority_recoveries\": {}, \"fallback_authority_locked_recoveries\": {}, \"fallback_real_accelerated_scenarios\": {}, \"fallback_real_accelerated_fallbacks\": {}, \"fallback_real_accelerated_no_flap\": {}, \"layer_maps\": {}, \"layer_zone_changes\": {}, \"layer_theme_checks\": {}, \"layer_hidden_checks\": {}, \"layer_unmap_remaps\": {}, \"layer_stacking_checks\": {}, \"layer_recovery_checks\": {}, \"layer_saturation_checks\": {}, \"layer_forbidden_frames\": {}, \"input_source_attaches\": {}, \"input_source_replacements\": {}, \"input_source_rejections\": {}, \"input_source_detaches\": {}, \"input_source_pending_checks\": {}, \"input_source_handshake_checks\": {}, \"input_source_worker_kills\": {}, \"input_source_locked_checks\": {}, \"input_source_held_releases\": {}, \"input_source_policy_checks\": {}, \"input_source_accepted\": {}, \"input_source_events\": {}, \"input_source_disconnects\": {}, \"omarchy_observations\": {}, \"omarchy_commands\": {}, \"omarchy_commands_locked_rejected\": {}, \"omarchy_workspace_updates\": {}, \"omarchy_focus_updates\": {}, \"omarchy_window_updates\": {}, \"omarchy_theme_checks\": {}, \"omarchy_locked_checks\": {}, \"omarchy_recovery_checks\": {}, \"mixed_workspace_switches\": {}, \"mixed_focus_swaps\": {}, \"mixed_hidden_events\": {}, \"mixed_configure_invalid\": {}, \"mixed_lock_cycles\": {}, \"mixed_layer_transitions\": {}, \"mixed_client_churn\": {}, \"mixed_saturation_checks\": {}, \"mixed_saturation_deferrals\": {}, \"mixed_saturation_coalesced\": {}, \"mixed_worker_kills\": {}, \"mixed_boundary_kills\": {}, \"mixed_output_faults\": {}, \"mixed_input_events\": {}, \"mixed_frame_checks\": {}, \"mixed_forbidden_frames\": {}, \"mixed_stale_duplicate_rejections\": {}, \"mixed_configure_valid\": {}, \"mixed_remaps\": {}, \"forbidden_frames_total\": {}, \"presenter_failures\": {}}}\n",
+            i.lock_cycles,
+            i.lock_loss_cycles,
+            i.lock_worker_kills_idle,
+            i.lock_worker_kills_active,
+            i.lock_forbidden_frames,
+            i.lock_stale_duplicate_injections,
+            i.lock_loss_events,
+            i.lock_takeover_attempts,
+            i.lock_takeover_rejections,
+            i.lock_takeover_successes,
+            i.lock_unauthorized_rejections,
+            i.lock_auth_rejections,
+            i.lock_second_lock_rejections,
+            i.lock_input_isolated_checks,
+            i.lock_unlocks,
+            i.lock_takeovers,
+            i.lock_takeover_authorized,
+            i.lock_takeover_rejected_auth,
+            i.lock_takeover_challenges,
+            i.lock_rejected_requests,
+            i.lock_rejected_unauthorized,
+            i.lock_surface_commits,
+            i.fallback_policy_cases,
+            i.fallback_policy_triggers,
+            i.fallback_policy_rate_triggers,
+            i.fallback_policy_consecutive_triggers,
+            i.fallback_policy_startup_triggers,
+            i.fallback_policy_slow_checks,
+            i.fallback_policy_no_flap_checks,
+            i.fallback_authority_recoveries,
+            i.fallback_authority_locked_recoveries,
+            i.fallback_real_accelerated_scenarios,
+            i.fallback_real_accelerated_fallbacks,
+            i.fallback_real_accelerated_no_flap,
+            i.layer_maps,
+            i.layer_zone_changes,
+            i.layer_theme_checks,
+            i.layer_hidden_checks,
+            i.layer_unmap_remaps,
+            i.layer_stacking_checks,
+            i.layer_recovery_checks,
+            i.layer_saturation_checks,
+            i.layer_forbidden_frames,
+            i.input_source_attaches,
+            i.input_source_replacements,
+            i.input_source_rejections_hit,
+            i.input_source_detaches_hit,
+            i.input_source_pending_checks,
+            i.input_source_handshake_checks,
+            i.input_source_worker_kills,
+            i.input_source_locked_checks,
+            i.input_source_held_releases,
+            i.input_source_policy_checks,
+            i.input_source_accepted,
+            i.input_source_events,
+            i.input_source_disconnects,
+            i.omarchy_observations,
+            i.omarchy_commands,
+            i.omarchy_commands_locked_rejected,
+            i.omarchy_workspace_updates,
+            i.omarchy_focus_updates,
+            i.omarchy_window_updates,
+            i.omarchy_theme_checks,
+            i.omarchy_locked_checks,
+            i.omarchy_recovery_checks,
+            i.mixed_workspace_switches,
+            i.mixed_focus_swaps,
+            i.mixed_hidden_events,
+            i.mixed_configure_invalid,
+            i.mixed_lock_cycles,
+            i.mixed_layer_transitions,
+            i.mixed_client_churn,
+            i.mixed_saturation_checks,
+            i.mixed_saturation_deferrals,
+            i.mixed_saturation_coalesced,
+            i.mixed_worker_kills,
+            i.mixed_boundary_kills,
+            i.mixed_output_faults,
+            i.mixed_input_events,
+            i.mixed_frame_checks,
+            i.mixed_forbidden_frames,
+            i.mixed_stale_duplicate_rejections,
+            i.mixed_configure_valid,
+            i.mixed_remaps,
+            i.forbidden_frames(),
+            i.presenter_failures
+        ));
         out.push_str("    }");
-        if i + 1 == courts.len() {
+        if idx + 1 == courts.len() {
             out.push('\n');
         } else {
             out.push_str(",\n");
@@ -7160,6 +12452,11 @@ fn extended_court_shards() {
         WmCourt::ALL.iter().map(|c| c.total()).sum::<u64>(),
         100_000,
         "WM extended court totals must sum to 100,000"
+    );
+    assert_eq!(
+        IntegratedCourt::ALL.iter().map(|c| c.total()).sum::<u64>(),
+        100_000,
+        "integrated extended court totals must sum to 100,000"
     );
     let cfg = ShardConfig::from_env();
     let deadline = Deadline::new(cfg.max_seconds);
@@ -7187,6 +12484,16 @@ fn extended_court_shards() {
     } else {
         None
     };
+    let integrated_offset =
+        if cfg.suite.runs_integrated() {
+            let off = courts.len();
+            courts.extend(IntegratedCourt::ALL.iter().map(|court| {
+                CourtStats::new_integrated(*court, range_len(&cfg.slice(court.total())))
+            }));
+            Some(off)
+        } else {
+            None
+        };
     if let Some(off) = headless_offset {
         for (i, court) in Court::ALL.iter().enumerate() {
             let idx = off + i;
@@ -7235,6 +12542,39 @@ fn extended_court_shards() {
                     }
                     WmCourt::MixedAdversarial => {
                         run_wm_mixed_court(range, &deadline, &mut courts[idx])
+                    }
+                }
+            }
+            courts[idx].wall_ms = t.elapsed().as_millis();
+        }
+    }
+    if let Some(off) = integrated_offset {
+        for (i, court) in IntegratedCourt::ALL.iter().enumerate() {
+            let idx = off + i;
+            let range = cfg.slice(court.total());
+            let t = Instant::now();
+            if !deadline.expired() {
+                match court {
+                    IntegratedCourt::LockCycles => {
+                        run_integrated_lock_cycles(range, &deadline, &mut courts[idx])
+                    }
+                    IntegratedCourt::LockLossTakeover => {
+                        run_integrated_lock_loss_takeover(range, &deadline, &mut courts[idx])
+                    }
+                    IntegratedCourt::FallbackPolicy => {
+                        run_integrated_fallback_policy(range, &deadline, &mut courts[idx])
+                    }
+                    IntegratedCourt::LayerPanel => {
+                        run_integrated_layer_panel(range, &deadline, &mut courts[idx])
+                    }
+                    IntegratedCourt::InputSource => {
+                        run_integrated_input_source(range, &deadline, &mut courts[idx])
+                    }
+                    IntegratedCourt::OmarchyAdapter => {
+                        run_integrated_omarchy_adapter(range, &deadline, &mut courts[idx])
+                    }
+                    IntegratedCourt::MixedAdversarial => {
+                        run_integrated_mixed_adversarial(range, &deadline, &mut courts[idx])
                     }
                 }
             }
