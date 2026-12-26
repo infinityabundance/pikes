@@ -486,7 +486,7 @@ pub fn compose_views_into(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
@@ -499,6 +499,7 @@ mod tests {
                 connection: ConnectionId(1),
                 surface: 1,
             },
+            snapshot: crate::core::SnapshotId(1),
             generation: 1,
             width: w,
             height: h,
@@ -507,6 +508,7 @@ mod tests {
             tile_width: w,
             tile_height: h,
             format,
+            stack: 0,
         }
     }
 
@@ -627,6 +629,7 @@ mod tests {
                 connection: ConnectionId(1),
                 surface: id,
             },
+            snapshot: crate::core::SnapshotId(id),
             generation: 1,
             width: w,
             height: h,
@@ -635,6 +638,7 @@ mod tests {
             tile_width: w,
             tile_height: h,
             format,
+            stack: 0,
         }
     }
 
@@ -941,7 +945,7 @@ mod tests {
 
     const SCALAR_BG: [u8; 4] = [0x20, 0x18, 0x10, 0xFF];
 
-    fn scalar_pixel(layers: &[LayerPixels], x: i64, y: i64) -> [u8; 4] {
+    pub(crate) fn scalar_pixel(layers: &[LayerPixels], x: i64, y: i64) -> [u8; 4] {
         let mut dst = SCALAR_BG;
         for layer in layers {
             let lw = layer.meta.width as usize;
@@ -993,7 +997,7 @@ mod tests {
         dst
     }
 
-    fn scalar_render(width: u32, height: u32, layers: &[LayerPixels]) -> Vec<u8> {
+    pub(crate) fn scalar_render(width: u32, height: u32, layers: &[LayerPixels]) -> Vec<u8> {
         let mut out = vec![0u8; width as usize * height as usize * 4];
         for y in 0..height {
             for x in 0..width {
@@ -1005,7 +1009,7 @@ mod tests {
         out
     }
 
-    fn scalar_damage(
+    pub(crate) fn scalar_damage(
         prev: &mut [u8],
         width: u32,
         height: u32,
@@ -1341,6 +1345,61 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn explicit_layer_order_overrides_surface_identifier_order() {
+        // Two overlapping semi-transparent/opaque layers whose surface ids are
+        // deliberately opposite to the desired bottom-to-top order. The
+        // independent scalar oracle iterates the slice order, not ids.
+        let bottom_high_id = LayerPixels {
+            meta: meta_id(9, 4, 4, 12, 10, PixelFormat::Argb8888),
+            pixels: solid_pixels(&meta_id(9, 4, 4, 12, 10, PixelFormat::Argb8888), 0x40),
+        };
+        let top_low_id = LayerPixels {
+            meta: meta_id(2, 8, 6, 10, 8, PixelFormat::Argb8888),
+            pixels: solid_pixels(&meta_id(2, 8, 6, 10, 8, PixelFormat::Argb8888), 0xC0),
+        };
+        for (w, h) in [(32u32, 24u32), (24, 32)] {
+            let ordered = vec![bottom_high_id.clone(), top_low_id.clone()];
+            let expected = scalar_render(w, h, &ordered);
+            let mut full = Vec::new();
+            let mut composer = FrameComposer::new();
+            let views: Vec<LayerView<'_>> = ordered
+                .iter()
+                .map(|layer| LayerView {
+                    meta: layer.meta,
+                    pixels: &layer.pixels,
+                })
+                .collect();
+            assert!(composer.full(w, h, &views));
+            full.extend_from_slice(&composer.buffer);
+            assert_eq!(full, expected, "full compose must follow explicit order");
+            let mut damage = Vec::new();
+            let mut composer = FrameComposer::new();
+            assert!(composer.full(w, h, &views));
+            let rect = Rect::from_xywh(0, 0, w as i64, h as i64);
+            assert!(composer.damage(w, h, &views, rect));
+            damage.extend_from_slice(&composer.buffer);
+            assert_eq!(
+                damage, expected,
+                "damage compose must follow explicit order"
+            );
+            let reversed = vec![top_low_id.clone(), bottom_high_id.clone()];
+            let reversed_expected = scalar_render(w, h, &reversed);
+            let reversed_views: Vec<LayerView<'_>> = reversed
+                .iter()
+                .map(|layer| LayerView {
+                    meta: layer.meta,
+                    pixels: &layer.pixels,
+                })
+                .collect();
+            assert_eq!(compose_views(w, h, &reversed_views), reversed_expected);
+            assert_ne!(
+                expected, reversed_expected,
+                "overlap order must be observable"
+            );
         }
     }
 

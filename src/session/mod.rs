@@ -53,7 +53,9 @@ use crate::core::{
     StateError, SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_LAYERS,
     MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
-use crate::ipc::{recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message};
+use crate::ipc::{
+    recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
+};
 use crate::output::{
     create_output_file, invalidate_output, FrameWriterState, OutputHeader, OUTPUT_FORMAT_XRGB8888,
     OUTPUT_VERSION,
@@ -284,9 +286,10 @@ enum InProcessRenderOp {
     Remove(SurfaceKey),
 }
 
-fn layer_meta_of(layer: &Layer) -> LayerMeta {
+fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
     LayerMeta {
         surface: layer.surface,
+        snapshot: layer.snapshot,
         generation: layer.generation,
         width: layer.width,
         height: layer.height,
@@ -295,6 +298,7 @@ fn layer_meta_of(layer: &Layer) -> LayerMeta {
         tile_width: layer.tile_width,
         tile_height: layer.tile_height,
         format: layer.format,
+        stack,
     }
 }
 
@@ -709,6 +713,14 @@ pub struct SessionState {
     output_failures: u64,
     workers_spawned: u64,
     spawn_refusals: u64,
+    /// Worker-reported composition-path counters (from `Presented`).
+    worker_full_recomposes: u64,
+    worker_damage_recomposes: u64,
+    worker_skipped_composes: u64,
+    worker_reused_layers: u64,
+    worker_composed_pixels: u64,
+    worker_last_reused_layers: u32,
+    worker_last_composed_pixels: u32,
 }
 
 impl SessionState {
@@ -742,6 +754,26 @@ impl SessionState {
     fn note_input_rejected(&mut self, kind: InputCommandKind) {
         self.synthetic_input_rejected = self.synthetic_input_rejected.saturating_add(1);
         self.record_journal(JournalEvent::InputRejected { kind });
+    }
+
+    fn record_worker_stats(&mut self, stats: PresentedStats) {
+        self.worker_last_reused_layers = stats.reused_layers;
+        self.worker_last_composed_pixels = stats.composed_pixels;
+        self.worker_reused_layers = self
+            .worker_reused_layers
+            .saturating_add(u64::from(stats.reused_layers));
+        self.worker_composed_pixels = self
+            .worker_composed_pixels
+            .saturating_add(u64::from(stats.composed_pixels));
+        if stats.full_recompose {
+            self.worker_full_recomposes = self.worker_full_recomposes.saturating_add(1);
+        }
+        if stats.damage_recompose {
+            self.worker_damage_recomposes = self.worker_damage_recomposes.saturating_add(1);
+        }
+        if stats.skipped_compose {
+            self.worker_skipped_composes = self.worker_skipped_composes.saturating_add(1);
+        }
     }
 
     fn wm_tile(&self, key: SurfaceKey) -> Option<TileRect> {
@@ -1632,7 +1664,8 @@ impl SessionState {
             self.set_last_error("present references missing snapshot");
             return false;
         }
-        let meta = layer_meta_of(&layer);
+        let stack = self.core.visible_stack_index(layer.surface).unwrap_or(0);
+        let meta = layer_meta_of(&layer, stack);
         let arena_slice = self.snapshots.get(&layer.snapshot).and_then(|e| e.arena());
         if self.worker.ipc.is_none() {
             self.set_last_error("present without worker ipc");
@@ -1769,12 +1802,12 @@ impl SessionState {
             return self.send_hello_arena(epoch, seq, &layers);
         }
         let mut metas = Vec::with_capacity(layers.len());
-        for layer in &layers {
+        for (index, layer) in layers.iter().enumerate() {
             if !self.snapshots.contains_key(&layer.snapshot) {
                 self.set_last_error("hello references missing snapshot");
                 return false;
             }
-            metas.push(layer_meta_of(layer));
+            metas.push(layer_meta_of(layer, index as u32));
         }
         if self.worker.ipc.is_none() {
             self.set_last_error("hello without worker ipc");
@@ -1860,7 +1893,11 @@ impl SessionState {
         if self.config.snapshot_transport == SnapshotTransport::Arena {
             return self.send_scene_arena(seq, layers);
         }
-        let metas: Vec<LayerMeta> = layers.iter().map(layer_meta_of).collect();
+        let metas: Vec<LayerMeta> = layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| layer_meta_of(layer, index as u32))
+            .collect();
         let files: Vec<&File> = layers
             .iter()
             .filter_map(|l| self.snapshots.get(&l.snapshot).and_then(|e| e.file()))
@@ -1922,7 +1959,7 @@ impl SessionState {
         let epoch = self.core.epoch.0;
         let mut metas = Vec::with_capacity(layers.len());
         let mut bookkeeping = Vec::with_capacity(layers.len());
-        for layer in layers {
+        for (index, layer) in layers.iter().enumerate() {
             let Some((offset, _alloc_len, len)) =
                 self.snapshots.get(&layer.snapshot).and_then(|e| e.arena())
             else {
@@ -1930,7 +1967,7 @@ impl SessionState {
                 return false;
             };
             metas.push(ArenaLayer {
-                meta: layer_meta_of(layer),
+                meta: layer_meta_of(layer, index as u32),
                 offset: offset as u64,
                 len: len as u64,
             });
@@ -1969,7 +2006,7 @@ impl SessionState {
     fn send_hello_arena(&mut self, epoch: WorkerEpoch, seq: u64, layers: &[Layer]) -> bool {
         let mut metas = Vec::with_capacity(layers.len());
         let mut arena_bookkeeping = Vec::with_capacity(layers.len());
-        for layer in layers {
+        for (index, layer) in layers.iter().enumerate() {
             if !self.snapshots.contains_key(&layer.snapshot) {
                 self.set_last_error("hello references missing snapshot");
                 return false;
@@ -1981,7 +2018,7 @@ impl SessionState {
                 return false;
             };
             metas.push(ArenaLayer {
-                meta: layer_meta_of(layer),
+                meta: layer_meta_of(layer, index as u32),
                 offset: offset as u64,
                 len: len as u64,
             });
@@ -2393,16 +2430,18 @@ impl SessionState {
                 seq,
                 frame_seq: _,
                 timestamp_ns: _,
+                stats,
             } => {
                 if e == epoch.0 {
                     self.worker.last_progress = now;
                     // Apply the acknowledged layer operations BEFORE the core
                     // dispatches so ReleaseSnapshot effects observe the new
                     // worker state. Unknown/duplicate/stale acks have no
-                    // shadow effect.
+                    // shadow or counters effect.
                     if self.core.awaits_completion(seq) {
                         self.worker.shadow.apply_ack(seq);
                         self.flush_arena_retire();
+                        self.record_worker_stats(stats);
                     }
                 }
                 self.dispatch_event(
@@ -2591,8 +2630,11 @@ impl SessionState {
         if self.config.wm_enabled {
             // WM removal emits input leave/enter while the surface proxy is
             // still live, retires the retained scene entry and re-tiles the
-            // remaining visible workspace windows.
-            self.wm_drop_window(key);
+            // remaining visible workspace windows. A surface that was already
+            // unmapped is no longer tracked; only retire its identity here.
+            if self.wm.contains(key) || self.core.scene.contains_key(&key) {
+                self.wm_drop_window(key);
+            }
             if let Some(surface) = self.surfaces.remove(&key) {
                 let id = surface.id();
                 self.surface_keys.remove(&id);
@@ -2614,14 +2656,50 @@ impl SessionState {
         self.dispatch_event(Event::RemoveSurface { surface: key }, 0);
     }
 
-    /// Handle explicit xdg_toplevel destruction. In WM mode the window is
-    /// removed from its workspace immediately (re-tile/focus fallback); in the
-    /// unmanaged mode only input focus/geometry is retired as before.
-    pub(super) fn on_xdg_toplevel_destroy(&mut self, key: SurfaceKey) {
+    /// Unmap a mapped xdg_toplevel: remove it from the presented scene/WM
+    /// layout, re-tile/focus-fallback, release presentation resources and reset
+    /// per-mapping configure state, while preserving the wl_surface,
+    /// xdg_surface and xdg_toplevel protocol identity so the client can remap
+    /// with the same objects. Normative xdg-shell remap semantics: after an
+    /// unmap the toplevel returns to its post-get_toplevel state, so the client
+    /// must commit without a buffer and configure/ack again before attaching a
+    /// buffer. Configure serial monotonicity and the consumed-ack watermark are
+    /// preserved across the unmap so old serials remain invalid.
+    pub(crate) fn unmap_surface_key(&mut self, key: SurfaceKey) {
+        let mapped =
+            self.core.scene.contains_key(&key) || (self.config.wm_enabled && self.wm.contains(key));
+        if !mapped {
+            return;
+        }
+        let surface_id = self.surfaces.get(&key).map(|surface| surface.id());
+        if let Some(id) = surface_id {
+            if let Some(record) = self.xdg_records.get_mut(&id) {
+                record.initial_configure_sent = false;
+                record.configured = false;
+                record.configured_size = None;
+                record.configured_active = false;
+            }
+        }
         if self.config.wm_enabled {
             self.wm_drop_window(key);
+            return;
+        }
+        self.input_remove_toplevel(key);
+        self.dispatch_event(Event::RemoveSurface { surface: key }, 0);
+    }
+
+    /// Handle explicit xdg_toplevel destruction. The role object is gone, so
+    /// the surface is unmapped and its presentation/WM membership retired; the
+    /// wl_surface/xdg_surface identities are retired by their own destroy
+    /// requests or client disconnect (`remove_surface_key`).
+    pub(super) fn on_xdg_toplevel_destroy(&mut self, key: SurfaceKey) {
+        if self.config.wm_enabled {
+            if self.wm.contains(key) || self.core.scene.contains_key(&key) {
+                self.wm_drop_window(key);
+            }
         } else {
             self.input_remove_toplevel(key);
+            self.dispatch_event(Event::RemoveSurface { surface: key }, 0);
         }
     }
 
@@ -2698,10 +2776,10 @@ impl SessionState {
                     self.complete_callbacks_now(callbacks);
                 }
                 Some(BufferAssignment::Removed) => {
+                    // Roleless/cursor surfaces never enter the scene; a null
+                    // buffer only completes callbacks and preserves the
+                    // wl_surface identity until the client destroys it.
                     self.complete_callbacks_now(callbacks);
-                    if self.generations.contains_key(&key) {
-                        self.remove_surface_key(key);
-                    }
                 }
                 None => self.complete_callbacks_now(callbacks),
             }
@@ -2714,7 +2792,7 @@ impl SessionState {
         match assignment {
             BufferAssignment::Removed => {
                 self.complete_callbacks_now(callbacks);
-                self.remove_surface_key(key);
+                self.unmap_surface_key(key);
             }
             BufferAssignment::NewBuffer(buffer) => {
                 let live_bytes = self.live_snapshot_bytes();
@@ -3139,7 +3217,7 @@ impl SessionState {
                     .map(layer_rect)
                     .unwrap_or(Rect::EMPTY);
                 old_rect
-                    .union(layer_rect(&layer_meta_of(&layer)))
+                    .union(layer_rect(&layer_meta_of(&layer, 0)))
                     .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT)
             }
             InProcessRenderOp::Remove(surface) => self
@@ -3149,15 +3227,13 @@ impl SessionState {
                 .unwrap_or(Rect::EMPTY)
                 .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT),
         };
+        let ordered = self.core.visible_layers_ordered();
         let mut missing: Option<SnapshotId> = None;
         let mut ok = false;
         let mut publish = true;
         {
-            let mut views: Vec<LayerView<'_>> = Vec::with_capacity(self.core.scene.len());
-            for layer in self.core.scene.values() {
-                if self.config.wm_enabled && !self.core.visible.contains(&layer.surface) {
-                    continue;
-                }
+            let mut views: Vec<LayerView<'_>> = Vec::with_capacity(ordered.len());
+            for (index, layer) in ordered.iter().enumerate() {
                 let Some(entry) = self.snapshots.get(&layer.snapshot) else {
                     missing = Some(layer.snapshot);
                     break;
@@ -3167,7 +3243,7 @@ impl SessionState {
                     break;
                 };
                 views.push(LayerView {
-                    meta: layer_meta_of(layer),
+                    meta: layer_meta_of(layer, index as u32),
                     pixels: px,
                 });
             }
@@ -3179,7 +3255,10 @@ impl SessionState {
                     InProcessRenderOp::Present(layer) => {
                         if composer.initialized {
                             let visible = !damage.is_empty() && {
-                                match self.core.scene.keys().position(|key| *key == layer.surface) {
+                                match views
+                                    .iter()
+                                    .position(|view| view.meta.surface == layer.surface)
+                                {
                                     Some(index) => {
                                         !covered_by_opaque_layer(&views[index + 1..], damage)
                                     }
@@ -3198,12 +3277,10 @@ impl SessionState {
                     }
                     InProcessRenderOp::Remove(surface) => {
                         if composer.initialized {
-                            let higher_start = self
-                                .core
-                                .scene
-                                .keys()
-                                .position(|key| *key > surface)
-                                .unwrap_or(self.core.scene.len());
+                            let higher_start = views
+                                .iter()
+                                .position(|view| view.meta.surface > surface)
+                                .unwrap_or(views.len());
                             let visible = !damage.is_empty()
                                 && !covered_by_opaque_layer(&views[higher_start..], damage);
                             if visible {
@@ -3255,17 +3332,18 @@ impl SessionState {
         match op {
             InProcessRenderOp::Hello | InProcessRenderOp::Scene => {
                 self.in_process_metas.clear();
-                for layer in self.core.scene.values() {
-                    if self.config.wm_enabled && !self.core.visible.contains(&layer.surface) {
-                        continue;
-                    }
+                for (index, layer) in ordered.iter().enumerate() {
                     self.in_process_metas
-                        .insert(layer.surface, layer_meta_of(layer));
+                        .insert(layer.surface, layer_meta_of(layer, index as u32));
                 }
             }
             InProcessRenderOp::Present(layer) => {
+                let stack = ordered
+                    .iter()
+                    .position(|item| item.surface == layer.surface)
+                    .unwrap_or(0) as u32;
                 self.in_process_metas
-                    .insert(layer.surface, layer_meta_of(&layer));
+                    .insert(layer.surface, layer_meta_of(&layer, stack));
             }
             InProcessRenderOp::Remove(surface) => {
                 self.in_process_metas.remove(&surface);
@@ -3661,6 +3739,34 @@ impl SessionState {
         out.push_str(&format!("output_failures={}\n", self.output_failures));
         out.push_str(&format!("workers_spawned={}\n", self.workers_spawned));
         out.push_str(&format!("spawn_refusals={}\n", self.spawn_refusals));
+        out.push_str(&format!(
+            "worker_full_recomposes={}\n",
+            self.worker_full_recomposes
+        ));
+        out.push_str(&format!(
+            "worker_damage_recomposes={}\n",
+            self.worker_damage_recomposes
+        ));
+        out.push_str(&format!(
+            "worker_skipped_composes={}\n",
+            self.worker_skipped_composes
+        ));
+        out.push_str(&format!(
+            "worker_reused_layers={}\n",
+            self.worker_reused_layers
+        ));
+        out.push_str(&format!(
+            "worker_composed_pixels={}\n",
+            self.worker_composed_pixels
+        ));
+        out.push_str(&format!(
+            "worker_last_reused_layers={}\n",
+            self.worker_last_reused_layers
+        ));
+        out.push_str(&format!(
+            "worker_last_composed_pixels={}\n",
+            self.worker_last_composed_pixels
+        ));
         out.push_str(&format!(
             "restoring={}\n",
             u8::from(self.core.restore_in_progress())
@@ -4387,6 +4493,13 @@ pub fn run_session(config: SessionConfig) -> Result<(), String> {
         output_failures: 0,
         workers_spawned: 0,
         spawn_refusals: 0,
+        worker_full_recomposes: 0,
+        worker_damage_recomposes: 0,
+        worker_skipped_composes: 0,
+        worker_reused_layers: 0,
+        worker_composed_pixels: 0,
+        worker_last_reused_layers: 0,
+        worker_last_composed_pixels: 0,
     };
 
     // Initial worker attempt or benchmark-only in-process presenter.
@@ -4766,6 +4879,13 @@ mod tests {
             output_failures: 0,
             workers_spawned: 0,
             spawn_refusals: 0,
+            worker_full_recomposes: 0,
+            worker_damage_recomposes: 0,
+            worker_skipped_composes: 0,
+            worker_reused_layers: 0,
+            worker_composed_pixels: 0,
+            worker_last_reused_layers: 0,
+            worker_last_composed_pixels: 0,
         };
         (state, display, runtime_dir)
     }
@@ -4785,6 +4905,7 @@ mod tests {
     fn unit_layer_meta(surface: SurfaceKey) -> LayerMeta {
         LayerMeta {
             surface,
+            snapshot: SnapshotId(1),
             generation: 1,
             width: 4,
             height: 4,
@@ -4793,6 +4914,7 @@ mod tests {
             tile_width: 4,
             tile_height: 4,
             format: PixelFormat::Xrgb8888,
+            stack: 0,
         }
     }
 

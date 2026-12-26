@@ -2097,6 +2097,37 @@ impl WmFixtureClient {
         self.surface.destroy();
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
     }
+
+    /// Unmap the toplevel by attaching a null buffer and committing, keeping
+    /// all protocol objects alive for a later remap on the same connection.
+    /// Returns the frame-callback sequence requested on the unmap commit.
+    pub fn unmap(&mut self) -> Result<u64, String> {
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        self.surface.attach(None, 0, 0);
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(seq)
+    }
+
+    /// Per normative xdg-shell remap semantics, perform the bufferless initial
+    /// commit again and wait for the authority's new configure (auto-acked by
+    /// this fixture). Returns the configure count delta observed.
+    pub fn remap_initial(&mut self, timeout: Duration) -> Result<(), String> {
+        let before = self.state.configure_count;
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.configure_count > before,
+            timeout,
+            "remap initial configure",
+        )?;
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
 }
 
 /// Multi-buffer solid-color real Wayland SHM client used by WM saturation and

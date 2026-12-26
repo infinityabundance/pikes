@@ -2,7 +2,6 @@
 //! headless output. It owns no protocol objects and holds no client
 //! connections; it can be killed and replaced at any point.
 
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -18,7 +17,9 @@ use crate::backend::software::{
     covered_by_opaque_layer, layer_rect, FrameComposer, LayerView, Rect,
 };
 use crate::core::{SurfaceKey, MAX_LAYERS};
-use crate::ipc::{recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message};
+use crate::ipc::{
+    recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
+};
 use crate::output::{FrameWriterState, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
 
 pub const FAULT_EXIT_START: &str = "exit_start";
@@ -293,12 +294,14 @@ pub(crate) fn send_completion_message(
     seq: u64,
     frame_seq: u64,
     started: Instant,
+    stats: PresentedStats,
 ) -> WorkerResult<()> {
     let msg = Message::Presented {
         epoch,
         seq,
         frame_seq,
         timestamp_ns: started.elapsed().as_nanos() as u64,
+        stats,
     };
     worker_send(ipc, &msg, &[], send_buf)
 }
@@ -307,6 +310,7 @@ pub(crate) fn send_completion_message(
 /// Shared by the software and accelerated workers (both descriptor and arena
 /// transports) so fault injection semantics, including one-shot duplicate and
 /// stale-completion injection, stay identical.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn report_presentation_with_fault(
     ipc: BorrowedFd<'_>,
     send_buf: &mut Vec<u8>,
@@ -315,6 +319,7 @@ pub(crate) fn report_presentation_with_fault(
     seq: u64,
     frame_seq: u64,
     started: Instant,
+    stats: PresentedStats,
 ) -> WorkerResult<Option<String>> {
     fault.hit(FaultPoint::BeforeCompletion, epoch)?;
     let name = fault.take_triggered_name();
@@ -322,12 +327,12 @@ pub(crate) fn report_presentation_with_fault(
         Some(FAULT_STALE_EXIT) => {
             // Represents a superseded worker reporting completion after
             // the authority moved on to a newer epoch.
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
             return Ok(Some("stale_exit".to_string()));
         }
         Some(FAULT_DUPLICATE_COMPLETION) => {
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
         }
         Some(FAULT_STALE_EPOCH) => {
             let stale = Message::Presented {
@@ -335,9 +340,10 @@ pub(crate) fn report_presentation_with_fault(
                 seq,
                 frame_seq,
                 timestamp_ns: started.elapsed().as_nanos() as u64,
+                stats,
             };
             worker_send(ipc, &stale, &[], send_buf)?;
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
         }
         Some(FAULT_STALE_SEQ) => {
             let stale = Message::Presented {
@@ -345,12 +351,13 @@ pub(crate) fn report_presentation_with_fault(
                 seq: seq.wrapping_add(1000),
                 frame_seq,
                 timestamp_ns: started.elapsed().as_nanos() as u64,
+                stats,
             };
             worker_send(ipc, &stale, &[], send_buf)?;
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
         }
         _ => {
-            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started)?;
+            send_completion_message(ipc, send_buf, epoch, seq, frame_seq, started, stats)?;
         }
     }
     fault.hit(FaultPoint::AfterCompletion, epoch)?;
@@ -387,12 +394,39 @@ pub(crate) fn load_pixels(
     Ok(ImportedPixels::Owned(buf))
 }
 
+/// True when two layer metas describe identical content and placement.
+/// `stack` is authority ordering metadata, tracked by the ordered layer vector
+/// separately from content reuse.
+fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
+    a.surface == b.surface
+        && a.snapshot == b.snapshot
+        && a.generation == b.generation
+        && a.width == b.width
+        && a.height == b.height
+        && a.x == b.x
+        && a.y == b.y
+        && a.tile_width == b.tile_width
+        && a.tile_height == b.tile_height
+        && a.format == b.format
+}
+
+fn rect_area(rect: Rect, width: u32, height: u32) -> u32 {
+    let clipped = rect.clip_to(width, height);
+    if clipped.is_empty() {
+        return 0;
+    }
+    let area = clipped.width().saturating_mul(clipped.height());
+    u32::try_from(area).unwrap_or(u32::MAX)
+}
+
 struct Worker {
     epoch: u64,
     ipc: OwnedFd,
     output: File,
     output_state: FrameWriterState,
-    layers: BTreeMap<SurfaceKey, ImportedLayer>,
+    /// Layers in explicit authority stacking order (bottom to top). Never
+    /// reordered by surface identifier.
+    layers: Vec<ImportedLayer>,
     import_mapped: bool,
     arena: Option<WorkerArenaMap>,
     composer: FrameComposer,
@@ -408,7 +442,7 @@ impl Worker {
         worker_send(self.ipc.as_fd(), msg, fds, &mut self.send_buf)
     }
 
-    fn send_completion(&mut self, seq: u64) -> WorkerResult<()> {
+    fn send_completion(&mut self, seq: u64, stats: PresentedStats) -> WorkerResult<()> {
         send_completion_message(
             self.ipc.as_fd(),
             &mut self.send_buf,
@@ -416,15 +450,16 @@ impl Worker {
             seq,
             self.frame_seq,
             self.started,
+            stats,
         )
     }
 
     fn build_views<'a>(
-        layers: &'a BTreeMap<SurfaceKey, ImportedLayer>,
+        layers: &'a [ImportedLayer],
         arena: Option<&'a WorkerArenaMap>,
     ) -> WorkerResult<Vec<LayerView<'a>>> {
         let mut views = Vec::with_capacity(layers.len());
-        for layer in layers.values() {
+        for layer in layers {
             let pixels = layer
                 .pixels
                 .as_slice(arena)
@@ -458,7 +493,7 @@ impl Worker {
         Ok(())
     }
 
-    fn render_full(&mut self) -> WorkerResult<()> {
+    fn compose_full(&mut self) -> WorkerResult<()> {
         let ok = {
             let views = Self::build_views(&self.layers, self.arena.as_ref())?;
             self.composer.full(
@@ -473,49 +508,181 @@ impl Worker {
         self.write_output_frame()
     }
 
-    /// Compose and publish an incremental update for `surface` when it is
-    /// visible, skipping both composition and output write when the damage is
-    /// empty or fully covered by a higher valid opaque XRGB layer. Falls back
-    /// to a full recomposition if composition history was invalidated.
-    fn render_present(&mut self, surface: SurfaceKey, damage: Rect) -> WorkerResult<()> {
-        let initialized = self.composer.initialized;
-        let visible = if !initialized {
-            true
-        } else if damage.is_empty() {
-            false
-        } else {
-            let views = Self::build_views(&self.layers, self.arena.as_ref())?;
-            let occluded = self
-                .layers
-                .keys()
-                .position(|key| *key == surface)
-                .is_some_and(|index| covered_by_opaque_layer(&views[index + 1..], damage));
-            !occluded
+    fn finish_scene(
+        &mut self,
+        seq: u64,
+        next: Vec<ImportedLayer>,
+        old_metas: &[LayerMeta],
+        reused_layers: u32,
+    ) -> WorkerResult<Option<String>> {
+        let old_order: Vec<SurfaceKey> = old_metas.iter().map(|m| m.surface).collect();
+        let new_order: Vec<SurfaceKey> = next.iter().map(|l| l.meta.surface).collect();
+        let order_changed = old_order != new_order;
+        if !self.composer.initialized || order_changed {
+            self.layers = next;
+            self.compose_full()?;
+            let mut stats = PresentedStats::full();
+            stats.reused_layers = reused_layers;
+            return self.report_presentation(seq, stats);
+        }
+        let mut damage = Rect::EMPTY;
+        for old in old_metas {
+            let same = next
+                .iter()
+                .find(|layer| layer.meta.surface == old.surface)
+                .is_some_and(|layer| meta_content_eq(old, &layer.meta));
+            if !same {
+                damage = damage.union(layer_rect(old));
+            }
+        }
+        for layer in &next {
+            let same = old_metas
+                .iter()
+                .find(|old| old.surface == layer.meta.surface)
+                .is_some_and(|old| meta_content_eq(old, &layer.meta));
+            if !same {
+                damage = damage.union(layer_rect(&layer.meta));
+            }
+        }
+        let damage = damage.clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
+        if damage.is_empty() {
+            self.layers = next;
+            let stats = PresentedStats::skipped(reused_layers);
+            return self.report_presentation(seq, stats);
+        }
+        let visible = {
+            let views = Self::build_views(&next, self.arena.as_ref())?;
+            let mut max_changed_new: Option<usize> = None;
+            for (index, layer) in next.iter().enumerate() {
+                let same = old_metas
+                    .iter()
+                    .find(|old| old.surface == layer.meta.surface)
+                    .is_some_and(|old| meta_content_eq(old, &layer.meta));
+                if !same {
+                    max_changed_new = Some(max_changed_new.map_or(index, |m| m.max(index)));
+                }
+            }
+            let mut max_removed_old: Option<usize> = None;
+            for (index, old) in old_metas.iter().enumerate() {
+                if !next.iter().any(|layer| layer.meta.surface == old.surface) {
+                    max_removed_old = Some(max_removed_old.map_or(index, |m| m.max(index)));
+                }
+            }
+            let higher_start = match (max_changed_new, max_removed_old) {
+                (Some(changed), Some(removed)) => (changed + 1).max(removed),
+                (Some(changed), None) => changed + 1,
+                (None, Some(removed)) => removed,
+                (None, None) => views.len(),
+            }
+            .min(views.len());
+            !covered_by_opaque_layer(&views[higher_start..], damage)
         };
         if !visible {
-            return Ok(());
+            self.layers = next;
+            let stats = PresentedStats::skipped(reused_layers);
+            return self.report_presentation(seq, stats);
         }
         let ok = {
-            let views = Self::build_views(&self.layers, self.arena.as_ref())?;
-            if initialized {
-                self.composer.damage(
-                    crate::core::OUTPUT_WIDTH,
-                    crate::core::OUTPUT_HEIGHT,
-                    &views,
-                    damage,
-                )
-            } else {
-                self.composer.full(
-                    crate::core::OUTPUT_WIDTH,
-                    crate::core::OUTPUT_HEIGHT,
-                    &views,
-                )
-            }
+            let views = Self::build_views(&next, self.arena.as_ref())?;
+            self.composer.damage(
+                crate::core::OUTPUT_WIDTH,
+                crate::core::OUTPUT_HEIGHT,
+                &views,
+                damage,
+            )
         };
         if !ok {
             return Err("composition buffer size mismatch".to_string());
         }
-        self.write_output_frame()
+        self.layers = next;
+        self.write_output_frame()?;
+        let stats = PresentedStats::damage(
+            reused_layers,
+            rect_area(
+                damage,
+                crate::core::OUTPUT_WIDTH,
+                crate::core::OUTPUT_HEIGHT,
+            ),
+        );
+        self.report_presentation(seq, stats)
+    }
+
+    /// Finish a single-layer `Present`/`PresentArena` update after inserting the
+    /// new layer at its authority stack position. Reuses the previous pixel
+    /// import when the content identity/meta is unchanged, recomposes only the
+    /// old/new damage union when ordering is stable, falls back to a full
+    /// recomposition when ordering changed or history was invalid, and skips
+    /// composition/publication entirely for an identical or fully occluded
+    /// update.
+    fn finish_single_update(
+        &mut self,
+        seq: u64,
+        old_meta: Option<LayerMeta>,
+        new_meta: LayerMeta,
+        order_changed: bool,
+        reused: bool,
+    ) -> WorkerResult<Option<String>> {
+        let reused_layers = u32::from(reused);
+        if !self.composer.initialized || order_changed {
+            self.compose_full()?;
+            let mut stats = PresentedStats::full();
+            stats.reused_layers = reused_layers;
+            return self.report_presentation(seq, stats);
+        }
+        let identical =
+            old_meta.is_some_and(|old| meta_content_eq(&old, &new_meta)) && !order_changed;
+        if identical {
+            let stats = PresentedStats::skipped(reused_layers);
+            return self.report_presentation(seq, stats);
+        }
+        let old_rect = old_meta
+            .map(|meta| layer_rect(&meta))
+            .unwrap_or(Rect::EMPTY);
+        let new_rect = layer_rect(&new_meta);
+        let damage = old_rect
+            .union(new_rect)
+            .clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
+        if damage.is_empty() {
+            let stats = PresentedStats::skipped(reused_layers);
+            return self.report_presentation(seq, stats);
+        }
+        let visible = {
+            let views = Self::build_views(&self.layers, self.arena.as_ref())?;
+            match self
+                .layers
+                .iter()
+                .position(|layer| layer.meta.surface == new_meta.surface)
+            {
+                Some(index) => !covered_by_opaque_layer(&views[index + 1..], damage),
+                None => true,
+            }
+        };
+        if !visible {
+            let stats = PresentedStats::skipped(reused_layers);
+            return self.report_presentation(seq, stats);
+        }
+        let ok = {
+            let views = Self::build_views(&self.layers, self.arena.as_ref())?;
+            self.composer.damage(
+                crate::core::OUTPUT_WIDTH,
+                crate::core::OUTPUT_HEIGHT,
+                &views,
+                damage,
+            )
+        };
+        if !ok {
+            return Err("composition buffer size mismatch".to_string());
+        }
+        self.write_output_frame()?;
+        let stats = PresentedStats::damage(
+            reused_layers,
+            rect_area(
+                damage,
+                crate::core::OUTPUT_WIDTH,
+                crate::core::OUTPUT_HEIGHT,
+            ),
+        );
+        self.report_presentation(seq, stats)
     }
 
     fn handle_hello(
@@ -527,16 +694,35 @@ impl Worker {
         if fds.len() != metas.len() {
             return Err("hello fd count mismatch".to_string());
         }
-        let mut next = BTreeMap::new();
+        let mut old = std::mem::take(&mut self.layers);
+        let mut next = Vec::with_capacity(metas.len());
+        let mut seen: Vec<SurfaceKey> = Vec::with_capacity(metas.len());
+        let mut reused = 0u32;
         for (meta, fd) in metas.into_iter().zip(fds) {
-            let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
-            next.insert(meta.surface, ImportedLayer { meta, pixels });
+            if seen.contains(&meta.surface) {
+                return Err("duplicate hello surface".to_string());
+            }
+            seen.push(meta.surface);
+            if let Some(index) = old.iter().position(|l| meta_content_eq(&l.meta, &meta)) {
+                let layer = old.remove(index);
+                next.push(ImportedLayer {
+                    meta,
+                    pixels: layer.pixels,
+                });
+                reused = reused.saturating_add(1);
+                drop(fd);
+            } else {
+                let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
+                next.push(ImportedLayer { meta, pixels });
+            }
         }
         self.layers = next;
         self.composer.invalidate();
-        self.render_full()?;
+        self.compose_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
-        self.send_completion(seq)?;
+        let mut stats = PresentedStats::full();
+        stats.reused_layers = reused;
+        self.send_completion(seq, stats)?;
         Ok(())
     }
 
@@ -549,12 +735,19 @@ impl Worker {
         if !fds.is_empty() {
             return Err("hello arena fd count mismatch".to_string());
         }
-        let mut next = BTreeMap::new();
+        let mut old = std::mem::take(&mut self.layers);
+        let mut next = Vec::with_capacity(layers.len());
+        let mut seen: Vec<SurfaceKey> = Vec::with_capacity(layers.len());
+        let mut reused = 0u32;
         {
             let Some(arena) = self.arena.as_ref() else {
                 return Err("arena message without arena mapping".to_string());
             };
             for layer in layers {
+                if seen.contains(&layer.meta.surface) {
+                    return Err("duplicate hello surface".to_string());
+                }
+                seen.push(layer.meta.surface);
                 let need = layer
                     .meta
                     .pixel_len()
@@ -566,26 +759,46 @@ impl Worker {
                 if len != need || arena.slice(offset, len).is_none() {
                     return Err("arena slice out of bounds".to_string());
                 }
-                next.insert(
-                    layer.meta.surface,
-                    ImportedLayer {
+                let reusable = old.iter().position(|candidate| {
+                    meta_content_eq(&candidate.meta, &layer.meta)
+                        && matches!(
+                            &candidate.pixels,
+                            ImportedPixels::Arena { offset: o, len: l }
+                                if *o == offset && *l == len
+                        )
+                });
+                if let Some(index) = reusable {
+                    let prior = old.remove(index);
+                    next.push(ImportedLayer {
+                        meta: layer.meta,
+                        pixels: prior.pixels,
+                    });
+                    reused = reused.saturating_add(1);
+                } else {
+                    next.push(ImportedLayer {
                         meta: layer.meta,
                         pixels: ImportedPixels::Arena { offset, len },
-                    },
-                );
+                    });
+                }
             }
         }
         self.layers = next;
         self.composer.invalidate();
-        self.render_full()?;
+        self.compose_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
-        self.send_completion(seq)?;
+        let mut stats = PresentedStats::full();
+        stats.reused_layers = reused;
+        self.send_completion(seq, stats)?;
         Ok(())
     }
 
     /// Report completion of a presentation already rendered to the output.
     /// Shared by descriptor and arena transports so fault behaviour is equal.
-    fn report_presentation(&mut self, seq: u64) -> WorkerResult<Option<String>> {
+    fn report_presentation(
+        &mut self,
+        seq: u64,
+        stats: PresentedStats,
+    ) -> WorkerResult<Option<String>> {
         report_presentation_with_fault(
             self.ipc.as_fd(),
             &mut self.send_buf,
@@ -594,12 +807,13 @@ impl Worker {
             seq,
             self.frame_seq,
             self.started,
+            stats,
         )
     }
 
-    /// Replace the whole visible layer map atomically and compose/publish one
-    /// frame for the final scene. Any validation or import failure aborts the
-    /// epoch without publishing a partial or mixed scene.
+    /// Replace the whole visible layer map atomically with the authority's
+    /// explicit ordered vector, reusing unchanged snapshot imports and
+    /// recomposing only affected damage when ordering/visibility is safe.
     fn handle_scene(
         &mut self,
         seq: u64,
@@ -613,19 +827,31 @@ impl Worker {
         if metas.len() > MAX_LAYERS {
             return Err("scene layer limit exceeded".to_string());
         }
-        let mut next = BTreeMap::new();
+        let old_metas: Vec<LayerMeta> = self.layers.iter().map(|l| l.meta).collect();
+        let mut old = std::mem::take(&mut self.layers);
+        let mut next = Vec::with_capacity(metas.len());
+        let mut seen: Vec<SurfaceKey> = Vec::with_capacity(metas.len());
+        let mut reused = 0u32;
         for (meta, fd) in metas.into_iter().zip(fds) {
-            if next.contains_key(&meta.surface) {
+            if seen.contains(&meta.surface) {
                 return Err("duplicate scene surface".to_string());
             }
-            let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
-            next.insert(meta.surface, ImportedLayer { meta, pixels });
+            seen.push(meta.surface);
+            if let Some(index) = old.iter().position(|l| meta_content_eq(&l.meta, &meta)) {
+                let layer = old.remove(index);
+                next.push(ImportedLayer {
+                    meta,
+                    pixels: layer.pixels,
+                });
+                reused = reused.saturating_add(1);
+                drop(fd);
+            } else {
+                let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
+                next.push(ImportedLayer { meta, pixels });
+            }
         }
-        self.layers = next;
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        self.composer.invalidate();
-        self.render_full()?;
-        self.report_presentation(seq)
+        self.finish_scene(seq, next, &old_metas, reused)
     }
 
     fn handle_scene_arena(
@@ -641,15 +867,20 @@ impl Worker {
         if layers.len() > MAX_LAYERS {
             return Err("scene layer limit exceeded".to_string());
         }
-        let mut next = BTreeMap::new();
+        let old_metas: Vec<LayerMeta> = self.layers.iter().map(|l| l.meta).collect();
+        let mut old = std::mem::take(&mut self.layers);
+        let mut next = Vec::with_capacity(layers.len());
+        let mut seen: Vec<SurfaceKey> = Vec::with_capacity(layers.len());
+        let mut reused = 0u32;
         {
             let Some(arena) = self.arena.as_ref() else {
                 return Err("arena message without arena mapping".to_string());
             };
             for layer in layers {
-                if next.contains_key(&layer.meta.surface) {
+                if seen.contains(&layer.meta.surface) {
                     return Err("duplicate scene surface".to_string());
                 }
+                seen.push(layer.meta.surface);
                 let need = layer
                     .meta
                     .pixel_len()
@@ -661,20 +892,31 @@ impl Worker {
                 if len != need || arena.slice(offset, len).is_none() {
                     return Err("arena slice out of bounds".to_string());
                 }
-                next.insert(
-                    layer.meta.surface,
-                    ImportedLayer {
+                let reusable = old.iter().position(|candidate| {
+                    meta_content_eq(&candidate.meta, &layer.meta)
+                        && matches!(
+                            &candidate.pixels,
+                            ImportedPixels::Arena { offset: o, len: l }
+                                if *o == offset && *l == len
+                        )
+                });
+                if let Some(index) = reusable {
+                    let prior = old.remove(index);
+                    next.push(ImportedLayer {
+                        meta: layer.meta,
+                        pixels: prior.pixels,
+                    });
+                    reused = reused.saturating_add(1);
+                } else {
+                    next.push(ImportedLayer {
                         meta: layer.meta,
                         pixels: ImportedPixels::Arena { offset, len },
-                    },
-                );
+                    });
+                }
             }
         }
-        self.layers = next;
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        self.composer.invalidate();
-        self.render_full()?;
-        self.report_presentation(seq)
+        self.finish_scene(seq, next, &old_metas, reused)
     }
 
     fn handle_present(
@@ -690,34 +932,44 @@ impl Worker {
         let Some(fd) = fds.into_iter().next() else {
             return Err("present missing fd".to_string());
         };
-        if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
+        let old_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.meta.surface == meta.surface);
+        if old_index.is_none() && self.layers.len() >= MAX_LAYERS {
             return Err("layer limit exceeded in worker".to_string());
         }
-        let old_rect = self.layers.get(&meta.surface).map(|l| layer_rect(&l.meta));
-        // In copy-import mode reuse the surface's previous buffer to avoid a
-        // per-frame allocation; mapped imports own their mapping instead.
-        let reuse = match self.layers.remove(&meta.surface) {
-            Some(ImportedLayer {
-                pixels: ImportedPixels::Owned(buf),
-                ..
-            }) => Some(buf),
-            Some(other) => {
-                self.layers.insert(meta.surface, other);
-                None
+        let old_meta = old_index.map(|index| self.layers[index].meta);
+        let content_unchanged = old_meta.is_some_and(|old| meta_content_eq(&old, &meta));
+        let order_changed = old_index.is_some_and(|index| index != meta.stack as usize);
+        let old_layer = old_index.map(|index| self.layers.remove(index));
+        let layer = if content_unchanged {
+            let old = old_layer.expect("content unchanged requires old layer");
+            drop(fd);
+            ImportedLayer {
+                meta,
+                pixels: old.pixels,
             }
-            None => None,
+        } else {
+            // In copy-import mode reuse the surface's previous buffer to avoid
+            // a per-frame allocation; mapped imports own their mapping instead.
+            let reuse = match old_layer {
+                Some(ImportedLayer {
+                    pixels: ImportedPixels::Owned(buf),
+                    ..
+                }) => Some(buf),
+                _ => None,
+            };
+            let pixels = load_pixels(&meta, fd, self.import_mapped, reuse)?;
+            ImportedLayer { meta, pixels }
         };
-        let pixels = load_pixels(&meta, fd, self.import_mapped, reuse)?;
-        let new_rect = layer_rect(&meta);
-        self.layers
-            .insert(meta.surface, ImportedLayer { meta, pixels });
+        let stack = meta.stack as usize;
+        if stack > self.layers.len() {
+            return Err("present stack index out of range".to_string());
+        }
+        self.layers.insert(stack, layer);
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        let damage = old_rect
-            .unwrap_or(Rect::EMPTY)
-            .union(new_rect)
-            .clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
-        self.render_present(meta.surface, damage)?;
-        self.report_presentation(seq)
+        self.finish_single_update(seq, old_meta, meta, order_changed, content_unchanged)
     }
 
     fn handle_present_arena(
@@ -732,7 +984,18 @@ impl Worker {
         if !fds.is_empty() {
             return Err("present arena fd count mismatch".to_string());
         }
-        let old_rect = self.layers.get(&meta.surface).map(|l| layer_rect(&l.meta));
+        let old_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.meta.surface == meta.surface);
+        if old_index.is_none() && self.layers.len() >= MAX_LAYERS {
+            return Err("layer limit exceeded in worker".to_string());
+        }
+        let old_meta = old_index.map(|index| self.layers[index].meta);
+        let content_unchanged = old_meta.is_some_and(|old| meta_content_eq(&old, &meta));
+        let order_changed = old_index.is_some_and(|index| index != meta.stack as usize);
+        let off = usize::try_from(offset).map_err(|_| "arena offset out of range".to_string())?;
+        let ln = usize::try_from(len).map_err(|_| "arena length out of range".to_string())?;
         {
             let Some(arena) = self.arena.as_ref() else {
                 return Err("arena message without arena mapping".to_string());
@@ -740,54 +1003,60 @@ impl Worker {
             let need = meta
                 .pixel_len()
                 .ok_or_else(|| "invalid snapshot length".to_string())?;
-            let off =
-                usize::try_from(offset).map_err(|_| "arena offset out of range".to_string())?;
-            let ln = usize::try_from(len).map_err(|_| "arena length out of range".to_string())?;
             if ln != need || arena.slice(off, ln).is_none() {
                 return Err("arena slice out of bounds".to_string());
             }
-            if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
-                return Err("layer limit exceeded in worker".to_string());
-            }
-            self.layers.insert(
-                meta.surface,
-                ImportedLayer {
-                    meta,
-                    pixels: ImportedPixels::Arena {
-                        offset: off,
-                        len: ln,
-                    },
-                },
-            );
         }
+        let old_layer = old_index.map(|index| self.layers.remove(index));
+        let can_reuse = content_unchanged
+            && old_layer.as_ref().is_some_and(|layer| {
+                matches!(
+                    &layer.pixels,
+                    ImportedPixels::Arena { offset: o, len: l } if *o == off && *l == ln
+                )
+            });
+        let layer = if can_reuse {
+            let old = old_layer.expect("reuse requires old layer");
+            ImportedLayer {
+                meta,
+                pixels: old.pixels,
+            }
+        } else {
+            ImportedLayer {
+                meta,
+                pixels: ImportedPixels::Arena {
+                    offset: off,
+                    len: ln,
+                },
+            }
+        };
+        let stack = meta.stack as usize;
+        if stack > self.layers.len() {
+            return Err("present stack index out of range".to_string());
+        }
+        self.layers.insert(stack, layer);
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        let new_rect = layer_rect(&meta);
-        let damage = old_rect
-            .unwrap_or(Rect::EMPTY)
-            .union(new_rect)
-            .clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
-        self.render_present(meta.surface, damage)?;
-        self.report_presentation(seq)
+        self.finish_single_update(seq, old_meta, meta, order_changed, can_reuse)
     }
 
     fn handle_remove(&mut self, seq: u64, surface: SurfaceKey) -> WorkerResult<()> {
-        let old = self.layers.remove(&surface);
+        let old_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.meta.surface == surface);
+        let old_layer = old_index.map(|index| self.layers.remove(index));
         if !self.composer.initialized {
-            self.render_full()?;
-            self.send_completion(seq)?;
+            self.compose_full()?;
+            self.send_completion(seq, PresentedStats::full())?;
             return Ok(());
         }
-        if let Some(old) = old {
+        if let Some(old) = old_layer {
             let damage = layer_rect(&old.meta)
                 .clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
             if !damage.is_empty() {
                 let visible = {
                     let views = Self::build_views(&self.layers, self.arena.as_ref())?;
-                    let higher_start = self
-                        .layers
-                        .keys()
-                        .position(|key| *key > surface)
-                        .unwrap_or(self.layers.len());
+                    let higher_start = old_index.unwrap_or(0).min(self.layers.len());
                     !covered_by_opaque_layer(&views[higher_start..], damage)
                 };
                 if visible {
@@ -804,10 +1073,17 @@ impl Worker {
                         return Err("composition buffer size mismatch".to_string());
                     }
                     self.write_output_frame()?;
+                    let area = rect_area(
+                        damage,
+                        crate::core::OUTPUT_WIDTH,
+                        crate::core::OUTPUT_HEIGHT,
+                    );
+                    self.send_completion(seq, PresentedStats::damage(0, area))?;
+                    return Ok(());
                 }
             }
         }
-        self.send_completion(seq)?;
+        self.send_completion(seq, PresentedStats::skipped(0))?;
         Ok(())
     }
 
@@ -928,7 +1204,7 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
         ipc,
         output,
         output_state,
-        layers: BTreeMap::new(),
+        layers: Vec::new(),
         import_mapped: opts.import_mapped,
         arena,
         composer: FrameComposer::new(),
@@ -955,4 +1231,311 @@ pub fn inherited_fd_from_raw(fd: RawFd) -> io::Result<OwnedFd> {
     }
     // SAFETY: see the function contract above.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::software::tests::scalar_render;
+    use crate::backend::software::LayerPixels;
+    use crate::core::{ConnectionId, SnapshotId, OUTPUT_HEIGHT, OUTPUT_WIDTH};
+    use crate::ipc::recv_message;
+    use crate::output::{create_output_file, read_frame, OutputHeader};
+    use rustix::fs::{ftruncate, memfd_create, MemfdFlags};
+    use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn make_worker() -> (Worker, OwnedFd) {
+        let (parent, peer) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socketpair");
+        let path = std::env::temp_dir().join(format!(
+            "pikes-worker-unit-{}-{}.frame",
+            std::process::id(),
+            FRAME_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let output = create_output_file(&path, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("output");
+        let _ = std::fs::remove_file(&path);
+        let output_state =
+            FrameWriterState::new(&output, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("writer state");
+        let worker = Worker {
+            epoch: 1,
+            ipc: parent,
+            output,
+            output_state,
+            layers: Vec::new(),
+            import_mapped: false,
+            arena: None,
+            composer: FrameComposer::new(),
+            recv_buf: Vec::new(),
+            send_buf: Vec::new(),
+            frame_seq: 0,
+            started: Instant::now(),
+            fault: FaultState::new(None, None).expect("fault state"),
+        };
+        (worker, peer)
+    }
+
+    fn memfd_fd(pixels: &[u8]) -> OwnedFd {
+        let fd = memfd_create("pikes-worker-unit", MemfdFlags::CLOEXEC).expect("memfd");
+        ftruncate(&fd, pixels.len() as u64).expect("truncate");
+        let file = File::from(fd);
+        file.write_all_at(pixels, 0).expect("write pixels");
+        OwnedFd::from(file)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_meta(
+        surface: u64,
+        snapshot: u64,
+        generation: u64,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        stack: u32,
+    ) -> LayerMeta {
+        LayerMeta {
+            surface: SurfaceKey {
+                connection: ConnectionId(1),
+                surface,
+            },
+            snapshot: SnapshotId(snapshot),
+            generation,
+            width,
+            height,
+            x,
+            y,
+            tile_width: width,
+            tile_height: height,
+            format: crate::core::PixelFormat::Xrgb8888,
+            stack,
+        }
+    }
+
+    fn solid_pixels(meta: &LayerMeta, color: [u8; 4]) -> Vec<u8> {
+        let count = meta.width as usize * meta.height as usize;
+        let mut out = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            out.extend_from_slice(&color);
+        }
+        out
+    }
+
+    fn recv_presented(peer: &OwnedFd) -> PresentedStats {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match recv_message(peer.as_fd(), true) {
+                Ok(Some((Message::Presented { stats, .. }, _))) => return stats,
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
+                Err(e) => panic!("recv presented failed: {e}"),
+            }
+            assert!(Instant::now() < deadline, "timeout waiting for Presented");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn output_frame(worker: &Worker) -> (OutputHeader, Vec<u8>) {
+        read_frame(&worker.output, (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize)
+            .expect("read output")
+            .expect("published output frame")
+    }
+
+    #[test]
+    fn scene_preserves_explicit_order_reuses_unchanged_and_damages_only_change() {
+        let (mut worker, peer) = make_worker();
+        // Surface 9 is intentionally below surface 2 (opposite identifier order).
+        let bottom = layer_meta(9, 101, 1, 10, 10, 80, 60, 0);
+        let top = layer_meta(2, 102, 1, 20, 20, 80, 60, 1);
+        let bottom_px = solid_pixels(&bottom, [0x10, 0x20, 0x30, 0xFF]);
+        let top_px = solid_pixels(&top, [0xA0, 0xB0, 0xC0, 0xFF]);
+        worker
+            .handle_scene(
+                1,
+                vec![bottom, top],
+                vec![memfd_fd(&bottom_px), memfd_fd(&top_px)],
+            )
+            .expect("scene 1");
+        let stats = recv_presented(&peer);
+        assert!(stats.full_recompose && stats.reused_layers == 0);
+        let (_, pixels) = output_frame(&worker);
+        let expected = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[
+                LayerPixels {
+                    meta: bottom,
+                    pixels: bottom_px.clone(),
+                },
+                LayerPixels {
+                    meta: top,
+                    pixels: top_px.clone(),
+                },
+            ],
+        );
+        assert_eq!(pixels, expected, "explicit authority order must win");
+
+        // Hello/restoration with the same explicit order keeps the order and
+        // reuses unchanged imports.
+        worker
+            .handle_hello(
+                2,
+                vec![bottom, top],
+                vec![memfd_fd(&bottom_px), memfd_fd(&top_px)],
+            )
+            .expect("hello");
+        let stats = recv_presented(&peer);
+        assert!(stats.full_recompose);
+        assert_eq!(stats.reused_layers, 2, "Hello reuses unchanged layers");
+        let (_, pixels) = output_frame(&worker);
+        assert_eq!(pixels, expected);
+
+        // Update the top layer only. The unchanged bottom layer must be reused
+        // (its incoming fd contents are deliberately different and must not be
+        // imported), and composition is limited to the changed layer rect.
+        let top2 = layer_meta(2, 103, 2, 20, 20, 80, 60, 1);
+        let top2_px = solid_pixels(&top2, [0x50, 0x60, 0x70, 0xFF]);
+        let junk_bottom = solid_pixels(&bottom, [0xEE, 0xEE, 0xEE, 0xEE]);
+        worker
+            .handle_scene(
+                3,
+                vec![bottom, top2],
+                vec![memfd_fd(&junk_bottom), memfd_fd(&top2_px)],
+            )
+            .expect("scene 2");
+        let stats = recv_presented(&peer);
+        assert!(!stats.full_recompose);
+        assert!(stats.damage_recompose);
+        assert_eq!(stats.reused_layers, 1);
+        assert_eq!(stats.composed_pixels, 80 * 60);
+        let (_, pixels) = output_frame(&worker);
+        let expected2 = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[
+                LayerPixels {
+                    meta: bottom,
+                    pixels: bottom_px.clone(),
+                },
+                LayerPixels {
+                    meta: top2,
+                    pixels: top2_px.clone(),
+                },
+            ],
+        );
+        assert_eq!(pixels, expected2, "unchanged layer pixels must be reused");
+
+        // Identical scene: no recomposition, no output publication, ack still
+        // arrives and all layers are reused.
+        let (hdr_before, pixels_before) = output_frame(&worker);
+        worker
+            .handle_scene(
+                4,
+                vec![bottom, top2],
+                vec![memfd_fd(&junk_bottom), memfd_fd(&top2_px)],
+            )
+            .expect("scene identical");
+        let stats = recv_presented(&peer);
+        assert!(stats.skipped_compose);
+        assert_eq!(stats.composed_pixels, 0);
+        assert_eq!(stats.reused_layers, 2);
+        let (hdr_after, pixels_after) = output_frame(&worker);
+        assert_eq!(hdr_after.seq, hdr_before.seq, "no phantom frame");
+        assert_eq!(pixels_after, pixels_before);
+
+        // Reordering the explicit stack is unsafe for damage: full recompose.
+        let top_low_stack = LayerMeta { stack: 0, ..top2 };
+        let bottom_high_stack = LayerMeta { stack: 1, ..bottom };
+        worker
+            .handle_scene(
+                5,
+                vec![top_low_stack, bottom_high_stack],
+                vec![memfd_fd(&top2_px), memfd_fd(&bottom_px)],
+            )
+            .expect("scene reordered");
+        let stats = recv_presented(&peer);
+        assert!(stats.full_recompose);
+        assert_eq!(stats.composed_pixels, OUTPUT_WIDTH * OUTPUT_HEIGHT);
+        assert_eq!(stats.reused_layers, 2);
+        let (_, pixels) = output_frame(&worker);
+        let expected3 = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[
+                LayerPixels {
+                    meta: top_low_stack,
+                    pixels: top2_px.clone(),
+                },
+                LayerPixels {
+                    meta: bottom_high_stack,
+                    pixels: bottom_px.clone(),
+                },
+            ],
+        );
+        assert_eq!(pixels, expected3);
+        assert_ne!(pixels, expected2, "a swap must visibly change overlap");
+    }
+
+    #[test]
+    fn present_places_layers_at_authority_stack_index_and_skips_identical() {
+        let (mut worker, peer) = make_worker();
+        // Insert the lower-id surface on top first, then insert the higher-id
+        // surface below it using the authority stack index.
+        let top = layer_meta(1, 202, 1, 20, 20, 40, 40, 0);
+        let top_px = solid_pixels(&top, [0xD0, 0xE0, 0xF0, 0xFF]);
+        worker
+            .handle_present(1, top, vec![memfd_fd(&top_px)])
+            .expect("present top");
+        let stats = recv_presented(&peer);
+        assert!(stats.full_recompose);
+        let bottom = layer_meta(9, 201, 1, 0, 0, 40, 40, 0);
+        let bottom_px = solid_pixels(&bottom, [0x20, 0x30, 0x40, 0xFF]);
+        // The top layer's authority stack index is now 1; Present updates are
+        // placed explicitly rather than sorted by surface id.
+        let top_at = LayerMeta { stack: 1, ..top };
+        worker
+            .handle_present(2, bottom, vec![memfd_fd(&bottom_px)])
+            .expect("present bottom");
+        let stats = recv_presented(&peer);
+        assert!(stats.damage_recompose);
+        let (_, pixels) = output_frame(&worker);
+        let expected = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[
+                LayerPixels {
+                    meta: bottom,
+                    pixels: bottom_px.clone(),
+                },
+                LayerPixels {
+                    meta: top_at,
+                    pixels: top_px.clone(),
+                },
+            ],
+        );
+        assert_eq!(pixels, expected);
+
+        // Identical Present with the matching current stack index and snapshot
+        // skips composition/publication and reuses the existing import even if
+        // the supplied descriptor has different bytes.
+        let (hdr_before, pixels_before) = output_frame(&worker);
+        let junk = solid_pixels(&top_at, [0x01, 0x02, 0x03, 0xFF]);
+        worker
+            .handle_present(3, top_at, vec![memfd_fd(&junk)])
+            .expect("identical present");
+        let stats = recv_presented(&peer);
+        assert!(stats.skipped_compose);
+        assert_eq!(stats.reused_layers, 1);
+        let (hdr_after, pixels_after) = output_frame(&worker);
+        assert_eq!(hdr_after.seq, hdr_before.seq);
+        assert_eq!(pixels_after, pixels_before);
+    }
 }

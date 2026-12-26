@@ -3608,3 +3608,144 @@ storage are now implemented).
   RUN** as a campaign; guest DRM courts (`drm-court`, `drm-smithay-seam`,
   `drm-session-court`, `drm-wb-crash`, `drm-image`) were **NOT RUN** in this
   batch (feature-gated/guest artifacts untouched); no performance claim is made.
+
+## Record: working tree after `6682ef4` (D45: unmap/destroy separation, explicit scene stacking order, unchanged-layer reuse and damage recomposition)
+
+- **Scope:** `src/session/mod.rs` (unmap vs destroy lifecycle, reset per-mapping
+  configure state, explicit order in `Hello`/`Present`/Scene metadata, worker
+  stats status fields), `src/session/wayland.rs` (no protocol surface change;
+  xdg-shell req/resp path unchanged), `src/core/mod.rs`
+  (`visible_layers_ordered`/`visible_stack_index`, ordered Hello, unit tests),
+  `src/ipc.rs` (IPC version 4: `LayerMeta.snapshot` + `stack`, record lengths
+  64/80, Present payloads 40/56, `Presented` 16-byte stats payload),
+  `src/backend/worker.rs` (ordered `Vec` layers, unchanged snapshot reuse,
+  damage-limited Scene/Present recompose, full fallback on order/membership
+  change, skip identical/occluded, stats), `src/backend/gles_worker.rs`
+  (ordered layers/stack placement, reuse/skip stats), `src/backend/software.rs`
+  (tests-only scalar oracle exposed to worker tests, explicit-order test),
+  `src/backend/drm_session_worker.rs` (ordered layer Vec compile/order update),
+  `tests/common/mod.rs` (`unmap`/`remap_initial` helpers), `tests/wm.rs`,
+  `tests/app_protocol.rs`, `tests/integration.rs`, plus focused docs (§2/§5/§7/
+  §10/§21, D45). No new crates; `Cargo.lock` unchanged.
+- **Lifecycle semantics implemented:** null-buffer commit on a mapped
+  xdg_toplevel unmaps (scene/WM removal, re-tile/focus fallback with leave/
+  enter, snapshot release under existing reference rules, configure-state reset)
+  while preserving wl_surface/xdg_surface/xdg_toplevel identity, role,
+  `xdg_records`, connection, generation entry and serial + consumed-ack
+  watermark. Remap requires a new bufferless initial commit + fresh configure
+  serial + `ack_configure` before attaching a buffer (buffer-before-ack raises
+  `xdg_surface.unconfigured_buffer` code 3; old/consumed ack remains
+  `invalid_serial` code 4). Destroy (`xdg_toplevel`/`xdg_surface`/`wl_surface`
+  destroy or disconnect) retires identity/records/generations and releases
+  resources; roleless/cursor null-buffer keeps `wl_surface` identity. WM mode
+  uses the D42 atomic `WmTransaction` deferral path for deferred unmap/remap.
+- **Ordering/reuse implementation:** IPC v4 layer vectors are explicit
+  bottom→top authority order with `LayerMeta.stack` == vector index (validated
+  both directions) and Present stack index placement; worker/GL/guest workers
+  store ordered vectors and iterate them for composition/occlusion/damage.
+  Unmanaged order stays deterministic ascending `SurfaceKey`; WM order is
+  stable window order (arbitrary/opposite ids possible, changes on swap/move).
+  Worker content identity = surface + snapshot id + generation + geometry/tile/
+  format; unchanged layers reuse imports (copy/mapped descriptors dropped
+  unread; arena reuse also requires matching offset/len and still validates),
+  while complete Scene/Hello messages keep authority arena shadow/superseding
+  ack/quarantine invariants unchanged. Scene content/geometry change with
+  unchanged order/membership recomposes the clipped old/new rect union (opaque
+  occlusion skip); order/membership change or Hello full recomposes; identical/
+  covered updates skip composition/output publication while still acking.
+- **Commands and results (all bounded lab, fresh artifacts, serialized):**
+
+| Command | Result | Evidence summary | Artifacts |
+|---|---|---|---|
+| `./lab/run doctor` | **PASS** | 4 GiB/0 swap/2 CPU/256 PID, isolation/pins/rustc/Omarchy/foot PASS. | `doctor-1798243054` |
+| `./lab/run fmt-fix` / `fmt` / `clippy` | **PASS** | Formatting fixed/checked; `cargo clippy --all-targets -D warnings` exit 0. | `fmt-fix-1798243054`, `fmt-1798243055`, `clippy-1798243055` |
+| `./lab/run test` | **PASS** | **149 passed + 5 ignored**: 69 lib, 10 `app_protocol`, 8 `authority_boundary`, 8 bench, 1 faults, 8 hostile, 7 input, 22 integration, 4 journal, 12 wm; ignored 2 `app_terminal`, 1 `faults_extended`, 2 `wm_court`; 28 s, peak 583,512,064 B, `oom_kill=0`. | `test-1798243061` |
+| `./lab/run faults` | **PASS** | **101/101 copy** and **101/101 arena**; seed `0x50696b6573210001`, FD 12/12 copy and arena, RSS stable (copy `rss_base=5764`, `rss_max=5768`, delta 4 KiB; arena delta 0 KiB). | `faults-1798243092` |
+| `./lab/run wm-court` | **PASS** | 2/2 real-foot M1.2 courts unchanged (proofs `ab`/`cd`, `ef`/`g`; FD 15→18, RSS 6320→6648 KiB). | `wm-court-1798243094` |
+| `./lab/run app-court` | **PASS** | 2/2 real unmodified foot 1.29.0-2 courts unchanged (idle/active kill before restore ack, exact pixels, FD 12/12, RSS ≤+4 KiB). | `app-court-1798243095` |
+| `./lab/run seam` | **PASS** | `--features accelerated-seam` clippy, probe 1/1, boundary 8/8. | `seam-1798243101` |
+| `./lab/run gl-seam` | **PASS** | `--features accelerated-gl` clippy, GL lib test 1/1, EGL probe 1/1, boundary 8/8, release `accelerated_gl` 5/5 incl. 101-recovery GL court (llvmpipe, no hardware). | `gl-seam-1798243107` |
+| `./lab/run faults-extended --suite wm --shard 0 --shards 100 --debug` | **PASS** | Bounded changed-path WM smoke: **1000/1000** across 7 courts (static 200, continuous 200, multi 200, retired 100, backpressure 100, output 100, mixed 100), wall 12,133 ms, peak 33,431,552 B, `oom_kill=0`; receipt `faults-extended-wm-shard-0-of-100.json`. | `faults-extended-1798243139` |
+| `./lab/run bench` (3 samples) | **PASS 8/8 each (informational split budget FAIL unchanged)** | Release paired samples below. | `bench-1798243154`, `bench-1798243164`, `bench-1798243167` |
+| `./lab/run drm-session-court --count 1 --max-seconds 60 --seed 20261225` | **PASS** | Short guest synthetic session court (QEMU TCG, VKMS+virtio-gpu, not physical GPU/R2/R3): 1 recovery, 3 verified frames, oracle exact 640×480, result=PASS; guest wall 5 s, container 8 s. | `drm-session-court-1798243180` |
+
+- **D45 regression matrices (default suite):**
+  - *Unmap/remap raw xdg-shell:* `unmap_keeps_xdg_identity_and_remap_requires_initial_configure_ack`
+    (initial map X → null-buffer unmap → background + snapshots=0 → bufferless
+    remap commit gets serial s2 > s1 → ack s2 → commit Y → Y presented over the
+    same connection; destroy after remap and a fresh role surface succeed);
+    `remap_buffer_commit_before_new_ack_raises_unconfigured_buffer` (code 3);
+    `unmap_preserves_consumed_ack_serial_watermark` (old serial still code 4).
+  - *WM unmap/remap:* `wm_unmap_remap_same_objects_reconfigures_retiles_and_preserves_connection`
+    (focused b unmap → callback complete, a re-tiles full with leave/enter and
+    320×240 active configure, b initial configure is 0×0 after remap, b remaps
+    into two 160×240 columns with b focused active, connection ids unchanged,
+    destroy-after-remap retires and snapshots stay bounded);
+    `wm_unmap_hidden_window_remap_after_switch_and_worker_recovery` (hidden ws2
+    b unmap: scene_generation unchanged, output unchanged, snapshot released,
+    no window tracking; switch to empty ws2, kill/replace worker while b
+    unmapped, switch back and remap b on ws1 over same objects/connection);
+    `wm_unmap_remap_under_transaction_saturation_converges` (copy+arena: 66
+    pipelined visible commits on recv_pause worker → 64 accepted/2 rejected;
+    unmap b deferred with `wm_tx_pending=1`, accepted state/generation/focus/
+    output unchanged; bufferless remap handshake succeeds, remap buffer commit
+    rejected atomically; release worker → convergence to a-only full tile,
+    focus/leave/enter/configures exact, deferred callback/release legality,
+    then b remap buffer maps on same connection, snapshots 2, arena retiring 0).
+  - *Stacking order/oracle:* unit scalar oracle test
+    `explicit_layer_order_overrides_surface_identifier_order`; worker tests
+    `scene_preserves_explicit_order_reuses_unchanged_and_damages_only_change` and
+    `present_places_layers_at_authority_stack_index_and_skips_identical`
+    (Scene/Hello with surface 9 below surface 2, poisoned fd reuse, damage area
+    80×60, identical skip keeps header seq, reorder full 320×240); core
+    `explicit_wm_order_is_preserved_across_scene_updates_and_hello`; integration
+    `explicit_stacking_order_survives_reverse_commits_and_worker_recovery`
+    (copy+arena reverse commits, worker kill/Hello order, occluded skip + reveal).
+  - *Reuse/damage counters (WM integration, copy+arena):*
+    `wm_single_window_update_reuses_layers_and_limits_damage_recomposition`:
+    single-window content update → `worker_damage_recomposes +1`,
+    `worker_reused_layers +1`, `worker_last_reused_layers=1`,
+    `worker_last_composed_pixels=38400` (160×240 of a 76,800-pixel output),
+    `worker_full_recomposes` unchanged, snapshots=2, arena retiring=0; swap/
+    reorder negative case → `worker_full_recomposes +1`,
+    `worker_last_composed_pixels=76800`, stale/duplicate/rejected 0.
+- **Benchmark effect (fresh release samples; software SHM headless, 5000 frames,
+  1×160×120→320×240, paired with equivalent monolithic; not GPU/DRM evidence):**
+
+| Sample | direct | monolithic | split copy | split mapped | split arena | arena overhead | copy overhead | p50 mono/copy/arena (µs) | micro damage/write (µs) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `bench-1798243154` | 14.19 | 32.98 | 50.75 | 67.01 | 38.64 | 17.2% | 53.9% | 31.7 / 41.3 / 31.9 | 1.33 / 4.85 |
+| `bench-1798243164` | 14.19 | 32.45 | 52.02 | 70.15 | 38.45 | 18.5% | 60.3% | 31.2 / 41.8 / 31.7 | 1.26 / 4.59 |
+| `bench-1798243167` | 14.57 | 32.88 | 52.14 | 71.05 | 39.80 | 21.1% | 58.6% | 31.6 / 41.6 / 32.6 | 1.26 / 5.67 |
+
+  Median (`µs CPU/frame`): direct 14.19, monolithic 32.88, split copy 52.02,
+  split mapped 70.15, split arena 38.64; arena overhead 18.5% (17.2–21.1%),
+  copy 58.6% (53.9–60.3%), mapped 116.1% (103.2–116.2%); informational
+  `split_cpu_budget_5pct=FAIL` remains (unchanged known loss; no new performance
+  claim). The unmanaged Present benchmark does not exercise the WM Scene reuse/
+  damage path; its effect is shown by the deterministic counters above, not by
+  these unmanaged timing rows. All paths copy 76,800 snapshot bytes/frame;
+  split arena `arena_allocations=5200`, `arena_retiring_slots=0`.
+- **What this record proves:** on the current tree, the default suite (149
+  passed + 5 ignored), fault court (101/101 copy+arena), real-foot wm-court and
+  app-court (2/2 each), seam/gl-seam, bounded WM extended smoke (1000/1000), a
+  short synthetic guest session court (PASS) and fresh release bench 8/8 all
+  pass. Unmap and destroy are separated with normative xdg-shell remap
+  configure/ack behavior, WM deferral converges atomically under saturation,
+  hidden/worker-recovery remap works over the same connection, explicit
+  authority stacking order is preserved end-to-end and verified against the
+  independent scalar oracle, and unchanged layers reuse imports with
+  damage-limited recomposition (counters above).
+- **What this record does not prove / non-claims:** still no layer-shell/panel,
+  no floating/overlapping WM layout, no production WM/Hyprland/Quickshell
+  emulation, no GPU/DRM/accelerated presentation (software-GL is a nested
+  llvmpipe contract experiment only), no physical output/input/seat/login/lock,
+  no popups/subsurfaces/CSD, no clipboard transfer, no broad app compatibility;
+  foot remains the only real app and its court has no explicit unmap-driven
+  scenario (raw xdg-shell + deterministic WM clients cover unmap/remap). The
+  full 100,000-recovery extended campaigns were **NOT RUN** (recovery state
+  machines unchanged apart from non-state stats accounting); only the bounded
+  1000-recovery WM shard smoke ran. Guest DRM courts other than the documented
+  short `drm-session-court --count 1` TCG run were **NOT RUN**; results are
+  synthetic virtual-kernel only. Benchmark timings are three warm release-lab
+  samples and not production SLOs.

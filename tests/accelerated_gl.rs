@@ -191,6 +191,7 @@ fn gl_worker_real_client_pixel_oracle_and_two_processes() {
                 connection: ConnectionId(1),
                 surface: 1,
             },
+            snapshot: pikes::core::SnapshotId(1),
             generation: frame as u64,
             width: FIXTURE_WIDTH,
             height: FIXTURE_HEIGHT,
@@ -199,6 +200,7 @@ fn gl_worker_real_client_pixel_oracle_and_two_processes() {
             tile_width: FIXTURE_WIDTH,
             tile_height: FIXTURE_HEIGHT,
             format: PixelFormat::Xrgb8888,
+            stack: 0,
         };
         let mut reference = vec![0u8; (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize];
         assert!(compose_views_into(
@@ -1138,6 +1140,7 @@ fn gl_monolithic_control_and_split_worker_timing() {
             connection: ConnectionId(1),
             surface: 1,
         },
+        snapshot: pikes::core::SnapshotId(1),
         generation: 1,
         width: FIXTURE_WIDTH,
         height: FIXTURE_HEIGHT,
@@ -1146,6 +1149,7 @@ fn gl_monolithic_control_and_split_worker_timing() {
         tile_width: FIXTURE_WIDTH,
         tile_height: FIXTURE_HEIGHT,
         format: PixelFormat::Xrgb8888,
+        stack: 0,
     };
     let mut pixels = Vec::new();
     let mut frame_buf = Vec::new();

@@ -15,7 +15,6 @@
 //! replacement worker allocates fresh framebuffers and never reuses old-epoch
 //! storage. All evidence is synthetic/virtual-kernel (VKMS in QEMU TCG).
 
-use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -591,7 +590,7 @@ struct GuestWorker {
     _output: File,
     trace_path: Option<PathBuf>,
     trace_buf: String,
-    layers: BTreeMap<crate::core::SurfaceKey, ImportedLayer>,
+    layers: Vec<ImportedLayer>,
     import_mapped: bool,
     recv_buf: Vec<u8>,
     send_buf: Vec<u8>,
@@ -886,7 +885,7 @@ impl GuestWorker {
                 let pair = ((epoch as usize) % pair_count) * 2;
                 slot_idx = (pair + ((next_seq as usize - 1) % 2)) % pool_len;
                 let mut views = Vec::with_capacity(self.layers.len());
-                for layer in self.layers.values() {
+                for layer in &self.layers {
                     let pixels = layer
                         .pixels
                         .as_slice(None)
@@ -934,7 +933,7 @@ impl GuestWorker {
             };
             {
                 let mut views = Vec::with_capacity(self.layers.len());
-                for layer in self.layers.values() {
+                for layer in &self.layers {
                     let pixels = layer
                         .pixels
                         .as_slice(None)
@@ -1214,6 +1213,7 @@ impl GuestWorker {
             seq,
             self.frame_seq,
             self.started,
+            crate::ipc::PresentedStats::full(),
         )?;
         self.trace(&format!("present_ack seq={seq} fb={fb}"));
         self.evidence.line(format!(
@@ -1554,13 +1554,16 @@ impl GuestWorker {
         if fds.len() != metas.len() {
             return Err("hello fd count mismatch".to_string());
         }
-        let mut next = BTreeMap::new();
+        let mut next: Vec<ImportedLayer> = Vec::with_capacity(metas.len());
         for (meta, fd) in metas.into_iter().zip(fds) {
-            if !next.contains_key(&meta.surface) && next.len() >= MAX_LAYERS {
+            if next.iter().any(|layer| layer.meta.surface == meta.surface) {
+                return Err("duplicate hello surface".to_string());
+            }
+            if next.len() >= MAX_LAYERS {
                 return Err("layer limit exceeded in worker".to_string());
             }
             let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
-            next.insert(meta.surface, ImportedLayer { meta, pixels });
+            next.push(ImportedLayer { meta, pixels });
         }
         self.layers = next;
         self.present_scene(seq, true)
@@ -1579,12 +1582,31 @@ impl GuestWorker {
         let Some(fd) = fds.into_iter().next() else {
             return Err("present missing fd".to_string());
         };
-        if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
+        let old_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.meta.surface == meta.surface);
+        if old_index.is_none() && self.layers.len() >= MAX_LAYERS {
             return Err("layer limit exceeded in worker".to_string());
         }
-        let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
-        self.layers
-            .insert(meta.surface, ImportedLayer { meta, pixels });
+        let old_layer = old_index.map(|index| self.layers.remove(index));
+        let pixels = if old_layer.as_ref().is_some_and(|layer| {
+            layer.meta.snapshot == meta.snapshot
+                && layer.meta.generation == meta.generation
+                && layer.meta.width == meta.width
+                && layer.meta.height == meta.height
+                && layer.meta.format == meta.format
+        }) {
+            drop(fd);
+            old_layer.expect("reuse requires old layer").pixels
+        } else {
+            load_pixels(&meta, fd, self.import_mapped, None)?
+        };
+        let stack = meta.stack as usize;
+        if stack > self.layers.len() {
+            return Err("present stack index out of range".to_string());
+        }
+        self.layers.insert(stack, ImportedLayer { meta, pixels });
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
         self.present_scene(seq, false)
     }
@@ -1594,7 +1616,13 @@ impl GuestWorker {
         seq: u64,
         surface: crate::core::SurfaceKey,
     ) -> Result<bool, String> {
-        self.layers.remove(&surface);
+        if let Some(index) = self
+            .layers
+            .iter()
+            .position(|layer| layer.meta.surface == surface)
+        {
+            self.layers.remove(index);
+        }
         self.present_scene(seq, false)
     }
 
@@ -1742,7 +1770,7 @@ pub fn run_guest_worker(opts: WorkerOptions) -> Result<(), String> {
         _output: output,
         trace_path,
         trace_buf: String::new(),
-        layers: BTreeMap::new(),
+        layers: Vec::new(),
         import_mapped: opts.import_mapped,
         recv_buf: Vec::new(),
         send_buf: Vec::new(),

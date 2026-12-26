@@ -779,6 +779,75 @@ fn commit_during_scene_restoration_is_presented_after_restore() {
     sess.quit();
 }
 
+#[test]
+fn explicit_stacking_order_survives_reverse_commits_and_worker_recovery() {
+    for transport in ["copy", "arena"] {
+        let mut sess = launch_transport(transport);
+        sess.wait_epoch_running(1, T);
+        let mut bottom = FixtureClient::connect(&sess.socket_path).expect("bottom connect");
+        let mut top = FixtureClient::connect(&sess.socket_path).expect("top connect");
+        // Commit the top (higher SurfaceKey) layer first, then the lower one:
+        // the authority's explicit stack must keep the top on top regardless
+        // of commit order and after Hello restoration.
+        top.commit_frame(2, T).expect("top frame 2 first");
+        sess.wait_output(1, 2, T);
+        bottom.commit_frame(1, T).expect("bottom frame 1 second");
+        sess.wait_status(
+            |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+            T,
+            "bottom commit acknowledged",
+        );
+        assert_eq!(
+            sess.read_output().expect("output after reverse commit").1,
+            expected_output(2),
+            "higher-SurfaceKey layer remains on top ({transport})"
+        );
+        let before = sess.status();
+        let full_before = before["worker_full_recomposes"].parse::<u64>().unwrap_or(0);
+        let epoch0 = sess.epoch();
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(epoch0 + 1, T);
+        sess.wait_output(epoch0 + 1, 2, T);
+        let st = sess.wait_status(
+            |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+            T,
+            "restored order acknowledged",
+        );
+        assert_eq!(
+            sess.read_output().expect("restored output").1,
+            expected_output(2),
+            "Hello restoration preserves explicit stacking order ({transport})"
+        );
+        assert!(
+            st["worker_full_recomposes"].parse::<u64>().unwrap_or(0) > full_before,
+            "worker Hello must full recompose ({transport})"
+        );
+        assert_eq!(st["accepted_connections"], "2");
+        assert_eq!(st["stale_rejected"], "0");
+        assert_eq!(st["duplicates_ignored"], "0");
+        // Bottom update under the opaque top is occluded and skipped, then
+        // removing the top reveals that updated bottom layer with order intact.
+        let (hdr_before, _) = sess.read_output().expect("pre-occluded output");
+        bottom.commit_frame(3, T).expect("occluded bottom frame 3");
+        let st = sess.wait_status(
+            |s| s["in_flight"] == "0" && s["pending_callbacks"] == "0",
+            T,
+            "occluded bottom acknowledged",
+        );
+        let (hdr_after, pixels_after) = sess.read_output().expect("occluded output");
+        assert_eq!(hdr_after.seq, hdr_before.seq);
+        assert_eq!(pixels_after, expected_output(2));
+        assert_eq!(st["stale_rejected"], "0");
+        top.destroy_surface().expect("destroy top surface");
+        sess.wait_output(epoch0 + 1, 3, T);
+        assert_eq!(
+            sess.read_output().expect("revealed output").1,
+            expected_output(3)
+        );
+        sess.quit();
+    }
+}
+
 /// A surface removed while restoration is in flight is reconciled after the
 /// restored frame completes: the worker is told to remove the layer.
 #[test]

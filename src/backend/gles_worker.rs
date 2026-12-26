@@ -13,9 +13,7 @@
 //! It is not hardware acceleration, performs no DRM/KMS scanout and does not
 //! advertise recovery classes R2 or R3.
 
-use std::collections::BTreeMap;
 use std::fs::File;
-use std::ops::Bound;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Instant;
 
@@ -36,7 +34,7 @@ use crate::backend::worker::{
     ImportedPixels, WorkerOptions,
 };
 use crate::core::{PixelFormat, SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
-use crate::ipc::{recv_message_into, ArenaLayer, IpcError, LayerMeta, Message};
+use crate::ipc::{recv_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats};
 use crate::output::{write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
 
 type WorkerResult<T> = Result<T, String>;
@@ -63,6 +61,19 @@ pub struct GlesLayer {
 impl GlesLayer {
     pub fn meta(&self) -> &LayerMeta {
         &self.meta
+    }
+
+    fn meta_eq_content(&self, meta: &LayerMeta) -> bool {
+        self.meta.surface == meta.surface
+            && self.meta.snapshot == meta.snapshot
+            && self.meta.generation == meta.generation
+            && self.meta.width == meta.width
+            && self.meta.height == meta.height
+            && self.meta.x == meta.x
+            && self.meta.y == meta.y
+            && self.meta.tile_width == meta.tile_width
+            && self.meta.tile_height == meta.tile_height
+            && self.meta.format == meta.format
     }
 
     /// True when this layer is a valid opaque XRGB8888 layer for occlusion
@@ -334,7 +345,7 @@ struct GlesWorker {
     epoch: u64,
     ipc: OwnedFd,
     output: File,
-    layers: BTreeMap<SurfaceKey, GlesLayer>,
+    layers: Vec<GlesLayer>,
     import_mapped: bool,
     import_buf: Option<Vec<u8>>,
     arena: Option<WorkerArenaMap>,
@@ -353,7 +364,7 @@ impl GlesWorker {
         worker_send(self.ipc.as_fd(), msg, fds, &mut self.send_buf)
     }
 
-    fn send_completion(&mut self, seq: u64) -> WorkerResult<()> {
+    fn send_completion(&mut self, seq: u64, stats: PresentedStats) -> WorkerResult<()> {
         crate::backend::worker::send_completion_message(
             self.ipc.as_fd(),
             &mut self.send_buf,
@@ -361,6 +372,7 @@ impl GlesWorker {
             seq,
             self.frame_seq,
             self.started,
+            stats,
         )
     }
 
@@ -385,27 +397,24 @@ impl GlesWorker {
     }
 
     fn render_full(&mut self) -> WorkerResult<()> {
-        let refs: Vec<&GlesLayer> = self.layers.values().collect();
+        let refs: Vec<&GlesLayer> = self.layers.iter().collect();
         self.compositor.render_layers(&refs, &mut self.frame_buf)?;
         self.initialized = true;
         self.write_output_frame()
     }
 
-    /// True when an opaque XRGB layer ordered above `surface` fully covers
-    /// `damage`, matching the software occlusion contract.
-    fn covered_above(&self, surface: SurfaceKey, damage: Rect) -> bool {
-        if damage.is_empty() {
+    /// True when an opaque XRGB layer ordered above index `start` fully
+    /// covers `damage`, matching the software occlusion contract.
+    fn covered_above(&self, start: usize, damage: Rect) -> bool {
+        if damage.is_empty() || start >= self.layers.len() {
             return false;
         }
-        self.layers
-            .range((Bound::Excluded(surface), Bound::Unbounded))
-            .map(|(_, layer)| layer)
-            .any(|layer| {
-                layer
-                    .is_opaque_xrgb()
-                    .then(|| layer_rect(layer.meta()))
-                    .is_some_and(|rect| rect.contains(damage))
-            })
+        self.layers[start..].iter().any(|layer| {
+            layer
+                .is_opaque_xrgb()
+                .then(|| layer_rect(layer.meta()))
+                .is_some_and(|rect| rect.contains(damage))
+        })
     }
 
     fn load_layer(&mut self, meta: &LayerMeta, fd: OwnedFd) -> WorkerResult<GlesLayer> {
@@ -450,18 +459,57 @@ impl GlesWorker {
         self.compositor.import_layer(meta, slice)
     }
 
-    fn render_present(&mut self, surface: SurfaceKey, damage: Rect) -> WorkerResult<()> {
-        let visible = if !self.initialized {
-            true
-        } else if damage.is_empty() {
-            false
-        } else {
-            !self.covered_above(surface, damage)
-        };
-        if !visible {
-            return Ok(());
+    fn finish_single_update(
+        &mut self,
+        seq: u64,
+        old_meta: Option<LayerMeta>,
+        meta: LayerMeta,
+        content_unchanged: bool,
+        order_changed: bool,
+        reused: bool,
+    ) -> WorkerResult<Option<String>> {
+        let reused_layers = u32::from(reused);
+        if self.initialized
+            && !order_changed
+            && old_meta.is_some_and(|old| {
+                old.surface == meta.surface
+                    && old.snapshot == meta.snapshot
+                    && old.generation == meta.generation
+                    && old.width == meta.width
+                    && old.height == meta.height
+                    && old.x == meta.x
+                    && old.y == meta.y
+                    && old.tile_width == meta.tile_width
+                    && old.tile_height == meta.tile_height
+                    && old.format == meta.format
+            })
+        {
+            return self.report_presentation(seq, PresentedStats::skipped(reused_layers));
         }
-        self.render_full()
+        let old_rect = old_meta.map(|old| layer_rect(&old)).unwrap_or(Rect::EMPTY);
+        let new_rect = layer_rect(&meta);
+        let damage = old_rect
+            .union(new_rect)
+            .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        if self.initialized && !order_changed {
+            if damage.is_empty() {
+                return self.report_presentation(seq, PresentedStats::skipped(reused_layers));
+            }
+            let position = self
+                .layers
+                .iter()
+                .position(|layer| layer.meta.surface == meta.surface);
+            if let Some(index) = position {
+                if self.covered_above(index + 1, damage) {
+                    return self.report_presentation(seq, PresentedStats::skipped(reused_layers));
+                }
+            }
+        }
+        let _ = content_unchanged;
+        self.render_full()?;
+        let mut stats = PresentedStats::full();
+        stats.reused_layers = reused_layers;
+        self.report_presentation(seq, stats)
     }
 
     fn handle_hello(
@@ -473,15 +521,15 @@ impl GlesWorker {
         if fds.len() != metas.len() {
             return Err("hello fd count mismatch".to_string());
         }
-        let mut next = BTreeMap::new();
+        let mut next = Vec::with_capacity(metas.len());
         for (meta, fd) in metas.into_iter().zip(fds) {
             let layer = self.load_layer(&meta, fd)?;
-            next.insert(meta.surface, layer);
+            next.push(layer);
         }
         self.layers = next;
         self.render_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
-        self.send_completion(seq)?;
+        self.send_completion(seq, PresentedStats::full())?;
         Ok(())
     }
 
@@ -494,16 +542,16 @@ impl GlesWorker {
         if !fds.is_empty() {
             return Err("hello arena fd count mismatch".to_string());
         }
-        let mut next = BTreeMap::new();
+        let mut next = Vec::with_capacity(layers.len());
         for layer in layers {
             let imported =
                 self.load_layer_arena(&layer.meta, layer.offset, layer.len, Vec::new())?;
-            next.insert(layer.meta.surface, imported);
+            next.push(imported);
         }
         self.layers = next;
         self.render_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
-        self.send_completion(seq)?;
+        self.send_completion(seq, PresentedStats::full())?;
         Ok(())
     }
 
@@ -520,23 +568,40 @@ impl GlesWorker {
         let Some(fd) = fds.into_iter().next() else {
             return Err("present missing fd".to_string());
         };
-        if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
+        let old_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.meta.surface == meta.surface);
+        if old_index.is_none() && self.layers.len() >= MAX_LAYERS {
             return Err("layer limit exceeded in worker".to_string());
         }
-        let old_rect = self
-            .layers
-            .get(&meta.surface)
-            .map(|layer| layer_rect(layer.meta()));
-        let imported = self.load_layer(&meta, fd)?;
-        let new_rect = layer_rect(&meta);
-        self.layers.insert(meta.surface, imported);
+        let old_meta = old_index.map(|index| *self.layers[index].meta());
+        let content_unchanged =
+            old_index.is_some_and(|index| self.layers[index].meta_eq_content(&meta));
+        let order_changed = old_index.is_some_and(|index| index != meta.stack as usize);
+        let old_layer = old_index.map(|index| self.layers.remove(index));
+        let imported = if content_unchanged {
+            let mut layer = old_layer.expect("content unchanged requires old layer");
+            layer.meta = meta;
+            drop(fd);
+            layer
+        } else {
+            self.load_layer(&meta, fd)?
+        };
+        let stack = meta.stack as usize;
+        if stack > self.layers.len() {
+            return Err("present stack index out of range".to_string());
+        }
+        self.layers.insert(stack, imported);
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        let damage = old_rect
-            .unwrap_or(Rect::EMPTY)
-            .union(new_rect)
-            .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
-        self.render_present(meta.surface, damage)?;
-        self.report_presentation(seq)
+        self.finish_single_update(
+            seq,
+            old_meta,
+            meta,
+            content_unchanged,
+            order_changed,
+            content_unchanged,
+        )
     }
 
     fn handle_present_arena(
@@ -551,46 +616,77 @@ impl GlesWorker {
         if !fds.is_empty() {
             return Err("present arena fd count mismatch".to_string());
         }
-        if !self.layers.contains_key(&meta.surface) && self.layers.len() >= MAX_LAYERS {
+        let old_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.meta.surface == meta.surface);
+        if old_index.is_none() && self.layers.len() >= MAX_LAYERS {
             return Err("layer limit exceeded in worker".to_string());
         }
-        let old_rect = self
-            .layers
-            .get(&meta.surface)
-            .map(|layer| layer_rect(layer.meta()));
-        let imported = self.load_layer_arena(&meta, offset, len, Vec::new())?;
-        let new_rect = layer_rect(&meta);
-        self.layers.insert(meta.surface, imported);
+        let old_meta = old_index.map(|index| *self.layers[index].meta());
+        let content_unchanged =
+            old_index.is_some_and(|index| self.layers[index].meta_eq_content(&meta));
+        let order_changed = old_index.is_some_and(|index| index != meta.stack as usize);
+        let old_layer = old_index.map(|index| self.layers.remove(index));
+        let imported = if content_unchanged {
+            let mut layer = old_layer.expect("content unchanged requires old layer");
+            layer.meta = meta;
+            layer
+        } else {
+            self.load_layer_arena(&meta, offset, len, Vec::new())?
+        };
+        let stack = meta.stack as usize;
+        if stack > self.layers.len() {
+            return Err("present stack index out of range".to_string());
+        }
+        self.layers.insert(stack, imported);
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        let damage = old_rect
-            .unwrap_or(Rect::EMPTY)
-            .union(new_rect)
-            .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
-        self.render_present(meta.surface, damage)?;
-        self.report_presentation(seq)
+        self.finish_single_update(
+            seq,
+            old_meta,
+            meta,
+            content_unchanged,
+            order_changed,
+            content_unchanged,
+        )
     }
 
     fn handle_remove(&mut self, seq: u64, surface: SurfaceKey) -> WorkerResult<()> {
-        let old = self.layers.remove(&surface);
+        let old_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.meta.surface == surface);
+        let old = old_index.map(|index| self.layers.remove(index));
         if !self.initialized {
             self.render_full()?;
-            self.send_completion(seq)?;
+            self.send_completion(seq, PresentedStats::full())?;
             return Ok(());
         }
+        let mut wrote = false;
         if let Some(old) = old {
             let damage = layer_rect(old.meta()).clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
             if !damage.is_empty() {
-                let visible = !self.covered_above(surface, damage);
-                if visible {
+                let higher_start = old_index.unwrap_or(0).min(self.layers.len());
+                if !self.covered_above(higher_start, damage) {
                     self.render_full()?;
+                    wrote = true;
                 }
             }
         }
-        self.send_completion(seq)?;
+        let stats = if wrote {
+            PresentedStats::full()
+        } else {
+            PresentedStats::skipped(0)
+        };
+        self.send_completion(seq, stats)?;
         Ok(())
     }
 
-    fn report_presentation(&mut self, seq: u64) -> WorkerResult<Option<String>> {
+    fn report_presentation(
+        &mut self,
+        seq: u64,
+        stats: PresentedStats,
+    ) -> WorkerResult<Option<String>> {
         report_presentation_with_fault(
             self.ipc.as_fd(),
             &mut self.send_buf,
@@ -599,6 +695,7 @@ impl GlesWorker {
             seq,
             self.frame_seq,
             self.started,
+            stats,
         )
     }
 
@@ -701,7 +798,7 @@ pub fn run_gles_worker(opts: WorkerOptions) -> Result<(), String> {
         epoch: opts.epoch,
         ipc,
         output,
-        layers: BTreeMap::new(),
+        layers: Vec::new(),
         import_mapped: opts.import_mapped,
         import_buf: None,
         arena,
@@ -764,6 +861,7 @@ mod tests {
                 connection: ConnectionId(1),
                 surface: 1,
             },
+            snapshot: crate::core::SnapshotId(1),
             generation: 1,
             width: 160,
             height: 120,
@@ -772,12 +870,14 @@ mod tests {
             tile_width: 160,
             tile_height: 120,
             format: PixelFormat::Xrgb8888,
+            stack: 0,
         };
         let meta2 = LayerMeta {
             surface: SurfaceKey {
                 connection: ConnectionId(1),
                 surface: 2,
             },
+            snapshot: crate::core::SnapshotId(2),
             generation: 1,
             width: 40,
             height: 30,
@@ -786,6 +886,7 @@ mod tests {
             tile_width: 40,
             tile_height: 30,
             format: PixelFormat::Xrgb8888,
+            stack: 1,
         };
         let px1 = xrgb_pattern(160, 120, 1);
         let px2 = xrgb_pattern(40, 30, 9);

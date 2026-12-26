@@ -409,6 +409,49 @@ impl SessionCore {
         self.restore_commits.len()
     }
 
+    /// Complete visible layer set in the authority's explicit stacking order
+    /// (bottom to top). WM transactions carry the WM window order; the
+    /// unmanaged mode keeps the documented deterministic ascending
+    /// `SurfaceKey` convention. Used for `Hello` restoration, the in-process
+    /// presenter and tests.
+    pub fn visible_layers_ordered(&self) -> Vec<Layer> {
+        if !self.visible_order.is_empty() {
+            return self
+                .visible_order
+                .iter()
+                .filter(|key| self.visible.contains(key))
+                .filter_map(|key| self.scene.get(key).copied())
+                .collect();
+        }
+        self.scene
+            .iter()
+            .filter(|(key, _)| self.visible.contains(key))
+            .map(|(_, layer)| *layer)
+            .collect()
+    }
+
+    /// Explicit stacking index (bottom = 0) of a visible surface, if present.
+    pub fn visible_stack_index(&self, surface: SurfaceKey) -> Option<u32> {
+        if !self.visible_order.is_empty() {
+            return self
+                .visible_order
+                .iter()
+                .position(|key| *key == surface)
+                .and_then(|index| u32::try_from(index).ok());
+        }
+        let mut index = 0u32;
+        for key in self.scene.keys() {
+            if !self.visible.contains(key) {
+                continue;
+            }
+            if *key == surface {
+                return Some(index);
+            }
+            index = index.saturating_add(1);
+        }
+        None
+    }
+
     /// Snapshots still referenced by the scene, an in-flight use or an
     /// intervening commit waiting to be presented after restoration.
     pub fn live_snapshots(&self) -> BTreeSet<SnapshotId> {
@@ -567,12 +610,7 @@ impl SessionCore {
                         scene_generation: self.scene_generation,
                     });
                     self.phase = WorkerPhase::Recovering;
-                    let layers: Vec<Layer> = self
-                        .scene
-                        .iter()
-                        .filter(|(surface, _)| self.visible.contains(surface))
-                        .map(|(_, layer)| *layer)
-                        .collect();
+                    let layers = self.visible_layers_ordered();
                     effects.push(Effect::SendHello { epoch, seq, layers });
                     for snapshot in superseded {
                         if !self.snapshot_referenced(snapshot) {
@@ -1982,5 +2020,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn explicit_wm_order_is_preserved_across_scene_updates_and_hello() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        ready_and_restore(&mut core);
+        let a = layer(1, 10, 1);
+        let b = layer(2, 20, 1);
+        let effects = wm_transaction(&mut core, Some(a), vec![], vec![a], false).unwrap();
+        let (seq, _) = send_scene(&effects).expect("a scene");
+        core.reduce(Event::WorkerPresented {
+            epoch: WorkerEpoch(1),
+            seq,
+        })
+        .unwrap();
+        // WM visible order [b(surface 2), a(surface 1)] is deliberately opposite
+        // to the ascending surface-id order.
+        let effects = wm_transaction(&mut core, Some(b), vec![], vec![b, a], false).unwrap();
+        let (seq, layers) = send_scene(&effects).expect("reordered scene");
+        assert_eq!(layers, vec![b, a]);
+        assert_eq!(core.visible_stack_index(b.surface), Some(0));
+        assert_eq!(core.visible_stack_index(a.surface), Some(1));
+        assert_eq!(core.visible_layers_ordered(), vec![b, a]);
+        core.reduce(Event::WorkerPresented {
+            epoch: WorkerEpoch(1),
+            seq,
+        })
+        .unwrap();
+        // Recovery Hello preserves the authority's explicit order.
+        core.reduce(Event::WorkerFailed {
+            epoch: WorkerEpoch(1),
+            reason: FailureReason::Exit,
+        })
+        .unwrap();
+        let effects = core
+            .reduce(Event::WorkerReady {
+                epoch: WorkerEpoch(2),
+            })
+            .unwrap();
+        let hello = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendHello { layers, .. } => Some(layers.clone()),
+                _ => None,
+            })
+            .expect("hello");
+        assert_eq!(hello, vec![b, a]);
+        let restore_seq = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SendHello { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        core.reduce(Event::WorkerPresented {
+            epoch: WorkerEpoch(2),
+            seq: restore_seq,
+        })
+        .unwrap();
+        // Reversing the explicit order is a real scene-order change.
+        let effects = wm_transaction(&mut core, None, vec![], vec![a, b], false).unwrap();
+        let (_, layers) = send_scene(&effects).expect("reverse scene");
+        assert_eq!(layers, vec![a, b]);
+
+        // Unmanaged commits retain the documented deterministic ascending
+        // SurfaceKey stacking convention independent of commit order.
+        let mut unmanaged = SessionCore::new(WorkerEpoch(1));
+        ready_and_restore(&mut unmanaged);
+        let high = layer(9, 90, 1);
+        let low = layer(2, 20, 1);
+        unmanaged.reduce(Event::Commit { layer: high }).unwrap();
+        unmanaged.reduce(Event::Commit { layer: low }).unwrap();
+        assert_eq!(unmanaged.visible_layers_ordered(), vec![low, high]);
+        assert_eq!(unmanaged.visible_stack_index(low.surface), Some(0));
+        assert_eq!(unmanaged.visible_stack_index(high.surface), Some(1));
     }
 }

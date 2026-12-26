@@ -18,16 +18,18 @@ use rustix::net::{
 
 use crate::arena::{ARENA_PAGE, MAX_ARENA_BYTES};
 use crate::core::{
-    PixelFormat, SurfaceKey, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES, MAX_SURFACE_DIM,
+    PixelFormat, SnapshotId, SurfaceKey, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES,
+    MAX_SURFACE_DIM,
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 3;
+pub const IPC_VERSION: u16 = 4;
 pub const IPC_HEADER_LEN: usize = 64;
-const LAYER_RECORD_LEN: usize = 56;
-const ARENA_LAYER_RECORD_LEN: usize = 72;
-const PRESENT_PAYLOAD_LEN: usize = 32;
-const PRESENT_ARENA_PAYLOAD_LEN: usize = 48;
+const LAYER_RECORD_LEN: usize = 64;
+const ARENA_LAYER_RECORD_LEN: usize = 80;
+const PRESENT_PAYLOAD_LEN: usize = 40;
+const PRESENT_ARENA_PAYLOAD_LEN: usize = 56;
+const PRESENTED_PAYLOAD_LEN: usize = 16;
 const MAX_ERROR_TEXT: usize = 512;
 
 pub const KIND_HELLO: u16 = 1;
@@ -45,6 +47,9 @@ pub const KIND_ERROR: u16 = 12;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayerMeta {
     pub surface: SurfaceKey,
+    /// Authority-owned snapshot identity. Reused together with the remaining
+    /// content metadata to avoid re-importing unchanged layers.
+    pub snapshot: SnapshotId,
     pub generation: u64,
     pub width: u32,
     pub height: u32,
@@ -55,6 +60,61 @@ pub struct LayerMeta {
     pub tile_width: u32,
     pub tile_height: u32,
     pub format: PixelFormat,
+    /// Explicit authority stacking index (bottom = 0). Scene/Hello layer
+    /// vectors are in authority order and carry the matching index; a single
+    /// `Present` uses it to place/keep the layer at the authority's position.
+    pub stack: u32,
+}
+
+/// Presentation-path work counters reported with `Presented`. They are
+/// bounded scalars used for receipts/status checks, never pixels or payloads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentedStats {
+    /// Pixels recomposed into the output for this presentation (0 for skip).
+    pub composed_pixels: u32,
+    /// Layers whose imported snapshot was reused unchanged (not re-imported).
+    pub reused_layers: u32,
+    pub full_recompose: bool,
+    pub damage_recompose: bool,
+    pub skipped_compose: bool,
+}
+
+impl PresentedStats {
+    pub fn full() -> Self {
+        Self {
+            composed_pixels: crate::core::OUTPUT_WIDTH * crate::core::OUTPUT_HEIGHT,
+            reused_layers: 0,
+            full_recompose: true,
+            damage_recompose: false,
+            skipped_compose: false,
+        }
+    }
+
+    pub fn skipped(reused_layers: u32) -> Self {
+        Self {
+            composed_pixels: 0,
+            reused_layers,
+            full_recompose: false,
+            damage_recompose: false,
+            skipped_compose: true,
+        }
+    }
+
+    pub fn damage(reused_layers: u32, area: u32) -> Self {
+        Self {
+            composed_pixels: area,
+            reused_layers,
+            full_recompose: false,
+            damage_recompose: true,
+            skipped_compose: false,
+        }
+    }
+
+    fn flags(self) -> u32 {
+        u32::from(self.full_recompose)
+            | (u32::from(self.damage_recompose) << 1)
+            | (u32::from(self.skipped_compose) << 2)
+    }
 }
 
 impl LayerMeta {
@@ -131,6 +191,7 @@ pub enum Message {
         seq: u64,
         frame_seq: u64,
         timestamp_ns: u64,
+        stats: PresentedStats,
     },
     Error {
         epoch: u64,
@@ -280,6 +341,9 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     {
         return Err(IpcError::Protocol("invalid tile dimension"));
     }
+    if meta.stack as usize >= MAX_LAYERS {
+        return Err(IpcError::Protocol("invalid stack index"));
+    }
     Ok(())
 }
 
@@ -308,6 +372,7 @@ fn validate_arena_slice(meta: &LayerMeta, offset: u64, len: u64) -> Result<(), I
 fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_u64(out, meta.surface.connection.0);
     put_u64(out, meta.surface.surface);
+    put_u64(out, meta.snapshot.0);
     put_u64(out, meta.generation);
     put_u32(out, meta.width);
     put_u32(out, meta.height);
@@ -316,12 +381,13 @@ fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_i32(out, meta.x);
     put_i32(out, meta.y);
     put_u32(out, meta.format.to_wl());
-    put_u32(out, 0);
+    put_u32(out, meta.stack);
 }
 
 fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
     let connection = cur.u64()?;
     let surface = cur.u64()?;
+    let snapshot = cur.u64()?;
     let generation = cur.u64()?;
     let width = cur.u32()?;
     let height = cur.u32()?;
@@ -330,10 +396,7 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
     let x = cur.i32()?;
     let y = cur.i32()?;
     let format_raw = cur.u32()?;
-    let reserved = cur.u32()?;
-    if reserved != 0 {
-        return Err(IpcError::Protocol("nonzero reserved field"));
-    }
+    let stack = cur.u32()?;
     let format =
         PixelFormat::from_wl(format_raw).ok_or(IpcError::Protocol("unsupported pixel format"))?;
     let meta = LayerMeta {
@@ -341,6 +404,7 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
             connection: crate::core::ConnectionId(connection),
             surface,
         },
+        snapshot: SnapshotId(snapshot),
         generation,
         width,
         height,
@@ -349,6 +413,7 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
         tile_width,
         tile_height,
         format,
+        stack,
     };
     validate_layer_meta(&meta)?;
     Ok(meta)
@@ -372,8 +437,11 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            for layer in layers {
+            for (index, layer) in layers.iter().enumerate() {
                 validate_layer_meta(layer)?;
+                if layer.stack as usize != index {
+                    return Err(IpcError::Protocol("hello layer stack order mismatch"));
+                }
                 encode_layer_meta(out, layer);
             }
             (KIND_HELLO, *epoch, *seq, layers.len() as u64, 0, 0, 0)
@@ -387,7 +455,8 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.tile_width);
             put_u32(out, layer.tile_height);
             put_u32(out, layer.format.to_wl());
-            put_u32(out, 0);
+            put_u32(out, layer.stack);
+            put_u64(out, layer.snapshot.0);
             (
                 KIND_PRESENT,
                 *epoch,
@@ -402,8 +471,11 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            for layer in layers {
+            for (index, layer) in layers.iter().enumerate() {
                 validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
+                if layer.meta.stack as usize != index {
+                    return Err(IpcError::Protocol("hello arena layer stack order mismatch"));
+                }
                 encode_layer_meta(out, &layer.meta);
                 put_u64(out, layer.offset);
                 put_u64(out, layer.len);
@@ -414,8 +486,11 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            for layer in layers {
+            for (index, layer) in layers.iter().enumerate() {
                 validate_layer_meta(layer)?;
+                if layer.stack as usize != index {
+                    return Err(IpcError::Protocol("scene layer stack order mismatch"));
+                }
                 encode_layer_meta(out, layer);
             }
             (KIND_SCENE, *epoch, *seq, layers.len() as u64, 0, 0, 0)
@@ -424,8 +499,11 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            for layer in layers {
+            for (index, layer) in layers.iter().enumerate() {
                 validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
+                if layer.meta.stack as usize != index {
+                    return Err(IpcError::Protocol("scene arena layer stack order mismatch"));
+                }
                 encode_layer_meta(out, &layer.meta);
                 put_u64(out, layer.offset);
                 put_u64(out, layer.len);
@@ -447,7 +525,8 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.tile_width);
             put_u32(out, layer.tile_height);
             put_u32(out, layer.format.to_wl());
-            put_u32(out, 0);
+            put_u32(out, layer.stack);
+            put_u64(out, layer.snapshot.0);
             put_u64(out, *offset);
             put_u64(out, *len);
             (
@@ -481,15 +560,22 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             seq,
             frame_seq,
             timestamp_ns,
-        } => (
-            KIND_PRESENTED,
-            *epoch,
-            *seq,
-            *frame_seq,
-            *timestamp_ns,
-            0,
-            0,
-        ),
+            stats,
+        } => {
+            put_u32(out, stats.composed_pixels);
+            put_u32(out, stats.reused_layers);
+            put_u32(out, stats.flags());
+            put_u32(out, 0);
+            (
+                KIND_PRESENTED,
+                *epoch,
+                *seq,
+                *frame_seq,
+                *timestamp_ns,
+                0,
+                0,
+            )
+        }
         Message::Error {
             epoch,
             code,
@@ -570,8 +656,12 @@ pub fn decode_message(
                 return Err(IpcError::Protocol("hello payload length"));
             }
             let mut layers = Vec::with_capacity(count);
-            for _ in 0..count {
-                layers.push(decode_layer_meta(&mut payload)?);
+            for index in 0..count {
+                let meta = decode_layer_meta(&mut payload)?;
+                if meta.stack as usize != index {
+                    return Err(IpcError::Protocol("hello layer stack order mismatch"));
+                }
+                layers.push(meta);
             }
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing hello bytes"));
@@ -592,10 +682,8 @@ pub fn decode_message(
             let tile_width = payload.u32()?;
             let tile_height = payload.u32()?;
             let format_raw = payload.u32()?;
-            let reserved = payload.u32()?;
-            if reserved != 0 {
-                return Err(IpcError::Protocol("nonzero present reserved"));
-            }
+            let stack = payload.u32()?;
+            let snapshot = payload.u64()?;
             let format = PixelFormat::from_wl(format_raw)
                 .ok_or(IpcError::Protocol("unsupported pixel format"))?;
             let layer = LayerMeta {
@@ -603,6 +691,7 @@ pub fn decode_message(
                     connection: crate::core::ConnectionId(arg0),
                     surface: arg1,
                 },
+                snapshot: SnapshotId(snapshot),
                 generation: arg2,
                 width,
                 height,
@@ -611,6 +700,7 @@ pub fn decode_message(
                 tile_width,
                 tile_height,
                 format,
+                stack,
             };
             validate_layer_meta(&layer)?;
             Message::Present { epoch, seq, layer }
@@ -627,8 +717,11 @@ pub fn decode_message(
                 return Err(IpcError::Protocol("hello arena payload length"));
             }
             let mut layers = Vec::with_capacity(count);
-            for _ in 0..count {
+            for index in 0..count {
                 let meta = decode_layer_meta(&mut payload)?;
+                if meta.stack as usize != index {
+                    return Err(IpcError::Protocol("hello arena layer stack order mismatch"));
+                }
                 let offset = payload.u64()?;
                 let len = payload.u64()?;
                 validate_arena_slice(&meta, offset, len)?;
@@ -651,8 +744,12 @@ pub fn decode_message(
                 return Err(IpcError::Protocol("scene payload length"));
             }
             let mut layers = Vec::with_capacity(count);
-            for _ in 0..count {
-                layers.push(decode_layer_meta(&mut payload)?);
+            for index in 0..count {
+                let meta = decode_layer_meta(&mut payload)?;
+                if meta.stack as usize != index {
+                    return Err(IpcError::Protocol("scene layer stack order mismatch"));
+                }
+                layers.push(meta);
             }
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing scene bytes"));
@@ -671,8 +768,11 @@ pub fn decode_message(
                 return Err(IpcError::Protocol("scene arena payload length"));
             }
             let mut layers = Vec::with_capacity(count);
-            for _ in 0..count {
+            for index in 0..count {
                 let meta = decode_layer_meta(&mut payload)?;
+                if meta.stack as usize != index {
+                    return Err(IpcError::Protocol("scene arena layer stack order mismatch"));
+                }
                 let offset = payload.u64()?;
                 let len = payload.u64()?;
                 validate_arena_slice(&meta, offset, len)?;
@@ -697,10 +797,8 @@ pub fn decode_message(
             let tile_width = payload.u32()?;
             let tile_height = payload.u32()?;
             let format_raw = payload.u32()?;
-            let reserved = payload.u32()?;
-            if reserved != 0 {
-                return Err(IpcError::Protocol("nonzero present arena reserved"));
-            }
+            let stack = payload.u32()?;
+            let snapshot = payload.u64()?;
             let offset = payload.u64()?;
             let len = payload.u64()?;
             let format = PixelFormat::from_wl(format_raw)
@@ -710,6 +808,7 @@ pub fn decode_message(
                     connection: crate::core::ConnectionId(arg0),
                     surface: arg1,
                 },
+                snapshot: SnapshotId(snapshot),
                 generation: arg2,
                 width,
                 height,
@@ -718,6 +817,7 @@ pub fn decode_message(
                 tile_width,
                 tile_height,
                 format,
+                stack,
             };
             validate_arena_slice(&layer, offset, len)?;
             Message::PresentArena {
@@ -755,14 +855,32 @@ pub fn decode_message(
             Message::Ready { epoch }
         }
         KIND_PRESENTED => {
-            if arg2 != 0 || arg3 != 0 || payload_len != 0 {
-                return Err(IpcError::Protocol("presented trailing data"));
+            if arg2 != 0 || arg3 != 0 || payload_len != PRESENTED_PAYLOAD_LEN {
+                return Err(IpcError::Protocol("presented payload length"));
             }
+            let composed_pixels = payload.u32()?;
+            let reused_layers = payload.u32()?;
+            let flags = payload.u32()?;
+            let reserved = payload.u32()?;
+            if reserved != 0 {
+                return Err(IpcError::Protocol("nonzero presented reserved"));
+            }
+            if flags & !0b111 != 0 {
+                return Err(IpcError::Protocol("invalid presented flags"));
+            }
+            let stats = PresentedStats {
+                composed_pixels,
+                reused_layers,
+                full_recompose: flags & 1 != 0,
+                damage_recompose: flags & 2 != 0,
+                skipped_compose: flags & 4 != 0,
+            };
             Message::Presented {
                 epoch,
                 seq,
                 frame_seq: arg0,
                 timestamp_ns: arg1,
+                stats,
             }
         }
         KIND_ERROR => {
@@ -907,6 +1025,7 @@ mod tests {
                 connection: crate::core::ConnectionId(1),
                 surface: 2,
             },
+            snapshot: SnapshotId(11),
             generation: 3,
             width: 16,
             height: 8,
@@ -915,7 +1034,57 @@ mod tests {
             tile_width: 12,
             tile_height: 6,
             format: PixelFormat::Xrgb8888,
+            stack: 0,
         }
+    }
+
+    #[test]
+    fn presented_stats_roundtrip_and_stack_order_validation() {
+        let stats = PresentedStats {
+            composed_pixels: 1234,
+            reused_layers: 2,
+            full_recompose: false,
+            damage_recompose: true,
+            skipped_compose: false,
+        };
+        let msg = Message::Presented {
+            epoch: 1,
+            seq: 2,
+            frame_seq: 3,
+            timestamp_ns: 4,
+            stats,
+        };
+        let bytes = encode_message(&msg).unwrap();
+        let (decoded, fds) = decode_message(&bytes, vec![]).unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(decoded, msg);
+
+        // Scene layer vectors must carry the matching authority stack index.
+        let other = LayerMeta {
+            surface: SurfaceKey {
+                connection: crate::core::ConnectionId(1),
+                surface: 3,
+            },
+            ..meta()
+        };
+        let ordered = Message::Scene {
+            epoch: 1,
+            seq: 2,
+            layers: vec![meta(), LayerMeta { stack: 1, ..other }],
+        };
+        let bytes = encode_message(&ordered).unwrap();
+        let fd1 = rustix::fs::memfd_create("stack1", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let fd2 = rustix::fs::memfd_create("stack2", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        assert_eq!(decode_message(&bytes, vec![fd1, fd2]).unwrap().0, ordered);
+        let wrong = Message::Scene {
+            epoch: 1,
+            seq: 2,
+            layers: vec![meta(), other],
+        };
+        assert!(matches!(
+            encode_message(&wrong),
+            Err(IpcError::Protocol("scene layer stack order mismatch"))
+        ));
     }
 
     #[test]
@@ -1140,6 +1309,7 @@ mod tests {
                 seq: 2,
                 frame_seq: 3,
                 timestamp_ns: 4,
+                stats: PresentedStats::full(),
             })
             .unwrap(),
             encode_message(&Message::Error {

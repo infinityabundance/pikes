@@ -234,6 +234,7 @@ fn layer_meta() -> LayerMeta {
             connection: ConnectionId(1),
             surface: 1,
         },
+        snapshot: pikes::core::SnapshotId(1),
         generation: 1,
         width: FIXTURE_WIDTH,
         height: FIXTURE_HEIGHT,
@@ -242,6 +243,7 @@ fn layer_meta() -> LayerMeta {
         tile_width: FIXTURE_WIDTH,
         tile_height: FIXTURE_HEIGHT,
         format: PixelFormat::Xrgb8888,
+        stack: 0,
     }
 }
 

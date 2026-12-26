@@ -3045,3 +3045,135 @@ integration or model is implemented.
   a different transaction/input model (update the pure reducer, session
   candidate handling and this court with fresh artifacts before claiming the
   100k WM path).
+
+## D45 — Separate unmap from destroy, preserve explicit scene stacking order, and reuse unchanged layers with damage recomposition
+
+- **Decision (reviewer pre-layer-shell correctness fixes):**
+  1. **Unmap vs destroy lifecycle.** A mapped `xdg_toplevel` null-buffer commit
+     (`BufferAssignment::Removed`) now calls `SessionState::unmap_surface_key`:
+     remove the retained scene/WM window membership (re-tile remaining visible
+     windows, deterministic focus fallback, proper keyboard/pointer leave/enter
+     through `wm_sync_input`/`input_remove_toplevel`), retire snapshots under
+     the existing unreferenced ownership rule, and reset per-mapping configure
+     state (`initial_configure_sent=false`, `configured=false`, configured
+     size/active cleared). It **keeps** `wl_surface`/`xdg_surface`/
+     `xdg_toplevel` protocol objects, role, `xdg_records`, connection identity,
+     generation entry and configure/ack serial plus consumed-ack watermark.
+     Per pinned wayland-protocols 0.32.8 (`xdg-shell.xml`): a newly-unmapped
+     surface must perform the initial bufferless commit again before attaching
+     a buffer and handle the fresh configure; serial monotonicity and consumed
+     serials are per-surface, so re-acking an old/consumed serial remains
+     `invalid_serial` (code 4) and a buffer commit before the new configure
+     ack raises `unconfigured_buffer` (code 3). `remove_surface_key` remains
+     the Destroy/client-disconnect path and retires identity/maps/xdg records/
+     generations as before; explicit `xdg_toplevel.destroy` unmaps the role
+     immediately (unmanaged mode now also removes its scene layer) and
+     roleless/cursor/subsurface null-buffer commits complete callbacks without
+     destroying the `wl_surface` identity. WM unmap/remap runs through the
+     existing D42 `WmTransaction` deferral/coalescing path: a deferred unmap
+     stays one bounded pending target, preserves accepted WM/input/configure
+     state until admission, converges to intended==presented==input-routing,
+     and preserves identity for a remap after convergence/worker replacement
+     over the same connection.
+  2. **Explicit scene stacking order end-to-end.** IPC version 4 adds
+     `LayerMeta.snapshot: SnapshotId` and `LayerMeta.stack: u32` (layer record
+     64 B, arena 80 B, Present 40 B, PresentArena 56 B). Authority `Scene`/
+     `SceneArena`/`Hello`/`HelloArena` layer vectors are explicit bottom→top
+     order; scene/hello `stack` must equal vector index (validated on encode
+     and decode), and `Present`/`PresentArena` carry the target stack index.
+     Authority order is documented: unmanaged mode keeps deterministic
+     ascending-`SurfaceKey` stacking; `--wm` uses stable WM window order (which
+     can be opposite to surface ids and changes with swap/move/workspace).
+     `SessionCore::visible_layers_ordered`/`visible_stack_index` provide the
+     authority order for `Hello`, `Present`, in-process rendering and tests.
+     The software and GL workers store layers in an ordered `Vec` (not a
+     `BTreeMap` keyed by `SurfaceKey`) and iterate it for composition,
+     occlusion, damage bounds and hit-test semantics; the guest DRM worker is
+     updated to ordered vectors too. `Present` inserts/keeps layers at the
+     explicit stack index. The independent tests-only scalar oracle in
+     `src/backend/software.rs` (`scalar_render`/`scalar_damage`) is exposed to
+     worker unit tests and verifies overlapping opposite-id order (including
+     Hello restoration).
+  3. **Unchanged-layer reuse and damage-limited recomposition.** Worker layer
+     identity is `(surface, snapshot id, generation, geometry/tile/format)`
+     ignoring the ordering-only `stack`. On `Scene`/`SceneArena`/`Hello` an
+     unchanged layer keeps its prior pixel import and drops/ignores the
+     incoming descriptor (copy/mapped) without reading; arena reuse also
+     requires matching `(offset, len)` and still validates the slice. The
+     authority still sends unchanged layers in the complete message, so arena
+     slot pinning/retirement/quarantine/`WorkerSceneShadow` superseding-ack
+     rules are untouched. When ordering/membership are unchanged, the worker
+     recomposes only the clipped union of old/new rects for changed/added/
+     removed layers (same damage/occlusion rule as `Present`/`Remove`);
+     order/membership changes, uninitialized history and `Hello` take the
+     full-recompose path. Identical scenes/updates and fully occluded/offscreen
+     damage skip composition and output publication while still sending
+     `Presented`/completing callbacks. `Presented` gains a fixed 16-byte stats
+     payload (`composed_pixels`, `reused_layers`, full/damage/skipped flags) and
+     status exposes cumulative/last worker counters; stale/duplicate/unknown
+     completions do not update them. The in-process benchmark presenter now
+     iterates the authority's ordered layers too.
+- **Why:** the prior code called `remove_surface_key` from the null-buffer
+  commit path, destroying protocol identity so real clients could not unmap
+  and remap with the same xdg objects. The Scene/Hello handlers reconstructed
+  `BTreeMap<SurfaceKey, _>` maps, so worker drawing order depended on surface
+  ids rather than the authority's explicit order (invisible for non-overlapping
+  WM tiles, wrong for overlapping surfaces/layer-shell-style stacking and WM
+  swap order). Full reimport/full recompose on every Scene update is also
+  unnecessary for single-window updates and is avoidable while keeping the
+  complete-scene atomic messages and arena ownership rules unchanged.
+- **Alternatives:** keep destroying identity on null buffer and require clients
+  to recreate objects (rejected: violates normative xdg-shell unmap/remap and
+  breaks real clients); reset configure serials/watermark on unmap (rejected:
+  allows replay of consumed acks and breaks monotonic serial validation);
+  defer configure-state reset until WM admission (rejected: a remap handshake
+  attempted while an unmap transaction is deferred would see stale configure
+  state; protocol reset is immediate while accepted WM/input/configures stay
+  atomic); introduce a new delta-scene IPC message instead of reusing the
+  complete ordered Scene with worker-side reuse (rejected for this increment:
+  complete scenes keep atomic worker apply/ack and simplify superseding/arena
+  ownership; reuse avoids descriptor reads and GL/texture work without
+  changing ownership); add a separate layer-order side table/wire field on
+  every old message (rejected: `stack` is already explicit in `LayerMeta` and
+  vector order is authoritative; Present only needs its target index);
+  reorder by surface id in the worker (rejected: violates authority ordering);
+  recompose full output on any Scene content change (rejected: single-window
+  content updates should damage only the changed tile); implement layer-shell
+  now (rejected: no observed shell use case yet; this fix only makes order
+  explicit for it).
+- **Risk / honest limits:** headless software worker (plus the feature-gated
+  software-GL worker order path and guest DRM worker compile/order update)
+  only; no layer-shell/panel yet, no floating/overlapping WM layout (WM tiles
+  remain non-overlapping), no production WM/Hyprland emulation, no physical
+  GPU/DRM/seat/input/lock. `Present`/`Scene` copy transport still passes one fd
+  per visible layer (authority includes unchanged layers); worker reuse
+  avoids reading/importing them but does not remove descriptor passing from
+  the copy transport. `Presented.stats` is bounded observational metadata, not
+  a performance claim. The full 100k extended campaign was not rerun (no
+  production recovery state machine changed beyond stats accounting and the
+  shared IPC/scene paths); a bounded 1000-recovery WM shard smoke and a short
+  guest `drm-session-court --count 1` ran instead. Foot remains the only real
+  app and its existing court has no explicit unmap-driven scenario; the raw
+  xdg-shell tests and deterministic WM clients cover unmap/remap.
+- **Acceptance (fresh bounded-lab artifacts in `docs/evidence.md`):**
+  `./lab/run test` PASS **149 passed + 5 ignored** (`test-1798243061`);
+  `faults` 101/101 copy+arena (`faults-1798243092`); `wm-court` 2/2
+  (`wm-court-1798243094`); `app-court` 2/2 (`app-court-1798243095`); `seam`
+  PASS (`seam-1798243101`); `gl-seam` PASS 5/5 + 101 GL recoveries
+  (`gl-seam-1798243107`); `faults-extended --suite wm --shard 0 --shards 100
+  --debug` PASS 1000/1000 (`faults-extended-1798243139`); release `bench` 8/8
+  three paired samples (`bench-1798243154/164/167`, informational split budget
+  FAIL unchanged); short guest `drm-session-court --count 1` PASS
+  (`drm-session-court-1798243180`, synthetic TCG/VKMS only); fmt-fix/fmt/
+  clippy PASS. Authority boundary remains 8/8 and free of renderer/DRM/EGL/
+  GBM/libseat tokens.
+- **Reverse if:** a later layer-shell/overlapping stacking feature needs an
+  explicit order command or cross-workspace retained order beyond
+  `visible_order` (extend the pure core order state and tests before claiming
+  it); worker-side damage fallback proves insufficient for overlapping/ARGB
+  scenes (keep the full-recompose fallback and add targeted tests); or descriptor
+  passing on copy-transport complete scenes becomes a measured bottleneck (add
+  a bounded delta/reuse wire op with the same authority slot ownership and
+  superseding-ack proof). Keep unmap/destroy separated, the normative
+  remap configure/ack checks, explicit authority stacking order and the
+  independent scalar oracle in any replacement.

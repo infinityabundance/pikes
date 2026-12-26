@@ -564,6 +564,17 @@ impl RawXdgClient {
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
     }
 
+    fn unmap(&mut self, surface: &wl_surface::WlSurface) -> Result<(), String> {
+        surface.attach(None, 0, 0);
+        surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn commit_empty(&mut self, surface: &wl_surface::WlSurface) -> Result<(), String> {
+        surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
     fn commit_buffer(
         &mut self,
         surface: &wl_surface::WlSurface,
@@ -847,5 +858,189 @@ fn surface_destroyed_before_ack_is_cleaned_without_error() {
     .expect("fresh surface output");
     assert!(raw.conn.protocol_error().is_none());
     assert_eq!(sess.status()["rejected_commits"], "0");
+    sess.quit();
+}
+
+#[test]
+fn unmap_keeps_xdg_identity_and_remap_requires_initial_configure_ack() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut raw = RawXdgClient::connect(&sess.socket_path).expect("raw connect");
+    let (surface, xdg_surface, toplevel, s1) = raw.create_toplevel().expect("toplevel");
+    raw.ack(&xdg_surface, s1).expect("ack initial");
+    raw.commit_buffer(&surface, COL_X, 160, 120)
+        .expect("commit initial map");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, p)| p == solid_full_output(COL_X, 160, 120))
+        },
+        T,
+        "initial mapped frame",
+    )
+    .expect("initial mapped output");
+
+    // Unmap via a null buffer commit. Presentation is removed and snapshots
+    // are released, while all protocol objects remain alive.
+    raw.unmap(&surface).expect("unmap request");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, p)| p == expected_empty_output())
+        },
+        T,
+        "unmapped background",
+    )
+    .expect("unmapped output");
+    let st = sess.wait_status(|s| s["snapshots"] == "0", T, "unmap snapshot release");
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connections"], "1");
+    assert!(surface.is_alive() && xdg_surface.is_alive() && toplevel.is_alive());
+
+    // Normative remap: commit without a buffer again, wait for a fresh
+    // configure serial, acknowledge it, then attach a buffer.
+    let before = raw.state.configure_serials.len();
+    raw.commit_empty(&surface).expect("remap initial commit");
+    raw.pump_until(
+        |s| s.configure_serials.len() > before,
+        T,
+        "remap initial configure",
+    )
+    .expect("remap configure delivered");
+    let s2 = *raw.state.configure_serials.last().unwrap();
+    assert!(
+        s2 > s1,
+        "configure serials stay monotonic across unmap: {s1} then {s2}"
+    );
+    raw.ack(&xdg_surface, s2).expect("ack remap configure");
+    raw.commit_buffer(&surface, COL_Y, 160, 120)
+        .expect("commit remap buffer");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, p)| p == solid_full_output(COL_Y, 160, 120))
+        },
+        T,
+        "remapped frame",
+    )
+    .expect("remapped output");
+    let st = sess.status();
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(st["active_connections"], "1");
+    assert_eq!(st["commits"], "2");
+    assert_eq!(st["rejected_commits"], "0");
+    assert_eq!(st["stale_rejected"], "0");
+    assert_eq!(st["duplicates_ignored"], "0");
+
+    // Destroying the reused objects after the remap cleans up fully and a new
+    // role surface on the same connection still works.
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    raw.conn.flush().expect("flush destroy after remap");
+    raw.pump_for(Duration::from_millis(30));
+    assert!(raw.conn.protocol_error().is_none());
+    let st = sess.wait_status(
+        |s| s["snapshots"] == "0" && s["active_connections"] == "1",
+        T,
+        "destroy after remap cleanup",
+    );
+    assert_eq!(st["accepted_connections"], "1");
+    let (surface2, xdg2, _t2, s3) = raw.create_toplevel().expect("fresh toplevel");
+    raw.ack(&xdg2, s3).expect("ack fresh");
+    raw.commit_buffer(&surface2, COL_X, 160, 120)
+        .expect("commit fresh");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, p)| p == solid_full_output(COL_X, 160, 120))
+        },
+        T,
+        "fresh surface after destroy",
+    )
+    .expect("fresh output");
+    assert!(raw.conn.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn remap_buffer_commit_before_new_ack_raises_unconfigured_buffer() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut raw = RawXdgClient::connect(&sess.socket_path).expect("raw connect");
+    let (surface, xdg_surface, _toplevel, s1) = raw.create_toplevel().expect("toplevel");
+    raw.ack(&xdg_surface, s1).expect("ack initial");
+    raw.commit_buffer(&surface, COL_X, 160, 120).expect("map");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, p)| p == solid_full_output(COL_X, 160, 120))
+        },
+        T,
+        "mapped",
+    )
+    .expect("mapped output");
+    raw.unmap(&surface).expect("unmap");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, p)| p == expected_empty_output())
+        },
+        T,
+        "unmapped",
+    )
+    .expect("unmapped output");
+    let before = raw.state.configure_serials.len();
+    raw.commit_empty(&surface).expect("remap initial commit");
+    raw.pump_until(|s| s.configure_serials.len() > before, T, "remap configure")
+        .expect("remap configure");
+    // Attaching a buffer before acknowledging the new initial configure must
+    // fail with xdg_surface.unconfigured_buffer (code 3).
+    raw.commit_buffer(&surface, COL_Y, 160, 120)
+        .expect("unacked remap commit request");
+    let error = raw
+        .wait_protocol_error(T)
+        .expect("remap buffer before ack must error");
+    assert_eq!(error.0, 3, "xdg_surface.unconfigured_buffer code");
+    assert_eq!(error.1, "xdg_surface");
+    assert_eq!(sess.status()["accepted_connections"], "1");
+    sess.quit();
+}
+
+#[test]
+fn unmap_preserves_consumed_ack_serial_watermark() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut raw = RawXdgClient::connect(&sess.socket_path).expect("raw connect");
+    let (surface, xdg_surface, _toplevel, s1) = raw.create_toplevel().expect("toplevel");
+    raw.ack(&xdg_surface, s1).expect("ack initial");
+    raw.commit_buffer(&surface, COL_X, 160, 120).expect("map");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, p)| p == solid_full_output(COL_X, 160, 120))
+        },
+        T,
+        "mapped",
+    )
+    .expect("mapped output");
+    raw.unmap(&surface).expect("unmap");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, p)| p == expected_empty_output())
+        },
+        T,
+        "unmapped",
+    )
+    .expect("unmapped output");
+    // The pre-unmap serial was already consumed by the earlier ack; the
+    // watermark survives unmap, so re-acking it is still invalid_serial (4).
+    raw.ack(&xdg_surface, s1).expect("duplicate pre-unmap ack");
+    let error = raw
+        .wait_protocol_error(T)
+        .expect("re-acking consumed pre-unmap serial must error");
+    assert_eq!(error.0, 4, "xdg_surface.invalid_serial code");
+    assert_eq!(error.1, "xdg_surface");
     sess.quit();
 }

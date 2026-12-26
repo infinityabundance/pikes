@@ -83,13 +83,19 @@ deterministic gapless non-overlapping column tiling, authority-owned `Alt+h/l`
 focus, `Alt+Shift+h/l` swap, `Alt+1/2/3` workspace-switch and
 `Alt+Shift+1/2/3` move-to-workspace shortcuts consumed before client dispatch,
 xdg_toplevel tile-size/`activated` configures with xdg-shell configure/ack
-enforcement, destination tile clipping metadata (IPC v3 with atomic
-`Scene`/`SceneArena` transactions), atomic all-or-nothing layout/visibility/
+enforcement, destination tile clipping metadata (IPC v4 with atomic
+`Scene`/`SceneArena` transactions, explicit authority stacking order,
+unchanged-layer import reuse and damage-limited recomposition; D45), atomic all-or-nothing layout/visibility/
 commit transactions under in-flight backpressure (one coalesced bounded target),
 hidden-animation isolation (no worker repaint/IPC for hidden-only commits), and
 hidden-workspace snapshot retention that survives idle and active
 presentation-worker kills with unmodified `foot` terminals plus deterministic
-SHM clients. This is **minimal keyboard tiling/focus/workspaces
+SHM clients. D45 also separates surface unmap from destroy so an `xdg_toplevel`
+can unmap and remap on the same protocol objects (including under D42
+transaction saturation and worker recovery) with normative xdg-shell remap
+configure/ack, and worker layers are stored/composed in authority order
+(verified against the tests-only scalar oracle) rather than sorted by surface
+id. This is **minimal keyboard tiling/focus/workspaces
 only and opt-in**: no floating layout, gaps setting, user keybinding config,
 full WM config, layer-shell/panel, lock/seat/login, physical GPU/input,
 multi-output or broad WM/Hyprland/Quickshell compatibility. There is still no
@@ -153,9 +159,10 @@ G4 is open. This is not a daily-driver compositor yet.
   `a b c Return` → proof `abc`, then `d e Backspace Return` → `d` and
   `buffer`, `d e Backspace Return` → `d` and
   `Shift+a Return` → `A` over the same connection. Default `./lab/run test`
-  includes 7 focused `app_protocol` tests without foot (data-device manager
-  v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard, and raw
-  xdg-shell configure/ack state-machine tests), 136 passed + 5 ignored in
+  includes 10 focused `app_protocol` tests without foot (data-device manager
+  v3/versions, expanded keymap + `xkbcli`, non-toplevel commit guard, raw
+  xdg-shell configure/ack state-machine tests, and D45 unmap/remap identity
+  with fresh remap configure/ack and consumed-watermark checks), 149 passed + 5 ignored in
   total; `app-court` 2/2, FD 12/12, RSS delta ≤4 KiB. One terminal only — no
   broad app compatibility, no clipboard transfer, no popups/subsurface
   composition/CSD, no GPU/seat/lock.
@@ -184,12 +191,21 @@ G4 is open. This is not a daily-driver compositor yet.
   Bound shortcuts (`Alt+h/l`, `Alt+Shift+h/l`, `Alt+1/2/3`,
   `Alt+Shift+1/2/3`) are consumed on the authority input path before client
   dispatch; unbound keys keep the M1 physical/focus-gated semantics.
-  `./lab/run test` includes 8 focused `wm` tests (including the D44
-  consumed-key pending-candidate regression) and 7 `app_protocol` tests
-  (136 passed + 5 ignored total); the extended court's new 100,000-recovery
+  `./lab/run test` includes 12 focused `wm` tests (including the D44
+  consumed-key pending-candidate regression and D45 unmap/remap-under-
+  saturation/recovery plus reuse/damage counters) and 10 `app_protocol` tests
+  (149 passed + 5 ignored total); the extended court's new 100,000-recovery
   WM suite (`./lab/run faults-extended --suite wm`, D44) passes
   100,000/100,000 across seven WM courts/four shards (32 sessions, 625.99 s
-  test wall, 0 failed invariants; `docs/evidence.md`). `./lab/run wm-court`
+  test wall, 0 failed invariants; `docs/evidence.md`). D45 (IPC v4) keeps
+  scene layer vectors/worker layers in explicit authority bottom→top stacking
+  order (WM window order; deterministic ascending `SurfaceKey` unmanaged),
+  reuses unchanged layer imports without reimport, and damages only the
+  clipped old/new rect union on content-only updates (full recompose on
+  order/membership change/`Hello`; identical/covered updates skip publication),
+  with `worker_reused_layers`/`worker_last_composed_pixels` counters exposed
+  in status; unmap/remap works on the same objects across hidden workspaces,
+  worker replacement and transaction saturation. `./lab/run wm-court`
   passes 2/2 with
   two real unmodified `foot` terminals tiled `160×240` (foot rounds its source
   to its cell grid, observed `156×234`), PTY proofs `ab`/`cd`, exact solid
@@ -257,17 +273,27 @@ G4 is open. This is not a daily-driver compositor yet.
   copying, truncated pool SIGBUS, malformed stride, unsupported format) are
   contained to the offending connection/commit; a good client continues.
 - Damage-based incremental composition (`src/backend/software.rs`,
-  `src/backend/worker.rs`): persistent `FrameComposer` with the unchanged
-  full-frame `compose_views_into`/`compose_views` path as an independent pixel
-  oracle; `Present`/`PresentArena` damage is the clipped union of the old and
-  new layer rects; empty damage or damage fully covered by a higher valid opaque
-  Xrgb8888 layer skips composition and output write while still updating layer
-  state and acknowledging completion (callbacks/releases occur once; output
-  header `seq`/pixels stay unchanged); `Remove` completes and reveals only when
-  visible; `Hello`/`HelloArena` recovery forces full recomposition including
-  empty background. XRGB row-copy forces output alpha `0xFF`; ARGB and
-  malformed layers are never assumed opaque. Monolithic and direct benchmark
-  controls use the same damage/occlusion semantics and assert oracle parity.
+  `src/backend/worker.rs`, `src/backend/gles_worker.rs`): persistent
+  `FrameComposer` with the unchanged full-frame `compose_views_into`/`compose_views`
+  path as an independent pixel oracle. Layers are kept in the authority's
+  explicit bottom→top stacking order (IPC v4 `Scene`/`SceneArena` vectors and
+  `LayerMeta.stack`; never sorted by surface id) and overlapping-order output is
+  checked against the independent scalar oracle (D45). Unchanged
+  `(surface, snapshot, generation, geometry/tile/format)` layers reuse their
+  worker import without reimport (arena reuse also requires the same
+  offset/len); content-only `Scene`/`Present` updates recompose only the clipped
+  union of old/new rects (full recompose on order/membership change, uninitialized
+  history or `Hello`; `Presented.stats` counters `worker_full_recomposes`,
+  `worker_damage_recomposes`, `worker_skipped_composes`, `worker_reused_layers`,
+  `worker_last_composed_pixels` exposed in status). Empty damage or damage fully
+  covered by a higher valid opaque Xrgb8888 layer skips composition and output
+  write while still updating layer state and acknowledging completion
+  (callbacks/releases occur once; output header `seq`/pixels stay unchanged);
+  `Remove` completes and reveals only when visible; `Hello`/`HelloArena`
+  recovery forces full recomposition including empty background. XRGB row-copy
+  forces output alpha `0xFF`; ARGB and malformed layers are never assumed opaque.
+  Monolithic and direct benchmark controls use the same damage/occlusion
+  semantics and assert oracle parity.
 - Bounded outbound backpressure (`src/session/mod.rs`): a nonblocking
   authority→worker send that returns `WouldBlock` queues the message with owned
   descriptors in a FIFO capped at `MAX_OUTBOUND_WORKER_MESSAGES = 256` instead
@@ -534,8 +560,10 @@ G4 is open. This is not a daily-driver compositor yet.
   tiling/focus/workspace layer (fixed 3 workspaces, equal columns, fixed Alt
   shortcuts). There is no floating layout, gaps setting, user keybinding or WM
   configuration protocol, multi-output/hotplug, layer-shell/panel, window
-  rules, focus/urgency stacks or Hyprland/Quickshell compatibility. The default
-  session mode remains unmanaged stacked toplevels.
+  rules, focus/urgency stacks or Hyprland/Quickshell compatibility. WM tiles
+  remain non-overlapping; overlapping explicit stacking order is covered only by
+  software/scalar unit and integration tests (there is no layer-shell input
+  yet). The default session mode remains unmanaged stacked toplevels.
 - No session-lock, idle, portals/capture/screen-sharing or Xwayland.
 - No Omarchy Quickshell/Hyprland IPC adapter (`./lab/run omarchy` reports SKIP;
   the fixture is sparse and upstream tests rely on Python/Node).
@@ -662,7 +690,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm tests (136 passed + 5 ignored; foot app court, WM court and extended court ignored)
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm tests (149 passed + 5 ignored; foot app court, WM court and extended court ignored)
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
@@ -769,7 +797,7 @@ tests/
   integration.rs         # recovery, boundary kills, stale/duplicate completions, occlusion
   hostile.rs             # malformed SHM, truncation, lifecycle during recovery
   input.rs               # M1 synthetic seat/keyboard/pointer court + recovery/stall dispatch
-  app_protocol.rs        # M1.1 focused protocol tests (data-device graph, keymap, toplevel role guard)
+  app_protocol.rs        # M1.1 focused protocol tests (data-device graph, keymap, toplevel role guard, xdg-shell configure/ack matrix, D45 unmap/remap)
   app_terminal.rs        # ignored M1.1 unmodified foot terminal court (run via ./lab/run app-court)
   wm.rs                  # M1.2 minimal WM tiling/focus/workspace/configures/recovery integration tests
   wm_court.rs            # ignored M1.2 real-foot WM + worker-kill recovery court (run via ./lab/run wm-court)

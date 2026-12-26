@@ -2310,3 +2310,734 @@ fn wm_pending_transaction_acceptance_preserves_live_consumed_shortcut_releases()
     wait_quiet(&sess, "post regression shortcut quiet");
     sess.quit();
 }
+
+#[test]
+fn wm_unmap_remap_same_objects_reconfigures_retiles_and_preserves_connection() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    a.commit_solid(COL_A, 320, 240, T).expect("a map");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].visible && l[0].configured_w == 320 && l[0].configured_active,
+        "a full tile",
+    );
+    let a_key = layout[0].key();
+    let expected_a = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_A,
+    }]);
+    wait_output(&sess, &expected_a, "a full output");
+
+    b.commit_solid(COL_B, 320, 240, T).expect("b map");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().all(|e| e.visible && e.tile_w == 160)
+                && l[1].focused
+                && l[1].configured_active
+        },
+        "two columns",
+    );
+    let b_key = layout[1].key();
+    let b_surface_id = b.surface_id();
+    let expected_ab = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+    ]);
+    wait_output(&sess, &expected_ab, "two-column output");
+    let st = sess.status();
+    let connection_ids = st["active_connection_ids"].clone();
+    assert_eq!(st["accepted_connections"], "2");
+
+    // Unmap focused b: presentation removed, a re-tiles full and receives focus
+    // with proper leave/enter and configure events. Protocol identity survives.
+    let b_leaves = b.keyboard_leaves().len();
+    let a_enters = a.keyboard_enters().len();
+    let unmap_seq = b.unmap().expect("b unmap");
+    b.wait_callback(unmap_seq, T)
+        .expect("unmap callback completes");
+    let (st, _layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 1
+                && l[0].key() == a_key
+                && l[0].visible
+                && l[0].tile_w == 320
+                && l[0].focused
+                && l[0].configured_w == 320
+                && l[0].configured_h == 240
+                && l[0].configured_active
+        },
+        "unmap b retiles a and falls back focus",
+    );
+    assert_eq!(st["accepted_connections"], "2");
+    assert_eq!(st["active_connections"], "2");
+    assert_eq!(st["active_connection_ids"], connection_ids);
+    assert_eq!(st["wm_focus"], a_key);
+    assert_eq!(st["keyboard_focus"], a_key);
+    assert_eq!(st["wm_windows"], "1");
+    assert_eq!(st["wm_visible"], "1");
+    b.wait_keyboard_leave_count(b_leaves + 1, T)
+        .expect("b focus leave on unmap");
+    a.wait_keyboard_enter_count(a_enters + 1, T)
+        .expect("a focus fallback enter");
+    a.wait_toplevel_configure(320, 240, true, T)
+        .expect("a full active configure");
+    wait_output(&sess, &expected_a, "a full after unmap");
+    wait_status_snapshots(&sess, 1);
+
+    // Remap the same xdg objects: the authority requires a fresh bufferless
+    // initial commit/configure/ack before attaching a buffer.
+    let cfg_before = b.configure_count();
+    let tl_before = b.toplevel_configures().len();
+    b.remap_initial(T).expect("remap initial configure");
+    assert_eq!(b.configure_count(), cfg_before + 1);
+    let tl = b.toplevel_configures();
+    assert_eq!(tl.len(), tl_before + 1);
+    assert_eq!(
+        (tl.last().unwrap().width, tl.last().unwrap().height),
+        (0, 0)
+    );
+    assert!(tl.last().unwrap().states.is_empty());
+    b.commit_solid(COL_C, 320, 240, T)
+        .expect("remap buffer commit");
+    let (st, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == a_key
+                && l[1].key() == b_key
+                && l.iter().all(|e| e.visible && e.tile_w == 160)
+                && l[1].focused
+                && l[0].configured_w == 160
+                && !l[0].configured_active
+                && l[1].configured_w == 160
+                && l[1].configured_active
+        },
+        "remap b into two columns",
+    );
+    assert_eq!(layout[1].key(), b_key);
+    assert_eq!(b.surface_id(), b_surface_id);
+    assert_eq!(st["accepted_connections"], "2");
+    assert_eq!(st["active_connections"], "2");
+    assert_eq!(st["active_connection_ids"], connection_ids);
+    assert_eq!(st["wm_focus"], b_key);
+    assert_eq!(st["keyboard_focus"], b_key);
+    assert_eq!(st["wm_windows"], "2");
+    b.wait_toplevel_configure(160, 240, true, T)
+        .expect("b active tile configure");
+    a.wait_toplevel_configure(160, 240, false, T)
+        .expect("a inactive tile configure");
+    let expected_ac = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_C,
+        },
+    ]);
+    wait_output(&sess, &expected_ac, "remapped two-column output");
+
+    // Destroy after remap retires the remapped window cleanly.
+    b.destroy_surface().expect("destroy remapped b");
+    let (st, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].key() == a_key && l[0].visible && l[0].focused,
+        "destroy remapped b retiles a",
+    );
+    assert_eq!(layout[0].tile_w, 320);
+    assert_eq!(st["accepted_connections"], "2");
+    assert_eq!(st["active_connections"], "2");
+    assert_eq!(st["stale_rejected"], "0");
+    assert_eq!(st["duplicates_ignored"], "0");
+    assert_eq!(st["rejected_commits"], "0");
+    wait_output(&sess, &expected_a, "a full after remap destroy");
+    wait_status_snapshots(&sess, 1);
+    sess.quit();
+}
+
+fn wait_status_snapshots(sess: &SessionProc, expected: u64) {
+    let expected = expected.to_string();
+    sess.wait_status(
+        |s| s["snapshots"] == expected,
+        T,
+        &format!("snapshots == {expected}"),
+    );
+}
+
+#[test]
+fn wm_unmap_hidden_window_remap_after_switch_and_worker_recovery() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a map");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].visible && l[0].configured_w == 320,
+        "a on ws1",
+    );
+    let a_key = layout[0].key();
+    let expected_a = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_A,
+    }]);
+    wait_output(&sess, &expected_a, "a initial");
+
+    shortcut(&sess, MOD_ALT, KEY_2);
+    wait_layout(&sess, |l| l.len() == 1 && !l[0].visible, "ws2 empty");
+    wait_output(&sess, &expected_empty_output(), "ws2 empty output");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b map on ws2");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && !l[0].visible
+                && l[1].visible
+                && l[1].workspace == 2
+                && l[1].tile_w == 320
+                && l[1].focused
+        },
+        "b on ws2",
+    );
+    let b_key = layout[1].key();
+    let b_surface_id = b.surface_id();
+    let expected_b = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_B,
+    }]);
+    wait_output(&sess, &expected_b, "b initial");
+
+    shortcut(&sess, MOD_ALT, KEY_1);
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].visible && !l[1].visible,
+        "back to ws1",
+    );
+    wait_output(&sess, &expected_a, "a ws1 before hidden unmap");
+    let st = wait_quiet(&sess, "pre hidden unmap quiet");
+    let gen_before = u64_status(&st, "scene_generation");
+    assert_eq!(st["snapshots"], "2");
+
+    // Unmap the hidden workspace-2 window: no scene generation, IPC, output or
+    // visible-layout change; its retained snapshot is released and identity kept.
+    let unmap_seq = b.unmap().expect("hidden b unmap");
+    b.wait_callback(unmap_seq, T)
+        .expect("hidden unmap callback immediate");
+    let (st, _layout) = wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].key() == a_key && l[0].visible && l[0].focused,
+        "hidden b removed from workspace tracking",
+    );
+    assert_eq!(u64_status(&st, "scene_generation"), gen_before);
+    assert_eq!(st["wm_windows"], "1");
+    assert_eq!(st["accepted_connections"], "2");
+    assert_eq!(st["active_connections"], "2");
+    wait_status_snapshots(&sess, 1);
+    wait_output(&sess, &expected_a, "a output unchanged by hidden unmap");
+
+    // Switch to empty ws2 and replace the worker while b is unmapped.
+    shortcut(&sess, MOD_ALT, KEY_2);
+    wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].key() == a_key && !l[0].visible,
+        "ws2 empty after hidden unmap",
+    );
+    wait_output(&sess, &expected_empty_output(), "ws2 empty");
+    let epoch0 = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_output_raw(
+        epoch0 + 1,
+        &expected_empty_output(),
+        T,
+        "empty scene restored while b unmapped",
+    );
+    shortcut(&sess, MOD_ALT, KEY_1);
+    wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].key() == a_key && l[0].visible,
+        "ws1 restored after worker replacement",
+    );
+    wait_output(&sess, &expected_a, "a restored after worker replacement");
+
+    // Remap the same xdg objects over the same connection after recovery.
+    b.remap_initial(T)
+        .expect("remap initial configure after recovery");
+    b.commit_solid(COL_C, 320, 240, T)
+        .expect("remap b over same connection");
+    let (st, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == a_key
+                && l[1].key() == b_key
+                && l.iter()
+                    .all(|e| e.visible && e.workspace == 1 && e.tile_w == 160)
+                && l[1].focused
+        },
+        "remapped b on ws1 after recovery",
+    );
+    assert_eq!(layout[1].key(), b_key);
+    assert_eq!(b.surface_id(), b_surface_id);
+    assert_eq!(st["accepted_connections"], "2");
+    assert_eq!(st["active_connections"], "2");
+    assert_eq!(st["wm_focus"], b_key);
+    assert_eq!(st["keyboard_focus"], b_key);
+    assert_eq!(st["stale_rejected"], "0");
+    assert_eq!(st["duplicates_ignored"], "0");
+    assert_eq!(st["rejected_commits"], "0");
+    let expected_ac = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_C,
+        },
+    ]);
+    wait_output(&sess, &expected_ac, "remapped two-column after recovery");
+    sess.quit();
+}
+
+#[test]
+fn wm_unmap_remap_under_transaction_saturation_converges() {
+    for transport in ["copy", "arena"] {
+        let mut sess = SessionProc::launch_wm_with_transport(transport);
+        sess.wait_epoch_running(1, T);
+        let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+        let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+        a.commit_solid(COL_A, 320, 240, T).expect("a map");
+        b.commit_solid(COL_B, 320, 240, T).expect("b map");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160) && l[1].focused,
+            "two columns initial",
+        );
+        let a_key = layout[0].key();
+        let b_key = layout[1].key();
+        let connection_ids = sess.status()["active_connection_ids"].clone();
+        let expected_ab = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_B,
+            },
+        ]);
+        wait_output(&sess, &expected_ab, "initial two columns");
+
+        // Replace the worker with one paused on the first received scene.
+        sess.arm_fault("recv_pause");
+        sess.kill_worker(Signal::KILL);
+        sess.wait_epoch_running(2, T);
+        let restored = wait_quiet(&sess, "restored for saturation");
+        assert_eq!(restored["epoch"], "2");
+
+        let accepted_before = u64_status(&sess.status(), "wm_tx_accepted");
+        let rejected_before = u64_status(&sess.status(), "rejected_commits");
+        let deferred_before = u64_status(&sess.status(), "wm_tx_deferred");
+        let gen_before = u64_status(&sess.status(), "scene_generation");
+        let (hdr_before, _) = sess.read_output().expect("pre-saturation output");
+        let mut a_seqs = Vec::new();
+        for index in 0..66u64 {
+            let (seq, _) = a.begin_solid(COL_A, 320, 240).expect("saturation begin");
+            a_seqs.push(seq);
+            if index == 0 {
+                let marker = sess.wait_fault_marker(T);
+                assert!(marker.exists(), "recv_pause marker missing");
+            }
+        }
+        let saturated = sess.wait_status(
+            |s| {
+                s["in_flight"] == "64"
+                    && s["pending_callbacks"] == "64"
+                    && s["wm_tx_pending"] == "0"
+                    && u64_status(s, "rejected_commits") == rejected_before + 2
+            },
+            T,
+            "saturated in-flight budget",
+        );
+        assert_eq!(
+            u64_status(&saturated, "wm_tx_accepted"),
+            accepted_before + 64
+        );
+        assert_eq!(saturated["wm_focus"], b_key);
+        assert_eq!(saturated["keyboard_focus"], b_key);
+
+        // Unmap focused b while the in-flight budget is saturated: the whole
+        // transaction defers as one bounded pending target; accepted state,
+        // generation, focus and output stay untouched and identity survives.
+        let b_leaves = b.keyboard_leaves().len();
+        let a_enters = a.keyboard_enters().len();
+        let unmap_seq = b.unmap().expect("saturated unmap b");
+        b.wait_callback(unmap_seq, T)
+            .expect("saturated unmap callback immediate");
+        let st = sess.status();
+        assert_eq!(st["wm_tx_pending"], "1");
+        assert_eq!(u64_status(&st, "wm_tx_deferred"), deferred_before + 1);
+        assert_eq!(u64_status(&st, "wm_tx_accepted"), accepted_before + 64);
+        assert_eq!(u64_status(&st, "scene_generation"), gen_before + 64);
+        assert_eq!(st["workspace"], "1");
+        assert_eq!(st["wm_windows"], "2");
+        assert_eq!(st["wm_focus"], b_key);
+        assert_eq!(st["keyboard_focus"], b_key);
+        let (hdr_pending, _) = sess.read_output().expect("pending output");
+        assert_eq!(hdr_pending.seq, hdr_before.seq);
+
+        // The client can perform the bufferless remap initial-commit/configure
+        // handshake while the unmap transaction is still deferred; the
+        // subsequent buffer commit is rejected atomically under saturation
+        // without losing identity or the pending target.
+        let cfg_before = b.configure_count();
+        b.remap_initial(T)
+            .expect("remap initial configure under saturation");
+        assert!(b.configure_count() > cfg_before);
+        let (remap_seq, released_before) = b
+            .begin_solid(COL_C, 320, 240)
+            .expect("rejected remap commit");
+        b.wait_callback(remap_seq, T)
+            .expect("rejected remap callback completes");
+        b.wait_released(released_before + 1, T)
+            .expect("rejected remap buffer released");
+        let st = sess.status();
+        assert_eq!(st["wm_tx_pending"], "1");
+        assert_eq!(u64_status(&st, "rejected_commits"), rejected_before + 3);
+        assert_eq!(st["wm_windows"], "2");
+        assert_eq!(st["wm_focus"], b_key);
+        assert_eq!(st["keyboard_focus"], b_key);
+        let (hdr_still, _) = sess.read_output().expect("still pending output");
+        assert_eq!(hdr_still.seq, hdr_before.seq);
+
+        // Release the worker: queued scenes drain, the deferred unmap applies,
+        // focus falls back to a with leave/enter, and the scene converges.
+        sess.release_fault();
+        let expected_a = expected_solid_scene(&[SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        }]);
+        let converged = sess.wait_status(
+            |s| {
+                s["phase"] == "running"
+                    && s["restoring"] == "0"
+                    && s["in_flight"] == "0"
+                    && s["pending_callbacks"] == "0"
+                    && s["wm_tx_pending"] == "0"
+                    && s["scene_pending"] == "0"
+                    && s["scene_generation"] == s["scene_acked_generation"]
+                    && s["wm_windows"] == "1"
+                    && s["wm_focus"] == a_key
+                    && s["keyboard_focus"] == a_key
+            },
+            T,
+            "convergence after deferred unmap",
+        );
+        assert_eq!(converged["workspace"], "1");
+        assert_eq!(converged["wm_visible"], "1");
+        assert_eq!(converged["stale_rejected"], "0");
+        assert_eq!(converged["duplicates_ignored"], "0");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| {
+                l.len() == 1
+                    && l[0].key() == a_key
+                    && l[0].visible
+                    && l[0].tile_w == 320
+                    && l[0].focused
+                    && l[0].configured_active
+            },
+            "converged layout a only",
+        );
+        assert_eq!(layout[0].configured_w, 320);
+        wait_output(&sess, &expected_a, "converged full a output");
+        b.wait_keyboard_leave_count(b_leaves + 1, T)
+            .expect("b leave on converged unmap");
+        a.wait_keyboard_enter_count(a_enters + 1, T)
+            .expect("a enter on converged unmap");
+        a.wait_toplevel_configure(320, 240, true, T)
+            .expect("a full configure after convergence");
+        wait_status_snapshots(&sess, 1);
+        assert_eq!(converged["accepted_connections"], "2");
+        assert_eq!(converged["active_connections"], "2");
+        assert_eq!(converged["active_connection_ids"], connection_ids);
+
+        // All saturation commits completed callbacks/releases exactly once.
+        a.pump(Duration::from_millis(30)).expect("a pump");
+        for seq in &a_seqs {
+            assert_eq!(a.callback_count(*seq), 1, "callback {seq} once");
+        }
+
+        // The client already performed the remap initial handshake; its buffer
+        // commit now maps on the same connection/objects and converges.
+        b.commit_solid(COL_C, 320, 240, T)
+            .expect("remapped buffer after convergence");
+        let (st, layout) = wait_layout(
+            &sess,
+            |l| {
+                l.len() == 2
+                    && l[0].key() == a_key
+                    && l[1].key() == b_key
+                    && l.iter().all(|e| e.visible && e.tile_w == 160)
+                    && l[1].focused
+                    && l[1].configured_active
+                    && !l[0].configured_active
+            },
+            "remapped b after convergence",
+        );
+        assert_eq!(layout[1].key(), b_key);
+        assert_eq!(st["accepted_connections"], "2");
+        assert_eq!(st["active_connections"], "2");
+        assert_eq!(st["active_connection_ids"], connection_ids);
+        assert_eq!(st["wm_focus"], b_key);
+        assert_eq!(st["keyboard_focus"], b_key);
+        assert_eq!(st["stale_rejected"], "0");
+        assert_eq!(st["duplicates_ignored"], "0");
+        let expected_ac = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_C,
+            },
+        ]);
+        wait_output(&sess, &expected_ac, "final remapped two-column output");
+        wait_status_snapshots(&sess, 2);
+        if transport == "arena" {
+            let st = wait_quiet(&sess, "arena quiet after convergence");
+            assert_eq!(st["arena_retiring_slots"], "0");
+        }
+        sess.quit();
+    }
+}
+
+#[test]
+fn wm_single_window_update_reuses_layers_and_limits_damage_recomposition() {
+    for transport in ["copy", "arena"] {
+        let mut sess = SessionProc::launch_wm_with_transport(transport);
+        sess.wait_epoch_running(1, T);
+        let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+        let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+        a.commit_solid(COL_A, 320, 240, T).expect("a map");
+        b.commit_solid(COL_B, 320, 240, T).expect("b map");
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160) && l[1].focused,
+            "two columns initial",
+        );
+        let a_key = layout[0].key();
+        let b_key = layout[1].key();
+        let expected_ab = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_B,
+            },
+        ]);
+        wait_output(&sess, &expected_ab, "initial two columns");
+        let base = wait_quiet(&sess, "baseline quiet");
+        let full_before = u64_status(&base, "worker_full_recomposes");
+        let damage_before = u64_status(&base, "worker_damage_recomposes");
+        let reused_before = u64_status(&base, "worker_reused_layers");
+        let composed_before = u64_status(&base, "worker_composed_pixels");
+
+        // One window changes content: unchanged b must be reused (not
+        // re-imported) and only a's 160x240 tile is recomposed.
+        a.commit_solid(COL_C, 320, 240, T)
+            .expect("a content update");
+        let expected_ac = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_C,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_B,
+            },
+        ]);
+        wait_output(&sess, &expected_ac, "single-window update output");
+        let st = wait_quiet(&sess, "single-window update quiet");
+        assert_eq!(
+            u64_status(&st, "worker_full_recomposes"),
+            full_before,
+            "single-window update must not full recompose ({transport})"
+        );
+        assert_eq!(
+            u64_status(&st, "worker_damage_recomposes"),
+            damage_before + 1
+        );
+        assert_eq!(u64_status(&st, "worker_reused_layers"), reused_before + 1);
+        assert_eq!(st["worker_last_reused_layers"], "1");
+        assert_eq!(st["worker_last_composed_pixels"], "38400");
+        assert_eq!(
+            u64_status(&st, "worker_composed_pixels"),
+            composed_before + 38400
+        );
+        assert_eq!(st["snapshots"], "2");
+        if transport == "arena" {
+            assert_eq!(st["arena_retiring_slots"], "0");
+        }
+
+        // Negative case: a reorder/move swap must take the full-recompose path.
+        let damage_before_swap = u64_status(&st, "worker_damage_recomposes");
+        let full_before_swap = u64_status(&st, "worker_full_recomposes");
+        shortcut(&sess, MOD_ALT_SHIFT, KEY_H);
+        let (_, layout) = wait_layout(
+            &sess,
+            |l| {
+                l.len() == 2
+                    && l[0].key() == b_key
+                    && l[1].key() == a_key
+                    && l[0].focused
+                    && l[0].tile_w == 160
+            },
+            "swapped order",
+        );
+        assert_eq!(layout[1].key(), a_key);
+        let expected_ba = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_B,
+            },
+            SolidLayer {
+                x: 160,
+                y: 0,
+                tile_w: 160,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_C,
+            },
+        ]);
+        wait_output(&sess, &expected_ba, "swapped output");
+        let st = wait_quiet(&sess, "swap quiet");
+        assert_eq!(
+            u64_status(&st, "worker_full_recomposes"),
+            full_before_swap + 1,
+            "reorder must full recompose ({transport})"
+        );
+        assert_eq!(
+            u64_status(&st, "worker_damage_recomposes"),
+            damage_before_swap
+        );
+        assert_eq!(st["worker_last_composed_pixels"], "76800");
+        assert_eq!(st["stale_rejected"], "0");
+        assert_eq!(st["duplicates_ignored"], "0");
+        assert_eq!(st["rejected_commits"], "0");
+        assert_eq!(st["snapshots"], "2");
+        sess.quit();
+    }
+}

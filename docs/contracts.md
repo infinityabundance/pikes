@@ -58,11 +58,38 @@ implemented.
     `invalid_surface_state` ("popups unsupported in M0"). No popup success is
     ever reported.
   - `xdg_toplevel` title/app_id/move/resize/state requests are accepted and
-    ignored; destruction removes the role record. Destroying an `xdg_surface`
-    while its toplevel role record still exists posts the `xdg_surface`
-    `defunct_role_object` error on that xdg_surface (a tested client destroys
-    the toplevel first). Surface destruction removes the scene layer and
-    retires its snapshot once unreferenced.
+    ignored. Destroying an `xdg_surface` while its toplevel role record still
+    exists posts the `xdg_surface` `defunct_role_object` error on that
+    xdg_surface (a tested client destroys the toplevel first).
+  - **Unmap vs destroy lifecycle (D45):** attaching a null buffer
+    (`BufferAssignment::Removed`) to a mapped `xdg_toplevel` **unmaps** it:
+    presentation/WM-layout removal (remaining windows re-tile deterministically,
+    focus falls back with proper keyboard/pointer leave/enter, input routing is
+    updated), snapshot retirement under the normal unreferenced-ownership rule,
+    and reset of per-mapping configure state (`initial_configure_sent=false`,
+    `configured=false`, configured size/active cleared). It **keeps** the
+    `wl_surface`/`xdg_surface`/`xdg_toplevel` protocol objects, role,
+    `xdg_records`, connection identity, generation history and configure/ack
+    serial watermark. Per pinned wayland-protocols 0.32.8 normative xdg-shell
+    semantics, a newly-unmapped toplevel returns to its post-`get_toplevel`
+    state: the client remaps by committing **without a buffer**, waiting for a
+    fresh configure serial (strictly greater than all earlier serials), sending
+    `ack_configure`, and only then committing a buffer. A buffer commit before
+    that new initial configure is sent/acked raises
+    `xdg_surface.unconfigured_buffer` (code 3); serial monotonicity and the
+    consumed-ack watermark survive unmap, so old/duplicate acks remain
+    `invalid_serial` (code 4). **Destroy** (`xdg_toplevel` destroy, `xdg_surface`
+    destroy, `wl_surface` destroy or client disconnect) retires the protocol
+    identity, xdg records and generations and releases all associated scene/WM/
+    snapshot resources as before; `xdg_toplevel` destroy unmaps the role
+    immediately. Roleless/cursor/subsurface surfaces still release buffers and
+    complete callbacks immediately (no scene layer) and are never destroyed by a
+    null-buffer commit alone. In `--wm` mode unmap/remap travels through the
+    same atomic D42 `WmTransaction` deferral/coalescing path: a deferred unmap
+    holds one bounded pending target (accepted WM state/input/configures stay
+    untouched until admission), converges to intended==presented==input-routing,
+    and preserves identity for remap on the same connection/objects, including
+    after worker replace/restore while unmapped.
 - **Commit path:** at `CompositorHandler::commit`, the authority takes the
   committed buffer assignment and frame callbacks from the surface's current
   state:
@@ -86,9 +113,13 @@ implemented.
     release only tells the client it may reuse/overwrite memory; it does not
     make that memory a durable image.
   - An empty commit (no new buffer) completes callbacks; `BufferAssignment::Removed`
-    removes the surface layer/scene entry and completes callbacks. Surface
-    destruction and client disconnect also remove the scene entry, retire the
-    snapshot when unreferenced, and complete pending callbacks per §4.
+    completes callbacks and unmaps a mapped xdg_toplevel (see the unmap/destroy
+    lifecycle above: scene/WM entry removed while protocol identity and
+    configure/ack tracking are preserved for remap). For roleless surfaces a
+    null buffer completes callbacks without destroying the `wl_surface` identity.
+    Surface destruction and client disconnect retire the role/surface identity,
+    remove the scene entry, retire snapshots when unreferenced, and complete
+    pending callbacks per §4.
   - A rejected buffer/commit completes its callbacks immediately, releases the
     buffer, increments `rejected_commits`, leaves the previous scene intact,
     and keeps the connection alive.
@@ -318,7 +349,9 @@ invariant is claimed yet).
   steady-state frames do not allocate a fresh 64 KiB receive buffer. Decode
   trusts only the declared, validated length within the 64 KiB cap; stale
   buffer contents are never interpreted, and buffers remain bounded.
-- Message kinds (M0; IPC version 3 adds atomic scene transactions):
+- Message kinds (M0; IPC version 3 added atomic scene transactions; D45 bumps
+  to version 4 with explicit stacking metadata, snapshot identity and
+  presentation stats):
   - authority → worker: `Hello { epoch, seq, layers }` (+ one sealed fd per
     layer), `Present { epoch, seq, layer }` (+ exactly one snapshot fd),
     `HelloArena { epoch, seq, layers }` (zero fds; each layer carries
@@ -327,26 +360,60 @@ invariant is claimed yet).
     `SceneArena { epoch, seq, layers }` (zero fds; arena slices),
     `Remove { epoch, seq, surface, generation }`, `Shutdown { epoch }`.
   - worker → authority: `Ready { epoch }`, `Presented { epoch, seq, frame_seq,
-    timestamp_ns }`, `Error { epoch, code, detail }`.
+    timestamp_ns, stats }`, `Error { epoch, code, detail }`.
   - Geometry/dimension/format fields are validated against checked bounds on
     encode/decode; malformed fields are rejected before state use.
-- **Atomic scene messages and arena bounds:** `Scene`/`SceneArena` replace
-  the worker's complete visible layer map atomically (ordered final layers;
-  same 56-byte/72-byte layer records as `Hello`/`HelloArena`, at most
-  `MAX_LAYERS = 16` layers, payload ≤ 64 KiB; `Scene` carries exactly one
-  descriptor per layer, `SceneArena` zero). The worker validates/imports all
-  layers before replacing its map, composes exactly one full frame for the
-  final scene and acknowledges `seq`; a malformed/duplicate surface or import
-  failure fails the epoch without publishing a partial/mixed frame. IPC version
-  is 3 (the wire record lengths and `Present` fixed payloads are unchanged from
-  version 2; older version-2 frames are rejected by the version check).
-  `HelloArena` carries at most `MAX_LAYERS = 16` layers (56-byte layer records
-  and 72-byte arena records; payload stays ≤ 64 KiB); `PresentArena` has a
-  fixed 48-byte payload (Present payload 32 bytes). Layer metadata carries source `width`/`height`
-  plus destination `tile_width`/`tile_height` (both >0 and ≤ 4096; unmanaged
-  mode sets tile = source). For each arena slice, `len` must equal the layer's
-  exact pixel length (`width*height*4`, ≤ 8 MiB), `offset` must be a multiple
-  of `ARENA_PAGE = 4096`, `offset + len` must not overflow and must be ≤
+- **Atomic scene messages, explicit order and arena bounds (D45):**
+  `Scene`/`SceneArena` replace the worker's complete visible layer map
+  atomically (`MAX_LAYERS = 16`, payload ≤ 64 KiB; `Scene` carries exactly one
+  descriptor per layer, `SceneArena` zero). **Layer order contract:** IPC
+  `Scene`/`SceneArena`/`Hello`/`HelloArena` layer vectors are the authority's
+  explicit stacking order, lowest (bottom) to highest (top). Each `LayerMeta`
+  carries `snapshot: SnapshotId` and `stack: u32`; for scene/hello vectors
+  `stack` must equal the vector index (validated by encode and decode), and a
+  single `Present`/`PresentArena` carries the layer's target `stack` index so
+  the worker inserts/keeps it at the authority's position rather than sorting by
+  `SurfaceKey`. The authority sources unmanaged order from the documented
+  deterministic ascending-`SurfaceKey` convention and WM order from stable WM
+  window order (which may be arbitrary/opposite to surface ids and changes with
+  swap/move/workspace). The worker stores layers in an ordered `Vec` (never a
+  `BTreeMap` keyed by `SurfaceKey`) and uses that order for composition, damage
+  bounds and occlusion/hit-test semantics; `Hello` restoration preserves the
+  same explicit order. Any validation/import failure fails the epoch without
+  publishing a partial/mixed frame.
+  **Wire sizes (IPC version 4; old version-3 frames rejected):**
+  `LAYER_RECORD_LEN = 64` (`surface` connection+id, `snapshot` id, generation,
+  width/height, tile_width/tile_height, x/y, format, stack),
+  `ARENA_LAYER_RECORD_LEN = 80` (+ offset/len), `PRESENT_PAYLOAD_LEN = 40`,
+  `PRESENT_ARENA_PAYLOAD_LEN = 56`, `PRESENTED_PAYLOAD_LEN = 16` (composed
+  pixels, reused layers, full/damage/skipped flags, zero reserved).
+  **Snapshot reuse and damage recomposition (D45):** worker layer identity is
+  `(surface, snapshot id, generation, geometry/tile/format)` ignoring `stack`,
+  which is tracked by the ordered vector. On `Scene`/`SceneArena`/`Hello` an
+  unchanged layer keeps its prior import and drops/ignores the incoming
+  descriptor (copy/mapped) without reading pixels; arena reuse additionally
+  requires the same `(offset, len)` and still validates the incoming slice.
+  The authority still includes unchanged layers in the complete `Scene`/`Hello`
+  message, so existing arena slot retirement/quarantine, `sent_epochs`,
+  `WorkerSceneShadow` and superseding-ack rules are unchanged and no slot can be
+  reclaimed while the worker holds it. When the composed order is unchanged,
+  the old/new layer sets match, and only content/geometry changed, the worker
+  recomposes only the clipped union of old/new rects of changed/added/removed
+  layers (with the safe opaque-XRGB occlusion skip); the same rule applies to
+  `Present`/`PresentArena` damage. Ordering/membership changes, uninitialized
+  history or `Hello` take the full-recompose path. Identical scenes or fully
+  occluded/offscreen updates skip composition and output publication entirely
+  while still acknowledging `seq`/completing callbacks. `Presented.stats`
+  reports bounded scalars (`composed_pixels`, `reused_layers`, full/damage/
+  skipped path flags); stale/duplicate/unknown completions do not update them.
+  Status exposes cumulative `worker_full_recomposes`, `worker_damage_recomposes`,
+  `worker_skipped_composes`, `worker_reused_layers`, `worker_composed_pixels` and
+  last-frame `worker_last_reused_layers`/`worker_last_composed_pixels`.
+  Layer metadata carries source `width`/`height` plus destination
+  `tile_width`/`tile_height` (both >0 and ≤ 4096; unmanaged mode sets tile =
+  source). For each arena slice, `len` must equal the layer's exact pixel length
+  (`width*height*4`, ≤ 8 MiB), `offset` must be a multiple of
+  `ARENA_PAGE = 4096`, `offset + len` must not overflow and must be ≤
   `MAX_ARENA_BYTES` (64 MiB). Arena messages must carry exactly zero
   descriptors; any passed descriptor is rejected and closed.
 - **Bounded outbound queue and backpressure (new in `aa95d77`):**
@@ -521,9 +588,15 @@ invariant is claimed yet).
   ownership is covered by
   `tests/integration.rs::retired_worker_cannot_corrupt_published_output`.
 - Composition (software worker, `src/backend/software.rs`): fill background
-  `[0x20,0x18,0x10,0xFF]`; draw scene layers in `SurfaceKey` order (connection,
-  then surface), clipping to output; XRGB copies RGB and sets alpha 255; ARGB
-  with alpha 0 skips, alpha 255 copies, otherwise premultiplied blend
+  `[0x20,0x18,0x10,0xFF]`; draw scene layers in the **authority's explicit
+  stacking order** (IPC layer vector order, bottom to top; D45). For the
+  unmanaged mode the authority convention remains deterministic ascending
+  `SurfaceKey` (connection, then surface) as documented for D32; `--wm` order is
+  stable WM window order, which may be opposite to surface ids and changes with
+  swap/move. Worker composition, occlusion, damage bounds and the in-process
+  control all iterate the ordered layer vector, never a `SurfaceKey` map.
+  Clipping to output; XRGB copies RGB and sets alpha 255; ARGB with alpha 0
+  skips, alpha 255 copies, otherwise premultiplied blend
   `src + dst*(255-a)/255` rounded with `+127`. Malformed layer buffers
   (wrong length/zero dims) are ignored. The worker and benchmark-only
   in-process control keep a persistent `FrameComposer` buffer. The full-frame
@@ -538,20 +611,29 @@ invariant is claimed yet).
   full-frame oracle uses the same masked XRGB row path and background fill;
   ARGB blending and malformed-layer rejection are unchanged. Damage is the
   union of the old and new layer rectangles clipped to the output on
-  `Present`/`PresentArena`, and the old rectangle on `Remove`.
+  `Present`/`PresentArena` and `Scene`/`SceneArena` content/geometry updates
+  when ordering/membership are unchanged, and the old rectangle on `Remove`.
+  `Scene` ordering/membership changes (add/remove/reorder) and `Hello` take the
+  full-recompose path; identical/fully-occluded/offscreen updates skip
+  composition and output publication while still acknowledging completion.
+  Unchanged layers (same surface, snapshot id, generation, geometry/tile and
+  format) reuse their prior worker import instead of re-reading the descriptor;
+  arena reuse also requires the same `(offset, len)` and never bypasses
+  authority slot ownership/quarantine.
 - **Damage, occlusion and output publication semantics:** an update with empty
   damage, or whose clipped damage is fully covered by a higher valid opaque
   `Xrgb8888` layer (exact pixel length, non-empty rect containing the damaged
   rect; ARGB and malformed layers are never assumed opaque), skips composition
   **and** output write. It still updates the worker's layer map and still
-  sends `Presented` completion, and the authority still completes the client's
-  callback and releases the buffer normally (callbacks/releases occur exactly
-  once; connection IDs and layer state are preserved). The published output
-  header `seq` and pixels remain unchanged for a fully occluded update, so
-  readers continue to observe the previous frame; there is no phantom frame.
-  `Remove` always sends completion, and only writes when the removal rect is
-  visible. Output publication remains full-frame for every visible update; no
-  partial output publication exists.
+  sends `Presented` completion (with `skipped_compose` stats), and the authority
+  still completes the client's callback and releases the buffer normally
+  (callbacks/releases occur exactly once; connection IDs and layer state are
+  preserved). The published output header `seq` and pixels remain unchanged for
+  a fully occluded update, so readers continue to observe the previous frame;
+  there is no phantom frame. `Remove` always sends completion, and only writes
+  when the removal rect is visible. Output publication remains full-frame for
+  every visible update; only composition of the damage region is incremental;
+  no partial output publication exists.
 - **Full recomposition boundaries:** the first frame, `Hello`, `HelloArena`
   (new worker/epoch recovery), and any uninitialized or invalidated composer
   force a full recomposition including the empty background; `damage()` also
@@ -678,18 +760,41 @@ advertised as a supported session or recovery mode.
 
 | Suite | Proves | Does not prove |
 |---|---|---|
-| `src` unit tests (45) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect`; 4 pure M1 input tests (`keyboard_focus_follows_mapping_order_and_falls_back`, `pointer_hit_test_is_topmost_bounded_and_geometry_aware`, `keys_buttons_modifiers_are_bounded_and_require_focus`, `serials_are_nonzero_and_increasing`) | Coverage-guided fuzzing, real protocol connections |
-| `tests/input.rs` (4) | Executable M1 synthetic seat/input court with a real `wl_seat` v5 client: seat capabilities (pointer+keyboard, no touch), synthetic seat name, `XKB_V1` keymap memfd contents/NUL/size, `repeat_info`, keyboard enter+modifiers on mapped xdg_toplevel, synthetic key press/release/modifiers with nonzero increasing serials, duplicate/invalid injection handling, pointer enter/motion/button/axis/frame and leave-outside, focus move with leave-before-enter on a second client and fallback on toplevel destruction, client disconnect cleanup of focus and seat objects; focus/seat state and synthetic input survive a held `before_ready_pause` worker replacement with restored frame A over the same connection and frame B afterwards; synthetic injection stays bounded and reaches the original client while a `recv_pause` worker is stalled and across SIGKILL/recovery | Physical input devices, evdev/libinput, hotplug, touch, full XKB layout database, key repeat timing, cursor rendering, lock state, nested/physical presentation |
+| `src` unit tests (69) | Pure reducer transitions: commit/present/callback once, snapshot restore/new-commit release, remove surface release, stale epoch rejection, crash-loop degrade; restoration watermark (intervening commit queued and not completed by restored frame), remove reconciliation during restore, fresh `Hello` supersession; seeded property test (32 seeds × 400 random events) checking snapshot release only when unreferenced, no double release callback, in-flight/pending model equality, stale rejection without effects and bounds; bounded deterministic decoder fuzz (≤20,000 iterations / 250 ms) over mutated corpus frames and random bytes asserting no panic, fd-count enforcement and round-trip of accepted frames; IPC framing/fd-count rejection and `arena_messages_roundtrip_and_validate_slices`; arena unit tests (page-rounded capped capacity, allocator alignment/coalescing/exhaustion, authority copy + worker read-only slice, rejection of unsealed arena); session unit tests `arena_slot_retirement_requires_superseding_ack_or_reaped_worker` (worker scene shadow ops, superseding-ack/reap rules, never-sent immediate free, stale/duplicate acks, shadow clear), `reader_epoch_pruning_keeps_current_retired_and_queued_epochs`, and `queued_arena_message_pins_slot_until_drained_acked_or_reaped` (enqueue-time pin, drain without duplicate bookkeeping, ack/reap release); 5 output tests (roundtrip/invalidate, deterministic writer-hook and reader-hook torn-frame race regressions, checksum/slot rejection, geometry/pixel-length rejection); software compose tests including the 5 new damage tests: `rect_helpers_cover_union_intersect_clip_contains_empty`, `occlusion_requires_higher_valid_opaque_xrgb_covering_damage`, `incremental_damage_matches_full_oracle_across_scene_sequence`, `xrgb_row_copy_forces_output_alpha_ff`, `removal_clears_background_only_inside_damage_rect`; 4 pure M1 input tests (`keyboard_focus_follows_mapping_order_and_falls_back`, `pointer_hit_test_is_topmost_bounded_and_geometry_aware`, `keys_buttons_modifiers_are_bounded_and_require_focus`, `serials_are_nonzero_and_increasing`) | Coverage-guided fuzzing, real protocol connections |
+| `tests/app_protocol.rs` (10) | Minimal data-device manager v3/compositor/seat minimums; self-contained expanded basic-US keymap validated by `xkbcli compile-keymap`; non-toplevel/roleless commit guard (buffer release/callback completion, no scene layer, null buffer preserves identity); raw non-auto-acking xdg-shell configure/ack matrix: unacked initial buffer commit (`unconfigured_buffer` code 3), ack-then-commit, never-sent/zero/duplicate/stale acks (`invalid_serial` code 4), multiple-configures older/latest ack consumption, destroy-before-ack cleanup; **D45 unmap/remap**: null-buffer unmap keeps `wl_surface`/`xdg_surface`/`xdg_toplevel` alive and releases the snapshot, bufferless remap initial commit gets a fresh higher configure serial, remap buffer commit before that ack raises `unconfigured_buffer`, consumed-ack watermark survives unmap (`invalid_serial`), and destroy-after-remap plus a fresh surface on the same connection succeed | Foot/real-app unmap scenario, popups/subsurfaces, broad protocol conformance |
+| `tests/wm.rs` (12) | Opt-in minimal tiling/focus/workspaces/configures/exact solid oracles/pointer hit-testing/recovery plus D42 saturation/restoration/disconnect/hidden-animation and consumed-key fixes; **D45**: unmap/remap same objects (identity/connection preserved, bufferless initial configure/ack required, re-tile/focus fallback/leave/enter/configures exact, callbacks/releases legal); hidden-workspace unmap (no scene generation/output change, snapshot released) then remap after switch and worker replacement; unmap/remap under 64 in-flight saturation (deferred atomic unmap, remap handshake, rejected remap buffer commit, convergence to intended==presented==input-routing, no stale layers/zombie focus); single-window update reuses unchanged layer and damages only the 160×240 tile (`worker_reused_layers=1`, `worker_last_composed_pixels=38400`, full-recompose counter unchanged), reorder/swap takes full recompose (`76800`) for both copy and arena | Broad WM/Hyprland semantics, overlapping tiled windows, physical/GPU presentation |
+| `tests/input.rs` (7) | Executable M1 synthetic seat/input court with a real `wl_seat` v5 client: seat capabilities (pointer+keyboard, no touch), synthetic seat name, `XKB_V1` keymap memfd contents/NUL/size, `repeat_info`, keyboard enter+modifiers on mapped xdg_toplevel, synthetic key press/release/modifiers with nonzero increasing serials, duplicate/invalid injection handling, pointer enter/motion/button/axis/frame and leave-outside, focus move with leave-before-enter on a second client and fallback on toplevel destruction, client disconnect cleanup of focus and seat objects; focus/seat state and synthetic input survive a held `before_ready_pause` worker replacement with restored frame A over the same connection and frame B afterwards; synthetic injection stays bounded and reaches the original client while a `recv_pause` worker is stalled and across SIGKILL/recovery | Physical input devices, evdev/libinput, hotplug, touch, full XKB layout database, key repeat timing, cursor rendering, lock state, nested/physical presentation |
 | `tests/journal.rs` (4) | Bounded redacted journal: closed record schema and snapshot shape, ring bounds/overwrite/dropped accounting across repeated recoveries, FD/RSS stability, redaction of client title/app-id, distinctive synthetic keycodes/buttons/pointer coordinates and SHM pixels (strict ASCII numeric schema; no strings), sequence/generation ordering, recovery/duplicate/stale/fault/output/budget event kinds and fields, nonblocking `ctl.sock` behavior with partial/stalled readers and oversized/hostile lines, bounded snapshot/response size | Diagnostic process/diagnostic IPC, model proposals/action enum validation, disk sink, physical/production claims, GPU/DRM behavior |
-| `tests/authority_boundary.rs` (7, always-on) | `authority_modules_reference_no_renderer_or_drm_types` scans `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs` and `src/ctl.rs` for forbidden renderer/DRM/EGL/GBM/seat tokens; gating tests verify the exact non-default cfg gate and `src/backend` location for `accelerated_probe`, `accelerated_gl`, `drm_probe`, `drm_court`/`drm_court_worker`, `drm_smithay_seam` and `egl_probe`, plus that no other `src` file references the gated module (the seam module is excluded from the `drm_probe`/`drm_court` reference loops because it imports their guest helpers) | Full type-system isolation (token scan is a heuristic; the non-default feature gate is the compile boundary) |
-| `tests/integration.rs` (21) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap); occluded update preserves output and completion then removal reveals (copy and arena); worker recovery full-recomposes occluded scene then incremental damage (copy and arena); persistent arena snapshot reader epochs stay bounded across 24 recoveries (`reader_epoch_entries <= 2`); one-shot completion fault (`before_completion_duplicate`) does not repeat on later frames | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
+| `tests/authority_boundary.rs` (8, always-on) | `authority_modules_reference_no_renderer_or_drm_types` scans `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs` and `src/ctl.rs` for forbidden renderer/DRM/EGL/GBM/seat tokens; gating tests verify the exact non-default cfg gate and `src/backend` location for `accelerated_probe`, `accelerated_gl`, `drm_probe`, `drm_court`/`drm_court_worker`, `drm_smithay_seam` and `egl_probe`, plus that no other `src` file references the gated module (the seam module is excluded from the `drm_probe`/`drm_court` reference loops because it imports their guest helpers) | Full type-system isolation (token scan is a heuristic; the non-default feature gate is the compile boundary) |
+| `tests/integration.rs` (22) | Real SHM client connection survives worker kills at running/recv/after-import/before-completion/after-completion/startup; frame A restored after uncommitted client overwrite; frame B over same connection; callback/release legality; second client progress while first stalled; disconnect during recovery; duplicate/stale epoch/stale seq/superseded worker completion rejection; crash loop degrades bounded; retired worker resumed after replacement cannot corrupt published output; mapped snapshot transport recovers after worker kill; output rotation failure blocks spawn until a fresh generation is established; persistent rotation failure degrades without spawning on stale output; commit during restoration is presented after watermark callbacks; surface destroy during restore is reconciled; arena transport recovers and reuses slots (200,704 B arena, two 77,824 B slots, 60 frames, zero fds), recovers at submission boundaries, and quarantines a slot until the restoration `Hello` is acknowledged while restored frame A remains visible; adversarial multi-client slot reuse waits for superseding ack (5-slot arena, two clients, paused worker: `snapshots=3`, `retiring=2`, `free=8192`, output frame 2 then 4, post-destroy 5, IDs unchanged); retired worker pins slots across epochs until reaped (retired epoch 2 blocks S1 slot after epoch 3 replacement through pressure commits, stale completion rejected, slot freed and free space recovers after reap); occluded update preserves output and completion then removal reveals (copy and arena); worker recovery full-recomposes occluded scene then incremental damage (copy and arena); persistent arena snapshot reader epochs stay bounded across 24 recoveries (`reader_epoch_entries <= 2`); one-shot completion fault (`before_completion_duplicate`) does not repeat on later frames | Second output/scanout/GPU, lock/input, reconnect-free other toolkits |
 | `tests/hostile.rs` (8) | Oversized dims & 64 MiB per-snapshot over-budget buffer rejected without copy; aggregate live-snapshot budget (160,000 B test config) rejects third 76,800 B snapshot before copy/allocation, frees on disconnect and accepts replacement; truncated pool SIGBUS contained; malformed stride/unsupported format disconnect only offender; xdg role errors (`xdg_surface.defunct_role_object` for early destroy, explicit unsupported-popup rejection) hit only the offending connection; commit while worker unavailable restored; surface destroy during recovery retires snapshot and new surface works on same connection | Arbitrary malformed binary protocol/fuzz coverage |
 | `tests/faults.rs` (1, 101 seeded recoveries × copy and arena) | Repeated worker kills across boundaries with one persistent client: connection id accepted once/active, pixel/epoch/PID oracle, callbacks once, no stale/duplicates, FD constant, RSS bounded post-warmup; detection vs kill→verified timings; arena transport asserts zero per-frame fds, `arena_retiring_slots=0`, and bounded `reader_epoch_entries <= 2` after verified recovery | All interleavings, physical presentation, GPU fences |
 | `tests/faults_extended.rs` (1 ignored extended target; **two separate 100,000-recovery suites**: headless default and WM-enabled `--suite wm`) | Deterministic contiguous shard partition, long-lived sessions. Headless suite: seven courts (static/continuous/multi/retired-arena/backpressure/output/mixed) as before (`667438e`, `d56f290`, `cfac67b`). WM suite: seven M1.2/D42 courts (`wm_static_tiled` 20k, `wm_continuous_switch` 20k, `wm_multi_tiled` 20k, `wm_retired_arena_hidden` 10k, `wm_transaction_backpressure` 10k, `wm_output_fault_switch` 10k, `wm_mixed_adversarial` 10k) with exact solid tiled-scene oracles, intended==presented==input-routing/layout/configures, hidden-commit isolation, atomic coalesced pending transactions, retired-worker quarantine/reuse, output-fault refusal/retry, configure/ack invalid cases, stale/duplicate rejection and FD/RSS bounds; WM coverage counters in receipt/print. Full WM run PASS 100,000/100,000 across shards 0–3 of 4 (D44) | All interleavings, GPU/DRM/accelerated path, physical presentation, production-SLO latency, broad app compatibility |
 | `tests/bench.rs` (8) | Five-path release benchmark (monolithic vs split): direct loop, equivalent monolithic Wayland baseline (real client + same authority/protocol/snapshot/compose/output, benchmark-only in-process presenter), split copy, split mapped (ablation), split arena; pixel oracle + accounting assertions (monolithic 0 IPC/fds; copy/mapped 1 Present/1 fd/frame; arena 1 Present/0 fds, `arena_allocations = WARMUP+FRAMES = 5200`, `arena_retiring_slots=0`; all 1 snapshot copy/frame); direct incremental composition equals full-frame oracle; microbenchmarks (full/damage compose, write, combined); workload court (`workload2_multi_client_pipelined`, `workload3_high_frequency_animation`, `workload4_occluded_hidden_updates` with unchanged header seq/pixels and exact callbacks/releases, `workload5_static_desktop_idle`, `workload6_concurrent_recovery_and_rendering`, `saturation_backpressure_bounds_and_worker_stability` copy+arena, `workload8_nanosecond_primitives` isolated metadata primitives); high-resolution server CPU from `/proc/<pid>/task/*/schedstat` plus 10 ms ticks cross-check, minor faults and context switches | Production SLO, GPU path, multi-run uncertainty, end-to-end latency from isolated primitives |
-| **Total `./lab/run test`** | **136 tests** = 64 unit + 7 `app_protocol` + 8 authority_boundary + 8 bench + 1 faults + 8 hostile + 7 input + 21 integration + 4 journal + 8 wm; ignored: 2 `app_terminal`, 1 `faults_extended`, 2 `wm_court` (5 ignored total; foot courts and extended court are invoked separately). With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
+| **Total `./lab/run test`** | **149 tests** = 69 unit + 10 `app_protocol` + 8 authority_boundary + 8 bench + 1 faults + 8 hostile + 7 input + 22 integration + 4 journal + 12 wm; ignored: 2 `app_terminal`, 1 `faults_extended`, 2 `wm_court` (5 ignored total; foot courts and extended court are invoked separately). With `--features accelerated-seam`, the lib suite additionally runs 1 probe test (`backend::accelerated_probe::tests::probe_compiles_and_external_ids_are_distinct`). Default `tests/accelerated_gl.rs` runs 0 tests without `accelerated-gl`; `drm-court`/`drm-smithay-seam` tests are feature-gated guest modes. | — |
 | `./lab/run oom-court` | Tiny 64 MiB container OOM classification (exit 137, cgroup oom_kill=1, Docker OOMKilled=true), no retry | Authority/agent OOM isolation (no agent yet); host OOM |
 | `./lab/run doctor` | Effective cgroup limits, isolation, pins, no Python | Physical hardware behavior |
+
+**D45 executable regression detail:** default-suite lib tests include
+`backend::software::tests::explicit_layer_order_overrides_surface_identifier_order`
+(full + damage composer order [surface 9 below surface 2] vs the independent
+tests-only scalar oracle, reversed order differs),
+`backend::worker::tests::scene_preserves_explicit_order_reuses_unchanged_and_damages_only_change`
+(Scene/Hello order with opposite surface ids, unchanged-layer reuse with
+poisoned descriptor bytes, damage-only 80×60 recompose counter,
+identical-scene skipped publication with unchanged header seq, reorder full
+recompose), `backend::worker::tests::present_places_layers_at_authority_stack_index_and_skips_identical`
+(Present explicit stack placement and identical skip), `ipc::tests::presented_stats_roundtrip_and_stack_order_validation`
+(IPC v4 stats/order validation), and
+`core::tests::explicit_wm_order_is_preserved_across_scene_updates_and_hello`
+(WM opposite-id visible order across Scene/Hello/stack index and unmanaged
+ascending-SurfaceKey convention). `tests/integration.rs` adds
+`explicit_stacking_order_survives_reverse_commits_and_worker_recovery` (copy and
+arena: top commits first, bottom second, worker kill/Hello preserves order,
+occluded hidden update skipped, removal reveals updated bottom).
+`tests/faults_extended.rs --suite wm` bounded smoke is rerun on the changed
+shared IPC/worker/scene path for this record (1000/1000 debug shard, not the
+full 100k campaign).
 
 ## 11. Extended fault court lab contract (`./lab/run faults-extended`)
 
@@ -1992,10 +2097,12 @@ advertised as a supported session or recovery mode.
   `lab/manifest.env`, artifacts under `lab/artifacts/app-court-*` (per-test
   `app-court-*.txt` summaries, console and cgroup metrics). The two foot tests
   are `#[ignore]` in the default suite; `./lab/run test` runs focused
-  `tests/app_protocol.rs` (3 tests) without foot, covering the
+  `tests/app_protocol.rs` (10 tests) without foot, covering the
   `wl_data_device_manager` v3 object graph/compositor/seat minimum versions,
-  expanded keymap text + `xkbcli compile-keymap` validation, and the
-  non-toplevel surface commit guard.
+  expanded keymap text + `xkbcli compile-keymap` validation, the non-toplevel
+  surface commit guard, the raw xdg-shell configure/ack matrix, and D45
+  unmap/remap keeping the same protocol objects with fresh configure/ack and
+  consumed-serial-watermark enforcement.
 
 ## 21. M1.2 minimal keyboard-driven tiling, focus and workspace management (`--wm` / `wm-court`)
 
@@ -2101,15 +2208,32 @@ advertised as a supported session or recovery mode.
   composited deterministically at the tile origin clipped to `min(source,
   tile)` (source larger than tile is top-left cropped; smaller leaves the rest
   of the tile background/transparent per format), and output bounds clip as
-  before.
+  before. D45 unmap/remap on the same protocol objects follows the normative
+  xdg-shell lifecycle in §2: a null-buffer unmap removes the window from its
+  workspace/visible layout (remaining windows re-tile and focus falls back),
+  resets per-mapping configure state and serial-watershed tracking, and keeps
+  `wl_surface`/`xdg_surface`/`xdg_toplevel`/connection identity; the remap
+  bufferless initial commit/configure/ack is required before a new buffer. A
+  deferred unmap under D42 saturation remains one bounded pending target and
+  converges to intended==presented==input-routing; a hard-workspace window can
+  be unmapped without generation/output change and remapped after switching or
+  worker replacement over the same connection.
 - **Scene/composer, atomic transactions, backpressure and IPC metadata:** every
   `Layer`/`LayerMeta` carries source `width`/`height` (snapshot pixel
   dimensions) and destination `tile_width`/`tile_height` at `(x,y)` (unmanaged
-  mode sets tile=source). IPC version is 3 (`LAYER_RECORD_LEN=56`,
-  `ARENA_LAYER_RECORD_LEN=72`, `PRESENT_PAYLOAD_LEN=32`,
-  `PRESENT_ARENA_PAYLOAD_LEN=48`; new atomic `Scene`/`SceneArena` messages in §5
-  reuse the same layer records); tile dimensions are validated nonzero and
-  ≤4096 on encode/decode. `layer_rect` is the effective drawn rect
+  mode sets tile=source). IPC version is 4 (D45): `LAYER_RECORD_LEN=64`
+  (adds `snapshot` id and explicit `stack` index), `ARENA_LAYER_RECORD_LEN=80`,
+  `PRESENT_PAYLOAD_LEN=40`, `PRESENT_ARENA_PAYLOAD_LEN=56`, `PRESENTED_PAYLOAD_LEN=16`
+  (bounded presentation stats); atomic `Scene`/`SceneArena` messages in §5 reuse
+  the same ordered layer records (vector order = authority bottom→top stacking
+  order, `stack` == index), and old version-3 frames are rejected. Worker
+  layers are stored in that explicit order (not keyed by `SurfaceKey`);
+  unchanged `(surface, snapshot, generation, geometry/tile/format)` layers
+  reuse their import, and content-only `Scene`/`Present` updates damage
+  only the clipped old/new rect union (full recompose on order/membership
+  change or `Hello`; identical/covered updates skip publication while still
+  acking). Status exposes the `Presented.stats` counters; see §5/§7.
+  Tile dimensions are validated nonzero and ≤4096 on encode/decode. `layer_rect` is the effective drawn rect
   `(x,y,min(width,tile_width),min(height,tile_height))`; software full/damage
   composition and the GL worker clip to it, preserving opaque XRGB and ARGB
   semantics, damage unions and the full-frame oracle. The core tracks a
@@ -2163,17 +2287,26 @@ advertised as a supported session or recovery mode.
   `workspace_count`, `wm_windows`, `wm_visible`, `wm_focus`, `wm_commands`,
   `wm_tx_accepted`, `wm_tx_deferred`, `wm_tx_coalesced`, `wm_tx_pending`,
   `hidden_commits`, `scene_generation`, `scene_acked_generation`,
-  `scene_pending`, `scene_coalesced`, `pending_scene_callbacks` and
-  `wm_layout` (one line of `;`-separated entries ordered by workspace then
-  window order; each entry is
+  `scene_pending`, `scene_coalesced`, `pending_scene_callbacks`, worker
+  composition-path counters `worker_full_recomposes`,
+  `worker_damage_recomposes`, `worker_skipped_composes`,
+  `worker_reused_layers`, `worker_composed_pixels`,
+  `worker_last_reused_layers`, `worker_last_composed_pixels` (from
+  `Presented.stats`; stale/duplicate completions ignored), and `wm_layout`
+  (one line of `;`-separated entries ordered by workspace then window order;
+  each entry is
   `conn:surface:ws:x:y:tile_w:tile_h:src_w:src_h:cfg_w:cfg_h:cfg_active:focus:visible`,
-  `-` when empty, bounded ≤4096 bytes). `synthetic-key` may return
-  `ok synthetic-key consumed`. No new ctl commands or crates.
+  `-` when empty, bounded ≤4096 bytes). The explicit scene stacking order is
+  WM window order (bottom→top) and the worker preserves it end-to-end; unchanged
+  layers are reused without reimport and single-window content updates damage
+  only the affected tile union (full recompose on ordering/membership change or
+  `Hello`; identical/covered updates skip publication). `synthetic-key` may
+  return `ok synthetic-key consumed`. No new ctl commands or crates.
 - **Courts, bounds and artifacts:** default `./lab/run test` runs pure reducer
   unit tests (`src/core/wm.rs` layout/remainder/focus/swap/workspace/move/
   bounds/keybindings; `src/core/input.rs` WM input sync; `src/core/mod.rs`
   hidden-retention/visible-only Hello; `src/backend/software.rs` tile clipping),
-  plus `tests/wm.rs` 8 real-Wayland-SHM integration tests (the original 3
+  plus `tests/wm.rs` 12 real-Wayland-SHM integration tests (the original 3
   tiling/swap/move/destroy/recovery tests plus: workspace switch/swap/repeated
   switches under a saturated 64-entry in-flight budget on a `recv_pause`-stalled
   worker with coalesced pending target, untouched accepted WM/input/configure
@@ -2182,17 +2315,25 @@ advertised as a supported session or recovery mode.
   disconnects during restoration/transition with legal retirement and hidden
   commit callback completion; sustained hidden animation measuring zero
   presents/IPC/scene-generation changes and bounded CPU/FD/RSS plus retained
-  latest hidden snapshot and visible animation still presenting; and the D44
+  latest hidden snapshot and visible animation still presenting; the D44
   regression asserting a coalesced pending candidate preserves live consumed
   shortcut-key releases with no client key leak after a net-no-op pending
-  acceptance under saturation).
+  acceptance under saturation; and D45 unmap/remap regressions on the same
+  protocol objects for visible focus/tile reconfiguration, hidden-workspace
+  unmap/remap across switch and worker replacement, deferred unmap under 64
+  in-flight saturation converging to intended==presented==input-routing, and
+  single-window update reuse/damage counters with a reorder full-recompose
+  negative case for copy and arena transports).
   `tests/app_protocol.rs` adds raw non-auto-acking xdg-shell tests for
   unconfigured buffer commit (`unconfigured_buffer`), ack-then-commit
   acceptance, never-sent/zero/duplicate/stale ack serials (`invalid_serial`),
-  multiple-configures older/latest ack consumption, and destroy-before-ack
-  cleanup; `src/core/mod.rs` unit tests cover all-or-nothing transaction
-  admission/generation and restoration coalescing; `src/ipc.rs` covers
-  `Scene`/`SceneArena` round-trips.
+  multiple-configures older/latest ack consumption, destroy-before-ack
+  cleanup, and D45 unmap/remap identity plus remap configure/ack and consumed
+  watermark enforcement; `src/core/mod.rs` unit tests cover all-or-nothing
+  transaction admission/generation, restoration coalescing, hidden retention
+  and explicit WM stacking order across scene updates/`Hello`;
+  `src/ipc.rs` covers `Scene`/`SceneArena` round-trips, v4 record/payload
+  sizes, `stack` validation and `Presented` stats.
   `./lab/run wm-court` runs `tests/wm_court.rs` (2 ignored tests, bounded
   `PIKES_WM_COURT_TIMEOUT=300`, artifacts under `lab/artifacts/wm-court-*`):
   two real unmodified `foot` terminals (`csd.preferred=none`, DejaVu Sans Mono
