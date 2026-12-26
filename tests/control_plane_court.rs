@@ -73,6 +73,13 @@ fn inspect_workspace(sess: &SessionProc) -> JsonValue {
     })
 }
 
+fn window_by_key<'a>(workspace: &'a JsonValue, key: &str) -> &'a JsonValue {
+    array_field(workspace, "windows")
+        .iter()
+        .find(|window| window.field("key").and_then(JsonValue::as_str) == Some(key))
+        .unwrap_or_else(|| panic!("window {key} missing from inspect workspace: {workspace:?}"))
+}
+
 fn events_since(sess: &SessionProc, since: u64) -> JsonValue {
     sess.control_cmd(&ControlCommand::Events { since })
 }
@@ -268,23 +275,32 @@ fn wait_proof_contains(path: &Path, needle: &str, timeout: Duration) {
     .unwrap_or_else(|e| panic!("{e}; proof={:?}", fs::read_to_string(path)));
 }
 
-fn read_stable_output(sess: &SessionProc, what: &str) -> Vec<u8> {
-    let deadline = Instant::now() + T;
-    let mut previous: Option<Vec<u8>> = None;
-    loop {
-        let current = sess.read_output().map(|(_, pixels)| pixels);
-        if let (Some(prev), Some(cur)) = (previous.as_ref(), current.as_ref()) {
-            if prev == cur {
-                return cur.clone();
-            }
-        }
-        previous = current;
-        assert!(
-            Instant::now() < deadline,
-            "timeout waiting for stable output {what}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+/// Read the output only after explicit authority presentation evidence: the
+/// running worker acknowledged the current scene generation and inspect reports
+/// presented_worker_confirmed for that exact generation. No sleeps/stability
+/// sampling are used.
+fn read_presented_output(sess: &SessionProc, what: &str) -> Vec<u8> {
+    wait_quiet(sess, what);
+    wait_until(
+        || {
+            let scene = sess.control_cmd(&ControlCommand::Inspect {
+                target: InspectTarget::Scene,
+            });
+            u64_field(&scene, "scene_acked_generation") >= u64_field(&scene, "scene_generation")
+                && u64_field(&scene, "presentation_seq") > 0
+                && str_field(&scene, "confirmation_level") == "presented_worker_confirmed"
+        },
+        T,
+        &format!("explicit presentation evidence for {what}"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    wait_until(
+        || sess.read_output().is_some(),
+        T,
+        &format!("published output for {what}"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    sess.read_output().expect("published output").1
 }
 
 fn key_press_release(sess: &SessionProc, keycode: u32) {
@@ -336,9 +352,9 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
     assert_eq!(str_field(&windows[0], "app_id"), "foot");
     assert!(!str_field(&windows[0], "title").is_empty());
     let key = str_field(&windows[0], "key").to_string();
+    let window_id = u64_field(&windows[0], "window_id");
     term.assert_alive("initial mapping");
-    wait_quiet(&sess, "foot quiet");
-    let pixels_before = read_stable_output(&sess, "foot initial frame");
+    let pixels_before = read_presented_output(&sess, "foot initial frame");
     assert_ne!(pixels_before, background);
 
     // Capabilities via CLI and stalled partial control readers do not block
@@ -346,7 +362,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
     let (cli_ok, _, caps) = cli_json(&["capabilities"], &sess.runtime_dir);
     assert!(cli_ok);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&caps, "protocol_version"), 1);
+    assert_eq!(u64_field(&caps, "protocol_version"), 2);
     let ctl_path = sess.runtime_dir.join("ctl.sock");
     let mut partials = Vec::new();
     for _ in 0..6 {
@@ -380,7 +396,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
     assert_eq!(str_field(&windows[0], "key"), key);
     assert!(bool_field(&windows[0], "visible"));
     assert!(bool_field(&windows[0], "focused"));
-    let pixels_before = read_stable_output(&sess, "foot stable frame before transaction");
+    let pixels_before = read_presented_output(&sess, "foot frame before transaction");
 
     // Inspect all targets with --explain typed evidence.
     let scene = sess.control_cmd(&ControlCommand::Inspect {
@@ -401,54 +417,60 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
         .iter()
         .any(|code| code.as_str() == Some("present_verified")));
     let g0 = u64_field(&workspace, "authority_state_generation");
+    let l0 = u64_field(&workspace, "layout_generation");
     let session_id = str_field(&workspace, "authority_session_id").to_string();
     assert_eq!(session_id, sess.status()["authority_session_id"]);
     assert_eq!(u64_field(&scene, "authority_state_generation"), g0);
+    assert_eq!(u64_field(&scene, "layout_generation"), l0);
     assert_eq!(str_field(&scene, "authority_session_id"), session_id);
+    let action = ControlAction::MoveWindow {
+        window_id,
+        target_workspace: 2,
+    };
 
     // Validate dry-run, stale rejection, atomic apply and applied vs presented.
     let validate = sess.control_cmd(&ControlCommand::Validate {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: Some(g0),
+        action,
+        expected_layout_generation: Some(l0),
         expected_session_id: Some(session_id.clone()),
     });
     assert!(bool_field(&validate, "valid"));
-    let predicted_generation = u64_field(&validate, "predicted_generation");
+    let predicted_layout = u64_field(&validate, "predicted_layout_generation");
+    assert_eq!(predicted_layout, l0 + 1);
+    let predicted_generation = u64_field(&validate, "predicted_authority_state_generation");
     assert!(predicted_generation > g0 && predicted_generation <= g0 + 2);
     let delta = validate.field("delta").expect("delta");
     assert_eq!(str_field(delta, "moved_window"), key);
+    assert_eq!(u64_field(delta, "moved_window_id"), window_id);
     assert_eq!(u64_field(delta, "to_workspace"), 2);
     assert_eq!(inspect_workspace(&sess), workspace);
 
     let seq_before = u64_field(&events_since(&sess, 0), "newest_sequence");
     let stale = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: g0 - 1,
+        action,
+        expected_layout_generation: l0 - 1,
         expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&stale, "ok"));
-    assert_eq!(str_field(&stale, "error"), "stale_generation");
+    assert_eq!(str_field(&stale, "error"), "stale_layout_generation");
     assert_eq!(inspect_workspace(&sess), workspace);
 
     let apply = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: g0,
+        action,
+        expected_layout_generation: l0,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply, "ok"));
     let txn = u64_field(&apply, "txn");
     assert_eq!(txn, 1);
     assert_eq!(
-        u64_field(&apply, "committed_generation"),
+        u64_field(&apply, "committed_authority_state_generation"),
         predicted_generation
     );
-    assert!(!bool_field(&apply, "presented_verified"));
+    assert_eq!(
+        u64_field(&apply, "committed_layout_generation"),
+        predicted_layout
+    );
     assert!(
         str_field(&apply, "confirmation_level") == "accepted"
             || str_field(&apply, "confirmation_level") == "presented_worker_confirmed"
@@ -465,17 +487,20 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
         },
         "applied milestone",
     );
-    wait_event(
+    let presented = wait_event(
         &sess,
         seq_before,
         |event| {
             event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
                 && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)
-                && event.field("scene_generation").and_then(JsonValue::as_u64)
-                    == Some(scene_generation)
+                && event
+                    .field("acked_scene_generation")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|acked| acked >= scene_generation)
         },
         "presented verified milestone",
     );
+    assert_eq!(str_field(&presented, "action"), "layout.move_window");
     let workspace_moved = inspect_workspace(&sess);
     assert!(matches!(
         workspace_moved.field("focus"),
@@ -485,6 +510,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
         .iter()
         .find(|window| str_field(window, "key") == key)
         .expect("foot window");
+    assert_eq!(u64_field(hidden, "window_id"), window_id);
     assert_eq!(u64_field(hidden, "workspace"), 2);
     assert!(!bool_field(hidden, "visible"));
     let surface_hidden = sess.control_cmd(&ControlCommand::Inspect {
@@ -531,7 +557,8 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
         .expect("foot window after recovery");
     assert_eq!(u64_field(hidden, "workspace"), 2);
     assert!(!bool_field(hidden, "visible"));
-    let g_recovered = u64_field(&workspace_recovered, "authority_state_generation");
+    let l_recovered = u64_field(&workspace_recovered, "layout_generation");
+    assert_eq!(l_recovered, predicted_layout);
 
     // Rollback restores the original workspace/order/focus and exact foot
     // pixels after worker recovery.
@@ -539,9 +566,9 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
         &[
             "rollback",
             &txn.to_string(),
-            "--expected-generation",
-            &g_recovered.to_string(),
-            "--expected-session",
+            "--if-layout-gen",
+            &l_recovered.to_string(),
+            "--session",
             &session_id,
         ],
         &sess.runtime_dir,
@@ -552,6 +579,20 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
     assert_eq!(u64_field(&rollback, "rolled_back_txn"), txn);
     let new_txn = u64_field(&rollback, "txn");
     assert_eq!(new_txn, 2);
+    let rollback_scene_generation = u64_field(&rollback, "scene_generation");
+    wait_event(
+        &sess,
+        seq_before,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(new_txn)
+                && event
+                    .field("acked_scene_generation")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|acked| acked >= rollback_scene_generation)
+        },
+        "rollback presented verified milestone",
+    );
     wait_event(
         &sess,
         seq_before,
@@ -571,8 +612,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
     assert_eq!(u64_field(restored_window, "workspace"), 1);
     assert!(bool_field(restored_window, "visible"));
     assert!(bool_field(restored_window, "focused"));
-    let (_, restored_pixels) =
-        sess.wait_output_raw(1, &pixels_before, T, "rollback exact foot pixels");
+    let restored_pixels = read_presented_output(&sess, "rollback foot pixels");
     assert_eq!(restored_pixels, pixels_before);
     term.assert_alive("after rollback");
     // Malformed/unknown control requests are bounded and do not panic.
@@ -582,7 +622,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
             "invalid_request",
         ),
         (
-            "{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_generation\":0}",
+            "{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_layout_generation\":0}",
             "unsupported_action",
         ),
     ] {
@@ -639,29 +679,33 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     wait_quiet(&sess, "two-window quiet");
     let workspace0 = inspect_workspace(&sess);
     let key_b = str_field(&array_field(&workspace0, "windows")[1], "key").to_string();
-    let g0 = u64_field(&workspace0, "authority_state_generation");
+    let id_a = u64_field(&array_field(&workspace0, "windows")[0], "window_id");
+    let id_b = u64_field(&array_field(&workspace0, "windows")[1], "window_id");
+    let l0 = u64_field(&workspace0, "layout_generation");
     let seq_before = u64_field(&events_since(&sess, 0), "newest_sequence");
 
     // Validate/apply/rollback with exact pixel oracle across recovery.
     let session_id = str_field(&workspace0, "authority_session_id").to_string();
+    let move_b = ControlAction::MoveWindow {
+        window_id: id_b,
+        target_workspace: 3,
+    };
     let validate = sess.control_cmd(&ControlCommand::Validate {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 3,
-        },
-        expected_generation: Some(g0),
+        action: move_b,
+        expected_layout_generation: Some(l0),
         expected_session_id: Some(session_id.clone()),
     });
     assert!(bool_field(&validate, "valid"));
     let apply = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 3,
-        },
-        expected_generation: g0,
+        action: move_b,
+        expected_layout_generation: l0,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply, "ok"));
     let txn = u64_field(&apply, "txn");
     assert_eq!(txn, 1);
+    let after_move_layout = u64_field(&apply, "committed_layout_generation");
+    assert_eq!(after_move_layout, l0 + 1);
     wait_quiet(&sess, "quiet after move");
     let epoch_before = sess.epoch();
     sess.kill_worker(Signal::KILL);
@@ -690,10 +734,11 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     }]);
     sess.wait_output_raw(recovered_epoch, &expected_a, T, "recovered single A");
     let workspace_moved = inspect_workspace(&sess);
-    let g = u64_field(&workspace_moved, "authority_state_generation");
+    let l_recovered = u64_field(&workspace_moved, "layout_generation");
+    assert_eq!(l_recovered, after_move_layout);
     let rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn,
-        expected_generation: g,
+        expected_layout_generation: l_recovered,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&rollback, "ok"));
@@ -704,31 +749,33 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     assert_eq!(array_field(&restored, "windows").len(), 2);
 
     // Second superseding transaction rejects rollback of the first.
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = u64_field(&inspect_workspace(&sess), "layout_generation");
     let apply2 = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
+        action: ControlAction::MoveWindow {
+            window_id: id_b,
             target_workspace: 2,
         },
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply2, "ok"));
     let txn2 = u64_field(&apply2, "txn");
     wait_quiet(&sess, "quiet after apply2");
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = u64_field(&inspect_workspace(&sess), "layout_generation");
     let apply3 = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
+        action: ControlAction::MoveWindow {
+            window_id: id_a,
             target_workspace: 3,
         },
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply3, "ok"));
     wait_quiet(&sess, "quiet after apply3");
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = u64_field(&inspect_workspace(&sess), "layout_generation");
     let superseded = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn2,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&superseded, "ok"));
@@ -754,9 +801,9 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     }
     for request in [
         "{\"op\":\"events\",\"since\":1,\"extra\":true}",
-        "{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":9}}",
+        "{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":9}}",
         "{\"op\":\"inspect\",\"target\":\"surface\",\"surface\":\"bad\"}",
-        "{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_generation\":0}",
+        "{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_layout_generation\":0}",
         "malformed",
     ] {
         let response = sess.control(request);
@@ -781,5 +828,127 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     let tail = events_since(&sess, seq_before);
     assert!(!array_field(&tail, "events").is_empty());
     assert_eq!(sess.status()["phase"], "running");
+    sess.quit();
+}
+
+#[ignore = "run via ./lab/run control-plane-court (busy-desktop fixtures; no foot required)"]
+#[test]
+fn control_plane_court_busy_desktop_conditional_layout_and_presentation_evidence() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "busy court initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    sess.wait_output_raw(1, &expected_ab(), T, "busy court A+B");
+    wait_quiet(&sess, "busy court quiet");
+    let ws0 = inspect_workspace(&sess);
+    let key_b = str_field(&array_field(&ws0, "windows")[1], "key").to_string();
+    let id_b = u64_field(&array_field(&ws0, "windows")[1], "window_id");
+    let session = str_field(&ws0, "authority_session_id").to_string();
+    let l0 = u64_field(&ws0, "layout_generation");
+    let p0 = u64_field(&ws0, "presentation_seq");
+    let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+    for frame in 0..16u32 {
+        let color = if frame % 2 == 0 {
+            [0x21, 0x32, 0x43, 0xFF]
+        } else {
+            [0x54, 0x65, 0x76, 0xFF]
+        };
+        a.commit_solid(color, 320, 240, T).expect("busy commit");
+    }
+    wait_quiet(&sess, "busy court content quiet");
+    let ws = inspect_workspace(&sess);
+    assert_eq!(u64_field(&ws, "layout_generation"), l0);
+    assert!(u64_field(&ws, "presentation_seq") > p0);
+    let action = ControlAction::MoveWindow {
+        window_id: id_b,
+        target_workspace: 2,
+    };
+    let validate = sess.control_cmd(&ControlCommand::Validate {
+        action,
+        expected_layout_generation: Some(l0),
+        expected_session_id: Some(session.clone()),
+    });
+    assert!(bool_field(&validate, "valid"));
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l0 + 1);
+    let apply = sess.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_layout_generation: l0,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply, "ok"), "busy apply: {apply:?}");
+    let txn = u64_field(&apply, "txn");
+    let scene_generation = u64_field(&apply, "scene_generation");
+    assert_eq!(u64_field(&apply, "committed_layout_generation"), l0 + 1);
+    let presented = wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(txn)
+                && event
+                    .field("acked_scene_generation")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|acked| acked >= scene_generation)
+        },
+        "busy presented evidence",
+    );
+    assert_eq!(
+        str_field(&presented, "confirmation_level"),
+        "presented_worker_confirmed"
+    );
+    assert_eq!(u64_field(&presented, "layout_generation"), l0 + 1);
+    wait_quiet(&sess, "busy court after apply");
+    // Hidden-window animation (B hidden on ws2) does not advance layout gen.
+    for frame in 0..12u32 {
+        let color = if frame % 2 == 0 {
+            [0x89, 0x9A, 0xAB, 0xFF]
+        } else {
+            [0xBC, 0xCD, 0xDE, 0xFF]
+        };
+        b.commit_solid(color, 320, 240, T)
+            .expect("hidden animation commit");
+    }
+    wait_quiet(&sess, "busy court hidden animation quiet");
+    let ws_hidden = inspect_workspace(&sess);
+    assert_eq!(u64_field(&ws_hidden, "layout_generation"), l0 + 1);
+    assert!(!bool_field(window_by_key(&ws_hidden, &key_b), "visible"));
+    let rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn,
+        expected_layout_generation: l0 + 1,
+        expected_session_id: session,
+    });
+    assert!(bool_field(&rollback, "ok"), "busy rollback: {rollback:?}");
+    let rollback_txn = u64_field(&rollback, "txn");
+    let rollback_scene = u64_field(&rollback, "scene_generation");
+    wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_rollback")
+                && event.field("outcome").and_then(JsonValue::as_str) == Some("rolled_back")
+                && event.field("new_txn").and_then(JsonValue::as_u64) == Some(rollback_txn)
+        },
+        "busy rollback event",
+    );
+    wait_event(
+        &sess,
+        seq,
+        |event| {
+            event.field("kind").and_then(JsonValue::as_str) == Some("control_transaction_presented")
+                && event.field("txn").and_then(JsonValue::as_u64) == Some(rollback_txn)
+                && event
+                    .field("acked_scene_generation")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|acked| acked >= rollback_scene)
+        },
+        "busy rollback presented evidence",
+    );
+    wait_quiet(&sess, "busy court restored quiet");
+    let restored = inspect_workspace(&sess);
+    assert_eq!(u64_field(&restored, "layout_generation"), l0 + 2);
+    assert_eq!(str_field(&restored, "focus"), key_b);
     sess.quit();
 }

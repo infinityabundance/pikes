@@ -5771,3 +5771,125 @@ storage are now implemented).
   layer/panel row and full Omarchy workflow fixtures remain unknown/open; no
   drop-in compatibility, Hyprland emulation, physical GPU or performance
   equivalence is claimed.
+
+## Record: control-plane layout generation, explicit window targets, production session env preservation and busy-desktop regression court (D69/D70/D71, working tree on `0d22ec3`)
+
+- **Scope of change:** `pikes-control` protocol bumped to v2 with three
+  distinct stamps: `authority_state_generation` (existing), `layout_generation`
+  (layout/security intent only) and `presentation_seq` (worker presented
+  frames); explicit stable monotonic never-reused `window_id` per
+  xdg_toplevel; closed action changed from implicit focused-window move to
+  `layout.move_window` with required `window_id` + `target_workspace` (1..=3);
+  mutations bound to `expected_session_id` + `expected_layout_generation`
+  (`stale_session`/`stale_layout_generation`/`unknown_window`/`window_gone`);
+  rollback supersession checks layout intent + live non-reused window identity
+  (not content/presentation) and lock/unlock advances layout generation;
+  presentation promotion accepts worker ack watermark >= transaction scene
+  generation with unchanged layout intent; supervisor production default now
+  preserves the real desktop session environment for both managed authority
+  and fallback with private 0700 generation runtime subdirs
+  `$XDG_RUNTIME_DIR/pikes/<authority-1|fallback-1>`, strips stale compositor/
+  session vars, and keeps `--isolated-test-env` for lab fixtures. Files:
+  `src/core/{control,control_presentation,layer,wm,journal}.rs`,
+  `src/session/{mod,control_plane,status}.rs`, new
+  `src/session/window_identity.rs`, `src/control_cli.rs`, `src/main.rs`,
+  `src/supervisor.rs`, `lab/session-supervisor-fixture.sh`, tests
+  `control_plane.rs`/`control_plane_court.rs`/`session_supervisor.rs`/
+  `session_fallback_court.rs`/`architecture_budget.rs`/`bench.rs`, docs.
+- **Generation increment rules (D69):** `layout_generation` advances only via
+  centralized `SessionState::bump_layout_generation` and structural intent
+  checks (`wm_layout_equal` + `layer::layout_intent_changed` in
+  `apply_scene_target`): window map/unmap/destroy/remap, WM tiling/workspace
+  membership/order/active/focus/window set, output geometry, layer stack/
+  layer/geometry/exclusive-zone/margin maps, and lock/security transitions
+  (enter/locked/lost/unlock, lock-surface register/drop). It does not advance
+  on content snapshots/commits (visible or hidden), frame/presentation
+  sequence, worker/presenter restart/recovery/epoch/fallback, pointer motion,
+  modifier/key state, journal writes or control reads. Window ids are assigned
+  at first map, kept across unmap/remap, retired on destroy/disconnect, and the
+  monotonic counter is never rewound or reused within an authority session
+  (Wayland object-id reuse protection), enforced by tests.
+- **Presentation race root cause/fix (D69/D70):** the previous promotion
+  required exact `scene_acked_generation == transaction scene_generation`; when
+  concurrent visible content/frame commits advanced the scene generation and
+  were acked first (or an ack covered a later scene), the pending transaction
+  was marked skipped and `control_transaction_presented` was never emitted, so
+  waiting clients could flake. Fix: promote pending presentation when
+  `acked_scene_generation >= transaction scene_generation` while transaction
+  layout intent is still current, record the actual `acked_scene_generation`
+  in the event, and mark hidden-only/no-scene-change transactions accepted
+  without a presented milestone. `tests/control_plane_court.rs::read_presented_output`
+  now waits on explicit evidence (`scene_acked_generation >= scene_generation`,
+  `presentation_seq > 0`, `confirmation_level=presented_worker_confirmed`); no
+  sleeps.
+- **Busy-desktop regression matrix (default tests + court busy-desktop test):**
+  high-rate visible content commits -> layout generation unchanged, conditional
+  layout apply succeeds; video-like continuous visible animation -> succeeds;
+  hidden-window animation -> succeeds; target window destroyed/reused/unmap
+  semantics -> `unknown_window` rejection (and unmap/remap keeps stable id while
+  advancing layout generation); relevant layout/focus/workspace change ->
+  `stale_layout_generation`; locked session -> `locked`; lock followed by
+  unlock -> pre-lock transaction rejected (layout generation advanced, also
+  supersession); authority restart -> `stale_session` and non-portable rollback;
+  renderer (worker) kill/recovery -> expected `layout_generation` unchanged,
+  conditional apply succeeds, rollback restores pixels with explicit
+  presentation evidence; validate prediction includes layout delta and
+  `presentation_independent:true`. New `tests/control_plane.rs` default tests:
+  `control_plane_busy_desktop_generation_and_window_target_matrix`,
+  `control_plane_renderer_restart_preserves_layout_generation_and_rollback_pixels`;
+  ignored court test
+  `control_plane_court_busy_desktop_conditional_layout_and_presentation_evidence`.
+- **Environment preservation matrix (D70):** production default preserves
+  HOME, `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME`,
+  `DBUS_SESSION_BUS_ADDRESS`, `PIPEWIRE_REMOTE`/user PipeWire vars, locale,
+  PATH, other user vars and Omarchy config/themes for authority and fallback;
+  sets child `XDG_RUNTIME_DIR` to private 0700
+  `$XDG_RUNTIME_DIR/pikes/<authority-1|fallback-1>` (gate at
+  `<subdir>/gate`); strips `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `WAYLAND_*`,
+  `HYPRLAND_*`, `PIKES_*`, `DISPLAY`, `XAUTHORITY`, `XDG_CURRENT_DESKTOP`,
+  `XDG_SESSION_DESKTOP`, `SWAYSOCK`, `I3SOCK`, `DESKTOP_STARTUP_ID`,
+  `XDG_ACTIVATION_TOKEN`; authority gets `WAYLAND_DISPLAY=wayland-0`, fallback
+  inherits none; receipt records `env_policy=production|isolated_test_fixture`.
+  Explicit `--isolated-test-env` reproduces cleared-env private fixture
+  home/runtime under `--runtime-root`; login/reauth/admission/retirement rules
+  unchanged.
+- **Commands actually run (all through `./lab/run` inside the bounded Docker
+  lab; no host cargo/tests, no Python; offline execution):**
+
+  | Command | Result | Fresh artifact / notes |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | `doctor-1798316357`; 4 GiB/0 swap/2 CPU/256 PID, uid/gid 1000, seccomp/noprivs/caps, no host env/socket/display/network, 0 s, peak 8,331,264 B |
+  | `./lab/run fmt-fix` / `fmt` | **PASS** | `fmt-fix-1798316375`, `fmt-1798316376` |
+  | `./lab/run clippy` | **PASS** | default `--all-targets -D warnings`; `clippy-1798316377` |
+  | `./lab/run shell -- cargo clippy --locked --offline --features lock-fixture,lab-hooks,accelerated-gl --all-targets -- -D warnings` | **PASS** | feature clippy for touched court/feature code; `shell-1798316386` |
+  | `./lab/run test` | **PASS** | 270 passed / 0 failed / 24 ignored, 42 s, peak 1,230,135,296 B, `oom_kill=0` (`test-1798316394`) |
+  | `./lab/run faults` | **PASS** | copy+arena **101/101** recoveries, `faults-1798316440` (2 s, peak 24,788,992 B) |
+  | `./lab/run app-court` / `wm-court` / `layer-court` / `lock-court` | **PASS** | 2/2, 2/2, 2/2, 4/4 (`app-court-1798316444`, `wm-court-1798316445`, `layer-court-1798316446`, `lock-court-1798316446`) |
+  | `./lab/run fallback-court` / `omarchy-court` / `session-fallback-court` | **PASS** | 7/7, 1/1, **9/9** (`fallback-court-1798316451`, `omarchy-court-1798316472`, `session-fallback-court-1798316474`; contract-only, real Hyprland NOT RUN) |
+  | `./lab/run control-plane-court` | **PASS** | **3/3** (`control-plane-court-1798316482`, 1 s, peak 199,208,960 B): real foot + deterministic fixtures + busy-desktop conditional layout with explicit presentation evidence |
+  | `./lab/run budget` | **PASS** | **34 files, 25,305 SLOC**; `session/mod.rs` 6,963 raw/5,662 SLOC; `control.rs` 2,183; `control_presentation.rs` 407; `control_plane.rs` 1,728; `control_cli.rs` 725; deps 64/70/125; binary 28,004,520 / 2,835,952 B; ready RSS 4,516 KiB; idle 0 ns/0 switches; arena minflt 0, 5,200 slots, 0 retiring, 384,000,000 snapshot bytes; interference 592 ok/0 err PASS (`budget-1798316487`, 30 s, peak 801,746,944 B) |
+  | `./lab/run footprint` | **PASS** | unstripped **28,004,520 B**, stripped **2,835,952 B**, savings **25,168,568 B**; deps 64/70; hooks absent; hook flags rejected; supervisor fail-closed exit 3; diagnose 1815 B/schema/export yes; baseline RSS **4,400 KiB** (`footprint-1798316519`, 1 s, peak 67,084,288 B) |
+  | `./lab/run bench` | **PASS** | **15/15** release tests, 4 s, peak 30,662,656 B, `oom_kill=0` (`bench-1798316522`); allocation/idle budgets PASS; interference 592 ok/0 err, frame p50/p99 115.5/289.2 -> 179.5/291.1 us, input 41.9 -> 54.2 us |
+  | `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded integrated smoke **1000/1000**, wall 12,607 ms, 17 s container, peak 548,679,680 B, `forbidden_frames_total=0` (`faults-extended-1798316535`) — run because shared authority/control/state changed |
+  | `./lab/run drm-session-court --count 2` | **PASS** | synthetic QEMU TCG/VKMS guest only (label: synthetic/guest-vkms/writeback-oracle-640x480, not physical GPU/R2/R3): seed 20261225, count 2, recoveries 2, oracle exact, guest_wall 5 s/build 5 s, kill_to_restored 178..194 ms, detect 0..19,118 us, recover 100,616..110,117 us, authority binary sha256 `8f2303cd0ebdd964041c9f7b022733181bb2e54af003cf231440a5b3c8d2fe7c` (`drm-session-court-1798316554`, 10 s, peak 578,150,400 B) — short guest run because authority/session state/control changed |
+  | full 100,000-recovery headless/WM/integrated campaigns | **NOT RUN** | recovery/epoch/fencing/worker IPC composition state machines unchanged; the diff changes authority control-state accounting, layout/window-id tracking, supervisor env handling and tests; bounded integrated 1000/1000 smoke + 101x2 faults + all courts + short synthetic guest court cover the diff; full campaign remains a separate gate. |
+
+- **What this proves:** inside the bounded lab, layout generation is independent of
+  content/presentation/worker recovery (busy-desktop matrix incl. high-rate
+  visible commits, video-like animation, hidden animation, renderer restart,
+  prediction with `presentation_independent:true`); layout/focus/workspace/
+  lock-unlock changes invalidate conditional transactions; explicit stable
+  window ids resist Wayland object-id reuse and unmap/remap preserves identity;
+  rollback restores byte-exact pixels with explicit worker presentation
+  evidence; production supervisor preserves the real desktop environment while
+  isolating each generation's runtime dir; presentation flake root cause is
+  fixed with watermark-based evidence and no sleeps.
+- **Honest non-claims / remaining unverified:** local same-UID private-socket
+  CLI trust only (no delegated/scoped agent permissions); no
+  `scanout_kernel_confirmed` on software headless; one layout action
+  (`layout.move_window`) only; coarse layout generation semantics (no
+  dependency tracking); no LLM/model/inference/network/durable journal; real
+  Omarchy shell/Hyprland workflows still open; no physical GPU/seat/logind/
+  PAM/VT/DRM; auth/diagnose/supervisor-court remains contract-only for real
+  Hyprland; budgets/footprint are lab regression measures, not hardware/
+  real-time guarantees; full 100k NOT RUN as justified above.

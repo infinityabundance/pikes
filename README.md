@@ -48,11 +48,12 @@ Diagnose (`status`, `journal`, `omarchy-state`, canonical 76-field `diagnose`
 + `--schema` and the schema-consuming external journal export lab fixture) and
 the P1 canonical six-operation local control protocol vertical slice
 (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback` with one
-reversible `layout.move_focused_window` action, bounded rollback history,
-session-bound mutations, explicit local same-UID trust only with no delegated
-agent permissions, and honest `accepted`/`presented_worker_confirmed`/
-`scanout_kernel_confirmed` confirmation levels; `docs/contracts.md`
-§32/§33/§34, D58/D59/D62/D63/D66). Permanent architecture regression budgets
+reversible `layout.move_window` action on an explicit stable `window_id`,
+separate authority-state/layout/presentation generations, bounded rollback
+history, session-and-layout-generation-bound mutations, explicit local
+same-UID trust only with no delegated agent permissions, and honest
+`accepted`/`presented_worker_confirmed`/`scanout_kernel_confirmed`
+confirmation levels; `docs/contracts.md` §32/§33/§34, D58/D59/D62/D63/D66/D69). Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference) are documented in
 `docs/architecture-budget.md` and gated by `./lab/run budget`/`footprint` and
@@ -67,8 +68,9 @@ locking court, a guest-only seat broker/virtual-device kernel input court
 bounded accelerated-to-software presenter fallback preserving connections/
 scene/input/lock state (D51/§27), a bounded P0 simplified session-supervisor
 contract with reauthentication after session start, non-destructive health,
-proven process retirement, production fallback environment and a labeled
-contract-only Hyprland handoff (D60/§30), a P0 integrated
+proven process retirement, production session environment preservation for
+authority/fallback with generation-specific private runtime subdirs and a
+labeled contract-only Hyprland handoff (D60/§30, D70), a P0 integrated
 100,000-recovery extended campaign covering lock, fallback, layer,
 input-source and Omarchy paths (D57/§31), a bounded M2(c) guest seam
 experiment, and M2 pre-work.**
@@ -250,17 +252,23 @@ This is not a daily-driver compositor yet.
   vertical slice** (`src/core/control.rs`, `src/session/control_plane.rs`,
   `src/control_cli.rs`, `pikes capabilities|inspect|events|validate|apply|
   rollback`, `tests/control_plane.rs`, `./lab/run control-plane-court`,
-  `docs/contracts.md` §34, D63): one versioned (`pikes-control` v1) canonical
-  typed JSON protocol over the existing nonblocking private same-uid `ctl.sock`
-  (`control <json>`), shared by the authority, CLI (`--json` emits canonical
-  response unchanged; human summaries otherwise) and local adapters.
+  `docs/contracts.md` §34, D63/D66/D69): one versioned (`pikes-control` v2)
+  canonical typed JSON protocol over the existing nonblocking private same-uid
+  `ctl.sock` (`control <json>`), shared by the authority, CLI (`--json` emits
+  canonical response unchanged; human summaries otherwise) and local adapters.
+  Three separate stamps are exposed: `authority_state_generation` (observable
+  state), `layout_generation` (layout intent only — not content/presentation/
+  worker recovery/input-held state) and `presentation_seq` (worker presented
+  frames).
   `capabilities` is generated from the canonical operation/action/schema/
   bound tables (including explicit unsupported actions/capabilities);
-  `inspect` returns one atomic snapshot stamped with `authority_session_id` +
-  `authority_state_generation` for workspace, scene, renderer, resources,
-  policies, recovery, metrics and surface (with `--explain` typed decision
-  codes, verified-fact flags and explicit unavailable evidence; bounded
-  untrusted app_id/title metadata is JSON-escaped and never journaled);
+  `inspect` returns one atomic snapshot stamped with `authority_session_id`,
+  `authority_state_generation`, `layout_generation` and `presentation_seq` for
+  workspace, scene, renderer, resources, policies, recovery, metrics and
+  surface; windows carry a stable monotonic never-reused `window_id` (with
+  `--explain` typed decision codes, verified-fact flags and explicit
+  unavailable evidence; bounded untrusted app_id/title metadata is JSON-escaped
+  and never journaled);
   `events --since N` is a bounded poll-only journal history with dropped/
   missed/resync/has-more and applied vs presented-verified milestones;
   `validate` is a pure dry-run with predicted WM delta + generation;
@@ -269,39 +277,44 @@ This is not a daily-driver compositor yet.
   frozen six operations and `confirmation_levels` (`accepted`,
   `presented_worker_confirmed` available; `scanout_kernel_confirmed`
   unavailable/never emitted on software headless);
-  `apply layout.move_focused_window --to-workspace N --expected-session ID
-  --expected-generation G` is a session-and-generation-checked atomic D42 WM
-  transaction (`stale_session`/`stale_generation`/`locked`/`wm_disabled`/
-  `busy`/`deferred` reject with no state change);
-  `rollback TXN --expected-session ID --expected-generation G` applies the
-  atomic inverse when the transaction is reversible, not superseded, window
-  alive and session unlocked, with a bounded 16-record history that is not
-  portable across authority sessions and explicit errors. Journal/events
-  include `session_id`/`confirmation_level`, distinguish applied/rolled_back
-  (`accepted`) from exact worker scene-ack `presented_worker_confirmed`
-  milestones, and never claim kernel scanout. No LLM/model/inference/network/
+  `apply move WINDOW_ID --workspace N --if-layout-gen G --session ID` is a
+  session-and-layout-generation-checked atomic D42 WM transaction
+  (`stale_session`/`stale_layout_generation`/`unknown_window`/`locked`/
+  `wm_disabled`/`busy`/`deferred` reject with no state change);
+  `rollback TXN --if-layout-gen G --session ID` applies the atomic inverse
+  when the transaction is reversible, current layout intent equals its
+  after-state (not content/presentation), the explicit window id is alive/
+  non-reused and the session unlocked, with a bounded 16-record history that
+  is not portable across authority sessions and explicit errors. Journal/events
+  include `session_id`/`layout_generation`/`presentation_seq`/
+  `confirmation_level`, distinguish applied/rolled_back (`accepted`) from
+  worker scene-ack `presented_worker_confirmed` milestones (ack watermark >=
+  transaction scene generation with unchanged layout intent), and never claim
+  kernel scanout. No LLM/model/inference/network/
   arbitrary command execution; production-only (no lab-hooks); only one
-  reversible layout action slice. `./lab/run control-plane-court` **2/2**
-  (real foot + deterministic fixtures, worker recovery, byte-exact rollback
-  pixels, stalled reader fairness, hostile/bounded requests) and
-  `tests/control_plane.rs` 4 default tests pass.
+  reversible layout action slice with an explicit stable `window_id`.
+  `./lab/run control-plane-court` **3/3** (real foot + deterministic fixtures,
+  worker recovery, byte-exact rollback pixels, stalled reader fairness,
+  hostile/bounded requests, busy-desktop conditional layout with explicit
+  presentation evidence) and `tests/control_plane.rs` 6 default tests pass.
 - **Permanent architecture budgets and presentation extraction** (`lab/budgets.env`,
   `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs`,
-  `docs/architecture-budget.md`, `./lab/run budget`/`footprint`, D67):
-  executable regression gates for trusted production SLOC (24,856 SLOC/33
+  `docs/architecture-budget.md`, `./lab/run budget`/`footprint`, D67/D71):
+  executable regression gates for trusted production SLOC (25,305 SLOC/34
   files; total ≤26,500, per-module ≤6,000, focused control budgets), authority
-  ready RSS (3,716–3,720 KiB vs 6,144 KiB budget), 400 ms idle CPU/context
+  ready RSS (4,400–4,516 KiB vs 6,144 KiB budget), 400 ms idle CPU/context
   switches (observed 0/0), steady-state arena allocations/copying (minflt 0,
   one slot per frame, zero retiring slots, exact snapshot volume), dependency
-  count (64 normal/70 all/125 lock packages), binary size (27,994,552 B
-  unstripped / 2,825,112 B stripped vs 30,000,000/3,145,728 B budgets) and
+  count (64 normal/70 all/125 lock packages), binary size (28,004,520 B
+  unstripped / 2,835,952 B stripped vs 30,000,000/3,145,728 B budgets) and
   release control-plane interference (2 sustained readers; concurrent frame
   p99 within conservative 5×+50 ms bound; synthetic-key dispatch within
-  250 ms). Prose/schema descriptions and capabilities rendering live in
-  presentation-only `src/core/control_presentation.rs`; typed validation and
-  canonical JSON stay in the authority. These are lab regression bounds, not
-  hardware or real-time guarantees; the single `pikes` binary did not shrink
-  from extraction (stripped +18,744 B for required protocol fields).
+  250 ms). Trusted authority artifact footprint is distinguished from complete
+  deployment footprint (split authority+worker RSS ~8.2 MiB idle) in
+  `docs/architecture-budget.md`. Prose/schema descriptions and capabilities
+  rendering live in presentation-only `src/core/control_presentation.rs`;
+  typed validation and canonical JSON stay in the authority. These are lab
+  regression bounds, not hardware or real-time guarantees.
 - **Read-only structured diagnostic control plane + external journal export
   fixture** (`ctl diagnose` / `pikes diagnose --runtime-dir DIR`, `pikes
   diagnose --schema`, `lab/journal_export.sh`, `tests/diagnose.rs`,
@@ -330,10 +343,13 @@ This is not a daily-driver compositor yet.
 - **P0 simplified session supervisor / emergency fallback contract** (`pikes
   session-supervisor`, argv0 alias `pikes-session`, `src/core/session_supervisor.rs`,
   `src/supervisor.rs`, `src/session/admission.rs`, `docs/contracts.md` §30,
-  D60/D64/D65): separate bounded process (not in authority/frame/input path)
-  launching one fresh Pikes authority in a fresh 0700 runtime/home with cleared
-  env, monitoring readiness/health via the control socket without killing on
-  missed probes. A private supervisor-created admission gate
+  D60/D64/D65/D70): separate bounded process (not in authority/frame/input path)
+  launching one fresh Pikes authority in a private generation-specific 0700
+  runtime subdir (`$XDG_RUNTIME_DIR/pikes/authority-1`) under the preserved
+  real desktop environment, monitoring readiness/health via the control
+  socket without killing on missed probes; the explicit `--isolated-test-env`
+  flag selects the cleared-env private fixture environment used by lab tests
+  and courts. A private supervisor-created admission gate
   (`PIKES_ADMISSION_GATE_DIR`, exact markers `pre_admission`/`admit`/`admitted`)
   keeps all client-facing listeners (Wayland, trusted-locker, input-source)
   absent until deterministic release; status reports truthful
@@ -1018,8 +1034,8 @@ This is not a daily-driver compositor yet.
   `diagnose`/`--schema`, schema-consuming external lab export fixture) and the
   P1 six-operation local control protocol vertical slice
   (`capabilities`/`inspect`/`events`/`validate`/`apply`/`rollback`) with
-  exactly one reversible layout action (`layout.move_focused_window`) and a
-  bounded in-memory transaction/rollback history. The bounded journal remains
+  exactly one reversible layout action (`layout.move_window` with explicit
+  `window_id`) and a bounded in-memory transaction/rollback history. The bounded journal remains
   in-memory observational metadata only (no durable incident history, no real
   system-journal integration, no TSDB, no network/LLM integration); additional
   actions, config/presenter/policy mutations, agent proposal engine and
@@ -1249,10 +1265,10 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   (or argv0 `pikes-session`) with pure deterministic policy in
   `src/core/session_supervisor.rs` (10 default unit tests, fixed 64-entry
   receipt ring, no clocks/IO/process/unsafe) and process glue in
-  `src/supervisor.rs` (fresh authority runtime/home; production fallback env;
-  non-destructive probes; process-group retirement proof; no shell eval,
-  bounded absolute argv, no new crate, separate from authority/frame/input
-  paths). Static guard:
+  `src/supervisor.rs` (production desktop env preservation + generation
+  runtime subdirs; explicit `--isolated-test-env` fixture mode; non-destructive
+  probes; process-group retirement proof; no shell eval, bounded absolute
+  argv, no new crate, separate from authority/frame/input paths). Static guard:
   `tests/authority_boundary.rs::session_supervisor_policy_is_pure_and_process_separate`.
 - **Simplified policy (removed cached unlock/freshness/restart/rollback):**
   health is observational (`starting`/`healthy`/`temporarily_unresponsive`/
@@ -1269,11 +1285,15 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   grandchildren; survivors block fallback fail-closed). Fallback failure fails
   closed; no rollback/loop. Only an explicitly configured
   `--authorized-terminate-unresponsive-ms` path may terminate a hung authority
-  and still fails closed. Production fallback preserves HOME/config/data/cache/
-  themes/session services, uses a fresh runtime dir and strips stale
-  `WAYLAND_*`/`HYPRLAND_*`/`PIKES_*`/`DISPLAY` variables (including
-  `WAYLAND_DISPLAY`, never blindly inherited).
-- **Contract court:** `./lab/run session-fallback-court` **7/7**
+  and still fails closed. Both managed authority and production fallback
+  preserve HOME/XDG config-data-cache-state/D-Bus/PipeWire/locale/themes from
+  the real session, receive a private 0700 generation runtime **subdir**
+  `$XDG_RUNTIME_DIR/pikes/<authority-1|fallback-1>` (never replacing the user's
+  runtime dir/home), and strip stale `WAYLAND_*`/`HYPRLAND_*`/`PIKES_*`/
+  `DISPLAY`/`XAUTHORITY`/desktop/session/startup variables; the authority gets
+  `WAYLAND_DISPLAY=wayland-0`, the fallback never inherits one. The receipt
+  records `env_policy=production|isolated_test_fixture`.
+- **Contract court:** `./lab/run session-fallback-court` **9/9**
   (`session-fallback-court-1798301601`, artifacts
   `lab/artifacts/session-fallback-court-*`): healthy; fresh-auth startup
   fallback + production env preservation/refusal spoof; lock+death between
@@ -1412,32 +1432,42 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   off-path read-only diagnose/status changes); real Hyprland / actual Omarchy
   shell / Xwayland / PAM / physical GPU **NOT RUN (gates OPEN)**.
 
-## P1 native control-plane vertical slice status (D63)
+## P1 native control-plane vertical slice status (D63/D66/D69)
 
 - **Implemented scope:** one canonical versioned typed local protocol
-  (`pikes-control` v1 in `src/core/control.rs`, handler in
+  (`pikes-control` v2 in `src/core/control.rs`, handler in
   `src/session/control_plane.rs`) exposes six operations over the existing
   private same-uid `ctl.sock`: `capabilities`, `inspect`, `events`, `validate`,
   `apply`, `rollback`, with identical canonical JSON from CLI `--json` and
   authority/API (`pikes capabilities|inspect|events|validate|apply|rollback`,
   documented in `docs/contracts.md` §34 and `docs/control-plane.md`).
   `inspect` atomically snapshots workspace/scene/renderer/resources/policies/
-  recovery/metrics/surface stamped with one `authority_session_id` +
-  `authority_state_generation` (surface `--explain` returns typed decision
-  codes, `*_verified` evidence flags and explicit unavailable evidence);
-  `events --since N` exposes bounded journal-backed lifecycles with dropped/
-  missed/resync/has-more and separate `applied` vs exact worker-ack
-  `presented_verified` milestones; `validate` is a pure dry-run with predicted
-  delta + generation; `apply layout.move_focused_window --to-workspace N
-  --expected-generation G` runs generation-checked atomic D42 WM transactions
-  with explicit `stale_generation`/`locked`/`wm_disabled`/`busy`/`deferred`
-  rejections; `rollback TXN --expected-generation G` restores source/target
-  order, focus, layout, visibility and byte-exact output pixels when the
-  transaction is reversible, not superseded, window alive and session
-  unlocked (bounded 16-record history; explicit errors otherwise). No
-  LLM/inference/network/arbitrary commands; production code (no lab-hooks);
-  only this one reversible layout action slice is implemented — general config
-  transactions, proposal engine and model integration remain open.
+  recovery/metrics/surface stamped with `authority_session_id`,
+  `authority_state_generation`, `layout_generation` (layout intent only) and
+  `presentation_seq` (worker presented frames); windows carry stable,
+  monotonic, never-reused `window_id`s; surface `--explain` returns typed
+  decision codes, `*_verified` evidence flags and explicit unavailable
+  evidence. `events --since N` exposes bounded journal-backed lifecycles with
+  dropped/missed/resync/has-more, `layout_generation`/`presentation_seq` and
+  separate `applied` vs worker-ack `presented_worker_confirmed` milestones
+  (ack watermark >= transaction scene generation with unchanged layout
+  intent). `validate` is a pure dry-run with predicted delta + layout/state
+  generations (`presentation_independent=true`); `apply move WINDOW_ID
+  --workspace N --if-layout-gen G --session ID` runs session-and-layout-
+  generation-checked atomic D42 WM transactions with explicit
+  `stale_session`/`stale_layout_generation`/`unknown_window`/`locked`/
+  `wm_disabled`/`busy`/`deferred` rejections; `rollback TXN --if-layout-gen G
+  --session ID` restores source/target order, focus, layout, visibility and
+  byte-exact output pixels when the transaction is reversible, current layout
+  intent (not content/presentation) equals its after-state, the explicit
+  window id is alive/non-reused and the session unlocked (bounded 16-record
+  history; explicit errors otherwise). Busy-desktop regression tests cover
+  high-rate visible content updates, video-like animation, hidden-window
+  animation, destroyed targets, layout/focus/workspace changes, lock/unlock,
+  authority restart and renderer restart. No LLM/inference/network/arbitrary
+  commands; production code (no lab-hooks); only this one reversible layout
+  action slice is implemented — general config transactions, proposal engine
+  and model integration remain open.
 - **Fresh validation (bounded lab, this tree, artifacts `lab/artifacts/`):**
   doctor PASS (`doctor-1798305904`); fmt-fix/fmt/clippy PASS
   (`fmt-fix-1798306108`, `fmt-1798306109`, `clippy-1798306110`) and feature
@@ -1656,7 +1686,7 @@ src/
   core/lock.rs           # pure M1.4 ext-session-lock handshake/constants/secure blank key (deny unsafe)
   core/presenter.rs      # pure neutral presenter mode + bounded one-way fallback policy (deny unsafe)
   core/session_supervisor.rs # pure deterministic session-supervisor policy + bounded receipt (deny unsafe)
-  supervisor.rs          # separate pikes session-supervisor / pikes-session process (fresh env, non-destructive probes, process-group retirement, production fallback env, receipt)
+  supervisor.rs          # separate pikes session-supervisor / pikes-session process (production desktop env preservation, generation runtime subdirs, --isolated-test-env fixture mode, non-destructive probes, process-group retirement, receipt)
   arena.rs               # authority-owned persistent snapshot arena
   ipc.rs                 # bounded SEQPACKET + SCM_RIGHTS framing (reused buffers)
   output.rs              # headless frame file with torn-frame detection

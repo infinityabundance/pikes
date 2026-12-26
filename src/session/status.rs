@@ -558,6 +558,7 @@ impl SessionState {
             "authority_state_generation={}\n",
             self.state_generation
         ));
+        out.push_str(&format!("layout_generation={}\n", self.layout_generation));
         out.push_str(&format!(
             "presenter={}\n",
             if self.config.in_process_presenter {

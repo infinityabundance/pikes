@@ -36,7 +36,7 @@ pub const UNSUPPORTED_ACTIONS: &[&str] = &[
 
 pub const PERMISSIONS: &[&str] = &[
     "read:same_uid_private_runtime_dir_0700_ctl_socket",
-    "mutate:same_uid_private_socket_plus_expected_session_id_wm_enabled_unlocked_expected_generation",
+    "mutate:same_uid_private_socket_plus_expected_session_id_wm_enabled_unlocked_expected_layout_generation",
     "local_same_uid_private_socket_cli_trust_only",
     "no_delegated_or_scoped_agent_permissions",
     "no_network_transport",
@@ -52,13 +52,14 @@ pub const AUTHORIZATION_AGENT_IDENTITY: &str = "not_supported_local_same_uid_onl
 pub const AUTHORIZATION_NOTE: &str = "Only same-UID local processes with access to the private runtime directory and ctl.sock are trusted; no delegated, scoped, per-agent or role-based permission model is implemented or advertised.";
 
 pub const CONSTRAINTS: &[&str] = &[
-    "layout_actions_require_wm_enabled",
+    "layout_actions_require_wm_enabled_explicit_window_id_and_target_workspace",
     "mutations_require_unlocked_session",
-    "mutations_require_expected_session_id_and_exact_expected_generation",
-    "validate_accepts_optional_expected_session_id_and_generation_without_mutation",
+    "mutations_require_expected_session_id_and_exact_expected_layout_generation",
+    "validate_accepts_optional_expected_session_id_and_layout_generation_without_mutation",
+    "layout_generation_excludes_content_presentation_and_renderer_restart",
     "apply_rejects_busy_or_deferred_admission_without_state_change",
     "rollback_requires_committed_reversible_transaction_not_superseded",
-    "rollback_requires_moved_window_alive_and_unchanged_wm_layout",
+    "rollback_requires_live_non_reused_window_and_same_layout_intent",
     "rollback_actions_are_irreversible",
     "event_history_is_poll_based_snapshot_no_per_watcher_stream",
     "untrusted_desktop_metadata_is_bounded_json_escaped_and_not_journaled",
@@ -82,15 +83,25 @@ pub const UNSUPPORTED: &[&str] = &[
 
 pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
     ("counter", "authority_state_generation"),
-    ("property", "monotonic_saturating_counter"),
+    ("layout_counter", "layout_generation"),
+    ("presentation_counter", "presentation_seq"),
+    ("property", "monotonic_saturating_counters"),
     ("session_counter", "authority_session_id"),
     (
         "inspect",
-        "every_inspect_snapshot_is_stamped_with_one_authority_generation",
+        "inspect_stamps_session_state_layout_and_presentation_counters",
+    ),
+    (
+        "layout_advances_on",
+        "window_id_map_unmap_destroy_remap_layout_tiling_workspace_membership_order_active_workspace_focus_output_geometry_layer_layout_and_lock_security_state",
+    ),
+    (
+        "layout_excluded",
+        "content_snapshot_commits_presentation_sequence_worker_restart_recovery_epoch_fallback_pointer_motion_modifier_keys_journal_writes_control_reads",
     ),
     (
         "precondition",
-        "apply_and_rollback_require_expected_session_id_and_exact_expected_generation",
+        "apply_and_rollback_require_expected_session_id_and_exact_expected_layout_generation",
     ),
     (
         "session_precondition",
@@ -98,11 +109,11 @@ pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
     ),
     (
         "validate_check",
-        "validate_accepts_optional_expected_session_id_and_expected_generation_without_mutation",
+        "validate_accepts_optional_expected_session_id_and_expected_layout_generation_without_mutation",
     ),
     (
         "stale_error",
-        "stale_generation_on_mismatch_with_no_state_change",
+        "stale_layout_generation_on_mismatch_with_no_state_change",
     ),
     (
         "stale_session_error",
@@ -110,11 +121,15 @@ pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
     ),
     (
         "validate_prediction",
-        "predicted_generation_is_current_plus_one_when_action_would_commit",
+        "predicted_layout_generation_is_current_plus_one_independent_of_presentation",
     ),
     (
         "presentation",
         "accepted_presented_worker_confirmed_and_scanout_kernel_confirmed_are_distinct",
+    ),
+    (
+        "window_identity",
+        "monotonic_opaque_u64_never_reused_within_authority_session_stable_across_unmap_remap",
     ),
 ];
 
@@ -146,8 +161,8 @@ const OPERATION_DESCRIPTIONS: &[(&str, &str)] = &[
 ];
 
 const ACTION_DESCRIPTIONS: &[(&str, &str)] = &[(
-    "layout.move_focused_window",
-    "move the focused window of the current workspace to another workspace (deterministic tail order/focus)",
+    "layout.move_window",
+    "move one explicit stable window id to another workspace (deterministic tail order/focus)",
 )];
 
 struct ConfirmationInfo {
@@ -241,8 +256,8 @@ pub fn render_capabilities() -> String {
         b.label("permission", op.permission);
         b.bool("read_only", op.read_only);
         b.bool(
-            "requires_expected_generation",
-            op.requires_expected_generation,
+            "requires_expected_layout_generation",
+            op.requires_expected_layout_generation,
         );
         b.bool("requires_expected_session", op.requires_expected_session);
         b.u64("response_bound_bytes", op.response_bound_bytes as u64);
@@ -260,9 +275,10 @@ pub fn render_capabilities() -> String {
         b.bool("reversible", action.reversible);
         b.u64("target_workspace_min", action.target_workspace_min);
         b.u64("target_workspace_max", action.target_workspace_max);
+        b.bool("requires_window_id", action.requires_window_id);
         b.bool(
-            "requires_expected_generation",
-            action.requires_expected_generation,
+            "requires_expected_layout_generation",
+            action.requires_expected_layout_generation,
         );
         b.bool(
             "requires_expected_session",
@@ -297,6 +313,12 @@ pub fn render_capabilities() -> String {
             "counter" => {
                 generation.label("counter", value);
             }
+            "layout_counter" => {
+                generation.label("layout_counter", value);
+            }
+            "presentation_counter" => {
+                generation.label("presentation_counter", value);
+            }
             "property" => {
                 generation.label("property", value);
             }
@@ -305,6 +327,12 @@ pub fn render_capabilities() -> String {
             }
             "inspect" => {
                 generation.label("inspect", value);
+            }
+            "layout_advances_on" => {
+                generation.label("layout_advances_on", value);
+            }
+            "layout_excluded" => {
+                generation.label("layout_excluded", value);
             }
             "precondition" => {
                 generation.label("precondition", value);
@@ -326,6 +354,9 @@ pub fn render_capabilities() -> String {
             }
             "presentation" => {
                 generation.label("presentation", value);
+            }
+            "window_identity" => {
+                generation.label("window_identity", value);
             }
             _ => {}
         }

@@ -13,6 +13,7 @@ mod snapshot;
 mod status;
 mod trust;
 mod wayland;
+mod window_identity;
 use admission::AdmissionPhase;
 #[cfg(feature = "lab-hooks")]
 pub use hooks::{
@@ -559,6 +560,8 @@ struct ControlTransactionRecord {
     reversible: bool,
     before_wm: Wm,
     after_wm: Wm,
+    after_layers: LayerRegistry,
+    window_id: u64,
     moved_window: Option<SurfaceKey>,
     source_workspace: usize,
     target_workspace: usize,
@@ -1059,6 +1062,12 @@ pub struct SessionState {
     input_source_disconnects: u64,
     journal: Journal,
     state_generation: u64,
+    layout_generation: u64,
+    /// Stable authority-assigned window identity (monotonic, never reused in a
+    /// session; retained across unmap/remap while protocol objects live).
+    window_ids: BTreeMap<SurfaceKey, u64>,
+    window_keys: BTreeMap<u64, SurfaceKey>,
+    next_window_id: u64,
     control_transactions: VecDeque<ControlTransactionRecord>,
     control_pending_present: Vec<PendingControlPresentation>,
     control_next_txn_id: u64,
@@ -1118,12 +1127,28 @@ impl SessionState {
     fn record_journal(&mut self, event: JournalEvent) {
         let epoch = self.core.epoch.0;
         let generation = self.state_generation;
-        self.journal.record(epoch, generation, event);
+        let layout_generation = self.layout_generation;
+        let presentation_seq = self.core.presented_seq;
+        self.journal.record_full(
+            epoch,
+            generation,
+            layout_generation,
+            presentation_seq,
+            event,
+        );
     }
 
     fn record_journal_at(&mut self, epoch: u64, event: JournalEvent) {
         let generation = self.state_generation;
-        self.journal.record(epoch, generation, event);
+        let layout_generation = self.layout_generation;
+        let presentation_seq = self.core.presented_seq;
+        self.journal.record_full(
+            epoch,
+            generation,
+            layout_generation,
+            presentation_seq,
+            event,
+        );
     }
 
     fn bump_state_generation(&mut self) {
@@ -1420,6 +1445,8 @@ impl SessionState {
         count_tx: bool,
     ) -> Result<(), StateError> {
         let commit_layer = target.commit.as_ref().map(|commit| commit.layer);
+        let layout_intent_changed = !crate::core::control::wm_layout_equal(&self.wm, &target.wm)
+            || crate::core::layer::layout_intent_changed(&self.layer_stack, &target.layers);
         let visible =
             self.visible_layers_for(&target.wm, &target.layers, commit_layer, &target.removals);
         let removals: Vec<SurfaceKey> = target.removals.iter().copied().collect();
@@ -1456,7 +1483,12 @@ impl SessionState {
                 // Every accepted WM/layer/scene target is an authoritative
                 // state transition, even when only WM focus/workspace or layer
                 // metadata changed without a derived scene-generation change.
+                // Only intent-relevant changes advance layout_generation;
+                // content-only scene/layer commits do not.
                 self.bump_state_generation();
+                if layout_intent_changed {
+                    self.bump_layout_generation();
+                }
                 if self.core.scene_generation != before_generation
                     || self.core.scene_coalesced > before_coalesced
                 {
@@ -1622,8 +1654,11 @@ impl SessionState {
         }
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             let mut candidate = self.wm.clone();
-            candidate.remove_window(key);
+            let changed = candidate.remove_window(key);
             self.wm = candidate;
+            if changed {
+                self.bump_layout_generation();
+            }
             if self.core.scene.contains_key(&key) {
                 if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
                     self.bump_state_generation();
@@ -3352,6 +3387,7 @@ impl SessionState {
 
     pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
         self.committed_surfaces.remove(&key);
+        self.retire_window_id(key);
         let maybe_surface_id = self.surfaces.get(&key).map(|surface| surface.id());
         if let Some(surface_id) = maybe_surface_id {
             let is_lock_surface = self.lock_surface_records.contains_key(&surface_id)
@@ -3445,6 +3481,7 @@ impl SessionState {
                 record.configured_active = false;
             }
         }
+        self.record_window_unmap(key, self.config.wm_enabled);
         if self.config.wm_enabled {
             self.wm_drop_window(key);
             return;
@@ -3503,6 +3540,7 @@ impl SessionState {
         } else {
             self.remove_unmanaged_surface_scene(key);
         }
+        self.retire_window_id(key);
     }
 
     pub(super) fn lock_owner_object_is(&self, lock_id: &ObjectId) -> bool {
@@ -3799,6 +3837,7 @@ impl SessionState {
         };
         self.lock_required_generation = self.core.scene_generation;
         self.bump_state_generation();
+        self.bump_layout_generation();
         self.record_journal(JournalEvent::SessionLock {
             event: crate::core::journal::LockEventKind::Requested,
             connection: connection.0,
@@ -3847,6 +3886,7 @@ impl SessionState {
         self.sync_lock_input();
         lock_surface.configure(serial, OUTPUT_WIDTH, OUTPUT_HEIGHT);
         self.bump_state_generation();
+        self.bump_layout_generation();
         self.record_journal(JournalEvent::SessionLock {
             event: crate::core::journal::LockEventKind::SurfaceCreated,
             connection: connection.0,
@@ -4129,6 +4169,7 @@ impl SessionState {
         lock.locked();
         self.lock_phase = SessionLockPhase::Locked;
         self.bump_state_generation();
+        self.bump_layout_generation();
         self.record_journal(JournalEvent::SessionLock {
             event: crate::core::journal::LockEventKind::LockedSent,
             connection: self.lock_owner_connection.map(|c| c.0).unwrap_or(0),
@@ -4195,6 +4236,7 @@ impl SessionState {
         self.lock_required_generation = self.core.scene_generation;
         self.lock_takeovers = self.lock_takeovers.saturating_add(1);
         self.bump_state_generation();
+        self.bump_layout_generation();
         self.record_journal(JournalEvent::SessionLock {
             event: crate::core::journal::LockEventKind::TakeoverStarted,
             connection: connection.0,
@@ -4225,6 +4267,7 @@ impl SessionState {
         let delta = self.input.sync_lock_surfaces(Vec::new());
         self.apply_input_delta(delta);
         self.bump_state_generation();
+        self.bump_layout_generation();
         self.record_journal(JournalEvent::SessionLock {
             event: crate::core::journal::LockEventKind::ClientLost,
             connection: connection.0,
@@ -4262,6 +4305,7 @@ impl SessionState {
         let Some(record) = self.lock_surface_records.remove(surface_id) else {
             return false;
         };
+        self.bump_layout_generation();
         let key = record.surface_key;
         let output = record.output;
         if let Some(output_record) = self.lock_outputs.get(&output) {
@@ -4378,6 +4422,7 @@ impl SessionState {
                         self.set_lock_input_active(false);
                         self.lock_unlocks = self.lock_unlocks.saturating_add(1);
                         self.bump_state_generation();
+                        self.bump_layout_generation();
                         self.record_journal(JournalEvent::SessionLock {
                             event: crate::core::journal::LockEventKind::Unlocked,
                             connection: connection.0,
@@ -4479,8 +4524,15 @@ impl SessionState {
         removal: bool,
     ) {
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            let before = self.layer_stack.get(key).cloned();
             self.layer_stack.set_state(key, state);
             self.layer_stack.set_mapped(key, mapped);
+            if crate::core::layer::surface_layout_state_differs(
+                before.as_ref(),
+                self.layer_stack.get(key),
+            ) {
+                self.bump_layout_generation();
+            }
             self.bump_state_generation();
             if removal {
                 if self.core.scene.contains_key(&key) {
@@ -4549,8 +4601,15 @@ impl SessionState {
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             match self.core.reduce(Event::RetainCommit { layer }) {
                 Ok(effects) => {
+                    let before = self.layer_stack.get(key).cloned();
                     self.layer_stack.set_state(key, state);
                     self.layer_stack.set_mapped(key, true);
+                    if crate::core::layer::surface_layout_state_differs(
+                        before.as_ref(),
+                        self.layer_stack.get(key),
+                    ) {
+                        self.bump_layout_generation();
+                    }
                     self.hidden_commits = self.hidden_commits.saturating_add(1);
                     self.bump_state_generation();
                     self.apply_effects(effects, 0);
@@ -4637,6 +4696,7 @@ impl SessionState {
     fn drop_layer_key(&mut self, key: SurfaceKey) {
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             if self.layer_stack.remove(key).is_some() {
+                self.bump_layout_generation();
                 self.bump_state_generation();
             }
             if self.core.scene.contains_key(&key) {
@@ -5054,6 +5114,9 @@ impl SessionState {
                                 match self.core.reduce(Event::RetainCommit { layer }) {
                                     Ok(effects) => {
                                         self.wm = candidate;
+                                        if was_new {
+                                            self.record_window_map(key);
+                                        }
                                         self.hidden_commits = self.hidden_commits.saturating_add(1);
                                         self.bump_state_generation();
                                         self.apply_effects(effects, 0);
@@ -5072,8 +5135,12 @@ impl SessionState {
                                     }
                                 }
                             } else {
+                                let was_new = !self.window_ids.contains_key(&key);
                                 match self.core.reduce(Event::RetainCommit { layer }) {
                                     Ok(effects) => {
+                                        if was_new {
+                                            self.record_window_map(key);
+                                        }
                                         self.hidden_commits = self.hidden_commits.saturating_add(1);
                                         self.bump_state_generation();
                                         self.apply_effects(effects, 0);
@@ -5155,6 +5222,9 @@ impl SessionState {
                             match result {
                                 Ok(effects) => {
                                     self.wm = candidate;
+                                    if was_new {
+                                        self.record_window_map(key);
+                                    }
                                     self.pending_target = None;
                                     self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
                                     if !visible {
@@ -5277,9 +5347,13 @@ impl SessionState {
                                 }
                             }
                         }
+                        let was_new_window = !self.window_ids.contains_key(&key);
                         let effects_result = self.core.reduce(Event::Commit { layer });
                         match effects_result {
                             Ok(effects) => {
+                                if was_new_window {
+                                    self.record_window_map(key);
+                                }
                                 self.bump_state_generation();
                                 let has_committed = effects
                                     .iter()
@@ -6098,6 +6172,10 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         input_source_disconnects: 0,
         journal: Journal::new(),
         state_generation: 0,
+        layout_generation: 0,
+        window_ids: BTreeMap::new(),
+        window_keys: BTreeMap::new(),
+        next_window_id: 1,
         control_transactions: VecDeque::new(),
         control_pending_present: Vec::new(),
         control_next_txn_id: 1,
@@ -6568,6 +6646,10 @@ mod tests {
             input_source_disconnects: 0,
             journal: Journal::new(),
             state_generation: 0,
+            layout_generation: 0,
+            window_ids: BTreeMap::new(),
+            window_keys: BTreeMap::new(),
+            next_window_id: 1,
             control_transactions: VecDeque::new(),
             control_pending_present: Vec::new(),
             control_next_txn_id: 1,

@@ -64,6 +64,21 @@ fn window_by_key<'a>(workspace: &'a JsonValue, key: &str) -> &'a JsonValue {
         .unwrap_or_else(|| panic!("window {key} missing from inspect workspace: {workspace:?}"))
 }
 
+fn window_id_by_key(workspace: &JsonValue, key: &str) -> u64 {
+    u64_field(window_by_key(workspace, key), "window_id")
+}
+
+fn layout_gen(workspace: &JsonValue) -> u64 {
+    u64_field(workspace, "layout_generation")
+}
+
+fn move_action(window_id: u64, target_workspace: u64) -> ControlAction {
+    ControlAction::MoveWindow {
+        window_id,
+        target_workspace,
+    }
+}
+
 fn wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
     let status = sess.wait_status(
         |s| {
@@ -234,7 +249,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let caps_response = sess.control(&ControlCommand::Capabilities.render_request_json());
     assert!(caps_response.len() <= 24 * 1024);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&caps, "protocol_version"), 1);
+    assert_eq!(u64_field(&caps, "protocol_version"), 2);
     let ops: Vec<&str> = array_field(&caps, "operations")
         .iter()
         .filter_map(|op| op.field("name").and_then(JsonValue::as_str))
@@ -252,8 +267,13 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     );
     let actions = array_field(&caps, "actions");
     assert_eq!(actions.len(), 1);
-    assert_eq!(str_field(&actions[0], "name"), "layout.move_focused_window");
+    assert_eq!(str_field(&actions[0], "name"), "layout.move_window");
     assert!(bool_field(&actions[0], "reversible"));
+    assert!(bool_field(&actions[0], "requires_window_id"));
+    assert!(bool_field(
+        &actions[0],
+        "requires_expected_layout_generation"
+    ));
     assert!(array_field(&caps, "unsupported_actions")
         .iter()
         .any(|item| item.as_str() == Some("config.set")));
@@ -283,6 +303,12 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             requires_session,
             name == "apply" || name == "rollback",
             "requires_expected_session mismatch for {name}"
+        );
+        let requires_layout = bool_field(op, "requires_expected_layout_generation");
+        assert_eq!(
+            requires_layout,
+            name == "apply" || name == "rollback",
+            "requires_expected_layout_generation mismatch for {name}"
         );
     }
     let authorization = caps.field("authorization").expect("authorization");
@@ -351,7 +377,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     ]);
     assert!(human_ok);
     assert!(human_out.contains("operation name=capabilities"));
-    assert!(human_out.contains("action name=layout.move_focused_window"));
+    assert!(human_out.contains("action name=layout.move_window"));
 
     // --- Two deterministic tiled windows with untrusted metadata ---
     let hostile_title = "alpha-\"q\"\\slash\u{1b}[31m;touch /tmp/nope";
@@ -433,6 +459,9 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert_eq!(windows0.len(), 2);
     let key_a = str_field(&windows0[0], "key").to_string();
     let key_b = str_field(&windows0[1], "key").to_string();
+    let id_a = window_id_by_key(&workspace0, &key_a);
+    let id_b = window_id_by_key(&workspace0, &key_b);
+    assert!(id_a > 0 && id_b > 0 && id_a != id_b);
     assert_eq!(str_field(&windows0[0], "app_id"), "pikes.alpha");
     assert_eq!(str_field(&windows0[0], "title"), expected_title);
     assert_eq!(str_field(&windows0[1], "app_id"), "pikes.beta");
@@ -457,8 +486,11 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     );
     assert!(!raw_workspace.contains('\u{1b}'));
 
-    // --- Inspect all targets: consistent session id + single generation ---
+    // --- Inspect all targets: consistent session id + single stamp ---
     let g0 = u64_field(&workspace0, "authority_state_generation");
+    let l0 = layout_gen(&workspace0);
+    let p0 = u64_field(&workspace0, "presentation_seq");
+    assert!(p0 > 0);
     let session_id = str_field(&workspace0, "authority_session_id").to_string();
     assert_eq!(session_id, sess.status()["authority_session_id"]);
     let scene0 = sess.control_cmd(&ControlCommand::Inspect {
@@ -490,6 +522,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         assert!(bool_field(response, "ok"));
         assert_eq!(str_field(response, "authority_session_id"), session_id);
         assert_eq!(u64_field(response, "authority_state_generation"), g0);
+        assert_eq!(u64_field(response, "layout_generation"), l0);
+        assert_eq!(u64_field(response, "presentation_seq"), p0);
     }
     assert_eq!(u64_field(&scene0, "visible_count"), 2);
     assert_eq!(u64_field(&scene0, "hidden_retained"), 0);
@@ -578,23 +612,29 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert!(human_surface.contains("unavailable=client_pixel_content"));
 
     // --- Validate: pure dry-run, exact prediction, no state change ---
+    let action_b_move = ControlAction::MoveWindow {
+        window_id: id_b,
+        target_workspace: 2,
+    };
     let validate_cmd = ControlCommand::Validate {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: Some(g0),
+        action: action_b_move,
+        expected_layout_generation: Some(l0),
         expected_session_id: Some(session_id.clone()),
     };
     let validate = sess.control_cmd(&validate_cmd);
     assert!(bool_field(&validate, "valid"));
     assert!(bool_field(&validate, "would_apply"));
-    assert_eq!(u64_field(&validate, "current_generation"), g0);
-    assert_eq!(u64_field(&validate, "expected_generation"), g0);
-    let predicted_generation = u64_field(&validate, "predicted_generation");
+    assert!(bool_field(&validate, "presentation_independent"));
+    assert_eq!(u64_field(&validate, "current_layout_generation"), l0);
+    assert_eq!(u64_field(&validate, "expected_layout_generation"), l0);
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l0 + 1);
+    assert_eq!(u64_field(&validate, "layout_generation"), l0);
+    let predicted_generation = u64_field(&validate, "predicted_authority_state_generation");
     assert!(predicted_generation > g0 && predicted_generation <= g0 + 2);
     assert!(array_field(&validate, "validation_errors").is_empty());
     let delta = validate.field("delta").expect("predicted delta");
     assert_eq!(str_field(delta, "moved_window"), key_b);
+    assert_eq!(u64_field(delta, "moved_window_id"), id_b);
     assert_eq!(u64_field(delta, "from_workspace"), 1);
     assert_eq!(u64_field(delta, "to_workspace"), 2);
     assert_eq!(str_field(delta, "focus_before"), key_b);
@@ -606,26 +646,29 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let (cli_validate_ok, _, cli_validate) = cli_json(
         &[
             "validate",
-            "layout.move_focused_window",
-            "--to-workspace",
+            "move",
+            &id_b.to_string(),
+            "--workspace",
             "2",
-            "--expected-generation",
-            &g0.to_string(),
-            "--expected-session",
+            "--if-layout-gen",
+            &l0.to_string(),
+            "--session",
             &session_id,
         ],
         &sess.runtime_dir,
     );
     assert!(cli_validate_ok);
     assert_eq!(cli_validate, validate);
-    let action_json = "{\"action\":\"layout.move_focused_window\",\"target_workspace\":2}";
+    let action_json = format!(
+        "{{\"action\":\"layout.move_window\",\"window_id\":{id_b},\"target_workspace\":2}}"
+    );
     let (cli_validate_json_ok, _, cli_validate_json) = cli_json(
         &[
             "validate",
-            action_json,
-            "--expected-generation",
-            &g0.to_string(),
-            "--expected-session",
+            &action_json,
+            "--if-layout-gen",
+            &l0.to_string(),
+            "--session",
             &session_id,
         ],
         &sess.runtime_dir,
@@ -635,10 +678,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     // The dry-run changed nothing.
     assert_eq!(inspect_workspace(&sess), workspace0);
     let validate_stale = sess.control_cmd(&ControlCommand::Validate {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: Some(g0 - 1),
+        action: action_b_move,
+        expected_layout_generation: Some(l0 - 1),
         expected_session_id: Some(session_id.clone()),
     });
     assert!(!bool_field(&validate_stale, "valid"));
@@ -647,8 +688,10 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         .iter()
         .filter_map(JsonValue::as_str)
         .collect();
-    assert!(stale_errors.contains(&"stale_generation"));
-    assert!(validate_stale.field("predicted_generation").is_none());
+    assert!(stale_errors.contains(&"stale_layout_generation"));
+    assert!(validate_stale
+        .field("predicted_layout_generation")
+        .is_none());
     assert!(validate_stale.field("delta").is_none());
     assert_eq!(inspect_workspace(&sess), workspace0);
 
@@ -658,48 +701,51 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
 
     // --- Apply with stale expected generation is rejected with no change ---
     let stale_apply = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: g0 - 1,
+        action: action_b_move,
+        expected_layout_generation: l0 - 1,
         expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&stale_apply, "ok"));
-    assert_eq!(str_field(&stale_apply, "error"), "stale_generation");
-    assert_eq!(u64_field(&stale_apply, "expected_generation"), g0 - 1);
-    assert_eq!(u64_field(&stale_apply, "current_generation"), g0);
+    assert_eq!(str_field(&stale_apply, "error"), "stale_layout_generation");
+    assert_eq!(
+        u64_field(&stale_apply, "expected_layout_generation"),
+        l0 - 1
+    );
+    assert_eq!(u64_field(&stale_apply, "current_layout_generation"), l0);
     assert_eq!(inspect_workspace(&sess), workspace0);
     let (stale_cli_ok, _, stale_cli) = cli_json(
         &[
             "apply",
-            "layout.move_focused_window",
-            "--to-workspace",
+            "move",
+            &id_b.to_string(),
+            "--workspace",
             "2",
-            "--expected-generation",
-            &(g0 - 1).to_string(),
-            "--expected-session",
+            "--if-layout-gen",
+            &(l0 - 1).to_string(),
+            "--session",
             &session_id,
         ],
         &sess.runtime_dir,
     );
     assert!(!stale_cli_ok);
-    assert_eq!(str_field(&stale_cli, "error"), "stale_generation");
+    assert_eq!(str_field(&stale_cli, "error"), "stale_layout_generation");
     assert_eq!(stale_cli, stale_apply);
 
-    // --- Apply with current generation commits atomically ---
+    // --- Apply with current layout generation commits atomically ---
     let apply = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: g0,
+        action: action_b_move,
+        expected_layout_generation: l0,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply, "ok"));
     let txn1 = u64_field(&apply, "txn");
     assert_eq!(txn1, 1);
     assert_eq!(str_field(&apply, "status"), "committed");
-    let committed_generation = u64_field(&apply, "committed_generation");
+    let committed_generation = u64_field(&apply, "committed_authority_state_generation");
     assert_eq!(committed_generation, predicted_generation);
+    let committed_layout = u64_field(&apply, "committed_layout_generation");
+    assert_eq!(committed_layout, l0 + 1);
+    assert_eq!(u64_field(&apply, "layout_generation"), committed_layout);
     let scene_generation = u64_field(&apply, "scene_generation");
     assert_eq!(
         scene_generation,
@@ -713,6 +759,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     // Cover the CLI append path too (a later rollback is invoked via CLI).
     let workspace_moved = inspect_workspace(&sess);
     assert!(u64_field(&workspace_moved, "authority_state_generation") >= committed_generation);
+    assert_eq!(layout_gen(&workspace_moved), committed_layout);
     assert_delta_matches_workspace(delta, &workspace_moved);
     assert_eq!(str_field(&workspace_moved, "focus"), key_a);
     let moved_b = window_by_key(&workspace_moved, &key_b);
@@ -786,10 +833,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         },
         "control transaction applied",
     );
-    assert_eq!(
-        str_field(&applied_event, "action"),
-        "layout.move_focused_window"
-    );
+    assert_eq!(str_field(&applied_event, "action"), "layout.move_window");
     assert_eq!(str_field(&applied_event, "session_id"), session_id);
     assert_eq!(str_field(&applied_event, "confirmation_level"), "accepted");
     let presented_event = wait_event(
@@ -803,9 +847,10 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         },
         "control transaction presented verified",
     );
-    assert_eq!(
-        str_field(&presented_event, "action"),
-        "layout.move_focused_window"
+    assert_eq!(str_field(&presented_event, "action"), "layout.move_window");
+    assert!(
+        u64_field(&presented_event, "acked_scene_generation") >= scene_generation,
+        "presented evidence must carry explicit worker ack watermark"
     );
     assert_eq!(str_field(&presented_event, "session_id"), session_id);
     assert_eq!(
@@ -875,24 +920,32 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         "visible"
     ));
     let g_recovered = u64_field(&workspace_recovered, "authority_state_generation");
+    let l_recovered = layout_gen(&workspace_recovered);
+    // Renderer restart/recovery changes state/epoch/presentation counters but
+    // never advances layout intent generation.
+    assert_eq!(l_recovered, committed_layout);
+    assert_eq!(layout_gen(&workspace_moved), committed_layout);
 
-    // --- Rollback: generation-checked reversible inverse, byte-exact pixels ---
+    // --- Rollback: layout-generation-checked reversible inverse, exact pixels ---
     let stale_rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn1,
-        expected_generation: g_recovered - 1,
+        expected_layout_generation: l_recovered - 1,
         expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&stale_rollback, "ok"));
-    assert_eq!(str_field(&stale_rollback, "error"), "stale_generation");
+    assert_eq!(
+        str_field(&stale_rollback, "error"),
+        "stale_layout_generation"
+    );
     assert_eq!(inspect_workspace(&sess), workspace_recovered);
 
     let (rollback_cli_ok, _rollback_cli_raw, rollback) = cli_json(
         &[
             "rollback",
             &txn1.to_string(),
-            "--expected-generation",
-            &g_recovered.to_string(),
-            "--expected-session",
+            "--if-layout-gen",
+            &l_recovered.to_string(),
+            "--session",
             &session_id,
         ],
         &sess.runtime_dir,
@@ -904,8 +957,10 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert_eq!(u64_field(&rollback, "rolled_back_txn"), txn1);
     assert_eq!(str_field(&rollback, "status"), "rolled_back");
     assert!(!bool_field(&rollback, "reversible"));
-    let rollback_committed = u64_field(&rollback, "committed_generation");
+    let rollback_committed = u64_field(&rollback, "committed_authority_state_generation");
     assert!(rollback_committed > g_recovered && rollback_committed <= g_recovered + 2);
+    let rollback_layout = u64_field(&rollback, "committed_layout_generation");
+    assert_eq!(rollback_layout, l_recovered + 1);
     let rollback_scene_gen = u64_field(&rollback, "scene_generation");
     assert!(!bool_field(&rollback, "presented_verified"));
     // Original A+B pixels and workspace order/focus are restored byte-exact.
@@ -950,17 +1005,18 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     );
 
     // Repeating rollback / rolling back a rollback are explicit errors.
-    let g_restored = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l_restored = layout_gen(&inspect_workspace(&sess));
+    assert_eq!(l_restored, rollback_layout);
     let repeat = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn1,
-        expected_generation: g_restored,
+        expected_layout_generation: l_restored,
         expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&repeat, "ok"));
     assert_eq!(str_field(&repeat, "error"), "already_rolled_back");
     let rollback_of_rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn2,
-        expected_generation: g_restored,
+        expected_layout_generation: l_restored,
         expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&rollback_of_rollback, "ok"));
@@ -970,34 +1026,36 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     );
 
     // --- Superseding second transaction rejects rollback of the first ---
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = layout_gen(&inspect_workspace(&sess));
     let apply3 = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
+        action: ControlAction::MoveWindow {
+            window_id: id_b,
             target_workspace: 3,
         },
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply3, "ok"));
     let txn3 = u64_field(&apply3, "txn");
     assert_eq!(txn3, 3);
     wait_quiet(&sess, "quiet after apply3");
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = layout_gen(&inspect_workspace(&sess));
     let apply4 = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
+        action: ControlAction::MoveWindow {
+            window_id: id_a,
             target_workspace: 2,
         },
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply4, "ok"));
     let txn4 = u64_field(&apply4, "txn");
     assert_eq!(txn4, 4);
     wait_quiet(&sess, "quiet after apply4");
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = layout_gen(&inspect_workspace(&sess));
     let superseded = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn3,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&superseded, "ok"));
@@ -1006,19 +1064,20 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     // rejects rollback explicitly.
     let rollback4 = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn4,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&rollback4, "ok"));
     let txn5 = u64_field(&rollback4, "txn");
     assert_eq!(txn5, 5);
     wait_quiet(&sess, "quiet after rollback4");
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = layout_gen(&inspect_workspace(&sess));
     let apply6 = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
+        action: ControlAction::MoveWindow {
+            window_id: id_a,
             target_workspace: 3,
         },
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply6, "ok"));
@@ -1032,10 +1091,10 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         "window a destroyed",
     );
     wait_quiet(&sess, "quiet after window destroyed");
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = layout_gen(&inspect_workspace(&sess));
     let gone = sess.control_cmd(&ControlCommand::Rollback {
         txn: txn6,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(!bool_field(&gone, "ok"));
@@ -1068,11 +1127,11 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         ("{\"op\":\"inspect\",\"target\":\"bogus\"}", "invalid_target"),
         ("{\"op\":\"inspect\",\"target\":\"surface\",\"surface\":\"x\"}", "invalid_target"),
         ("{\"op\":\"events\",\"since\":\"nope\"}", "invalid_request"),
-        ("{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_generation\":0}", "unsupported_action"),
-        ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":4}}", "invalid_target"),
-        ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":1}}", "ok"),
-        ("{\"op\":\"rollback\",\"txn\":9999,\"expected_generation\":0}", "invalid_request"),
-        ("{\"op\":\"apply\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":2},\"expected_generation\":0}", "invalid_request"),
+        ("{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_layout_generation\":0}", "unsupported_action"),
+        ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":4}}", "invalid_target"),
+        ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":1}}", "ok"),
+        ("{\"op\":\"rollback\",\"txn\":9999,\"expected_layout_generation\":0}", "invalid_request"),
+        ("{\"op\":\"apply\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":2},\"expected_layout_generation\":0}", "invalid_request"),
         ("{\"op\":\"bogus\"}", "invalid_request"),
         ("{\"op\":\"events\",\"op\":\"events\"}", "invalid_request"),
         ("not json at all", "invalid_request"),
@@ -1090,17 +1149,17 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     }
     // Unsupported action advertises the closed supported set.
     let unsupported = sess.control(
-        "{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_generation\":0}",
+        "{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_layout_generation\":0}",
     );
     let unsupported_value =
         pikes::core::control::parse_json(&unsupported, MAX_RESPONSE).expect("json");
     let supported = array_field(&unsupported_value, "supported_actions");
     assert!(supported
         .iter()
-        .any(|item| item.as_str() == Some("layout.move_focused_window")));
+        .any(|item| item.as_str() == Some("layout.move_window")));
     // Request over the canonical request bound is rejected as invalid_request.
     let oversized_request = format!(
-        "{{\"protocol_version\":1,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
+        "{{\"protocol_version\":2,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
         "x".repeat(420)
     );
     let oversized_response = sess.control(&oversized_request);
@@ -1120,22 +1179,22 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     let mut plain = SessionProc::launch(1000, 3000, None);
     plain.wait_epoch_running(1, T);
     let workspace = inspect_workspace(&plain);
-    let g = u64_field(&workspace, "authority_state_generation");
+    let l = layout_gen(&workspace);
     let plain_session = str_field(&workspace, "authority_session_id").to_string();
+    let plain_action = ControlAction::MoveWindow {
+        window_id: 1,
+        target_workspace: 2,
+    };
     let apply = plain.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: g,
+        action: plain_action,
+        expected_layout_generation: l,
         expected_session_id: plain_session.clone(),
     });
     assert!(!bool_field(&apply, "ok"));
     assert_eq!(str_field(&apply, "error"), "wm_disabled");
     let validate = plain.control_cmd(&ControlCommand::Validate {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: Some(g),
+        action: plain_action,
+        expected_layout_generation: Some(l),
         expected_session_id: Some(plain_session.clone()),
     });
     assert!(!bool_field(&validate, "valid"));
@@ -1144,15 +1203,12 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
         .any(|code| code.as_str() == Some("wm_disabled")));
     let rollback = plain.control_cmd(&ControlCommand::Rollback {
         txn: 1,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: plain_session,
     });
     assert!(!bool_field(&rollback, "ok"));
     assert_eq!(str_field(&rollback, "error"), "wm_disabled");
-    assert_eq!(
-        u64_field(&inspect_workspace(&plain), "authority_state_generation"),
-        g
-    );
+    assert_eq!(layout_gen(&inspect_workspace(&plain)), l);
     // Events bounds/resync: drive > journal capacity synthetic input events.
     let _ = plain.ctl("synthetic-key 30 pressed");
     let _ = plain.ctl("synthetic-key 30 released");
@@ -1185,6 +1241,8 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
     a.commit_solid(COL_A, 320, 240, T).expect("a commit");
     wait_quiet(&sess, "locked-test quiet");
+    let locked_window = inspect_workspace(&sess);
+    let locked_id = u64_field(&array_field(&locked_window, "windows")[0], "window_id");
     let mut lock =
         LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture client");
     lock.lock_and_commit(LOCK_COL, 320, 240, T)
@@ -1207,23 +1265,23 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     assert_eq!(str_field(&policies, "lock_phase"), "locked");
     assert_eq!(u64_field(&policies, "lock_outputs_secure_verified"), 1);
     let locked_workspace = inspect_workspace(&sess);
-    let g = u64_field(&locked_workspace, "authority_state_generation");
+    let l = layout_gen(&locked_workspace);
     let locked_session = str_field(&locked_workspace, "authority_session_id").to_string();
     let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
+    let locked_action = ControlAction::MoveWindow {
+        window_id: locked_id,
+        target_workspace: 2,
+    };
     let locked_apply = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: g,
+        action: locked_action,
+        expected_layout_generation: l,
         expected_session_id: locked_session.clone(),
     });
     assert!(!bool_field(&locked_apply, "ok"));
     assert_eq!(str_field(&locked_apply, "error"), "locked");
     let locked_validate = sess.control_cmd(&ControlCommand::Validate {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: Some(g),
+        action: locked_action,
+        expected_layout_generation: Some(l),
         expected_session_id: Some(locked_session.clone()),
     });
     assert!(!bool_field(&locked_validate, "valid"));
@@ -1232,7 +1290,7 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
         .any(|code| code.as_str() == Some("locked")));
     let locked_rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn: 1,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: locked_session.clone(),
     });
     assert!(!bool_field(&locked_rollback, "ok"));
@@ -1265,13 +1323,24 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
 
     wait_quiet(&sess, "post-unlock quiet");
     let unlock_workspace = inspect_workspace(&sess);
-    let g = u64_field(&unlock_workspace, "authority_state_generation");
+    let l = layout_gen(&unlock_workspace);
+    // Lock and unlock are security state changes and advance layout_generation:
+    // a pre-lock transaction captured before lock is stale after unlock.
+    assert!(l > layout_gen(&locked_workspace));
     let unlock_session = str_field(&unlock_workspace, "authority_session_id").to_string();
+    let pre_lock_stale = sess.control_cmd(&ControlCommand::Apply {
+        action: locked_action,
+        expected_layout_generation: layout_gen(&locked_workspace),
+        expected_session_id: unlock_session.clone(),
+    });
+    assert!(!bool_field(&pre_lock_stale, "ok"));
+    assert_eq!(
+        str_field(&pre_lock_stale, "error"),
+        "stale_layout_generation"
+    );
     let unlocked_apply = sess.control_cmd(&ControlCommand::Apply {
-        action: ControlAction::MoveFocusedWindow {
-            target_workspace: 2,
-        },
-        expected_generation: g,
+        action: locked_action,
+        expected_layout_generation: l,
         expected_session_id: unlock_session.clone(),
     });
     assert!(
@@ -1281,18 +1350,18 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     let txn = u64_field(&unlocked_apply, "txn");
     assert_eq!(txn, 1);
     wait_quiet(&sess, "post-apply quiet");
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = layout_gen(&inspect_workspace(&sess));
     let missing = sess.control_cmd(&ControlCommand::Rollback {
         txn: 999,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: unlock_session.clone(),
     });
     assert!(!bool_field(&missing, "ok"));
     assert_eq!(str_field(&missing, "error"), "transaction_not_found");
-    let g = u64_field(&inspect_workspace(&sess), "authority_state_generation");
+    let l = layout_gen(&inspect_workspace(&sess));
     let ok_rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: unlock_session,
     });
     assert!(
@@ -1314,8 +1383,9 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
     wait_quiet(&sess, "session-a single quiet");
     let workspace = inspect_workspace(&sess);
     let session_a = str_field(&workspace, "authority_session_id").to_string();
-    let g = u64_field(&workspace, "authority_state_generation");
+    let l = layout_gen(&workspace);
     let key_a = str_field(&array_field(&workspace, "windows")[0], "key").to_string();
+    let id_a = window_id_by_key(&workspace, &key_a);
     let visible_surface = sess.control_cmd(&ControlCommand::Inspect {
         target: InspectTarget::Surface {
             surface: pikes::core::control::parse_surface_ref(&key_a).expect("surface a"),
@@ -1335,20 +1405,21 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
     let wrong = "ffffffffffffffff".to_string();
     assert_ne!(session_a, wrong);
 
-    // Validate accepts an optional expected session/generation and rejects a
-    // mismatched session as a closed validation error without mutation.
-    let action = ControlAction::MoveFocusedWindow {
+    // Validate accepts an optional expected session/layout generation and
+    // rejects a mismatched session as a closed validation error without mutation.
+    let action = ControlAction::MoveWindow {
+        window_id: id_a,
         target_workspace: 2,
     };
     let validate_optional = sess.control_cmd(&ControlCommand::Validate {
         action,
-        expected_generation: Some(g),
+        expected_layout_generation: Some(l),
         expected_session_id: None,
     });
     assert!(bool_field(&validate_optional, "valid"));
     let validate_wrong = sess.control_cmd(&ControlCommand::Validate {
         action,
-        expected_generation: Some(g),
+        expected_layout_generation: Some(l),
         expected_session_id: Some(wrong.clone()),
     });
     assert!(!bool_field(&validate_wrong, "valid"));
@@ -1365,7 +1436,7 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
     let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
     let wrong_apply = sess.control_cmd(&ControlCommand::Apply {
         action,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: wrong.clone(),
     });
     assert!(!bool_field(&wrong_apply, "ok"));
@@ -1374,7 +1445,7 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
     assert_eq!(inspect_workspace(&sess), workspace);
     let wrong_rollback = sess.control_cmd(&ControlCommand::Rollback {
         txn: 1,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: wrong.clone(),
     });
     assert!(!bool_field(&wrong_rollback, "ok"));
@@ -1392,11 +1463,11 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
     assert_eq!(str_field(&rejected, "session_id"), session_a);
     assert!(rejected.field("confirmation_level").is_none());
 
-    // Correct session+generation applies; inspect/explain use the same
+    // Correct session+layout generation applies; inspect/explain use the same
     // confirmation vocabulary and never claim kernel scanout on software.
     let apply = sess.control_cmd(&ControlCommand::Apply {
         action,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_a.clone(),
     });
     assert!(bool_field(&apply, "ok"));
@@ -1460,42 +1531,48 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
     let fresh_workspace = inspect_workspace(&fresh);
     let session_b = str_field(&fresh_workspace, "authority_session_id").to_string();
     assert_ne!(session_a, session_b);
-    let g_b = u64_field(&fresh_workspace, "authority_state_generation");
+    let l_b = layout_gen(&fresh_workspace);
+    let fresh_key = str_field(&array_field(&fresh_workspace, "windows")[0], "key").to_string();
+    let fresh_id = window_id_by_key(&fresh_workspace, &fresh_key);
+    let fresh_action = ControlAction::MoveWindow {
+        window_id: fresh_id,
+        target_workspace: 2,
+    };
     let old_session_apply = fresh.control_cmd(&ControlCommand::Apply {
-        action,
-        expected_generation: g_b,
+        action: fresh_action,
+        expected_layout_generation: l_b,
         expected_session_id: session_a.clone(),
     });
     assert!(!bool_field(&old_session_apply, "ok"));
     assert_eq!(str_field(&old_session_apply, "error"), "stale_session");
     let old_session_rollback = fresh.control_cmd(&ControlCommand::Rollback {
         txn: txn_a,
-        expected_generation: g_b,
+        expected_layout_generation: l_b,
         expected_session_id: session_a.clone(),
     });
     assert!(!bool_field(&old_session_rollback, "ok"));
     assert_eq!(str_field(&old_session_rollback, "error"), "stale_session");
     let nonportable = fresh.control_cmd(&ControlCommand::Rollback {
         txn: txn_a,
-        expected_generation: g_b,
+        expected_layout_generation: l_b,
         expected_session_id: session_b.clone(),
     });
     assert!(!bool_field(&nonportable, "ok"));
     assert_eq!(str_field(&nonportable, "error"), "transaction_not_found");
     assert_eq!(inspect_workspace(&fresh), fresh_workspace);
     let fresh_apply = fresh.control_cmd(&ControlCommand::Apply {
-        action,
-        expected_generation: g_b,
+        action: fresh_action,
+        expected_layout_generation: l_b,
         expected_session_id: session_b.clone(),
     });
     assert!(bool_field(&fresh_apply, "ok"));
     let fresh_txn = u64_field(&fresh_apply, "txn");
     assert_eq!(fresh_txn, 1);
     let fresh_workspace = inspect_workspace(&fresh);
-    let g_fresh = u64_field(&fresh_workspace, "authority_state_generation");
+    let l_fresh = layout_gen(&fresh_workspace);
     let stale_old_session_rollback = fresh.control_cmd(&ControlCommand::Rollback {
         txn: fresh_txn,
-        expected_generation: g_fresh,
+        expected_layout_generation: l_fresh,
         expected_session_id: session_a,
     });
     assert!(!bool_field(&stale_old_session_rollback, "ok"));
@@ -1519,6 +1596,7 @@ fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
     let workspace = inspect_workspace(&sess);
     let session_id = str_field(&workspace, "authority_session_id").to_string();
     let key_a = str_field(&array_field(&workspace, "windows")[0], "key").to_string();
+    let id_a = window_id_by_key(&workspace, &key_a);
 
     // Park a replacement worker at its recv boundary so the next presentation
     // cannot be acknowledged while the transaction is accepted.
@@ -1540,14 +1618,15 @@ fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
     sess.wait_output_raw(stopped_epoch, &expected_a, T, "paused worker restored");
     wait_quiet(&sess, "paused worker quiet");
     let workspace = inspect_workspace(&sess);
-    let g = u64_field(&workspace, "authority_state_generation");
+    let l = layout_gen(&workspace);
     let seq = u64_field(&events_since(&sess, 0), "newest_sequence");
-    let action = ControlAction::MoveFocusedWindow {
+    let action = ControlAction::MoveWindow {
+        window_id: id_a,
         target_workspace: 2,
     };
     let apply = sess.control_cmd(&ControlCommand::Apply {
         action,
-        expected_generation: g,
+        expected_layout_generation: l,
         expected_session_id: session_id.clone(),
     });
     assert!(bool_field(&apply, "ok"), "paused apply: {apply:?}");
@@ -1635,5 +1714,365 @@ fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
             Some("scanout_kernel_confirmed")
         );
     }
+    sess.quit();
+}
+
+#[test]
+fn control_plane_busy_desktop_generation_and_window_target_matrix() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "busy matrix initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.set_app_id("pikes.alpha");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.set_app_id("pikes.beta");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    sess.wait_output_raw(1, &expected_ab(), T, "busy matrix A+B");
+    wait_quiet(&sess, "busy matrix two-window quiet");
+    let ws0 = inspect_workspace(&sess);
+    let key_a = str_field(&array_field(&ws0, "windows")[0], "key").to_string();
+    let key_b = str_field(&array_field(&ws0, "windows")[1], "key").to_string();
+    let id_a = window_id_by_key(&ws0, &key_a);
+    let id_b = window_id_by_key(&ws0, &key_b);
+    let session = str_field(&ws0, "authority_session_id").to_string();
+    let l0 = layout_gen(&ws0);
+    let p0 = u64_field(&ws0, "presentation_seq");
+    let g0 = u64_field(&ws0, "authority_state_generation");
+    // Inspect scene/surface expose the same stable window identities.
+    let scene0 = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    let scene_ids: Vec<u64> = array_field(&scene0, "layers")
+        .iter()
+        .filter_map(|layer| layer.field("window_id").and_then(JsonValue::as_u64))
+        .collect();
+    assert!(scene_ids.contains(&id_a) && scene_ids.contains(&id_b));
+    let surface_a = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Surface {
+            surface: pikes::core::control::parse_surface_ref(&key_a).expect("surface a"),
+            explain: false,
+        },
+    });
+    assert_eq!(u64_field(&surface_a, "window_id"), id_a);
+
+    // 1. High-rate visible content updates (terminal printing): presentation
+    // and authority state advance, layout_generation does not.
+    for frame in 0..12u32 {
+        let color = if frame % 2 == 0 {
+            [0x11, 0x22, 0x33, 0xFF]
+        } else {
+            [0x44, 0x55, 0x66, 0xFF]
+        };
+        a.commit_solid(color, 320, 240, T)
+            .expect("high-rate visible commit");
+    }
+    wait_quiet(&sess, "after high-rate visible content");
+    let ws = inspect_workspace(&sess);
+    assert_eq!(
+        layout_gen(&ws),
+        l0,
+        "content updates must not advance layout"
+    );
+    assert!(u64_field(&ws, "presentation_seq") > p0);
+    assert!(u64_field(&ws, "authority_state_generation") > g0);
+    let action_b2 = move_action(id_b, 2);
+    let validate = sess.control_cmd(&ControlCommand::Validate {
+        action: action_b2,
+        expected_layout_generation: Some(l0),
+        expected_session_id: Some(session.clone()),
+    });
+    assert!(bool_field(&validate, "valid"));
+    assert!(bool_field(&validate, "presentation_independent"));
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l0 + 1);
+    assert_eq!(u64_field(&validate, "layout_generation"), l0);
+    let apply1 = sess.control_cmd(&ControlCommand::Apply {
+        action: action_b2,
+        expected_layout_generation: l0,
+        expected_session_id: session.clone(),
+    });
+    assert!(
+        bool_field(&apply1, "ok"),
+        "busy conditional apply: {apply1:?}"
+    );
+    let txn1 = u64_field(&apply1, "txn");
+    assert_eq!(u64_field(&apply1, "committed_layout_generation"), l0 + 1);
+    wait_quiet(&sess, "after busy apply1");
+    assert_eq!(layout_gen(&inspect_workspace(&sess)), l0 + 1);
+    let rollback1 = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn1,
+        expected_layout_generation: l0 + 1,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&rollback1, "ok"), "rollback1: {rollback1:?}");
+    wait_quiet(&sess, "after busy rollback1");
+    assert_eq!(layout_gen(&inspect_workspace(&sess)), l0 + 2);
+
+    // 2. Video-like continuous visible animation on B: layout gen unchanged,
+    // conditional layout action still succeeds.
+    let l = layout_gen(&inspect_workspace(&sess));
+    for frame in 0..12u32 {
+        let color = if frame % 2 == 0 {
+            [0x77, 0x88, 0x99, 0xFF]
+        } else {
+            [0xAA, 0xBB, 0xCC, 0xFF]
+        };
+        b.commit_solid(color, 320, 240, T)
+            .expect("video-like visible commit");
+    }
+    wait_quiet(&sess, "after visible animation");
+    assert_eq!(layout_gen(&inspect_workspace(&sess)), l);
+    let action_b3 = move_action(id_b, 3);
+    let apply2 = sess.control_cmd(&ControlCommand::Apply {
+        action: action_b3,
+        expected_layout_generation: l,
+        expected_session_id: session.clone(),
+    });
+    assert!(
+        bool_field(&apply2, "ok"),
+        "video conditional apply: {apply2:?}"
+    );
+    let txn2 = u64_field(&apply2, "txn");
+    wait_quiet(&sess, "after video apply");
+    let rollback2 = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn2,
+        expected_layout_generation: l + 1,
+        expected_session_id: session.clone(),
+    });
+    assert!(
+        bool_field(&rollback2, "ok"),
+        "video rollback: {rollback2:?}"
+    );
+    wait_quiet(&sess, "after video rollback");
+    let l = layout_gen(&inspect_workspace(&sess));
+
+    // 3. Hidden-window animation: move non-focused A to ws2 (current focus B
+    // preserved), animate A while hidden, then conditionally move B; nested
+    // rollback restores both using layout-intent structural checks.
+    let apply_hidden = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_a, 2),
+        expected_layout_generation: l,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply_hidden, "ok"), "hide A: {apply_hidden:?}");
+    let txn_hidden = u64_field(&apply_hidden, "txn");
+    wait_quiet(&sess, "after hide A");
+    let ws_hidden = inspect_workspace(&sess);
+    assert_eq!(layout_gen(&ws_hidden), l + 1);
+    assert_eq!(str_field(&ws_hidden, "focus"), key_b);
+    assert!(!bool_field(window_by_key(&ws_hidden, &key_a), "visible"));
+    let l_hidden = l + 1;
+    for frame in 0..10u32 {
+        let color = if frame % 2 == 0 {
+            [0x12, 0x34, 0x56, 0xFF]
+        } else {
+            [0x65, 0x43, 0x21, 0xFF]
+        };
+        a.commit_solid(color, 320, 240, T)
+            .expect("hidden animation commit");
+    }
+    wait_quiet(&sess, "after hidden animation");
+    let ws_hidden = inspect_workspace(&sess);
+    assert_eq!(layout_gen(&ws_hidden), l_hidden);
+    assert_eq!(window_id_by_key(&ws_hidden, &key_a), id_a);
+    let apply_b3 = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_b, 3),
+        expected_layout_generation: l_hidden,
+        expected_session_id: session.clone(),
+    });
+    assert!(
+        bool_field(&apply_b3, "ok"),
+        "hidden-anim apply: {apply_b3:?}"
+    );
+    let txn_b3 = u64_field(&apply_b3, "txn");
+    wait_quiet(&sess, "after hidden-anim apply");
+    let rb_b3 = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn_b3,
+        expected_layout_generation: l_hidden + 1,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&rb_b3, "ok"), "hidden-anim rollback: {rb_b3:?}");
+    wait_quiet(&sess, "after hidden-anim rollback");
+    let l_after_rb = layout_gen(&inspect_workspace(&sess));
+    assert_eq!(l_after_rb, l_hidden + 2);
+    let rb_hidden = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn_hidden,
+        expected_layout_generation: l_after_rb,
+        expected_session_id: session.clone(),
+    });
+    assert!(
+        bool_field(&rb_hidden, "ok"),
+        "nested rollback after hidden animation: {rb_hidden:?}"
+    );
+    wait_quiet(&sess, "after nested rollback");
+    let ws_restored = inspect_workspace(&sess);
+    assert_eq!(str_field(&ws_restored, "focus"), key_b);
+    assert!(bool_field(window_by_key(&ws_restored, &key_a), "visible"));
+
+    // 4. Unmap/remap keeps the stable window id but advances layout gen.
+    let l = layout_gen(&inspect_workspace(&sess));
+    let unmap_seq = b.unmap().expect("unmap b");
+    b.wait_callback(unmap_seq, T).expect("unmap callback");
+    sess.wait_status(
+        |s| s.get("wm_windows").is_some_and(|v| v == "1"),
+        T,
+        "b unmapped",
+    );
+    wait_quiet(&sess, "after unmap b");
+    let l_unmapped = layout_gen(&inspect_workspace(&sess));
+    assert!(l_unmapped > l, "unmap advances layout generation");
+    b.remap_initial(T).expect("remap initial configure");
+    b.commit_solid(COL_B, 320, 240, T).expect("remap commit");
+    wait_quiet(&sess, "after remap b");
+    let ws_remapped = inspect_workspace(&sess);
+    assert_eq!(window_id_by_key(&ws_remapped, &key_b), id_b);
+    assert!(layout_gen(&ws_remapped) > l_unmapped);
+
+    // 5. Any relevant layout change invalidates a stale conditional request.
+    let l = layout_gen(&ws_remapped);
+    let apply_move = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_b, 2),
+        expected_layout_generation: l,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply_move, "ok"));
+    let txn_move = u64_field(&apply_move, "txn");
+    wait_quiet(&sess, "after layout change");
+    let l_new = layout_gen(&inspect_workspace(&sess));
+    assert!(l_new > l);
+    let stale_apply = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_a, 3),
+        expected_layout_generation: l,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&stale_apply, "ok"));
+    assert_eq!(str_field(&stale_apply, "error"), "stale_layout_generation");
+    let stale_validate = sess.control_cmd(&ControlCommand::Validate {
+        action: move_action(id_a, 3),
+        expected_layout_generation: Some(l),
+        expected_session_id: Some(session.clone()),
+    });
+    assert!(!bool_field(&stale_validate, "valid"));
+    assert!(array_field(&stale_validate, "validation_errors")
+        .iter()
+        .any(|code| code.as_str() == Some("stale_layout_generation")));
+    let rb_move = sess.control_cmd(&ControlCommand::Rollback {
+        txn: txn_move,
+        expected_layout_generation: l_new,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&rb_move, "ok"));
+    wait_quiet(&sess, "after restoring layout");
+
+    // 6. Destroyed/retired target ids are rejected and never reused.
+    let ws_ready = inspect_workspace(&sess);
+    let l_ready = layout_gen(&ws_ready);
+    drop(b);
+    sess.wait_status(
+        |s| s.get("wm_windows").is_some_and(|v| v == "1"),
+        T,
+        "b destroyed",
+    );
+    wait_quiet(&sess, "after b destroyed");
+    let l_destroyed = layout_gen(&inspect_workspace(&sess));
+    assert!(l_destroyed > l_ready, "destroy advances layout generation");
+    let gone_apply = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_b, 2),
+        expected_layout_generation: l_destroyed,
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&gone_apply, "ok"));
+    assert_eq!(str_field(&gone_apply, "error"), "unknown_window");
+    let gone_validate = sess.control_cmd(&ControlCommand::Validate {
+        action: move_action(id_b, 2),
+        expected_layout_generation: Some(l_destroyed),
+        expected_session_id: Some(session.clone()),
+    });
+    assert!(!bool_field(&gone_validate, "valid"));
+    assert!(array_field(&gone_validate, "validation_errors")
+        .iter()
+        .any(|code| code.as_str() == Some("unknown_window")));
+    let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("connect c");
+    c.commit_solid(COL_A, 320, 240, T).expect("c commit");
+    wait_quiet(&sess, "after new window");
+    let ws_new = inspect_workspace(&sess);
+    let key_c = str_field(array_field(&ws_new, "windows").last().unwrap(), "key").to_string();
+    let id_c = window_id_by_key(&ws_new, &key_c);
+    assert!(id_c > id_b, "window ids are monotonic and never reused");
+    let reused_target = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_b, 2),
+        expected_layout_generation: layout_gen(&ws_new),
+        expected_session_id: session.clone(),
+    });
+    assert!(!bool_field(&reused_target, "ok"));
+    assert_eq!(str_field(&reused_target, "error"), "unknown_window");
+    sess.quit();
+}
+
+#[test]
+fn control_plane_renderer_restart_preserves_layout_generation_and_rollback_pixels() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "renderer restart initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let expected_ab = expected_ab();
+    sess.wait_output_raw(1, &expected_ab, T, "renderer restart A+B");
+    wait_quiet(&sess, "renderer restart quiet");
+    let ws0 = inspect_workspace(&sess);
+    let key_b = str_field(&array_field(&ws0, "windows")[1], "key").to_string();
+    let id_b = window_id_by_key(&ws0, &key_b);
+    let session = str_field(&ws0, "authority_session_id").to_string();
+    let l0 = layout_gen(&ws0);
+    let p0 = u64_field(&ws0, "presentation_seq");
+    let epoch_before = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "renderer restart recovery",
+    );
+    let recovered_epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    sess.wait_output_raw(recovered_epoch, &expected_ab, T, "restored output");
+    let ws_recovered = inspect_workspace(&sess);
+    assert_eq!(
+        layout_gen(&ws_recovered),
+        l0,
+        "restart preserves layout gen"
+    );
+    assert_eq!(str_field(&ws_recovered, "authority_session_id"), session);
+    assert!(u64_field(&ws_recovered, "presentation_seq") >= p0);
+    let apply = sess.control_cmd(&ControlCommand::Apply {
+        action: move_action(id_b, 2),
+        expected_layout_generation: l0,
+        expected_session_id: session.clone(),
+    });
+    assert!(bool_field(&apply, "ok"), "post-restart apply: {apply:?}");
+    let txn = u64_field(&apply, "txn");
+    assert_eq!(u64_field(&apply, "committed_layout_generation"), l0 + 1);
+    let expected_a = expected_single_a();
+    wait_quiet(&sess, "post-restart apply quiet");
+    sess.wait_output_raw(1, &expected_a, T, "post-restart single A");
+    let rollback = sess.control_cmd(&ControlCommand::Rollback {
+        txn,
+        expected_layout_generation: l0 + 1,
+        expected_session_id: session,
+    });
+    assert!(
+        bool_field(&rollback, "ok"),
+        "post-restart rollback: {rollback:?}"
+    );
+    wait_quiet(&sess, "post-restart rollback quiet");
+    sess.wait_output_raw(1, &expected_ab, T, "post-restart rollback A+B");
     sess.quit();
 }

@@ -3785,7 +3785,9 @@ no nested/physical session evidence.
   (`MAX_CMD_ARGS = 16`, each ≤512 bytes, `{runtime-dir}`/`{home-dir}`
   placeholders, absolute executables only, no shell evaluation), optional
   `--fallback PATH` + `--fallback-arg`, `--fallback-ready-file NAME` (simple
-  relative filename), and bounded range-checked overrides
+  relative filename), explicit `--isolated-test-env` (lab fixture mode only;
+  cleared environment/private home/runtime under `--runtime-root`), and bounded
+  range-checked overrides
   `--probe-interval-ms`, `--probe-timeout-ms`, `--fallback-start-timeout-ms`,
   `--authorized-terminate-unresponsive-ms`. Defaults: authority start timeout
   10 s, probe interval 200 ms, probe timeout 1 s, fallback start timeout 10 s,
@@ -3872,21 +3874,35 @@ no nested/physical session evidence.
   proof; recorded in `cleanup_retirement`) and the optional
   `--authorized-terminate-unresponsive-ms` path. No new resource manager is
   implemented.
-- **Environment policy:** the authority receives `env_clear()` plus fresh
-  private runtime/home paths (`authority-1`, `home-authority-1` with
-  `config`/`cache`/`data`/`tmp`, mode 0700), `PATH=/usr/bin:/bin`, `LANG`/
-  `LC_ALL=C`, private cwd and log. The production fallback preserves the
-  normal user environment/configuration/home/themes and intended session
-  services (`HOME`, `XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_DATA_HOME`, `PATH`,
-  locale, other user variables) while replacing `XDG_RUNTIME_DIR` with a fresh
-  session-scoped private runtime directory and stripping stale
-  compositor-specific variables (`WAYLAND_DISPLAY`, `WAYLAND_SOCKET`,
-  `WAYLAND_*`, `HYPRLAND_*`, `PIKES_*`, `DISPLAY`, `XAUTHORITY`,
-  `XDG_CURRENT_DESKTOP`/`XDG_SESSION_DESKTOP`, `SWAYSOCK`, `I3SOCK`,
-  `DESKTOP_STARTUP_ID`, `XDG_ACTIVATION_TOKEN`). `WAYLAND_DISPLAY` is stripped,
-  never blindly inherited; the fallback creates its own session socket in the
-  fresh runtime dir and stale sockets from the old runtime dir are absent. No
-  authority runtime/socket/fd/state is passed.
+- **Environment policy (production default, D70):** both the managed
+  authority and the production fallback inherit the real desktop session
+  environment so existing configuration, themes and services work: `HOME`,
+  `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME`,
+  `DBUS_SESSION_BUS_ADDRESS`, `PIPEWIRE_REMOTE`/related user PipeWire vars,
+  locale (`LANG`/`LC_*`), `PATH` and other user variables are preserved. The
+  supervisor requires an existing absolute `XDG_RUNTIME_DIR` and `HOME`, creates
+  its own private 0700 root `$XDG_RUNTIME_DIR/pikes` and a generation-specific
+  0700 runtime **subdirectory** `$XDG_RUNTIME_DIR/pikes/<authority-1|fallback-1>`
+  (placeholder `{runtime-dir}`), and exports that subdirectory as the child's
+  `XDG_RUNTIME_DIR`; it never replaces the whole user runtime directory or
+  home. Stale compositor/session variables that would misdirect clients are
+  removed for both: `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `WAYLAND_*`,
+  `HYPRLAND_*`, `PIKES_*`, `DISPLAY`, `XAUTHORITY`, `XDG_CURRENT_DESKTOP`,
+  `XDG_SESSION_DESKTOP`, `SWAYSOCK`, `I3SOCK`, `DESKTOP_STARTUP_ID`,
+  `XDG_ACTIVATION_TOKEN`. The managed authority is additionally given
+  `WAYLAND_DISPLAY=wayland-0` for its own socket in that runtime subdir; the
+  fallback gets no inherited `WAYLAND_DISPLAY` and creates its own socket.
+  Stale sockets from the old runtime dir are absent. The admission gate lives
+  inside the private generation subdir (`<runtime-dir>/gate`). No authority
+  runtime/socket/fd/state is passed. The receipt records
+  `env_policy=production|isolated_test_fixture`.
+- **Isolated test-fixture environment:** `--isolated-test-env` is an explicit
+  non-default lab mode used by Docker courts/tests: the supervisor passes
+  `env_clear()` plus private paths under `--runtime-root`
+  (`<root>/<label>`, `<root>/home-<label>` with `config`/`cache`/`data`/`tmp`,
+  mode 0700), `PATH=/usr/bin:/bin`, `LANG`/`LC_ALL=C`, private cwd and log.
+  Default production policy does not require this flag and is tested
+  separately.
 - **Bounded structured receipt/journal:** every transition/decision is kept in
   a fixed-capacity ring (`RECEIPT_CAPACITY = 64`, oldest overwritten) in pure
   policy and written atomically (mode 0600) on transitions/exit. Fields:
@@ -3898,21 +3914,23 @@ no nested/physical session evidence.
   `last_auth_reason`, `reauthentication_required`, `probe_interval_ms`,
   `retirement_check`, `retirement_survivors`, `retirement_proc_unknown`,
   `cleanup_retirement`, `cleanup_survivors`, `cleanup_proc_unknown`,
+  `env_policy` (`production|isolated_test_fixture`),
   `last_authority_runtime_dir`, `fallback_runtime_dir`, `transitions`,
   `receipt_entries`, `now_ms` and `transition_<i>=kind=... attempt=...
   health=... lock_state=... auth_reason=... completion=... now_ms=...`. Child PID files and spawn-error log stay under the private
   runtime root. The receipt is outside the authority hot path.
 - **Executable contract court (`./lab/run session-fallback-court`, artifacts
   `lab/artifacts/session-fallback-court-*`):** `tests/session_fallback_court.rs`
-  (features `lock-fixture,lab-hooks`, `#[ignore]` default) runs 7 deterministic
+  (features `lock-fixture,lab-hooks`, `#[ignore]` default) runs 9 deterministic
   labeled contract scenarios with a POSIX sh fixture:
   1. healthy authority → gate pre-admission/release/admitted evidence,
      monitor, healthy/unlocked status, no fallback, clean `ctl quit` shutdown
      (`authority_exited_clean`);
   2. freshly-authenticated pre-admission death fallback with production env
      preservation/cleanup proof (HOME/config/theme retained,
-     `WAYLAND_DISPLAY`/`HYPRLAND_*`/`PIKES_*`/`DISPLAY` stripped, fresh
-     `XDG_RUNTIME_DIR`, no stale socket), refusal without the explicit startup
+     `XDG_RUNTIME_DIR/pikes/fallback-1` 0700 subdir, `WAYLAND_DISPLAY`/
+     `HYPRLAND_*`/`PIKES_*`/`DISPLAY` stripped, no stale socket), refusal
+     without the explicit startup
      proof (env spoof ignored), and refusal of an unconfirmed/ambiguous death
      (`admission_ambiguous`, no fallback);
   3. authority locks and dies between supervisor polls (5 s probe interval) →
@@ -3942,14 +3960,15 @@ no nested/physical session evidence.
   pre-admission fixture mode `authority-pre-admission-exit` writes only the
   deterministic gate confirmation and exits; it never opens sockets.
   Default-suite tests: 14 pure policy unit tests + 6 fail-closed `/proc`
-  unit tests (fake proc roots) + 8 `tests/session_supervisor.rs` process
+  unit tests (fake proc roots) + 10 `tests/session_supervisor.rs` process
   regressions (unconfirmed death ambiguous, confirmed pre-admission no-proof
-  refusal, fresh-auth pre-admission fallback + env preservation, authority
-  death after session start/admission needs reauth, client connection after
-  admission before status poll needs reauth, surviving child retirement
-  fail-closed + cleanup, fallback failure bounded no rollback, argv0 alias,
-  and pre-admission authority refuses Wayland/trusted-locker/input listeners
-  until admitted) plus one static boundary guard.
+  refusal, fresh-auth pre-admission fallback + env preservation, production
+  env preservation/stripping + generation subdir isolation, isolated-test-env
+  fixture mode, authority death after session start/admission needs reauth,
+  client connection after admission before status poll needs reauth, surviving
+  child retirement fail-closed + cleanup, fallback failure bounded no rollback,
+  argv0 alias, and pre-admission authority refuses Wayland/trusted-locker/
+  input listeners until admitted) plus one static boundary guard.
 - **Exact definition: contract test vs real Hyprland:** the court is a
   **labeled contract test** using `lab/session-supervisor-fixture.sh` (POSIX sh,
   no Python, sockets, devices or host effect). It proves supervisor policy,
@@ -4320,7 +4339,7 @@ no nested/physical session evidence.
   status; or authority state generation stops covering an authoritative apply
   point.
 
-## 34. P1 canonical native control-plane protocol and reversible layout transaction vertical slice (D63)
+## 34. P1 canonical native control-plane protocol, layout generation, explicit window targets and busy-desktop regression court (D63/D66/D69)
 
 - **Scope and non-claims:** implements the reviewer-agreed six operations
   (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`)
@@ -4331,18 +4350,47 @@ no nested/physical session evidence.
   LLM/inference/network), read-only observation is separated from authorized
   mutation, and no arbitrary command execution or parallel agent/IPC
   framework exists. Mutations (`apply`, `rollback`) are bound to BOTH the
-  authority session id and state generation; confirmation levels are
-  explicitly `accepted`, `presented_worker_confirmed` and
+  authority session id and the **layout generation** (D69); confirmation levels
+  are explicitly `accepted`, `presented_worker_confirmed` and
   `scanout_kernel_confirmed` (unavailable on the software headless path). Only
-  one reversible action (`layout.move_focused_window`) and a bounded rollback
-  history are implemented; there is no general config transaction system,
-  proposal engine, model integration, durable event store or daemon.
+  one reversible action (`layout.move_window`) with an explicit stable
+  `window_id` target and a bounded rollback history are implemented; there is
+  no general config transaction system, proposal engine, model integration,
+  durable event store or daemon.
+- **Three generation concepts (D69):** (1) **authority state generation**
+  (`authority_state_generation`) advances on any observable authoritative state
+  change; (2) **layout generation** (`layout_generation`) advances ONLY on
+  layout-intent-relevant changes — window identity map/unmap/destroy/remap, WM
+  tiling/workspace membership/order/active workspace/focus/window set, output
+  geometry, layer-shell stack/layer/exclusive-zone/margin/geometry maps, and
+  security/lock transitions (entering/locked/lost/unlock); it MUST NOT advance
+  on snapshot/content commits (visible or hidden), frame/presentation sequence,
+  worker/presenter restart/recovery/epoch/fallback, pointer motion, key/modifier
+  state, journal writes or control-plane reads; (3) **presentation sequence**
+  (`presentation_seq`) advances when new frames are presented by the worker.
+  Increment sites are centralized in `SessionState::bump_layout_generation`
+  (`src/session/window_identity.rs`) and structural WM/layer comparison in
+  `SessionState::apply_scene_target` (`wm_layout_equal` + `layer::layout_intent_changed`);
+  lock/security transitions bump explicitly. Mutations precondition on
+  `expected_session_id` + `expected_layout_generation`; inspect/events expose
+  all three stamps separately. Coarse semantics are intentional: there is no
+  dependency tracking (any layout-intent change invalidates a stale
+  transaction).
+- **Stable window identity:** the authority assigns each regular xdg_toplevel
+  window a monotonic opaque u64 `window_id` at first map; it is stable across
+  unmap/remap while the protocol object lives and is NEVER reused within an
+  authority session (monotonic counter + retired-id tracking, protecting
+  against Wayland object-id reuse). Inspect `workspace`/`scene`/`surface`
+  (optional for non-window layers) expose the decimal `window_id`; unknown,
+  retired, destroyed, reused or other-session targets fail explicitly
+  (`unknown_window`/`window_gone`).
 - **Canonical protocol module (`src/core/control.rs`, pure, no unsafe, no
-  deps):** single source of truth for `pikes-control` protocol version `1`,
-  the six `OperationDef`s (name, permission, read-only, requires expected
-  generation, response bound, transport), the closed `ActionDef` table
-  (`layout.move_focused_window`, reversible, target workspace `1..=3`, requires
-  `--wm` and unlocked session), explicit `UNSUPPORTED_ACTIONS`
+  deps):** single source of truth for `pikes-control` protocol version `2`,
+  the six `OperationDef`s (name, permission, read-only, requires
+  `expected_layout_generation`, response bound, transport), the closed
+  `ActionDef` table (`layout.move_window`, reversible, required explicit
+  `window_id` + `target_workspace` `1..=3`, requires `--wm`, session/layout
+  generation and unlocked session), explicit `UNSUPPORTED_ACTIONS`
   (`config.set`, `presenter.set_preference`, `lock.takeover`, `input.inject`,
   `layout.swap_focused`, `arbitrary_command`), permissions/constraints/
   unsupported lists, closed `ControlErrorCode`s, generation semantics and every
@@ -4357,8 +4405,8 @@ no nested/physical session evidence.
   (`MAX_CONTROL_RESPONSE_BYTES`), capabilities 24 KiB, inspect 32 KiB, events
   32 KiB, validate/apply/rollback 16 KiB, `MAX_EVENT_RECORDS = 64`,
   `MAX_TRANSACTION_HISTORY = 16`, `MAX_SCENE_LAYERS_REPORTED = 32`,
-  `MAX_WINDOWS_REPORTED = 16`. Closed error codes include `stale_session` and
-  `stale_generation`.
+  `MAX_WINDOWS_REPORTED = 16`. Closed error codes include `stale_session`,
+  `stale_layout_generation`, `unknown_window` and `window_gone`.
 - **Transport and authorization:** existing nonblocking budgeted private
   `ctl.sock` gains a `control <json>` command (same 512-byte line cap, 8
   pending connections, 4 accepts/service per iteration, 4 reads/connection,
@@ -4371,14 +4419,16 @@ no nested/physical session evidence.
   or advertised. Reads require only the same-uid private socket; mutations
   require `--wm` where applicable, an unlocked session, exact
   `expected_session_id` matching `authority_session_id` (`stale_session`
-  otherwise) AND exact `expected_generation` (`stale_generation`) and no
-  pending WM transaction. No network transport, shell evaluation or arbitrary
-  commands exist; `lab-hooks` remains non-default and absent from production.
+  otherwise) AND exact `expected_layout_generation`
+  (`stale_layout_generation`) and no pending WM transaction. No network
+  transport, shell evaluation or arbitrary commands exist; `lab-hooks` remains
+  non-default and absent from production.
 - **`capabilities`:** self-describing canonical JSON generated from the
   definitions and presentation-only documentation: protocol/version; frozen
-  six operations+permissions+read_only+requires_expected_generation+
-  requires_expected_session+bounds; actions+fields+reversibility+
-  requires_expected_session+constraints+reverse_action; unsupported_actions;
+  six operations+permissions+read_only+requires_expected_layout_generation+
+  requires_expected_session+bounds; actions+fields+window_id+
+  reversibility+requires_expected_session+constraints+reverse_action;
+  unsupported_actions;
   permissions; explicit `authorization` object
   (`model=local_same_uid_private_socket_cli_trust_only`,
   `delegated_agent_permissions=none_not_implemented`,
@@ -4391,15 +4441,16 @@ no nested/physical session evidence.
   capabilities (incl. `delegated_agent_permissions`,
   `scoped_agent_permissions`, `scanout_kernel_confirmed_software_headless`).
 - **`inspect <target>`:** one atomic authority dispatch snapshot stamped with
-  the same `authority_session_id` + `authority_state_generation` for every
-  target. Targets: `workspace`/`workspaces` (3 workspaces, active, focus,
-  usable area, ordered tiled windows with opaque `connection:surface` keys,
+  the same `authority_session_id`, `authority_state_generation`,
+  `layout_generation` and `presentation_seq` for every target. Targets:
+  `workspace`/`workspaces` (3 workspaces, active, focus, usable area, ordered
+  tiled windows with opaque `connection:surface` keys, stable `window_id`,
   tile/source/configure geometry, configured-active/focused/visible, scene
   presence/generation, bounded JSON-escaped untrusted app_id/title metadata);
-  `scene` (visible layers bottom→top with stack index, kind, rects, content
-  generation, opaque snapshot id, scene/acked generations,
-  `confirmation_level` (`presented_worker_confirmed` or `unavailable`),
-  `kernel_scanout_confirmed` (false on software headless), presented seq,
+  `scene` (visible layers bottom→top with stack index, optional `window_id` for
+  window layers, kind, rects, content generation, opaque snapshot id,
+  scene/acked generations, `confirmation_level` (`presented_worker_confirmed`
+  or `unavailable`), `kernel_scanout_confirmed` (false on software headless),
   visible/retained/hidden counts, locked, truncation); `renderer`
   (presentation mode, worker presenter/phase/epoch/output epoch, spawns/
   refusals/restarts/consecutive failures/retired/cap, presenter transitions/
@@ -4430,142 +4481,176 @@ no nested/physical session evidence.
   existing journal ring (128 capacity, ≤64 records/read, no per-watcher
   stream, no TSDB). Response carries `since`, `capacity`, `oldest_sequence`,
   `newest_sequence`, `dropped_total`, `missed`, `resync_required`, `has_more`,
+  `resync_required`, `has_more`,
   `returned`, `events`; each event has `seq`, `epoch`, `generation`,
-  `session_id`, closed `kind`, scalar `a..d`, typed detail fields and
-  `confirmation_level` where a milestone proves one. New journal kinds:
-  `control_transaction` (`applied|rejected`, closed action code, txn,
-  generation; applied events carry `confirmation_level=accepted`),
-  `control_rollback` (`rolled_back|rejected`, target_txn, new_txn, generation;
+  `layout_generation`, `presentation_seq`, `session_id`, closed `kind`,
+  scalar `a..d`, typed detail fields and `confirmation_level` where a
+  milestone proves one. New journal kinds: `control_transaction`
+  (`applied|rejected`, closed action code, txn, generation, layout_generation;
+  applied events carry `confirmation_level=accepted`), `control_rollback`
+  (`rolled_back|rejected`, target_txn, new_txn, generation, layout_generation;
   rolled_back events carry `accepted`), `control_transaction_presented` (txn,
-  scene_generation, action, `confirmation_level=presented_worker_confirmed`;
-  emitted only on exact worker scene-ack evidence
-  `scene_acked_generation == scene_generation`). A transaction is never called
-  presented-verified from the `applied` response/event alone, and no event
-  ever emits `scanout_kernel_confirmed` on the software headless path. Existing
-  lock/fault/recovery/presenter-fallback/WM events remain visible with typed
-  closed detail where available. Gap/omitted accounting sets
+  scene_generation, action, actual `acked_scene_generation`,
+  `confirmation_level=presented_worker_confirmed`; emitted only on worker
+  scene-ack evidence `scene_acked_generation >= transaction scene_generation`
+  while the transaction's layout intent is still current). A transaction is
+  never called presented-verified from the `applied` response/event alone;
+  content-only commits do not invalidate it, layout-intent changes do, and no
+  event ever emits `scanout_kernel_confirmed` on the software headless path.
+  Existing lock/fault/recovery/presenter-fallback/WM events remain visible with
+  typed closed detail where available. Gap/omitted accounting sets
   `resync_required`/`missed`/`has_more` explicitly; deterministic redaction is
   structural (fixed scalar records).
 - **Action schema and `validate`:** closed action object
-  `{"action":"layout.move_focused_window","target_workspace":N}` with
-  `N` in `1..=3`; unsupported/malformed actions fail explicitly
-  (`unsupported_action` with `supported_actions`, `invalid_action`,
-  `invalid_target`). `validate` performs pure simulation on a cloned `Wm`
-  (no side effects): checks `--wm` enabled, unlocked session, no pending WM
-  target, optional expected-session match (`stale_session` validation error
-  when supplied and mismatched), optional expected-generation match
-  (`stale_generation`), focused window exists, target differs from current
-  workspace, and current admission availability; returns `valid`,
-  `would_apply`, `current_generation`, echoed optional expected generation
-  and optional expected session id,
-  predicted generation (exact state-generation bumps from the accepted WM
-  target plus predicted input-routing change via side-effect-free
-  `InputState::wm_sync_would_change`), predicted scene generation, echoed
-  action, closed `validation_errors`, and when valid a `delta` containing
-  moved window, source/target workspace+indices, focus before/after, visible
-  windows after, per-workspace before/after order+focus and resulting
+  `{"action":"layout.move_window","window_id":ID,"target_workspace":N}`
+  with `ID` a nonzero authority-assigned stable window id and `N` in `1..=3`;
+  the implicit focus-target action is REMOVED. Unsupported/malformed actions
+  fail explicitly (`unsupported_action` with `supported_actions`,
+  `invalid_action`, `invalid_target`). `validate` performs pure simulation on a
+  cloned `Wm` (no side effects): checks `--wm` enabled, unlocked session, no
+  pending WM target, optional expected-session match (`stale_session`
+  validation error when supplied and mismatched), optional
+  `expected_layout_generation` match (`stale_layout_generation`), explicit
+  target window exists and is mapped (`unknown_window`/`window_gone`), target
+  differs from current workspace, and current admission availability; returns
+  `valid`, `would_apply`, `current_generation`, `current_layout_generation`,
+  echoed optional `expected_layout_generation` and optional expected session
+  id, `predicted_layout_generation` (current+1), `predicted_generation` (exact
+  state-generation bumps from the accepted WM target plus predicted
+  input-routing change via side-effect-free `InputState::wm_sync_would_change`),
+  predicted scene generation, `presentation_independent:true`, echoed action,
+  closed `validation_errors`, and when valid a `delta` containing
+  `moved_window_id`, source/target workspace+indices, focus before/after,
+  visible windows after, per-workspace before/after order+focus and resulting
   layout/configure rectangles. Rejected validation has no delta/predicted
-  generation and state/generation are unchanged.
+  generation and state/generations are unchanged.
 - **`apply`:** requires explicit `expected_session_id` matching
-  `authority_session_id` and explicit `expected_generation`; ordered
+  `authority_session_id` and explicit `expected_layout_generation`; ordered
   preconditions (`wm_disabled`, `locked`, `busy` pending target,
-  `stale_session` with no state change/generation advance, `stale_generation`
-  with no change, `no_focused_window`/`same_workspace`/`invalid_target`,
-  `deferred` under in-flight backpressure — rejected without partial state; no
-  accepted-pending limbo). Success applies the deterministic WM move through
-  the existing D42 atomic WM scene transaction path (single scene target,
-  configure/input advance) returning `txn`, `status:"committed"`, action,
-  `committed_generation`, `scene_generation`, `confirmation_level`
-  (`accepted`, or `presented_worker_confirmed` only if exact ack evidence is
+  `stale_session` with no state change/generation advance,
+  `stale_layout_generation` with no layout/state change,
+  `unknown_window`/`window_gone`, `same_workspace`/`invalid_target`, `deferred`
+  under in-flight backpressure — rejected without partial state; no
+  accepted-pending limbo). Success applies the deterministic WM move for the
+  explicit `window_id` through the existing D42 atomic WM scene transaction path
+  (single scene target, configure/input advance) returning `txn`,
+  `status:"committed"`, action, `committed_authority_state_generation`,
+  `committed_layout_generation`, `scene_generation`, `confirmation_level`
+  (`accepted`, or `presented_worker_confirmed` only if worker ack evidence is
   already present), `scanout_kernel_confirmed:false`, `presented_verified`
   (false until separate worker evidence), `reversible:true`, bounded history
   counts; journal/events record `applied` (`accepted`) then later
-  `control_transaction_presented` (`presented_worker_confirmed`) only on exact
-  ack. Rejections record bounded rejected events and never partially change
-  state or advance generation. Deterministic order/focus
-  rules: focused window removed from source order; source focus falls back to
-  the window now at the same index, last remaining, or none; window appended to
-  target workspace order and becomes its remembered focus; active workspace
-  unchanged.
+  `control_transaction_presented` (`presented_worker_confirmed`) only on
+  worker ack at or beyond the transaction scene generation with unchanged
+  layout intent. Rejections record bounded rejected events and never partially
+  change state or advance generation. Deterministic order/focus rules for an
+  explicit target: the source/target orders always exclude/append the target
+  window; if the moved window was focused, source focus falls back to the
+  window now at the same index, last remaining, or none; if the moved window
+  was not focused, focus is preserved; target workspace remembers the moved
+  window only when it had no focus or when the source was the active workspace
+  and the moved window was focused; active workspace unchanged.
 - **`rollback`:** addressed by `txn` + required `expected_session_id` and
-  `expected_generation`. Bounded history (16 records; oldest pruned with
-  `history_dropped`) stores pure before/after WM snapshots and opaque
-  moved-window key/workspace/index metadata; history is memory-only and NOT
-  portable across authority sessions (fresh restart changes the session id;
+  `expected_layout_generation`. Bounded history (16 records; oldest pruned with
+  `history_dropped`) stores pure before/after WM snapshots, layer intent,
+  explicit `window_id` and workspace/index metadata; history is memory-only and
+  NOT portable across authority sessions (fresh restart changes the session id;
   old preconditions fail `stale_session` and old transaction ids are not
   found). Ordered preconditions: `wm_disabled`, `locked`, `busy`,
-  `stale_session`, `stale_generation`, `transaction_not_found`,
-  `already_rolled_back`,
-  `irreversible_transaction` (rollback records themselves are irreversible/no
-  redo), `window_gone` (moved window no longer tracked), and
-  `transaction_superseded` (current WM structural layout differs from the
-  transaction's after-state; live consumed-key tracking ignored). Success
-  applies the inverse atomically through the WM transaction path, restoring
-  source/target order, remembered focus, layout/visibility/configures and
-  output pixels; marks the original rolled back with `rolled_back_by`, records
-  a new rollback transaction (new id, `confirmation_level` accepted unless
-  exact ack evidence is already present; never `scanout_kernel_confirmed`)
-  plus `control_rollback` and later `control_transaction_presented` events.
-  Rejections are explicit, recorded, and never partial. Repeating rollback,
-  superseding transactions, destroyed windows, locked/no-WM states, stale
-  sessions and stale generations are all explicit errors.
+  `stale_session`, `stale_layout_generation`, `transaction_not_found`,
+  `already_rolled_back`, `irreversible_transaction` (rollback records
+  themselves are irreversible/no redo), `window_gone` (the explicit target
+  window id no longer resolves/ is not alive — reuse-protected), and
+  `transaction_superseded` (current layout intent — WM structural layout +
+  layer layout intent, NOT content/presentation — differs from the
+  transaction's after-state; lock/unlock advances layout generation and also
+  supersedes pre-lock transactions). Success applies the inverse atomically
+  through the WM transaction path, restoring source/target order, remembered
+  focus, layout/visibility/configures and output pixels; marks the original
+  rolled back with `rolled_back_by`, records a new rollback transaction (new
+  id, `confirmation_level` accepted unless worker ack evidence is already
+  present; never `scanout_kernel_confirmed`) plus `control_rollback` and later
+  `control_transaction_presented` events. Rejections are explicit, recorded,
+  and never partial. Repeating rollback, superseding transactions, destroyed/
+  reused windows, locked/no-WM states, stale sessions and stale layout
+  generations are all explicit errors.
 - **CLI (`src/main.rs`, `src/control_cli.rs`, `src/ctl.rs`):** `pikes
   capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback` emit
   canonical JSON with `--json` (no independent reshaping) and concise human
-  summaries otherwise; `validate`/`apply` accept `layout.move_focused_window
-  --to-workspace N`, a single action JSON argument, or `--action-json JSON`;
-  `apply`/`rollback` require `--expected-session ID` and
-  `--expected-generation G`; `validate` accepts both optionally; existing
-  `diagnose`/`ctl`/session commands are unchanged. CLI validates the canonical response
+  summaries otherwise; `validate`/`apply` accept `move WINDOW_ID --workspace N`
+  (or `layout.move_window WINDOW_ID --workspace N`), a single action JSON
+  argument, or `--action-json JSON`; `apply`/`rollback` require
+  `--if-layout-gen G` and `--session ID` (aliases `--expected-layout-generation`,
+  `--expected-session`); `validate` accepts both optionally. Example:
+  `pikes apply move 5 --workspace 2 --if-layout-gen 4812 --session <ID>
+  --runtime-dir ~/.local/share/pikes/run --json`. Existing `diagnose`/`ctl`/
+  session commands are unchanged. CLI validates the canonical response
   envelope and rejects corrupt/hostile responses; exit 0 for `ok:true` and 1
   for `ok:false`; `validate` invalid returns `ok:true valid:false`.
-- **Tests/courts:** default `tests/control_plane.rs` (4 integration tests:
+- **Tests/courts:** default `tests/control_plane.rs` (6 integration tests:
   capabilities/CLI parity including authorization/confirmation/frozen-six
   assertions, all inspect targets + surface explain vocabulary, stalled
-  readers fairness, validate purity/prediction + optional session checks,
-  stale-session/wrong-session rejection with no state/generation change,
-  fresh-authority session change + non-portable rollback, atomic apply with
-  required session+generation across worker recovery, applied (`accepted`) vs
-  presented (`presented_worker_confirmed`) events including a paused worker,
-  no `scanout_kernel_confirmed` claim, byte-exact rollback, repeat/
-  irreversible/superseded/window-gone errors, hostile/malformed/oversized/
-  unknown-field requests, real locked rejection, no-WM rejection, events
-  session_id/confirmation_level/bounds/resync); `src/core/control.rs` unit
-  tests (capabilities closure, request/action/session parser strictness,
-  envelope rejection, simulation purity, schema-builder fail-closed);
-  `tests/architecture_budget.rs` (2 default budget tests);
-  `tests/authority_boundary.rs` asserts the canonical protocol and CLI are
-  unconditional production dispatch without hook literals. New court `tests/control_plane_court.rs` (`./lab/run
-  control-plane-court`, 2 tests, features `lock-fixture,lab-hooks`): real
+  readers fairness, validate purity/prediction + optional session/layout
+  checks, stale-session/wrong-session rejection with no state/generation
+  change, fresh-authority session change + non-portable rollback, atomic apply
+  with required session+layout generation across worker recovery, applied
+  (`accepted`) vs presented (`presented_worker_confirmed`) events including a
+  paused worker, no `scanout_kernel_confirmed` claim, byte-exact rollback,
+  repeat/irreversible/superseded/window-gone errors, hostile/malformed/
+  oversized/unknown-field requests, real locked rejection, no-WM rejection,
+  events session_id/confirmation_level/bounds/resync; new busy-desktop matrix
+  proving high-rate visible content updates, video-like visible animation and
+  hidden-window animation do not advance layout generation and conditional
+  layout apply succeeds, destroyed/reused target rejection, stale layout
+  rejection, nested rollback after hidden animation, monotonic window ids; new
+  renderer-restart test preserving layout generation, conditional apply,
+  rollback and pixels; pre-lock transaction stale after lock/unlock);
+  `src/core/control.rs` unit tests (capabilities closure, request/action/
+  session parser strictness, envelope rejection, simulation purity,
+  schema-builder fail-closed); `tests/architecture_budget.rs` (2 default budget
+  tests); `tests/authority_boundary.rs` asserts the canonical protocol and CLI
+  are unconditional production dispatch without hook literals. Court `tests/control_plane_court.rs` (`./lab/run
+  control-plane-court`, 3 tests, features `lock-fixture,lab-hooks`): real
   unmodified foot reversible slice with stalled partial control readers/input
   delivery, apply/presented events, worker kill/recovery, byte-exact foot
   rollback pixels, bounded hostile requests; deterministic SHM fixtures full
   matrix with recovery, supersession, inspect bounds and raw oversized-line
-  rejection. Artifacts under `lab/artifacts/control-plane-court-*`.
-- **Honest non-claims:** only `layout.move_focused_window` reversible slice;
-  no general config/presenter/policy transactions, no delegated/scoped agent
-  permission model, no agent proposal engine, no LLM/model/inference/provider,
-  no network, no durable journal, no real Omarchy shell/Hyprland execution/
-  Xwayland/PAM/seat/logind/VT or physical GPU/DRM/KMS scanout. Authorization
-  is local same-UID private-socket CLI trust only. `scanout_kernel_confirmed`
-  is unavailable and never emitted on the software headless path; a future
-  DRM/guest worker would need real kernel scanout/fence evidence and the
-  synthetic guest DRM court is not a control-plane confirmation source.
-  Design intent and rejected alternatives are recorded in D63/D66/D67 and
+  rejection; ignored busy-desktop conditional layout + explicit presentation
+  evidence test (high-rate visible commits + conditional apply + hidden
+  animation + rollback). Explicit presentation-evidence waits replace timing
+  sleeps (root cause: the old promotion required exact scene-generation
+  equality and marked content-interleaved acks skipped; now promotion accepts
+  `acked_scene_generation >= transaction scene_generation` with unchanged
+  layout intent and records the actual ack watermark). Artifacts under
+  `lab/artifacts/control-plane-court-*`.
+- **Honest non-claims:** only the `layout.move_window` reversible slice with
+  explicit stable `window_id`; no general config/presenter/policy
+  transactions, no delegated/scoped agent permission model, no agent proposal
+  engine, no LLM/model/inference/provider, no network, no durable journal, no
+  real Omarchy shell/Hyprland execution/Xwayland/PAM/seat/logind/VT or physical
+  GPU/DRM/KMS scanout. Authorization is local same-UID private-socket CLI trust
+  only. `scanout_kernel_confirmed` is unavailable and never emitted on the
+  software headless path; a future DRM/guest worker would need real kernel
+  scanout/fence evidence and the synthetic guest DRM court is not a
+  control-plane confirmation source. Layout generation is intentionally coarse
+  (any layout-intent change invalidates; no dependency tracking). Design intent
+  and rejected alternatives are recorded in D63/D66/D67/D69 and
   `docs/control-plane.md`/`docs/architecture-budget.md`.
 - **Reverse if:** protocol version/schema/fields/bounds change (update
   `src/core/control.rs`, `control_presentation.rs`, capabilities, tests/courts,
-  `docs/control-plane.md`, §34/D63/D66/D67/evidence); any untrusted metadata
-  enters journal/diagnose or is emitted unescaped/unbounded; read-only
-  observation gains mutation side effects; actions become arbitrary commands/
-  shell/network; rollback correctness stops being byte-exact or supersession/
-  window/lock checks are bypassed; a mutation succeeds without exact session +
-  generation binding; delegated/scoped agent permissions are advertised
-  without enforcement; `presented_verified`/`presented_worker_confirmed` is
-  claimed without exact authority/worker ack evidence;
-  `scanout_kernel_confirmed` is emitted on the software headless path; or the
-  control plane becomes required on the frame/input hot path or requires lab
-  hooks in production.
+  `docs/control-plane.md`, §34/D63/D66/D67/D69/evidence); layout generation
+  advances on content/presentation/worker-recovery/input-held-state or stops
+  advancing on layout/lock transitions; window ids are reused within a session;
+  any untrusted metadata enters journal/diagnose or is emitted unescaped/
+  unbounded; read-only observation gains mutation side effects; actions become
+  arbitrary commands/shell/network; rollback correctness stops being
+  byte-exact or supersession/window/lock checks are bypassed; a mutation
+  succeeds without exact session + layout generation binding; delegated/scoped
+  agent permissions are advertised without enforcement;
+  `presented_verified`/`presented_worker_confirmed` is claimed without worker
+  ack evidence; `scanout_kernel_confirmed` is emitted on the software headless
+  path; or the control plane becomes required on the frame/input hot path or
+  requires lab hooks in production.
 
 ## 35. Differential compatibility court foundation (`compat-court`, D68)
 

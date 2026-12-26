@@ -98,6 +98,9 @@ case "$mode" in
         # without admitting a session. Real authority listeners are never
         # opened by this POSIX sh fixture.
         mark_pre_admission
+        if [ -n "$proof_dir" ]; then
+            write_proof "$proof_dir/authority-ran.txt"
+        fi
         exit "$exit_code"
         ;;
     fallback-healthy)

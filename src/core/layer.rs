@@ -637,6 +637,49 @@ impl LayerRegistry {
     }
 }
 
+/// True when a layer surface's layout-relevant state differs: identity, stable
+/// order, mapped state, layer, anchor, requested size, exclusive zone or margin.
+/// Content-only commits and keyboard-interactivity-only changes do not alter
+/// this layout intent.
+pub fn surface_layout_state_differs(a: Option<&LayerSurface>, b: Option<&LayerSurface>) -> bool {
+    match (a, b) {
+        (None, None) => false,
+        (Some(a), Some(b)) => {
+            a.key != b.key
+                || a.order != b.order
+                || a.mapped != b.mapped
+                || a.state.layer != b.state.layer
+                || a.state.anchor != b.state.anchor
+                || a.state.width != b.state.width
+                || a.state.height != b.state.height
+                || a.state.exclusive_zone != b.state.exclusive_zone
+                || a.state.margin != b.state.margin
+        }
+        _ => true,
+    }
+}
+
+/// True when any tracked layer surface's layout intent differs between two
+/// registries (including map/unmap or insertion-order changes).
+pub fn layout_intent_changed(a: &LayerRegistry, b: &LayerRegistry) -> bool {
+    if a.len() != b.len() {
+        return true;
+    }
+    let mut ai = a.iter_surfaces();
+    let mut bi = b.iter_surfaces();
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return false,
+            (Some(left), Some(right)) => {
+                if surface_layout_state_differs(Some(left), Some(right)) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -538,6 +538,7 @@ pub enum JournalEvent {
         txn: u64,
         scene_generation: u64,
         action: ControlActionCode,
+        acked_scene_generation: u64,
     },
 }
 
@@ -693,9 +694,10 @@ impl JournalEvent {
                 txn,
                 scene_generation,
                 action,
+                acked_scene_generation,
             } => (
                 JournalKind::ControlTransactionPresented,
-                [txn, scene_generation, action as u64, 0],
+                [txn, scene_generation, action as u64, acked_scene_generation],
             ),
         }
     }
@@ -710,6 +712,10 @@ pub struct JournalRecord {
     pub epoch: u64,
     /// Authority state generation (non-decreasing across accepted transitions).
     pub state_generation: u64,
+    /// Layout intent generation at the time of the event.
+    pub layout_generation: u64,
+    /// Presentation sequence watermark at the time of the event.
+    pub presentation_seq: u64,
     pub kind: JournalKind,
     pub a: u64,
     pub b: u64,
@@ -783,6 +789,19 @@ impl Journal {
     /// Append one typed event. Allocation-free: writes one fixed slot in the
     /// preallocated ring and overwrites the oldest record when full.
     pub fn record(&mut self, epoch: u64, state_generation: u64, event: JournalEvent) -> u64 {
+        self.record_full(epoch, state_generation, 0, 0, event)
+    }
+
+    /// Append one typed event with explicit layout-generation and presentation
+    /// sequence stamps.
+    pub fn record_full(
+        &mut self,
+        epoch: u64,
+        state_generation: u64,
+        layout_generation: u64,
+        presentation_seq: u64,
+        event: JournalEvent,
+    ) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let (kind, fields) = event.encode();
@@ -790,6 +809,8 @@ impl Journal {
             seq,
             epoch,
             state_generation,
+            layout_generation,
+            presentation_seq,
             kind,
             a: fields[0],
             b: fields[1],

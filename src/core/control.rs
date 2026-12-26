@@ -20,7 +20,7 @@ use super::SurfaceKey;
 /// Canonical protocol identifier.
 pub const CONTROL_PROTOCOL: &str = "pikes-control";
 /// Version of the request/response protocol and action schema.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 1;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 2;
 /// Hard bound on one control request JSON line (fits the existing 512-byte
 /// control line buffer with the `control ` prefix and newline).
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
@@ -55,7 +55,7 @@ pub struct OperationDef {
     pub name: &'static str,
     pub permission: &'static str,
     pub read_only: bool,
-    pub requires_expected_generation: bool,
+    pub requires_expected_layout_generation: bool,
     pub requires_expected_session: bool,
     pub response_bound_bytes: usize,
     pub transport: &'static str,
@@ -66,7 +66,7 @@ pub const OPERATIONS: &[OperationDef] = &[
         name: "capabilities",
         permission: "read",
         read_only: true,
-        requires_expected_generation: false,
+        requires_expected_layout_generation: false,
         requires_expected_session: false,
         response_bound_bytes: MAX_CAPABILITIES_BYTES,
         transport: "local-unix-ctl-socket",
@@ -75,7 +75,7 @@ pub const OPERATIONS: &[OperationDef] = &[
         name: "inspect",
         permission: "read",
         read_only: true,
-        requires_expected_generation: false,
+        requires_expected_layout_generation: false,
         requires_expected_session: false,
         response_bound_bytes: MAX_INSPECT_BYTES,
         transport: "local-unix-ctl-socket",
@@ -84,7 +84,7 @@ pub const OPERATIONS: &[OperationDef] = &[
         name: "events",
         permission: "read",
         read_only: true,
-        requires_expected_generation: false,
+        requires_expected_layout_generation: false,
         requires_expected_session: false,
         response_bound_bytes: MAX_EVENTS_BYTES,
         transport: "local-unix-ctl-socket",
@@ -93,7 +93,7 @@ pub const OPERATIONS: &[OperationDef] = &[
         name: "validate",
         permission: "read",
         read_only: true,
-        requires_expected_generation: false,
+        requires_expected_layout_generation: false,
         requires_expected_session: false,
         response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
         transport: "local-unix-ctl-socket",
@@ -102,7 +102,7 @@ pub const OPERATIONS: &[OperationDef] = &[
         name: "apply",
         permission: "authorize_mutate",
         read_only: false,
-        requires_expected_generation: true,
+        requires_expected_layout_generation: true,
         requires_expected_session: true,
         response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
         transport: "local-unix-ctl-socket",
@@ -111,7 +111,7 @@ pub const OPERATIONS: &[OperationDef] = &[
         name: "rollback",
         permission: "authorize_mutate",
         read_only: false,
-        requires_expected_generation: true,
+        requires_expected_layout_generation: true,
         requires_expected_session: true,
         response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
         transport: "local-unix-ctl-socket",
@@ -125,7 +125,8 @@ pub struct ActionDef {
     pub reversible: bool,
     pub target_workspace_min: u64,
     pub target_workspace_max: u64,
-    pub requires_expected_generation: bool,
+    pub requires_window_id: bool,
+    pub requires_expected_layout_generation: bool,
     pub requires_expected_session: bool,
     pub requires_wm: bool,
     pub requires_unlocked: bool,
@@ -133,12 +134,13 @@ pub struct ActionDef {
 }
 
 pub const ACTIONS: &[ActionDef] = &[ActionDef {
-    name: "layout.move_focused_window",
+    name: "layout.move_window",
     permission: "authorize_mutate",
     reversible: true,
     target_workspace_min: 1,
     target_workspace_max: 3,
-    requires_expected_generation: true,
+    requires_window_id: true,
+    requires_expected_layout_generation: true,
     requires_expected_session: true,
     requires_wm: true,
     requires_unlocked: true,
@@ -189,9 +191,9 @@ pub enum ControlErrorCode {
     Locked,
     Busy,
     Deferred,
-    StaleGeneration,
+    StaleLayoutGeneration,
     StaleSession,
-    NoFocusedWindow,
+    UnknownWindow,
     SameWorkspace,
     TransactionNotFound,
     AlreadyRolledBack,
@@ -216,9 +218,9 @@ impl ControlErrorCode {
             Self::Locked => "locked",
             Self::Busy => "busy",
             Self::Deferred => "deferred",
-            Self::StaleGeneration => "stale_generation",
+            Self::StaleLayoutGeneration => "stale_layout_generation",
             Self::StaleSession => "stale_session",
-            Self::NoFocusedWindow => "no_focused_window",
+            Self::UnknownWindow => "unknown_window",
             Self::SameWorkspace => "same_workspace",
             Self::TransactionNotFound => "transaction_not_found",
             Self::AlreadyRolledBack => "already_rolled_back",
@@ -242,9 +244,9 @@ impl ControlErrorCode {
         Self::Locked,
         Self::Busy,
         Self::Deferred,
-        Self::StaleGeneration,
+        Self::StaleLayoutGeneration,
         Self::StaleSession,
-        Self::NoFocusedWindow,
+        Self::UnknownWindow,
         Self::SameWorkspace,
         Self::TransactionNotFound,
         Self::AlreadyRolledBack,
@@ -261,21 +263,21 @@ impl ControlErrorCode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ControlActionCode {
-    MoveFocusedWindow = 1,
+    MoveWindow = 1,
     Rollback = 2,
 }
 
 impl ControlActionCode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::MoveFocusedWindow => "layout.move_focused_window",
+            Self::MoveWindow => "layout.move_window",
             Self::Rollback => "rollback",
         }
     }
 
     pub fn from_code(code: u64) -> Option<Self> {
         match code {
-            1 => Some(Self::MoveFocusedWindow),
+            1 => Some(Self::MoveWindow),
             2 => Some(Self::Rollback),
             _ => None,
         }
@@ -339,32 +341,45 @@ impl ControlRollbackOutcome {
 /// Closed action enum. Only variants documented here can be parsed or applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlAction {
-    MoveFocusedWindow { target_workspace: u64 },
+    MoveWindow {
+        window_id: u64,
+        target_workspace: u64,
+    },
 }
 
 impl ControlAction {
     pub fn kind_label(self) -> &'static str {
         match self {
-            Self::MoveFocusedWindow { .. } => "layout.move_focused_window",
+            Self::MoveWindow { .. } => "layout.move_window",
         }
     }
 
     pub fn code(self) -> ControlActionCode {
         match self {
-            Self::MoveFocusedWindow { .. } => ControlActionCode::MoveFocusedWindow,
+            Self::MoveWindow { .. } => ControlActionCode::MoveWindow,
+        }
+    }
+
+    pub fn window_id(self) -> u64 {
+        match self {
+            Self::MoveWindow { window_id, .. } => window_id,
         }
     }
 
     pub fn target_workspace(self) -> Option<u64> {
         match self {
-            Self::MoveFocusedWindow { target_workspace } => Some(target_workspace),
+            Self::MoveWindow {
+                target_workspace, ..
+            } => Some(target_workspace),
         }
     }
 
-    /// Render the canonical action object (`{"action":...,"target_workspace":...}`).
+    /// Render the canonical action object
+    /// (`{"action":...,"window_id":N,"target_workspace":M}`).
     pub fn render_json(self) -> String {
         let mut b = SchemaBuilder::new(&ACTION_SCHEMA);
         let _ = b.label("action", self.kind_label());
+        let _ = b.u64("window_id", self.window_id());
         if let Some(target) = self.target_workspace() {
             let _ = b.u64("target_workspace", target);
         }
@@ -426,17 +441,17 @@ pub enum ControlCommand {
     },
     Validate {
         action: ControlAction,
-        expected_generation: Option<u64>,
+        expected_layout_generation: Option<u64>,
         expected_session_id: Option<String>,
     },
     Apply {
         action: ControlAction,
-        expected_generation: u64,
+        expected_layout_generation: u64,
         expected_session_id: String,
     },
     Rollback {
         txn: u64,
-        expected_generation: u64,
+        expected_layout_generation: u64,
         expected_session_id: String,
     },
 }
@@ -486,13 +501,13 @@ impl ControlCommand {
             }
             Self::Validate {
                 action,
-                expected_generation,
+                expected_layout_generation,
                 expected_session_id,
             } => {
                 out.push_str(",\"action\":");
                 out.push_str(&action.render_json());
-                if let Some(expected) = expected_generation {
-                    let _ = write!(out, ",\"expected_generation\":{expected}");
+                if let Some(expected) = expected_layout_generation {
+                    let _ = write!(out, ",\"expected_layout_generation\":{expected}");
                 }
                 if let Some(session) = expected_session_id {
                     out.push_str(",\"expected_session_id\":");
@@ -501,23 +516,26 @@ impl ControlCommand {
             }
             Self::Apply {
                 action,
-                expected_generation,
+                expected_layout_generation,
                 expected_session_id,
             } => {
                 out.push_str(",\"action\":");
                 out.push_str(&action.render_json());
-                let _ = write!(out, ",\"expected_generation\":{expected_generation}");
+                let _ = write!(
+                    out,
+                    ",\"expected_layout_generation\":{expected_layout_generation}"
+                );
                 out.push_str(",\"expected_session_id\":");
                 push_json_string(&mut out, expected_session_id);
             }
             Self::Rollback {
                 txn,
-                expected_generation,
+                expected_layout_generation,
                 expected_session_id,
             } => {
                 let _ = write!(
                     out,
-                    ",\"txn\":{txn},\"expected_generation\":{expected_generation}"
+                    ",\"txn\":{txn},\"expected_layout_generation\":{expected_layout_generation}"
                 );
                 out.push_str(",\"expected_session_id\":");
                 push_json_string(&mut out, expected_session_id);
@@ -589,7 +607,7 @@ pub const CAPABILITY_OPERATION_SCHEMA: SchemaDef = SchemaDef {
         f("name", "label"),
         f("permission", "label"),
         f("read_only", "bool"),
-        f("requires_expected_generation", "bool"),
+        f("requires_expected_layout_generation", "bool"),
         f("requires_expected_session", "bool"),
         f("response_bound_bytes", "u64"),
         f("transport", "label"),
@@ -605,7 +623,8 @@ pub const CAPABILITY_ACTION_SCHEMA: SchemaDef = SchemaDef {
         f("reversible", "bool"),
         f("target_workspace_min", "u64"),
         f("target_workspace_max", "u64"),
-        f("requires_expected_generation", "bool"),
+        f("requires_window_id", "bool"),
+        f("requires_expected_layout_generation", "bool"),
         f("requires_expected_session", "bool"),
         f("requires_wm", "bool"),
         f("requires_unlocked", "bool"),
@@ -634,9 +653,13 @@ pub const CAPABILITY_GENERATION_SCHEMA: SchemaDef = SchemaDef {
     name: "capability_generation",
     fields: &[
         f("counter", "label"),
+        f("layout_counter", "label"),
+        f("presentation_counter", "label"),
         f("property", "label"),
         f("session_counter", "label"),
         f("inspect", "label"),
+        f("layout_advances_on", "label"),
+        f("layout_excluded", "label"),
         f("precondition", "label"),
         f("session_precondition", "label"),
         f("validate_check", "label"),
@@ -644,6 +667,7 @@ pub const CAPABILITY_GENERATION_SCHEMA: SchemaDef = SchemaDef {
         f("stale_session_error", "label"),
         f("validate_prediction", "label"),
         f("presentation", "label"),
+        f("window_identity", "label"),
     ],
 };
 
@@ -722,6 +746,7 @@ pub const WINDOW_ENTRY_SCHEMA: SchemaDef = SchemaDef {
     name: "window_entry",
     fields: &[
         f("key", "label"),
+        f("window_id", "u64"),
         f("workspace", "u64"),
         f("index", "u64"),
         f("x", "i64"),
@@ -751,6 +776,8 @@ pub const INSPECT_WORKSPACE_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("target", "label"),
         f("workspace", "u64"),
         f("workspace_count", "u64"),
@@ -770,6 +797,7 @@ pub const SCENE_LAYER_SCHEMA: SchemaDef = SchemaDef {
     fields: &[
         f("stack_index", "u64"),
         f("surface", "label"),
+        fo("window_id", "u64"),
         f("kind", "label"),
         f("x", "i64"),
         f("y", "i64"),
@@ -792,12 +820,13 @@ pub const INSPECT_SCENE_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("target", "label"),
         f("scene_generation", "u64"),
         f("scene_acked_generation", "u64"),
         f("confirmation_level", "label"),
         f("kernel_scanout_confirmed", "bool"),
-        f("presented_seq", "u64"),
         f("locked", "bool"),
         f("visible_count", "u64"),
         f("retained_count", "u64"),
@@ -816,6 +845,8 @@ pub const INSPECT_RENDERER_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("target", "label"),
         f("presentation_mode", "label"),
         f("worker_presenter", "label"),
@@ -853,6 +884,8 @@ pub const INSPECT_RESOURCES_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("target", "label"),
         f("snapshots", "u64"),
         f("live_snapshot_bytes", "u64"),
@@ -889,6 +922,8 @@ pub const INSPECT_POLICIES_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("target", "label"),
         f("wm_enabled", "bool"),
         f("workspace_count", "u64"),
@@ -921,6 +956,8 @@ pub const INSPECT_RECOVERY_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("target", "label"),
         f("worker_epoch", "u64"),
         f("output_epoch", "u64"),
@@ -954,6 +991,8 @@ pub const INSPECT_METRICS_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("target", "label"),
         f("uptime_ms", "u64"),
         f("commits", "u64"),
@@ -1031,8 +1070,11 @@ pub const INSPECT_SURFACE_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("target", "label"),
         f("surface", "label"),
+        fo("window_id", "u64"),
         f("tracked", "bool"),
         f("wm_enabled", "bool"),
         f("locked", "bool"),
@@ -1065,6 +1107,8 @@ pub const EVENT_RECORD_SCHEMA: SchemaDef = SchemaDef {
         f("seq", "u64"),
         f("epoch", "u64"),
         f("generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("session_id", "label"),
         f("kind", "label"),
         f("a", "u64"),
@@ -1077,6 +1121,7 @@ pub const EVENT_RECORD_SCHEMA: SchemaDef = SchemaDef {
         fo("txn", "u64"),
         fo("target_txn", "u64"),
         fo("scene_generation", "u64"),
+        fo("acked_scene_generation", "u64"),
         fo("from", "label"),
         fo("to", "label"),
         fo("reason", "label"),
@@ -1094,6 +1139,8 @@ pub const EVENTS_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("since", "u64"),
         f("capacity", "u64"),
         f("oldest_sequence", "u64"),
@@ -1109,13 +1156,18 @@ pub const EVENTS_SCHEMA: SchemaDef = SchemaDef {
 
 pub const ACTION_SCHEMA: SchemaDef = SchemaDef {
     name: "action",
-    fields: &[f("action", "label"), fo("target_workspace", "u64")],
+    fields: &[
+        f("action", "label"),
+        f("window_id", "u64"),
+        f("target_workspace", "u64"),
+    ],
 };
 
 pub const DELTA_WINDOW_SCHEMA: SchemaDef = SchemaDef {
     name: "delta_window",
     fields: &[
         f("key", "label"),
+        f("window_id", "u64"),
         f("index", "u64"),
         f("x", "i64"),
         f("y", "i64"),
@@ -1149,6 +1201,7 @@ pub const DELTA_SCHEMA: SchemaDef = SchemaDef {
         f("focus_before", "null_label"),
         f("focus_after", "null_label"),
         f("moved_window", "label"),
+        f("moved_window_id", "u64"),
         f("from_workspace", "u64"),
         f("to_workspace", "u64"),
         f("from_index", "u64"),
@@ -1167,12 +1220,16 @@ pub const VALIDATE_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("valid", "bool"),
         f("would_apply", "bool"),
-        f("current_generation", "u64"),
-        fo("expected_generation", "u64"),
+        f("presentation_independent", "bool"),
+        f("current_layout_generation", "u64"),
+        fo("expected_layout_generation", "u64"),
         fo("expected_session_id", "label"),
-        fo("predicted_generation", "u64"),
+        fo("predicted_layout_generation", "u64"),
+        fo("predicted_authority_state_generation", "u64"),
         fo("predicted_scene_generation", "u64"),
         f("action", "object"),
         f("validation_errors", "array"),
@@ -1189,10 +1246,13 @@ pub const APPLY_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("txn", "u64"),
         f("status", "label"),
         f("action", "object"),
-        f("committed_generation", "u64"),
+        f("committed_authority_state_generation", "u64"),
+        f("committed_layout_generation", "u64"),
         f("scene_generation", "u64"),
         f("confirmation_level", "label"),
         f("scanout_kernel_confirmed", "bool"),
@@ -1213,10 +1273,13 @@ pub const ROLLBACK_SCHEMA: SchemaDef = SchemaDef {
         f("op", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
         f("txn", "u64"),
         f("rolled_back_txn", "u64"),
         f("status", "label"),
-        f("committed_generation", "u64"),
+        f("committed_authority_state_generation", "u64"),
+        f("committed_layout_generation", "u64"),
         f("scene_generation", "u64"),
         f("confirmation_level", "label"),
         f("scanout_kernel_confirmed", "bool"),
@@ -1238,8 +1301,10 @@ pub const ERROR_SCHEMA: SchemaDef = SchemaDef {
         f("error", "label"),
         f("authority_session_id", "label"),
         f("authority_state_generation", "u64"),
-        fo("expected_generation", "u64"),
-        fo("current_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
+        fo("expected_layout_generation", "u64"),
+        fo("current_layout_generation", "u64"),
         fo("supported_actions", "array"),
     ],
 };
@@ -1498,9 +1563,9 @@ pub fn render_error_json(
     code: ControlErrorCode,
     session_id: &str,
     generation: u64,
-    expected_generation: Option<u64>,
-    current_generation: Option<u64>,
-    include_supported_actions: bool,
+    layout_generation: u64,
+    presentation_seq: u64,
+    expected_layout_generation: Option<u64>,
 ) -> String {
     let mut b = SchemaBuilder::new(&ERROR_SCHEMA);
     b.bool("ok", false);
@@ -1511,19 +1576,19 @@ pub fn render_error_json(
     b.label("error", code.code());
     b.label("authority_session_id", session_id);
     b.u64("authority_state_generation", generation);
-    if let Some(expected) = expected_generation {
-        b.u64("expected_generation", expected);
+    b.u64("layout_generation", layout_generation);
+    b.u64("presentation_seq", presentation_seq);
+    if let Some(expected) = expected_layout_generation {
+        b.u64("expected_layout_generation", expected);
     }
-    if let Some(current) = current_generation {
-        b.u64("current_generation", current);
-    }
-    if include_supported_actions {
+    b.u64("current_layout_generation", layout_generation);
+    if code == ControlErrorCode::UnsupportedAction {
         let supported: Vec<&str> = ACTIONS.iter().map(|action| action.name).collect();
         b.array_labels("supported_actions", &supported);
     }
     b.finish().unwrap_or_else(|_| {
         format!(
-            "{{\"ok\":false,\"protocol\":\"{CONTROL_PROTOCOL}\",\"protocol_version\":{CONTROL_PROTOCOL_VERSION},\"op\":\"unknown\",\"error\":\"internal_error\",\"authority_session_id\":\"{session_id}\",\"authority_state_generation\":{generation}}}"
+            "{{\"ok\":false,\"protocol\":\"{CONTROL_PROTOCOL}\",\"protocol_version\":{CONTROL_PROTOCOL_VERSION},\"op\":\"unknown\",\"error\":\"internal_error\",\"authority_session_id\":\"{session_id}\",\"authority_state_generation\":{generation},\"layout_generation\":{layout_generation},\"presentation_seq\":{presentation_seq}}}"
         )
     })
 }
@@ -1914,11 +1979,15 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
         return Err(ControlErrorCode::InvalidAction);
     };
     let mut action_name: Option<&str> = None;
+    let mut window_id: Option<u64> = None;
     let mut target: Option<u64> = None;
     for (key, val) in entries {
         match key.as_str() {
             "action" => {
                 action_name = Some(val.as_str().ok_or(ControlErrorCode::InvalidAction)?);
+            }
+            "window_id" => {
+                window_id = Some(val.as_u64().ok_or(ControlErrorCode::InvalidTarget)?);
             }
             "target_workspace" => {
                 target = Some(val.as_u64().ok_or(ControlErrorCode::InvalidTarget)?);
@@ -1933,12 +2002,14 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
         return Err(ControlErrorCode::UnsupportedAction);
     }
     match action_name {
-        "layout.move_focused_window" => {
+        "layout.move_window" => {
+            let window_id = window_id.ok_or(ControlErrorCode::InvalidAction)?;
             let target = target.ok_or(ControlErrorCode::InvalidAction)?;
-            if !(1..=3).contains(&target) {
+            if window_id == 0 || !(1..=3).contains(&target) {
                 return Err(ControlErrorCode::InvalidTarget);
             }
-            Ok(ControlAction::MoveFocusedWindow {
+            Ok(ControlAction::MoveWindow {
+                window_id,
                 target_workspace: target,
             })
         }
@@ -2100,7 +2171,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                     "protocol_version",
                     "op",
                     "action",
-                    "expected_generation",
+                    "expected_layout_generation",
                     "expected_session_id",
                 ],
             )
@@ -2112,7 +2183,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("action")
                 .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
             let action = parse_action_value(action).map_err(&err)?;
-            let expected_generation = match value.field("expected_generation") {
+            let expected_layout_generation = match value.field("expected_layout_generation") {
                 Some(v) => Some(
                     v.as_u64()
                         .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
@@ -2125,7 +2196,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             };
             Ok(ControlCommand::Validate {
                 action,
-                expected_generation,
+                expected_layout_generation,
                 expected_session_id,
             })
         }
@@ -2136,7 +2207,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                     "protocol_version",
                     "op",
                     "action",
-                    "expected_generation",
+                    "expected_layout_generation",
                     "expected_session_id",
                 ],
             )
@@ -2148,8 +2219,8 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("action")
                 .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
             let action = parse_action_value(action).map_err(&err)?;
-            let expected_generation = value
-                .field("expected_generation")
+            let expected_layout_generation = value
+                .field("expected_layout_generation")
                 .and_then(JsonValue::as_u64)
                 .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
             let expected_session_id = value
@@ -2160,7 +2231,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
             Ok(ControlCommand::Apply {
                 action,
-                expected_generation,
+                expected_layout_generation,
                 expected_session_id,
             })
         }
@@ -2171,7 +2242,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                     "protocol_version",
                     "op",
                     "txn",
-                    "expected_generation",
+                    "expected_layout_generation",
                     "expected_session_id",
                 ],
             )
@@ -2183,8 +2254,8 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("txn")
                 .and_then(JsonValue::as_u64)
                 .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
-            let expected_generation = value
-                .field("expected_generation")
+            let expected_layout_generation = value
+                .field("expected_layout_generation")
                 .and_then(JsonValue::as_u64)
                 .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
             let expected_session_id = value
@@ -2195,7 +2266,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
             Ok(ControlCommand::Rollback {
                 txn,
-                expected_generation,
+                expected_layout_generation,
                 expected_session_id,
             })
         }
@@ -2248,6 +2319,7 @@ pub fn validate_response_envelope(response: &str) -> Result<JsonValue, String> {
 pub struct ActionSimulation {
     pub before: Wm,
     pub after: Wm,
+    pub window_id: u64,
     pub moved_window: SurfaceKey,
     pub from_workspace: usize,
     pub to_workspace: usize,
@@ -2256,38 +2328,47 @@ pub struct ActionSimulation {
 }
 
 /// Apply a closed action to a cloned WM state without touching authority state.
+/// `resolve_window` maps an authority-assigned stable window id to its live
+/// protocol surface key; unknown/retired ids fail `unknown_window`.
 pub fn simulate_action(
     action: ControlAction,
     wm: &Wm,
+    resolve_window: &dyn Fn(u64) -> Option<SurfaceKey>,
 ) -> Result<ActionSimulation, ControlErrorCode> {
     match action {
-        ControlAction::MoveFocusedWindow { target_workspace } => {
+        ControlAction::MoveWindow {
+            window_id,
+            target_workspace,
+        } => {
             if !(1..=3).contains(&target_workspace) {
                 return Err(ControlErrorCode::InvalidTarget);
             }
             let target = (target_workspace - 1) as usize;
-            let from_workspace = wm.current_workspace();
+            let moved = resolve_window(window_id).ok_or(ControlErrorCode::UnknownWindow)?;
+            let from_workspace = wm
+                .workspace_of(moved)
+                .ok_or(ControlErrorCode::UnknownWindow)?;
             if target == from_workspace {
                 return Err(ControlErrorCode::SameWorkspace);
             }
-            let moved = wm.focused().ok_or(ControlErrorCode::NoFocusedWindow)?;
             let from_index = wm
                 .workspace_windows(from_workspace)
                 .iter()
                 .position(|key| *key == moved)
-                .ok_or(ControlErrorCode::NoFocusedWindow)?;
+                .ok_or(ControlErrorCode::UnknownWindow)?;
             let to_index = wm.workspace_windows(target).len();
             let before = wm.clone();
             let mut after = wm.clone();
-            if !after.move_focused_to_workspace(target) {
-                return Err(ControlErrorCode::NoFocusedWindow);
+            if !after.move_window_to_workspace(moved, target) {
+                return Err(ControlErrorCode::UnknownWindow);
             }
             if after.workspace_of(moved) != Some(target) {
-                return Err(ControlErrorCode::NoFocusedWindow);
+                return Err(ControlErrorCode::UnknownWindow);
             }
             Ok(ActionSimulation {
                 before,
                 after,
+                window_id,
                 moved_window: moved,
                 from_workspace,
                 to_workspace: target,
@@ -2355,7 +2436,7 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert_eq!(
             actions[0].field("name").and_then(JsonValue::as_str),
-            Some("layout.move_focused_window")
+            Some("layout.move_window")
         );
         assert_eq!(
             actions[0].field("reversible").and_then(JsonValue::as_bool),
@@ -2428,10 +2509,11 @@ mod tests {
         let session = "0123456789abcdef".to_string();
         let cmd = parse_request_json(
             &ControlCommand::Apply {
-                action: ControlAction::MoveFocusedWindow {
+                action: ControlAction::MoveWindow {
+                    window_id: 9,
                     target_workspace: 2,
                 },
-                expected_generation: 7,
+                expected_layout_generation: 7,
                 expected_session_id: session.clone(),
             }
             .render_request_json(),
@@ -2440,10 +2522,11 @@ mod tests {
         assert_eq!(
             cmd,
             ControlCommand::Apply {
-                action: ControlAction::MoveFocusedWindow {
+                action: ControlAction::MoveWindow {
+                    window_id: 9,
                     target_workspace: 2
                 },
-                expected_generation: 7,
+                expected_layout_generation: 7,
                 expected_session_id: session,
             }
         );
@@ -2484,18 +2567,18 @@ mod tests {
             parse_request_json(duplicate).unwrap_err().code,
             ControlErrorCode::InvalidRequest
         );
-        let version = r#"{"protocol_version":2,"op":"events","since":1}"#;
+        let version = r#"{"protocol_version":1,"op":"events","since":1}"#;
         assert_eq!(
             parse_request_json(version).unwrap_err().code,
             ControlErrorCode::UnsupportedVersion
         );
         let unsupported =
-            r#"{"op":"apply","action":{"action":"config.set"},"expected_generation":1}"#;
+            r#"{"op":"apply","action":{"action":"config.set"},"expected_layout_generation":1}"#;
         assert_eq!(
             parse_request_json(unsupported).unwrap_err().code,
             ControlErrorCode::UnsupportedAction
         );
-        let bad_target = r#"{"op":"validate","action":{"action":"layout.move_focused_window","target_workspace":4}}"#;
+        let bad_target = r#"{"op":"validate","action":{"action":"layout.move_window","window_id":9,"target_workspace":4}}"#;
         assert_eq!(
             parse_request_json(bad_target).unwrap_err().code,
             ControlErrorCode::InvalidTarget
@@ -2507,22 +2590,35 @@ mod tests {
         );
         assert_eq!(
             parse_action_json(
-                r#"{"action":"layout.move_focused_window","target_workspace":1,"extra":1}"#
+                r#"{"action":"layout.move_window","window_id":9,"target_workspace":1,"extra":1}"#
             ),
             Err(ControlErrorCode::InvalidAction)
         );
         assert_eq!(
-            parse_action_json(r#"{"action":"layout.move_focused_window","target_workspace":2}"#),
-            Ok(ControlAction::MoveFocusedWindow {
+            parse_action_json(
+                r#"{"action":"layout.move_window","window_id":9,"target_workspace":2}"#
+            ),
+            Ok(ControlAction::MoveWindow {
+                window_id: 9,
                 target_workspace: 2
             })
         );
-        let missing_session = r#"{"op":"apply","action":{"action":"layout.move_focused_window","target_workspace":2},"expected_generation":1}"#;
+        assert_eq!(
+            parse_action_json(r#"{"action":"layout.move_window","target_workspace":2}"#),
+            Err(ControlErrorCode::InvalidAction)
+        );
+        assert_eq!(
+            parse_action_json(
+                r#"{"action":"layout.move_window","window_id":0,"target_workspace":2}"#
+            ),
+            Err(ControlErrorCode::InvalidTarget)
+        );
+        let missing_session = r#"{"op":"apply","action":{"action":"layout.move_window","window_id":9,"target_workspace":2},"expected_layout_generation":1}"#;
         assert_eq!(
             parse_request_json(missing_session).unwrap_err().code,
             ControlErrorCode::InvalidRequest
         );
-        let bad_session = r#"{"op":"apply","action":{"action":"layout.move_focused_window","target_workspace":2},"expected_generation":1,"expected_session_id":"bad session"}"#;
+        let bad_session = r#"{"op":"apply","action":{"action":"layout.move_window","window_id":9,"target_workspace":2},"expected_layout_generation":1,"expected_session_id":"bad session"}"#;
         assert_eq!(
             parse_request_json(bad_session).unwrap_err().code,
             ControlErrorCode::InvalidRequest
@@ -2543,14 +2639,22 @@ mod tests {
         wm.map_window(a, 320, 240);
         wm.map_window(b, 320, 240);
         let original = wm.clone();
+        let ids = |id: u64| match id {
+            1 => Some(a),
+            2 => Some(b),
+            _ => None,
+        };
         let sim = simulate_action(
-            ControlAction::MoveFocusedWindow {
+            ControlAction::MoveWindow {
+                window_id: 2,
                 target_workspace: 2,
             },
             &wm,
+            &ids,
         )
         .expect("valid move");
         assert!(wm_layout_equal(&wm, &original));
+        assert_eq!(sim.window_id, 2);
         assert_eq!(sim.moved_window, b);
         assert_eq!(sim.from_workspace, 0);
         assert_eq!(sim.to_workspace, 1);
@@ -2558,12 +2662,26 @@ mod tests {
         assert_eq!(sim.to_index, 0);
         assert_eq!(sim.after.workspace_of(b), Some(1));
         assert_eq!(sim.before.workspace_of(b), Some(0));
+        // Moving an explicit non-focused window preserves current focus.
+        let sim_a = simulate_action(
+            ControlAction::MoveWindow {
+                window_id: 1,
+                target_workspace: 2,
+            },
+            &wm,
+            &ids,
+        )
+        .expect("valid non-focused move");
+        assert_eq!(sim_a.moved_window, a);
+        assert_eq!(sim_a.after.focused(), Some(b));
         assert_eq!(
             simulate_action(
-                ControlAction::MoveFocusedWindow {
+                ControlAction::MoveWindow {
+                    window_id: 2,
                     target_workspace: 1
                 },
-                &wm
+                &wm,
+                &ids
             )
             .unwrap_err(),
             ControlErrorCode::SameWorkspace
@@ -2571,13 +2689,15 @@ mod tests {
         let empty = Wm::new();
         assert_eq!(
             simulate_action(
-                ControlAction::MoveFocusedWindow {
+                ControlAction::MoveWindow {
+                    window_id: 2,
                     target_workspace: 2
                 },
-                &empty
+                &empty,
+                &ids
             )
             .unwrap_err(),
-            ControlErrorCode::NoFocusedWindow
+            ControlErrorCode::UnknownWindow
         );
     }
 
@@ -2590,17 +2710,17 @@ mod tests {
         )
         .is_err());
         assert!(validate_response_envelope(
-            r#"{"ok":true,"protocol":"pikes-control","protocol_version":2}"#
+            r#"{"ok":true,"protocol":"pikes-control","protocol_version":1}"#
         )
         .is_err());
         assert!(validate_response_envelope(r#"{"ok":true,"protocol":"pikes-control"}"#).is_err());
         let huge = format!(
-            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":1,\"x\":\"{}\"}}",
+            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":2,\"x\":\"{}\"}}",
             "a".repeat(MAX_CONTROL_RESPONSE_BYTES)
         );
         assert!(validate_response_envelope(&huge).is_err());
         assert!(validate_response_envelope(
-            r#"{"ok":true,"protocol":"pikes-control","protocol_version":1,"extra":[1,2,3]}"#
+            r#"{"ok":true,"protocol":"pikes-control","protocol_version":2,"extra":[1,2,3]}"#
         )
         .is_ok());
     }
@@ -2608,19 +2728,25 @@ mod tests {
     #[test]
     fn schema_builder_fails_closed_on_mismatch() {
         let mut b = SchemaBuilder::new(&ACTION_SCHEMA);
-        b.label("action", "layout.move_focused_window");
+        b.label("action", "layout.move_window");
+        b.u64("window_id", 9);
         b.u64("target_workspace", 2);
         let ok = b.finish().expect("canonical action");
         assert!(ok.starts_with('{') && ok.ends_with('}'));
         let mut bad = SchemaBuilder::new(&ACTION_SCHEMA);
+        bad.label("action", "layout.move_window");
+        bad.u64("window_id", 9);
         bad.label("target_workspace", "2");
         assert!(bad.finish().is_err());
         let mut incomplete = SchemaBuilder::new(&ACTION_SCHEMA);
-        incomplete.label("action", "layout.move_focused_window");
-        assert!(incomplete.finish().is_ok(), "optional target workspace");
+        incomplete.label("action", "layout.move_window");
+        assert!(
+            incomplete.finish().is_err(),
+            "window id and target required"
+        );
         let mut order = SchemaBuilder::new(&ACTION_SCHEMA);
         order.u64("target_workspace", 2);
-        order.label("action", "layout.move_focused_window");
+        order.label("action", "layout.move_window");
         assert!(order.finish().is_err());
     }
 }

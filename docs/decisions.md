@@ -5218,3 +5218,149 @@ integration or model is implemented.
   architectural differences; guest hashes are not verified before boot; or
   the reference is embedded into Pikes core/authority or used to bypass the
   external adapter boundary.
+
+## D69 — Three generation concepts, explicit stable window targets and worker-ack presentation evidence
+
+- **Context:** the reviewer found that a single authority state generation
+  conflated layout intent with content/presentation/worker recovery, so a
+  conditional layout mutation was invalidated by unrelated frame commits or
+  renderer restarts, and that the implicit focused-window action made the
+  closed action focus-dependent and non-deterministic for explicit callers.
+- **Decision:** (1) keep `authority_state_generation` for observable
+  authoritative state, add `layout_generation` that advances ONLY on
+  layout-intent transitions (window identity map/unmap/destroy/remap, WM
+  tiling/workspace membership/order/active/focus/window set, output geometry,
+  layer-shell stack/layer/geometry/exclusive-zone/margin maps, lock/security
+  transitions), centralized in `SessionState::bump_layout_generation`
+  (`src/session/window_identity.rs`) plus structural WM/layer comparison in
+  `apply_scene_target` and explicit lock/security bumps; it MUST NOT advance on
+  content snapshots/commits, presentation sequence, worker/presenter restart/
+  recovery/epoch/fallback, pointer motion, modifier/key state, journal writes
+  or control reads. (2) expose `presentation_seq` separately as worker
+  presented-frame evidence. (3) assign each regular xdg_toplevel an opaque
+  monotonic u64 `window_id` at first map, stable across unmap/remap while the
+  object lives, retired on destroy/disconnect, NEVER reused in an authority
+  session; the closed action is `layout.move_window` with explicit required
+  `window_id` + `target_workspace` (1..=3), replacing `layout.move_focused_window`;
+  deterministic order/focus rules preserve focus for non-focused targets and
+  fall back deterministically when the focused window is moved. (4) mutations
+  precondition on `expected_session_id` + `expected_layout_generation`
+  (`stale_session`/`stale_layout_generation`/`unknown_window`/`window_gone`);
+  protocol version bumps to `pikes-control` v2; CLI uses `move WINDOW_ID
+  --workspace N --if-layout-gen G --session ID` (aliases retained); rollback
+  supersession and `window_gone` compare layout intent + explicit live
+  non-reused window identity, never content/presentation, and lock/unlock
+  advances layout generation so pre-lock transactions are rejected. (5)
+  `control_transaction_presented` promotion accepts worker ack watermark
+  `acked_scene_generation >= transaction scene_generation` while layout intent
+  still equals the transaction after-state, carrying the actual ack watermark;
+  hidden-only/no-scene-change transactions are accepted without a presented
+  milestone. This fixes the presentation race (the old exact-equality check
+  marked content-interleaved/advanced acks as skipped and dropped the
+  presented event); `tests/control_plane_court.rs::read_presented_output` now
+  waits on explicit evidence (`scene_acked_generation >= scene_generation`,
+  `presentation_seq > 0`, `confirmation_level=presented_worker_confirmed`)
+  instead of timing sleeps. Coarse layout semantics are documented: no
+  dependency tracking, any layout-intent change invalidates a conditional
+  transaction.
+- **Alternatives rejected:** per-window dependency tracking (premature
+  framework, not needed for one action); deriving target identity from focus
+  (non-deterministic, caller cannot name the target); reusing Wayland
+  connection:surface keys or object ids as durable identity (object-id reuse
+  breaks rollback safety); keeping exact scene-generation equality for
+  presented evidence (flaky under concurrent visible content, conflates
+  presentation with layout); bumping layout generation on every scene/content
+  commit (defeats the reviewer's busy-desktop requirement).
+- **Validation:** `./lab/run fmt`, `clippy` (+ feature clippy
+  `lock-fixture,lab-hooks,accelerated-gl`), `test` 270 passed/24 ignored,
+  `faults` 101/101 copy+arena, `control-plane-court` 3/3 including busy-desktop
+  matrix + explicit presentation evidence, `session-supervisor` 10 default
+  tests, `session-fallback-court` 9/9, budget/footprint/bench PASS,
+  bounded integrated smoke 1000/1000 and synthetic guest `drm-session-court
+  --count 2` PASS on the shared authority tree (see D70/evidence record).
+- **Honest non-claims / reverse if:** only one reversible layout action
+  (`layout.move_window`); same-UID CLI trust only, no delegated permissions;
+  no dependency tracking; `scanout_kernel_confirmed` unavailable on software
+  headless. Reverse if layout generation advances on content/presentation/
+  recovery/input-held state or stops advancing on layout/lock transitions,
+  window ids are reused, presented evidence is claimed without worker ack, or
+  rollback supersession compares content instead of layout intent.
+
+## D70 — Production session environment preservation, generation-specific runtime subdirs and explicit test-fixture env
+
+- **Context:** the managed authority was launched with `env_clear()` and an
+  isolated home while only the production fallback preserved the user desktop
+  environment. On a real Omarchy session this would strip HOME/XDG config-data-
+  cache-state, D-Bus, PipeWire, locale and themes from the compositor and its
+  clients, and conflated production policy with lab isolation.
+- **Decision:** default production policy preserves the real desktop session
+  environment for BOTH managed authority and fallback: `HOME`,
+  `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME`,
+  `DBUS_SESSION_BUS_ADDRESS`, PipeWire user variables, locale and other user
+  variables; the supervisor requires an existing absolute `XDG_RUNTIME_DIR` and
+  `HOME`, creates private 0700 `$XDG_RUNTIME_DIR/pikes` and a generation-specific
+  0700 runtime **subdirectory** `$XDG_RUNTIME_DIR/pikes/<authority-1|fallback-1>`
+  exported as child `XDG_RUNTIME_DIR`, and leaves the user runtime dir/home
+  otherwise intact. Stale compositor/session variables are stripped for both:
+  `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `WAYLAND_*`, `HYPRLAND_*`, `PIKES_*`,
+  `DISPLAY`, `XAUTHORITY`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`,
+  `SWAYSOCK`, `I3SOCK`, `DESKTOP_STARTUP_ID`, `XDG_ACTIVATION_TOKEN`; the
+  authority receives `WAYLAND_DISPLAY=wayland-0`, the fallback inherits none.
+  The admission gate remains `<runtime-dir>/gate` inside the private subdir;
+  receipt records `env_policy=production|isolated_test_fixture`. Explicit
+  `--isolated-test-env` keeps the cleared-env private fixture environment under
+  `--runtime-root` for Docker tests/courts. Automatic-login caveats,
+  reauthentication latch, admission gate and retirement rules are unchanged.
+- **Alternatives rejected:** replacing the entire user `XDG_RUNTIME_DIR` or
+  `HOME` (breaks real desktop services/themes and can hide user sockets);
+  inheriting stale compositor/session variables (misdirects clients to the old
+  compositor); keeping cleared env as default (production regression);
+  removing lab isolation (tests would depend on host session); adding a
+  general environment configuration framework (closed preserved/stripped
+  policy is sufficient).
+- **Validation:** `tests/session_supervisor.rs` 10 default tests (production
+  env preservation/stripping + generation subdir 0700 isolation, isolated
+  fixture mode, admission/pre-admission refusal), `session-fallback-court`
+  9/9 (production fallback scenario with `env_policy=production`), budget/
+  footprint PASS (see D71/evidence record).
+- **Honest non-claims / reverse if:** no real login/PAM/Omarchy session
+  integration executed; supervisor/court remains contract-only for Hyprland.
+  Reverse if the managed authority/fallback replaces the user runtime dir or
+  home, inherits stale compositor/session variables, loses D-Bus/PipeWire/
+  config preservation, or lab tests depend on the host environment.
+
+## D71 — Trusted authority footprint vs complete deployment footprint
+
+- **Context:** the budget report measured the default no-feature release
+  `pikes` binary and authority-only RSS, but the reviewer asked for the
+  complete deployment footprint (authority, workers, adapter) to be recorded
+  honestly rather than conflated with the authority artifact.
+- **Decision:** keep the permanent regression gates on the trusted authority
+  artifact (`lab/budgets.env`: production SLOC ≤ 26,500 across 34 files now
+  25,305, authority ready RSS ≤ 6,144 KiB now 4,516 KiB, stripped binary ≤
+  3,145,728 B now 2,835,952 B, idle CPU/context switches 0/0, steady-state
+  arena minflt 0 and exact snapshot volume, 64 normal/70 all/125 lock packages,
+  control-plane interference bounds), and document a separate complete
+  deployment footprint in `docs/architecture-budget.md`: the single stripped
+  `pikes` binary contains all production modes (authority, CLI, adapter,
+  supervisor, software worker); live split-path process RSS is authority +
+  worker (~4,420 + ~3,768 KiB ≈ 8,188 KiB idle, `bench-1798316522`), plus any
+  separately launched adapter/supervisor process; non-default feature artifacts
+  (`accelerated-gl`, `lock-fixture`) and synthetic guest/compat images are
+  deployment/lab extras outside the trusted binary budget. Budgets themselves
+  are unchanged (no silent adjustment); only measured numbers and the
+  distinction are recorded.
+- **Alternatives rejected:** inflating the authority RSS budget to cover the
+  worker (hides authority regressions); excluding worker/adapter from any
+  reported number (understates deployment); adding a separate deployment gate
+  binary/suite (no current need for the single-artifact design).
+- **Validation:** `./lab/run budget` PASS (`budget-1798316487`; 34 files,
+  25,305 SLOC, ready RSS 4,516 KiB, 0 ns/0 switches, minflt 0, 592 ok/0 err
+  interference), `./lab/run footprint` PASS (`footprint-1798316519`;
+  28,004,520 B unstripped / 2,835,952 B stripped, baseline RSS 4,400 KiB),
+  `./lab/run bench` 15/15 (`bench-1798316522`).
+- **Honest non-claims / reverse if:** lab regression bounds are not hardware/
+  real-time guarantees; no physical GPU/DRM/seat. Reverse if authority vs
+  deployment numbers are presented as one conflated figure, a budget is raised
+  without documented rationale, or a non-default feature/guest artifact is
+  counted as the trusted authority binary.

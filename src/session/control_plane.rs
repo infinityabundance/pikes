@@ -117,18 +117,24 @@ impl SessionState {
         builder.label("op", op);
         builder.label("authority_session_id", &self.authority_session_id);
         builder.u64("authority_state_generation", self.state_generation);
+        builder.u64("layout_generation", self.layout_generation);
+        builder.u64("presentation_seq", self.core.presented_seq);
     }
 
-    fn control_error(&self, op: &str, code: ControlErrorCode, expected: Option<u64>) -> String {
-        let supported = code == ControlErrorCode::UnsupportedAction;
+    fn control_error(
+        &self,
+        op: &str,
+        code: ControlErrorCode,
+        expected_layout_generation: Option<u64>,
+    ) -> String {
         render_error_json(
             op,
             code,
             &self.authority_session_id,
             self.state_generation,
-            expected,
-            Some(self.state_generation),
-            supported,
+            self.layout_generation,
+            self.core.presented_seq,
+            expected_layout_generation,
         )
     }
 
@@ -150,16 +156,14 @@ impl SessionState {
         let command = match parse_request_json(request_json) {
             Ok(command) => command,
             Err(error) => {
-                let expected = None;
-                let supported = error.code == ControlErrorCode::UnsupportedAction;
                 let err = render_error_json(
                     error.op,
                     error.code,
                     &self.authority_session_id,
                     self.state_generation,
-                    expected,
-                    Some(self.state_generation),
-                    supported,
+                    self.layout_generation,
+                    self.core.presented_seq,
+                    None,
                 );
                 return format!("{err}\n");
             }
@@ -183,30 +187,30 @@ impl SessionState {
             }
             crate::core::control::ControlCommand::Validate {
                 action,
-                expected_generation,
+                expected_layout_generation,
                 expected_session_id,
             } => (
                 self.control_render_validate(
                     action,
-                    expected_generation,
+                    expected_layout_generation,
                     expected_session_id.as_deref(),
                 ),
                 MAX_MUTATION_RESPONSE_BYTES,
             ),
             crate::core::control::ControlCommand::Apply {
                 action,
-                expected_generation,
+                expected_layout_generation,
                 expected_session_id,
             } => (
-                self.control_render_apply(action, expected_generation, &expected_session_id),
+                self.control_render_apply(action, expected_layout_generation, &expected_session_id),
                 MAX_MUTATION_RESPONSE_BYTES,
             ),
             crate::core::control::ControlCommand::Rollback {
                 txn,
-                expected_generation,
+                expected_layout_generation,
                 expected_session_id,
             } => (
-                self.control_render_rollback(txn, expected_generation, &expected_session_id),
+                self.control_render_rollback(txn, expected_layout_generation, &expected_session_id),
                 MAX_MUTATION_RESPONSE_BYTES,
             ),
         };
@@ -297,6 +301,7 @@ impl SessionState {
                 let visible = workspace == current && !tile.is_empty();
                 let mut w = SchemaBuilder::new(&WINDOW_ENTRY_SCHEMA);
                 w.label("key", &surface_key_label(*key));
+                w.u64("window_id", self.window_id_for(*key).unwrap_or(0));
                 w.u64("workspace", workspace as u64 + 1);
                 w.u64("index", index as u64);
                 w.i64("x", i64::from(tile.x));
@@ -365,6 +370,9 @@ impl SessionState {
             let mut b = SchemaBuilder::new(&SCENE_LAYER_SCHEMA);
             b.u64("stack_index", index as u64);
             b.label("surface", &surface_key_label(layer.surface));
+            if let Some(window_id) = self.window_id_for(layer.surface) {
+                b.u64("window_id", window_id);
+            }
             b.label("kind", kind);
             b.i64("x", i64::from(layer.x));
             b.i64("y", i64::from(layer.y));
@@ -397,7 +405,6 @@ impl SessionState {
             "kernel_scanout_confirmed",
             KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
         );
-        b.u64("presented_seq", self.core.presented_seq);
         b.bool("locked", self.control_locked());
         b.u64("visible_count", layers.len() as u64);
         b.u64("retained_count", retained_count as u64);
@@ -706,6 +713,9 @@ impl SessionState {
         self.control_common(&mut b, "inspect");
         b.label("target", "surface");
         b.label("surface", &surface_key_label(key));
+        if let Some(window_id) = self.window_id_for(key) {
+            b.u64("window_id", window_id);
+        }
         b.bool("tracked", tracked);
         b.bool("wm_enabled", self.config.wm_enabled);
         b.bool("locked", self.control_locked());
@@ -914,6 +924,8 @@ impl SessionState {
         b.u64("seq", record.seq);
         b.u64("epoch", record.epoch);
         b.u64("generation", record.state_generation);
+        b.u64("layout_generation", record.layout_generation);
+        b.u64("presentation_seq", record.presentation_seq);
         b.label("session_id", &self.authority_session_id);
         b.label("kind", record.kind.label());
         b.u64("a", record.a);
@@ -954,6 +966,9 @@ impl SessionState {
                 b.label("action", action);
                 b.u64("txn", record.a);
                 b.u64("scene_generation", record.b);
+                if record.d > 0 {
+                    b.u64("acked_scene_generation", record.d);
+                }
                 confirmation = Some(ConfirmationLevel::PresentedWorkerConfirmed.label());
             }
             JournalKind::SessionLock => {
@@ -1079,6 +1094,7 @@ impl SessionState {
                 };
                 let mut w = SchemaBuilder::new(&DELTA_WINDOW_SCHEMA);
                 w.label("key", &surface_key_label(*key));
+                w.u64("window_id", self.window_id_for(*key).unwrap_or(0));
                 w.u64("index", index as u64);
                 w.i64("x", i64::from(tile.x));
                 w.i64("y", i64::from(tile.y));
@@ -1127,6 +1143,7 @@ impl SessionState {
         b.null_label("focus_before", before_focus.as_deref());
         b.null_label("focus_after", after_focus.as_deref());
         b.label("moved_window", &surface_key_label(simulation.moved_window));
+        b.u64("moved_window_id", simulation.window_id);
         b.u64("from_workspace", simulation.from_workspace as u64 + 1);
         b.u64("to_workspace", simulation.to_workspace as u64 + 1);
         b.u64("from_index", simulation.from_index as u64);
@@ -1139,7 +1156,7 @@ impl SessionState {
     fn control_render_validate(
         &self,
         action: ControlAction,
-        expected_generation: Option<u64>,
+        expected_layout_generation: Option<u64>,
         expected_session_id: Option<&str>,
     ) -> String {
         let mut errors: Vec<&'static str> = Vec::new();
@@ -1157,12 +1174,12 @@ impl SessionState {
                 errors.push(ControlErrorCode::StaleSession.code());
             }
         }
-        if let Some(expected) = expected_generation {
-            if expected != self.state_generation {
-                errors.push(ControlErrorCode::StaleGeneration.code());
+        if let Some(expected) = expected_layout_generation {
+            if expected != self.layout_generation {
+                errors.push(ControlErrorCode::StaleLayoutGeneration.code());
             }
         }
-        let simulation = simulate_action(action, &self.wm);
+        let simulation = simulate_action(action, &self.wm, &|id| self.resolve_window_id(id));
         if let Err(code) = &simulation {
             errors.push(code.code());
         }
@@ -1205,6 +1222,7 @@ impl SessionState {
                 .saturating_add(1)
                 .saturating_add(input_bump)
         });
+        let predicted_layout_generation = valid.then(|| self.layout_generation.saturating_add(1));
         let predicted_scene_generation = valid.then(|| {
             self.core
                 .scene_generation
@@ -1222,15 +1240,19 @@ impl SessionState {
         self.control_common(&mut b, "validate");
         b.bool("valid", valid);
         b.bool("would_apply", valid);
-        b.u64("current_generation", self.state_generation);
-        if let Some(expected) = expected_generation {
-            b.u64("expected_generation", expected);
+        b.bool("presentation_independent", true);
+        b.u64("current_layout_generation", self.layout_generation);
+        if let Some(expected) = expected_layout_generation {
+            b.u64("expected_layout_generation", expected);
         }
         if let Some(expected) = expected_session_id {
             b.label("expected_session_id", expected);
         }
+        if let Some(predicted) = predicted_layout_generation {
+            b.u64("predicted_layout_generation", predicted);
+        }
         if let Some(predicted) = predicted_generation {
-            b.u64("predicted_generation", predicted);
+            b.u64("predicted_authority_state_generation", predicted);
         }
         if let Some(predicted) = predicted_scene_generation {
             b.u64("predicted_scene_generation", predicted);
@@ -1245,7 +1267,7 @@ impl SessionState {
             Err(_) => self.control_error(
                 "validate",
                 ControlErrorCode::InternalError,
-                expected_generation,
+                expected_layout_generation,
             ),
         }
     }
@@ -1277,9 +1299,12 @@ impl SessionState {
         txn: u64,
         action: ControlActionCode,
         scene_generation: u64,
+        scene_changed: bool,
     ) -> bool {
-        if scene_generation > 0
-            && self.core.phase == WorkerPhase::Running
+        if !scene_changed || scene_generation == 0 {
+            return false;
+        }
+        if self.core.phase == WorkerPhase::Running
             && self.core.scene_acked_generation >= scene_generation
         {
             if let Some(record) = self
@@ -1290,21 +1315,21 @@ impl SessionState {
                 record.presented_verified = true;
             }
             self.control_presented = self.control_presented.saturating_add(1);
+            let acked_scene_generation = self.core.scene_acked_generation;
             self.record_journal(JournalEvent::ControlTransactionPresented {
                 txn,
                 scene_generation,
                 action,
+                acked_scene_generation,
             });
             true
         } else {
-            if scene_generation > 0 {
-                self.control_pending_present
-                    .push(PendingControlPresentation {
-                        txn,
-                        action,
-                        scene_generation,
-                    });
-            }
+            self.control_pending_present
+                .push(PendingControlPresentation {
+                    txn,
+                    action,
+                    scene_generation,
+                });
             false
         }
     }
@@ -1322,23 +1347,35 @@ impl SessionState {
         for item in pending {
             if item.scene_generation > new_acked {
                 keep.push(item);
-            } else if item.scene_generation == new_acked {
-                let updated = self
+                continue;
+            }
+            let committed_same_intent = self
+                .control_transactions
+                .iter()
+                .find(|record| record.id == item.txn)
+                .is_some_and(|record| {
+                    record.status == ControlTransactionStatus::Committed
+                        && wm_layout_equal(&self.wm, &record.after_wm)
+                        && !crate::core::layer::layout_intent_changed(
+                            &self.layer_stack,
+                            &record.after_layers,
+                        )
+                });
+            if committed_same_intent {
+                if let Some(record) = self
                     .control_transactions
                     .iter_mut()
                     .find(|record| record.id == item.txn)
-                    .map(|record| {
-                        record.presented_verified = true;
-                    })
-                    .is_some();
-                if updated {
-                    self.control_presented = self.control_presented.saturating_add(1);
-                    self.record_journal(JournalEvent::ControlTransactionPresented {
-                        txn: item.txn,
-                        scene_generation: item.scene_generation,
-                        action: item.action,
-                    });
+                {
+                    record.presented_verified = true;
                 }
+                self.control_presented = self.control_presented.saturating_add(1);
+                self.record_journal(JournalEvent::ControlTransactionPresented {
+                    txn: item.txn,
+                    scene_generation: item.scene_generation,
+                    action: item.action,
+                    acked_scene_generation: new_acked,
+                });
             } else if let Some(record) = self
                 .control_transactions
                 .iter_mut()
@@ -1354,7 +1391,7 @@ impl SessionState {
         &mut self,
         action: ControlAction,
         code: ControlErrorCode,
-        expected_generation: u64,
+        expected_layout_generation: u64,
     ) -> String {
         self.control_rejected = self.control_rejected.saturating_add(1);
         self.record_journal(JournalEvent::ControlTransaction {
@@ -1363,49 +1400,55 @@ impl SessionState {
             txn: 0,
             generation: self.state_generation,
         });
-        self.control_error("apply", code, Some(expected_generation))
+        self.control_error("apply", code, Some(expected_layout_generation))
     }
 
     fn control_render_apply(
         &mut self,
         action: ControlAction,
-        expected_generation: u64,
+        expected_layout_generation: u64,
         expected_session_id: &str,
     ) -> String {
         if !self.config.wm_enabled {
             return self.control_reject_apply(
                 action,
                 ControlErrorCode::WmDisabled,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         if self.control_locked() {
             return self.control_reject_apply(
                 action,
                 ControlErrorCode::Locked,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         if self.pending_target.is_some() {
-            return self.control_reject_apply(action, ControlErrorCode::Busy, expected_generation);
+            return self.control_reject_apply(
+                action,
+                ControlErrorCode::Busy,
+                expected_layout_generation,
+            );
         }
         if expected_session_id != self.authority_session_id {
             return self.control_reject_apply(
                 action,
                 ControlErrorCode::StaleSession,
-                expected_generation,
+                expected_layout_generation,
             );
         }
-        if expected_generation != self.state_generation {
+        if expected_layout_generation != self.layout_generation {
             return self.control_reject_apply(
                 action,
-                ControlErrorCode::StaleGeneration,
-                expected_generation,
+                ControlErrorCode::StaleLayoutGeneration,
+                expected_layout_generation,
             );
         }
-        let simulation = match simulate_action(action, &self.wm) {
+        let simulation = match simulate_action(action, &self.wm, &|id| self.resolve_window_id(id)) {
             Ok(simulation) => simulation,
-            Err(code) => return self.control_reject_apply(action, code, expected_generation),
+            Err(code) => {
+                return self.control_reject_apply(action, code, expected_layout_generation)
+            }
         };
         if self.control_scene_changed(&simulation.after)
             && self.core.phase == WorkerPhase::Running
@@ -1414,10 +1457,11 @@ impl SessionState {
             return self.control_reject_apply(
                 action,
                 ControlErrorCode::Deferred,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         let before_wm = simulation.before.clone();
+        let before_scene_generation = self.core.scene_generation;
         let mut candidate = simulation.after.clone();
         candidate.copy_consumed_from(&self.wm);
         let target = PendingTarget {
@@ -1435,7 +1479,7 @@ impl SessionState {
                 return self.control_reject_apply(
                     action,
                     ControlErrorCode::Deferred,
-                    expected_generation,
+                    expected_layout_generation,
                 );
             }
             Err(_) => {
@@ -1443,12 +1487,14 @@ impl SessionState {
                 return self.control_reject_apply(
                     action,
                     ControlErrorCode::StateRejected,
-                    expected_generation,
+                    expected_layout_generation,
                 );
             }
         }
         let committed_generation = self.state_generation;
+        let committed_layout_generation = self.layout_generation;
         let scene_generation = self.core.scene_generation;
+        let scene_changed = scene_generation != before_scene_generation;
         let txn = self.control_next_txn_id.max(1);
         self.control_next_txn_id = txn.saturating_add(1);
         let record = ControlTransactionRecord {
@@ -1458,6 +1504,8 @@ impl SessionState {
             reversible: true,
             before_wm,
             after_wm: self.wm.clone(),
+            after_layers: self.layer_stack.clone(),
+            window_id: simulation.window_id,
             moved_window: Some(simulation.moved_window),
             source_workspace: simulation.from_workspace,
             target_workspace: simulation.to_workspace,
@@ -1473,14 +1521,19 @@ impl SessionState {
             txn,
             generation: committed_generation,
         });
-        let presented_verified =
-            self.control_mark_or_queue_presentation(txn, action.code(), scene_generation);
+        let presented_verified = self.control_mark_or_queue_presentation(
+            txn,
+            action.code(),
+            scene_generation,
+            scene_changed,
+        );
         let mut b = SchemaBuilder::new(&APPLY_SCHEMA);
         self.control_common(&mut b, "apply");
         b.u64("txn", txn);
         b.label("status", "committed");
         b.raw("action", "object", &action.render_json());
-        b.u64("committed_generation", committed_generation);
+        b.u64("committed_authority_state_generation", committed_generation);
+        b.u64("committed_layout_generation", committed_layout_generation);
         b.u64("scene_generation", scene_generation);
         b.label(
             "confirmation_level",
@@ -1504,7 +1557,7 @@ impl SessionState {
             Err(_) => self.control_error(
                 "apply",
                 ControlErrorCode::InternalError,
-                Some(expected_generation),
+                Some(expected_layout_generation),
             ),
         }
     }
@@ -1513,7 +1566,7 @@ impl SessionState {
         &mut self,
         target_txn: u64,
         code: ControlErrorCode,
-        expected_generation: u64,
+        expected_layout_generation: u64,
     ) -> String {
         self.control_rollback_rejected = self.control_rollback_rejected.saturating_add(1);
         self.record_journal(JournalEvent::ControlRollback {
@@ -1522,48 +1575,48 @@ impl SessionState {
             new_txn: 0,
             generation: self.state_generation,
         });
-        self.control_error("rollback", code, Some(expected_generation))
+        self.control_error("rollback", code, Some(expected_layout_generation))
     }
 
     fn control_render_rollback(
         &mut self,
         target_txn: u64,
-        expected_generation: u64,
+        expected_layout_generation: u64,
         expected_session_id: &str,
     ) -> String {
         if !self.config.wm_enabled {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::WmDisabled,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         if self.control_locked() {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::Locked,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         if self.pending_target.is_some() {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::Busy,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         if expected_session_id != self.authority_session_id {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::StaleSession,
-                expected_generation,
+                expected_layout_generation,
             );
         }
-        if expected_generation != self.state_generation {
+        if expected_layout_generation != self.layout_generation {
             return self.control_reject_rollback(
                 target_txn,
-                ControlErrorCode::StaleGeneration,
-                expected_generation,
+                ControlErrorCode::StaleLayoutGeneration,
+                expected_layout_generation,
             );
         }
         let Some(record) = self
@@ -1575,7 +1628,7 @@ impl SessionState {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::TransactionNotFound,
-                expected_generation,
+                expected_layout_generation,
             );
         };
         if record.status == ControlTransactionStatus::RolledBack || record.rolled_back_by.is_some()
@@ -1583,35 +1636,40 @@ impl SessionState {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::AlreadyRolledBack,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         if !record.reversible || record.action == ControlActionCode::Rollback {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::IrreversibleTransaction,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         let Some(window) = record.moved_window else {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::IrreversibleTransaction,
-                expected_generation,
+                expected_layout_generation,
             );
         };
-        if !self.wm.contains(window) {
+        if record.window_id == 0
+            || self.resolve_window_id(record.window_id) != Some(window)
+            || !self.wm.contains(window)
+        {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::WindowGone,
-                expected_generation,
+                expected_layout_generation,
             );
         }
-        if !wm_layout_equal(&self.wm, &record.after_wm) {
+        if !wm_layout_equal(&self.wm, &record.after_wm)
+            || crate::core::layer::layout_intent_changed(&self.layer_stack, &record.after_layers)
+        {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::TransactionSuperseded,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         let mut candidate = record.before_wm.clone();
@@ -1623,10 +1681,11 @@ impl SessionState {
             return self.control_reject_rollback(
                 target_txn,
                 ControlErrorCode::Deferred,
-                expected_generation,
+                expected_layout_generation,
             );
         }
         let before_wm = self.wm.clone();
+        let before_scene_generation = self.core.scene_generation;
         let target = PendingTarget {
             wm: candidate,
             layers: self.layer_stack.clone(),
@@ -1640,7 +1699,7 @@ impl SessionState {
                 return self.control_reject_rollback(
                     target_txn,
                     ControlErrorCode::Deferred,
-                    expected_generation,
+                    expected_layout_generation,
                 );
             }
             Err(_) => {
@@ -1648,12 +1707,14 @@ impl SessionState {
                 return self.control_reject_rollback(
                     target_txn,
                     ControlErrorCode::StateRejected,
-                    expected_generation,
+                    expected_layout_generation,
                 );
             }
         }
         let committed_generation = self.state_generation;
+        let committed_layout_generation = self.layout_generation;
         let scene_generation = self.core.scene_generation;
+        let scene_changed = scene_generation != before_scene_generation;
         let new_txn = self.control_next_txn_id.max(1);
         self.control_next_txn_id = new_txn.saturating_add(1);
         if let Some(original) = self
@@ -1671,6 +1732,8 @@ impl SessionState {
             reversible: false,
             before_wm,
             after_wm: self.wm.clone(),
+            after_layers: self.layer_stack.clone(),
+            window_id: record.window_id,
             moved_window: Some(window),
             source_workspace: record.source_workspace,
             target_workspace: record.target_workspace,
@@ -1690,13 +1753,15 @@ impl SessionState {
             new_txn,
             ControlActionCode::Rollback,
             scene_generation,
+            scene_changed,
         );
         let mut b = SchemaBuilder::new(&ROLLBACK_SCHEMA);
         self.control_common(&mut b, "rollback");
         b.u64("txn", new_txn);
         b.u64("rolled_back_txn", target_txn);
         b.label("status", "rolled_back");
-        b.u64("committed_generation", committed_generation);
+        b.u64("committed_authority_state_generation", committed_generation);
+        b.u64("committed_layout_generation", committed_layout_generation);
         b.u64("scene_generation", scene_generation);
         b.label(
             "confirmation_level",
@@ -1720,7 +1785,7 @@ impl SessionState {
             Err(_) => self.control_error(
                 "rollback",
                 ControlErrorCode::InternalError,
-                Some(expected_generation),
+                Some(expected_layout_generation),
             ),
         }
     }

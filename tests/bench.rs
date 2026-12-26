@@ -4377,7 +4377,7 @@ fn control_plane_interference_bound() {
                 "{\"op\":\"inspect\",\"target\":\"scene\"}",
                 "{\"op\":\"inspect\",\"target\":\"metrics\"}",
                 "{\"op\":\"events\",\"since\":0}",
-                "{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_focused_window\",\"target_workspace\":2}}",
+                "{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":2}}",
             ];
             let mut index = 0usize;
             while !stop.load(Ordering::Relaxed) {

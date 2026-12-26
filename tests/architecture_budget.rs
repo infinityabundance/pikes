@@ -187,10 +187,8 @@ fn dependency_and_protocol_freeze_budgets_hold() {
         "control-plane operations are frozen at six"
     );
     assert_eq!(pikes::core::control::ACTIONS.len(), 1);
-    assert_eq!(
-        pikes::core::control::ACTIONS[0].name,
-        "layout.move_focused_window"
-    );
+    assert_eq!(pikes::core::control::ACTIONS[0].name, "layout.move_window");
+    assert!(pikes::core::control::ACTIONS[0].requires_window_id);
     for op in pikes::core::control::OPERATIONS {
         assert_eq!(
             op.requires_expected_session,

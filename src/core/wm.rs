@@ -427,17 +427,27 @@ impl Wm {
         true
     }
 
-    /// Move the focused window of the current workspace to `target`, appended
-    /// at the top of that workspace's order. Moving to the current workspace is
-    /// a no-op.
-    pub fn move_focused_to_workspace(&mut self, target: usize) -> bool {
-        if target >= WORKSPACE_COUNT || target == self.current {
+    /// Move one explicitly targeted window to `target`, appended at the top of
+    /// that workspace's order. Moving to the source workspace is a no-op.
+    /// Source focus falls back deterministically when the moved window was the
+    /// source workspace's remembered focus; moving a non-focused window leaves
+    /// the current focus unchanged. The target remembers the moved window when
+    /// it had no focus or when the moved window was the current focused window;
+    /// otherwise the target's remembered focus is preserved.
+    pub fn move_window_to_workspace(&mut self, surface: SurfaceKey, target: usize) -> bool {
+        if target >= WORKSPACE_COUNT {
             return false;
         }
-        let source = self.current;
-        let Some(surface) = self.focused() else {
+        let Some(source) = self.windows.get(&surface).copied() else {
             return false;
         };
+        if source == target {
+            return false;
+        }
+        let source_was_focused = self
+            .workspaces
+            .get(source)
+            .is_some_and(|ws| ws.focused == Some(surface));
         let Some(source_index) = self
             .workspaces
             .get(source)
@@ -450,21 +460,43 @@ impl Wm {
                 return false;
             };
             src.order.remove(source_index);
-            src.focused = if src.order.is_empty() {
-                None
-            } else {
-                Some(src.order[source_index.min(src.order.len() - 1)])
-            };
+            if source_was_focused {
+                src.focused = if src.order.is_empty() {
+                    None
+                } else {
+                    Some(src.order[source_index.min(src.order.len() - 1)])
+                };
+            }
         }
         {
             let Some(dst) = self.workspaces.get_mut(target) else {
                 return false;
             };
             dst.order.push(surface);
-            dst.focused = Some(surface);
+            let existing = dst
+                .focused
+                .filter(|f| dst.order.contains(f) && *f != surface);
+            if existing.is_none() || (source == self.current && source_was_focused) {
+                dst.focused = Some(surface);
+            } else {
+                dst.focused = existing;
+            }
         }
         self.windows.insert(surface, target);
         true
+    }
+
+    /// Move the focused window of the current workspace to `target`, appended
+    /// at the top of that workspace's order. Moving to the current workspace is
+    /// a no-op.
+    pub fn move_focused_to_workspace(&mut self, target: usize) -> bool {
+        if target >= WORKSPACE_COUNT || target == self.current {
+            return false;
+        }
+        let Some(surface) = self.focused() else {
+            return false;
+        };
+        self.move_window_to_workspace(surface, target)
     }
 
     /// Apply a matched keyboard command to the pure state. Returns true when

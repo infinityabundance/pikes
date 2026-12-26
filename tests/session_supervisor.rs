@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -76,6 +76,12 @@ fn base_args() -> Vec<String> {
     add_flag(&mut args, "--probe-interval-ms", "20");
     add_flag(&mut args, "--probe-timeout-ms", "500");
     add_flag(&mut args, "--fallback-start-timeout-ms", "2000");
+    args
+}
+
+fn isolated_args() -> Vec<String> {
+    let mut args = base_args();
+    args.push("--isolated-test-env".to_string());
     args
 }
 
@@ -218,7 +224,7 @@ fn startup_failure_without_fresh_auth_proof_is_fail_closed() {
         let root = Root::new(name);
         let proof_dir = root.path().join("proof");
         fs::create_dir_all(&proof_dir).expect("proof dir");
-        let mut args = base_args();
+        let mut args = isolated_args();
         args.push("--freshly-authenticated-startup".to_string());
         add_flag(&mut args, "--authority", authority);
         fallback_fixture(&mut args, "fallback-healthy", &proof_dir, &[]);
@@ -246,7 +252,7 @@ fn startup_failure_without_fresh_auth_proof_is_fail_closed() {
     let root = Root::new("unproven");
     let proof_dir = root.path().join("proof");
     fs::create_dir_all(&proof_dir).expect("proof dir");
-    let mut args = base_args();
+    let mut args = isolated_args();
     pre_admission_authority_fixture(&mut args, &[]);
     fallback_fixture(&mut args, "fallback-healthy", &proof_dir, &[]);
     let mut child = spawn_supervisor(
@@ -286,7 +292,12 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
     let root = Root::new("env");
     let home = root.path().join("user-home");
     let config = home.join("user-config");
-    fs::create_dir_all(&config).expect("user config");
+    let data = home.join("user-data");
+    let cache = home.join("user-cache");
+    let state = home.join("user-state");
+    for dir in [&config, &data, &cache, &state] {
+        fs::create_dir_all(dir).expect("user xdg dir");
+    }
     fs::write(home.join("theme-marker"), "theme").expect("theme marker");
     let stale_runtime = root.path().join("stale-runtime");
     fs::create_dir_all(&stale_runtime).expect("stale runtime");
@@ -305,6 +316,9 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
     add_flag(&mut args, "--fallback-ready-file", "ready");
     let home_s = home.to_string_lossy().into_owned();
     let config_s = config.to_string_lossy().into_owned();
+    let data_s = data.to_string_lossy().into_owned();
+    let cache_s = cache.to_string_lossy().into_owned();
+    let state_s = state.to_string_lossy().into_owned();
     let stale_runtime_s = stale_runtime.to_string_lossy().into_owned();
     let mut child = spawn_supervisor(
         root.path(),
@@ -312,9 +326,20 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
         &[
             ("HOME", &home_s),
             ("XDG_CONFIG_HOME", &config_s),
+            ("XDG_DATA_HOME", &data_s),
+            ("XDG_CACHE_HOME", &cache_s),
+            ("XDG_STATE_HOME", &state_s),
             ("XDG_RUNTIME_DIR", &stale_runtime_s),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+            ("PIPEWIRE_REMOTE", "pipewire-0"),
             ("WAYLAND_DISPLAY", "wayland-99"),
             ("WAYLAND_SOCKET", "99"),
+            ("DISPLAY", ":99"),
+            ("XAUTHORITY", "/stale/xauthority"),
+            ("XDG_CURRENT_DESKTOP", "Hyprland"),
+            ("XDG_SESSION_DESKTOP", "hyprland"),
+            ("DESKTOP_STARTUP_ID", "stale-token"),
+            ("XDG_ACTIVATION_TOKEN", "stale-activation"),
             ("HYPRLAND_INSTANCE_SIGNATURE", "stale-hyprland"),
             ("PIKES_STALE", "1"),
             ("LANG", "en_US.UTF-8"),
@@ -343,8 +368,24 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
         map.get("cleanup_retirement").map(String::as_str),
         Some("proven")
     );
-    let fallback_dir = root.path().join("fallback-1");
+    assert_eq!(
+        map.get("env_policy").map(String::as_str),
+        Some("production")
+    );
+    let generation_root = stale_runtime.join("pikes");
+    let authority_dir = generation_root.join("authority-1");
+    let fallback_dir = generation_root.join("fallback-1");
     assert!(fallback_dir.is_dir());
+    assert!(authority_dir.is_dir());
+    assert_ne!(authority_dir, fallback_dir);
+    assert_eq!(
+        map.get("last_authority_runtime_dir").map(String::as_str),
+        Some(authority_dir.to_string_lossy().as_ref())
+    );
+    for dir in [&generation_root, &authority_dir, &fallback_dir] {
+        let mode = fs::metadata(dir).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{} must be private 0700", dir.display());
+    }
     let (proof, raw_proof) = proof_map(&proof_dir.join("fallback-ran.txt"));
     assert_eq!(
         proof.get("runtime_dir").map(String::as_str),
@@ -363,11 +404,37 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
         proof.get("XDG_CONFIG_HOME").map(String::as_str),
         Some(config_s.as_str())
     );
+    assert_eq!(
+        proof.get("XDG_DATA_HOME").map(String::as_str),
+        Some(data_s.as_str())
+    );
+    assert_eq!(
+        proof.get("XDG_CACHE_HOME").map(String::as_str),
+        Some(cache_s.as_str())
+    );
+    assert_eq!(
+        proof.get("XDG_STATE_HOME").map(String::as_str),
+        Some(state_s.as_str())
+    );
+    assert_eq!(
+        proof.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+        Some("unix:path=/run/user/1000/bus")
+    );
+    assert_eq!(
+        proof.get("PIPEWIRE_REMOTE").map(String::as_str),
+        Some("pipewire-0")
+    );
     assert_eq!(proof.get("cwd").map(String::as_str), Some(home_s.as_str()));
     assert_eq!(proof.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
     for stale in [
         "WAYLAND_DISPLAY",
         "WAYLAND_SOCKET",
+        "DISPLAY",
+        "XAUTHORITY",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_STARTUP_ID",
+        "XDG_ACTIVATION_TOKEN",
         "HYPRLAND_INSTANCE_SIGNATURE",
         "PIKES_STALE",
     ] {
@@ -381,9 +448,151 @@ fn startup_fallback_requires_fresh_auth_and_preserves_production_environment() {
         "preserved HOME/theme config must be visible to the fallback"
     );
     assert!(
-        !fallback_dir.join("wayland-99").exists(),
-        "stale compositor socket must not appear in the fresh runtime dir"
+        stale_runtime.join("wayland-99").exists() && !fallback_dir.join("wayland-99").exists(),
+        "stale compositor socket stays outside the generation runtime subdir"
     );
+}
+
+#[test]
+fn production_authority_preserves_env_strips_stale_and_isolates_generation_subdir() {
+    let root = Root::new("prod-authority");
+    let home = root.path().join("user-home");
+    let config = home.join("config");
+    fs::create_dir_all(&config).expect("user config");
+    let runtime_base = root.path().join("runtime-base");
+    fs::create_dir_all(&runtime_base).expect("runtime base");
+    let proof_dir = root.path().join("proof");
+    fs::create_dir_all(&proof_dir).expect("proof dir");
+    let mut args = base_args();
+    let proof_s = proof_dir.to_string_lossy().into_owned();
+    pre_admission_authority_fixture(&mut args, &["--proof-dir", &proof_s]);
+    let home_s = home.to_string_lossy().into_owned();
+    let config_s = config.to_string_lossy().into_owned();
+    let runtime_s = runtime_base.to_string_lossy().into_owned();
+    let mut child = spawn_supervisor(
+        root.path(),
+        &args,
+        &[
+            ("HOME", &home_s),
+            ("XDG_CONFIG_HOME", &config_s),
+            ("XDG_RUNTIME_DIR", &runtime_s),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+            ("PIPEWIRE_REMOTE", "pipewire-0"),
+            ("LANG", "en_US.UTF-8"),
+            ("WAYLAND_DISPLAY", "wayland-99"),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "stale-hyprland"),
+            ("PIKES_STALE", "1"),
+            ("DISPLAY", ":99"),
+            ("XAUTHORITY", "/stale/xauthority"),
+            ("XDG_CURRENT_DESKTOP", "Hyprland"),
+        ],
+        &[],
+    );
+    let status = wait_exit(&mut child, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(i32::from(EXIT_AUTH_REQUIRED)));
+    let text = fs::read_to_string(root.path().join("supervisor-receipt.txt")).expect("receipt");
+    let map = parse_receipt(&text);
+    assert_eq!(
+        map.get("env_policy").map(String::as_str),
+        Some("production")
+    );
+    let authority_dir = runtime_base.join("pikes").join("authority-1");
+    assert_eq!(
+        map.get("last_authority_runtime_dir").map(String::as_str),
+        Some(authority_dir.to_string_lossy().as_ref())
+    );
+    for dir in [runtime_base.join("pikes"), authority_dir.clone()] {
+        let mode = fs::metadata(&dir).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{} must be private 0700", dir.display());
+    }
+    let (proof, raw_proof) = proof_map(&proof_dir.join("authority-ran.txt"));
+    assert_eq!(
+        proof.get("runtime_dir").map(String::as_str),
+        Some(authority_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        proof.get("XDG_RUNTIME_DIR").map(String::as_str),
+        Some(authority_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(proof.get("HOME").map(String::as_str), Some(home_s.as_str()));
+    assert_eq!(
+        proof.get("XDG_CONFIG_HOME").map(String::as_str),
+        Some(config_s.as_str())
+    );
+    assert_eq!(
+        proof.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+        Some("unix:path=/run/user/1000/bus")
+    );
+    assert_eq!(
+        proof.get("PIPEWIRE_REMOTE").map(String::as_str),
+        Some("pipewire-0")
+    );
+    assert_eq!(proof.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+    assert_eq!(
+        proof.get("WAYLAND_DISPLAY").map(String::as_str),
+        Some("wayland-0")
+    );
+    assert_eq!(proof.get("cwd").map(String::as_str), Some(home_s.as_str()));
+    for stale in [
+        "DISPLAY",
+        "XAUTHORITY",
+        "XDG_CURRENT_DESKTOP",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "PIKES_STALE",
+    ] {
+        assert!(
+            !proof.contains_key(stale),
+            "stale compositor env {stale} leaked into authority: {raw_proof}"
+        );
+    }
+}
+
+#[test]
+fn isolated_test_env_clears_env_and_uses_private_fixture_home_runtime() {
+    let root = Root::new("isolated-env");
+    let proof_dir = root.path().join("proof");
+    fs::create_dir_all(&proof_dir).expect("proof dir");
+    let mut args = isolated_args();
+    let proof_s = proof_dir.to_string_lossy().into_owned();
+    pre_admission_authority_fixture(&mut args, &["--proof-dir", &proof_s]);
+    let mut child = spawn_supervisor(
+        root.path(),
+        &args,
+        &[
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/stale/bus"),
+            ("WAYLAND_DISPLAY", "wayland-99"),
+            ("LANG", "en_US.UTF-8"),
+        ],
+        &[],
+    );
+    let status = wait_exit(&mut child, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(i32::from(EXIT_AUTH_REQUIRED)));
+    let text = fs::read_to_string(root.path().join("supervisor-receipt.txt")).expect("receipt");
+    let map = parse_receipt(&text);
+    assert_eq!(
+        map.get("env_policy").map(String::as_str),
+        Some("isolated_test_fixture")
+    );
+    let run_dir = root.path().join("authority-1");
+    let home_dir = root.path().join("home-authority-1");
+    let (proof, raw_proof) = proof_map(&proof_dir.join("authority-ran.txt"));
+    assert_eq!(
+        proof.get("XDG_RUNTIME_DIR").map(String::as_str),
+        Some(run_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        proof.get("HOME").map(String::as_str),
+        Some(home_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(proof.get("LANG").map(String::as_str), Some("C"));
+    assert_eq!(proof.get("LC_ALL").map(String::as_str), Some("C"));
+    assert_eq!(proof.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+    for cleared in ["DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY"] {
+        assert!(
+            !proof.contains_key(cleared),
+            "isolated fixture leaked {cleared}: {raw_proof}"
+        );
+    }
 }
 
 #[test]
@@ -391,7 +600,7 @@ fn authority_death_after_session_begun_requires_reauth_even_with_startup_proof()
     let root = Root::new("reauth");
     let proof_dir = root.path().join("proof");
     fs::create_dir_all(&proof_dir).expect("proof dir");
-    let mut args = base_args();
+    let mut args = isolated_args();
     add_flag(&mut args, "--probe-interval-ms", "20");
     args.push("--freshly-authenticated-startup".to_string());
     add_flag(&mut args, "--authority", env!("CARGO_BIN_EXE_pikes"));
@@ -451,7 +660,7 @@ fn surviving_child_blocks_startup_fallback_until_retired_fail_closed() {
     let root = Root::new("survivor");
     let proof_dir = root.path().join("proof");
     fs::create_dir_all(&proof_dir).expect("proof dir");
-    let mut args = base_args();
+    let mut args = isolated_args();
     args.push("--freshly-authenticated-startup".to_string());
     add_flag(&mut args, "--authority", "/bin/sh");
     add_flag(
@@ -519,7 +728,7 @@ fn fallback_failure_is_bounded_auth_required_no_rollback() {
     let root = Root::new("fallback-fail");
     let proof_dir = root.path().join("proof");
     fs::create_dir_all(&proof_dir).expect("proof dir");
-    let mut args = base_args();
+    let mut args = isolated_args();
     args.push("--freshly-authenticated-startup".to_string());
     pre_admission_authority_fixture(&mut args, &[]);
     fallback_fixture(&mut args, "fallback-fail-exit", &proof_dir, &[]);
@@ -553,6 +762,7 @@ fn argv0_alias_pikes_session_routes_to_supervisor() {
         .arg("/bin/false")
         .arg("--probe-interval-ms")
         .arg("20")
+        .arg("--isolated-test-env")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -573,7 +783,7 @@ fn client_connection_after_admission_then_death_before_status_requires_reauth() 
     let root = Root::new("client-death");
     let proof_dir = root.path().join("proof");
     fs::create_dir_all(&proof_dir).expect("proof dir");
-    let mut args = base_args();
+    let mut args = isolated_args();
     add_flag(&mut args, "--probe-interval-ms", "5000");
     args.push("--freshly-authenticated-startup".to_string());
     add_flag(&mut args, "--authority", env!("CARGO_BIN_EXE_pikes"));

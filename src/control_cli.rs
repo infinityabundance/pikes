@@ -26,9 +26,9 @@ struct Flags {
     json: bool,
     explain: bool,
     since: Option<u64>,
-    expected_generation: Option<u64>,
-    expected_session: Option<String>,
-    to_workspace: Option<u64>,
+    if_layout_gen: Option<u64>,
+    session: Option<String>,
+    workspace: Option<u64>,
     action_json: Option<String>,
     positionals: Vec<String>,
 }
@@ -41,7 +41,7 @@ fn parse_u64_arg(flag: &str, value: &str) -> Result<u64, String> {
 
 fn parse_session_arg(value: &str) -> Result<String, String> {
     if value.is_empty() || value.len() > 64 || !value.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err("invalid --expected-session: expected 1..=64 alphanumeric bytes".to_string());
+        return Err("invalid --session: expected 1..=64 alphanumeric bytes".to_string());
     }
     Ok(value.to_string())
 }
@@ -66,9 +66,9 @@ fn parse_flags(
         json: false,
         explain: false,
         since: None,
-        expected_generation: None,
-        expected_session: None,
-        to_workspace: None,
+        if_layout_gen: None,
+        session: None,
+        workspace: None,
         action_json: None,
         positionals: Vec::new(),
     };
@@ -85,18 +85,18 @@ fn parse_flags(
                 let value = take_value(args, &mut i, "--since")?;
                 flags.since = Some(parse_u64_arg("--since", &value)?);
             }
-            "--expected-generation" if allow_expected => {
-                let value = take_value(args, &mut i, "--expected-generation")?;
-                flags.expected_generation = Some(parse_u64_arg("--expected-generation", &value)?);
+            "--if-layout-gen" | "--expected-layout-generation" if allow_expected => {
+                let value = take_value(args, &mut i, arg)?;
+                flags.if_layout_gen = Some(parse_u64_arg(arg, &value)?);
             }
-            "--expected-session" if allow_expected => {
-                let value = take_value(args, &mut i, "--expected-session")?;
-                flags.expected_session = Some(parse_session_arg(&value)?);
+            "--session" if allow_expected => {
+                let value = take_value(args, &mut i, "--session")?;
+                flags.session = Some(parse_session_arg(&value)?);
             }
-            "--to-workspace" | "--target-workspace" if allow_to_workspace => {
+            "--workspace" | "--to-workspace" | "--target-workspace" if allow_to_workspace => {
                 let flag = arg;
                 let value = take_value(args, &mut i, flag)?;
-                flags.to_workspace = Some(parse_u64_arg(flag, &value)?);
+                flags.workspace = Some(parse_u64_arg(flag, &value)?);
             }
             "--action-json" if allow_action_json => {
                 flags.action_json = Some(take_value(args, &mut i, "--action-json")?);
@@ -120,7 +120,7 @@ fn parse_action_spec(flags: &Flags) -> Result<ControlAction, String> {
     }
     let Some(first) = flags.positionals.first() else {
         return Err(
-            "action required (layout.move_focused_window or --action-json JSON)".to_string(),
+            "action required (move WINDOW_ID --workspace N or --action-json JSON)".to_string(),
         );
     };
     if first.starts_with('{') {
@@ -129,20 +129,22 @@ fn parse_action_spec(flags: &Flags) -> Result<ControlAction, String> {
         }
         return parse_action_json(first).map_err(|code| code.code().to_string());
     }
-    if flags.positionals.len() != 1 {
-        return Err("unexpected extra action arguments".to_string());
-    }
     match first.as_str() {
-        "layout.move_focused_window" => {
-            let target = flags.to_workspace.ok_or_else(|| {
-                "--to-workspace N required for layout.move_focused_window".to_string()
-            })?;
-            Ok(ControlAction::MoveFocusedWindow {
+        "move" | "layout.move_window" => {
+            if flags.positionals.len() != 2 {
+                return Err("move requires a stable WINDOW_ID positional".to_string());
+            }
+            let window_id = parse_u64_arg("WINDOW_ID", &flags.positionals[1])?;
+            let target = flags
+                .workspace
+                .ok_or_else(|| "--workspace N required for move".to_string())?;
+            Ok(ControlAction::MoveWindow {
+                window_id,
                 target_workspace: target,
             })
         }
         other => Err(format!(
-            "{}: {other} (supported: layout.move_focused_window)",
+            "{}: {other} (supported: layout.move_window)",
             ControlErrorCode::UnsupportedAction.code()
         )),
     }
@@ -209,16 +211,16 @@ fn print_error_human(value: &JsonValue) -> String {
     let mut line = String::from("ok=false error=");
     line.push_str(field_str(value, "error").unwrap_or("unknown"));
     if let Some(expected) = value
-        .field("expected_generation")
+        .field("expected_layout_generation")
         .and_then(JsonValue::as_u64)
     {
-        line.push_str(&format!(" expected_generation={expected}"));
+        line.push_str(&format!(" expected_layout_generation={expected}"));
     }
     if let Some(current) = value
-        .field("current_generation")
+        .field("current_layout_generation")
         .and_then(JsonValue::as_u64)
     {
-        line.push_str(&format!(" current_generation={current}"));
+        line.push_str(&format!(" current_layout_generation={current}"));
     }
     if let Some(actions) = value
         .field("supported_actions")
@@ -256,11 +258,11 @@ fn print_capabilities_human(value: &JsonValue) -> String {
     if let Some(ops) = value.field("operations").and_then(JsonValue::as_array) {
         for op in ops {
             lines.push(format!(
-                "operation name={} permission={} read_only={} requires_expected_generation={} bound={}",
+                "operation name={} permission={} read_only={} requires_expected_layout_generation={} bound={}",
                 field_str(op, "name").unwrap_or("-"),
                 field_str(op, "permission").unwrap_or("-"),
                 op.field("read_only").and_then(JsonValue::as_bool).unwrap_or(false),
-                op.field("requires_expected_generation")
+                op.field("requires_expected_layout_generation")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false),
                 op.field("response_bound_bytes")
@@ -272,9 +274,10 @@ fn print_capabilities_human(value: &JsonValue) -> String {
     if let Some(actions) = value.field("actions").and_then(JsonValue::as_array) {
         for action in actions {
             lines.push(format!(
-                "action name={} reversible={} target_workspace={}..={} requires_wm={} requires_unlocked={}",
+                "action name={} reversible={} requires_window_id={} target_workspace={}..={} requires_wm={} requires_unlocked={}",
                 field_str(action, "name").unwrap_or("-"),
                 action.field("reversible").and_then(JsonValue::as_bool).unwrap_or(false),
+                action.field("requires_window_id").and_then(JsonValue::as_bool).unwrap_or(false),
                 action.field("target_workspace_min").and_then(JsonValue::as_u64).unwrap_or(0),
                 action.field("target_workspace_max").and_then(JsonValue::as_u64).unwrap_or(0),
                 action.field("requires_wm").and_then(JsonValue::as_bool).unwrap_or(false),
@@ -344,10 +347,14 @@ fn print_events_human(value: &JsonValue) -> String {
     if let Some(events) = value.field("events").and_then(JsonValue::as_array) {
         for event in events {
             let mut line = format!(
-                "seq={} gen={} epoch={} kind={}",
+                "seq={} gen={} layout_gen={} epoch={} kind={}",
                 event.field("seq").and_then(JsonValue::as_u64).unwrap_or(0),
                 event
                     .field("generation")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+                event
+                    .field("layout_generation")
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(0),
                 event
@@ -363,6 +370,9 @@ fn print_events_human(value: &JsonValue) -> String {
                 "new_txn",
                 "target_txn",
                 "scene_generation",
+                "acked_scene_generation",
+                "layout_generation",
+                "presentation_seq",
                 "event",
                 "from",
                 "to",
@@ -387,8 +397,9 @@ fn print_inspect_human(value: &JsonValue) -> String {
     if let Some(windows) = value.field("windows").and_then(JsonValue::as_array) {
         for window in windows {
             let mut line = format!(
-                "window key={} workspace={} index={} x={} y={} width={} height={} focused={} visible={}",
+                "window key={} window_id={} workspace={} index={} x={} y={} width={} height={} focused={} visible={}",
                 field_str(window, "key").unwrap_or("-"),
+                window.field("window_id").and_then(JsonValue::as_u64).unwrap_or(0),
                 window.field("workspace").and_then(JsonValue::as_u64).unwrap_or(0),
                 window.field("index").and_then(JsonValue::as_u64).unwrap_or(0),
                 window.field("x").and_then(JsonValue::as_i64).unwrap_or(0),
@@ -470,7 +481,7 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
     let mut lines = Vec::new();
     if op == "validate" {
         lines.push(format!(
-            "valid={} would_apply={} current_generation={} predicted_generation={}",
+            "valid={} would_apply={} presentation_independent={} current_layout_generation={} predicted_layout_generation={} predicted_authority_state_generation={}",
             value
                 .field("valid")
                 .and_then(JsonValue::as_bool)
@@ -480,11 +491,20 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
             value
-                .field("current_generation")
+                .field("presentation_independent")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            value
+                .field("current_layout_generation")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
             value
-                .field("predicted_generation")
+                .field("predicted_layout_generation")
+                .and_then(JsonValue::as_u64)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            value
+                .field("predicted_authority_state_generation")
                 .and_then(JsonValue::as_u64)
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".to_string()),
@@ -520,11 +540,15 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
         }
     } else {
         lines.push(format!(
-            "ok=true op={op} txn={} status={} committed_generation={} scene_generation={} confirmation_level={} scanout_kernel_confirmed={} presented_verified={} reversible={}",
+            "ok=true op={op} txn={} status={} committed_authority_state_generation={} committed_layout_generation={} scene_generation={} confirmation_level={} scanout_kernel_confirmed={} presented_verified={} reversible={}",
             value.field("txn").and_then(JsonValue::as_u64).unwrap_or(0),
             field_str(value, "status").unwrap_or("-"),
             value
-                .field("committed_generation")
+                .field("committed_authority_state_generation")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            value
+                .field("committed_layout_generation")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
             value
@@ -646,8 +670,8 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             (
                 ControlCommand::Validate {
                     action,
-                    expected_generation: flags.expected_generation,
-                    expected_session_id: flags.expected_session.clone(),
+                    expected_layout_generation: flags.if_layout_gen,
+                    expected_session_id: flags.session.clone(),
                 },
                 flags,
             )
@@ -655,17 +679,17 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
         "apply" => {
             let flags = parse_flags(args, false, false, true, true, true)?;
             let action = parse_action_spec(&flags)?;
-            let expected_generation = flags
-                .expected_generation
-                .ok_or_else(|| "--expected-generation G required for apply".to_string())?;
+            let expected_layout_generation = flags
+                .if_layout_gen
+                .ok_or_else(|| "--if-layout-gen G required for apply".to_string())?;
             let expected_session_id = flags
-                .expected_session
+                .session
                 .clone()
-                .ok_or_else(|| "--expected-session ID required for apply".to_string())?;
+                .ok_or_else(|| "--session ID required for apply".to_string())?;
             (
                 ControlCommand::Apply {
                     action,
-                    expected_generation,
+                    expected_layout_generation,
                     expected_session_id,
                 },
                 flags,
@@ -677,17 +701,17 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
                 return Err("rollback requires a transaction id".to_string());
             }
             let txn = parse_u64_arg("txn", &flags.positionals[0])?;
-            let expected_generation = flags
-                .expected_generation
-                .ok_or_else(|| "--expected-generation G required for rollback".to_string())?;
+            let expected_layout_generation = flags
+                .if_layout_gen
+                .ok_or_else(|| "--if-layout-gen G required for rollback".to_string())?;
             let expected_session_id = flags
-                .expected_session
+                .session
                 .clone()
-                .ok_or_else(|| "--expected-session ID required for rollback".to_string())?;
+                .ok_or_else(|| "--session ID required for rollback".to_string())?;
             (
                 ControlCommand::Rollback {
                     txn,
-                    expected_generation,
+                    expected_layout_generation,
                     expected_session_id,
                 },
                 flags,
