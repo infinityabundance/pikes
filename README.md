@@ -1829,6 +1829,52 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   evidence is never a pass. Real waybar Pikes layer-court is separate subset
   evidence, not stock Omarchy shell behavior.
 
+## Nested presentation backend vertical slice status (D97–D98)
+
+The replaceable worker architecture now has a non-default nested presentation
+mode: `session --presenter nested --output-size 1280x720` with
+`worker --presenter nested` (feature `nested-presenter`, using the already
+pinned `wayland-client`; no new crate and no graphics framework). The worker
+connects to the parent compositor from inherited `WAYLAND_DISPLAY`, creates a
+fixed 1280×720 `xdg_toplevel` titled `pikes`, and presents the shared software
+worker's already-composed XRGB8888 frames through double-buffered `wl_shm`
+buffers. The authority stays neutral (only the existing presenter label/code
+and `--input-socket` plumbing; no parent Wayland logic in core/session). A
+dedicated parent queue thread forwards real `wl_seat` keyboard/pointer events
+as bounded normalized lines to the existing trusted `input.sock` protocol
+(`pikes-nested`); input-source authentication/fail-closed policy is unchanged
+and no synthetic `ctl` hooks are used on the main input path. Inner lock
+routing/isolation remains authority-owned and explicitly does **not** secure
+the parent desktop. Worker failure/replacement preserves the inner session
+(connections, connection IDs/PIDs, committed scene, focus/workspace/lock,
+epochs and client contents) while recreating the outer parent window/client
+identity (address string may be reused by the parent; PID changes).
+
+`./lab/run nested-court` runs the bounded offline QEMU TCG guest court: pinned
+compat guest rootfs + virtio-gpu 1280×720 + guest seatd + llvmpipe, real
+pinned Hyprland 0.57.2 parent compositor, real guest uinput keyboard/pointer
+(`pikes-vkbd`/`pikes-vmouse`), real unmodified `foot` terminals and the
+deterministic seat-client fixture, `hyprctl`/`grim` outer-window geometry and
+pixel comparison against the inner headless output, keyboard typing/pointer
+click/workspace/focus/float/fullscreen shortcuts through parent input, worker SIGKILLs across five scenarios (idle, active, recovering pause + paused replacement, locked, Lua-active) preserving
+inner connections/PIDs/proofs with restored byte-exact outer pixels and
+continued typing, inner lock fail-closed/input-isolation plus explicit parent
+desktop activity during lock, and external Lua configured-binding launch
+(`SUPER+RETURN` real foot) with recovery continuation. Fresh evidence:
+`nested-court-1798357052` (seed 20261226, PASS) and repeat
+`nested-court-1798356760` (seed 20261225, PASS), 15 PNG screenshots + 37-line
+transcript under `lab/artifacts/nested-court-*/guest-out/`; default suite
+`test-1798356527` **324 passed/32 ignored/0 failed**; budget
+`budget-1798356642` PASS (authority 28,193/28,500, renderer 1,656/1,800,
+nested presenter 704/800, adapter 1,598/1,600, deployment 32,151/33,000,
+D98 deliberate deployment SLOC ceiling 32,000→33,000); feature release binary
+(not default) 30,083,448 B unstripped / 3,242,848 B stripped. Honest limits:
+the parent is a synthetic guest Hyprland + llvmpipe + virtio-gpu under QEMU
+TCG, input is synthetic guest uinput, not a physical/host desktop; inner lock
+is not parent-desktop security; no runtime resize, no physical GPU/scanout, no
+full Omarchy shell/IPC/Xwayland, no LLM. See `docs/contracts.md` §38, D97/D98
+and the `docs/evidence.md` record.
+
 ## Lab usage
 
 Everything builds/tests inside the bounded Docker lab; do not run Cargo on the
@@ -1837,7 +1883,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane tests with --features lab-hooks (278 passed + 30 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + presenter_nested tests with --features lab-hooks (324 passed + 32 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
@@ -1853,6 +1899,7 @@ host. There is no Python anywhere.
 ./lab/run compat-gate [--self-test | --reference PATH --pikes PATH [--behavioral-evidence PATH]]  # fail-closed release compatibility gate (compat-requirements/3 predicates, compat-compare/4, compat-gate/2 + fresh paired-court provenance): required-row DIFF/UNKNOWN/missing/behavior-not-proven/provenance-invalid/version-below-floor, unclassified rows, or empty/incomplete/malformed observations/reports FAIL; --self-test is fixture-only harness contract
 ./lab/run compat-behavior  # executable behavioral court contracts for required behavioral rows; reports honest OPEN until real end-to-end probes execute (presence is never a pass)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
+./lab/run nested-court [--seed N] [--max-seconds N]  # replaceable nested 1280x720 parent-Wayland presenter court in pinned QEMU TCG guest: real Hyprland 0.57.2 parent + virtio-gpu/llvmpipe + guest uinput/evdev + guest seatd, real foot terminals + deterministic client, parent keyboard/pointer/shortcuts, six worker SIGKILLs across five scenarios with inner-session preservation vs outer-window recreation, inner lock isolation (not parent-desktop security), external Lua binding launch/recovery, screenshots/transcript artifacts (features nested-court,lab-hooks; 900 s bound)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default), WM-enabled or integrated new-path suite (release; receipts)
@@ -1875,17 +1922,20 @@ host. There is no Python anywhere.
 Session/worker options include `--wm` (opt-in minimal keyboard tiling/focus/
 workspace mode; default unmanaged), `--theme PATH` (bounded three-key Omarchy
 `colors.toml` root background; worker `--background RRGGBB|#RRGGBB`), `--snapshot-transport copy|mapped|arena`
-(default `copy`), `--presenter software|accelerated|auto|guest` on `session`
+(default `copy`), `--presenter software|accelerated|auto|guest|nested` on `session`
 (default `software`; `accelerated` requires the non-default `accelerated-gl`
 feature and falls back once to software on startup/3-consecutive-failure/
 5-failures-in-60 s-budget criteria; `auto` resolves accelerated only when
 compiled with the feature; `guest` requires the non-default
-`drm-session-court` feature with `--snapshot-transport copy`; the input-source
-IPC (`--input-source`) is default fail-closed and accepts broker identity only
-via bounded `--trusted-input-source PATH` allowlist entries; the lab-only
-`--test-presenter-fail MODE[:KIND][:COUNT]` hook requires the non-default
-`lab-hooks` feature; `--presenter software|accelerated|guest` on
-`worker`),
+`drm-session-court` feature with `--snapshot-transport copy`; `nested`
+requires the non-default `nested-presenter` feature and fixed
+`--output-size 1280x720` (no runtime resize) and uses the parent compositor
+from inherited `WAYLAND_DISPLAY`; `--input-source` is default fail-closed and
+accepts broker identity only via bounded `--trusted-input-source PATH`
+allowlist entries; the lab-only `--test-presenter-fail MODE[:KIND][:COUNT]`
+hook requires the non-default `lab-hooks` feature; `--presenter software|accelerated|guest|nested`
+on `worker`, with `--input-socket PATH` passed only for the trusted nested
+input-source bridge),
 `pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup]
 [--authority PATH] [--authority-arg ARG]... [--fallback PATH]
 [--fallback-arg ARG]... [--fallback-ready-file NAME]
@@ -2037,6 +2087,7 @@ tests/
   lock_court.rs          # ignored M1.4 real-app/process-SIGKILL/worker-recovery/saturation lock court (run via ./lab/run lock-court)
   input_source.rs        # M1.4 default-suite neutral authority input-source IPC protocol/state/lock/focus/isolation tests
   fallback.rs            # D51 default-suite presenter fallback/status/hook/parser tests (no accelerated feature)
+  presenter_nested.rs    # D97 default-suite neutral nested presenter label/CLI/fixed-geometry/feature-gating tests
   fallback_court.rs      # ignored D51 feature-gated real foot/waybar accelerated-to-software fallback court (run via ./lab/run fallback-court)
   omarchy_adapter.rs     # M1.5 default-suite adapter state/commands/watch/fail-closed tests
   omarchy_court.rs       # ignored M1.5 real Quickshell slice + adapter + two foot + lock worker-kill recovery court (run via ./lab/run omarchy-court)
@@ -2051,6 +2102,7 @@ tests/
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
   perf_court.rs          # ignored D73 repeated interleaved paired statistical control-plane performance court (run via ./lab/run perf-court / budget)
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock
+  nested_court.sh        # D97 bounded QEMU TCG guest nested presenter court (pinned compat rootfs, parent Hyprland 0.57.2, virtio-gpu/llvmpipe, guest seatd, real uinput, grim/hyprctl, artifacts)
   session-supervisor-fixture.sh # P0 POSIX sh contract fixture: pre-admission/contradictory-gate authority, fallback-* and stubborn process-group survivor (NOT real Hyprland, no host effect)
   journal_export.sh      # external bounded/redacted POSIX sh+awk diagnose->JSON lab export fixture consuming `pikes diagnose --schema` (offline-tested, not a daemon, not a production protocol)
   omarchy-slice/shell.qml # M1.5 Pikes-authored minimal real Quickshell QML bar slice

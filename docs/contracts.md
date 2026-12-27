@@ -5913,3 +5913,150 @@ no nested/physical session evidence.
   `os.remove` remain denied in trusted and discovery modes; there is no
   clear/remove binding-table operation (last-known-good is retained on
   failure/adapter loss). Full Target compatibility profile gates remain OPEN.
+
+## 38. Replaceable nested 1280×720 presenter backend (`./lab/run nested-court`, D97/D98)
+
+**Scope and neutrality.** The authority stays presentation-backend neutral:
+`session --presenter nested` only carries a new neutral `PresenterMode::Nested`
+label/code (`worker_presenter=nested`, journal code 4, no fallback target) and
+passes the existing `worker --presenter nested [--input-socket PATH]` plumbing.
+No parent Wayland client, compositor, xdg-shell, SHM or input-device logic lives
+in `src/core`, `src/session`, `src/ipc.rs`, `src/output.rs` or `src/ctl.rs`;
+`tests/authority_boundary.rs` and `tests/architecture_budget.rs` enforce that
+the authority/core files contain no `wayland_client`/`WAYLAND_DISPLAY`/
+`wl_display`/`nested_worker` parent-client tokens. The nested path is
+feature-gated (`nested-presenter = ["dep:wayland-client"]`, using the already
+pinned `wayland-client` dependency; no graphics framework and no new crate);
+the guest court/input fixtures are a further non-default feature
+(`nested-court = ["nested-presenter", "seat-court"]`). The default build and
+default presentation paths are unchanged.
+
+**Fixed geometry, parent Wayland client and frame path.**
+- `session --presenter nested` requires the fixed, validated
+  `--output-size 1280x720` (no runtime resize; other geometry and a build
+  without the feature fail explicitly before creating an output frame).
+- The replaceable worker process (`pikes worker --presenter nested`) connects
+  as a regular Wayland client to the parent compositor using `WAYLAND_DISPLAY`
+  from its inherited session environment. It binds `wl_compositor`, `wl_shm`,
+  `xdg_wm_base` and `wl_seat`, creates a fixed 1280×720 `xdg_toplevel` titled
+  `pikes` (app_id `pikes`, min=max 1280×720) and presents already-composed
+  XRGB8888 frames through two double-buffered memfd `wl_shm` buffers
+  (2×1280×720×4 bytes), attaching/damaging/committing the surface and tracking
+  `wl_buffer.release`; it waits at most 2 s for a free buffer and errors on
+  parent close/input-thread failure so the existing worker-failure/replacement
+  path replaces it.
+- The shared software worker still owns snapshot import, damage/scene
+  composition, headless output publication, `Presented` evidence, frame
+  sequence and epoch accounting. A bounded `FramePresenter` sink receives each
+already-published frame (the presenter never owns protocol/scene state and
+  performs no extra recovery-only full-frame copy in the authority) and is
+  pumped from the worker's idle IPC wait. Composition/alpha/XRGB8888,
+  double-buffer and byte-exact restoration invariants are therefore the same
+  as the software headless worker.
+
+**Real parent input bridge.** A dedicated parent Wayland queue thread receives
+`wl_seat` keyboard/pointer events and writes normalized bounded lines to the
+authority's private `input.sock` (`hello caps=keyboard,pointer name=pikes-nested`,
+`key <evdev> pressed|released`, `modifiers ...`, `pointer-move x y`,
+`pointer-button <button> pressed|released`, `pointer-axis <0|1> value`).
+Parent Hyprland 0.57.2 delivers Linux evdev keycodes in `wl_keyboard.key`
+(observed pinned guest probe; offset 0); pointer coordinates are finite and
+clamped to 0..1279/0..719 with deduplication, and held keys/buttons are
+released on parent leave. The forwarder uses a bounded 8 KiB non-blocking
+buffer; overflow, write failure or malformed lines fail closed rather than
+bypassing policy. Input-source authentication is unchanged: the authority
+accepts only a same-uid peer whose `/proc/<pid>/exe` matches an existing
+`--trusted-input-source` allowlist entry, completes the bounded `hello`
+handshake, and then applies the existing normalized key/pointer/lock routing
+policy. The nested worker is both the presentation worker and the input-source
+broker; the trusted executable is the allowlisted Pikes binary itself, so the
+same-uid allowlisted-executable trust boundary is explicit (a compromised
+same-uid allowed executable is inside the trust boundary, not outside it).
+No synthetic `ctl` key/pointer hooks are used on the main input path. The
+inner authority still owns focus, serials, consumed chords, lock routing and
+client delivery; lock input isolation/auth semantics are enforced inner-side.
+
+**Worker replacement: inner session vs outer presentation window.** The
+authority preserves the inner session across worker failure/replacement:
+accepted client connections and connection identities, client processes/PIDs,
+protocol objects, committed scene contents, workspace/focus/float/fullscreen
+state, lock state and authority epochs. The outer parent xdg_toplevel is
+**not** preserved: the replacement worker connects as a new parent Wayland
+client and creates a new outer window (new parent client PID; the parent
+compositor may reuse the same client address string). The nested contract is
+thus inner-session preservation with outer-window recreation, verified by
+pixel comparison between the restored inner headless output and the new outer
+window via the parent compositor's screenshot (`grim`). Inner lock is
+preserved fail-closed across worker replacement; the outer window becomes a
+new client surface showing the restored locked frame.
+
+**Inner lock is not parent-desktop security.** Lock state protects the inner
+Pikes session: ordinary inner clients are isolated from input, lock content is
+presented in the nested window, and lock-client loss/worker kill/restoration
+keep the inner locked frame fail-closed. It does **not** secure the parent
+compositor's desktop or grab the parent seat: the parent compositor still
+owns parent-level focus, clicking, shortcuts and other parent windows, and
+parent input/cursor activity continues while the inner session is locked. The
+guest court explicitly demonstrates parent cursor motion during inner lock.
+
+**Guest court matrix (`./lab/run nested-court`, feature `nested-court`).**
+Runs only in the offline bounded QEMU TCG guest from the pinned compat image
+(rootfs/boot/staging reused; no KVM, no network, no host display/input/device
+sockets): virtio-gpu 1280×720, guest seatd, pinned unmodified Hyprland 0.57.2
+parent compositor with llvmpipe, real guest `/dev/uinput` virtual keyboard and
+pointer (real evdev nodes, libinput/libudev tags written for the disposable
+initramfs), and the current Pikes binary built with `nested-court,lab-hooks`
+plus the real external Lua adapter. Parent window geometry/identity is read
+from `hyprctl clients`; outer screenshots use `grim` (PNG artifacts and PPM
+pixel comparison against the inner headless output). The scenario sequence:
+1. Start `pikes session --runtime-dir ... --presenter nested --output-size
+   1280x720 --wm --input-source --trusted-input-source <pikes> --trusted-locker
+   <pikes>`; verify `worker_presenter=nested`, `pikes-nested` input-source
+   connected, outer 1280×720 window at `(0,0)` and a 1280×720 `grim` PNG.
+2. Map real unmodified `foot` terminal A, type `abc` through parent
+   uinput→Hyprland→nested worker→authority→foot, verify the fixture proof and
+   byte-exact outer-vs-inner pixels (`mismatches=0`). Map real unmodified
+   `foot` terminal B (second client, typed `abc`) and the deterministic
+   `pikes seat-client` fixture (pointer/keyboard oracle); move the real parent
+   pointer into its tile and click, verify pointer enter and button
+   press/release routing; switch workspace `Alt+2`/`Alt+1`, focus `Alt+L`,
+   float `Alt+F` (exact `213,120,853,480` 2/3 centered rect), fullscreen
+   `Alt+Return` (`0,0,1280,720`) and outer-vs-inner compare.
+3. Kill the worker while idle, while active after a typing/commit trigger,
+   and while recovering/paused (`restore_pause` with marker); each time wait
+   for a new worker PID/epoch with `restoring=0`, input source reattached and
+   a new outer 1280×720 parent window; assert accepted-connection count,
+   active connection IDs, foot PIDs and fixture proof contents unchanged (no
+   reconnect/replay), byte-exact restored inner scene, outer-vs-inner pixels,
+   and continued typing into the same terminals (`d`/`f`/`g`).
+4. Inner lock: launch the deterministic lock client, verify locked state and
+   lock pixels inside the nested outer window, type on the parent keyboard and
+   assert ordinary inner clients' proofs unchanged while lock-surface key
+   events arrive; move the parent cursor and verify the parent desktop input
+   is still active (inner lock does not secure the parent); kill the worker
+   while locked and verify lock stays locked, the lock client PID survives,
+   restored lock frame is byte-exact and ordinary input remains isolated; then
+   unlock and verify restored ordinary scene and outer match.
+5. External Lua adapter configured bindings: install the seven-record
+   configured table from the bounded Lua config and press `SUPER+RETURN`
+   through parent input to launch a real `foot` via the configured binding;
+   kill the worker while that terminal is open and verify adapter connection,
+   binding mode/records, Lua terminal PID, original foot proofs/connections
+   and restored pixels; focus back to an original foot through the configured
+   `Alt+H/L` native chords and continue typing (`h`).
+6. Resource bounds: authority FD/RSS sampled; built-in `max_seconds` timeout
+   bounds the run; guest artifacts are copied to `lab/artifacts/nested-court-*`
+   (`receipt.txt`, `summary.txt`, `guest-out/nested-session-transcript.txt`,
+   `authority.err`, 15 PNG screenshots).
+
+**Honest non-claims.** The parent is a synthetic guest-local Hyprland 0.57.2
+with llvmpipe and virtio-gpu (QEMU TCG), not a physical GPU/KMS/scanout or a
+host desktop; input is synthetic guest uinput/evdev, not a physical keyboard /
+pointer/seat/logind session; the inner lock covers only the inner Pikes
+content and does not secure the parent desktop; no runtime resize, window
+decoration/scaling/clipboard/IME/Xwayland/full Omarchy shell/Quickshell/IPC,
+no model/LLM inference, and no claim that the outer parent window survives
+worker failure or preserves its parent client identity. Full 100k-recovery
+suites are not claimed to cover the nested feature; bounded default/Fault
+courts and six worker SIGKILLs across five scenario boundaries per guest run
+  are the nested evidence.

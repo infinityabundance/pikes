@@ -15,6 +15,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_get_seals, SealFlags};
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 
@@ -301,7 +302,23 @@ pub(crate) struct ImportedLayer {
     pub(crate) pixels: ImportedPixels,
 }
 
-type WorkerResult<T> = Result<T, String>;
+pub(crate) type WorkerResult<T> = Result<T, String>;
+
+/// Optional replaceable presentation sink used by non-headless worker backends
+/// (currently the nested parent-Wayland presenter). The worker still owns
+/// snapshot import, damage composition, headless output publication and IPC
+/// completions; a sink only submits the already-composed frame and pumps its
+/// own event source while IPC is idle.
+pub(crate) trait FramePresenter {
+    fn present_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame_seq: u64,
+        pixels: &[u8],
+    ) -> WorkerResult<()>;
+    fn pump(&mut self) -> WorkerResult<()>;
+}
 
 /// Send one authority/worker IPC message with a bounded short retry on
 /// backpressure. Shared by the software and feature-gated accelerated workers.
@@ -483,6 +500,7 @@ struct Worker {
     frame_seq: u64,
     started: Instant,
     fault: FaultState,
+    presenter: Option<Box<dyn FramePresenter>>,
 }
 
 impl Worker {
@@ -537,6 +555,9 @@ impl Worker {
         self.output_state
             .write_frame(&self.output, &header, &self.composer.buffer)
             .map_err(|e| format!("output write failed: {e}"))?;
+        if let Some(presenter) = self.presenter.as_mut() {
+            presenter.present_frame(self.width, self.height, next, &self.composer.buffer)?;
+        }
         self.frame_seq = next;
         Ok(())
     }
@@ -1100,15 +1121,45 @@ impl Worker {
         Ok(())
     }
 
+    fn wait_message(&mut self) -> WorkerResult<Option<(Message, Vec<OwnedFd>)>> {
+        if self.presenter.is_none() {
+            loop {
+                match recv_message_into(self.ipc.as_fd(), false, &mut self.recv_buf) {
+                    Ok(Some(r)) => return Ok(Some(r)),
+                    Ok(None) => continue,
+                    Err(IpcError::Closed) => return Ok(None),
+                    Err(e) => return Err(format!("ipc receive failed: {e}")),
+                }
+            }
+        }
+        loop {
+            if let Some(presenter) = self.presenter.as_mut() {
+                presenter.pump()?;
+            }
+            match recv_message_into(self.ipc.as_fd(), true, &mut self.recv_buf) {
+                Ok(Some(r)) => return Ok(Some(r)),
+                Ok(None) => {}
+                Err(IpcError::Closed) => return Ok(None),
+                Err(e) => return Err(format!("ipc receive failed: {e}")),
+            }
+            let mut pfds = [PollFd::new(&self.ipc, PollFlags::IN)];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            match poll(&mut pfds, Some(&ts)) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(format!("ipc poll failed: {e}")),
+            }
+        }
+    }
+
     fn run_loop(&mut self) -> WorkerResult<()> {
         loop {
-            let received = match recv_message_into(self.ipc.as_fd(), false, &mut self.recv_buf) {
-                Ok(Some(r)) => r,
-                Ok(None) => continue,
-                Err(IpcError::Closed) => return Ok(()),
-                Err(e) => return Err(format!("ipc receive failed: {e}")),
+            let Some((msg, fds)) = self.wait_message()? else {
+                return Ok(());
             };
-            let (msg, fds) = received;
             match msg {
                 Message::Hello { epoch, seq, layers } => {
                     if epoch != self.epoch {
@@ -1189,6 +1240,16 @@ impl Worker {
 
 /// Run the presentation worker until shutdown, authority disconnect, or error.
 pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
+    run_worker_with_presenter(opts, None)
+}
+
+/// Run the presentation worker with an optional presentation sink (nested
+/// parent-Wayland backend). All composition, output publication, restoration
+/// and epoch accounting remain shared with the software worker.
+pub(crate) fn run_worker_with_presenter(
+    opts: WorkerOptions,
+    presenter: Option<Box<dyn FramePresenter>>,
+) -> Result<(), String> {
     let fault = FaultState::new(opts.fault.clone(), opts.fault_marker.clone())?;
     #[cfg(feature = "lab-hooks")]
     if opts.fault.as_deref() == Some(FAULT_EXIT_START) {
@@ -1226,6 +1287,7 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
         frame_seq: 0,
         started: Instant::now(),
         fault,
+        presenter,
     };
     worker.fault.hit(FaultPoint::BeforeReady, opts.epoch)?;
     worker.send(&Message::Ready { epoch: opts.epoch }, &[])?;
@@ -1252,12 +1314,13 @@ mod tests {
     use crate::backend::software::tests::scalar_render;
     use crate::backend::software::LayerPixels;
     use crate::core::{ConnectionId, SnapshotId, OUTPUT_HEIGHT, OUTPUT_WIDTH};
-    use crate::ipc::recv_message;
+    use crate::ipc::{recv_message, send_message};
     use crate::output::{create_output_file, read_frame, OutputHeader};
     use rustix::fs::{ftruncate, memfd_create, MemfdFlags};
     use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1294,6 +1357,7 @@ mod tests {
             frame_seq: 0,
             started: Instant::now(),
             fault: FaultState::new(None, None).expect("fault state"),
+            presenter: None,
         };
         (worker, peer)
     }
@@ -1497,6 +1561,96 @@ mod tests {
         );
         assert_eq!(pixels, expected3);
         assert_ne!(pixels, expected2, "a swap must visibly change overlap");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct RecordedFrame {
+        width: u32,
+        height: u32,
+        frame_seq: u64,
+        bytes: usize,
+        digest: u8,
+    }
+
+    struct RecordingPresenter {
+        frames: Arc<Mutex<Vec<RecordedFrame>>>,
+        pumps: Arc<AtomicU64>,
+    }
+
+    impl FramePresenter for RecordingPresenter {
+        fn present_frame(
+            &mut self,
+            width: u32,
+            height: u32,
+            frame_seq: u64,
+            pixels: &[u8],
+        ) -> WorkerResult<()> {
+            let digest = pixels.iter().fold(0u8, |acc, byte| acc ^ byte);
+            self.frames
+                .lock()
+                .expect("frames lock")
+                .push(RecordedFrame {
+                    width,
+                    height,
+                    frame_seq,
+                    bytes: pixels.len(),
+                    digest,
+                });
+            Ok(())
+        }
+
+        fn pump(&mut self) -> WorkerResult<()> {
+            self.pumps.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn frame_presenter_receives_published_frame_and_pumps_when_idle() {
+        let (mut worker, peer) = make_worker();
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let pumps = Arc::new(AtomicU64::new(0));
+        worker.presenter = Some(Box::new(RecordingPresenter {
+            frames: Arc::clone(&frames),
+            pumps: Arc::clone(&pumps),
+        }));
+        let layer = layer_meta(1, 303, 1, 10, 10, 64, 48, 0);
+        let px = solid_pixels(&layer, [0x11, 0x22, 0x33, 0xFF]);
+        worker
+            .handle_scene(1, vec![layer], vec![memfd_fd(&px)])
+            .expect("scene with presenter");
+        let stats = recv_presented(&peer);
+        assert!(stats.full_recompose);
+        let (hdr, pixels) = output_frame(&worker);
+        let recorded = frames.lock().expect("frames lock").clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "presenter sees exactly one published frame"
+        );
+        assert_eq!(
+            recorded[0],
+            RecordedFrame {
+                width: OUTPUT_WIDTH,
+                height: OUTPUT_HEIGHT,
+                frame_seq: hdr.seq,
+                bytes: pixels.len(),
+                digest: pixels.iter().fold(0u8, |acc, byte| acc ^ byte),
+            }
+        );
+        assert_eq!(
+            pumps.load(Ordering::Relaxed),
+            0,
+            "presenter pumps in the idle IPC wait, not inside frame publication"
+        );
+        send_message(peer.as_fd(), &Message::Shutdown { epoch: 1 }, &[]).expect("send shutdown");
+        let (msg, fds) = worker
+            .wait_message()
+            .expect("wait message")
+            .expect("shutdown message");
+        assert!(fds.is_empty());
+        assert!(matches!(msg, Message::Shutdown { epoch: 1 }));
+        assert!(pumps.load(Ordering::Relaxed) >= 1);
     }
 
     #[test]

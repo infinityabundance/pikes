@@ -1690,6 +1690,116 @@ cmd_drm_session_court() {
     return 1
 }
 
+cmd_nested_court() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    _seed="${PIKES_GUEST_NESTED_SEED:-20261225}"
+    _max_seconds="${PIKES_GUEST_NESTED_MAX_SECONDS:-420}"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --seed) [ $# -ge 2 ] || die "--seed requires a value"; _seed="$2"; shift 2 ;;
+            --max-seconds) [ $# -ge 2 ] || die "--max-seconds requires a value"; _max_seconds="$2"; shift 2 ;;
+            *) die "unknown nested-court option: $1" ;;
+        esac
+    done
+    for _v in "$_seed" "$_max_seconds"; do
+        case "$_v" in ''|*[!0-9]*) die "nested-court numeric argument expected: $_v" ;; esac
+    done
+    require_image; compute_budget; refuse_budget; check_disk
+    _rc=0
+    verify_compat_image || _rc=$?
+    case "$_rc" in
+        0) ;;
+        3) log "nested-court: SKIP: lab/hyprland.lock missing; run ./lab/run compat-image (explicit network phase)"; return 3 ;;
+        2) log "nested-court: SKIP: compat image $PIKES_COMPAT_IMAGE_TAG missing; run ./lab/run compat-image (explicit network phase)"; return 3 ;;
+        1|4) log "nested-court: FAIL: compat image/lock mismatch rc=$_rc; run ./lab/run compat-image --force"; return 1 ;;
+        *) log "nested-court: FAIL: compat image verification error rc=$_rc"; return 1 ;;
+    esac
+    _rc=0
+    verify_guest_artifacts || _rc=$?
+    case "$_rc" in
+        0) ;;
+        3) log "nested-court: SKIP: lab/guest.lock missing; run ./lab/run drm-image (explicit network phase)"; return 3 ;;
+        2) log "nested-court: SKIP: cached guest artifacts missing under $STATE/guest; run ./lab/run drm-image"; return 3 ;;
+        4) log "nested-court: FAIL: lab/guest.lock pins do not match manifest (snapshot=$PIKES_ARCH_SNAPSHOT); run ./lab/run drm-image --force"; return 1 ;;
+        1) log "nested-court: FAIL: cached guest artifact hash/config mismatch against lab/guest.lock; run ./lab/run drm-image --force"; return 1 ;;
+        *) log "nested-court: FAIL: guest artifact verification error rc=$_rc"; return 1 ;;
+    esac
+    _out="$(artifact_dir nested-court)"
+    _timeout="${PIKES_NESTED_COURT_TIMEOUT:-900}"
+    _status=0
+    run_bounded "nested-court" "$PIKES_COMPAT_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "drm" -- \
+        sh /pikes/lab/nested_court.sh --seed "$_seed" --max-seconds "$_max_seconds" || _status=$?
+    _receipt="$_out/receipt.txt"
+    if [ -f "$_out/serial.log" ]; then
+        grep -a '^PIKES-NESTED' "$_out/serial.log" 2>/dev/null | tr -d '\r' > "$_receipt" || true
+    fi
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_out/metrics.txt" 2>/dev/null || true)"
+    _gm() { awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_out/guest-metrics.txt" 2>/dev/null || true; }
+    _nv() { grep -a "^PIKES-NESTED: $1=" "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed "s/^[^=]*=//" || true; }
+    _result="$(_nv result)"
+    _probe_exit="$(grep -a '^PIKES-DRM: probe_exit=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[^=]*=//' || true)"
+    _coord_exit="$(grep -a '^PIKES-NESTED: coordinator_exit=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[^=]*=//' || true)"
+    _qemu_exit="$(_gm qemu_exit)"
+    _guest_wall="$(_gm guest_wall_s)"
+    _build_s="$(_gm build_s)"
+    _serial_bytes="$(_gm serial_bytes)"
+    _binary_sha="$(_gm binary_sha256)"
+    _feat_unstripped="$(_gm feature_binary_unstripped_bytes)"
+    _feat_stripped="$(_gm feature_binary_stripped_bytes)"
+    _verdict=""
+    _reason=""
+    if [ "$_status" = "124" ]; then
+        _verdict="FAIL"; _reason="guest timeout (QEMU killed by timeout)"
+    elif [ "$_timed" = "yes" ]; then
+        _verdict="FAIL"; _reason="container timed out after ${_timeout}s"
+    elif [ "$_status" = "2" ]; then
+        _verdict="FAIL"; _reason="harness error (build/staging/qemu launch); see console.log"
+    elif [ "$_status" != "0" ]; then
+        _verdict="FAIL"; _reason="container exit=$_status (qemu_exit=${_qemu_exit:-?})"
+    elif [ -n "$_coord_exit" ] && [ "$_coord_exit" != "0" ]; then
+        _verdict="FAIL"; _reason="nested court coordinator exit=$_coord_exit (result=${_result:-missing})"
+    elif [ "$_result" != "PASS" ]; then
+        _verdict="FAIL"; _reason="nested court result=${_result:-missing}"
+    elif [ "$(_gm guest_oversize 2>/dev/null || true)" = "yes" ]; then
+        _verdict="FAIL"; _reason="serial log exceeded bound"
+    else
+        _verdict="PASS"; _reason="nested presenter court PASS (QEMU TCG guest, synthetic parent Hyprland 0.57.2 + uinput + llvmpipe; not physical GPU/host input and not parent-desktop security)"
+    fi
+    {
+        printf 'verdict=%s\n' "$_verdict"
+        printf 'reason=%s\n' "$_reason"
+        printf 'nested_result=%s\n' "${_result:-}"
+        printf 'nested_seed=%s\n' "$_seed"
+        printf 'nested_max_seconds=%s\n' "$_max_seconds"
+        printf 'container_exit=%s\n' "$_status"
+        printf 'qemu_exit=%s\n' "${_qemu_exit:-}"
+        printf 'coordinator_exit=%s\n' "${_coord_exit:-}"
+        printf 'guest_wall_s=%s\n' "${_guest_wall:-}"
+        printf 'build_s=%s\n' "${_build_s:-}"
+        printf 'serial_bytes=%s\n' "${_serial_bytes:-}"
+        printf 'binary_sha256=%s\n' "${_binary_sha:-}"
+        printf 'feature_binary_unstripped_bytes=%s\n' "${_feat_unstripped:-}"
+        printf 'feature_binary_stripped_bytes=%s\n' "${_feat_stripped:-}"
+        printf 'kernel_release=%s\n' "$(guest_lock_get kernel_release)"
+        printf 'kernel_image_sha256=%s\n' "$(guest_lock_get kernel_image_sha256)"
+        printf 'initramfs_sha256=%s\n' "$(guest_lock_get initramfs_sha256)"
+        printf 'receipt=%s\n' "$_receipt"
+    } > "$_out/summary.txt"
+    log "nested-court: result=$_verdict ($_reason)"
+    log "nested-court: qemu_version=$(_gm qemu_version); guest_wall=${_guest_wall:-?}s build=${_build_s:-?}s qemu_exit=${_qemu_exit:-?} serial_bytes=${_serial_bytes:-?}"
+    log "nested-court: guest kernel=$(guest_lock_get kernel_release) binary_sha256=${_binary_sha:-?} feature_binary_unstripped=${_feat_unstripped:-?} stripped=${_feat_stripped:-?}"
+    if [ -f "$_receipt" ]; then
+        log "nested-court: receipt lines ($(wc -l < "$_receipt")):"
+        grep -aE '^PIKES-NESTED: (court_start|parent_|input_fixture|drm_selected|authority_nested|transcript|result|summary|coordinator_exit|guest_artifacts|nested_intro|phase_|lua_binding|inner_lock|lua_phase|resource_bounds|interactive_session)' "$_receipt" | head -n 260 || true
+        grep -aE '^PIKES-NESTED: .*(FAIL|ERROR)' "$_receipt" | head -n 60 || true
+    fi
+    log "nested-court: artifacts: $_out"
+    if [ "$_verdict" = "PASS" ]; then
+        return 0
+    fi
+    return 1
+}
+
 cmd_seat_court() {
     need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
     _seed="${PIKES_GUEST_SEAT_SEED:-20261225}"
@@ -2296,6 +2406,7 @@ case "$cmd" in
     drm-smithay-seam) cmd_drm_smithay_seam "$@" ;;
     drm-session-court) cmd_drm_session_court "$@" ;;
     seat-court) cmd_seat_court "$@" ;;
+    nested-court) cmd_nested_court "$@" ;;
     drm-wb-crash) cmd_drm_wb_crash "$@" ;;
     compat-image) cmd_compat_image "$@" ;;
     compat-court) cmd_compat_court "$@" ;;
@@ -2401,6 +2512,13 @@ commands:
               uinput-device kernel input court (real evdev -> authority input
               source IPC, lock isolation and worker/broker recovery; no host
               input/devices, no seatd/logind/libseat/VT)
+  nested-court [--seed N] [--max-seconds N]
+              offline bounded QEMU TCG guest nested presenter court: pinned
+              parent Hyprland 0.57.2 on virtio-gpu 1280x720 + real uinput
+              parent input -> replaceable nested presenter worker -> Pikes
+              authority with real foot/wayland clients, worker kills/recovery,
+              inner lock non-parent-security and interactive Lua-binding
+              session (synthetic guest only; no host devices/physical GPU)
   drm-wb-crash [--case ID] [--case-timeout N] [--case-max-seconds N] [--total-timeout N]
               offline bounded QEMU TCG guest deterministic VKMS writeback
               pending-job failure-boundary reproduction (13 fixed cases, one

@@ -54,3 +54,17 @@ pub mod seat_broker;
 pub mod seat_client;
 #[cfg(feature = "seat-court")]
 pub mod seat_court;
+
+// Replaceable nested presentation backend: a worker process that presents
+// committed scene frames into a fixed 1280x720 parent Wayland xdg_toplevel and
+// forwards parent keyboard/pointer events to the trusted input-source IPC.
+// Non-default; never linked into the production authority by default.
+#[cfg(feature = "nested-presenter")]
+pub mod nested_worker;
+
+// Guest-only bounded nested court coordinator and uinput parent-input fixture.
+// Non-default; never linked into production authority/worker builds.
+#[cfg(feature = "nested-court")]
+pub mod nested_court;
+#[cfg(feature = "nested-court")]
+pub mod nested_input;

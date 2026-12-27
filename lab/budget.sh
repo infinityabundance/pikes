@@ -79,6 +79,21 @@ RENDERER_SLOC=$(awk '
 ' src/backend/software.rs src/backend/worker.rs)
 check_le renderer_sloc "$RENDERER_SLOC" "$RENDERER_SLOC_BUDGET"
 
+# --- Replaceable nested presenter production source (separate, D98) ---------
+NESTED_PRESENTER_SLOC=$(awk '
+    FNR == 1 { skip = 0 }
+    /^[ \t]*#\[cfg\(test\)\]/ { skip = 1; next }
+    skip { next }
+    {
+        t = $0
+        sub(/^[ \t]+/, "", t)
+        if (t == "" || t ~ /^\/\// || t ~ /^\/\*/) next
+        n++
+    }
+    END { print n + 0 }
+' src/backend/nested_worker.rs)
+check_le nested_presenter_sloc "$NESTED_PRESENTER_SLOC" "$NESTED_PRESENTER_SLOC_BUDGET"
+
 # --- External real-Lua compatibility adapter (separate from authority) -------
 find src/compat_adapter src/bin -name '*.rs' | sort > /tmp/budget-adapter-files.txt
 awk '

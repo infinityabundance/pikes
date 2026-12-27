@@ -48,10 +48,19 @@ drm-session-court = ["drm-court", "dep:libc", "dep:wayland-client"]
 # Non-default test/court feature: real ext-session-lock client fixture process
 # (`pikes lock-client`) built with the already-pinned optional wayland-client.
 lock-fixture = ["dep:wayland-client"]
+# Non-default replaceable nested presentation backend: `pikes worker --presenter
+# nested` connects as a parent Wayland client (already-pinned wayland-client),
+# presents committed scene frames into a fixed 1280x720 xdg_toplevel via wl_shm,
+# and forwards parent keyboard/pointer events to the authority's trusted
+# input-source IPC. Never enables parent Wayland logic in the authority.
+nested-presenter = ["dep:wayland-client"]
 # Guest-only seat/virtual-input court: guest-local seat broker owning virtual
 # kernel input devices, real evdev normalization and neutral input-source IPC
 # delivery to the authority. Non-default; never linked into production.
 seat-court = ["drm-session-court", "lock-fixture"]
+# Guest-only bounded nested court coordinator + uinput parent-input fixture.
+# Non-default; never linked into production authority/worker builds.
+nested-court = ["nested-presenter", "seat-court"]
 # Lab-only synthetic input and fault-injection hooks (ct.sock synthetic-key/
 # pointer/modifier commands, arm-fault/output-fault/release-fault, test
 # presenter/ quarantine hooks and worker fault boundary points).

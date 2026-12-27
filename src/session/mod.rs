@@ -2409,6 +2409,13 @@ impl SessionState {
         if let Some(raw) = child_arena_raw {
             cmd.arg("--arena-fd").arg(raw.to_string());
         }
+        if current_presenter == PresenterMode::Nested && self.config.input_source_enabled {
+            // Neutral plumbing: the replaceable worker process (not the
+            // authority) connects to the authority's trusted input-source IPC
+            // and forwards parent-compositor key/pointer events.
+            cmd.arg("--input-socket")
+                .arg(self.runtime_dir.join("input.sock"));
+        }
         #[cfg(feature = "lab-hooks")]
         if let Some(name) = &fault {
             cmd.arg("--fault").arg(name);

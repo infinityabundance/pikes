@@ -123,6 +123,15 @@ fn test_presenter_fail_spec_parser_is_bounded_and_strict() {
     assert_eq!(explicit.mode, PresenterMode::Software);
     assert_eq!(explicit.kind, TestPresenterFailKind::Spawn);
 
+    let nested = TestPresenterFail::parse("nested:exit_start:2").expect("nested spec");
+    assert_eq!(nested.mode, PresenterMode::Nested);
+    assert_eq!(nested.kind, TestPresenterFailKind::ExitStart);
+    assert_eq!(nested.remaining, 2);
+    assert_eq!(nested.label(), "nested:exit_start:2");
+    assert_eq!(PresenterMode::Nested.label(), "nested");
+    assert_eq!(PresenterMode::Nested.code(), 4);
+    assert_eq!(PresenterMode::Nested.fallback_target(), None);
+
     for bad in [
         "",
         "bogus",

@@ -172,6 +172,75 @@ fn accelerated_probe_is_cfg_gated_and_only_under_backend() {
 }
 
 #[test]
+fn replaceable_nested_presenter_is_cfg_gated_and_only_under_backend() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend_mod =
+        fs::read_to_string(manifest.join("src/backend/mod.rs")).expect("read src/backend/mod.rs");
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"nested-presenter\")]\npub mod nested_worker;"),
+        "nested_worker must be gated behind the nested-presenter feature"
+    );
+    assert!(
+        manifest.join("src/backend/nested_worker.rs").is_file(),
+        "nested presenter worker module must live under src/backend"
+    );
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"nested-court\")]\npub mod nested_court;"),
+        "nested_court fixture must be gated behind nested-court"
+    );
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"nested-court\")]\npub mod nested_input;"),
+        "nested_input fixture must be gated behind nested-court"
+    );
+    let mut all_sources = Vec::new();
+    collect_rust_files(&manifest.join("src"), &mut all_sources);
+    for file in all_sources {
+        let rel = file.strip_prefix(&manifest).unwrap_or(&file);
+        if rel == Path::new("src/backend/mod.rs")
+            || rel == Path::new("src/backend/nested_worker.rs")
+            || rel == Path::new("src/backend/nested_court.rs")
+            || rel == Path::new("src/backend/nested_input.rs")
+            || rel == Path::new("src/main.rs")
+        {
+            continue;
+        }
+        let source = fs::read_to_string(&file).expect("read source");
+        for token in ["nested_worker", "nested_court", "nested_input"] {
+            assert!(
+                !source.contains(token),
+                "{} must not reference nested presenter/court module {token:?}",
+                rel.display()
+            );
+        }
+    }
+    // Authority/core/session/input IPC must not carry parent Wayland client
+    // tokens; the nested presenter worker alone owns parent Wayland client I/O.
+    for rel in ["src/core", "src/session"] {
+        let mut files = Vec::new();
+        collect_rust_files(&manifest.join(rel), &mut files);
+        for file in files {
+            let source = fs::read_to_string(&file).expect("read authority source");
+            for token in ["wayland_client", "WAYLAND_DISPLAY", "wl_display"] {
+                assert!(
+                    !source.contains(token),
+                    "{} must not contain parent Wayland client token {token:?}",
+                    file.display()
+                );
+            }
+        }
+    }
+    for rel in ["src/ipc.rs", "src/output.rs", "src/ctl.rs"] {
+        let source = fs::read_to_string(manifest.join(rel)).expect("read authority source");
+        for token in ["wayland_client", "WAYLAND_DISPLAY", "wl_display"] {
+            assert!(
+                !source.contains(token),
+                "{rel} must not contain parent Wayland client token {token:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn accelerated_gl_worker_is_cfg_gated_and_only_under_backend() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let backend_mod =
@@ -462,6 +531,8 @@ fn seat_court_modules_are_cfg_gated_and_only_under_backend() {
             || rel == Path::new("src/backend/seat_broker.rs")
             || rel == Path::new("src/backend/seat_client.rs")
             || rel == Path::new("src/backend/seat_court.rs")
+            || rel == Path::new("src/backend/nested_court.rs")
+            || rel == Path::new("src/backend/nested_input.rs")
             || rel == Path::new("src/main.rs")
         {
             continue;

@@ -50,6 +50,8 @@ pub enum PresenterMode {
     Accelerated,
     /// Feature-gated guest presentation worker mode (synthetic court only).
     Guest,
+    /// Feature-gated nested parent-Wayland presentation worker mode.
+    Nested,
 }
 
 impl PresenterMode {
@@ -58,6 +60,7 @@ impl PresenterMode {
             Self::Software => "software",
             Self::Accelerated => "accelerated",
             Self::Guest => "guest",
+            Self::Nested => "nested",
         }
     }
 
@@ -67,6 +70,7 @@ impl PresenterMode {
             Self::Software => 1,
             Self::Accelerated => 2,
             Self::Guest => 3,
+            Self::Nested => 4,
         }
     }
 
@@ -74,7 +78,7 @@ impl PresenterMode {
     pub fn fallback_target(self) -> Option<PresenterMode> {
         match self {
             Self::Accelerated => Some(Self::Software),
-            Self::Software | Self::Guest => None,
+            Self::Software | Self::Guest | Self::Nested => None,
         }
     }
 }
@@ -437,8 +441,20 @@ mod tests {
     }
 
     #[test]
+    fn nested_presenter_labels_and_codes_are_stable() {
+        assert_eq!(PresenterMode::Nested.label(), "nested");
+        assert_eq!(PresenterMode::Nested.code(), 4);
+        assert_eq!(PresenterMode::Guest.label(), "guest");
+        assert_eq!(PresenterMode::Guest.code(), 3);
+    }
+
+    #[test]
     fn software_and_guest_preferences_never_fall_back() {
-        for preferred in [PresenterMode::Software, PresenterMode::Guest] {
+        for preferred in [
+            PresenterMode::Software,
+            PresenterMode::Guest,
+            PresenterMode::Nested,
+        ] {
             let mut policy = PresenterFallback::new(preferred);
             assert_eq!(preferred.fallback_target(), None);
             for epoch in 2..8 {

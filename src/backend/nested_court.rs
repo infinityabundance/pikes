@@ -1,0 +1,2179 @@
+//! Guest-only bounded nested presentation court coordinator (`nested-court`,
+//! feature `nested-court`).
+//!
+//! Runs inside the disposable QEMU TCG guest against the pinned unmodified
+//! parent compositor (Hyprland 0.57.2 on virtio-gpu/VKMS/llvmpipe). The parent
+//! receives real synthetic kernel input from `/dev/uinput`; the replaceable
+//! Pikes nested presenter worker connects as a parent Wayland client, presents
+//! the 1280x720 inner scene into a fixed 1280x720 xdg_toplevel and forwards
+//! parent keyboard/pointer events to the authority's trusted input-source IPC.
+//! Scenarios: real unmodified foot terminals and a deterministic client inside
+//! the nested session, real keyboard typing and pointer routing/shortcuts,
+//! idle/active/recovering worker kills with inner-session preservation and
+//! outer-window recreation, inner session lock (not securing the parent
+//! desktop), and a scripted interactive session including a configured
+//! external-Lua binding launch. All evidence is guest-local/synthetic; no host
+//! device, physical GPU or physical input is used or claimed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PREFIX: &str = "PIKES-NESTED";
+const W: u32 = 1280;
+const H: u32 = 720;
+const FRAME_BYTES: usize = (W as usize) * (H as usize) * 4;
+const KEY_A: u16 = 30;
+const KEY_B: u16 = 48;
+const KEY_C: u16 = 46;
+const KEY_D: u16 = 32;
+const KEY_E: u16 = 18;
+const KEY_F: u16 = 33;
+const KEY_G: u16 = 34;
+const KEY_H: u16 = 35;
+const KEY_L: u16 = 38;
+const KEY_1: u16 = 2;
+const KEY_2: u16 = 3;
+const KEY_RETURN: u16 = 28;
+const KEY_LEFTALT: u16 = 56;
+const KEY_LEFTMETA: u16 = 125;
+const BTN_LEFT: u16 = 272;
+const LOCK_COLOR: [u8; 4] = [0x33, 0x22, 0x11, 0xFF];
+
+fn emit(key: &str, value: &str) {
+    println!("{PREFIX}: {key}={}", sanitize(value, 700));
+    let _ = io::stdout().flush();
+}
+
+fn sanitize(value: &str, max: usize) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .take(max)
+        .collect()
+}
+
+fn check(cond: bool, msg: impl Into<String>) -> Result<(), String> {
+    if cond {
+        Ok(())
+    } else {
+        Err(msg.into())
+    }
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn write_executable(path: &Path, text: &str) -> Result<(), String> {
+    fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod {}: {e}", path.display()))
+}
+
+fn proc_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: signal 0 probes existence for a validated positive pid.
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    rc == 0
+}
+
+fn proc_cmdline(pid: u32) -> String {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default()
+}
+
+fn find_proc_by_cmdline(needle: &str) -> Option<u32> {
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if proc_cmdline(pid).contains(needle) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn kill9(pid: u32) -> Result<(), String> {
+    if pid == 0 {
+        return Err("refusing to kill pid 0".to_string());
+    }
+    // SAFETY: SIGKILL on a validated positive pid; ESRCH handled as success.
+    let rc = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        return Err(format!("SIGKILL pid {pid}: {e}"));
+    }
+    Ok(())
+}
+
+fn proc_fd_count(pid: u32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+fn proc_rss_kib(pid: u32) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(value) = rest.split_whitespace().next() {
+                if let Ok(kb) = value.parse::<u64>() {
+                    return kb;
+                }
+            }
+        }
+    }
+    0
+}
+
+struct Proc {
+    child: Child,
+    pid: u32,
+    name: &'static str,
+    stdin: Option<ChildStdin>,
+}
+
+impl Proc {
+    fn spawn(mut cmd: Command, name: &'static str, piped: bool) -> Result<Self, String> {
+        cmd.stdin(if piped { Stdio::piped() } else { Stdio::null() });
+        let mut child = cmd.spawn().map_err(|e| format!("spawn {name}: {e}"))?;
+        let pid = child.id();
+        let stdin = if piped {
+            Some(child.stdin.take().ok_or_else(|| format!("{name} stdin"))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            child,
+            pid,
+            name,
+            stdin,
+        })
+    }
+
+    fn send_line(&mut self, line: &str) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| format!("{} has no stdin", self.name))?;
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("write {} stdin: {e}", self.name))
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.try_wait();
+    }
+}
+
+struct Foot {
+    proc: Proc,
+    proof: PathBuf,
+    conn: u64,
+    title: &'static str,
+    expected: Vec<String>,
+}
+
+struct ParentWindow {
+    address: String,
+    pid: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
+
+type PendingParentWindow = (String, bool, Option<(i32, i32)>, Option<(u32, u32)>, u32);
+
+struct Court {
+    exe: PathBuf,
+    base: PathBuf,
+    auth_dir: PathBuf,
+    artifacts: Option<PathBuf>,
+    fifo: File,
+    transcript: Vec<String>,
+    started: Instant,
+    max_seconds: u64,
+    authority: Option<Proc>,
+    auth_log: PathBuf,
+    foots: Vec<Foot>,
+    seat_client: Option<Proc>,
+    lock_client: Option<Proc>,
+    adapter: Option<Proc>,
+    authority_pid: u32,
+    authority_fd_start: usize,
+    authority_rss_start: u64,
+    authority_fd_max: usize,
+    authority_rss_max: u64,
+    screenshots: Vec<String>,
+}
+
+impl Court {
+    fn record(&mut self, line: &str) {
+        let text = format!("[{}] {line}", now_ms());
+        emit("transcript", line);
+        self.transcript.push(text);
+    }
+
+    fn expired(&self, what: &str) -> Result<(), String> {
+        if self.started.elapsed() >= Duration::from_secs(self.max_seconds) {
+            Err(format!("court max_seconds exceeded before {what}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn status(&self) -> Result<BTreeMap<String, String>, String> {
+        crate::ctl::status(&self.auth_dir).map_err(|e| format!("ctl status: {e}"))
+    }
+
+    fn ctl(&self, cmd: &str) -> Result<String, String> {
+        crate::ctl::ctl_request(&self.auth_dir, cmd).map_err(|e| format!("ctl {cmd}: {e}"))
+    }
+
+    fn wait_status<F: FnMut(&BTreeMap<String, String>) -> bool>(
+        &mut self,
+        timeout: Duration,
+        what: &str,
+        mut pred: F,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut last = BTreeMap::new();
+        loop {
+            if let Ok(st) = self.status() {
+                if pred(&st) {
+                    self.sample_authority();
+                    return Ok(st);
+                }
+                last = st;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timeout waiting for {what}; phase={:?} epoch={:?} restoring={:?} worker={:?} lock={:?} err={:?}",
+                    last.get("phase"),
+                    last.get("epoch"),
+                    last.get("restoring"),
+                    last.get("worker_pid"),
+                    last.get("lock_phase"),
+                    last.get("last_worker_error")
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn sample_authority(&mut self) {
+        let pid = self.authority_pid;
+        if pid == 0 {
+            return;
+        }
+        let fd = proc_fd_count(pid);
+        let rss = proc_rss_kib(pid);
+        self.authority_fd_max = self.authority_fd_max.max(fd);
+        self.authority_rss_max = self.authority_rss_max.max(rss);
+    }
+
+    fn uinput(&mut self, line: &str) -> Result<(), String> {
+        self.fifo
+            .write_all(line.as_bytes())
+            .and_then(|_| self.fifo.write_all(b"\n"))
+            .and_then(|_| self.fifo.flush())
+            .map_err(|e| format!("write input fifo: {e}"))?;
+        std::thread::sleep(Duration::from_millis(35));
+        Ok(())
+    }
+
+    fn key_tap(&mut self, code: u16) -> Result<(), String> {
+        self.uinput(&format!("tap {code}"))?;
+        std::thread::sleep(Duration::from_millis(25));
+        Ok(())
+    }
+
+    fn type_keys(&mut self, keys: &[u16]) -> Result<(), String> {
+        for key in keys {
+            self.key_tap(*key)?;
+        }
+        Ok(())
+    }
+
+    fn combo(&mut self, modifier: u16, key: u16) -> Result<(), String> {
+        self.uinput(&format!("key {modifier} press"))?;
+        std::thread::sleep(Duration::from_millis(60));
+        self.key_tap(key)?;
+        std::thread::sleep(Duration::from_millis(40));
+        self.uinput(&format!("key {modifier} release"))?;
+        std::thread::sleep(Duration::from_millis(60));
+        Ok(())
+    }
+
+    fn hyprctl(&self, args: &[&str]) -> Result<String, String> {
+        let out = Command::new("hyprctl")
+            .args(args)
+            .output()
+            .map_err(|e| format!("hyprctl {:?}: {e}", args))?;
+        if !out.status.success() {
+            return Err(format!(
+                "hyprctl {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    fn parent_windows(&self) -> Result<Vec<ParentWindow>, String> {
+        let text = self.hyprctl(&["clients"])?;
+        let mut out = Vec::new();
+        let mut current: Option<PendingParentWindow> = None;
+        let mut finish = |cur: &Option<PendingParentWindow>| {
+            if let Some((addr, mapped, at, size, pid)) = cur {
+                if *mapped {
+                    if let (Some((x, y)), Some((w, h))) = (at, size) {
+                        out.push(ParentWindow {
+                            address: addr.clone(),
+                            pid: *pid,
+                            x: *x,
+                            y: *y,
+                            w: *w,
+                            h: *h,
+                        });
+                    }
+                }
+            }
+        };
+        for line in text.lines() {
+            if line.starts_with("Window ") {
+                finish(&current);
+                let addr = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                current = Some((addr, false, None, None, 0));
+                continue;
+            }
+            let Some((addr, mapped, at, size, pid)) = current.as_mut() else {
+                continue;
+            };
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("class:") {
+                if v.trim() != "pikes" {
+                    current = None;
+                    continue;
+                }
+            } else if let Some(v) = trimmed.strip_prefix("mapped:") {
+                *mapped = v.trim() == "1";
+            } else if let Some(v) = trimmed.strip_prefix("at:") {
+                let parts: Vec<&str> = v.trim().split(',').collect();
+                if parts.len() == 2 {
+                    if let (Ok(x), Ok(y)) = (parts[0].trim().parse(), parts[1].trim().parse()) {
+                        *at = Some((x, y));
+                    }
+                }
+            } else if let Some(v) = trimmed.strip_prefix("size:") {
+                let parts: Vec<&str> = v.trim().split(',').collect();
+                if parts.len() == 2 {
+                    if let (Ok(w), Ok(h)) = (parts[0].trim().parse(), parts[1].trim().parse()) {
+                        *size = Some((w, h));
+                    }
+                }
+            } else if let Some(v) = trimmed.strip_prefix("pid:") {
+                *pid = v.trim().parse().unwrap_or(0);
+            }
+            let _ = addr;
+        }
+        finish(&current);
+        Ok(out)
+    }
+
+    fn wait_pikes_window(
+        &mut self,
+        timeout: Duration,
+        want_pid: Option<u32>,
+    ) -> Result<ParentWindow, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let last = match self.parent_windows() {
+                Ok(windows) => {
+                    let last = format!(
+                        "windows={}",
+                        windows
+                            .iter()
+                            .map(|w| format!(
+                                "{}@{}x{}:{},{},pid={}",
+                                w.address, w.w, w.h, w.x, w.y, w.pid
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(";")
+                    );
+                    for w in windows {
+                        if want_pid.is_some_and(|pid| w.pid != 0 && w.pid != pid) {
+                            continue;
+                        }
+                        if w.w == W && w.h == H {
+                            return Ok(w);
+                        }
+                    }
+                    last
+                }
+                Err(e) => e,
+            };
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timeout waiting for parent pikes 1280x720 window; {last}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn cursorpos(&self) -> Result<(i32, i32), String> {
+        let text = self.hyprctl(&["cursorpos"])?;
+        let line = text.lines().next().unwrap_or("").trim();
+        let mut parts = line.split(',');
+        let x_raw: String = parts
+            .next()
+            .ok_or_else(|| format!("cursorpos missing x: {line}"))?
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        let y_raw: String = parts
+            .next()
+            .ok_or_else(|| format!("cursorpos missing y: {line}"))?
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        Ok((
+            x_raw.parse().map_err(|_| format!("cursorpos x: {line}"))?,
+            y_raw.parse().map_err(|_| format!("cursorpos y: {line}"))?,
+        ))
+    }
+
+    fn move_cursor(&mut self, target_x: i32, target_y: i32) -> Result<(i32, i32), String> {
+        for _ in 0..16 {
+            let (x, y) = self.cursorpos()?;
+            let dx = target_x - x;
+            let dy = target_y - y;
+            if dx.abs() <= 2 && dy.abs() <= 2 {
+                return Ok((x, y));
+            }
+            self.uinput(&format!(
+                "rel {} {}",
+                dx.clamp(-2000, 2000),
+                dy.clamp(-2000, 2000)
+            ))?;
+            std::thread::sleep(Duration::from_millis(70));
+        }
+        self.cursorpos()
+    }
+
+    fn active_class(&self) -> String {
+        let Ok(text) = self.hyprctl(&["activewindow"]) else {
+            return String::new();
+        };
+        for line in text.lines() {
+            if let Some(v) = line.trim().strip_prefix("class:") {
+                return v.trim().to_string();
+            }
+        }
+        String::new()
+    }
+
+    fn ensure_parent_focus(&mut self) -> Result<ParentWindow, String> {
+        let win = self.wait_pikes_window(Duration::from_secs(20), None)?;
+        if self.active_class() == "pikes" {
+            return Ok(win);
+        }
+        let cx = win.x + (win.w / 2) as i32;
+        let cy = win.y + (win.h / 2) as i32;
+        self.move_cursor(cx, cy)?;
+        self.uinput(&format!("btn {BTN_LEFT} press"))?;
+        self.uinput(&format!("btn {BTN_LEFT} release"))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if self.active_class() == "pikes" {
+                return Ok(win);
+            }
+            let addr = win.address.clone();
+            let _ = self.hyprctl(&["dispatch", &format!("focuswindow address:{addr}")]);
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        Err(format!(
+            "could not focus parent pikes window {} (active class={:?})",
+            win.address,
+            self.active_class()
+        ))
+    }
+
+    fn headless_frame(&self) -> Result<Vec<u8>, String> {
+        let path = self.auth_dir.join("headless-0.frame");
+        let file = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        match crate::output::read_frame(&file, FRAME_BYTES)
+            .map_err(|e| format!("read output: {e}"))?
+        {
+            Some((hdr, pixels))
+                if hdr.width == W && hdr.height == H && pixels.len() == FRAME_BYTES =>
+            {
+                Ok(pixels)
+            }
+            Some((hdr, _)) => Err(format!(
+                "unexpected headless geometry {}x{}",
+                hdr.width, hdr.height
+            )),
+            None => Err("headless frame not yet published".to_string()),
+        }
+    }
+
+    fn wait_headless<F: FnMut(&[u8]) -> bool>(
+        &mut self,
+        timeout: Duration,
+        what: &str,
+        mut pred: F,
+    ) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut last_err = String::new();
+        loop {
+            if let Ok(st) = self.status() {
+                if st.get("restoring").map(String::as_str) == Some("0")
+                    && st.get("in_flight").map(String::as_str) == Some("0")
+                {
+                    match self.headless_frame() {
+                        Ok(pixels) => {
+                            if pred(&pixels) {
+                                return Ok(pixels);
+                            }
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timeout waiting for output {what} ({last_err}); status={:?}",
+                    self.status().ok()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn grim_ppm(&self, path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+        let _ = fs::remove_file(path);
+        let out = Command::new("grim")
+            .arg("-t")
+            .arg("ppm")
+            .arg(path)
+            .output()
+            .map_err(|e| format!("spawn grim: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "grim failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let data = fs::read(path).map_err(|e| format!("read ppm: {e}"))?;
+        parse_ppm(&data)
+    }
+
+    fn screenshot_png(&mut self, name: &str) -> Option<String> {
+        let dir = self.artifacts.clone()?;
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join(format!("{name}.png"));
+        let ok = Command::new("grim")
+            .arg(&path)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            let text = path.display().to_string();
+            self.screenshots.push(text.clone());
+            Some(text)
+        } else {
+            None
+        }
+    }
+
+    fn verify_outer_matches_inner(&mut self, label: &str, inner: &[u8]) -> Result<u64, String> {
+        let win = self.wait_pikes_window(Duration::from_secs(10), None)?;
+        let ppm_path = self.base.join(format!("{label}.ppm"));
+        let (pw, ph, rgb) = self.grim_ppm(&ppm_path)?;
+        let mut mismatches = 0u64;
+        let win_x = win.x.max(0) as u32;
+        let win_y = win.y.max(0) as u32;
+        if win_x + W > pw || win_y + H > ph {
+            return Err(format!(
+                "parent window at {win_x},{win_y} size {W}x{H} outside grim {pw}x{ph}"
+            ));
+        }
+        for y in 0..H {
+            for x in 0..W {
+                let src = (y as usize * W as usize + x as usize) * 4;
+                let dst = ((win_y + y) as usize * pw as usize + (win_x + x) as usize) * 3;
+                let inner_rgb = [inner[src + 2], inner[src + 1], inner[src]];
+                if inner_rgb != [rgb[dst], rgb[dst + 1], rgb[dst + 2]] {
+                    mismatches += 1;
+                }
+            }
+        }
+        let _ = self.screenshot_png(label);
+        if mismatches != 0 {
+            return Err(format!(
+                "outer {label} grim pixels differ from inner headless output in {mismatches} pixels"
+            ));
+        }
+        Ok(mismatches)
+    }
+
+    fn spawn_authority(&mut self) -> Result<(), String> {
+        let log_out = self.base.join("authority.out");
+        let log_err = self.base.join("authority.err");
+        let stdout = File::create(&log_out).map_err(|e| format!("authority stdout: {e}"))?;
+        let stderr = File::create(&log_err).map_err(|e| format!("authority stderr: {e}"))?;
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg("session")
+            .arg("--runtime-dir")
+            .arg(&self.auth_dir)
+            .arg("--presenter")
+            .arg("nested")
+            .arg("--output-size")
+            .arg(format!("{W}x{H}"))
+            .arg("--wm")
+            .arg("--input-source")
+            .arg("--trusted-input-source")
+            .arg(&self.exe)
+            .arg("--trusted-locker")
+            .arg(&self.exe)
+            .arg("--worker-stall-ms")
+            .arg("30000")
+            .arg("--worker-retire-grace-ms")
+            .arg("3000")
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+        let proc = Proc::spawn(cmd, "authority", false)?;
+        self.authority_pid = proc.pid;
+        self.authority = Some(proc);
+        self.auth_log = log_err;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while !self.auth_dir.join("ready").exists() {
+            if Instant::now() >= deadline {
+                return Err("timeout waiting for authority ready marker".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let st = self.wait_status(
+            Duration::from_secs(30),
+            "authority running with nested worker",
+            |s| {
+                s.get("phase").is_some_and(|v| v == "running")
+                    && s.get("worker_presenter").is_some_and(|v| v == "nested")
+                    && s.get("worker_pid").is_some_and(|v| v != "0")
+                    && s.get("restoring").is_some_and(|v| v == "0")
+            },
+        )?;
+        check(
+            st.get("presenter_preferred").map(String::as_str) == Some("nested"),
+            format!("expected presenter_preferred=nested, got {st:?}"),
+        )?;
+        self.wait_status(
+            Duration::from_secs(10),
+            "nested worker input source attached",
+            |s| {
+                s.get("input_source_connected").map(String::as_str) == Some("1")
+                    && s.get("input_source_name").map(String::as_str) == Some("pikes-nested")
+            },
+        )?;
+        let win = self.wait_pikes_window(Duration::from_secs(30), None)?;
+        let pid = self.authority_pid;
+        self.authority_fd_start = proc_fd_count(pid);
+        self.authority_fd_max = self.authority_fd_start;
+        self.authority_rss_start = proc_rss_kib(pid);
+        self.authority_rss_max = self.authority_rss_start;
+        self.record(&format!(
+            "authority_nested_started worker_presenter=nested input_source=pikes-nested outer_window={}@{}x{}:{},{}",
+            win.address, win.w, win.h, win.x, win.y
+        ));
+        Ok(())
+    }
+
+    fn spawn_foot(&mut self, name: &'static str, title: &'static str) -> Result<usize, String> {
+        let dir = self.base.join(name);
+        let home = dir.join("home");
+        let config = home.join("config");
+        let cache = home.join("cache");
+        for d in [&config, &cache, &dir] {
+            fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
+        }
+        let proof = dir.join("proof.txt");
+        let _ = fs::remove_file(&proof);
+        let script = dir.join("fixture.sh");
+        write_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf 'PIKES-TERMINAL-READY\\n'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> {proof}\n  printf 'MARKER:%s\\n' \"$line\"\ndone\n",
+                proof = sh_quote(&proof)
+            ),
+        )?;
+        let log = dir.join("foot.log");
+        let out = dir.join("foot.out");
+        let logf = File::create(&log).map_err(|e| format!("foot log: {e}"))?;
+        let outf = File::create(&out).map_err(|e| format!("foot out: {e}"))?;
+        let mut cmd = Command::new("foot");
+        cmd.arg("-o")
+            .arg("font=DejaVu Sans Mono:size=8")
+            .arg("-o")
+            .arg("pad=0x0")
+            .arg("-o")
+            .arg("csd.preferred=none")
+            .arg("-w")
+            .arg(format!("{W}x{H}"))
+            .arg("-D")
+            .arg(&dir)
+            .arg("/bin/sh")
+            .arg(&script)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_RUNTIME_DIR", &self.auth_dir)
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .env("TERM", "xterm-256color")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("TMPDIR", "/tmp/tmp")
+            .stdout(Stdio::from(outf))
+            .stderr(Stdio::from(logf));
+        let proc = Proc::spawn(cmd, "foot", false)?;
+        let pid = proc.pid;
+        self.record(&format!(
+            "open_terminal name={name} title={title} pid={pid}"
+        ));
+        self.foots.push(Foot {
+            proc,
+            proof,
+            conn: 0,
+            title,
+            expected: Vec::new(),
+        });
+        let idx = self.foots.len() - 1;
+        let want_windows = self.foots.len();
+        let st = self.wait_status(
+            Duration::from_secs(30),
+            "foot mapped in inner session",
+            |s| {
+                s.get("wm_windows")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .is_some_and(|n| n >= want_windows)
+                    && s.get("accepted_connections")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_some_and(|n| n >= want_windows as u64)
+            },
+        )?;
+        let known: BTreeSet<u64> = self
+            .foots
+            .iter()
+            .map(|f| f.conn)
+            .filter(|c| *c != 0)
+            .collect();
+        let layout = parse_layout(&st)?;
+        let conn = layout
+            .iter()
+            .find(|e| !known.contains(&e.connection))
+            .map(|e| e.connection)
+            .ok_or_else(|| format!("could not assign connection id for {name}: {layout:?}"))?;
+        self.foots[idx].conn = conn;
+        self.record(&format!(
+            "terminal_mapped name={name} pid={} conn={conn} wm_windows={:?} accepted_connections={:?}",
+            self.foots[idx].proc.pid,
+            st.get("wm_windows"),
+            st.get("accepted_connections")
+        ));
+        Ok(idx)
+    }
+
+    fn spawn_seat_client(&mut self) -> Result<(u64, PathBuf), String> {
+        let dir = self.base.join("seat-client");
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir seat-client: {e}"))?;
+        let proof = dir.join("proof.txt");
+        let _ = fs::remove_file(&proof);
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg("seat-client")
+            .arg("--socket")
+            .arg(self.auth_dir.join("wayland-0"))
+            .arg("--proof")
+            .arg(&proof)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let proc = Proc::spawn(cmd, "seat-client", true)?;
+        let pid = proc.pid;
+        self.seat_client = Some(proc);
+        wait_file_contains(
+            &proof,
+            "ready pid=",
+            Duration::from_secs(15),
+            "seat-client ready",
+        )?;
+        let surface = parse_surface_id(&fs::read_to_string(&proof).unwrap_or_default())
+            .ok_or_else(|| "seat-client proof missing surface".to_string())?;
+        if let Some(proc) = self.seat_client.as_mut() {
+            proc.send_line("COMMIT 1")?;
+        }
+        wait_file_contains(
+            &proof,
+            "commit frame=1",
+            Duration::from_secs(20),
+            "seat-client frame 1",
+        )?;
+        let want = self.foots.len() + 1;
+        let st = self.wait_status(
+            Duration::from_secs(30),
+            "deterministic client mapped",
+            |s| {
+                s.get("wm_windows")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .is_some_and(|n| n >= want)
+                    && s.get("accepted_connections")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_some_and(|n| n >= want as u64)
+            },
+        )?;
+        let known: BTreeSet<u64> = self.foots.iter().map(|f| f.conn).collect();
+        let layout = parse_layout(&st)?;
+        let conn = layout
+            .iter()
+            .find(|e| !known.contains(&e.connection) && e.surface == surface)
+            .or_else(|| layout.iter().find(|e| !known.contains(&e.connection)))
+            .map(|e| e.connection)
+            .ok_or_else(|| "could not assign seat-client connection".to_string())?;
+        self.record(&format!(
+            "deterministic_client_mapped pid={pid} surface={surface} conn={conn}"
+        ));
+        Ok((conn, proof))
+    }
+
+    fn focus_foot(&mut self, idx: usize) -> Result<(), String> {
+        let conn = self.foots[idx].conn;
+        let want = format!("{conn}:");
+        for _ in 0..8 {
+            let st = self.status()?;
+            let focus = st.get("keyboard_focus").cloned().unwrap_or_default();
+            if focus.starts_with(&want) {
+                return Ok(());
+            }
+            let layout = parse_layout(&st).unwrap_or_default();
+            let cur = focus
+                .split(':')
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let cur_idx = layout.iter().position(|e| e.connection == cur);
+            let target_idx = layout.iter().position(|e| e.connection == conn);
+            let key = match (cur_idx, target_idx) {
+                (Some(c), Some(t)) if t < c => KEY_H,
+                _ => KEY_L,
+            };
+            self.combo(KEY_LEFTALT, key)?;
+            // Under TCG the parent compositor may batch chord delivery; wait
+            // for the authority to report the observed focus transition before
+            // sending the next step so cycling cannot overshoot the target.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let step = self.status()?;
+                let next_focus = step.get("keyboard_focus").cloned().unwrap_or_default();
+                if next_focus != focus {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+        let st = self.status()?;
+        check(
+            st.get("keyboard_focus")
+                .is_some_and(|f| f.starts_with(&want)),
+            format!(
+                "could not focus foot conn {conn}: status focus={:?}",
+                st.get("keyboard_focus")
+            ),
+        )
+    }
+
+    fn type_into_foot(&mut self, idx: usize, keys: &[u16], line: &str) -> Result<(), String> {
+        self.ensure_parent_focus()?;
+        self.focus_foot(idx)?;
+        self.type_keys(keys)?;
+        self.key_tap(KEY_RETURN)?;
+        self.foots[idx].expected.push(line.to_string());
+        let expected = self.foots[idx].expected.clone();
+        wait_proof_lines(
+            &self.foots[idx].proof,
+            &expected,
+            Duration::from_secs(20),
+            &format!("foot {} line {line}", self.foots[idx].title),
+        )?;
+        self.record(&format!(
+            "type_text foot={} pid={} line={} keys={} proof_lines={}",
+            self.foots[idx].title,
+            self.foots[idx].proc.pid,
+            line,
+            keys.len(),
+            expected.len()
+        ));
+        Ok(())
+    }
+
+    fn kill_worker_once(&mut self, label: &str) -> Result<(ParentWindow, Vec<u8>), String> {
+        let before = self.status()?;
+        let old_pid: u32 = before
+            .get("worker_pid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let old_epoch: u64 = before
+            .get("epoch")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let old_win = self.wait_pikes_window(Duration::from_secs(10), None)?;
+        check(old_pid != 0, "no worker pid to kill")?;
+        kill9(old_pid)?;
+        let recover_start = Instant::now();
+        let st = self.wait_status(
+            Duration::from_secs(40),
+            &format!("worker recovery after {label} kill"),
+            |s| {
+                let pid = s
+                    .get("worker_pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let epoch = s
+                    .get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                pid != 0
+                    && pid != old_pid
+                    && epoch > old_epoch
+                    && s.get("phase").is_some_and(|v| v == "running")
+                    && s.get("restoring").is_some_and(|v| v == "0")
+            },
+        )?;
+        self.wait_status(
+            Duration::from_secs(10),
+            &format!("nested input source reattached after {label}"),
+            |s| {
+                s.get("input_source_connected").map(String::as_str) == Some("1")
+                    && s.get("input_source_name").map(String::as_str) == Some("pikes-nested")
+            },
+        )?;
+        let new_pid = st.get("worker_pid").cloned().unwrap_or_default();
+        let new_epoch = st.get("epoch").cloned().unwrap_or_default();
+        let new_win =
+            self.wait_pikes_window(Duration::from_secs(15), Some(new_pid.parse().unwrap_or(0)))?;
+        let elapsed_ms = recover_start.elapsed().as_millis();
+        let detect_us = st.get("last_detect_us").cloned().unwrap_or_default();
+        let recover_us = st.get("last_recover_us").cloned().unwrap_or_default();
+        let _ = self.screenshot_png(&format!("{label}-recovered"));
+        self.record(&format!(
+            "worker_kill label={label} old_worker_pid={old_pid} old_epoch={old_epoch} new_worker_pid={new_pid} new_epoch={new_epoch} detect_us={detect_us} recover_us={recover_us} wall_recover_ms={elapsed_ms} old_window={} pid={} new_window={} pid={}@{}x{}:{},{} outer_window_recreated=yes",
+            old_win.address, old_win.pid, new_win.address, new_win.pid, new_win.w, new_win.h, new_win.x, new_win.y
+        ));
+        let pixels =
+            self.wait_headless(Duration::from_secs(20), "restored frame", |p| !p.is_empty())?;
+        Ok((new_win, pixels))
+    }
+
+    fn verify_preservation(
+        &mut self,
+        label: &str,
+        before_conns: &str,
+        before_accepted: &str,
+        before_proofs: &[Vec<String>],
+        before_pids: &[u32],
+    ) -> Result<(), String> {
+        let st = self.status()?;
+        check(
+            st.get("active_connection_ids").map(String::as_str) == Some(before_conns),
+            format!(
+                "{label}: connection identity changed: before={before_conns} after={:?}",
+                st.get("active_connection_ids")
+            ),
+        )?;
+        check(
+            st.get("accepted_connections").map(String::as_str) == Some(before_accepted),
+            format!(
+                "{label}: accepted_connections changed: before={before_accepted} after={:?}",
+                st.get("accepted_connections")
+            ),
+        )?;
+        for (i, foot) in self.foots.iter().enumerate() {
+            if i >= before_proofs.len() {
+                break;
+            }
+            let pid = foot.proc.pid;
+            check(
+                proc_alive(pid) && pid == before_pids[i],
+                format!(
+                    "{label}: terminal {} pid changed/died ({pid} vs {})",
+                    foot.title, before_pids[i]
+                ),
+            )?;
+            let text = fs::read_to_string(&foot.proof).unwrap_or_default();
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            check(
+                lines == before_proofs[i],
+                format!(
+                    "{label}: terminal {} proof changed: {:?} vs {:?}",
+                    foot.title, lines, before_proofs[i]
+                ),
+            )?;
+        }
+        if let Some(client) = self.seat_client.as_mut() {
+            check(
+                client.alive(),
+                format!("{label}: deterministic client died"),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn snapshot_foots(&self) -> (Vec<Vec<String>>, Vec<u32>) {
+        let proofs = self
+            .foots
+            .iter()
+            .map(|f| {
+                fs::read_to_string(&f.proof)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect();
+        let pids = self.foots.iter().map(|f| f.proc.pid).collect();
+        (proofs, pids)
+    }
+
+    fn verify_native_scene_and_pointer(&mut self) -> Result<(), String> {
+        let (conn, proof) = self.spawn_seat_client()?;
+        std::thread::sleep(Duration::from_millis(250));
+        let st = self.wait_status(Duration::from_secs(15), "three inner windows", |s| {
+            s.get("wm_windows").map(String::as_str) == Some("3")
+        })?;
+        let layout = parse_layout(&st)?;
+        let entry = layout
+            .iter()
+            .find(|e| e.connection == conn)
+            .ok_or_else(|| "seat-client layout entry missing".to_string())?;
+        let win = self.ensure_parent_focus()?;
+        let tx = win.x + entry.x + (entry.tile_w / 2).max(1) as i32;
+        let ty = win.y + entry.y + (entry.tile_h / 2).max(1) as i32;
+        let (cx, cy) = self.move_cursor(tx, ty)?;
+        self.record(&format!(
+            "pointer_move parent_target={tx},{ty} cursor={cx},{cy} inner_tile={},{},{},{}",
+            entry.x, entry.y, entry.tile_w, entry.tile_h
+        ));
+        wait_file_contains(
+            &proof,
+            "pointer-enter serial=",
+            Duration::from_secs(15),
+            "pointer enter deterministic client",
+        )?;
+        self.uinput(&format!("btn {BTN_LEFT} press"))?;
+        self.uinput(&format!("btn {BTN_LEFT} release"))?;
+        wait_file_contains(
+            &proof,
+            "button=272 state=1",
+            Duration::from_secs(15),
+            "pointer button press",
+        )?;
+        wait_file_contains(
+            &proof,
+            "button=272 state=0",
+            Duration::from_secs(15),
+            "pointer button release",
+        )?;
+        self.record(&format!(
+            "pointer_click routed_to_conn={conn} tile={},{} proof=pointer_enter+button272",
+            entry.x, entry.y
+        ));
+
+        // Workspace shortcut through parent input: Alt+2 then Alt+1.
+        self.combo(KEY_LEFTALT, KEY_2)?;
+        let st2 = self.wait_status(
+            Duration::from_secs(10),
+            "workspace 2 via parent Alt+2",
+            |s| s.get("workspace").map(String::as_str) == Some("2"),
+        )?;
+        self.record(&format!(
+            "workspace_switch Alt+2 workspace={:?}",
+            st2.get("workspace")
+        ));
+        self.combo(KEY_LEFTALT, KEY_1)?;
+        self.wait_status(
+            Duration::from_secs(10),
+            "workspace 1 via parent Alt+1",
+            |s| s.get("workspace").map(String::as_str) == Some("1"),
+        )?;
+
+        // Focus next (Alt+L) changes inner keyboard focus.
+        let before_focus = self
+            .status()?
+            .get("keyboard_focus")
+            .cloned()
+            .unwrap_or_default();
+        self.combo(KEY_LEFTALT, KEY_L)?;
+        let after = self.wait_status(
+            Duration::from_secs(10),
+            "focus change via parent Alt+L",
+            |s| {
+                s.get("keyboard_focus")
+                    .map(|v| v != &before_focus)
+                    .unwrap_or(false)
+            },
+        )?;
+        self.record(&format!(
+            "focus_shortcut Alt+L before={before_focus} after={:?}",
+            after.get("keyboard_focus")
+        ));
+
+        // Float toggle (Alt+F) and fullscreen toggle (Alt+Return).
+        let focus_after = after.get("keyboard_focus").cloned().unwrap_or_default();
+        let before_geo = layout_geometry(&self.status()?, &focus_after);
+        self.combo(KEY_LEFTALT, KEY_F)?;
+        let st_float = self.wait_status(
+            Duration::from_secs(6),
+            "float toggle via parent Alt+F",
+            |s| layout_geometry(s, &focus_after) != before_geo,
+        )?;
+        let float_geo = layout_geometry(&st_float, &focus_after);
+        // Output 1280x720, no layers: 2/3 floating rect centered.
+        let expected_float = Some((213, 120, 853, 480));
+        check(
+            float_geo == expected_float,
+            format!(
+                "float toggle geometry {float_geo:?} != expected {expected_float:?} (before={before_geo:?})"
+            ),
+        )?;
+        self.record(&format!(
+            "float_toggle Alt+F geometry_before={before_geo:?} geometry_after={float_geo:?} expected={expected_float:?}"
+        ));
+        self.combo(KEY_LEFTALT, KEY_F)?;
+        self.wait_status(Duration::from_secs(6), "float toggle off via Alt+F", |s| {
+            layout_geometry(s, &focus_after) == before_geo
+        })?;
+        self.combo(KEY_LEFTALT, KEY_RETURN)?;
+        let st_fs = self.wait_status(
+            Duration::from_secs(6),
+            "fullscreen toggle via parent Alt+Return",
+            |s| layout_geometry(s, &focus_after) == Some((0, 0, W, H)),
+        )?;
+        let fs_geo = layout_geometry(&st_fs, &focus_after);
+        self.record(&format!(
+            "fullscreen_toggle Alt+Return geometry={fs_geo:?} visible={:?}",
+            st_fs.get("wm_visible")
+        ));
+        self.combo(KEY_LEFTALT, KEY_RETURN)?;
+        self.wait_status(
+            Duration::from_secs(6),
+            "fullscreen toggled off via Alt+Return",
+            |s| layout_geometry(s, &focus_after) != Some((0, 0, W, H)),
+        )?;
+        let inner = self.wait_headless(Duration::from_secs(10), "scene after shortcuts", |p| {
+            !p.is_empty()
+        })?;
+        self.verify_outer_matches_inner("after-shortcuts", &inner)?;
+        self.record("outer_matches_inner after-shortcuts mismatches=0");
+        Ok(())
+    }
+
+    fn lock_phase(&mut self) -> Result<(), String> {
+        let dir = self.base.join("lock");
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir lock: {e}"))?;
+        let status_path = dir.join("status.txt");
+        let input_proof = dir.join("input.txt");
+        let unlock_file = dir.join("unlock.txt");
+        let _ = fs::remove_file(&status_path);
+        let _ = fs::remove_file(&input_proof);
+        let _ = fs::remove_file(&unlock_file);
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg("lock-client")
+            .arg("--socket")
+            .arg(self.auth_dir.join("wayland-0-lock"))
+            .arg("--color")
+            .arg("#112233")
+            .arg("--width")
+            .arg(W.to_string())
+            .arg("--height")
+            .arg(H.to_string())
+            .arg("--status")
+            .arg(&status_path)
+            .arg("--input-proof")
+            .arg(&input_proof)
+            .arg("--unlock-file")
+            .arg(&unlock_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let proc = Proc::spawn(cmd, "lock-client", false)?;
+        let lock_pid = proc.pid;
+        self.lock_client = Some(proc);
+        let st = self.wait_status(Duration::from_secs(25), "inner lock acquired", |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
+        })?;
+        let locked = self.wait_headless(Duration::from_secs(15), "locked solid output", |p| {
+            p.as_chunks::<4>().0.iter().all(|px| px == &LOCK_COLOR)
+        })?;
+        self.verify_outer_matches_inner("inner-locked", &locked)?;
+        self.record(&format!(
+            "inner_lock_engaged lock_phase={:?} lock_pid={lock_pid} lock_surface_keys={:?} outer_window_shows_lock=yes",
+            st.get("lock_phase"), st.get("lock_surface_keys")
+        ));
+
+        let (proofs_before, _) = self.snapshot_foots();
+        self.ensure_parent_focus()?;
+        self.type_keys(&[KEY_A, KEY_B, KEY_C])?;
+        std::thread::sleep(Duration::from_millis(400));
+        for (i, foot) in self.foots.iter().enumerate() {
+            let lines: Vec<String> = fs::read_to_string(&foot.proof)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            check(
+                lines == proofs_before[i],
+                format!(
+                    "inner lock: ordinary foot {} received input: {:?}",
+                    foot.title, lines
+                ),
+            )?;
+        }
+        let lock_input = fs::read_to_string(&input_proof).unwrap_or_default();
+        check(
+            lock_input.contains("key 30 1") && lock_input.contains("key 30 0"),
+            format!("inner lock: lock surface did not receive isolated input: {lock_input:?}"),
+        )?;
+        self.record(&format!(
+            "inner_lock_input_isolation ordinary_clients_unchanged=yes lock_surface_key_events={}",
+            lock_input.lines().filter(|l| l.starts_with("key ")).count()
+        ));
+
+        // Inner lock does not secure the parent desktop: real parent input
+        // still moves the parent compositor cursor.
+        let (cx0, cy0) = self.cursorpos()?;
+        self.uinput("rel 40 30")?;
+        std::thread::sleep(Duration::from_millis(200));
+        let (cx1, cy1) = self.cursorpos()?;
+        check(
+            (cx0, cy0) != (cx1, cy1),
+            format!("parent cursor did not move during inner lock: ({cx0},{cy0})"),
+        )?;
+        self.record(&format!(
+            "inner_lock_does_not_secure_parent_desktop parent_cursor=({cx0},{cy0})->({cx1},{cy1}) parent_input_active=yes"
+        ));
+
+        // Kill nested worker while inner lock is active.
+        let (_, locked_after_kill) = self.kill_worker_once("locked-kill")?;
+        let st_after = self.status()?;
+        check(
+            st_after.get("lock_phase").map(String::as_str) == Some("locked")
+                && st_after.get("locked").map(String::as_str) == Some("1"),
+            format!(
+                "lock state changed across worker recovery: {:?}",
+                st_after.get("lock_phase")
+            ),
+        )?;
+        let locked_after_kill =
+            self.wait_headless(Duration::from_secs(15), "locked restored frame", |p| {
+                p == locked_after_kill.as_slice()
+            })?;
+        self.verify_outer_matches_inner("locked-recovered", &locked_after_kill)?;
+        let status_text = fs::read_to_string(&status_path).unwrap_or_default();
+        check(
+            status_text.contains("locked"),
+            format!("lock-client status changed across recovery: {status_text:?}"),
+        )?;
+        check(
+            proc_alive(lock_pid),
+            "lock-client process died across worker recovery",
+        )?;
+        // Still isolated and fail-closed after recovery.
+        self.ensure_parent_focus()?;
+        self.type_keys(&[KEY_D, KEY_E])?;
+        std::thread::sleep(Duration::from_millis(400));
+        for (i, foot) in self.foots.iter().enumerate() {
+            let lines: Vec<String> = fs::read_to_string(&foot.proof)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            check(
+                lines == proofs_before[i],
+                format!(
+                    "inner lock after recovery: ordinary foot {} got input",
+                    foot.title
+                ),
+            )?;
+        }
+        self.record(&format!(
+            "inner_lock_worker_kill_fail_closed lock_pid={lock_pid} same_pid_alive=yes lock_phase=locked restored_lock_frame=yes ordinary_input_still_isolated=yes"
+        ));
+
+        // Unlock.
+        fs::write(&unlock_file, "unlock\n").map_err(|e| format!("write unlock: {e}"))?;
+        self.wait_status(Duration::from_secs(20), "inner lock unlocked", |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+        })?;
+        if let Some(mut proc) = self.lock_client.take() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while proc.alive() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let restored =
+            self.wait_headless(Duration::from_secs(15), "unlocked restored output", |p| {
+                p.as_chunks::<4>().0.iter().any(|px| px != &LOCK_COLOR)
+            })?;
+        self.verify_outer_matches_inner("after-unlock", &restored)?;
+        self.record("inner_lock_unlocked ordinary_scene_restored=yes outer_window_matches=yes");
+        Ok(())
+    }
+
+    fn lua_interactive_phase(&mut self) -> Result<(), String> {
+        let dir = self.base.join("lua");
+        let home = dir.join("home");
+        for d in [&dir, &home, &home.join(".config"), &home.join(".cache")] {
+            fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
+        }
+        let lua_config = dir.join("hyprland.lua");
+        let foot_cmd =
+            "/mnt/runtime/foot --app-id=lua-term --title=lua-term -e /bin/sh -c 'sleep 120'"
+                .to_string();
+        let config = format!(
+            "hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd({cmd:?}))\n\
+             hl.bind(\"ALT + H\", hl.dsp.window.cycle_next({{ next = false }}))\n\
+             hl.bind(\"ALT + L\", hl.dsp.window.cycle_next({{ next = true }}))\n\
+             hl.bind(\"ALT + 1\", hl.dsp.focus({{ workspace = 1 }}))\n\
+             hl.bind(\"ALT + 2\", hl.dsp.focus({{ workspace = 2 }}))\n\
+             hl.bind(\"ALT + F\", hl.dsp.window.float())\n\
+             hl.bind(\"ALT + RETURN\", hl.dsp.window.fullscreen())\n",
+            cmd = foot_cmd
+        );
+        fs::write(&lua_config, config).map_err(|e| format!("write lua config: {e}"))?;
+        let adapter_bin = self
+            .exe
+            .parent()
+            .map(|p| p.join("pikes-compat-lua"))
+            .unwrap_or_else(|| PathBuf::from("/mnt/runtime/pikes-compat-lua"));
+        check(
+            adapter_bin.is_file(),
+            format!("staged adapter binary missing: {}", adapter_bin.display()),
+        )?;
+        let adapter_log = dir.join("adapter.log");
+        let mut cmd = Command::new(&adapter_bin);
+        cmd.arg("--runtime-dir")
+            .arg(&self.auth_dir)
+            .arg("--config")
+            .arg(&lua_config)
+            .arg("--home")
+            .arg(&home)
+            .arg("--omarchy-path")
+            .arg("/mnt/runtime/omarchy")
+            .arg("--log")
+            .arg(&adapter_log)
+            .arg("--lua-timeout-ms")
+            .arg("3000")
+            .arg("--config-mode")
+            .arg("trusted")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_RUNTIME_DIR", &self.auth_dir)
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .env("PATH", "/mnt/runtime:/bin:/usr/bin:/sbin:/usr/sbin")
+            .env("TERM", "xterm-256color")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let proc = Proc::spawn(cmd, "pikes-compat-lua", true)?;
+        let adapter_pid = proc.pid;
+        self.adapter = Some(proc);
+        self.wait_status(Duration::from_secs(25), "Lua adapter configured", |s| {
+            s.get("adapter_connected").map(String::as_str) == Some("1")
+                && s.get("bindings_mode").map(String::as_str) == Some("configured")
+        })?;
+        wait_file_contains(
+            &adapter_log,
+            "event install_ok",
+            Duration::from_secs(15),
+            "adapter install log",
+        )?;
+        let before = self.status()?;
+        let accepted_before: u64 = before
+            .get("accepted_connections")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let windows_before: usize = before
+            .get("wm_windows")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        self.ensure_parent_focus()?;
+        self.uinput(&format!("key {KEY_LEFTMETA} press"))?;
+        std::thread::sleep(Duration::from_millis(80));
+        self.key_tap(KEY_RETURN)?;
+        self.uinput(&format!("key {KEY_LEFTMETA} release"))?;
+        let after = self.wait_status(
+            Duration::from_secs(25),
+            "Lua binding launched terminal",
+            |s| {
+                s.get("accepted_connections")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|n| n > accepted_before)
+                    && s.get("wm_windows")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .is_some_and(|n| n > windows_before)
+            },
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let lua_foot_pid = loop {
+            if let Some(pid) = find_proc_by_cmdline("lua-term") {
+                break pid;
+            }
+            if Instant::now() >= deadline {
+                return Err("Lua binding did not spawn a real foot process".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let log = fs::read_to_string(&adapter_log).unwrap_or_default();
+        check(
+            log.contains("event dispatch alias="),
+            format!("adapter log missing dispatch: {log:?}"),
+        )?;
+        self.record(&format!(
+            "lua_binding_launch SUPER+RETURN accepted_connections={accepted_before}->{:?} lua_term_pid={lua_foot_pid} adapter_pid={adapter_pid} wm_windows={:?}",
+            after.get("accepted_connections"), after.get("wm_windows")
+        ));
+        let con = self.wait_headless(Duration::from_secs(10), "scene after lua launch", |p| {
+            !p.is_empty()
+        })?;
+        self.verify_outer_matches_inner("lua-launched", &con)?;
+
+        // Kill renderer while the Lua-launched terminal is open; its PID and
+        // the connection identity must survive and typing must continue.
+        let conns_before = after
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default();
+        let proofs_before = self
+            .foots
+            .iter()
+            .map(|f| {
+                fs::read_to_string(&f.proof)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let pids_before: Vec<u32> = self.foots.iter().map(|f| f.proc.pid).collect();
+        let (_, restored) = self.kill_worker_once("lua-active-kill")?;
+        check(
+            proc_alive(lua_foot_pid),
+            "Lua-launched foot process died across worker recovery",
+        )?;
+        let st = self.status()?;
+        check(
+            st.get("active_connection_ids").map(String::as_str) == Some(conns_before.as_str()),
+            format!(
+                "lua phase: connection identity changed: {:?} vs {conns_before}",
+                st.get("active_connection_ids")
+            ),
+        )?;
+        for (i, foot) in self.foots.iter().enumerate() {
+            let lines: Vec<String> = fs::read_to_string(&foot.proof)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            check(
+                lines == proofs_before[i] && proc_alive(pids_before[i]),
+                format!("lua phase: foot {} altered across recovery", foot.title),
+            )?;
+        }
+        self.verify_outer_matches_inner("lua-recovered", &restored)?;
+        let post_lua = self.status()?;
+        self.record(&format!(
+            "lua_after_recovery bindings_mode={:?} bindings_records={:?} focus={:?} wm_windows={:?} adapter_connected={:?}",
+            post_lua.get("bindings_mode"), post_lua.get("bindings_records"), post_lua.get("keyboard_focus"), post_lua.get("wm_windows"), post_lua.get("adapter_connected")
+        ));
+        // Continue typing into an original foot via a configured native chord.
+        self.type_into_foot(0, &[KEY_H], "h")?;
+        self.record(&format!(
+            "lua_phase_worker_kill_continue lua_term_pid={lua_foot_pid} alive_after_recovery=yes connections_preserved=yes typing_continued=yes"
+        ));
+        if let Some(mut adapter) = self.adapter.take() {
+            adapter.kill();
+        }
+        Ok(())
+    }
+
+    fn write_artifacts(&mut self) {
+        if let Some(dir) = self.artifacts.clone() {
+            let _ = fs::create_dir_all(&dir);
+            let transcript = self.transcript.join("\n") + "\n";
+            let _ = fs::write(dir.join("nested-session-transcript.txt"), transcript);
+            let _ = fs::copy(&self.auth_log, dir.join("authority.err"));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LayoutEntry {
+    connection: u64,
+    surface: u64,
+    x: i32,
+    y: i32,
+    tile_w: u32,
+    tile_h: u32,
+}
+
+fn parse_layout(st: &BTreeMap<String, String>) -> Result<Vec<LayoutEntry>, String> {
+    let raw = st
+        .get("wm_layout")
+        .cloned()
+        .unwrap_or_else(|| "-".to_string());
+    if raw == "-" || raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in raw.split(';') {
+        let fields: Vec<&str> = entry.split(':').collect();
+        if fields.len() != 14 {
+            return Err(format!("malformed wm_layout entry {entry:?}"));
+        }
+        let u = |i: usize| {
+            fields[i]
+                .parse::<u64>()
+                .map_err(|_| format!("bad layout {entry:?}"))
+        };
+        let x = |i: usize| {
+            fields[i]
+                .parse::<i32>()
+                .map_err(|_| format!("bad layout {entry:?}"))
+        };
+        out.push(LayoutEntry {
+            connection: u(0)?,
+            surface: u(1)?,
+            x: x(3)?,
+            y: x(4)?,
+            tile_w: u(5)? as u32,
+            tile_h: u(6)? as u32,
+        });
+    }
+    Ok(out)
+}
+
+fn layout_geometry(st: &BTreeMap<String, String>, key: &str) -> Option<(i32, i32, u32, u32)> {
+    let layout = parse_layout(st).ok()?;
+    let entry = layout
+        .iter()
+        .find(|e| format!("{}:{}", e.connection, e.surface) == key)?;
+    Some((entry.x, entry.y, entry.tile_w, entry.tile_h))
+}
+
+fn wait_file_contains(
+    path: &Path,
+    needle: &str,
+    timeout: Duration,
+    what: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timeout waiting for {what} in {}: {:?}",
+                path.display(),
+                sanitize(&text, 200)
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn wait_proof_lines(
+    path: &Path,
+    expected: &[String],
+    timeout: Duration,
+    what: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        if lines == expected {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timeout waiting for proof {} ({what}): got {lines:?} want {expected:?}",
+                path.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn parse_surface_id(proof: &str) -> Option<u64> {
+    for line in proof.lines() {
+        if let Some(rest) = line.strip_prefix("ready pid=") {
+            for token in rest.split_whitespace() {
+                if let Some(v) = token.strip_prefix("surface=") {
+                    return v.parse().ok();
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_ppm(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if data.len() < 2 || &data[0..2] != b"P6" {
+        return Err("grim output is not P6 PPM".to_string());
+    }
+    let mut pos = 2usize;
+    let mut tokens = Vec::new();
+    while tokens.len() < 3 {
+        while pos < data.len() && (data[pos].is_ascii_whitespace() || data[pos] == b'#') {
+            if data[pos] == b'#' {
+                while pos < data.len() && data[pos] != b'\n' {
+                    pos += 1;
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        let start = pos;
+        while pos < data.len() && !data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start == pos {
+            return Err("truncated PPM header".to_string());
+        }
+        tokens.push(
+            std::str::from_utf8(&data[start..pos])
+                .map_err(|_| "bad PPM header".to_string())?
+                .to_string(),
+        );
+    }
+    // Single whitespace byte after maxval.
+    if pos >= data.len() || !data[pos].is_ascii_whitespace() {
+        return Err("missing PPM raster separator".to_string());
+    }
+    pos += 1;
+    let w: u32 = tokens[0].parse().map_err(|_| "bad PPM width".to_string())?;
+    let h: u32 = tokens[1]
+        .parse()
+        .map_err(|_| "bad PPM height".to_string())?;
+    let max: u32 = tokens[2]
+        .parse()
+        .map_err(|_| "bad PPM maxval".to_string())?;
+    if max != 255 {
+        return Err(format!("unsupported PPM maxval {max}"));
+    }
+    let need = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| "PPM size overflow".to_string())?;
+    if data.len() - pos < need {
+        return Err(format!(
+            "truncated PPM raster: have {} need {need}",
+            data.len() - pos
+        ));
+    }
+    Ok((w, h, data[pos..pos + need].to_vec()))
+}
+
+struct CourtArgs {
+    base: PathBuf,
+    artifacts: Option<PathBuf>,
+    fifo: PathBuf,
+    ready: PathBuf,
+    seed: u64,
+    max_seconds: u64,
+}
+
+fn parse_args(args: &[String]) -> Result<CourtArgs, String> {
+    let mut base: Option<PathBuf> = None;
+    let mut artifacts: Option<PathBuf> = None;
+    let mut fifo: Option<PathBuf> = None;
+    let mut ready: Option<PathBuf> = None;
+    let mut seed = 20261225u64;
+    let mut max_seconds = 420u64;
+    let mut i = 0usize;
+    while i < args.len() {
+        let value = |i: &mut usize, flag: &str| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match args[i].as_str() {
+            "--base" => base = Some(PathBuf::from(value(&mut i, "--base")?)),
+            "--artifacts-dir" => artifacts = Some(PathBuf::from(value(&mut i, "--artifacts-dir")?)),
+            "--input-fifo" => fifo = Some(PathBuf::from(value(&mut i, "--input-fifo")?)),
+            "--input-ready" => ready = Some(PathBuf::from(value(&mut i, "--input-ready")?)),
+            "--seed" => {
+                seed = value(&mut i, "--seed")?
+                    .parse()
+                    .map_err(|_| "invalid --seed".to_string())?
+            }
+            "--max-seconds" => {
+                max_seconds = value(&mut i, "--max-seconds")?
+                    .parse()
+                    .map_err(|_| "invalid --max-seconds".to_string())?
+            }
+            other => return Err(format!("unknown nested-court argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok(CourtArgs {
+        base: base.unwrap_or_else(|| {
+            PathBuf::from(format!("/tmp/pikes-nested-court-{}", std::process::id()))
+        }),
+        artifacts,
+        fifo: fifo.unwrap_or_else(|| PathBuf::from("/tmp/nested-input.fifo")),
+        ready: ready.unwrap_or_else(|| PathBuf::from("/tmp/nested-input.ready")),
+        seed,
+        max_seconds,
+    })
+}
+
+pub fn run_court_cli(args: &[String]) -> Result<(), String> {
+    let CourtArgs {
+        base,
+        artifacts,
+        fifo: fifo_path,
+        ready: ready_path,
+        seed,
+        max_seconds,
+    } = parse_args(args)?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let ready_text = fs::read_to_string(&ready_path).unwrap_or_default();
+    check(
+        ready_text.contains("ok pid=") && ready_text.contains("uinput=yes"),
+        format!(
+            "uinput fixture not ready at {}: {ready_text:?}",
+            ready_path.display()
+        ),
+    )?;
+    let fifo = OpenOptions::new()
+        .write(true)
+        .open(&fifo_path)
+        .map_err(|e| format!("open input fifo {}: {e}", fifo_path.display()))?;
+    let _ = fs::remove_dir_all(&base);
+    let auth_dir = base.join("auth");
+    fs::create_dir_all(&auth_dir).map_err(|e| format!("create auth dir: {e}"))?;
+    let mut court = Court {
+        exe,
+        base,
+        auth_dir,
+        artifacts,
+        fifo,
+        transcript: Vec::new(),
+        started: Instant::now(),
+        max_seconds,
+        authority: None,
+        auth_log: PathBuf::new(),
+        foots: Vec::new(),
+        seat_client: None,
+        lock_client: None,
+        adapter: None,
+        authority_pid: 0,
+        authority_fd_start: 0,
+        authority_rss_start: 0,
+        authority_fd_max: 0,
+        authority_rss_max: 0,
+        screenshots: Vec::new(),
+    };
+    emit(
+        "court_start",
+        &format!(
+            "pid={} seed={seed} max_seconds={max_seconds} nested_size={W}x{H} parent_display={:?} parent_xdg={:?} no_host_devices=yes qemu_tcg=guest",
+            std::process::id(),
+            std::env::var("WAYLAND_DISPLAY").unwrap_or_default(),
+            std::env::var("XDG_RUNTIME_DIR").unwrap_or_default()
+        ),
+    );
+    let result = (|| -> Result<(), String> {
+        court.expired("startup")?;
+        court.spawn_authority()?;
+
+        // Open two real unmodified terminals; type into the first through the
+        // complete parent uinput -> Hyprland -> nested presenter -> authority ->
+        // foot path.
+        let foot0 = court.spawn_foot("foot-a", "foot-a")?;
+        let _ = foot0;
+        court.type_into_foot(0, &[KEY_A, KEY_B, KEY_C], "abc")?;
+        let abc_frame = court.wait_headless(Duration::from_secs(15), "frame after abc", |p| {
+            p.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px != &[0x20, 0x18, 0x10, 0xFF])
+        })?;
+        court.verify_outer_matches_inner("after-abc", &abc_frame)?;
+        court.record(&format!(
+            "nested_intro outer_window=1280x720 inner_abc_frame_hash=0x{:016x} outer_matches_inner=yes",
+            fnv1a64(&abc_frame)
+        ));
+
+        let _foot1 = court.spawn_foot("foot-b", "foot-b")?;
+        court.type_into_foot(1, &[KEY_A, KEY_B, KEY_C], "abc")?;
+        court.expired("interactive-native")?;
+        court.verify_native_scene_and_pointer()?;
+
+        // Idle worker kill: same inner connections/PIDs/contents, new outer
+        // window, restored scene in both inner output and outer presentation.
+        let st_before = court.status()?;
+        let conns_before = st_before
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default();
+        let accepted_before = st_before
+            .get("accepted_connections")
+            .cloned()
+            .unwrap_or_default();
+        let (proofs_before, pids_before) = court.snapshot_foots();
+        let frame_before =
+            court.wait_headless(Duration::from_secs(10), "pre-idle-kill frame", |p| {
+                !p.is_empty()
+            })?;
+        let (_, idle_restored) = court.kill_worker_once("idle-kill")?;
+        check(
+            idle_restored == frame_before,
+            "idle worker kill did not restore byte-exact inner scene",
+        )?;
+        court.verify_preservation(
+            "idle-kill",
+            &conns_before,
+            &accepted_before,
+            &proofs_before,
+            &pids_before,
+        )?;
+        court.verify_outer_matches_inner("idle-recovered", &idle_restored)?;
+        court.type_into_foot(0, &[KEY_D], "d")?;
+        court.record("phase_idle_kill inner_preserved=yes outer_window_recreated=yes byte_exact_restore=yes typing_continued=d");
+
+        // Active worker kill right after sending a commit-triggering keystroke.
+        court.expired("active-kill")?;
+        let st_active = court.status()?;
+        let conns_active = st_active
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default();
+        let (proofs_active, pids_active) = court.snapshot_foots();
+        court.ensure_parent_focus()?;
+        court.focus_foot(0)?;
+        court.type_keys(&[KEY_E])?;
+        court.key_tap(KEY_RETURN)?;
+        court.foots[0].expected.push("e".to_string());
+        let e_expected = court.foots[0].expected.clone();
+        let (_, active_restored) = court.kill_worker_once("active-kill")?;
+        wait_proof_lines(
+            &court.foots[0].proof,
+            &e_expected,
+            Duration::from_secs(20),
+            "active kill foot e",
+        )?;
+        // Connection/PID preservation except the proof now legitimately has
+        // the committed line sent before the kill.
+        let st_after_active =
+            court.wait_status(Duration::from_secs(15), "active kill recovery quiet", |s| {
+                s.get("restoring").map(String::as_str) == Some("0")
+                    && s.get("phase").map(String::as_str) == Some("running")
+            })?;
+        check(
+            st_after_active
+                .get("active_connection_ids")
+                .map(String::as_str)
+                == Some(conns_active.as_str()),
+            "active-kill: connection identity changed",
+        )?;
+        for (i, foot) in court.foots.iter().enumerate() {
+            check(
+                proc_alive(pids_active[i]) && foot.proc.pid == pids_active[i],
+                format!("active-kill: foot pid changed for {}", foot.title),
+            )?;
+            let _ = proofs_active;
+        }
+        let active_frame = court.wait_headless(
+            Duration::from_secs(15),
+            "frame after active recovery",
+            |p| !p.is_empty(),
+        )?;
+        let _ = active_restored;
+        court.verify_outer_matches_inner("active-recovered", &active_frame)?;
+        court.type_into_foot(1, &[KEY_F], "f")?;
+        court.record(
+            "phase_active_kill inner_preserved=yes outer_window_recreated=yes typing_continued=f",
+        );
+
+        // Recovering kill: arm restore_pause, kill the worker, then kill the
+        // paused replacement while it is still restoring. The next worker must
+        // still restore the inner session into a fresh outer window.
+        court.expired("recovering-kill")?;
+        court.ctl("arm-fault restore_pause")?;
+        let st_recover = court.status()?;
+        let conns_recover = st_recover
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default();
+        let accepted_recover = st_recover
+            .get("accepted_connections")
+            .cloned()
+            .unwrap_or_default();
+        let (proofs_recover, pids_recover) = court.snapshot_foots();
+        let old_pid: u32 = st_recover
+            .get("worker_pid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let old_epoch: u64 = st_recover
+            .get("epoch")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        kill9(old_pid)?;
+        let paused = court.wait_status(
+            Duration::from_secs(30),
+            "replacement worker paused in restore",
+            |s| {
+                let pid = s
+                    .get("worker_pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let epoch = s
+                    .get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                pid != 0
+                    && pid != old_pid
+                    && epoch > old_epoch
+                    && s.get("restoring").is_some_and(|v| v == "1")
+            },
+        )?;
+        let paused_pid: u32 = paused
+            .get("worker_pid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let paused_epoch = paused.get("epoch").cloned().unwrap_or_default();
+        let marker_deadline = Instant::now() + Duration::from_secs(15);
+        let mut marker_found = false;
+        while Instant::now() < marker_deadline {
+            if let Ok(entries) = fs::read_dir(&court.auth_dir) {
+                if entries.flatten().any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("fault-{paused_epoch}-"))
+                        && e.file_name().to_string_lossy().ends_with(".marker")
+                }) {
+                    marker_found = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        check(
+            marker_found,
+            "restore_pause marker missing for paused replacement worker",
+        )?;
+        kill9(paused_pid)?;
+        let recovered = court.wait_status(
+            Duration::from_secs(40),
+            "recovery after killing paused worker",
+            |s| {
+                let pid = s
+                    .get("worker_pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                pid != 0
+                    && pid != paused_pid
+                    && s.get("phase").is_some_and(|v| v == "running")
+                    && s.get("restoring").is_some_and(|v| v == "0")
+            },
+        )?;
+        let recovered_worker_pid: u32 = recovered
+            .get("worker_pid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let new_win =
+            court.wait_pikes_window(Duration::from_secs(15), Some(recovered_worker_pid))?;
+        court.verify_preservation(
+            "recovering-kill",
+            &conns_recover,
+            &accepted_recover,
+            &proofs_recover,
+            &pids_recover,
+        )?;
+        let rec_frame = court.wait_headless(
+            Duration::from_secs(15),
+            "frame after recovering kill",
+            |p| !p.is_empty(),
+        )?;
+        court.verify_outer_matches_inner("recovering-recovered", &rec_frame)?;
+        court.type_into_foot(0, &[KEY_G], "g")?;
+        court.record(&format!(
+            "phase_recovering_kill paused_worker_pid={paused_pid} paused_epoch={paused_epoch} final_worker_pid={:?} outer_window={} pid={}@{}x{} inner_preserved=yes typing_continued=g",
+            recovered.get("worker_pid"), new_win.address, new_win.pid, new_win.w, new_win.h
+        ));
+
+        // Inner session lock: fail-closed inner security, not parent security.
+        court.expired("lock")?;
+        court.lock_phase()?;
+
+        // Configured external-Lua binding launch plus renderer kill/continue.
+        court.expired("lua")?;
+        court.lua_interactive_phase()?;
+
+        court.expired("teardown")?;
+        let final_st = court.status()?;
+        let final_inner =
+            court.wait_headless(Duration::from_secs(10), "final frame", |p| !p.is_empty())?;
+        court.verify_outer_matches_inner("final", &final_inner)?;
+        let fd_growth = court
+            .authority_fd_max
+            .saturating_sub(court.authority_fd_start);
+        let rss_growth = court
+            .authority_rss_max
+            .saturating_sub(court.authority_rss_start);
+        check(
+            fd_growth <= 48,
+            format!("authority fd growth {fd_growth} exceeds bound"),
+        )?;
+        check(
+            rss_growth <= 131_072,
+            format!("authority RSS growth {rss_growth} KiB exceeds bound"),
+        )?;
+        court.sample_authority();
+        court.record(&format!(
+            "resource_bounds_ok authority_fd_start={} authority_fd_max={} fd_growth={} authority_rss_start_kib={} authority_rss_max_kib={} rss_growth_kib={} final_epoch={:?} final_worker_pid={:?} final_wm_windows={:?}",
+            court.authority_fd_start, court.authority_fd_max, fd_growth,
+            court.authority_rss_start, court.authority_rss_max, rss_growth,
+            final_st.get("epoch"), final_st.get("worker_pid"), final_st.get("wm_windows")
+        ));
+        let screenshots = court.screenshots.clone();
+        court.record(&format!(
+            "interactive_session_complete steps=open_terminals,type,tile,focus,workspace,float,fullscreen,pointer_click,lua_binding,kill_renderer,continue screenshots={}",
+            screenshots.len()
+        ));
+        court.write_artifacts();
+        emit(
+            "summary",
+            &format!(
+                "seed={seed} phases=interactive+pointer+idle_kill+active_kill+recovering_kill+inner_lock+lua_binding screenshots={} transcript_lines={} scope=guest-qemu-tcg-synthetic-parent-hyprland+uinput+llvmpipe-noHostDevices-noPhysicalGpu-noParentDesktopSecurity",
+                court.screenshots.len(), court.transcript.len()
+            ),
+        );
+        emit("result", "PASS");
+        Ok(())
+    })();
+    if let Some(mut auth) = court.authority.take() {
+        let _ = crate::ctl::ctl_request(&court.auth_dir, "quit");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while auth.alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        auth.kill();
+    }
+    if result.is_err() {
+        if let Ok(st) = court.status() {
+            emit(
+                "status_on_failure",
+                &format!(
+                    "phase={:?} focus={:?} wm_windows={:?} wm_layout={:?} bindings_mode={:?} bindings_records={:?} adapter_connected={:?} lock_phase={:?} epoch={:?} worker_pid={:?} input_source={:?}",
+                    st.get("phase"), st.get("keyboard_focus"), st.get("wm_windows"), st.get("wm_layout"),
+                    st.get("bindings_mode"), st.get("bindings_records"), st.get("adapter_connected"),
+                    st.get("lock_phase"), st.get("epoch"), st.get("worker_pid"), st.get("input_source_connected")
+                ),
+            );
+        }
+        court.write_artifacts();
+        // Bounded failure diagnostics from worker/authority logs.
+        let log = fs::read_to_string(&court.auth_log).unwrap_or_default();
+        let tail: Vec<&str> = log.lines().rev().take(16).collect();
+        for line in tail.into_iter().rev() {
+            emit("authority_err_tail", line);
+        }
+        if let Ok(entries) = fs::read_dir(&court.auth_dir) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            emit("auth_dir_entries", &names.join(","));
+        }
+        for foot in &court.foots {
+            let log = fs::read_to_string(foot.proof.with_file_name("foot.log")).unwrap_or_default();
+            let tail = log.lines().rev().take(8).collect::<Vec<_>>();
+            emit(
+                "foot_log_tail",
+                &format!(
+                    "{} {:?}",
+                    foot.title,
+                    tail.into_iter().rev().collect::<Vec<_>>()
+                ),
+            );
+        }
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            emit(
+                "summary",
+                &format!("seed={seed} failure={}", sanitize(&e, 300)),
+            );
+            emit("result", "FAIL");
+            Err(e)
+        }
+    }
+}

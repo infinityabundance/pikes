@@ -108,7 +108,7 @@ pub struct TestPresenterFail {
 }
 
 impl TestPresenterFail {
-    /// Parse `MODE[:KIND][:COUNT]` with MODE software|accelerated|guest,
+    /// Parse `MODE[:KIND][:COUNT]` with MODE software|accelerated|guest|nested,
     /// KIND spawn|exit_start, COUNT a positive bounded counter (default 1).
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut parts = spec.split(':');
@@ -116,6 +116,7 @@ impl TestPresenterFail {
             Some("software") => PresenterMode::Software,
             Some("accelerated") => PresenterMode::Accelerated,
             Some("guest") => PresenterMode::Guest,
+            Some("nested") => PresenterMode::Nested,
             Some(other) => return Err(format!("unknown presenter mode in test fault: {other}")),
             None => return Err("empty test presenter fault spec".to_string()),
         };

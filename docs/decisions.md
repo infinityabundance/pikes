@@ -6862,3 +6862,97 @@ integration or model is implemented.
   atomic layout-generation/rollback/recovery-preserving transition; input
   reaches a hidden window; or reference evidence/policy claims exceed what
   `compat-court-1798353205` proves.
+
+## D97 — Replaceable nested 1280×720 parent-Wayland presenter backend, parent input bridge and inner-vs-parent lock non-claims
+
+- **Context:** The reviewer P0 asks for a nested presenter: a fixed 1280×720
+  nested window inside a real parent compositor, retaining the existing
+  authority/worker architecture, real keyboard/pointer input and multiple
+  unmodified applications, worker termination/automatic restoration preserving
+  inner application connections/PIDs/contents, no host device access, no
+  runtime resizing and no new graphics framework. Nested recovery must
+  distinguish preservation of the inner session from preservation of the
+  outer presentation window, and nested locking must not be represented as
+  securing the parent desktop.
+- **Decision:** Implement nested presentation as a non-default, feature-gated
+  replaceable worker backend (`src/backend/nested_worker.rs`, feature
+  `nested-presenter`, using the already-pinned `wayland-client` dependency; no
+  new crate and no graphics framework). The authority remains neutral and
+  carries only the existing neutral presenter mode/enum/CLI plumbing
+  (`PresenterMode::Nested`, label `nested`, journal code 4, no fallback
+  target) and the existing worker `--input-socket` argument when the trusted
+  input-source IPC is enabled; no parent Wayland client logic enters
+  `src/core` or `src/session`. `session --presenter nested` validates the fixed
+  `--output-size 1280x720` and rejects other sizes explicitly (no runtime
+  resize). The nested worker connects to the parent `WAYLAND_DISPLAY`, creates
+  a fixed 1280×720 `xdg_toplevel` titled `pikes`, presents the shared software
+  worker's already-composed XRGB8888 frames through double-buffered wl_shm
+  buffers and reports normal worker epoch/`Presented` evidence. A dedicated
+  parent Wayland queue thread forwards wl_seat keyboard/pointer events as
+  bounded normalized lines to the authority's existing trusted `input.sock`
+  protocol (`pikes-nested`), with unchanged identity/handshake/fail-closed
+  policy; no synthetic ctl hooks are used on the main input path. Inner lock
+  routing/isolation remains authority-owned and is not a parent-desktop
+  security mechanism. Worker replacement preserves the inner authority
+  session (connections, IDs/PIDs, scene, focus/workspace/lock, epochs) while
+  recreating the outer parent window/client identity (documented explicitly).
+- **Evidence:** Fresh bounded lab: `nested-court-1798357052` (seed 20261226,
+  PASS) and repeat `nested-court-1798356760` (seed 20261225, PASS), QEMU TCG
+  guest with pinned compat rootfs/QEMU 11.1.4, virtio-gpu 1280×720, guest
+  seatd, pinned Hyprland 0.57.2 + llvmpipe parent, real uinput vkbd/vmouse;
+  real unmodified foot A/B + deterministic seat-client, parent-window
+  hyprctl/grim geometry and byte-exact outer-vs-inner pixels (`mismatches=0`),
+  pointer/click/shortcuts/float/fullscreen, six worker SIGKILLs across five
+  scenarios (idle, active, recovering, locked, Lua-active) with preserved connections/PIDs/
+  recovering pause, locked, Lua-active) with preserved connections/PIDs/
+  proofs and continued typing, inner lock/input isolation and parent cursor
+  activity during inner lock, Lua binding launch + recovery continuation,
+  FD start/max/growth 14/30/16 and RSS 5,460/17,644/12,184 KiB,
+  15 PNG screenshots + 37-line transcript. Default suite `test-1798356527`
+  324 passed/32 ignored/0 failed; all existing courts green; guest compat
+  reference `compat-court-1798356708` still PASS/RAN live Hyprland.
+- **Reverse if:** the nested worker ever requires parent Wayland compositor
+  logic in the authority/core, reintroduces a graphics framework/new crate,
+  breaks fixed 1280×720/no-resize, loses inner connection/PID/content
+  preservation across worker kill, presents the inner lock as parent-desktop
+  security, or fails the bounded guest nested court/recovery invariants.
+
+## D98 — Budget separation for the nested presenter backend and guest-only nested fixtures
+
+- **Context:** The nested backend is a new replaceable worker/backend
+  component. Authority size must not be inflated by hiding parent Wayland
+  logic, the shared renderer hook must be measured, and guest-only court/input
+  fixtures must not be disguised as production authority code. The adapter
+  budget is untouched.
+- **Decision:** Keep the authority ceiling unchanged: measured authority SLOC
+  28,193/28,500 (was 28,120; +73 neutral nested mode/CLI/worker-argument
+  plumbing in `src/main.rs`/`src/session/mod.rs`, no parent Wayland logic) and
+  `session/mod.rs` raw 6,375/6,600. Measure the shared renderer/worker at
+  1,656/1,800 (`software.rs` + `worker.rs`, was 1,605; +51 for the bounded
+  `FramePresenter` sink/idle poll hook). Give the replaceable nested presenter
+  its own budget `NESTED_PRESENTER_SLOC_BUDGET=800`: measured
+  `src/backend/nested_worker.rs` 704 SLOC. Guest-only nested fixtures
+  (`nested_court.rs` 2,046 + `nested_input.rs` 347 = 2,393 SLOC) are
+  non-default `nested-court` guest harness like the existing seat/DRM courts;
+  they are not production authority/worker code and are recorded separately in
+  evidence. Complete deployment SLOC now includes authority + renderer +
+  nested presenter + adapter = 28,193 + 1,656 + 704 + 1,598 = 32,151; the
+  deployment ceiling is deliberately raised 32,000→33,000 (849 headroom,
+  ~2.6%) for the new backend rather than moving code or hiding counters. The
+  external Lua adapter budget is unchanged (1,598/1,600 Rust SLOC, 730/800
+  shim lines). Default release footprint changes only by the authority
+  plumbing: authority stripped 2,957,168 B (+3,912 B), adapter 603,768 B,
+  combined 3,560,936/4,194,304 B; the feature-enabled `--features
+  nested-presenter` release binary measures 30,083,448 B unstripped /
+  3,242,848 B stripped and still needs only `libgcc_s`, `libc`, and the dynamic
+  loader; without the feature it is not in the default footprint. Nested
+  guest-court debug binary (`nested-court,lab-hooks`) is 49,176,680 B /
+  10,082,248 B stripped and is not a production deployment artifact.
+- **Evidence:** `budget-1798356642` (`budget_verdict=PASS`), `footprint-1798356677`
+  (PASS), `architecture_budget` tests (fresh `test-1798356527` artifact),
+  `shell-1798356907` (feature release binary sizes) and `shell-1798357209`
+  (`readelf -d` NEEDED entries).
+- **Reverse if:** nested presenter/guest fixtures leak into default authority
+  or production deployment budgets, measured SLOC exceeds the new ceilings,
+  the adapter ceiling is changed without separate evidence, or default
+  deployment binaries exceed their unchanged footprint ceilings.

@@ -7534,3 +7534,179 @@ Python); fresh artifacts are under `lab/artifacts/`.
   full Omarchy shell/Quickshell integration, no Xwayland, and no runtime
   `output.resize` (D93) are claimed; `split_cpu_budget_5pct` is a pre-existing
   non-gating diagnostic.
+
+## Record: replaceable nested 1280×720 parent-Wayland presenter backend and guest input/recovery court (D97–D98, working tree on `de84a06`)
+
+**Scope:** nested presentation worker backend (`nested-presenter` feature,
+parent Wayland xdg_toplevel via `wayland-client` + wl_shm, fixed 1280×720),
+parent wl_seat input bridge into the existing trusted `input.sock` protocol,
+inner-session preservation vs outer-window recreation, inner lock non-claims,
+and a bounded QEMU TCG guest court. No host device/display/input/Docker socket,
+no network in execution containers, no Python.
+
+### Fresh bounded commands and results
+
+- `./lab/run doctor` PASS `doctor-1798356515` (Docker/cgroup 4 GiB, zero swap,
+  2 CPUs, 256 PIDs, pinned image/Rust/Lua/foot/waybar/QEMU, no KVM, no host
+  display/network/home/env leakage).
+- `./lab/run fmt` PASS `fmt-1798356515`; `./lab/run clippy` PASS
+  `clippy-1798356516`; feature clippy
+  `cargo clippy --all-targets --features nested-court,lab-hooks -- -D warnings`
+  and `--features nested-presenter` PASS `shell-1798356526`.
+- `./lab/run test` PASS **324 passed / 0 failed / 32 ignored**
+  `test-1798356527` (was 316+32; +8 default tests: nested presenter
+  label/code/fallback, CLI feature/fixed-geometry validation, worker
+  `FramePresenter` sink/idle-pump hook, architecture/boundary budgets,
+  guest-court command gating, nested fault-spec parser).
+- `./lab/run faults` PASS **101/101 copy + 101/101 arena**
+  `faults-1798356581` (seed `0x50696b6573210001`, all seven fault kinds).
+- Courts (all PASS): `app-court` 2/2 `app-court-1798356583` (real unmodified
+  foot), `wm-court` 2/2 `wm-court-1798356583`, `layer-court` 2/2
+  `layer-court-1798356584`, `lock-court` 4/4 `lock-court-1798356591`,
+  `fallback-court` 7/7 `fallback-court-1798356596`, `omarchy-court` 1/1
+  `omarchy-court-1798356617`, `session-fallback-court` 13/13
+  `session-fallback-court-1798356619`, `control-plane-court` 4/4
+  `control-plane-court-1798356631`, `lua-adapter-court` 1/1
+  `lua-adapter-court-1798356632`, `native-commands-court` 1/1
+  `native-commands-court-1798356637`.
+- `./lab/run nested-court --seed 20261226` PASS
+  `nested-court-1798357052` (primary fresh artifact; QEMU TCG guest_wall=135s,
+  qemu_exit=0, coordinator_exit=0, serial_bytes=8981) and repeat default seed
+  PASS `nested-court-1798356760` (guest_wall=133s). Pinned guest kernel
+  `7.3.9-arch1-1`; binary `sha256=244c259b2f9b3b15cbd8f03d8696a4cc4ff4977f7e97aeae8e4a38f0d431f80e`;
+  guest artifacts: 15 PNG screenshots, 37-line transcript, `authority.err`.
+- `./lab/run budget` PASS `budget-1798356642`: authority **28,193/28,500 SLOC**
+  (37 files, 307 headroom; top `session/mod.rs` 5,122 SLOC / raw
+  **6,375/6,600**), renderer **1,656/1,800**, nested presenter **704/800**,
+  adapter Rust **1,598/1,600** (bin 790 + protocol 808; unchanged ceiling),
+  shim 730/800, deployment **32,151/33,000** (authority 28,193 + renderer
+  1,656 + nested presenter 704 + adapter 1,598; D98 deliberate ceiling
+  32,000→33,000 with 849 headroom), deps 64 normal/70 all/125 lock; authority
+  ready RSS 4,660/6,144 KiB, idle CPU 0 ns/0 ctx; steady-state arena minflt=0,
+  interference/perf court PASS.
+- `./lab/run footprint` PASS `footprint-1798356677`: default release authority
+  unstripped 28,780,768 / stripped **2,957,168 B**, adapter 1,988,688 /
+  **603,768 B**, combined stripped **3,560,936/4,194,304 B**; baseline RSS
+  4,548 KiB; hook strings absent, prod hook flags rejected. Feature-gated
+  release binary measurement `shell-1798356907`: `--features nested-presenter`
+  **30,083,448 B unstripped / 3,242,848 B stripped**, `readelf -d` NEEDED
+  only `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` (also confirmed
+  `shell-1798357209`); nested-court debug
+  binary (`nested-court,lab-hooks`) 49,176,680 / 10,082,248 B.
+- `./lab/run perf-court` PASS `perf-court-1798356682` (release arena,
+  software-headless, 5 patterns × 5 alternating paired trials, 100 frames +
+  100 input samples/phase): worst pooled frame p50 delta 198.2 µs
+  (`many_connections`), worst pooled frame p99 delta 409.8 µs, pooled frame
+  p99 worst pattern 543.7 µs, pooled input p99 ceiling worst pattern 485.7 µs,
+  control p99 pooled worst pattern 610.1 µs, 0 control errors, min 2,883.0
+  frames/s and 26,605.5 control req/s; `budget=PASS`.
+- `./lab/run bench` PASS **17/17** `bench-1798356683` (release software
+  headless, all parity flags 1): workload15 large-workspace content compare
+  320 frames, mono 69,426.4 fps / 19.25 total CPU µs/frame / p50 379.6 µs,
+  split-arena 99,490.0 fps / 26.58 µs/frame / p50 336.9 µs; layout compare
+  mono 49,911.0 fps / 29.88 µs/frame / p50 407.5 µs, split 65,198.4 fps /
+  30.78 µs/frame / p50 342.5 µs; idle CPU budget PASS (`0 ns/0 ctx`).
+- `./lab/run drm-session-court --count 2` PASS
+  `drm-session-court-1798356693` (label: synthetic QEMU TCG VKMS/virtio-gpu
+  writeback oracle, not physical GPU/R2/R3): kill_to_restored_verified
+  189–194 ms, B commit to verified 82–97 ms, authority detect 0–21,540 µs,
+  recover 106,576–110,831 µs; disconnect-during-paused-recovery and stale/
+  duplicate checks PASS; coordinator holds no DRM fd.
+- `./lab/run faults-extended --suite integrated --shard 0 --shards 100` PASS
+  **1,000/1,000** `faults-extended-1798356707` (all seven integrated courts,
+  remaining 0, `forbidden_frames_total=0`, wall_ms=4,703).
+- `./lab/run compat-court --mode guest` PASS/RAN `compat-court-1798356708`
+  (real pinned Hyprland 0.57.2 in guest, foot mapped, grim PNG 1280×240
+  `grim_ihdr=00000140000000f0`; fallback supervisor env verification
+  `fallback_env_forbidden_total=0`, `fallback_result_hyprland=ok`, real fallback
+  Hyprland still works).
+
+### Nested guest court (`nested-court-1798357052`, seed 20261226)
+
+- Parent/guest: QEMU 11.1.4 TCG, 2 CPUs, 1024 MiB, no `/dev/kvm`, virtio-gpu
+  1280×720, guest seatd `/run/seatd.sock`, pinned real Hyprland 0.57.2
+  (`11cbc6c5…`) with llvmpipe, real guest uinput `pikes-vkbd`/`pikes-vmouse`
+  (`/dev/input/event2/3`, dev 13:66/13:67, synthetic udev data for the
+  disposable initramfs); `hyprctl devices` sees both; parent display
+  `wayland-1`; no host devices.
+- Outer window/display: authority started with `--presenter nested
+  --output-size 1280x720 --wm --input-source --trusted-input-source <pikes>`;
+  outer window `556cf1ed4280@1280x720:0,0`; `grim` PNG dimensions 1280×720;
+  outer-vs-inner headless byte-exact compare `mismatches=0` after initial
+  typing, after shortcuts, after unlock, and after every recovery
+  (`after-abc.png`, `after-shortcuts.png`, `after-unlock.png`,
+  `final.png`, etc.).
+- Interactive inner session and input path: real unmodified `foot` A/B
+  (PIDs 201/214, connection IDs 1/2) mapped, typed `abc` each through parent
+  uinput/evdev→Hyprland wl_seat→nested worker→trusted input.sock→authority→foot
+  (proof lines verified); deterministic seat-client (conn 3) pointer enter +
+  button 272 click at parent target `(1066,360)` routed to inner tile
+  `852,0,428,720`; `Alt+2` workspace 2, `Alt+1` back, `Alt+L` focus
+  `3:7→1:2`, `Alt+F` float `(0,0,426,720)→(213,120,853,480)` exact expected,
+  `Alt+Return` fullscreen `(0,0,1280,720)`, toggles restored; all via real
+  parent keyboard/pointer events (no synthetic ctl input).
+- Worker-kill preservation (six SIGKILLs across five scenarios: idle, active,
+  recovering pause/kill, locked, Lua-active): every kill replaced worker PID/epoch (1→2→3→paused 4→
+  final 5→locked 6→locked 7→Lua 8), authority-reported detect_us=0 and
+  recover_us 443,212–1,734,751 µs, wall kill-to-restored-new-outer-window
+  1,794–3,074 ms in QEMU TCG; old/new outer client address
+  `556cf1ed4280` reused by parent but PID changed (198→235→247→258→268→278→308);
+  accepted connection count, active connection IDs, foot PIDs and proof
+  contents unchanged (no reconnect/replay); byte-exact inner scene restored;
+  outer window showed restored pixels; continued typing `d`/`f`/`g`/`h` into
+  the original terminals. Recovering pause marker exercised paused epoch 4;
+  Lua-active kill preserved Lua foot PID 296, configured bindings
+  (`mode=configured records=7`, 6 native/1 alias), adapter connection and
+  original proofs; after recovery `Alt+H/L` configured native focus moved
+  back and typing `h` appended to foot A.
+- Inner lock: lock client PID 267, lock surface `4:8`, `lock_phase=locked`,
+  outer window shows lock pixels; ordinary client proofs unchanged under
+  lock; lock-surface key events 6 (keys routed only to lock); parent cursor
+  moved `(1064,360)→(1096,383)` with parent input active (explicit proof inner
+  lock does not secure parent desktop); worker killed while locked → lock
+  stays locked, same lock PID alive, restored lock frame byte-exact, ordinary
+  input still isolated; unlock restored ordinary scene and outer match.
+- Interactive transcript/receipt: `lab/artifacts/nested-court-1798357052/guest-out/nested-session-transcript.txt`
+  (37 lines) records `authority_nested_started`, terminal maps/typing,
+  pointer/click, workspace/focus/float/fullscreen, outer matches, all six
+  worker SIGKILL exchanges, lock isolation/non-parent-security, Lua launch/recovery,
+  resource bounds and `interactive_session_complete steps=open_terminals,type,tile,focus,workspace,float,fullscreen,pointer_click,lua_binding,kill_renderer,continue screenshots=15`.
+  PNGs: `after-abc.png`, `after-shortcuts.png`, `idle-recovered.png`,
+  `idle-kill-recovered.png`, `active-recovered.png`,
+  `active-kill-recovered.png`, `recovering-recovered.png`,
+  `inner-locked.png`, `locked-recovered.png`, `locked-kill-recovered.png`,
+  `after-unlock.png`, `lua-launched.png`, `lua-recovered.png`,
+  `lua-active-kill-recovered.png`, `final.png`.
+- Resource bounds in court: authority FD start 14 / max 30 / growth 16; RSS
+  start 5,460 / max 17,644 / growth 12,184 KiB (bounded; includes lock client,
+  adapter, Lua terminal and parent presentation buffers); `max_seconds=420`
+  cap; guest serial 8,981 B under 6 MiB cap.
+
+### Honest gaps / remaining unverified
+
+- Nested parent is a synthetic guest Hyprland 0.57.2 + llvmpipe + virtio-gpu
+  under QEMU TCG, with synthetic guest uinput input and guest-local seatd; it
+  is **not** a physical GPU/DRM/KMS/scanout, physical keyboard/pointer/seat/
+  logind session, or host desktop. No physical or host-device nested path was
+  exercised.
+- Inner session preservation does **not** preserve the outer parent window or
+  its parent-client identity/PID; the parent compositor may reuse the window
+  address string, and new outer window identity is verified only in this
+  guest. No parent-side window rules/decoration/scaling/remembered position
+  or parent window manager semantics are claimed.
+- Inner lock is not parent-desktop security: parent focus/input/cursor remains
+  active by design and was tested. No PAM/password UI, parent-level lock or
+  host login integration is claimed.
+- No runtime resize (fixed 1280×720 only), no clipboard/data-device/IME/
+  Xwayland, no full Omarchy shell/Quickshell/IPC, no model/LLM inference; the
+  guest court uses deterministic `pikes` seat/lock clients in addition to real
+  unmodified `foot` terminals, and Lua adapter phase uses the bounded pinned
+  real Lua adapter.
+- Full 100,000-recovery suites are **NOT RUN** for this change: the authority/
+  worker IPC protocol, epoch/fencing and recovery state machines were not
+  materially changed (only the neutral presenter mode/CLI argument and the
+  shared `FramePresenter` hook/idle poll); fresh bounded coverage includes
+  default suite 324, faults 101×2, all courts, integrated 1,000 smoke, TCG
+  guest DRM count 2, and two fresh nested guest runs (six kills each). No
+  nested 100k-recovery trend is claimed; the guest court samples FD/RSS bounds
+  only.

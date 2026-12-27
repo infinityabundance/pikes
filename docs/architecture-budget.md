@@ -295,6 +295,51 @@ counted as zero.
   Hyprland 0.57.2 + pinned Omarchy config probe described in D96; the compat
   gate remains FAIL honestly and no full shell/GPU parity is claimed.
 
+### D97/D98 nested presenter additions (fresh bounded lab release)
+
+- **Measured source budgets:** `budget-1798356642` PASS: authority
+  **28,193/28,500 SLOC** (37 files, 307 headroom; +73 neutral nested mode/CLI/
+  worker-input-argument plumbing in `src/main.rs`/`src/session/mod.rs`, ceiling
+  unchanged; `session/mod.rs` 5,122 SLOC / raw **6,375/6,600**; top
+  `core/control.rs` 2,537/2,650, `control_presentation.rs` 453/475,
+  `session/control_plane.rs` 1,895/1,980, `control_cli.rs` 790/820); renderer
+  **1,656/1,800** (`software.rs` + `worker.rs`; +51 for bounded
+  `FramePresenter` sink/idle poll); new separate nested presenter
+  **704/800** (`NESTED_PRESENTER_SLOC_BUDGET`; `src/backend/nested_worker.rs`);
+  external adapter Rust **1,598/1,600** (bin 790 + protocol 808; unchanged),
+  shim 730/800; complete deployment **32,151/33,000** (authority 28,193 +
+  renderer 1,656 + nested presenter 704 + adapter 1,598; ceiling deliberately
+  raised 32,000→33,000 with 849 headroom for the new backend, D98). Guest-only
+  nested court/input fixtures (`src/backend/nested_court.rs` 2,046 +
+  `nested_input.rs` 347 = 2,393 SLOC) are non-default `nested-court` guest
+  harness like other courts; they are measured here but excluded from
+  authority/default deployment budgets (never in the authority).
+- **Footprint:** `footprint-1798356677` PASS: default release authority
+  unstripped 28,780,768 / stripped **2,957,168 B**, adapter 1,988,688 /
+  **603,768 B**, combined stripped **3,560,936/4,194,304 B**; baseline RSS
+  4,548 KiB; hook strings absent; deps 64 normal/70 all/125 lock. Feature-gated
+  `--features nested-presenter` release binary (not default) measured via
+  `shell-1798356907`: **30,083,448 B unstripped / 3,242,848 B stripped**;
+  `readelf -d` NEEDED only `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2`.
+  Nested guest-court debug binary (`nested-court,lab-hooks`) is 49,176,680 /
+  10,082,248 B and is not a production deployment artifact.
+- **Validation/performance:** default suite `test-1798356527` **324 passed /
+  0 failed / 32 ignored**; `faults-1798356581` 101/101 copy + 101/101 arena;
+  all existing courts PASS; integrated 1,000 smoke
+  `faults-extended-1798356707`; TCG `drm-session-court-1798356693` count 2;
+  `compat-court-1798356708` guest PASS/RAN; fresh nested guest court
+  `nested-court-1798357052` (and repeat `nested-court-1798356760`) PASS with 15
+  PNGs/37-line transcript, six worker SIGKILLs across five scenarios, inner preservation vs outer
+  recreation, real parent input, inner lock isolation/non-parent-security,
+  authority FD 14/30/16 and RSS 5,460/17,644/12,184 KiB bounds; ready RSS
+  4,660 (budget)/4,548 (footprint) KiB; idle CPU 0 ns/0 ctx; arena steady-state
+  PASS; `perf-court-1798356682` PASS (25 paired trials, worst pooled frame p50/
+  p99 deltas 198.2/409.8 µs, worst pooled input p99 485.7 µs, control p99
+  610.1 µs, 0 errors, min 2,883.0 frames/s and 26,605.5 control req/s);
+  `bench-1798356683` 17/17 PASS. No authority/adapter ceiling was raised; D98
+  is the only deliberate ceiling change and is limited to deployment SLOC for
+  the new separate nested presenter component.
+
 ## Non-claims
 
 Software headless output only; accelerated presenter is llvmpipe software-GL
@@ -347,6 +392,6 @@ renderer-owned visual effects) remains OPEN. These budgets are regression
 gates for the bounded lab, not hardware or real-time guarantees; the D73 perf
 court measures only the software-headless SHM/arena path in the bounded
 container and is not a production SLO, real-time or physical-GPU claim. See
-`docs/contracts.md` §30/§32/§33/§34/§36/§37, `docs/decisions.md`
-D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89,
+`docs/contracts.md` §30/§32/§33/§34/§36/§37/§38, `docs/decisions.md`
+D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/D97/D98,
 `docs/evidence.md` and `README.md`.

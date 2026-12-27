@@ -207,10 +207,18 @@ fn external_lua_adapter_is_separate_and_bounded() {
     ) + production_sloc(
         &fs::read_to_string(manifest.join("src/backend/worker.rs")).expect("read worker"),
     );
-    let deployment_sloc = trusted_sloc + renderer_sloc + adapter_sloc;
+    let nested_presenter_sloc = if manifest.join("src/backend/nested_worker.rs").is_file() {
+        production_sloc(
+            &fs::read_to_string(manifest.join("src/backend/nested_worker.rs"))
+                .expect("read nested presenter"),
+        )
+    } else {
+        0
+    };
+    let deployment_sloc = trusted_sloc + renderer_sloc + nested_presenter_sloc + adapter_sloc;
     let deployment_budget = budget(&map, "DEPLOYMENT_SLOC_BUDGET");
     println!(
-        "architecture_budget: deployment_sloc={deployment_sloc} (authority={trusted_sloc} renderer={renderer_sloc} adapter={adapter_sloc}) budget={deployment_budget}"
+        "architecture_budget: deployment_sloc={deployment_sloc} (authority={trusted_sloc} renderer={renderer_sloc} nested_presenter={nested_presenter_sloc} adapter={adapter_sloc}) budget={deployment_budget}"
     );
     assert!(
         deployment_sloc <= deployment_budget,
@@ -382,5 +390,89 @@ fn dependency_and_protocol_freeze_budgets_hold() {
     assert!(
         !handler.contains("confirmation_level name=") && !handler.contains("authorization model="),
         "human-facing formatting must stay out of the authority handler"
+    );
+}
+
+#[test]
+fn replaceable_nested_presenter_is_separate_and_bounded() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let map = budgets();
+    let cargo = fs::read_to_string(manifest.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo.contains("nested-presenter = [\"dep:wayland-client\"]"),
+        "nested-presenter must be feature-gated on the already-pinned wayland-client"
+    );
+    assert!(
+        cargo.contains("nested-court = [\"nested-presenter\", \"seat-court\"]"),
+        "nested-court must build on nested-presenter and seat-court"
+    );
+    let backend_mod =
+        fs::read_to_string(manifest.join("src/backend/mod.rs")).expect("read src/backend/mod.rs");
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"nested-presenter\")]\npub mod nested_worker;"),
+        "nested_worker must live under src/backend behind nested-presenter"
+    );
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"nested-court\")]\npub mod nested_court;"),
+        "nested_court must be gated behind nested-court"
+    );
+    assert!(
+        backend_mod.contains("#[cfg(feature = \"nested-court\")]\npub mod nested_input;"),
+        "nested_input must be gated behind nested-court"
+    );
+    let nested_path = manifest.join("src/backend/nested_worker.rs");
+    assert!(
+        nested_path.is_file(),
+        "nested presenter worker source missing"
+    );
+    let nested_sloc =
+        production_sloc(&fs::read_to_string(&nested_path).expect("read nested presenter worker"));
+    let nested_budget = budget(&map, "NESTED_PRESENTER_SLOC_BUDGET");
+    println!("architecture_budget: nested_presenter_sloc={nested_sloc} budget={nested_budget}");
+    assert!(
+        nested_sloc <= nested_budget,
+        "nested presenter SLOC {nested_sloc} exceeds budget {nested_budget}"
+    );
+    // Authority owners stay neutral: no parent Wayland client logic in the
+    // authority/core/input IPC files; only worker dispatch in main.rs and the
+    // feature-gated backend module may reference the nested presenter.
+    for rel in [
+        "src/core/presenter.rs",
+        "src/core/journal.rs",
+        "src/session/mod.rs",
+        "src/session/input_source.rs",
+        "src/ipc.rs",
+        "src/output.rs",
+    ] {
+        let source = fs::read_to_string(manifest.join(rel)).expect("read authority source");
+        for token in [
+            "nested_worker",
+            "NestedPresenter",
+            "WAYLAND_DISPLAY",
+            "wayland_client",
+            "wl_display",
+        ] {
+            assert!(
+                !source.contains(token),
+                "authority source {rel} must not contain parent Wayland/nested presenter token {token:?}"
+            );
+        }
+    }
+    let main_source = fs::read_to_string(manifest.join("src/main.rs")).expect("read main.rs");
+    for token in [
+        "WAYLAND_DISPLAY",
+        "wayland_client",
+        "wl_display",
+        "NestedPresenter",
+    ] {
+        assert!(
+            !main_source.contains(token),
+            "main.rs must stay authority-neutral without parent Wayland token {token:?}"
+        );
+    }
+    let session_mod = fs::read_to_string(manifest.join("src/session/mod.rs")).expect("read mod");
+    assert!(
+        session_mod.contains("PresenterMode::Nested"),
+        "session authority must carry only the neutral nested presenter mode"
     );
 }

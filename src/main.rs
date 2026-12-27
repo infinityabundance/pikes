@@ -16,7 +16,7 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--output-size WxH] [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> --runtime-dir DIR [--explain] [--json]\n  pikes events --runtime-dir DIR [--since N] [--json]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]"
+        "usage:\n  pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--output-size WxH] [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest|nested] [--input-socket PATH]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> --runtime-dir DIR [--explain] [--json]\n  pikes events --runtime-dir DIR [--since N] [--json]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]"
     );
     #[cfg(feature = "lab-hooks")]
     eprintln!(
@@ -182,6 +182,20 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        "nested-court" => match run_nested_court_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nested-court failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "nested-input" => match run_nested_input_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nested-input failed: {e}");
+                ExitCode::from(1)
+            }
+        },
         "seat-client" => match run_seat_client_command(&rest) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -343,6 +357,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                         }
                     }
                     "guest" => PresenterMode::Guest,
+                    "nested" => PresenterMode::Nested,
                     other => return Err(format!("unknown --presenter: {other}")),
                 }
             }
@@ -458,6 +473,20 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     if presenter_mode == PresenterMode::Guest && snapshot_transport != SnapshotTransport::Copy {
         return Err("guest presenter supports --snapshot-transport copy only".to_string());
     }
+    if presenter_mode == PresenterMode::Nested && !cfg!(feature = "nested-presenter") {
+        return Err(
+            "nested presenter requested but this binary was built without the nested-presenter feature"
+                .to_string(),
+        );
+    }
+    if presenter_mode == PresenterMode::Nested
+        && (output_size.width, output_size.height) != (1280, 720)
+    {
+        return Err(
+            "nested presenter requires a fixed --output-size 1280x720 (no runtime resize)"
+                .to_string(),
+        );
+    }
     config.in_process_presenter = in_process_presenter;
     #[cfg(feature = "lab-hooks")]
     {
@@ -554,6 +583,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     let mut import_mapped = false;
     let mut arena_fd: Option<i32> = None;
     let mut presenter = "software".to_string();
+    let mut input_socket: Option<PathBuf> = None;
     let mut output_size = OutputGeometry::new(OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("default output");
     #[allow(unused_mut)]
     let mut fault: Option<String> = None;
@@ -599,6 +629,9 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
                 )
             }
             "--presenter" => presenter = take_value(args, &mut i, "--presenter")?,
+            "--input-socket" => {
+                input_socket = Some(PathBuf::from(take_value(args, &mut i, "--input-socket")?))
+            }
             "--output-size" => {
                 output_size = OutputGeometry::parse(&take_value(args, &mut i, "--output-size")?)?
             }
@@ -639,6 +672,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
         "software" => run_worker(options),
         "accelerated" => run_accelerated_worker(options),
         "guest" => run_guest_worker(options),
+        "nested" => run_nested_worker(options, input_socket),
         other => Err(format!("unknown --presenter: {other}")),
     }
 }
@@ -665,6 +699,42 @@ fn run_guest_worker(_options: WorkerOptions) -> Result<(), String> {
         "guest presenter requested but this binary was built without the drm-session-court feature"
             .to_string(),
     )
+}
+
+#[cfg(feature = "nested-presenter")]
+fn run_nested_worker(options: WorkerOptions, input_socket: Option<PathBuf>) -> Result<(), String> {
+    pikes::backend::nested_worker::run_nested_worker(options, input_socket)
+}
+
+#[cfg(not(feature = "nested-presenter"))]
+fn run_nested_worker(
+    _options: WorkerOptions,
+    _input_socket: Option<PathBuf>,
+) -> Result<(), String> {
+    Err(
+        "nested presenter requested but this binary was built without the nested-presenter feature"
+            .to_string(),
+    )
+}
+
+#[cfg(feature = "nested-court")]
+fn run_nested_court_command(args: &[String]) -> Result<(), String> {
+    pikes::backend::nested_court::run_court_cli(args)
+}
+
+#[cfg(not(feature = "nested-court"))]
+fn run_nested_court_command(_args: &[String]) -> Result<(), String> {
+    Err("nested-court requires the nested-court feature".to_string())
+}
+
+#[cfg(feature = "nested-court")]
+fn run_nested_input_command(args: &[String]) -> Result<(), String> {
+    pikes::backend::nested_input::run_cli(args)
+}
+
+#[cfg(not(feature = "nested-court"))]
+fn run_nested_input_command(_args: &[String]) -> Result<(), String> {
+    Err("nested-input requires the nested-court feature".to_string())
 }
 
 fn run_egl_caps_command(args: &[String]) -> Result<(), String> {

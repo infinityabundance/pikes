@@ -402,6 +402,7 @@ pub fn presenter_mode_label(code: u64) -> &'static str {
         1 => "software",
         2 => "accelerated",
         3 => "guest",
+        4 => "nested",
         _ => "unknown",
     }
 }
