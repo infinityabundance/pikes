@@ -145,8 +145,9 @@ current `-m1.5-quickshell` image) runs under the production
 authority on the headless software output, receives synthetic `wl_keyboard`
 input through a real PTY to `/bin/sh`, and keeps its terminal process,
 connection identity, focus and exact displayed pixels across idle and active
-presentation-worker kills. Minimal protocol additions are a
-`wl_data_device_manager` v3 object graph (no clipboard transfer), an expanded
+presentation-worker kills. Minimal protocol additions were a
+`wl_data_device_manager` v3 object graph (later expanded by D121 to lean
+clipboard/primary selection fd mediation; no history/DnD), an expanded
 static basic-US keymap subset and toplevel-only scene role handling. This is
 one terminal only: **no broad application compatibility, GPU/DRM/EGL, physical
 seat/input (session lock only as the bounded M1.4 subset), Omarchy/Quickshell
@@ -498,20 +499,29 @@ This is not a daily-driver compositor yet.
   `wl_surface`, `wl_shm` (ARGB8888/XRGB8888), `wl_output`, a minimal direct
   `xdg-shell` subset (`xdg_wm_base` v3 global: toplevels, v2/v1 compatible
   configures, popups/positioners with grabs/reposition/nested chains, xdg
-  window geometry) plus minimal client-side-only `zxdg_decoration_manager_v1`
-  negotiation and implemented `wl_subcompositor`/`wl_subsurface` (sync/desync,
-  position, sibling stacking, parent-window clipping, role/cycle/limit errors)
-  through one authority-owned surface hierarchy with IPC v6 scene
-  `src_x/src_y`+clip metadata and deterministic worker recovery (D109–D116;
-  contract §39: popup grab serials owned per connection/seat/event with
-  topmost-grabbing-popup keyboard focus, genuine parent-relative subsurface
-  stacking, atomic locked/unlocked synchronized hierarchy commits under
-  resource exhaustion), the M1
-  synthetic headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no
-  physical devices; contract in `docs/contracts.md` §17), and the M1.1 minimal
-  `wl_data_device_manager` v3 object graph (no clipboard/DnD transfer).
-  Clipboard transfer remains a separate open follow-up; there are no server-side
-  titlebars/toolkits and layer-shell popups remain unsupported. Output establishment
+  window geometry) plus minimal server-side `zxdg_decoration_manager_v1`
+  negotiation (existing compositor border ring only, no titlebar/toolkit;
+  pinned Hyprland 0.57.2 reference-probed) and implemented
+  `wl_subcompositor`/`wl_subsurface` (sync/desync, position, sibling stacking,
+  parent-window clipping, role/cycle/limit errors) through one authority-owned
+  surface hierarchy with IPC v6 scene `src_x/src_y`+clip metadata and
+  deterministic worker recovery (D109–D122; contracts §39/§41: popup grab
+  serials owned per connection/seat/event with topmost-grabbing-popup keyboard
+  focus, genuine parent-relative subsurface stacking, atomic locked/unlocked
+  synchronized hierarchy commits under resource exhaustion), the M1 synthetic
+  headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no physical
+  devices; contract in `docs/contracts.md` §17), and lean
+  `wl_data_device_manager` v3 + `zwp_primary_selection_device_manager_v1` v1
+  clipboard/primary selection mediation (D121; contract §40): serial-authorized
+  ownership (user-action serial from focused client on bound seat), focus-scoped
+  offers, source destroy/replacement cancellation, receiver fd forwarded to the
+  source `send` event with no authority payload storage/copy/logging, lock
+  cancellation/no disclosure, fresh-session isolation, worker-replacement
+  preservation and bounded sources/devices/mimes. DnD is not implemented
+  (`start_drag` clean no-op); there is no clipboard history/sync/AI/manager and
+  no SSD titlebar/widget toolkit, and layer-shell popups remain unsupported.
+  The pinned image lacks `wl-clipboard`/`wl-copy`/`wl-paste`, so real-app
+  clipboard utilities are untested. Output establishment
   is guarded per epoch: a worker is spawned only after that epoch's output
   generation is successfully created, initialized and published; rotation
   failures are deterministic and reportable.
@@ -561,9 +571,12 @@ This is not a daily-driver compositor yet.
   multi-window WM benchmark tests and D51 presenter/fallback tests);
   `app-court` 2/2, FD 12/12,
   RSS delta ≤4 KiB. One terminal only — no broad app compatibility, no
-  clipboard transfer and no full toolkit/GTK/Qt suite, no GPU/seat (and only
-  the bounded M1.4 lock subset); minimal popups/subsurfaces/window geometry/
-  client-side decoration are covered separately by the D109–D116 tests/court.
+  clipboard/primary selection exercise in this fixture and no full
+  toolkit/GTK/Qt suite, no GPU/seat (and only the bounded M1.4 lock subset);
+  minimal popups/subsurfaces/window geometry/server-side border-ring decoration
+  and lean clipboard/primary selection mediation are covered separately by the
+  D109–D122 tests/courts (`./lab/run clipboard-court`,
+  `./lab/run surface-hierarchy-court`).
 - **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
   `tests/wm.rs`, `tests/wm_court.rs`, opt-in `--wm`, `docs/contracts.md` §21,
   D41): pure renderer-free `src/core/wm.rs` (`#![deny(unsafe_code)]`) owns
@@ -1137,11 +1150,13 @@ This is not a daily-driver compositor yet.
   fences, direct scanout, presentation-time, fractional scale or multi-output.
 - No **physical** seat, keyboard/pointer input, hotplug, touch/tablet,
   relative-pointer, grabs, key repeat timers, full XKB layout/compose database,
-  cursor rendering, clipboard/primary selection/DnD data transfer, server-side
-  decoration/titlebars/toolkit, layer-shell popups or full layer-shell;
-  minimal xdg popups/subsurfaces/window geometry/client-side decoration are
-  implemented and tested by D109–D116. M1.1 advertises only a
-  minimal `wl_data_device_manager` v3 object graph and a static basic-US
+  cursor rendering, DnD, clipboard history/sync/AI/manager, SSD
+  titlebar/widget toolkit, layer-shell popups or full layer-shell;
+  minimal xdg popups/subsurfaces/window geometry and minimal server-side
+  border-ring decoration (D109–D116, D122) plus lean clipboard/primary
+  selection fd mediation (D121) are implemented and tested; real
+  `wl-clipboard`/stock clipboard plugin utilities are absent from the pinned
+  image/untested. M1.1 advertises a static basic-US
   keymap subset; M1.3 adds only the minimal layer-shell panel subset, three-
   color theme/root background and static waybar adapter. Only unmodified
   `foot` and `waybar` are tested as real applications, so no broad app
@@ -1195,9 +1210,11 @@ This is not a daily-driver compositor yet.
   `omarchy-shell` Unix-socket IPC (`ping`/`applyTheme`/bar widgets/plugin
   targets), `Quickshell.Hyprland`/Hyprland `.socket*`/`hyprctl`/Lua dispatch,
   lock plugin/PAM UI, theme `shell.toml`/assets/live apply, portals, idle,
-  notifications, tray, clipboard transfer, IME, Xwayland, multi-output/
-  fractional scaling and physical GPU/DRM/input/seatd/logind/VT remain
-  unimplemented. The fixture is sparse and upstream tests rely on Python/Node;
+  notifications, tray, stock clipboard plugin/wl-clipboard transfer, IME,
+  Xwayland, multi-output/fractional scaling and physical GPU/DRM/input/seatd/
+  logind/VT remain unimplemented (lean clipboard/primary selection mediation
+  D121 is tested separately with deterministic clients; no history/sync/AI or
+  DnD). The fixture is sparse and upstream tests rely on Python/Node;
   gate G4 remains open.
 - No diagnostic/model process, model/inference runtime, optional Propose/
   proposal engine or general Propose/Validate/Apply config transaction
@@ -1215,8 +1232,8 @@ This is not a daily-driver compositor yet.
 - Actual Omarchy shell/plugin preservation, Xwayland, real Hyprland fallback
   integration (a real pinned 0.57.2 reference now executes only in the
   bounded synthetic QEMU TCG guest, D68), production PAM/seat/logind,
-  physical GPU/DRM/scanout, multi-output and clipboard/IME transfer remain
-  open gates; the version-pinned included/excluded
+  physical GPU/DRM/scanout, multi-output, real-app clipboard utilities/stock
+  clipboard plugin and IME transfer remain open gates; the version-pinned included/excluded
   surface tables and current evidence mapping are in
   `docs/compatibility-profile.md`.
 - Against an **equivalent monolithic Wayland baseline** (real client + same
@@ -1923,7 +1940,9 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   only — no full Omarchy config semantics (window rules, monitors, layers,
   animations, curves, gestures, env effects, timers, arbitrary Lua callbacks,
   autostart execution), no `hyprctl`/Hyprland IPC/`omarchy-shell`/Quickshell,
-  no PAM/Xwayland/portals/clipboard/IME/physical GPU/DRM/seat/login; no Lua
+  no PAM/Xwayland/portals/clipboard-history-sync/IME/physical GPU/DRM/seat/login
+  (lean clipboard/primary selection mediation D121 is separate and not exercised
+  by this adapter slice); no Lua
   5.4 claim; trusted `io.popen` is bounded read-only (discovery denies;
   `os.execute`/write popen/write io.open/`os.remove` denied; no binding-table
   clear operation), preserves real exit/signal/timeout completion status
@@ -2009,8 +2028,12 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   plus an honest all-OPEN `behavioral-evidence.txt` (`compat-behavioral-evidence/1`).
   It is currently **OPEN 9/9, 0 PASS** (`compat-behavior-1798324427`, exit 3):
   no end-to-end behavioral probe is proven for Pikes yet and presence/global
-  evidence is never a pass. Real waybar Pikes layer-court is separate subset
-  evidence, not stock Omarchy shell behavior.
+  evidence is never a pass. D121 adds deterministic-client clipboard/primary
+  selection transfer evidence and D122 adds server-side decoration negotiation
+  with pinned-Hyprland reference probes, but the pinned image lacks
+  `wl-clipboard`/`wl-copy`/`wl-paste`, so the stock clipboard plugin row
+  `behavior.clipboard.transfer` remains OPEN; real waybar Pikes layer-court is
+  separate subset evidence, not stock Omarchy shell behavior.
 
 ## Nested presentation backend vertical slice status (D97–D102, D116–D118)
 

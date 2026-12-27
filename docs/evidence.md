@@ -8557,3 +8557,149 @@ no network in execution containers, no Python.
   pass was at `0860a22`); compat-court **NOT RUN** (compat scripts/fixtures
   unchanged). External Mousepad segfault reported out-of-band remains
   open/unreproduced.
+
+## Record: D121–D123 lean clipboard/primary selection mediation and minimal server-side decoration negotiation (fresh bounded lab)
+
+Working tree on `93ba4d3` (fresh artifacts under `lab/artifacts/`; all commands
+run only through `./lab/run` inside the bounded Docker image
+`pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`, uid 1000, 4 GiB RAM,
+0 swap, 2 CPUs, 256 PIDs, offline/unprivileged, no host devices).
+
+- **Commands/results (fresh):**
+  - `./lab/run doctor` earlier fresh `doctor-1798411340` PASS (pinned image
+    verified; no source/fixture change since).
+  - `./lab/run fmt-fix` (`fmt-fix-1798412550`, exit 0); final
+    `./lab/run fmt` (`fmt-1798413236`, exit 0), `./lab/run clippy`
+    (`clippy-1798413238`, exit 0), feature clippy `./lab/run shell -- cargo
+    clippy --locked --offline --features
+    nested-presenter,nested-court,lab-hooks --all-targets -j 2 -- -D warnings`
+    (`shell-1798412561`, exit 0).
+  - `./lab/run test` `test-1798413239` exit 0: **370 passed, 0 failed, 34
+    ignored** (`surface_hierarchy` 20/20 including the three new decoration
+    tests; new `clipboard_selection` 8/8).
+  - `./lab/run faults` `faults-1798412609`: **copy 101/101 PASS, arena 101/101
+    PASS** (detect p95 2,289/2,302 us; kill-to-verified p50 2 ms, p99 27 ms).
+  - Courts all PASS: `surface-hierarchy-court-1798412611`
+    (`decoration_mode=server_side`, cycles=8, worker_kill_recoveries=8,
+    fd 17..17, rss_max 8,720 KiB, 50 ms); `clipboard-court-1798412611` (see
+    matrix below); `app-court-1798412613` (foot, `foot_log_fatal=none`);
+    `wm-court-1798412614`; `layer-court-1798412615`;
+    `lock-court-1798412615` (4/4); `fallback-court-1798412621` (7/7);
+    `omarchy-court-1798412646`; `session-fallback-court-1798412648` (13/13);
+    `control-plane-court-1798412657` (4/4);
+    `lua-adapter-court-1798412659`; `native-commands-court-1798412664`.
+  - Bounded integrated suites: `./lab/run faults-extended --suite integrated
+    --shards 100 --shard 0 --max-seconds 300` `faults-extended-1798412704`
+    1,000/1,000 PASS (`forbidden_frames_total=0`, `stale_observed=0`,
+    `dup_observed=0`, 4,534 ms); `--shards 10 --shard 0 --max-seconds 600`
+    `faults-extended-1798412715` 10,000/10,000 PASS (`forbidden_frames_total=0`,
+    39,667 ms).
+  - Guest/TCG: `./lab/run drm-session-court --count 2 --max-seconds 300`
+    `drm-session-court-1798412758` PASS (label `guest_qemu_tcg_not_native`,
+    seed 20261225, scope synthetic/guest-vkms/writeback-oracle-640x480,
+    kill-to-restored-verified n=2 min=177/avg=184/max=192 ms,
+    b-commit-to-verified min=88/avg=93/max=98 ms; not physical GPU).
+    `./lab/run nested-court --max-seconds 600` `nested-court-1798412773`
+    PASS (263 s; inner lock/worker-kill/recovery/input transcript unchanged).
+  - Compatibility reference/probe (fresh before docs): guest
+    `compat-court-1798412376` result=RAN (`fallback_hyprland_env_verified=yes`,
+    pinned Hyprland 0.57.2) and Pikes `compat-court-1798412478` PASS
+    (`wayland_info_lines=34`, `observation=measured`, dwindle geometry rows
+    unchanged). `compat-image` unchanged (no package added).
+  - Budget/performance/footprint: `./lab/run budget` `budget-1798412667`
+    PASS (`budget_verdict=PASS`, authority ready RSS 4,872/6,144 KiB, idle
+    0 ns/0 switches, arena minflt 0, perf targets ok); `./lab/run perf-court`
+    `perf-court-1798412692` PASS; `./lab/run bench` `bench-1798412694`
+    17/17 PASS; `./lab/run footprint` `footprint-1798412699`
+    `budget_verdict=yes` (unstripped authority 31,749,224/32,000,000 B,
+    stripped authority **3,432,880/3,584,000 B**, adapter unstripped
+    2,074,800/2,500,000, stripped 615,176/1,048,576, combined stripped
+    **4,048,056/4,194,304 B**, deps 64 normal/70 all, baseline RSS 4,796 KiB,
+    hook strings absent).
+- **Clipboard/primary selection security/transfer/lock/recovery matrix
+  (`tests/clipboard_selection.rs`, `clipboard-court-1798412611`):**
+  - Deterministic real wayland-client SHM/source/receiver fd transfer: text and
+    binary mime (e.g. `application/octet-stream` / image mime) byte-exact via
+    receiver-provided pipe; authority never reads/copies/logs payload; primary
+    selection transfer likewise via `zwp_primary_selection_*`.
+  - `set_selection` serial authorization: user keyboard/pointer press serial
+    on the bound seat with keyboard focus accepted once; focus-enter,
+    notification, wrong-client, wrong-seat, reused, unknown and unfocused
+    serials rejected silently without changing selection or consuming another
+    client's grant.
+  - Focus semantics: only focused connection's device receives
+    `data_offer`/`offer` + `selection`; focus change sends `selection(NULL)`
+    to old focus and offers to new focus; old source ownership retained;
+    focus-less clients receive no offers; stale offers closed on receiver use
+    after destruction/focus loss.
+  - Source destroy/replacement/cancel: explicit source destroy removes
+    ownership/offers without cancel; replacement cancels previous source;
+    source client disconnect removes ownership; receiver from destroyed source
+    fails cleanly (fd closed, no panic/block). DnD `start_drag` clean no-op,
+    no client termination; invalid action mask posts `invalid_action_mask`.
+  - Lock: lock engage cancels all owners (`cancelled`), clears offers and
+    shows `selection(NULL)` to every device including lock surfaces; locked
+    `set_selection` rejected; ordinary content not disclosed during
+    engaging/locked/lost/recovering; after authenticated unlock pre-lock
+    ownership is cleared (deterministic fail-closed) and fresh user action
+    required. `clipboard-court` reports `lock_isolation=cleared`.
+  - Session/worker: auth authority session selection state never persisted
+    across restart/fresh session; renderer worker `SIGKILL` and replacement
+    preserves source ownership/offers and transfers on the original accepted
+    connections. Court: cycles=8, transfers=32, worker_kill_recoveries=8,
+    epoch=9, bytes=904, FD 19..33, max RSS 8,748 KiB, 97 ms.
+  - Bounds: 64 sources/64 devices global, 16 sources/8 devices per connection,
+    64 mimes, ≤256 bytes/mime, ≤4096 bytes total, printable ASCII; hostile
+    mime/source floods ignored without authority panic/block; excess objects
+    untracked. `real_app_clipboard=untested` (pinned image has no
+    `wl-copy`/`wl-paste`/`wl-clipboard`; not added).
+- **Decoration negotiation/reference/pixel matrix (D122):**
+  - Policy: `zxdg_decoration_manager_v1` v1 always answers `server_side`
+    (mode 2) for regular toplevels; `get_toplevel_decoration` emits
+    `configure(2)` immediately; duplicate → `already_constructed` (1);
+    committed/mapped buffer → `unconfigured_buffer` (0); invalid mode →
+    `invalid_mode` (2); orphaned toplevel → `orphaned` (3); decoration
+    configure deduplicated; `set_mode`/`unset_mode` on already-configured
+    toplevel emit `xdg_surface.configure` with a new serial; valid clients
+    never terminated. Border ring is compositor-owned only (existing
+    `WmConfig` gaps/border ring in `--wm`, none in unmanaged); no titlebar/
+    toolkit; fullscreen suppresses border and takes full output geometry.
+  - Pixel oracle (`tests/surface_hierarchy.rs`): configured gaps 5/10, border
+    2, active `33ccff`, inactive `595959`; single tiled, two tiled
+    active/inactive, floating over tiled, fullscreen full-output no border
+    verified against expected solid scene with borders; `surface_hierarchy`
+    20/20.
+  - Pinned Hyprland 0.57.2 reference (guest `compat-court-1798412376`):
+    source `XDGDecoration.cpp` returns SERVER_SIDE for default/request/release;
+    minimal config (`defaultdec_*`) and pinned Omarchy config (`omarchydec_*`)
+    with `wmprobe observe|client|server|unset` all start `decoration 2`;
+    `client` request yields another `decoration 2` configure; `server`/`unset`
+    yield no extra decoration configure; no `xdg_surface.configure` solely
+    from set/unset in these probes; Hyprland advertises decoration manager
+    version 2, Pikes v1. Pikes `compat-court-1798412478`
+    (`pikes_decoration_*`): all four modes start `decoration 2`, and
+    set/unset emit `xdg-configure` after the initial configure (deliberate
+    protocol-response ordering difference documented in §41/D122).
+- **Budget numbers (fresh):** authority **34,162/34,800 SLOC** in 40 files
+  (638 headroom; was 33,247/33,500; `src/session/selection.rs` 978 SLOC,
+  `wayland.rs` 2,596), `session/mod.rs` raw **6,634/6,700** (unchanged
+  ceiling), `control.rs` 2,563/2,650, `control_presentation.rs` 416/475,
+  `control_plane.rs` 1,962/1,980, `control_cli.rs` 790/820, renderer
+  **1,753/1,800**, nested presenter **1,214/1,225**, adapter Rust
+  **1,599/1,600**, shim 753/800, deployment **38,728/39,500**; stripped
+  authority **3,432,880/3,584,000 B**, unstripped 31,749,224/32,000,000 B,
+  combined stripped **4,048,056/4,194,304 B**, adapter 2,074,800/2,500,000
+  and 615,176/1,048,576, deps 64/70, ready RSS 4,872/6,144 KiB (budget) and
+  baseline 4,796 KiB (footprint), idle 0 ns/0 switches, arena minflt 0. No
+  unrelated ceiling raised; no code moved out/excluded (D123).
+- **Gaps / non-claims / NOT RUN:** no clipboard history/sync/AI/manager, no
+  DnD, no payload storage/logging; no real-app clipboard utility evidence
+  (`wl-clipboard` absent from pinned image; not added; differential
+  `behavior.clipboard.transfer` remains OPEN); no SSD titlebar/widget
+  toolkit, no GTK/Qt/Quickshell decoration toolkit suite, no Xwayland; no
+  physical GPU/DRM/KMS/scanout/seat/logind/VT, no Omarchy shell/IPC/LLM;
+  guest reference/TCG evidence is synthetic QEMU TCG + llvmpipe, not physical
+  hardware. Full 100,000 integrated suite **NOT RUN** (authority
+  protocol/serial/lock materially changed, so fresh bounded 1,000 and 10,000
+  integrated shards were run instead; last full 100k pass at `0860a22`).
+  `compat-behavior` remains OPEN (no wl-clipboard; other rows unimplemented).

@@ -10,6 +10,7 @@ mod hooks;
 mod in_process;
 mod input_source;
 mod lock_auth;
+mod selection;
 mod snapshot;
 mod status;
 mod surface;
@@ -1037,6 +1038,7 @@ pub struct SessionState {
     pub(crate) toplevel_map: std::collections::HashMap<ObjectId, ObjectId>,
     pub(crate) positioners: std::collections::HashMap<ObjectId, crate::core::surface::Positioner>,
     pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
+    pub(crate) selection: selection::SelectionState,
     pub(crate) hierarchy: surface::SurfaceHierarchy,
     pub(crate) staged_commits: Vec<StagedCommit>,
     pub(crate) next_hierarchy_order: u64,
@@ -3028,6 +3030,7 @@ impl SessionState {
         for connection in self.clients.drain_disconnects() {
             self.dispatch_event(Event::DisconnectConnection { connection }, 0);
             self.handle_lock_owner_lost(connection, true);
+            self.forget_client_selection(connection);
             self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
@@ -3417,8 +3420,11 @@ impl SessionState {
     }
 
     fn set_lock_input_active(&mut self, active: bool) {
-        if active && self.config.wm_enabled {
-            self.wm.clear_consumed();
+        if active {
+            if self.config.wm_enabled {
+                self.wm.clear_consumed();
+            }
+            self.selection_cancel_for_lock();
         }
         self.input.clear_serial_grants();
         let delta = self.input.set_lock_active(active);
@@ -3974,6 +3980,7 @@ impl SessionState {
         }
         self.lock_phase = SessionLockPhase::Lost;
         self.input.clear_serial_grants();
+        self.selection_cancel_for_lock();
         self.lock_retain_on_loss = retain;
         self.lock_lost_owner_connection = Some(connection);
         self.lock_takeover_challenges.clear();
@@ -5640,6 +5647,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(3, ());
     wayland::create_seat_global(&dh);
     wayland::create_data_device_manager_global(&dh);
+    wayland::create_primary_selection_global(&dh);
     wayland::create_layer_shell_global(&dh);
     wayland::create_decoration_global(&dh);
     wayland::create_session_lock_global(&dh);
@@ -5702,6 +5710,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         toplevel_map: std::collections::HashMap::new(),
         positioners: std::collections::HashMap::new(),
         decoration_records: std::collections::HashMap::new(),
+        selection: selection::SelectionState::default(),
         hierarchy: surface::SurfaceHierarchy::default(),
         staged_commits: Vec::new(),
         next_hierarchy_order: 1,
@@ -6222,6 +6231,7 @@ mod tests {
             toplevel_map: std::collections::HashMap::new(),
             positioners: std::collections::HashMap::new(),
             decoration_records: std::collections::HashMap::new(),
+            selection: selection::SelectionState::default(),
             hierarchy: surface::SurfaceHierarchy::default(),
             staged_commits: Vec::new(),
             next_hierarchy_order: 1,

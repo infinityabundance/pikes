@@ -19,7 +19,9 @@ credential handling in the authority, no physical input; the guest-local
 seat broker and virtual-device kernel input in §26 are a **guest-only
 uinput/evdev seat fixture**, not a production seat manager or host/physical
 device). M2 Step 0 adds only the compile-only probe contract in §12; no
-runtime accelerated behavior is implemented.
+runtime accelerated behavior is implemented. The P1 protocol additions are
+lean clipboard/primary selection mediation over existing file descriptors in
+§40 and minimal server-side xdg-decoration negotiation in §41.
 
 ## 1. Process and ownership model
 
@@ -43,14 +45,15 @@ runtime accelerated behavior is implemented.
   the mandatory `ARGB8888`/`XRGB8888` formats advertised, `wl_output`
   `HEADLESS-1` at 320×240 scale 1, `xdg_wm_base` version 3 (toplevels,
   popups, positioners, window geometry; §39), `zxdg_decoration_manager_v1`
-  version 1 (client-side only; §39), implemented `wl_subcompositor` v1 /
-  `wl_subsurface` v1 (D109; §39), the M1 synthetic `wl_seat` v5 (keyboard +
-  pointer only; contract in §17), and a minimal `wl_data_device_manager` v3
-  global (`wl_data_source`/`wl_data_device` object graph only) so real Wayland
-  terminals initialize. Selection/DnD data transfer and offers are **not**
-  implemented (clipboard transfer remains a separate follow-up);
-  `set_selection`/`start_drag` are accepted without emitting offers/copying
-  data (non-claim in §20).
+  version 1 (minimal server-side negotiation, existing border ring only; §41),
+  implemented `wl_subcompositor` v1 / `wl_subsurface` v1 (D109; §39), the M1
+  synthetic `wl_seat` v5 (keyboard + pointer only; contract in §17), and lean
+  selection mediation globals `wl_data_device_manager` v3 and
+  `zwp_primary_selection_device_manager_v1` v1 (§40): serial-authorized
+  ownership, offer events, and file-descriptor forwarding of source→receiver
+  payloads without authority payload storage. Drag-and-drop is **not**
+  implemented: `start_drag` is a clean no-op and DnD actions are not
+  advertised; no clipboard manager/history/sync exists.
 - `wl_compositor`/`wl_shm`/`wl_output` semantics come from Smithay; see
   `docs/upstreams.md` for the inspected commit/buffer/SIGBUS paths.
 - **Minimal xdg-shell subset (D105/D109/D110/D111; `xdg_wm_base` v3 global):**
@@ -68,10 +71,10 @@ runtime accelerated behavior is implemented.
   - `xdg_surface.ack_configure(serial)` is accepted; only a matching current
     serial is recorded as acked. The authority does not change behavior on
     missing/mismatched acks in M0.
-  - `xdg_surface.get_popup` / `xdg_positioner` / `xdg_popup` v2-v3 subset,
-    `xdg_surface.set_window_geometry`, and `zxdg_decoration_manager_v1`
-    client-side negotiation are supported through the single authority surface
-    hierarchy in §39; invalid parents/positioners/geometry/grab serials post the
+  `xdg_surface.get_popup` / `xdg_positioner` / `xdg_popup` v2-v3 subset,
+    `xdg_surface.set_window_geometry`, and minimal server-side
+    `zxdg_decoration_manager_v1` negotiation are supported through the single
+    authority surface hierarchy in §39/§41; invalid parents/positioners/geometry/grab serials post the
     normative protocol errors only (never terminate clients for valid popups).
     Popup grab serials are owned per connection/seat/surface and single-use;
     grabbing popups take keyboard focus (see §39).
@@ -170,12 +173,12 @@ runtime accelerated behavior is implemented.
 - **No advertised unsupported features:** no `wl_touch` capability (or
   `wl_touch` semantics), no layer-shell popups, no damage semantics beyond
   consuming the attribute, no presentation-time, no session-lock beyond the §25
-  subset, no DMA-BUF, no server-side decorations/titlebars (client-side
-  negotiation only; §39). `wl_data_device_manager` advertises only the object
-  graph: no clipboard/primary selection transfer or drag-and-drop is
-  implemented. Seat/input is the synthetic headless subset in §17 only; the
-  real terminal court is §20. Clipboard transfer remains an explicitly open
-  follow-up; surface hierarchy limits and protocol-error contracts are §39.
+  subset, no DMA-BUF, no SSD titlebars/widget toolkit/decoration framework
+  (only the existing compositor border ring with server-side negotiation;
+  §41). Clipboard/primary selection mediation is the lean fd-forwarding subset
+  in §40 (no history/sync/AI, no DnD, no payload retention). Seat/input is the
+  synthetic headless subset in §17 only; the real terminal court is §20.
+  Surface hierarchy limits and protocol-error contracts are §39.
 
 ## 3. Snapshot resource lifetime
 
@@ -2086,10 +2089,11 @@ full 100k campaign).
   synthetic keyboard input injected only through existing private `ctl.sock`
   hooks. There is no physical input/devices, no login/seat/lock integration, no
   Omarchy shell/Quickshell compatibility, no broad application compatibility
-  claim, no clipboard/primary selection transfer, and the M1.1 court fixture
-  itself does not exercise popups/subsurfaces/CSD (foot runs with
-  `csd.preferred=none`; authority-wide minimal popup/subsurface/decoration
-  support is §39), no tiling/workspaces/layer-shell, and the terminal is the
+  claim, and the M1.1 court fixture itself does not exercise clipboard/primary
+  selection transfer (authority-wide lean mediation is §40) or
+  popups/subsurfaces/decoration (foot runs with `csd.preferred=none`;
+  authority-wide minimal popup/subsurface/decoration support is §39/§41), no
+  tiling/workspaces/layer-shell, and the terminal is the
   only real app tested. (M1.2 later adds an opt-in `--wm` minimal tiling/focus/workspace
   mode in §21; the M1.1 court itself runs the default unmanaged mode.) Timings
   are bounded debug-lab observations, not performance claims.
@@ -2131,10 +2135,11 @@ full 100k campaign).
   (present; minimal implementation per §39, foot CSD disabled in this court),
   `xdg_wm_base` (now v3; xdg_surface/xdg_toplevel initial configure on first
   commit, ack, title/app_id accepted/ignored; this fixture does not exercise
-  popups), `wl_data_device_manager` v3 minimal object graph, and the expanded
+  popups), `wl_data_device_manager` v3 (§40; this court exercises no selection
+  transfer and only the initialization path), and the expanded
   basic-US static keymap. Minimal production fixes: (1) `wl_data_device_manager`
   v3 with `wl_data_source`/`wl_data_device` object lifecycle so foot initializes
-  (no offers, selection transfer or drag-and-drop are implemented); (2) expanded
+  (selection mediation is §40; drag-and-drop is not implemented); (2) expanded
   static keymap (letters/digits/basic punctuation/Escape/Tab/Return/BackSpace/
   Space/Caps/Shift/Control/Alt + modifier map; no system XKB database/compose/
   dead keys/multi-layout); (3) mapped hierarchy roles (`xdg_toplevel`,
@@ -2496,8 +2501,8 @@ full 100k campaign).
   without error or panic; (5) `ack_configure`/`set_window_geometry` without a
   role raise `xdg_surface.not_constructed` (code 1), and non-positive
   geometry raises `xdg_surface.invalid_size` (code 5). Popups, subsurfaces,
-  window geometry and minimal client-side decoration negotiation are specified
-  in §39 (valid requests never terminate clients; see §39 limits/deviations).
+  window geometry and minimal server-side decoration negotiation are specified
+  in §39/§41 (valid requests never terminate clients; see §39/§41 limits/deviations).
   Clients that commit a buffer of a different size are
   composited deterministically at the tile origin clipped to `min(source,
   tile)` (source larger than tile is top-left cropped; smaller leaves the rest
@@ -3834,7 +3839,8 @@ no nested/physical session evidence.
   authority; `waybar` remains covered by the separate M1.3 layer court. There
   is no production PAM/auth UI, no physical GPU/DRM/KMS/scanout, no physical
   input/seat/logind/VT, no multi-output/hotplug, no XWayland, no idle/
-  notifications/tray/portal/clipboard transfer, and the lab is the fixed
+  notifications/tray/portals or clipboard history/sync (lean selection
+  mediation is §40 and not exercised by this court), and the lab is the fixed
   320x240 headless software output only. Every claim below is software-headless
   lab evidence.
 - **Authority additions (bounded, deterministic, renderer-neutral):**
@@ -3950,8 +3956,9 @@ no nested/physical session evidence.
   minimal QML slice are supported; no general Hyprland IPC/Quickshell.Hyprland
   emulation, no Omarchy shell plugin/IPC/`applyTheme`/lock-plugin/PAM flows, no
   theme assets/fonts/icons or live theme switching, no Wayland SSD titlebar/
-  decoration toolkit or layer-shell popups/subsurfaces/IME (minimal xdg
-  popup/subsurface/client-side-decoration support is §39), no multi-output or
+  widget/toolkit or layer-shell popups/subsurfaces/IME (minimal xdg
+  popup/subsurface and border-ring server-side-decoration support is
+  §39/§41), no multi-output or
   fractional scaling, no
   physical GPU/input/seatd/logind/VT, no production lock authentication UI; the
   Qt package version warning above is a pinned-image observation, not resolved
@@ -5654,11 +5661,13 @@ no nested/physical session evidence.
   `court<TAB>row<TAB>status=...` line per required behavioral row. It returns
   PASS only when every required behavioral row has an executed end-to-end
   proof; currently all 9 courts are honestly **OPEN** (`compat-behavior-1798324427`,
-  exit 3, emits honest OPEN `behavioral-evidence.txt`) because Pikes does not
-  implement clipboard transfer, synchronized
-  subsurfaces, global shortcuts/focus-grab/night-light behavior, the stock
+  exit 3, emits honest OPEN `behavioral-evidence.txt`) because the pinned lab
+  image lacks `wl-paste`/`wl-copy`/`hyprsunset` (so the stock clipboard plugin
+  path cannot execute end to end, even though Pikes implements the lean
+  selection subset in §40 with deterministic-client evidence), Pikes does not
+  implement global shortcuts/focus-grab/night-light behavior, the stock
   Omarchy shell layer path, validated config translation or Hyprland IPC
-  semantics, and the pinned lab image lacks `wl-paste`/`wl-copy`/`hyprsunset`.
+  semantics, and other required behavior rows remain unproven end to end.
   Real `waybar` Pikes layer-shell evidence is separate subset evidence
   (`./lab/run layer-court` 2/2) and is **not** stock Omarchy shell behavior.
   No installs, no authority/Hyprland core expansion and no fake PASS.
@@ -6091,7 +6100,7 @@ no nested/physical session evidence.
   border color only, alpha/gradient/angle/rounding/shadow/blur unsupported,
   no per-side gaps, no `dwindle:force_split`/`smart_split`/`split_bias`/
   `preserve_split`/`use_active_for_splits`, no manual resize/layoutmsg);
-  window rules/monitors/layers/animations/curves/gestures/env effects,
+  §39; clipboard history/sync/AI, window rules/monitors/layers/animations/curves/gestures/env effects,
   timers/events, arbitrary Lua callbacks, `hyprctl`/`.socket*`/
   `omarchy-shell` IPC, Quickshell, PAM/lock UI, Xwayland, portals/clipboard/
   IME, physical GPU/DRM/input/seat/login are not provided by this slice; the
@@ -6434,9 +6443,10 @@ pixel comparison against the inner headless output). The scenario sequence:
 with llvmpipe and virtio-gpu (QEMU TCG), not a physical GPU/KMS/scanout or a
 host desktop; input is synthetic guest uinput/evdev, not a physical keyboard /
 pointer/seat/logind session; the inner lock covers only the inner Pikes
-content and does not secure the parent desktop; no runtime resize, server-side
-window decoration/toolkit or scaling/clipboard/IME/Xwayland/full Omarchy shell/
-Quickshell/IPC,
+content and does not secure the parent desktop; no runtime resize, SSD
+titlebar/toolkit, scaling, clipboard history/sync/IME or Xwayland/full
+Omarchy shell/Quickshell/IPC (authority-side lean selection mediation §40 is
+not exercised by this nested court),
 no model/LLM inference, and no claim that the outer parent window survives
 worker failure or preserves its parent client identity; intentional close
 stops the presenter without auto-recovery until explicit restart, and
@@ -6463,7 +6473,7 @@ scenario boundaries, two genuine SIGSTOP stall recoveries (hidden and
 visible), and two intentional closes/explicit restarts per guest run are the
 nested evidence.
 
-## 39. Minimal authority surface hierarchy: popups, subsurfaces, window geometry and client-side decoration (D109–D112)
+## 39. Minimal authority surface hierarchy: popups, subsurfaces, window geometry and decoration negotiation (D109–D112, D121–D122)
 
 - **Single authority-owned hierarchy (D109):** `src/session/surface.rs` owns one
   parent-child tree over regular xdg toplevels, xdg popups and wl_subsurfaces.
@@ -6616,21 +6626,15 @@ nested evidence.
   WM/input placement and hit-testing atomically. Geometry-only bufferless
   commits are supported; invalid geometry rejection never panics or kills other
   clients.
-- **Minimal xdg-decoration (D111):** `zxdg_decoration_manager_v1` v1 +
-  `zxdg_toplevel_decoration_v1` v1 are advertised. `get_toplevel_decoration`
-  requires an xdg_toplevel without a committed buffer/mapped scene entry
-  (else `unconfigured_buffer`), rejects duplicates (`already_constructed`), and
-  emits `configure(client_side)` immediately. The effective mode is always
-  `client_side`: `set_mode(server_side)` is accepted without termination and
-  answered by the same `client_side` effective mode (no decoration configure
-  duplicate when unchanged; an `xdg_surface.configure` is emitted after the
-  initial configure per spec response rule); `unset_mode` has the same
-  semantics; invalid modes raise `invalid_mode`; a decoration configure is sent
-  only when the mode changes. Pikes never claims server-side decoration and
-  draws no titlebar/widget/toolkit: its gaps/border rings are compositor spacing
-  around window geometry, not SSD. Destroying xdg_toplevel before its
-  decoration raises `orphaned`; destroying the decoration keeps client-side
-  content.
+- **Minimal xdg-decoration (D111, updated D122):** `zxdg_decoration_manager_v1`
+  v1 + `zxdg_toplevel_decoration_v1` v1 are advertised. The negotiated and
+  effective mode is always `server_side` (matching the pinned Hyprland 0.57.2
+  policy); the compositor-owned treatment is only the existing border ring
+  around window geometry/tile (configurable width/colors from `WmConfig` in
+  `--wm`; none in unmanaged), with no titlebar, widget toolkit or decoration
+  framework. Full negotiation/configuration/error semantics are in §41. The
+  superseded D111 client-side-only response (client_side for every request) is
+  not retained.
 - **Lock, hidden workspaces and recovery:** beginning a session lock dismisses
   all popups with `popup_done`, suppresses ordinary toplevels/subsurfaces via
   the lock scene override, clears popup grab pointer focus and isolates input;
@@ -6669,14 +6673,15 @@ nested evidence.
   snapshots/buffers and complete or retain frame callbacks according to
   visible/hidden commit rules; bound queues/nodes/pre-role pending edges
   prevent leaks.
-- **Tests and budget:** default `tests/surface_hierarchy.rs` (18 tests: popup
+- **Tests and budget:** default `tests/surface_hierarchy.rs` (20 tests: popup
   anchor/gravity/offset/flip/slide/resize matrix, configure/ack errors,
   recreate/reposition/ack, nested chain/stacking/parent-destroy popup_done,
   pointer grab/outside click/Escape/parent unmap, independent clipped/scrolled
   oracle pixel checks, subsurface sync/desync/position/stacking/clipping/destroy,
   window geometry offsets/hit-testing/clamping/invalid errors, decoration
-  negotiation, worker-kill recovery, WM hidden-workspace retention + grab
-  dismissal, lock dismissal/suppression/restore, protocol/limit errors,
+  server-side negotiation/errors (D122) and border-ring pixel oracle
+  tiled/floating/fullscreen, worker-kill recovery, WM hidden-workspace retention
+  + grab dismissal, lock dismissal/suppression/restore, protocol/limit errors,
   locked/Engaging/Lost/recovering synchronized child-unmap removal atomicity
   and serial provenance/relation/lock/recovery matrix); ignored bounded court
   `tests/surface_hierarchy_court.rs` via `./lab/run surface-hierarchy-court`
@@ -6692,4 +6697,170 @@ nested evidence.
   pre-admission gate socket check, with authority/deployment ceilings unchanged
   (the sole measured revision is nested presenter 1,200→1,225 SLOC for bounded
   app_id derivation, measured 1,214; rationale in `docs/decisions.md`).
-  Clipboard transfer remains a separate follow-up and is not faked.
+  D121–D122 add lean clipboard/primary selection mediation (§40) and the
+  server-side decoration policy/reference verification (§41) with the narrowly
+  scoped D123 budget revision. Clipboard history/sync/AI, drag-and-drop and SSD
+  titlebar/widget toolkits remain outside the core and unimplemented.
+
+## 40. Lean clipboard and primary selection mediation (D121)
+
+- **Scope and non-claims:** Pikes mediates selection ownership and transfer;
+  it is not a clipboard manager. There is no clipboard history, persistence,
+  synchronisation, image decoding or AI interpretation in the authority. No
+  payload bytes are read, copied, buffered, logged or persisted by the
+  authority: receivers receive an `fd` over the Wayland request, the authority
+  verifies the offer/source/mime and forwards that descriptor to the source in
+  the `wl_data_source.send`/`zwp_primary_selection_source_v1.send` event; the
+  source writes payload directly to the receiver's pipe. Selection state is
+  authority-owned, per-seat/per-connection, and survives renderer/worker
+  replacement; it is never persisted across authority sessions/restarts.
+  Drag-and-drop is not implemented or advertised beyond object versions
+  (`start_drag` is a clean no-op; no DnD actions are performed).
+- **Protocol subset and advertised versions:**
+  - `wl_data_device_manager` **version 3** global (`DATA_DEVICE_MANAGER_VERSION=3`):
+    `create_data_source`, `get_data_device`; `wl_data_source` (v3)
+    `offer`/`destroy`/`set_actions` (valid action mask bits 0..2, invalid mask
+    posts `wl_data_source.invalid_action_mask` code 0; no DnD action is
+    offered/emitted); `wl_data_device` `set_selection`/`start_drag`/`release`;
+    `wl_data_offer` `accept`/`receive`/`destroy` plus `offer(mime_type)` and
+    `selection(offer|NULL)` events. Offer `source_actions`/`action` and source
+    `dnd_drop_performed`/`dnd_finished`/`action` events are never emitted
+    because no DnD is performed. `start_drag` returns without error or
+    termination.
+  - `zwp_primary_selection_device_manager_v1` **version 1** global
+    (`PRIMARY_SELECTION_VERSION=1`): `create_source`, `get_device`, `destroy`;
+    `zwp_primary_selection_source_v1` `offer`/`destroy`;
+    `zwp_primary_selection_device_v1` `set_selection`/`destroy`;
+    `zwp_primary_selection_offer_v1` `receive`/`destroy` plus `offer(mime_type)`
+    and `selection(offer|NULL)` events. Primary offers have no `accept`.
+  - Destructors and explicit `destroy`/`release` requests cleanly remove
+    tracking and offers without terminating clients. No unsupported version
+    is advertised.
+- **Serial authorization (D119 registry reused):** `set_selection` (clipboard
+  and primary) requires a valid user-action serial delivered to that
+  connection on the exact bound `wl_seat` token, with keyboard focus on the
+  requesting connection. The registry's single-use `SerialGrant` is consumed
+  only on success: key/pointer press user-action serials authorize; focus-enter
+  and notification serials, unknown/reused serials, wrong connection, wrong
+  seat/device and unfocused requests are rejected silently (selection unchanged,
+  no error event, no client termination, no other client's grant consumed).
+  Replacing the selection cancels the previous owner's source (`cancelled`
+  event) and installs the new owner; setting a null source clears ownership
+  (previous source cancelled). Lock engage, confirmed `Locked`, lock-owner loss
+  and unlock invalidate pending grants through the existing
+  `clear_serial_grants` path.
+- **Focus, offers and source lifetime:** offers are created for every tracked
+  data/primary device associated with the keyboard-focused connection and its
+  live seat; the `data_offer`/`offer`/`selection(offer)` sequence is sent only
+  to focused devices. Unfocused devices and previously focused devices receive
+  `selection(NULL)` on focus change; the old source remains owned and is
+  re-offered if focus returns. Focus-less clients never receive offers. Offers
+  are refreshed atomically on keyboard focus changes, source changes/removal,
+  device creation and lock transitions. Destroying a source, a source client
+  disconnecting, or a device/offer destruction removes the owner/offers;
+  receivers holding a stale offer have their `receive`/`accept` requests
+  dropped and the passed fd closed (clean failure, no panic/block). An offer
+  only accepts/receives mime types that the live source actually offered; the
+  offer `accept` forwards `wl_data_source.target` only for clipboard offers.
+  A source replaced by a new owner or cancelled for lock receives `cancelled`.
+- **Locked-session isolation:** while lock is `Engaging`/`Locked`/`Lost` or
+  recovering, `selection_unlocked()` is false: `set_selection` is rejected,
+  all tracked owners are cancelled and removed, all offers are cleared, and
+  every device (including lock surfaces/clients) sees `selection(NULL)`. No
+  ordinary clipboard/primary content is disclosed to lock clients during
+  engaging, locked, lost or recovery states. Unlock is deterministic: pre-lock
+  ownership is **not** restored (fail-closed clear); a new owner requires a
+  fresh post-unlock user action and source. This preserves lock security and
+  the existing worker-recovery scene ownership rules.
+- **Session/worker isolation:** selection state lives only in the authority's
+  `SelectionState`; it is not persisted to disk, not restored on authority
+  restart, and has no cross-session or cross-seat sharing. A renderer/worker
+  SIGKILL and replacement does not touch ownership, devices or offers;
+  transfers continue over the same accepted client connections with unchanged
+  authority identity (authoritative state is worker-independent).
+- **Bounds and hostile input:** at most 64 live sources globally and 16 per
+  connection; at most 64 primary+data devices globally and 8 per connection
+  (objects beyond the limit are constructed but untracked, not a client-kill
+  path); at most 64 mime types per source, each ≤256 bytes, total ≤4096 bytes,
+  non-empty printable ASCII (`0x20..=0x7e`), duplicates ignored; invalid or
+  over-limit mime/offers are ignored and invalid `receive` mime types close the
+  descriptor. Queues/paths are non-blocking on the authority; the authority
+  never reads source payload, and all descriptors are owned (`OwnedFd`) and
+  closed on drop. Source/offer limits apply to `wl_data_device_manager` and
+  primary selection.
+- **Tests and court:** default `tests/clipboard_selection.rs` (8 tests:
+  deterministic real-wayland-client text and binary-mime fd transfer, primary
+  selection transfer, focus change offer/selection semantics, invalid/wrong
+  client/seat/focus-enter serial rejection and single-use reuse, pointer
+  user-action serial, DnD `start_drag` clean rejection, lock cancellation and
+  no disclosure/post-unlock fresh action, worker SIGKILL ownership/transfer
+  preservation, fresh-session non-persistence, hostile mime/source/device
+  bounds); ignored bounded court `tests/clipboard_court.rs` via
+  `./lab/run clipboard-court` (runs repeated worker-kill recovery cycles with
+  text+binary+primary transfers, lock isolation, FD/RSS bounds and an
+  artifact). The pinned lab image has no `wl-copy`/`wl-paste`/`wl-clipboard`,
+  so real application clipboard utilities are **untested**; deterministic
+  Wayland protocol clients are the evidence. The differential compatibility
+  court's `behavior.clipboard.transfer` row remains **OPEN** because the stock
+  Omarchy clipboard plugin/wl-clipboard path cannot execute in the pinned
+  image.
+
+## 41. Minimal server-side xdg-decoration negotiation (D122)
+
+- **Policy and reference verification:** `zxdg_decoration_manager_v1` v1 +
+  `zxdg_toplevel_decoration_v1` v1 are advertised. For every regular xdg
+  toplevel Pikes answers the effective mode **`server_side`** (mode value 2),
+  matching the pinned Hyprland 0.57.2 policy (`src/protocols/XDGDecoration.cpp`
+  `xdgDefaultModeCSD()`/`xdgModeOnRequestCSD()`/`xdgModeOnReleaseCSD()` return
+  `SERVER_SIDE`). Verified against the pinned Hyprland 0.57.2 guest parent
+  with both minimal and pinned Omarchy configuration through the deterministic
+  `examples/wmprobe.rs` client (`lab/compat_court.sh` decoration probes): the
+  initial negotiation is `decoration 2` for observe/client/server/unset
+  requests; Hyprland emits a fresh `decoration 2` when the client requests
+  `client_side` (request differs from effective mode) but not for same-mode
+  `server_side` or `unset_mode`; Hyprland does not emit an `xdg_surface`
+  configure solely for `set_mode`/`unset_mode` in these probes. Pikes follows
+  the protocol's response rule instead: a decoration `configure(server_side)`
+  is emitted at creation and only when the effective mode changes (never
+  duplicated for unchanged mode), and an `xdg_surface.configure` with a new
+  monotonic serial is emitted after the initial configure when `set_mode`/
+  `unset_mode` is processed for an already-configured toplevel. This ordering
+  and the absence of duplicate decoration configures are documented deliberate
+  differences; Pikes never terminates valid clients on mode requests.
+- **Compositor-owned treatment (no titlebar/toolkit):** server-side decoration
+  means only the existing compositor-drawn **border ring** around window
+  geometry/content: in `--wm`, width/colors come from the existing `WmConfig`
+  `gaps`/`border` settings (`border_in`/`border_out`, active/inactive solid
+  colors) through the existing scene/border machinery, with no new widget
+  toolkit, decoration framework or rendering system. Tiled and floating windows
+  draw the ring; fullscreen windows suppress the border as before and occupy
+  full output geometry. In unmanaged (non-`--wm`) mode no border ring is drawn;
+  the negotiated mode is still `server_side` with no titlebar. No titlebar,
+  content inset, client content resize or shadow is added beyond the existing
+  border/geometry model; the compositor never claims SSD titlebar widgets.
+- **Requests/errors:** `get_toplevel_decoration` requires a toplevel without a
+  committed buffer/mapped scene entry (else `unconfigured_buffer` code 0),
+  rejects a duplicate decoration for the same toplevel with
+  `already_constructed` code 1, and emits `configure(server_side)` immediately
+  on success. `set_mode(client_side|server_side)` and `unset_mode` always
+  resolve to `server_side`; invalid/unknown mode raises `invalid_mode` code 2;
+  duplicate/unknown decoration requests are handled safely. Destroying the
+  xdg_toplevel before its decoration raises `orphaned` code 3 (tested);
+  destroying the decoration removes its record while content remains;
+  pre-commit buffer errors and valid client survival are covered by tests.
+- **Geometry/pixel oracle and tests:** default
+  `tests/surface_hierarchy.rs` now includes
+  `xdg_decoration_server_side_negotiation`,
+  `xdg_decoration_errors_duplicate_buffer_and_orphan` (invalid mode,
+  duplicate, unconfigured buffer, orphaned) and
+  `xdg_decoration_border_pixel_oracle_tiled_floating_fullscreen` (single tiled,
+  two tiled active/inactive, floating over tiled, fullscreen full-output with
+  no border, configured gaps/border/colors installed through the adapter
+  socket). `./lab/run surface-hierarchy-court` asserts `decoration_mode=server_side`;
+  `lab/compat_court.sh` runs `wmprobe` in all four modes under pinned Hyprland
+  and Pikes and records the receipts in its artifacts.
+- **Honest non-claims:** no SSD titlebar/toolkit/widgets, no GTK/Qt/Quickshell
+  decoration toolkit behavior suite, no floating-window decoration framework
+  beyond the border ring, no Xwayland; verification is synthetic guest QEMU
+  TCG (pinned Hyprland 0.57.2 + pinned Omarchy config) and software-headless
+  oracle pixels, not physical GPU/desktop evidence.

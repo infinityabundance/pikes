@@ -7,7 +7,8 @@
 use super::make_memfd;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::fd::AsFd;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -16,10 +17,17 @@ use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::{
+    delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+    zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
+};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
@@ -255,6 +263,19 @@ pub struct SurfaceState {
     pub keyboard_repeat: Option<(i32, i32)>,
     pub released: u64,
     pub callbacks_done: Vec<u64>,
+    pub data_selections: Vec<Option<u32>>,
+    pub primary_selections: Vec<Option<u32>>,
+    pub data_offers: BTreeMap<u32, Vec<String>>,
+    pub primary_offers: BTreeMap<u32, Vec<String>>,
+    pub data_offer_proxies: BTreeMap<u32, wl_data_offer::WlDataOffer>,
+    pub primary_offer_proxies:
+        BTreeMap<u32, zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1>,
+    pub source_targets: BTreeMap<usize, Vec<Option<String>>>,
+    pub source_sends: BTreeMap<usize, Vec<String>>,
+    pub source_cancelled: BTreeMap<usize, u32>,
+    pub primary_source_sends: BTreeMap<usize, Vec<String>>,
+    pub primary_source_cancelled: BTreeMap<usize, u32>,
+    pub source_payloads: BTreeMap<(u8, usize, String), Vec<u8>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for SurfaceState {
@@ -508,8 +529,186 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for SurfaceState {
     }
 }
 
+fn deliver_source_payload(
+    state: &mut SurfaceState,
+    kind: u8,
+    label: usize,
+    mime_type: &str,
+    fd: OwnedFd,
+) {
+    let payload = state
+        .source_payloads
+        .get(&(kind, label, mime_type.to_string()))
+        .cloned()
+        .unwrap_or_default();
+    let mut file = File::from(fd);
+    let _ = file.write_all(&payload);
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                let pid = id.id().protocol_id();
+                state.data_offers.entry(pid).or_default();
+                state.data_offer_proxies.insert(pid, id);
+            }
+            wl_data_device::Event::Selection { id } => {
+                state
+                    .data_selections
+                    .push(id.map(|offer| offer.id().protocol_id()));
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(SurfaceState, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        proxy: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            state
+                .data_offers
+                .entry(proxy.id().protocol_id())
+                .or_default()
+                .push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, usize> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        data: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Target { mime_type } => {
+                state
+                    .source_targets
+                    .entry(*data)
+                    .or_default()
+                    .push(mime_type);
+            }
+            wl_data_source::Event::Send { mime_type, fd } => {
+                state
+                    .source_sends
+                    .entry(*data)
+                    .or_default()
+                    .push(mime_type.clone());
+                deliver_source_payload(state, 0, *data, &mime_type, fd);
+            }
+            wl_data_source::Event::Cancelled => {
+                *state.source_cancelled.entry(*data).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        event: zwp_primary_selection_device_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_device_v1::Event::DataOffer { offer } => {
+                let pid = offer.id().protocol_id();
+                state.primary_offers.entry(pid).or_default();
+                state.primary_offer_proxies.insert(pid, offer);
+            }
+            zwp_primary_selection_device_v1::Event::Selection { id } => {
+                state
+                    .primary_selections
+                    .push(id.map(|offer| offer.id().protocol_id()));
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(SurfaceState, zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, [
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (
+            zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+            ()
+        ),
+    ]);
+}
+
+impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        proxy: &zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+        event: zwp_primary_selection_offer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event {
+            state
+                .primary_offers
+                .entry(proxy.id().protocol_id())
+                .or_default()
+                .push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, usize>
+    for SurfaceState
+{
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        event: zwp_primary_selection_source_v1::Event,
+        data: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_source_v1::Event::Send { mime_type, fd } => {
+                state
+                    .primary_source_sends
+                    .entry(*data)
+                    .or_default()
+                    .push(mime_type.clone());
+                deliver_source_payload(state, 1, *data, &mime_type, fd);
+            }
+            zwp_primary_selection_source_v1::Event::Cancelled => {
+                *state.primary_source_cancelled.entry(*data).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(SurfaceState: ignore wl_compositor::WlCompositor);
 delegate_noop!(SurfaceState: ignore wl_surface::WlSurface);
+delegate_noop!(SurfaceState: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(SurfaceState: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
 delegate_noop!(SurfaceState: ignore wl_shm::WlShm);
 delegate_noop!(SurfaceState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(SurfaceState: ignore wl_subcompositor::WlSubcompositor);
@@ -536,6 +735,13 @@ pub struct SurfaceClient {
     subcompositor: wl_subcompositor::WlSubcompositor,
     wm_base: xdg_wm_base::XdgWmBase,
     decoration_manager: zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    data_manager: wl_data_device_manager::WlDataDeviceManager,
+    primary_manager: zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    extra_data_device: Option<wl_data_device::WlDataDevice>,
+    primary_device: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+    sources: BTreeMap<usize, wl_data_source::WlDataSource>,
+    primary_sources: BTreeMap<usize, zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1>,
     shm: wl_shm::WlShm,
     file: File,
     pool: wl_shm_pool::WlShmPool,
@@ -570,10 +776,16 @@ impl SurfaceClient {
         let wm_base: xdg_wm_base::XdgWmBase = globals
             .bind(&qh, 1..=3, ())
             .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
+        let data_manager: wl_data_device_manager::WlDataDeviceManager = globals
+            .bind(&qh, 1..=3, ())
+            .map_err(|e| format!("bind data device manager: {e:?}"))?;
+        let primary_manager: zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind primary selection manager: {e:?}"))?;
         let shm: wl_shm::WlShm = globals
             .bind(&qh, 1..=1, ())
             .map_err(|e| format!("bind shm: {e:?}"))?;
-        let (seat, extra_seat, pointer, keyboard) = if with_seat {
+        let (seat, extra_seat, pointer, keyboard, data_device, primary_device) = if with_seat {
             let seat: wl_seat::WlSeat = globals
                 .bind(&qh, 5..=5, ())
                 .map_err(|e| format!("bind wl_seat: {e:?}"))?;
@@ -582,9 +794,18 @@ impl SurfaceClient {
                 .map_err(|e| format!("bind extra wl_seat: {e:?}"))?;
             let keyboard = seat.get_keyboard(&qh, ());
             let pointer = seat.get_pointer(&qh, ());
-            (Some(seat), Some(extra_seat), Some(pointer), Some(keyboard))
+            let data_device = data_manager.get_data_device(&seat, &qh, ());
+            let primary_device = primary_manager.get_device(&seat, &qh, ());
+            (
+                Some(seat),
+                Some(extra_seat),
+                Some(pointer),
+                Some(keyboard),
+                Some(data_device),
+                Some(primary_device),
+            )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None, None)
         };
         let pool_size = 1024 * 1024;
         let file = make_memfd("pikes-surface-client-shm", pool_size as u64);
@@ -598,6 +819,13 @@ impl SurfaceClient {
             subcompositor,
             wm_base,
             decoration_manager,
+            data_manager,
+            primary_manager,
+            data_device,
+            extra_data_device: None,
+            primary_device,
+            sources: BTreeMap::new(),
+            primary_sources: BTreeMap::new(),
             shm,
             file,
             pool,
@@ -897,6 +1125,18 @@ impl SurfaceClient {
             .decoration_manager
             .get_toplevel_decoration(&toplevel, &self.qh, label);
         self.surface_mut(label)?.decoration = Some(decoration);
+        self.flush()
+    }
+
+    pub fn create_duplicate_decoration(&mut self, label: usize) -> Result<(), String> {
+        let toplevel = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.toplevel.clone())
+            .ok_or_else(|| format!("toplevel {label} missing"))?;
+        let _duplicate = self
+            .decoration_manager
+            .get_toplevel_decoration(&toplevel, &self.qh, label);
         self.flush()
     }
 
@@ -1462,6 +1702,530 @@ impl SurfaceClient {
             |state| state.callbacks_done.contains(&seq),
             timeout,
             &format!("frame callback {seq}"),
+        )
+    }
+
+    pub fn create_source_label(&mut self, label: usize) -> Result<(), String> {
+        if self.sources.contains_key(&label) {
+            return Err(format!("source label {label} already exists"));
+        }
+        let source = self.data_manager.create_data_source(&self.qh, label);
+        self.sources.insert(label, source);
+        self.flush()
+    }
+
+    pub fn source_offer_mime(&mut self, label: usize, mime_type: &str) -> Result<(), String> {
+        let source = self
+            .sources
+            .get(&label)
+            .cloned()
+            .ok_or_else(|| format!("source {label} missing"))?;
+        source.offer(mime_type.to_string());
+        self.flush()
+    }
+
+    pub fn set_source_payload(&mut self, label: usize, mime_type: &str, bytes: &[u8]) {
+        self.state
+            .source_payloads
+            .insert((0, label, mime_type.to_string()), bytes.to_vec());
+    }
+
+    pub fn destroy_source_label(&mut self, label: usize) -> Result<(), String> {
+        let source = self
+            .sources
+            .remove(&label)
+            .ok_or_else(|| format!("source {label} missing"))?;
+        source.destroy();
+        self.flush()
+    }
+
+    pub fn create_primary_source_label(&mut self, label: usize) -> Result<(), String> {
+        if self.primary_sources.contains_key(&label) {
+            return Err(format!("primary source label {label} already exists"));
+        }
+        let source = self.primary_manager.create_source(&self.qh, label);
+        self.primary_sources.insert(label, source);
+        self.flush()
+    }
+
+    pub fn primary_source_offer_mime(
+        &mut self,
+        label: usize,
+        mime_type: &str,
+    ) -> Result<(), String> {
+        let source = self
+            .primary_sources
+            .get(&label)
+            .cloned()
+            .ok_or_else(|| format!("primary source {label} missing"))?;
+        source.offer(mime_type.to_string());
+        self.flush()
+    }
+
+    pub fn set_primary_source_payload(&mut self, label: usize, mime_type: &str, bytes: &[u8]) {
+        self.state
+            .source_payloads
+            .insert((1, label, mime_type.to_string()), bytes.to_vec());
+    }
+
+    pub fn destroy_primary_source_label(&mut self, label: usize) -> Result<(), String> {
+        let source = self
+            .primary_sources
+            .remove(&label)
+            .ok_or_else(|| format!("primary source {label} missing"))?;
+        source.destroy();
+        self.flush()
+    }
+
+    pub fn set_selection_source(
+        &mut self,
+        source_label: Option<usize>,
+        serial: u32,
+    ) -> Result<(), String> {
+        let device = self
+            .data_device
+            .clone()
+            .ok_or_else(|| "data device missing".to_string())?;
+        let source = match source_label {
+            Some(label) => Some(
+                self.sources
+                    .get(&label)
+                    .cloned()
+                    .ok_or_else(|| format!("source {label} missing"))?,
+            ),
+            None => None,
+        };
+        device.set_selection(source.as_ref(), serial);
+        self.flush()
+    }
+
+    pub fn set_primary_selection_source(
+        &mut self,
+        source_label: Option<usize>,
+        serial: u32,
+    ) -> Result<(), String> {
+        let device = self
+            .primary_device
+            .clone()
+            .ok_or_else(|| "primary device missing".to_string())?;
+        let source = match source_label {
+            Some(label) => Some(
+                self.primary_sources
+                    .get(&label)
+                    .cloned()
+                    .ok_or_else(|| format!("primary source {label} missing"))?,
+            ),
+            None => None,
+        };
+        device.set_selection(source.as_ref(), serial);
+        self.flush()
+    }
+
+    pub fn create_extra_seat_data_device(&mut self) -> Result<(), String> {
+        let seat = self
+            .extra_seat
+            .clone()
+            .ok_or_else(|| "extra seat missing".to_string())?;
+        let device = self.data_manager.get_data_device(&seat, &self.qh, ());
+        self.extra_data_device = Some(device);
+        self.flush()
+    }
+
+    pub fn set_selection_source_extra_seat(
+        &mut self,
+        source_label: Option<usize>,
+        serial: u32,
+    ) -> Result<(), String> {
+        let device = self
+            .extra_data_device
+            .clone()
+            .ok_or_else(|| "extra data device missing".to_string())?;
+        let source = match source_label {
+            Some(label) => Some(
+                self.sources
+                    .get(&label)
+                    .cloned()
+                    .ok_or_else(|| format!("source {label} missing"))?,
+            ),
+            None => None,
+        };
+        device.set_selection(source.as_ref(), serial);
+        self.flush()
+    }
+
+    pub fn start_drag_from(
+        &mut self,
+        source_label: usize,
+        origin_label: usize,
+        serial: u32,
+    ) -> Result<(), String> {
+        let device = self
+            .data_device
+            .clone()
+            .ok_or_else(|| "data device missing".to_string())?;
+        let source = self
+            .sources
+            .get(&source_label)
+            .cloned()
+            .ok_or_else(|| format!("source {source_label} missing"))?;
+        let origin = self
+            .surfaces
+            .get(&origin_label)
+            .ok_or_else(|| format!("origin surface {origin_label} missing"))?
+            .surface
+            .clone();
+        device.start_drag(Some(&source), &origin, None, serial);
+        self.flush()
+    }
+
+    pub fn data_selection_events(&self) -> &[Option<u32>] {
+        &self.state.data_selections
+    }
+
+    pub fn primary_selection_events(&self) -> &[Option<u32>] {
+        &self.state.primary_selections
+    }
+
+    pub fn wait_selection_event(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<Option<u32>, String> {
+        self.wait_until(|state| state.data_selections.len() >= count, timeout, what)?;
+        Ok(self.state.data_selections.last().copied().flatten())
+    }
+
+    pub fn wait_primary_selection_event(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<Option<u32>, String> {
+        self.wait_until(
+            |state| state.primary_selections.len() >= count,
+            timeout,
+            what,
+        )?;
+        Ok(self.state.primary_selections.last().copied().flatten())
+    }
+
+    pub fn wait_data_offer(
+        &mut self,
+        min_events: usize,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<u32, String> {
+        self.wait_until(
+            |state| {
+                state.data_selections.len() >= min_events
+                    && state
+                        .data_selections
+                        .last()
+                        .is_some_and(|event| event.is_some())
+            },
+            timeout,
+            what,
+        )?;
+        Ok(self
+            .state
+            .data_selections
+            .last()
+            .copied()
+            .flatten()
+            .expect("non-null offer"))
+    }
+
+    pub fn wait_primary_offer(
+        &mut self,
+        min_events: usize,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<u32, String> {
+        self.wait_until(
+            |state| {
+                state.primary_selections.len() >= min_events
+                    && state
+                        .primary_selections
+                        .last()
+                        .is_some_and(|event| event.is_some())
+            },
+            timeout,
+            what,
+        )?;
+        Ok(self
+            .state
+            .primary_selections
+            .last()
+            .copied()
+            .flatten()
+            .expect("non-null primary offer"))
+    }
+
+    pub fn offer_mimes(&self, offer_id: u32) -> Vec<String> {
+        self.state
+            .data_offers
+            .get(&offer_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn primary_offer_mimes(&self, offer_id: u32) -> Vec<String> {
+        self.state
+            .primary_offers
+            .get(&offer_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn begin_receive_offer(
+        &mut self,
+        offer_id: u32,
+        mime_type: &str,
+    ) -> Result<OwnedFd, String> {
+        let offer = self
+            .state
+            .data_offer_proxies
+            .get(&offer_id)
+            .cloned()
+            .ok_or_else(|| format!("offer {offer_id} proxy missing"))?;
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe().map_err(|e| format!("selection pipe: {e}"))?;
+        offer.receive(mime_type.to_string(), write_fd.as_fd());
+        self.flush()?;
+        drop(write_fd);
+        Ok(read_fd)
+    }
+
+    pub fn begin_receive_primary_offer(
+        &mut self,
+        offer_id: u32,
+        mime_type: &str,
+    ) -> Result<OwnedFd, String> {
+        let offer = self
+            .state
+            .primary_offer_proxies
+            .get(&offer_id)
+            .cloned()
+            .ok_or_else(|| format!("primary offer {offer_id} proxy missing"))?;
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe().map_err(|e| format!("primary selection pipe: {e}"))?;
+        offer.receive(mime_type.to_string(), write_fd.as_fd());
+        self.flush()?;
+        drop(write_fd);
+        Ok(read_fd)
+    }
+
+    /// Pump this client's events while waiting for selection data on `read_fd`.
+    /// This also drives a same-client source's `send` handler.
+    pub fn read_received(
+        &mut self,
+        read_fd: OwnedFd,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("timeout waiting for selection data".to_string());
+            }
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: remaining.as_nanos().min(5_000_000) as i64,
+            };
+            let mut pfds = [PollFd::from_borrowed_fd(
+                read_fd.as_fd(),
+                PollFlags::IN | PollFlags::HUP,
+            )];
+            let ready = poll(&mut pfds, Some(&ts)).map_err(|e| format!("poll pipe: {e}"))?;
+            if ready > 0 {
+                let mut file = File::from(read_fd);
+                let mut out = Vec::new();
+                file.read_to_end(&mut out)
+                    .map_err(|e| format!("read selection data: {e}"))?;
+                return Ok(out);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("timeout waiting for selection data".to_string());
+            }
+            let ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 5) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            if let Some(guard) = self.event_queue.prepare_read() {
+                let fd = guard.connection_fd();
+                let mut wfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+                if matches!(poll(&mut wfds, Some(&ts)), Ok(n) if n > 0) {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(wayland_client::backend::WaylandError::Io(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(format!("read: {e:?}")),
+                    }
+                } else {
+                    drop(guard);
+                }
+            }
+        }
+    }
+
+    pub fn receive_offer(
+        &mut self,
+        offer_id: u32,
+        mime_type: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let read_fd = self.begin_receive_offer(offer_id, mime_type)?;
+        self.read_received(read_fd, timeout)
+    }
+
+    pub fn receive_primary_offer(
+        &mut self,
+        offer_id: u32,
+        mime_type: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let read_fd = self.begin_receive_primary_offer(offer_id, mime_type)?;
+        self.read_received(read_fd, timeout)
+    }
+
+    pub fn source_targets(&self, label: usize) -> &[Option<String>] {
+        self.state
+            .source_targets
+            .get(&label)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn source_sends(&self, label: usize) -> &[String] {
+        self.state
+            .source_sends
+            .get(&label)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn source_cancelled_count(&self, label: usize) -> u32 {
+        self.state
+            .source_cancelled
+            .get(&label)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn primary_source_sends(&self, label: usize) -> &[String] {
+        self.state
+            .primary_source_sends
+            .get(&label)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn primary_source_cancelled_count(&self, label: usize) -> u32 {
+        self.state
+            .primary_source_cancelled
+            .get(&label)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn wait_source_cancelled(
+        &mut self,
+        label: usize,
+        count: u32,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| state.source_cancelled.get(&label).copied().unwrap_or(0) >= count,
+            timeout,
+            what,
+        )
+    }
+
+    pub fn wait_primary_source_cancelled(
+        &mut self,
+        label: usize,
+        count: u32,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .primary_source_cancelled
+                    .get(&label)
+                    .copied()
+                    .unwrap_or(0)
+                    >= count
+            },
+            timeout,
+            what,
+        )
+    }
+
+    pub fn wait_source_send(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .source_sends
+                    .get(&label)
+                    .is_some_and(|sends| sends.len() >= count)
+            },
+            timeout,
+            what,
+        )
+    }
+
+    pub fn wait_source_target(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .source_targets
+                    .get(&label)
+                    .is_some_and(|targets| targets.len() >= count)
+            },
+            timeout,
+            what,
+        )
+    }
+
+    pub fn wait_primary_source_send(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .primary_source_sends
+                    .get(&label)
+                    .is_some_and(|sends| sends.len() >= count)
+            },
+            timeout,
+            what,
         )
     }
 }

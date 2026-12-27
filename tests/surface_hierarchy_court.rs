@@ -95,6 +95,11 @@ fn surface_hierarchy_court_recovery_matrix_and_bounded_resources() {
     client
         .create_toplevel(1, "pikes.hierarchy.court")
         .expect("toplevel");
+    client.create_decoration(1).expect("decoration");
+    client
+        .wait_decoration_configure(1, 1, T)
+        .expect("decoration server_side configure");
+    assert_eq!(client.decoration_configures(1), vec![2]);
     client
         .set_window_geometry(1, 10, 8, 100, 80)
         .expect("window geometry");
@@ -214,7 +219,7 @@ fn surface_hierarchy_court_recovery_matrix_and_bounded_resources() {
     assert!(client.protocol_error().is_none());
     let elapsed_ms = started.elapsed().as_millis();
     let summary = format!(
-        "verdict=PASS backend=software-headless client=real-wayland-shm-scope cycles={cycles} \
+        "verdict=PASS backend=software-headless client=real-wayland-shm-scope decoration_mode=server_side cycles={cycles} \
          worker_kill_recoveries={transitions} epoch={epoch} fd_min={fd_min} fd_max={fd_max} \
          rss_max_kib={rss_max} elapsed_ms={elapsed_ms} output_hash_first={:016x} \
          output_hash_last={:016x}\n",

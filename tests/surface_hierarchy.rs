@@ -1,14 +1,19 @@
 //! Reviewer P0/P1 surface hierarchy tests: xdg popups, wl_subsurfaces, xdg
-//! window geometry and minimal client-side xdg-decoration negotiation through
-//! real Wayland SHM clients and an independent clipped/scrolled scene oracle.
+//! window geometry and minimal compositor-owned xdg-decoration negotiation
+//! through real Wayland SHM clients and an independent clipped/scrolled scene
+//! oracle.
 
 mod common;
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use common::surface::{expected_scene, pattern_pixels, OracleLayer, PositionerSpec, SurfaceClient};
-use common::{parse_wm_layout, LockFixtureClient, SessionProc};
+use common::{
+    expected_solid_scene_with_borders, parse_wm_layout, LockFixtureClient, SessionProc, SolidLayer,
+};
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
@@ -2030,7 +2035,7 @@ fn subsurface_sync_desync_position_stacking_clipping_and_destroy() {
 }
 
 #[test]
-fn xdg_decoration_client_side_negotiation() {
+fn xdg_decoration_server_side_negotiation() {
     let (mut sess, mut client) = launch_unmanaged(false);
     client.create_toplevel(1, "pikes.decor").expect("create");
     client.create_decoration(1).expect("create decoration");
@@ -2039,16 +2044,16 @@ fn xdg_decoration_client_side_negotiation() {
         .expect("decoration configure");
     assert_eq!(
         client.decoration_configures(1),
-        vec![1],
-        "Pikes advertises client_side only"
+        vec![2],
+        "Pikes negotiates compositor-owned server_side decoration"
     );
-    // Requesting server-side decoration never claims SSD: the effective mode
-    // stays client_side and no extra decoration configure is emitted.
+    // Requesting server_side before initial commit stays server_side with no
+    // duplicate decoration configure and no premature xdg configure.
     client
         .set_decoration_mode(1, false)
         .expect("request server side");
     client.pump(Duration::from_millis(20)).expect("pump");
-    assert_eq!(client.decoration_configures(1), vec![1]);
+    assert_eq!(client.decoration_configures(1), vec![2]);
     assert!(client.configure_serials(1).is_empty());
 
     client.commit_empty(1).expect("initial commit");
@@ -2060,6 +2065,9 @@ fn xdg_decoration_client_side_negotiation() {
         &expected_scene(&[OracleLayer::solid(0, 0, 100, 80, RED)]),
         "decorated toplevel mapped",
     );
+    // Policy matches the pinned Hyprland reference: server_side is always the
+    // effective mode; client_side requests are answered by the same mode and
+    // an xdg_surface.configure is emitted per the protocol response rule.
     let base = client.configure_serials(1).len();
     client
         .set_decoration_mode(1, true)
@@ -2067,7 +2075,7 @@ fn xdg_decoration_client_side_negotiation() {
     client
         .wait_configure(1, base + 1, T)
         .expect("xdg configure after set_mode");
-    assert_eq!(client.decoration_configures(1), vec![1]);
+    assert_eq!(client.decoration_configures(1), vec![2]);
     let base = client.configure_serials(1).len();
     client
         .unset_decoration_mode(1)
@@ -2075,10 +2083,291 @@ fn xdg_decoration_client_side_negotiation() {
     client
         .wait_configure(1, base + 1, T)
         .expect("xdg configure after unset_mode");
-    assert_eq!(client.decoration_configures(1), vec![1]);
+    assert_eq!(client.decoration_configures(1), vec![2]);
     client.ack_latest_configure(1).expect("ack configure");
     client.destroy_surface_group(1).expect("destroy");
     assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn xdg_decoration_errors_duplicate_buffer_and_orphan() {
+    let (mut sess, _) = launch_unmanaged(false);
+    // Duplicate decoration -> already_constructed (code 1).
+    let mut dup = SurfaceClient::connect(&sess.socket_path, false).expect("connect dup");
+    dup.create_toplevel(1, "pikes.decor.dup").expect("create");
+    dup.create_decoration(1).expect("first decoration");
+    dup.create_duplicate_decoration(1)
+        .expect("second decoration");
+    let (code, message) = dup.wait_protocol_error(T).expect("duplicate error");
+    assert_eq!(code, 1, "already_constructed: {message}");
+    drop(dup);
+    // Decoration after a committed buffer -> unconfigured_buffer (code 0).
+    let mut late = SurfaceClient::connect(&sess.socket_path, false).expect("connect late");
+    map_toplevel(&mut late, 1, RED, 80, 60).expect("map late");
+    late.create_decoration(1).expect("late decoration");
+    let (code, message) = late.wait_protocol_error(T).expect("buffer error");
+    assert_eq!(code, 0, "unconfigured_buffer: {message}");
+    drop(late);
+    // Destroying the toplevel before its decoration -> orphaned (code 2).
+    let mut orphan = SurfaceClient::connect(&sess.socket_path, false).expect("connect orphan");
+    orphan
+        .create_toplevel(1, "pikes.decor.orphan")
+        .expect("create");
+    orphan.create_decoration(1).expect("decor");
+    orphan
+        .wait_decoration_configure(1, 1, T)
+        .expect("decor configure");
+    orphan.destroy_toplevel_object(1).expect("destroy toplevel");
+    let (code, message) = orphan.wait_protocol_error(T).expect("orphaned error");
+    assert_eq!(code, 2, "orphaned: {message}");
+    drop(orphan);
+    sess.quit();
+}
+
+fn install_wm_config(sess: &SessionProc, token: u64, config: &[&str], records: &[&str]) -> String {
+    let stream =
+        UnixStream::connect(sess.runtime_dir.join("adapter.sock")).expect("adapter socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .expect("write timeout");
+    let mut writer = stream.try_clone().expect("clone adapter socket");
+    let mut reader = BufReader::new(stream);
+    writer.write_all(b"hello 3\n").expect("hello");
+    writer.flush().expect("flush hello");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("hello response");
+    assert_eq!(line, "ok hello\n");
+    let mut text = format!("install {token} {}\n", records.len());
+    for entry in config {
+        text.push_str(&format!("cfg {entry}\n"));
+    }
+    for record in records {
+        text.push_str(&format!("{record}\n"));
+    }
+    text.push_str(&format!("end {token}\n"));
+    writer.write_all(text.as_bytes()).expect("install");
+    writer.flush().expect("flush install");
+    line.clear();
+    reader.read_line(&mut line).expect("install response");
+    line
+}
+
+fn super_shortcut(sess: &SessionProc, keycode: u32) {
+    let response = ctl_ok(sess, "synthetic-modifiers 64 0 0 0");
+    assert!(response.contains("applied") || response.contains("no-focus"));
+    std::thread::sleep(Duration::from_millis(2));
+    let press = ctl_ok(sess, &format!("synthetic-key {keycode} pressed"));
+    assert!(press.contains("consumed"), "press {press}");
+    let release = ctl_ok(sess, &format!("synthetic-key {keycode} released"));
+    assert!(release.contains("consumed"), "release {release}");
+    let response = ctl_ok(sess, "synthetic-modifiers 0 0 0 0");
+    assert!(response.contains("applied") || response.contains("no-focus"));
+}
+
+#[test]
+fn xdg_decoration_border_pixel_oracle_tiled_floating_fullscreen() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let response = install_wm_config(
+        &sess,
+        1,
+        &[
+            "general.layout dwindle",
+            "general.gaps_in 5",
+            "general.gaps_out 10",
+            "general.border_size 2",
+            "general.col.active_border.colors.1 rgba(33ccffee)",
+            "general.col.inactive_border rgba(595959aa)",
+        ],
+        &["rec 64 33 native float", "rec 64 28 native fullscreen"],
+    );
+    assert!(
+        response.starts_with("ok install token=1 gen=1 records=2 native=2 aliases=0"),
+        "install config: {response}"
+    );
+    let col_a = [0x10, 0x20, 0x30, 0xFF];
+    let col_b = [0x40, 0x50, 0x60, 0xFF];
+    let mut a = SurfaceClient::connect(&sess.socket_path, true).expect("connect a");
+    a.create_toplevel(1, "pikes.ssd.a").expect("a toplevel");
+    a.create_decoration(1).expect("a decoration");
+    a.wait_decoration_configure(1, 1, T)
+        .expect("a decoration server_side");
+    assert_eq!(a.decoration_configures(1), vec![2]);
+    a.commit_empty(1).expect("a initial");
+    a.wait_configure(1, 1, T).expect("a configure");
+    a.ack_latest_configure(1).expect("a ack");
+    a.commit_solid(1, col_a, 320, 240).expect("a map");
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 1
+                    && l[0].x == 12
+                    && l[0].y == 12
+                    && l[0].tile_w == 296
+                    && l[0].tile_h == 216
+            })
+        },
+        T,
+        "ssd single tiled geometry",
+    );
+    let single = SolidLayer {
+        x: 12,
+        y: 12,
+        tile_w: 296,
+        tile_h: 216,
+        src_w: 320,
+        src_h: 240,
+        color: col_a,
+    };
+    sess.wait_output_raw(
+        1,
+        &expected_solid_scene_with_borders(&[(single, Some((2, 0x33ccff)))]),
+        T,
+        "server-side border ring around tiled window",
+    );
+
+    let mut b = SurfaceClient::connect(&sess.socket_path, true).expect("connect b");
+    b.create_toplevel(1, "pikes.ssd.b").expect("b toplevel");
+    b.create_decoration(1).expect("b decoration");
+    b.wait_decoration_configure(1, 1, T)
+        .expect("b decoration server_side");
+    assert_eq!(b.decoration_configures(1), vec![2]);
+    b.commit_empty(1).expect("b initial");
+    b.wait_configure(1, 1, T).expect("b configure");
+    b.ack_latest_configure(1).expect("b ack");
+    b.commit_solid(1, col_b, 320, 240).expect("b map");
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2
+                    && l[0].x == 12
+                    && l[0].tile_w == 141
+                    && l[1].x == 167
+                    && l[1].tile_w == 141
+                    && l[1].focused
+            })
+        },
+        T,
+        "ssd two tiled geometry",
+    );
+    let tile_a = SolidLayer {
+        x: 12,
+        y: 12,
+        tile_w: 141,
+        tile_h: 216,
+        src_w: 320,
+        src_h: 240,
+        color: col_a,
+    };
+    let tile_b = SolidLayer {
+        x: 167,
+        y: 12,
+        tile_w: 141,
+        tile_h: 216,
+        src_w: 320,
+        src_h: 240,
+        color: col_b,
+    };
+    sess.wait_output_raw(
+        1,
+        &expected_solid_scene_with_borders(&[
+            (tile_a, Some((2, 0x595959))),
+            (tile_b, Some((2, 0x33ccff))),
+        ]),
+        T,
+        "server-side active/inactive tiled borders",
+    );
+
+    // Floating window uses deterministic floating geometry with a border ring.
+    super_shortcut(&sess, 33);
+    let layout = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter()
+                    .any(|entry| entry.focused && entry.tile_w < 320 && entry.tile_h < 240)
+            })
+        },
+        T,
+        "ssd floating geometry",
+    );
+    let layout = parse_wm_layout(&layout).expect("layout");
+    let floating = layout
+        .iter()
+        .find(|entry| entry.focused)
+        .expect("focus entry");
+    assert!(floating.tile_w < 320 && floating.tile_h < 240);
+    let tiled_other = layout
+        .iter()
+        .find(|entry| !entry.focused)
+        .expect("tiled other");
+    let floating_layer = SolidLayer {
+        x: floating.x,
+        y: floating.y,
+        tile_w: floating.tile_w,
+        tile_h: floating.tile_h,
+        src_w: 320,
+        src_h: 240,
+        color: col_b,
+    };
+    let tiled_layer = SolidLayer {
+        x: tiled_other.x,
+        y: tiled_other.y,
+        tile_w: tiled_other.tile_w,
+        tile_h: tiled_other.tile_h,
+        src_w: 320,
+        src_h: 240,
+        color: col_a,
+    };
+    sess.wait_output_raw(
+        1,
+        &expected_solid_scene_with_borders(&[
+            (tiled_layer, Some((2, 0x595959))),
+            (floating_layer, Some((2, 0x33ccff))),
+        ]),
+        T,
+        "server-side floating border ring over tiled window",
+    );
+
+    // Fullscreen geometry covers the full output (no gaps/tiled edges).
+    super_shortcut(&sess, 28);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|entry| {
+                    entry.focused
+                        && entry.x == 0
+                        && entry.y == 0
+                        && entry.tile_w == 320
+                        && entry.tile_h == 240
+                })
+            })
+        },
+        T,
+        "ssd fullscreen geometry",
+    );
+    sess.wait_output_raw(
+        1,
+        &expected_solid_scene_with_borders(&[(
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 320,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: col_b,
+            },
+            None,
+        )]),
+        T,
+        "server-side fullscreen full-output geometry",
+    );
+    assert!(a.protocol_error().is_none());
+    assert!(b.protocol_error().is_none());
     sess.quit();
 }
 

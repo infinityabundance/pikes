@@ -199,7 +199,14 @@ selection transfer, not a direct data-control client in the inspected shell
 files. `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` remain
 required for clipboard-manager/utility interoperability in the target profile,
 but no direct stock-shell data-control consumer was observed in this sparse
-audit (mark as **PENDING LIVE CHECK**).
+audit (mark as **PENDING LIVE CHECK**). Pikes D121 now implements the lean
+`wl_data_device_manager` v3 + `zwp_primary_selection_device_manager_v1` v1
+mediation subset (serial-authorized ownership, focus-scoped offers, fd
+forwarding, lock cancellation, no payload storage/history/DnD); `wl-clipboard`
+itself remains absent from the pinned image, so the stock plugin path remains
+unverified. D122 changes `zxdg_decoration_manager_v1` to minimal server-side
+negotiation (border ring only, no titlebar) verified against the pinned
+Hyprland 0.57.2 guest probes.
 
 ## 5. Configuration, Lua subset and keybindings
 
@@ -392,9 +399,9 @@ Observed facts:
 
 | Capability | Pinned fixture evidence | Lab execution status |
 |---|---|---|
-| Clipboard transfer | `plugins/clipboard/{Clipboard.qml,capture.sh,persist.sh}` uses `wl-paste`/`wl-copy`; both missing in pinned image | **OPEN** — no end-to-end transfer probe; Pikes has no `wl_data_device` transfer |
-| Subsurface composition | No direct shell QML use observed; real toolkits/apps depend on `wl_subcompositor`; Pikes now implements minimal synchronized/desynchronized wl_subsurface with parent-relative below/above stacking (D109/D114/D119) | **IMPLEMENTED minimal subset** — deterministic real-client sync/desync/position/parent-relative stacking/clipping/destroy/role/cycle/limit/worker-recovery probes in `tests/surface_hierarchy.rs` (18/18 incl. below/above opaque parent, pointer hits, recovery, atomic locked child removal) + `./lab/run surface-hierarchy-court`; full unmodified toolkit/shell composition probe and layer-shell subsurface composition remain **OPEN** |
-| xdg popups/window geometry/client-side decoration | Stock apps/toolkits depend on `xdg_popup`, `set_window_geometry`, `xdg-decoration`; reviewer P0/P1 reported app termination/ignored geometry/absent negotiation/grab ownership | **IMPLEMENTED minimal subset (D109–D111, D113, D119)** — real SHM-client deterministic positioner/configure/ack/serial-authorized grab (bounded reusable provenance registry: user pointer/keyboard press only, focus-enter/notification rejected, same hierarchy root-tree target, lock transitions clear, single-use)/dismissal/nested-chain/reposition/parent-retirement, popup keyboard focus with parent leave/held-key restore, shadow/geometry/input/oracle, client-side-only decoration tests and ignored recovery court; real unmodified GTK/Qt/Firefox suite not run; no SSD/toolkit; clipboard remains OPEN |
+| Clipboard transfer | `plugins/clipboard/{Clipboard.qml,capture.sh,persist.sh}` uses `wl-paste`/`wl-copy`; both missing in pinned image | **OPEN in differential gate; Pikes lean mediation IMPLEMENTED (D121)** — `wl_data_device_manager` v3 + `zwp_primary_selection_device_manager_v1` v1 serial-authorized ownership/focus offers/fd forwarding, primary selection, source destroy/cancel, lock fail-closed clear/cancellation, fresh-session isolation, worker-replacement preservation, bounded sources/devices/mimes, DnD cleanly rejected (`start_drag` no-op); deterministic real-wayland-client fd text+binary+primary transfer (`tests/clipboard_selection.rs` 8/8, `clipboard-court-1798412611` PASS with 8 worker-kill cycles/32 transfers). Pinned image still lacks `wl-clipboard` so the stock Omarchy plugin/real-app path is untested and the behavioral row stays UNKNOWN/OPEN; no history/sync/AI/DnD |
+| Subsurface composition | No direct shell QML use observed; real toolkits/apps depend on `wl_subcompositor`; Pikes now implements minimal synchronized/desynchronized wl_subsurface with parent-relative below/above stacking (D109/D114/D119) | **IMPLEMENTED minimal subset** — deterministic real-client sync/desync/position/parent-relative stacking/clipping/destroy/role/cycle/limit/worker-recovery probes in `tests/surface_hierarchy.rs` (20/20 incl. below/above opaque parent, pointer hits, recovery, atomic locked child removal) + `./lab/run surface-hierarchy-court`; full unmodified toolkit/shell composition probe and layer-shell subsurface composition remain **OPEN** |
+| xdg popups/window geometry/decorations | Stock apps/toolkits depend on `xdg_popup`, `set_window_geometry`, `xdg-decoration`; reviewer P0/P1 reported app termination/ignored geometry/absent negotiation/grab ownership | **IMPLEMENTED minimal subset (D109–D111, D113, D119, D122)** — real SHM-client deterministic positioner/configure/ack/serial-authorized grab (bounded reusable provenance registry: user pointer/keyboard press only, focus-enter/notification rejected, same hierarchy root-tree target, lock transitions clear, single-use)/dismissal/nested-chain/reposition/parent-retirement, popup keyboard focus with parent leave/held-key restore, shadow/geometry/input/oracle, minimal server-side decoration negotiation always answering `server_side` matching pinned Hyprland 0.57.2 (existing border ring only; tiled/floating draw, fullscreen suppressed; no titlebar/content inset/toolkit; mode errors + xdg-configure ordering documented deviations), border pixel oracle and ignored recovery court; reference verified by `wmprobe` in minimal and pinned Omarchy configs (guest `compat-court-1798412376` + Pikes `compat-court-1798412478`); real unmodified GTK/Qt/Firefox suite not run; no SSD titlebar/toolkit; clipboard lean mediation D121 separate/OPEN in differential gate |
 | Global shortcuts | `shell.qml:1886` + `default/omarchy/shortcuts` + Quickshell `_GlobalShortcuts` → `hyprland_global_shortcuts_manager_v1` | **OPEN** — requires unmodified stock shell execution |
 | Focus grab | `PopupCard.qml:89`, `DockWindow.qml:395` → `hyprland_focus_grab_manager_v1` | **OPEN** — requires unmodified shell dock/popup focus probe |
 | Night light | `nightlight/Service.qml:51,60` + `hyprctl hyprsunset`; `hyprsunset` missing in image | **OPEN** — requires renderer/backend color transform probe |
@@ -417,7 +424,10 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   not in the sparse fixture paths audited; upstream acceptance tests were not
   run.
 - `hyprsunset` and `wl-clipboard` are not installed; their runtime protocol
-  usage is unverified (hyprsunset/CTM is provisional/hypothesis).
+  usage is unverified (hyprsunset/CTM is provisional/hypothesis). Pikes lean
+  selection mediation (D121) is tested with deterministic Wayland protocol
+  clients, not `wl-copy`/`wl-paste` or the stock Omarchy clipboard plugin; no
+  clipboard history/sync/AI/DnD is implemented.
 - Per-client minimum protocol versions are provisional floors pending live
   client probes; advertising a version does not prove behavior.
 - `HyprlandWindow` surface extensions / `hyprland_toplevel_mapping_manager_v1`
@@ -467,11 +477,14 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   full decoration/toolkit,
   gradients/animations/rules/monitors, or Omarchy shell/IPC/Xwayland/physical
   GPU support. The compat gate remains separate and honestly FAIL/OPEN.
-- D109–D119 add only a minimal deterministic authority surface hierarchy for
+- D109–D122 add only a minimal deterministic authority surface hierarchy for
   xdg-shell v3 popups/positioners/grab/configure/ack/reposition,
   wl_subsurface sync/desync/position/parent-relative stacking/clipping/input,
-  xdg window geometry (shadows excluded from layout/input) and client-side-only
-  xdg-decoration negotiation, flattened via IPC v6 (`src_x/src_y` + clip).
+  xdg window geometry (shadows excluded from layout/input) and minimal
+  server-side xdg-decoration negotiation (border ring only, no titlebar; D122),
+  flattened via IPC v6 (`src_x/src_y` + clip); D121 adds lean clipboard/primary
+  selection mediation in `src/session/selection.rs` (fd forwarding only, no
+  payload storage/history/DnD).
   D113 binds grab serials to connection/seat/event ownership and gives the
   topmost grabbing popup keyboard focus; D114 gives genuine parent-relative
   below/above stacking; D115 makes locked/unlocked synchronized hierarchy
@@ -482,12 +495,19 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   visible SIGSTOP stall detection with old-worker SIGCONT fencing; D119 makes
   locked hierarchy child removal atomic with `RetainCommits` and replaces
   broad serial acceptance with the bounded reusable provenance/root-tree
-  authorization registry (lock transitions clear grants). Evidence is
-  deterministic real Wayland SHM clients (`tests/surface_hierarchy.rs` 18/18,
-  `surface-hierarchy-court-1798410564` PASS, `test-1798410524` 360 passed/
-  33 ignored, `nested-court-1798410724` PASS) plus existing
+  authorization registry (lock transitions clear grants). D121 adds lean
+  clipboard/primary selection mediation (`tests/clipboard_selection.rs` 8/8,
+  `clipboard-court-1798412611` PASS; real `wl-clipboard`/stock plugin path
+  untested/OPEN in differential gate) and D122 adds minimal server-side
+  decoration negotiation (border ring only; reference wmprobe evidence from
+  pinned Hyprland 0.57.2 guest `compat-court-1798412376` and Pikes
+  `compat-court-1798412478`; deliberate set/unset xdg-configure ordering
+  difference). Evidence is deterministic real Wayland SHM clients
+  (`tests/surface_hierarchy.rs` 20/20, `surface-hierarchy-court-1798412611`
+  PASS with `decoration_mode=server_side`, `test-1798413239` 370 passed/
+  34 ignored, `nested-court-1798412773` PASS) plus existing
   foot/waybar/Quickshell-slice courts; no full desktop menu framework, no full
-  GTK/Qt/Firefox application suite, no SSD titlebars/decoration toolkit, no
-  layer-shell popups/subsurfaces, no Pikes window rules, and clipboard/primary/
-  DnD transfer remains **OPEN** (object graph only). The compat gate was not rerun and remains
-  separate honestly FAIL/OPEN.
+  GTK/Qt/Firefox application suite, no SSD titlebar/widget toolkit, no
+  layer-shell popups/subsurfaces, no Pikes window rules, no clipboard history/
+  sync/AI or DnD; `behavior.clipboard.transfer` remains **OPEN**. The compat
+  gate was not rerun and remains separate honestly FAIL/OPEN.

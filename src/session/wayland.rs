@@ -21,9 +21,8 @@ use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_lay
 };
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_source,
-    wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat, wl_subcompositor, wl_subsurface,
-    wl_surface, wl_touch,
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat,
+    wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
 };
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
@@ -56,8 +55,9 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{
-    bounded_label, DecorationRecord, LayerSurfaceRecord, LockRequestDecision, PikesClientData,
-    SessionState, XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
+    bounded_label, selection, DecorationRecord, LayerSurfaceRecord, LockRequestDecision,
+    PikesClientData, SessionState, XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES,
+    MAX_TITLE_BYTES,
 };
 use crate::core::input::{
     InputDelta, InputRect, InputResult, InputState, Modifiers, SerialProvenance,
@@ -81,22 +81,17 @@ use crate::core::{ConnectionId, Layer, SurfaceKey, MAX_SURFACE_DIM};
 /// deliberately not advertised; there is no `wl_touch` capability.
 pub(super) const SEAT_VERSION: u32 = 5;
 
-/// Advertised `wl_data_device_manager` version. A real Wayland terminal (foot)
-/// refuses to start without this global. Pikes advertises only the request
-/// object graph (data source, data device) so clients initialize; selection and
-/// drag-and-drop data transfer are NOT implemented and no offers are emitted.
-pub(super) const DATA_DEVICE_MANAGER_VERSION: u32 = 3;
-
 /// Advertised `zwlr_layer_shell_v1` version. Version 4 covers background /
 /// bottom / top / overlay layers, `set_layer` (since 2), `destroy` (since 3)
 /// and `on_demand` keyboard interactivity (since 4). Version 5
 /// (`set_exclusive_edge`) is intentionally not advertised.
 pub(super) const LAYER_SHELL_VERSION: u32 = 4;
 /// Advertised `zxdg_decoration_manager_v1` version. Pikes negotiates
-/// client-side decorations only; its gaps/borders are compositor spacing, not
-/// server-side titlebars.
+/// compositor-owned (server-side) decorations matching the pinned Hyprland
+/// `XDGDecoration` policy (`SERVER_SIDE` for every toplevel); the compositor
+/// draws only the existing border ring (no titlebar/toolkit).
 pub(super) const DECORATION_VERSION: u32 = 1;
-pub(super) const DECORATION_MODE_CLIENT_SIDE: u32 = 1;
+pub(super) const DECORATION_MODE_SERVER_SIDE: u32 = 2;
 
 /// Synthetic single-seat identifier, not backed by a physical device.
 const SEAT_NAME: &str = "pikes-seat0";
@@ -295,12 +290,6 @@ pub struct KeyboardData;
 
 pub struct PointerData;
 
-pub struct DataDeviceManagerData;
-
-pub struct DataDeviceData;
-
-pub struct DataSourceData;
-
 impl std::fmt::Debug for SeatBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SeatBinding(conn={})", self.connection.0)
@@ -319,103 +308,24 @@ impl std::fmt::Debug for PointerData {
     }
 }
 
-impl std::fmt::Debug for DataDeviceManagerData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DataDeviceManagerData")
-    }
-}
-
-impl std::fmt::Debug for DataDeviceData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DataDeviceData")
-    }
-}
-
-impl std::fmt::Debug for DataSourceData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DataSourceData")
-    }
-}
-
-/*
- * Minimal wl_data_device_manager v3 object graph: present so real Wayland
- * terminals initialize. No selection/DnD data transfer or offers are emitted.
- */
-
-impl GlobalDispatch<wl_data_device_manager::WlDataDeviceManager, (), SessionState>
-    for SessionState
-{
-    fn bind(
-        _state: &mut SessionState,
-        _dh: &DisplayHandle,
-        _client: &Client,
-        resource: New<wl_data_device_manager::WlDataDeviceManager>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(resource, DataDeviceManagerData);
-    }
-}
-
-impl Dispatch<wl_data_device_manager::WlDataDeviceManager, DataDeviceManagerData, SessionState>
-    for SessionState
-{
-    fn request(
-        _state: &mut SessionState,
-        _client: &Client,
-        _manager: &wl_data_device_manager::WlDataDeviceManager,
-        request: wl_data_device_manager::Request,
-        _data: &DataDeviceManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            wl_data_device_manager::Request::CreateDataSource { id } => {
-                data_init.init(id, DataSourceData);
-            }
-            wl_data_device_manager::Request::GetDataDevice { id, seat: _ } => {
-                data_init.init(id, DataDeviceData);
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<wl_data_device::WlDataDevice, DataDeviceData, SessionState> for SessionState {
-    fn request(
-        _state: &mut SessionState,
-        _client: &Client,
-        _device: &wl_data_device::WlDataDevice,
-        _request: wl_data_device::Request,
-        _data: &DataDeviceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_data_source::WlDataSource, DataSourceData, SessionState> for SessionState {
-    fn request(
-        _state: &mut SessionState,
-        _client: &Client,
-        _source: &wl_data_source::WlDataSource,
-        _request: wl_data_source::Request,
-        _data: &DataSourceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-    }
-}
-
 pub(super) fn create_seat_global(dh: &DisplayHandle) {
     let _ = dh.create_global::<SessionState, wl_seat::WlSeat, ()>(SEAT_VERSION, ());
 }
 
 pub(super) fn create_data_device_manager_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, wl_data_device_manager::WlDataDeviceManager, ()>(
-        DATA_DEVICE_MANAGER_VERSION,
+    let _ = dh.create_global::<
+        SessionState,
+        smithay::reexports::wayland_server::protocol::wl_data_device_manager::WlDataDeviceManager,
         (),
-    );
+    >(selection::DATA_DEVICE_MANAGER_VERSION, ());
+}
+
+pub(super) fn create_primary_selection_global(dh: &DisplayHandle) {
+    let _ = dh.create_global::<
+        SessionState,
+        wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+        (),
+    >(selection::PRIMARY_SELECTION_VERSION, ());
 }
 
 pub(super) fn create_layer_shell_global(dh: &DisplayHandle) {
@@ -988,6 +898,9 @@ impl SessionState {
                     }
                 }
             }
+        }
+        if delta.keyboard_changed() {
+            self.refresh_selection_offers();
         }
         if focus_changed {
             let mut mask = 0u8;
@@ -2011,7 +1924,7 @@ impl Dispatch<ZxdgDecorationManagerV1, DecorationManagerData, SessionState> for 
                         requested_mode: None,
                     },
                 );
-                state.send_decoration_mode(&surface_id, DECORATION_MODE_CLIENT_SIDE);
+                state.send_decoration_mode(&surface_id, DECORATION_MODE_SERVER_SIDE);
                 state.bump_state_generation();
             }
             _ => {}
@@ -2051,9 +1964,10 @@ impl Dispatch<ZxdgToplevelDecorationV1, ToplevelDecorationData, SessionState> fo
                 if let Some(record) = state.decoration_records.get_mut(&surface_id) {
                     record.requested_mode = Some(mode_value);
                 }
-                // Pikes never draws server-side titlebars: the effective mode
-                // remains client_side; respond to the request deterministically.
-                state.send_decoration_mode(&surface_id, DECORATION_MODE_CLIENT_SIDE);
+                // Match the pinned Hyprland policy: compositor-owned
+                // decoration is always the effective mode (border ring only,
+                // no titlebar); respond deterministically to set_mode.
+                state.send_decoration_mode(&surface_id, DECORATION_MODE_SERVER_SIDE);
                 if state
                     .xdg_records
                     .get(&surface_id)
@@ -2066,7 +1980,7 @@ impl Dispatch<ZxdgToplevelDecorationV1, ToplevelDecorationData, SessionState> fo
                 if let Some(record) = state.decoration_records.get_mut(&surface_id) {
                     record.requested_mode = None;
                 }
-                state.send_decoration_mode(&surface_id, DECORATION_MODE_CLIENT_SIDE);
+                state.send_decoration_mode(&surface_id, DECORATION_MODE_SERVER_SIDE);
                 if state
                     .xdg_records
                     .get(&surface_id)

@@ -21,10 +21,13 @@ use rustix::process::{kill_process, Pid, Signal};
 
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
-    wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::{
+    delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+};
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
 };
@@ -1307,6 +1310,7 @@ struct ClientState {
     lock_configures: Vec<LockConfigureRecord>,
     lock_locked: u32,
     lock_finished: u32,
+    data_selections: Vec<Option<u32>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -1524,6 +1528,30 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
 
 delegate_noop!(ClientState: ignore xdg_popup::XdgPopup);
 delegate_noop!(ClientState: ignore xdg_positioner::XdgPositioner);
+delegate_noop!(ClientState: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(ClientState: ignore wl_data_source::WlDataSource);
+delegate_noop!(ClientState: ignore wl_data_offer::WlDataOffer);
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _device: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_data_device::Event::Selection { id } = event {
+            state
+                .data_selections
+                .push(id.map(|offer| offer.id().protocol_id()));
+        }
+    }
+
+    event_created_child!(ClientState, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
 
 impl Dispatch<wl_seat::WlSeat, ()> for ClientState {
     fn event(
@@ -3422,6 +3450,9 @@ pub struct LockFixtureClient {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     extra_surfaces: Vec<wl_surface::WlSurface>,
+    data_manager: wl_data_device_manager::WlDataDeviceManager,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    sources: BTreeMap<usize, wl_data_source::WlDataSource>,
 }
 
 impl LockFixtureClient {
@@ -3445,15 +3476,19 @@ impl LockFixtureClient {
         let lock_manager: ext_session_lock_manager_v1::ExtSessionLockManagerV1 = globals
             .bind(&qh, 1..=1, ())
             .map_err(|e| format!("bind ext_session_lock_manager_v1: {e:?}"))?;
-        let (seat, keyboard, pointer) = if with_seat {
+        let data_manager: wl_data_device_manager::WlDataDeviceManager = globals
+            .bind(&qh, 1..=3, ())
+            .map_err(|e| format!("bind wl_data_device_manager: {e:?}"))?;
+        let (seat, keyboard, pointer, data_device) = if with_seat {
             let seat: wl_seat::WlSeat = globals
                 .bind(&qh, 5..=5, ())
                 .map_err(|e| format!("bind wl_seat: {e:?}"))?;
             let keyboard = seat.get_keyboard(&qh, ());
             let pointer = seat.get_pointer(&qh, ());
-            (Some(seat), Some(keyboard), Some(pointer))
+            let data_device = data_manager.get_data_device(&seat, &qh, ());
+            (Some(seat), Some(keyboard), Some(pointer), Some(data_device))
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let surface = compositor.create_surface(&qh, ());
         let size = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as u64;
@@ -3481,7 +3516,52 @@ impl LockFixtureClient {
             keyboard,
             pointer,
             extra_surfaces: Vec::new(),
+            data_manager,
+            data_device,
+            sources: BTreeMap::new(),
         })
+    }
+
+    pub fn create_data_source_label(&mut self, label: usize) -> Result<(), String> {
+        let source = self.data_manager.create_data_source(&self.qh, ());
+        self.sources.insert(label, source);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn source_offer_mime(&mut self, label: usize, mime_type: &str) -> Result<(), String> {
+        let source = self
+            .sources
+            .get(&label)
+            .cloned()
+            .ok_or_else(|| format!("source {label} missing"))?;
+        source.offer(mime_type.to_string());
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn set_selection_source(
+        &mut self,
+        source_label: Option<usize>,
+        serial: u32,
+    ) -> Result<(), String> {
+        let device = self
+            .data_device
+            .clone()
+            .ok_or_else(|| "data device missing".to_string())?;
+        let source = match source_label {
+            Some(label) => Some(
+                self.sources
+                    .get(&label)
+                    .cloned()
+                    .ok_or_else(|| format!("source {label} missing"))?,
+            ),
+            None => None,
+        };
+        device.set_selection(source.as_ref(), serial);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn data_selection_events(&self) -> &[Option<u32>] {
+        &self.state.data_selections
     }
 
     pub fn request_lock(&mut self) -> Result<(), String> {

@@ -7786,3 +7786,156 @@ integration or model is implemented.
 - **Reverse if:** the gate is released without a live control endpoint, a
   delayed/no-endpoint death becomes ambiguous or eligible fallback, or the
   supervisor writes `admit` post hoc after child exit.
+
+## D121 — Lean clipboard and primary selection mediation (fd forwarding, no clipboard manager)
+
+- **Context:** Reviewer P1 required Pikes to mediate clipboard ownership and
+  transfer rather than remain an object-graph-only stub, forward payloads
+  through existing file-descriptor mechanisms, keep payload out of compositor
+  memory, handle source destruction/cancellation, and prevent cross-session
+  and locked-session disclosure. Clipboard history, synchronisation and AI
+  interpretation belong outside the core; DnD may be cleanly rejected.
+- **Decision:** Add one authority-owned module `src/session/selection.rs`
+  (~978 SLOC) shared by the `wl_data_device_manager` v3 and
+  `zwp_primary_selection_device_manager_v1` v1 lean subsets, replacing the old
+  data-device object-graph stub in `wayland.rs`. Ownership is a global-per-kind
+  map persisted only in the authority, with devices tracked per connection/seat;
+  sources hold only bounded mime-type lists. `set_selection` reuses the D119
+  `SerialGrant` registry: a valid single-use user-action (key/pointer press)
+  serial delivered on the bound seat token, with keyboard focus on the
+  requester, is required; focus-enter/notification, unknown/reused, wrong
+  connection/seat/device and unfocused requests are rejected silently without
+  consuming other grants. Offers (`data_offer`/`offer`/`selection`) go only to
+  devices of the keyboard-focused connection; focus loss sends `selection(NULL)`
+  while retaining the old source ownership; focus regain re-offers it. Lock
+  engage and lock-owner loss cancel and clear all ownership/offers
+  (`selection_cancel_for_lock`, called from the existing lock hooks), reject
+  `set_selection` while not `Unlocked`, and deterministically do not restore
+  pre-lock ownership after unlock (fresh post-unlock action required). No
+  payload bytes are read, buffered, logged or persisted: `wl_data_offer`/
+  primary offer `receive` validates the offer, live source and offered mime,
+  then forwards the owned fd to the source through the source `send` event;
+  invalid/stale paths close the fd. Source replacement/source destroy/lock
+  cancellation emit `cancelled` as appropriate; source destruction or client
+  disconnect removes owner/offers and stale receiver requests close their fd
+  cleanly. DnD is not performed: `start_drag` is a clean no-op and no DnD
+  actions/events are advertised; `set_actions` validates the 3-bit action mask
+  and posts `invalid_action_mask` for invalid masks only. Bounds: 64 live
+  sources global/16 per connection, 64 devices global/8 per connection, 64 mime
+  types/source, mime ≤256 bytes, total ≤4096 bytes, printable ASCII only;
+  excess objects are constructed but untracked (no client termination). State
+  is per-session, never persisted across restart, and worker/renderer
+  SIGKILL+replacement preserves ownership/transfer over existing connections.
+  Primary selection mirrors the same model with its own global/source/device/
+  offer resources.
+- **Acceptance:** new default `tests/clipboard_selection.rs` 8/8 (fd text +
+  binary mime transfer, primary transfer, focus changes, wrong-client/seat/
+  focus-enter/reuse/pointer serial matrix, DnD clean rejection, lock
+  cancel/no-disclosure/post-unlock fresh action, worker SIGKILL preservation,
+  fresh-session non-persistence, hostile mime/source bounds); fresh default
+  suite `test-1798413239` 370 passed/0 failed/34 ignored; new ignored
+  `tests/clipboard_court.rs` via `./lab/run clipboard-court` PASS
+  (`clipboard-court-1798412611`: 8 cycles, 32 transfers, 8 worker-kill
+  recoveries, FD 19..33, max RSS 8,748 KiB, 904 bytes, 97 ms,
+  `lock_isolation=cleared`, `real_app_clipboard=untested`); worker recovery
+  also covered by existing `faults` 101/101 copy+arena
+  (`faults-1798412609`) and the bounded integrated suites.
+- **Honest gaps:** pinned image lacks `wl-clipboard`/`wl-copy`/`wl-paste`, so
+  real application clipboard utilities are untested (no install added); no
+  clipboard history/sync/AI, no DnD, no cross-seat design beyond the single
+  synthetic seat's bound tokens. The differential `behavior.clipboard.transfer`
+  row remains OPEN because the stock Omarchy clipboard path cannot run in the
+  pinned image.
+- **Reverse if:** payload bytes enter authority memory/logs, serials are
+  accepted without provenance/focus/seat/connection checks, lock transitions
+  disclose or restore pre-lock content, source/offer bounds are unbounded, or
+  worker replacement drops ownership/transfers.
+
+## D122 — Minimal server-side decoration negotiation verified against pinned Hyprland
+
+- **Context:** Reviewer P1 required minimal server-side decoration negotiation
+  with compositor-owned borders, no redundant titlebars, correct fullscreen
+  geometry, and verification against the pinned Hyprland reference rather than
+  merely changing a protocol response. D111 previously always negotiated
+  `client_side`.
+- **Decision:** Flip `zxdg_decoration_manager_v1` v1 / `zxdg_toplevel_decoration_v1`
+  v1 to always resolve the effective mode to `server_side` (mode value 2) for
+  regular toplevels, matching the pinned Hyprland 0.57.2
+  `src/protocols/XDGDecoration.cpp` policy (`xdgDefaultModeCSD`/
+  `xdgModeOnRequestCSD`/`xdgModeOnReleaseCSD` all return `SERVER_SIDE`).
+  `get_toplevel_decoration` emits `configure(server_side)` immediately; errors
+  remain `unconfigured_buffer` (0, committed/mapped buffer), `already_constructed`
+  (1), `invalid_mode` (2) and `orphaned` (3); decoration `configure` is only
+  sent when the effective mode changes (never duplicated). The compositor
+  treatment is only the existing border ring around window geometry/content
+  (width/active/inactive colors from existing `WmConfig` gaps/border in
+  `--wm`; no ring in unmanaged), with no titlebar/widget toolkit/decoration
+  framework and no new renderer path. Fullscreen keeps the existing border
+  suppression and full-output geometry; tiled and floating draw the ring.
+  Reference verification used `examples/wmprobe.rs` extended with an optional
+  decoration mode probe (never linked into Pikes) and `lab/compat_court.sh`:
+  guest `compat-court-1798412376` (pinned Hyprland 0.57.2, minimal and pinned
+  Omarchy config, synthetic QEMU TCG) and Pikes
+  `compat-court-1798412478` record initial `decoration 2` and post-request
+  modes/configure ordering. Observed Hyprland re-sends `decoration 2` for a
+  `client_side` request but not for `server_side`/`unset_mode`, and emits no
+  `xdg_surface.configure` solely for `set_mode`/`unset_mode`; Pikes instead
+  emits an `xdg_surface.configure` (new serial) after the initial configure for
+  `set_mode`/`unset_mode` per the protocol response rule and deduplicates the
+  decoration configure. This is a documented deliberate difference; valid
+  clients are never terminated.
+- **Acceptance:** new default tests in `tests/surface_hierarchy.rs`
+  (`xdg_decoration_server_side_negotiation`,
+  `xdg_decoration_errors_duplicate_buffer_and_orphan`,
+  `xdg_decoration_border_pixel_oracle_tiled_floating_fullscreen`; 20/20), fresh
+  suite `test-1798413239` 370/0/34; fresh
+  `surface-hierarchy-court-1798412611` PASS with `decoration_mode=server_side`,
+  8 cycles/8 worker-kill recoveries, FD 17..17, max RSS 8,720 KiB; fresh
+  `app-court-1798412613` (foot, `csd.preferred=none`), `wm-court-1798412614`,
+  `layer-court-1798412615` and `omarchy-court-1798412646` PASS; fresh
+  `compat-court-1798412478` PASS (`wayland_info_lines=34`, dwindle geometry
+  unchanged) and guest reference `compat-court-1798412376` result=RAN with
+  fallback env verified.
+- **Honest non-claims:** no SSD titlebar/widgets/toolkit, no GTK/Qt/Quickshell
+  decoration toolkit suite, no Xwayland, no new floating decoration framework
+  beyond the existing border ring; reference evidence is synthetic guest QEMU
+  TCG (pinned Hyprland 0.57.2 + pinned Omarchy config), not physical GPU.
+- **Reverse if:** negotiation yields a mode other than server_side, duplicate/
+  invalid/error handling regresses, titlebars/toolkit are introduced, borders
+  are drawn over fullscreen or omitted from tiled/floating oracle, or reference
+  probes are removed.
+
+## D123 — Deliberate measured budget revision for lean selection mediation
+
+- **Context:** D121–D122 add essential compositor protocol responsibilities
+  (authority-mediated clipboard/primary selection and server-side decoration
+  negotiation). Fresh bounded lab measurement showed authority SLOC
+  33,247 → 34,162 in 40 files (+915: new `src/session/selection.rs` 978 SLOC,
+  offset by moving the old data-device stub out of `wayland.rs`, which shrank
+  by 44 SLOC; decoration change is a constant/comment policy update), exceeding
+  the previous 33,500 ceiling; stripped authority binary grew 3,313,376 →
+  3,432,880 B (+119,504 B, +3.6%) exceeding the previous 3,407,872 B ceiling.
+- **Decision:** Narrowly revise only the affected ceilings, with rationale and
+  measurements recorded in `lab/budgets.env`: authority 33,500 → **34,800**
+  (fresh measured 34,162, 638 headroom ~1.9%), deployment 38,000 → **39,500**
+  (fresh measured 38,728 = 34,162 + renderer 1,753 + nested presenter 1,214 +
+  adapter 1,599, 772 headroom ~2.0%), authority stripped binary 3,407,872 →
+  **3,584,000 B** (fresh measured 3,432,880, ~4.4% headroom). Unrelated
+  ceilings are unchanged: `session/mod.rs` raw 6,634/6,700 (no new lines in
+  that file beyond minimal hooks), renderer 1,753/1,800, nested presenter
+  1,214/1,225, adapter Rust 1,599/1,600, shim 753/800, unstripped authority
+  31,749,224/32,000,000 B, combined deployment stripped 4,048,056/4,194,304 B,
+  adapter binaries, dependency count 64/70, ready RSS baseline
+  (budget-1798412667 4,872/6,144 KiB; footprint-1798412699 4,796 KiB). No code
+  was moved out of the trusted boundary, excluded, or duplicated to game
+  counters; duplication was consolidated into the shared selection module.
+- **Acceptance:** fresh `budget-1798412667` PASS (`authority_ready_rss_kib=4872`,
+  idle CPU/ctx 0, arena minflt 0, perf-court targets ok), fresh
+  `footprint-1798412699` `budget_verdict=yes`, fresh `test-1798413239`
+  architecture budget test PASS (370 passed/0 failed/34 ignored); full
+  evidence in `docs/evidence.md`.
+- **Reverse if:** unrelated component ceilings are raised, code is excluded or
+  externalized from the authority boundary to hide growth, or measured
+  authority/deployment/stripped size falls back within the previous ceilings
+  without removing the new protocol responsibilities (then restore the smaller
+  ceiling deliberately).

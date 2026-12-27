@@ -1646,6 +1646,21 @@ emit_probe_clients() {
       END { emit() }
     ' /tmp/probe-clients.txt 2>/dev/null || true
 }
+decoration_probe() {
+    _p=$1
+    say "${_p}_decoration_probe=start"
+    if [ ! -x "$R/wmprobe" ]; then
+        say "${_p}_decoration_probe=no_probe_client"
+        return 0
+    fi
+    for _m in observe client server unset; do
+        timeout 3 "$R/wmprobe" "compat-dec-${_p}-${_m}" "$_m" > "/tmp/dec-${_p}-${_m}.log" 2>&1 || true
+        _dlog=$(tr '\n' '|' < "/tmp/dec-${_p}-${_m}.log" 2>/dev/null | head -c 400)
+        say "${_p}_decoration_${_m}=${_dlog:-none}"
+    done
+    say "${_p}_decoration_probe=done"
+    return 0
+}
 dwindle_probe() {
     _p=$1
     _tag=$2
@@ -1915,6 +1930,7 @@ if [ "$ready" = "1" ]; then
         # Default pinned Hyprland reference fullscreen/focus probe (minimal config).
         fullscreen_probe default
         dwindle_probe default dw
+        decoration_probe defaultdec
     else
         say "wayland_socket=missing"
     fi
@@ -1979,6 +1995,7 @@ if [ "$_om_ready" = "1" ]; then
         say "omarchy_wayland_socket=${_om_wl##*/}"
         fullscreen_probe omarchyfull
         dwindle_probe omarchyfull dm
+        decoration_probe omarchydec
     else
         say "omarchy_wayland_socket=missing"
     fi
@@ -2288,6 +2305,11 @@ run_pikes() {
     if command -v wayland-info >/dev/null 2>&1; then
         timeout 8 wayland-info > "$_pf/wayland-info.txt" 2> "$_pf/wayland-info.err" || true
     fi
+    for _m in observe client server unset; do
+        timeout 2 "$WMPROBE_BIN" "compat-pikes-dec-${_m}" "$_m" > "$_pf/dec-${_m}.log" 2>&1 || true
+        _dlog=$(tr '\n' '|' < "$_pf/dec-${_m}.log" 2>/dev/null | head -c 400)
+        receipt "pikes_decoration_${_m}=${_dlog:-none}"
+    done
     cleanup_pikes
     # Configured dwindle/gaps/border differential probe against the real pinned
     # Omarchy config through the external Lua adapter (headless software WM).

@@ -109,7 +109,11 @@ fn production_source_size_budgets_hold() {
     // D109-D112: the shared surface hierarchy is trusted production code and
     // the pure geometry module stays free of unsafe code; both are measured in
     // the authority total rather than excluded.
-    for required in ["src/core/surface.rs", "src/session/surface.rs"] {
+    for required in [
+        "src/core/surface.rs",
+        "src/session/surface.rs",
+        "src/session/selection.rs",
+    ] {
         assert!(
             per_file.contains_key(required),
             "surface hierarchy source {required} must be counted in production SLOC"
