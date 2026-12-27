@@ -1355,6 +1355,26 @@ impl Court {
             s.get("wm_windows").map(String::as_str) == Some("3")
         })?;
         let layout = parse_layout(&st)?;
+        let expected_tiles = [
+            (self.foots[0].conn, (0, 0, 640, 720)),
+            (self.foots[1].conn, (640, 0, 640, 360)),
+            (conn, (640, 360, 640, 360)),
+        ];
+        for (conn_id, want) in expected_tiles {
+            let got = layout
+                .iter()
+                .find(|e| e.connection == conn_id)
+                .map(|e| (e.x, e.y, e.tile_w, e.tile_h));
+            check(
+                got == Some(want),
+                format!(
+                    "dwindle three-window geometry for conn {conn_id}: got {got:?} want {want:?}"
+                ),
+            )?;
+        }
+        self.record(
+            "dwindle_three_window_geometry order=foot-a:0,0,640x720 foot-b:640,0,640x360 seat-client:640,360,640x360",
+        );
         let entry = layout
             .iter()
             .find(|e| e.connection == conn)
@@ -1453,9 +1473,17 @@ impl Court {
             "float_toggle Alt+F geometry_before={before_geo:?} geometry_after={float_geo:?} expected={expected_float:?}"
         ));
         self.combo(KEY_LEFTALT, KEY_F)?;
+        // Dwindle removes a floating leaf and re-inserts it on unfloat relative
+        // to the focused/fallback tiled leaf (no saved tree slot), so the
+        // restored tiled geometry differs deterministically from the pre-float
+        // split when more than two windows were tiled.
+        let unfloat_geo = Some((640, 360, 640, 360));
         self.wait_status(Duration::from_secs(6), "float toggle off via Alt+F", |s| {
-            layout_geometry(s, &focus_after) == before_geo
+            layout_geometry(s, &focus_after) == unfloat_geo
         })?;
+        self.record(&format!(
+            "unfloat_toggle Alt+F geometry_before_float={before_geo:?} geometry_after={unfloat_geo:?} dwindle_reinsert=last_tiled_leaf"
+        ));
         self.combo(KEY_LEFTALT, KEY_RETURN)?;
         let st_fs = self.wait_status(
             Duration::from_secs(6),
@@ -1758,7 +1786,19 @@ impl Court {
                 .to_string();
         let shortcut_cmd = "/bin/busybox touch /tmp/inner-shortcut-received".to_string();
         let config = format!(
-            "hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd({cmd:?}))\n\
+            "hl.config({{\n\
+               general = {{\n\
+                 layout = \"dwindle\",\n\
+                 gaps_in = 5,\n\
+                 gaps_out = 10,\n\
+                 border_size = 2,\n\
+                 col = {{\n\
+                   active_border = \"rgba(33ccffee)\",\n\
+                   inactive_border = \"rgba(595959aa)\",\n\
+                 }},\n\
+               }},\n\
+             }})\n\
+             hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd({cmd:?}))\n\
              hl.bind(\"SUPER + G\", hl.dsp.exec_cmd({shortcut_cmd:?}))\n\
              hl.bind(\"ALT + H\", hl.dsp.window.cycle_next({{ next = false }}))\n\
              hl.bind(\"ALT + L\", hl.dsp.window.cycle_next({{ next = true }}))\n\
@@ -1810,10 +1850,21 @@ impl Court {
         let proc = Proc::spawn(cmd, "pikes-compat-lua", true)?;
         let adapter_pid = proc.pid;
         self.adapter = Some(proc);
-        self.wait_status(Duration::from_secs(25), "Lua adapter configured", |s| {
+        let style = self.wait_status(Duration::from_secs(25), "Lua adapter configured", |s| {
             s.get("adapter_connected").map(String::as_str) == Some("1")
                 && s.get("bindings_mode").map(String::as_str) == Some("configured")
+                && s.get("wm_layout_policy").map(String::as_str) == Some("dwindle")
+                && s.get("wm_gaps_in").map(String::as_str) == Some("5")
+                && s.get("wm_gaps_out").map(String::as_str) == Some("10")
+                && s.get("wm_border_size").map(String::as_str) == Some("2")
+                && s.get("wm_col_active_border").map(String::as_str) == Some("33ccff")
+                && s.get("wm_col_inactive_border").map(String::as_str) == Some("595959")
         })?;
+        self.record(&format!(
+            "lua_style_config layout={:?} gaps_in={:?} gaps_out={:?} border_size={:?} active_border={:?} inactive_border={:?}",
+            style.get("wm_layout_policy"), style.get("wm_gaps_in"), style.get("wm_gaps_out"),
+            style.get("wm_border_size"), style.get("wm_col_active_border"), style.get("wm_col_inactive_border")
+        ));
         wait_file_contains(
             &adapter_log,
             "event install_ok",
@@ -1907,6 +1958,7 @@ impl Court {
             !p.is_empty()
         })?;
         self.verify_outer_matches_inner("lua-launched", &con)?;
+        self.verify_style_pixels("lua-launched", &con)?;
 
         // Kill renderer while the Lua-launched terminal is open; its PID and
         // the connection identity must survive and typing must continue.
@@ -1951,6 +2003,7 @@ impl Court {
             )?;
         }
         self.verify_outer_matches_inner("lua-recovered", &restored)?;
+        self.verify_style_pixels("lua-recovered", &restored)?;
         let post_lua = self.status()?;
         self.record(&format!(
             "lua_after_recovery bindings_mode={:?} bindings_records={:?} focus={:?} wm_windows={:?} adapter_connected={:?}",
@@ -1964,6 +2017,64 @@ impl Court {
         if let Some(mut adapter) = self.adapter.take() {
             adapter.kill();
         }
+        Ok(())
+    }
+
+    fn verify_style_pixels(&mut self, label: &str, frame: &[u8]) -> Result<(), String> {
+        let st = self.status()?;
+        for (key, want) in [
+            ("wm_layout_policy", "dwindle"),
+            ("wm_gaps_in", "5"),
+            ("wm_gaps_out", "10"),
+            ("wm_border_size", "2"),
+            ("wm_col_active_border", "33ccff"),
+            ("wm_col_inactive_border", "595959"),
+        ] {
+            check(
+                st.get(key).map(String::as_str) == Some(want),
+                format!("{label}: style {key}={:?} want {want}", st.get(key)),
+            )?;
+        }
+        let layout = parse_layout(&st)?;
+        let focus_key = st.get("wm_focus").cloned().unwrap_or_default();
+        let focus = layout
+            .iter()
+            .find(|e| format!("{}:{}", e.connection, e.surface) == focus_key)
+            .ok_or_else(|| format!("{label}: focused layout entry missing ({focus_key})"))?;
+        let px = |x: i32, y: i32| -> Option<[u8; 4]> {
+            if x < 0 || y < 0 || x >= W as i32 || y >= H as i32 {
+                return None;
+            }
+            let i = (y as usize * W as usize + x as usize) * 4;
+            frame.get(i..i + 4).and_then(|s| s.try_into().ok())
+        };
+        let active = px(focus.x - 1, focus.y + (focus.tile_h / 2) as i32);
+        check(
+            active == Some([0xff, 0xcc, 0x33, 0xff]),
+            format!("{label}: active focus border pixel {active:?}"),
+        )?;
+        let gap = px(focus.x - 3, focus.y + (focus.tile_h / 2) as i32);
+        check(
+            gap == Some([0x20, 0x18, 0x10, 0xff]),
+            format!("{label}: gap pixel {gap:?}"),
+        )?;
+        let inactive_entry = layout
+            .iter()
+            .find(|e| e.connection != focus.connection && e.tile_w > 0 && e.tile_h > 0)
+            .ok_or_else(|| format!("{label}: no inactive tiled window"))?;
+        let inactive = px(
+            inactive_entry.x - 1,
+            inactive_entry.y + (inactive_entry.tile_h / 2) as i32,
+        );
+        check(
+            inactive == Some([0x59, 0x59, 0x59, 0xff]),
+            format!("{label}: inactive border pixel {inactive:?}"),
+        )?;
+        self.record(&format!(
+            "lua_style_pixels label={label} active_border=33ccff inactive_border=595959 gap=background focus_geom={},{},{},{} inactive_geom={},{},{},{}",
+            focus.x, focus.y, focus.tile_w, focus.tile_h,
+            inactive_entry.x, inactive_entry.y, inactive_entry.tile_w, inactive_entry.tile_h
+        ));
         Ok(())
     }
 

@@ -487,6 +487,7 @@ fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.tile_width == b.tile_width
         && a.tile_height == b.tile_height
         && a.format == b.format
+        && a.border == b.border
 }
 
 fn rect_area(rect: Rect, width: u32, height: u32) -> u32 {
@@ -1482,6 +1483,7 @@ mod tests {
             tile_height: height,
             format: crate::core::PixelFormat::Xrgb8888,
             stack,
+            border: crate::core::BorderStyle::default(),
         }
     }
 

@@ -30,7 +30,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "lab-hooks")]
-use common::{parse_wm_layout, LockFixtureClient, SessionProc, WmFixtureClient};
+use common::{
+    expected_solid_scene_with_borders, parse_wm_layout, LockFixtureClient, SessionProc, SolidLayer,
+    WmFixtureClient,
+};
 #[cfg(feature = "lab-hooks")]
 use protocol::HELLO_LINE;
 use protocol::{
@@ -38,6 +41,8 @@ use protocol::{
     parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, NativeAction, RawBind,
     ShimReport, WireAction, MAX_BINDINGS, MAX_SHIM_OUTPUT_BYTES,
 };
+#[cfg(feature = "lab-hooks")]
+use rustix::process::Signal;
 
 #[cfg(feature = "lab-hooks")]
 const T: Duration = Duration::from_secs(10);
@@ -182,6 +187,42 @@ fn shim_output_translates_supported_subset_and_counts_explicit_gaps() {
 }
 
 #[test]
+fn shim_config_values_are_bounded_translated_and_encoded() {
+    let text = concat!(
+        "shim_version\t1\n",
+        "lua_version\tLua 5.5.1  Copyright (C) 1994-2026 Lua.org, PUC-Rio\n",
+        "config\t/tmp/hyprland.lua\n",
+        "cfgval\tgeneral.layout\tdwindle\n",
+        "cfgval\tgeneral.gaps_in\t5\n",
+        "cfgval\tgeneral.gaps_out\t10\n",
+        "cfgval\tgeneral.border_size\t2\n",
+        "cfgval\tgeneral.col.active_border.colors.1\trgba(33ccffee)\n",
+        "cfgval\tgeneral.col.inactive_border\trgba(595959aa)\n",
+        "status\tok\nrecords\t0\nbind_calls\t0\n"
+    );
+    let report = parse_shim_output(text).expect("parse shim config");
+    assert_eq!(report.config_values.len(), 6);
+    assert_eq!(
+        report
+            .config_values
+            .get("general.col.active_border.colors.1")
+            .map(String::as_str),
+        Some("rgba(33ccffee)")
+    );
+    let translation = translate(&report, "t1").expect("translate config");
+    assert!(translation.bindings.is_empty());
+    assert_eq!(
+        encode_install(7, &translation),
+        "install 7 0\ncfg general.border_size 2\ncfg general.col.active_border.colors.1 rgba(33ccffee)\ncfg general.col.inactive_border rgba(595959aa)\ncfg general.gaps_in 5\ncfg general.gaps_out 10\ncfg general.layout dwindle\nend 7\n"
+    );
+    let bad = text.replace("dwindle", "dwindle extra");
+    assert_eq!(
+        parse_shim_output(&bad).err().as_deref(),
+        Some("invalid_config")
+    );
+}
+
+#[test]
 fn shim_parser_fails_closed_on_error_overflow_version_and_bounds() {
     let err = shim_text(&[]).replace("status\tok", "status\terror\n");
     assert!(parse_shim_output(&format!("{err}error\tboom\n")).is_err());
@@ -239,6 +280,7 @@ fn translation_rejects_more_than_max_bindings() {
     let report = ShimReport {
         lua_version: "Lua 5.5.1".to_string(),
         config: "/tmp/hyprland.lua".to_string(),
+        config_values: std::collections::BTreeMap::new(),
         raw_binds,
         bind_calls: MAX_BINDINGS + 1,
         records: MAX_BINDINGS + 1,
@@ -794,7 +836,8 @@ fn shortcut(sess: &SessionProc, depressed: u32, keycode: u32) -> (String, String
 
 #[cfg(feature = "lab-hooks")]
 fn install_records(client: &mut AdapterClient, token: u64, lines: &[&str]) -> String {
-    let mut text = format!("install {token} {}\n", lines.len());
+    let count = lines.iter().filter(|line| line.starts_with("rec ")).count();
+    let mut text = format!("install {token} {count}\n");
     for line in lines {
         text.push_str(line);
         text.push('\n');
@@ -1103,6 +1146,238 @@ fn authority_dispatches_shared_native_command_vocabulary_tokens() {
 }
 
 #[cfg(feature = "lab-hooks")]
+#[test]
+fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut client,
+        1,
+        &[
+            "cfg general.layout dwindle",
+            "cfg general.gaps_in 5",
+            "cfg general.gaps_out 10",
+            "cfg general.border_size 2",
+            "cfg general.col.active_border.colors.1 rgba(33ccffee)",
+            "cfg general.col.inactive_border rgba(595959aa)",
+            "rec 64 105 native focus_left",
+            "rec 64 28 native fullscreen",
+        ],
+    );
+    assert!(
+        ok.starts_with("ok install token=1 gen=1 records=2 native=2 aliases=0"),
+        "install config: {ok}"
+    );
+    let status = sess.status();
+    assert_eq!(status["wm_layout_policy"], "dwindle");
+    assert_eq!(status["wm_gaps_in"], "5");
+    assert_eq!(status["wm_gaps_out"], "10");
+    assert_eq!(status["wm_border_size"], "2");
+    assert_eq!(status["wm_col_active_border"], "33ccff");
+    assert_eq!(status["wm_col_inactive_border"], "595959");
+    let bad_layout = install_records(
+        &mut client,
+        2,
+        &["rec 64 30 native focus_next", "cfg general.layout master"],
+    );
+    assert_eq!(
+        bad_layout,
+        "err install token=2 reason=unsupported_layout\n"
+    );
+    let bad_num = install_records(&mut client, 3, &["cfg general.gaps_in 101"]);
+    assert_eq!(bad_num, "err install token=3 reason=invalid_config\n");
+    let after_bad = sess.status();
+    assert_eq!(after_bad["bindings_generation"], "1");
+    assert_eq!(after_bad["bindings_records"], "2");
+    assert_eq!(after_bad["wm_gaps_out"], "10");
+    assert_eq!(after_bad["wm_border_size"], "2");
+
+    let col_a = [0x10, 0x20, 0x30, 0xFF];
+    let col_b = [0x40, 0x50, 0x60, 0xFF];
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    a.commit_solid(col_a, 320, 240, T).expect("a frame");
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 1
+                    && l[0].visible
+                    && l[0].x == 12
+                    && l[0].y == 12
+                    && l[0].tile_w == 296
+                    && l[0].tile_h == 216
+                    && l[0].configured_w == 296
+                    && l[0].configured_h == 216
+            })
+        },
+        T,
+        "pinned Omarchy single-window geometry",
+    );
+    a.wait_toplevel_configure(296, 216, true, T)
+        .expect("pinned single window configure");
+    assert_eq!(
+        a.toplevel_configures().last().unwrap().states,
+        vec![5, 6, 7, 8, 4]
+    );
+    let a_key = parse_wm_layout(&sess.status()).unwrap()[0].key();
+
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    b.commit_solid(col_b, 320, 240, T).expect("b frame");
+    let st = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2
+                    && l[0].key() == a_key
+                    && l[0].x == 12
+                    && l[0].y == 12
+                    && l[0].tile_w == 141
+                    && l[0].tile_h == 216
+                    && l[1].x == 167
+                    && l[1].y == 12
+                    && l[1].tile_w == 141
+                    && l[1].tile_h == 216
+                    && l[1].focused
+                    && l[0].configured_w == 141
+                    && l[1].configured_w == 141
+            })
+        },
+        T,
+        "pinned Omarchy two-window dwindle geometry",
+    );
+    let b_key = parse_wm_layout(&st).unwrap()[1].key();
+    assert_ne!(b_key, a_key);
+    b.wait_toplevel_configure(141, 216, true, T)
+        .expect("second window active configure");
+    assert_eq!(
+        b.toplevel_configures().last().unwrap().states,
+        vec![5, 6, 7, 8, 4]
+    );
+    a.wait_toplevel_configure_states(141, 216, &[5, 6, 7, 8], T)
+        .expect("first window inactive tiled edge states");
+    let layer_a = |x: i32| SolidLayer {
+        x,
+        y: 12,
+        tile_w: 141,
+        tile_h: 216,
+        src_w: 320,
+        src_h: 240,
+        color: col_a,
+    };
+    let layer_b = SolidLayer {
+        x: 167,
+        y: 12,
+        tile_w: 141,
+        tile_h: 216,
+        src_w: 320,
+        src_h: 240,
+        color: col_b,
+    };
+    let expected_b_active = expected_solid_scene_with_borders(&[
+        (layer_a(12), Some((2, 0x595959))),
+        (layer_b, Some((2, 0x33ccff))),
+    ]);
+    sess.wait_output_raw(1, &expected_b_active, T, "bordered two-window scene");
+
+    let (press, release) = shortcut(&sess, MOD_SUPER, 105);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&a_key),
+        T,
+        "configured focus_left",
+    );
+    let expected_a_active = expected_solid_scene_with_borders(&[
+        (layer_a(12), Some((2, 0x33ccff))),
+        (layer_b, Some((2, 0x595959))),
+    ]);
+    sess.wait_output_raw(1, &expected_a_active, T, "focus border color swap scene");
+
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| {
+            s.get("wm_focus") == Some(&a_key)
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    l.iter().any(|e| {
+                        e.key() == a_key
+                            && e.x == 0
+                            && e.y == 0
+                            && e.tile_w == 320
+                            && e.tile_h == 240
+                    })
+                })
+        },
+        T,
+        "fullscreen suppresses gaps and border",
+    );
+    a.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("fullscreen configure clears tiled edges");
+    let full_a = SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: col_a,
+    };
+    let expected_full =
+        expected_solid_scene_with_borders(&[(layer_b, Some((2, 0x595959))), (full_a, None)]);
+    sess.wait_output_raw(1, &expected_full, T, "fullscreen output without border");
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2
+                    && l.iter()
+                        .any(|e| e.key() == a_key && e.tile_w == 141 && e.focused)
+            })
+        },
+        T,
+        "unfullscreen restores bordered dwindle",
+    );
+    a.wait_toplevel_configure_states(141, 216, &[5, 6, 7, 8, 4], T)
+        .expect("unfullscreen restores tiled edge states");
+    sess.wait_output_raw(1, &expected_a_active, T, "restored bordered scene");
+
+    let pre = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        T,
+        "pre-kill quiescent",
+    );
+    let epoch: u64 = pre["epoch"].parse().expect("epoch");
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker recovery with style",
+    );
+    assert_eq!(recovered["wm_gaps_in"], "5");
+    assert_eq!(recovered["wm_border_size"], "2");
+    assert_eq!(recovered["wm_focus"], a_key);
+    sess.wait_output_raw(
+        epoch + 1,
+        &expected_a_active,
+        T,
+        "recovered bordered pixels",
+    );
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(feature = "lab-hooks")]
@@ -1225,7 +1500,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
         .expect("write timeout");
     let mut writer = stream.try_clone().expect("clone socket");
     let mut reader = BufReader::new(stream);
-    assert_eq!(test_socket_read_line(&mut reader), "hello 2\n");
+    assert_eq!(test_socket_read_line(&mut reader), "hello 3\n");
     writer.write_all(b"ok hello\n").expect("hello ack");
     let alias1 = wait_install_request(&mut reader, 1);
     // Lost ack: dispatch must fail closed with an explicit reason and never

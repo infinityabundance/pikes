@@ -14,18 +14,29 @@
 //! - Visible windows are exactly the current workspace's windows. Other
 //!   workspaces' windows stay tracked (order/focus/last committed contents are
 //!   retained by the session/core) but are not presented or interactive.
-//! - Tiled layout for N >= 1 windows uses non-overlapping full-height columns
-//!   in stable order. `base = output_width / N`; the first N-1 windows get
-//!   width `base`, the last window gets `output_width - base * (N-1)`. x
-//!   positions are `base * index` inside the usable area. Floating windows are
-//!   excluded from column tiling; each floating window uses a deterministic
-//!   rect of `2/3` of the usable area width/height centered in the usable area
-//!   and offset by `16 px * floating_index` (clamped inside the usable area).
-//!   A fullscreen window uses the full output rect (ignoring exclusive zones)
-//!   and is excluded from tiling. Stacking order within the regular layer is
-//!   tiled (stable order) < floating (stable order) < fullscreen (stable
-//!   order); layer-shell top/overlay surfaces still stack above regular
-//!   windows. There are no gaps.
+//! - Tiled windows form a deterministic binary dwindle tree per workspace.
+//!   A new tiled window splits the focused (else previously focused) tiled
+//!   anchor: side-by-side when the anchor box is wider than tall, otherwise
+//!   top/bottom, with the existing leaf first and the new leaf second (pinned
+//!   Hyprland/Omarchy `force_split=2`, `preserve_split=true`). Removal collapses
+//!   a sibling into the parent box; swap exchanges tree leaves; float,
+//!   fullscreen and workspace moves update membership.
+//! - Geometry: the work area is the usable area inset by `gaps_out`. The
+//!   dwindle tree splits the work area in exact floating-point halves and
+//!   rounds each leaf box like Hyprutils `CBox::round` (x/y and x+w/y+h). Each
+//!   leaf receives `gaps_in` on edges not touching the work area, then its
+//!   content rect is inset by `border_size`. The layer border ring is drawn
+//!   outside the content rect in the authoritative focus color (active or
+//!   inactive). `WmConfig` defaults to zero gaps/border; the external Lua
+//!   adapter can atomically install the pinned Omarchy style (gaps 5/10,
+//!   border 2, active 33ccff, inactive 595959). Floating windows are excluded
+//!   from tiling; each uses a deterministic rect of `2/3` of the usable area
+//!   centered and offset by `16 px * floating_index` (clamped inside the
+//!   usable area), inset by `border_size`. A fullscreen window uses the full
+//!   output rect (ignoring exclusive zones, gaps and borders) and is excluded
+//!   from tiling. Stacking order within the regular layer is tiled (stable
+//!   order) < floating (stable order) < fullscreen (stable order);
+//!   layer-shell top/overlay surfaces still stack above regular windows.
 //! - Focus fallback on removal is deterministic: the window now at
 //!   `min(old_index, new_len - 1)` becomes focused, else the workspace has no
 //!   focus.
@@ -131,53 +142,255 @@ impl TileRect {
     }
 }
 
-/// Deterministic non-overlapping column layout for one workspace.
-///
-/// Returns tiles in the same order as `order`. Empty (zero-size) tiles are
-/// included in the vector with zero width/height so the mapping to windows is
-/// index-stable; callers must not present/interact with empty tiles.
-pub fn layout_workspace(
-    order: &[SurfaceKey],
-    output_width: u32,
-    output_height: u32,
-) -> Vec<(SurfaceKey, TileRect)> {
-    layout_workspace_in_area(order, TileRect::new(0, 0, output_width, output_height))
+/// Pure WM style/configuration (closed minimal surface shared with the
+/// external Lua adapter). Layout is always deterministic dwindle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WmConfig {
+    pub gaps_in: u32,
+    pub gaps_out: u32,
+    pub border_size: u32,
+    pub active_border: u32,
+    pub inactive_border: u32,
 }
 
-/// Deterministic non-overlapping column layout for one workspace inside a
-/// usable output area (e.g. excluding layer-shell exclusive zones). A single
-/// window fills the whole area; for N >= 2 windows columns are laid out from
-/// `area.x`/`area.y` with the last window absorbing the integer remainder.
-pub fn layout_workspace_in_area(
-    order: &[SurfaceKey],
-    area: TileRect,
-) -> Vec<(SurfaceKey, TileRect)> {
-    let n = order.len();
-    if n == 0 || area.width == 0 || area.height == 0 {
-        return order
-            .iter()
-            .map(|key| (*key, TileRect::default()))
-            .collect();
+impl Default for WmConfig {
+    fn default() -> Self {
+        Self {
+            gaps_in: 0,
+            gaps_out: 0,
+            border_size: 0,
+            active_border: 0x00ff_ffff,
+            inactive_border: 0x0044_4444,
+        }
     }
-    if n == 1 {
-        return vec![(order[0], area)];
+}
+
+fn rect_from_edges(x0: i64, y0: i64, x1: i64, y1: i64) -> TileRect {
+    if x1 <= x0 || y1 <= y0 {
+        return TileRect::default();
     }
-    let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
-    let base = area.width / n_u32;
-    let mut out = Vec::with_capacity(n);
-    for (index, key) in order.iter().enumerate() {
-        let index_u32 = u32::try_from(index).unwrap_or(u32::MAX);
-        let offset = i64::from(base) * i64::from(index_u32);
-        let x = i64::from(area.x) + offset;
-        let x = x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        let width = if index == n - 1 {
-            area.width.saturating_sub(base.saturating_mul(n_u32 - 1))
-        } else {
-            base
-        };
-        out.push((*key, TileRect::new(x, area.y, width, area.height)));
+    let x = x0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let y = y0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let width = (x1 - x0).clamp(0, i64::from(u32::MAX)) as u32;
+    let height = (y1 - y0).clamp(0, i64::from(u32::MAX)) as u32;
+    TileRect::new(x, y, width, height)
+}
+
+fn inset_rect(rect: TileRect, left: u32, top: u32, right: u32, bottom: u32) -> TileRect {
+    if rect.is_empty() {
+        return TileRect::default();
     }
-    out
+    let x0 = i64::from(rect.x) + i64::from(left);
+    let y0 = i64::from(rect.y) + i64::from(top);
+    let x1 = i64::from(rect.x) + i64::from(rect.width) - i64::from(right);
+    let y1 = i64::from(rect.y) + i64::from(rect.height) - i64::from(bottom);
+    rect_from_edges(x0, y0, x1, y1)
+}
+
+fn rounded_box(x: f64, y: f64, w: f64, h: f64) -> TileRect {
+    if w <= 0.0 || h <= 0.0 {
+        return TileRect::default();
+    }
+    let x0 = x.round();
+    let y0 = y.round();
+    let x1 = (x + w).round();
+    let y1 = (y + h).round();
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return TileRect::default();
+    }
+    rect_from_edges(x0 as i64, y0 as i64, x1 as i64, y1 as i64)
+}
+
+fn work_area(area: TileRect, gaps_out: u32) -> TileRect {
+    inset_rect(area, gaps_out, gaps_out, gaps_out, gaps_out)
+}
+
+type FloatRect = (f64, f64, f64, f64);
+
+fn split_boxes(split_top: bool, x: f64, y: f64, w: f64, h: f64) -> (FloatRect, FloatRect) {
+    if split_top {
+        ((x, y, w, h / 2.0), (x, y + h / 2.0, w, h - h / 2.0))
+    } else {
+        ((x, y, w / 2.0, h), (x + w / 2.0, y, w - w / 2.0, h))
+    }
+}
+
+fn tiled_gaps_box(node: TileRect, work: TileRect, gaps: u32) -> TileRect {
+    if node.is_empty() || work.is_empty() {
+        return TileRect::default();
+    }
+    let g = i64::from(gaps);
+    let nx0 = i64::from(node.x);
+    let ny0 = i64::from(node.y);
+    let nx1 = nx0 + i64::from(node.width);
+    let ny1 = ny0 + i64::from(node.height);
+    let wx0 = i64::from(work.x);
+    let wy0 = i64::from(work.y);
+    let wx1 = wx0 + i64::from(work.width);
+    let wy1 = wy0 + i64::from(work.height);
+    let left = if nx0 == wx0 {
+        0
+    } else if nx0 == wx1 {
+        2 * g
+    } else {
+        g
+    };
+    let right = if nx1 == wx1 {
+        0
+    } else if nx1 == wx0 {
+        2 * g
+    } else {
+        g
+    };
+    rect_from_edges(
+        nx0 + left,
+        ny0 + if ny0 == wy0 { 0 } else { g },
+        nx1 - right,
+        ny1 - if ny1 == wy1 { 0 } else { g },
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DwindleNode {
+    Leaf(SurfaceKey),
+    Split {
+        split_top: bool,
+        first: Box<DwindleNode>,
+        second: Box<DwindleNode>,
+    },
+}
+
+impl DwindleNode {
+    fn contains(&self, key: SurfaceKey) -> bool {
+        match self {
+            Self::Leaf(k) => *k == key,
+            Self::Split { first, second, .. } => first.contains(key) || second.contains(key),
+        }
+    }
+
+    fn first_leaf(&self) -> Option<SurfaceKey> {
+        match self {
+            Self::Leaf(k) => Some(*k),
+            Self::Split { first, .. } => first.first_leaf(),
+        }
+    }
+
+    fn layout_boxes(&self, x: f64, y: f64, w: f64, h: f64, out: &mut Vec<(SurfaceKey, TileRect)>) {
+        match self {
+            Self::Leaf(k) => out.push((*k, rounded_box(x, y, w, h))),
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => {
+                let (fb, sb) = split_boxes(*split_top, x, y, w, h);
+                first.layout_boxes(fb.0, fb.1, fb.2, fb.3, out);
+                second.layout_boxes(sb.0, sb.1, sb.2, sb.3, out);
+            }
+        }
+    }
+
+    /// Insert `key` by splitting `anchor`'s leaf box using its current aspect.
+    fn insert_at(
+        self,
+        anchor: SurfaceKey,
+        key: SurfaceKey,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) -> Self {
+        match self {
+            Self::Leaf(k) if k == anchor => Self::Split {
+                split_top: w <= h,
+                first: Box::new(Self::Leaf(k)),
+                second: Box::new(Self::Leaf(key)),
+            },
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => {
+                let (fb, sb) = split_boxes(split_top, x, y, w, h);
+                if first.contains(anchor) {
+                    Self::Split {
+                        split_top,
+                        first: Box::new(first.insert_at(anchor, key, fb.0, fb.1, fb.2, fb.3)),
+                        second,
+                    }
+                } else if second.contains(anchor) {
+                    Self::Split {
+                        split_top,
+                        first,
+                        second: Box::new(second.insert_at(anchor, key, sb.0, sb.1, sb.2, sb.3)),
+                    }
+                } else {
+                    Self::Split {
+                        split_top,
+                        first,
+                        second,
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn remove_leaf(self, key: SurfaceKey) -> Option<Self> {
+        match self {
+            Self::Leaf(k) if k == key => None,
+            Self::Leaf(k) => Some(Self::Leaf(k)),
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => match (first.remove_leaf(key), second.remove_leaf(key)) {
+                (Some(first), Some(second)) => Some(Self::Split {
+                    split_top,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn replace_leaf(self, old: SurfaceKey, new: SurfaceKey) -> Self {
+        match self {
+            Self::Leaf(k) => Self::Leaf(if k == old { new } else { k }),
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => Self::Split {
+                split_top,
+                first: Box::new(first.replace_leaf(old, new)),
+                second: Box::new(second.replace_leaf(old, new)),
+            },
+        }
+    }
+
+    fn swap_leaves(self, a: SurfaceKey, b: SurfaceKey) -> Self {
+        match self {
+            Self::Leaf(k) => Self::Leaf(if k == a {
+                b
+            } else if k == b {
+                a
+            } else {
+                k
+            }),
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => Self::Split {
+                split_top,
+                first: Box::new(first.swap_leaves(a, b)),
+                second: Box::new(second.swap_leaves(a, b)),
+            },
+        }
+    }
 }
 
 /// Deterministic bounded floating rectangle for floating index `index`:
@@ -352,12 +565,44 @@ struct WindowMeta {
     fullscreen: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Workspace {
     /// Stable bottom-to-top window order (map order, modified by swap/move).
     order: Vec<SurfaceKey>,
     /// Remembered focused window for this workspace.
     focused: Option<SurfaceKey>,
+    /// Binary dwindle tree for non-floating windows on this workspace.
+    tree: Option<DwindleNode>,
+}
+
+impl Workspace {
+    fn insert_tiled(&mut self, key: SurfaceKey, hint: Option<SurfaceKey>, work: TileRect) {
+        let Some(tree) = self.tree.take() else {
+            self.tree = Some(DwindleNode::Leaf(key));
+            return;
+        };
+        let anchor = hint
+            .filter(|k| tree.contains(*k))
+            .or_else(|| self.order.iter().rev().copied().find(|k| tree.contains(*k)))
+            .or_else(|| tree.first_leaf());
+        self.tree = Some(match anchor {
+            Some(anchor) => tree.insert_at(
+                anchor,
+                key,
+                work.x as f64,
+                work.y as f64,
+                work.width as f64,
+                work.height as f64,
+            ),
+            None => tree,
+        });
+    }
+
+    fn remove_tiled(&mut self, key: SurfaceKey) {
+        if let Some(tree) = self.tree.take() {
+            self.tree = tree.remove_leaf(key);
+        }
+    }
 }
 
 /// Generation-stamped authoritative layout cache for one output/usable-area
@@ -380,6 +625,7 @@ pub struct Wm {
     /// Keys whose press was consumed as a WM shortcut and whose release must
     /// also be consumed instead of leaking to the focused client.
     consumed_keys: BTreeSet<u32>,
+    config: WmConfig,
     layout_version: u64,
     layout_cache: RefCell<Option<LayoutCache>>,
     layout_recomputes: Cell<u64>,
@@ -399,11 +645,30 @@ impl Wm {
             workspaces: vec![Workspace::default(); WORKSPACE_COUNT],
             windows: BTreeMap::new(),
             consumed_keys: BTreeSet::new(),
+            config: WmConfig::default(),
             layout_version: 0,
             layout_cache: RefCell::new(None),
             layout_recomputes: Cell::new(0),
             layout_cache_reuses: Cell::new(0),
         }
+    }
+
+    pub fn config(&self) -> WmConfig {
+        self.config
+    }
+
+    pub fn layout_label(&self) -> &'static str {
+        "dwindle"
+    }
+
+    pub fn set_config(&mut self, config: WmConfig) -> bool {
+        if self.config == config {
+            return false;
+        }
+        self.config = config;
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
     }
 
     pub fn layout_version(&self) -> u64 {
@@ -519,18 +784,27 @@ impl Wm {
         area: TileRect,
     ) -> Vec<(SurfaceKey, TileRect)> {
         let order = self.workspace_windows(workspace);
-        let tiled: Vec<SurfaceKey> = order
-            .iter()
-            .copied()
-            .filter(|key| {
-                self.windows
-                    .get(key)
-                    .is_some_and(|meta| !meta.floating && !meta.fullscreen)
-            })
-            .collect();
-        let tiled_layout = layout_workspace_in_area(&tiled, area);
+        let config = self.config;
+        let work = work_area(area, config.gaps_out);
+        let mut tiled_rects: BTreeMap<SurfaceKey, TileRect> = BTreeMap::new();
+        if !work.is_empty() {
+            if let Some(tree) = self.workspaces.get(workspace).and_then(|w| w.tree.as_ref()) {
+                let mut boxes = Vec::new();
+                tree.layout_boxes(
+                    f64::from(work.x),
+                    f64::from(work.y),
+                    f64::from(work.width),
+                    f64::from(work.height),
+                    &mut boxes,
+                );
+                let b = config.border_size;
+                for (key, node) in boxes {
+                    let visual = tiled_gaps_box(node, work, config.gaps_in);
+                    tiled_rects.insert(key, inset_rect(visual, b, b, b, b));
+                }
+            }
+        }
         let mut out = Vec::with_capacity(order.len());
-        let mut tiled_index = 0usize;
         let mut floating_index = 0usize;
         for key in order {
             let Some(meta) = self.windows.get(key) else {
@@ -539,16 +813,17 @@ impl Wm {
             let rect = if meta.fullscreen {
                 output
             } else if meta.floating {
-                let rect = floating_rect(area, floating_index);
+                let rect = inset_rect(
+                    floating_rect(area, floating_index),
+                    config.border_size,
+                    config.border_size,
+                    config.border_size,
+                    config.border_size,
+                );
                 floating_index += 1;
                 rect
             } else {
-                let rect = tiled_layout
-                    .get(tiled_index)
-                    .map(|(_, rect)| *rect)
-                    .unwrap_or_default();
-                tiled_index += 1;
-                rect
+                tiled_rects.get(key).copied().unwrap_or_default()
             };
             out.push((*key, rect));
         }
@@ -924,12 +1199,17 @@ impl Wm {
     /// Structural layout equality (workspace orders/focus/current workspace and
     /// floating/fullscreen flags). Live consumed-key tracking is ignored.
     pub fn layout_equal(&self, other: &Wm) -> bool {
-        if self.current != other.current || self.windows.len() != other.windows.len() {
+        if self.current != other.current
+            || self.windows.len() != other.windows.len()
+            || self.config != other.config
+        {
             return false;
         }
         for workspace in 0..WORKSPACE_COUNT {
             if self.workspace_windows(workspace) != other.workspace_windows(workspace)
                 || self.focused_in(workspace) != other.focused_in(workspace)
+                || self.workspaces.get(workspace).map(|ws| &ws.tree)
+                    != other.workspaces.get(workspace).map(|ws| &ws.tree)
             {
                 return false;
             }
@@ -960,9 +1240,12 @@ impl Wm {
             return false;
         }
         let workspace = self.current;
+        let previous_focus = self.focused_in(workspace);
+        let work = work_area(area, self.config.gaps_out);
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return false;
         };
+        ws.insert_tiled(surface, previous_focus, work);
         ws.order.push(surface);
         ws.focused = Some(surface);
         self.windows.insert(
@@ -1019,6 +1302,7 @@ impl Wm {
             return true;
         };
         ws.order.remove(index);
+        ws.remove_tiled(surface);
         if ws.focused == Some(surface) {
             ws.focused = if ws.order.is_empty() {
                 None
@@ -1106,8 +1390,8 @@ impl Wm {
 
     fn swap_step(&mut self, previous: bool) -> bool {
         let current = self.current;
-        {
-            let Some(ws) = self.workspaces.get_mut(current) else {
+        let (focused, neighbor) = {
+            let Some(ws) = self.workspaces.get(current) else {
                 return false;
             };
             let n = ws.order.len();
@@ -1128,9 +1412,50 @@ impl Wm {
             if neighbor == index {
                 return false;
             }
-            ws.order.swap(index, neighbor);
-            // Focus stays with the same surface, now at the swapped position.
-            ws.focused = Some(focused);
+            (focused, ws.order[neighbor])
+        };
+        self.swap_placed_in(current, focused, neighbor)
+    }
+
+    fn swap_placed_in(&mut self, workspace: usize, a: SurfaceKey, b: SurfaceKey) -> bool {
+        if a == b {
+            return false;
+        }
+        let (Some(a_meta), Some(b_meta)) =
+            (self.windows.get(&a).copied(), self.windows.get(&b).copied())
+        else {
+            return false;
+        };
+        if a_meta.workspace != workspace || b_meta.workspace != workspace {
+            return false;
+        }
+        let a_floating = a_meta.floating;
+        let b_floating = b_meta.floating;
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        let (Some(ai), Some(bi)) = (
+            ws.order.iter().position(|s| *s == a),
+            ws.order.iter().position(|s| *s == b),
+        ) else {
+            return false;
+        };
+        ws.order.swap(ai, bi);
+        let a_tree = !a_floating && ws.tree.as_ref().is_some_and(|t| t.contains(a));
+        let b_tree = !b_floating && ws.tree.as_ref().is_some_and(|t| t.contains(b));
+        if let Some(tree) = ws.tree.take() {
+            ws.tree = Some(match (a_tree, b_tree) {
+                (true, true) => tree.swap_leaves(a, b),
+                (true, false) => tree.replace_leaf(a, b),
+                (false, true) => tree.replace_leaf(b, a),
+                (false, false) => tree,
+            });
+        }
+        if let Some(meta) = self.windows.get_mut(&a) {
+            meta.floating = b_floating;
+        }
+        if let Some(meta) = self.windows.get_mut(&b) {
+            meta.floating = a_floating;
         }
         self.note_layout_intent();
         true
@@ -1162,7 +1487,30 @@ impl Wm {
             .find_map(|(key, rect)| (*key == surface).then_some(*rect))?;
         let src_cx = i64::from(source.x) * 2 + i64::from(source.width);
         let src_cy = i64::from(source.y) * 2 + i64::from(source.height);
-        let mut best: Option<(SurfaceKey, i64, i64, usize)> = None;
+        let sx0 = i64::from(source.x);
+        let sy0 = i64::from(source.y);
+        let sx1 = sx0 + i64::from(source.width);
+        let sy1 = sy0 + i64::from(source.height);
+        let interval_gap = |a0: i64, a1: i64, b0: i64, b1: i64| -> i64 {
+            if a1 <= b0 {
+                b0 - a1
+            } else if b1 <= a0 {
+                a0 - b1
+            } else {
+                0
+            }
+        };
+        let consider = |best: &mut Option<(SurfaceKey, i64, i64, usize)>,
+                        key: SurfaceKey,
+                        primary: i64,
+                        secondary: i64,
+                        index: usize| {
+            if best.is_none_or(|b| (primary, secondary, index) < (b.1, b.2, b.3)) {
+                *best = Some((key, primary, secondary, index));
+            }
+        };
+        let mut edge_best: Option<(SurfaceKey, i64, i64, usize)> = None;
+        let mut center_best: Option<(SurfaceKey, i64, i64, usize)> = None;
         for (index, (key, rect)) in layout.iter().enumerate() {
             if *key == surface || rect.is_empty() {
                 continue;
@@ -1175,26 +1523,32 @@ impl Wm {
             if !candidate_ok {
                 continue;
             }
-            let cx = i64::from(rect.x) * 2 + i64::from(rect.width);
-            let cy = i64::from(rect.y) * 2 + i64::from(rect.height);
+            let cx0 = i64::from(rect.x);
+            let cy0 = i64::from(rect.y);
+            let cx1 = cx0 + i64::from(rect.width);
+            let cy1 = cy0 + i64::from(rect.height);
+            let (edge_gap, orth) = match direction {
+                Direction::Left => (sx0 - cx1, interval_gap(cy0, cy1, sy0, sy1)),
+                Direction::Right => (cx0 - sx1, interval_gap(cy0, cy1, sy0, sy1)),
+                Direction::Up => (sy0 - cy1, interval_gap(cx0, cx1, sx0, sx1)),
+                Direction::Down => (cy0 - sy1, interval_gap(cx0, cx1, sx0, sx1)),
+            };
+            if edge_gap >= 0 {
+                consider(&mut edge_best, *key, edge_gap, orth, index);
+            }
+            let cx = cx0 * 2 + i64::from(rect.width);
+            let cy = cy0 * 2 + i64::from(rect.height);
             let (primary, secondary) = match direction {
                 Direction::Left => (src_cx - cx, (src_cy - cy).abs()),
                 Direction::Right => (cx - src_cx, (src_cy - cy).abs()),
                 Direction::Up => (src_cy - cy, (src_cx - cx).abs()),
                 Direction::Down => (cy - src_cy, (src_cx - cx).abs()),
             };
-            if primary <= 0 {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some((_, bp, bs, bi)) => (primary, secondary, index) < (bp, bs, bi),
-            };
-            if better {
-                best = Some((*key, primary, secondary, index));
+            if primary > 0 {
+                consider(&mut center_best, *key, primary, secondary, index);
             }
         }
-        best.map(|(key, ..)| key)
+        edge_best.or(center_best).map(|(key, ..)| key)
     }
 
     /// Directional focus across the current workspace. No candidate leaves
@@ -1250,23 +1604,7 @@ impl Wm {
         if self.workspace_of(neighbor) != Some(workspace) {
             return false;
         }
-        {
-            let Some(ws) = self.workspaces.get_mut(workspace) else {
-                return false;
-            };
-            let Some(a) = ws.order.iter().position(|s| *s == surface) else {
-                return false;
-            };
-            let Some(b) = ws.order.iter().position(|s| *s == neighbor) else {
-                return false;
-            };
-            if a == b {
-                return false;
-            }
-            ws.order.swap(a, b);
-        }
-        self.note_layout_intent();
-        true
+        self.swap_placed_in(workspace, surface, neighbor)
     }
 
     fn focus_window_in(&mut self, surface: SurfaceKey, output: TileRect, area: TileRect) -> bool {
@@ -1306,14 +1644,37 @@ impl Wm {
 
     /// Toggle floating state of an explicit or focused window.
     pub fn toggle_floating(&mut self, window: Option<SurfaceKey>) -> bool {
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.toggle_floating_in(window, output, output)
+    }
+
+    fn toggle_floating_in(
+        &mut self,
+        window: Option<SurfaceKey>,
+        _output: TileRect,
+        area: TileRect,
+    ) -> bool {
         let Some(surface) = self.resolve_target(window) else {
             return false;
         };
-        {
-            let Some(meta) = self.windows.get_mut(&surface) else {
-                return false;
-            };
-            meta.floating = !meta.floating;
+        let Some(meta) = self.windows.get(&surface).copied() else {
+            return false;
+        };
+        let workspace = meta.workspace;
+        let now_floating = !meta.floating;
+        let work = work_area(area, self.config.gaps_out);
+        if now_floating {
+            if let Some(ws) = self.workspaces.get_mut(workspace) {
+                ws.remove_tiled(surface);
+            }
+        } else {
+            let hint = self.focused_in(workspace).filter(|f| *f != surface);
+            if let Some(ws) = self.workspaces.get_mut(workspace) {
+                ws.insert_tiled(surface, hint, work);
+            }
+        }
+        if let Some(meta) = self.windows.get_mut(&surface) {
+            meta.floating = now_floating;
         }
         self.note_layout_intent();
         true
@@ -1373,11 +1734,14 @@ impl Wm {
         else {
             return false;
         };
+        let work = work_area(area, self.config.gaps_out);
+        let target_hint = self.focused_in(target);
         {
             let Some(src) = self.workspaces.get_mut(source) else {
                 return false;
             };
             src.order.remove(source_index);
+            src.remove_tiled(surface);
             if source_was_focused {
                 src.focused = if src.order.is_empty() {
                     None
@@ -1391,6 +1755,9 @@ impl Wm {
                 return false;
             };
             dst.order.push(surface);
+            if !meta.floating {
+                dst.insert_tiled(surface, target_hint, work);
+            }
             let existing = dst
                 .focused
                 .filter(|f| dst.order.contains(f) && *f != surface);
@@ -1498,7 +1865,9 @@ impl Wm {
                 Some(surface) => CommandOutcome::Close(surface),
                 None => CommandOutcome::Unchanged,
             },
-            WmCommand::ToggleFloat(target) => outcome(self.toggle_floating(target)),
+            WmCommand::ToggleFloat(target) => {
+                outcome(self.toggle_floating_in(target, output, area))
+            }
             WmCommand::ToggleFullscreen(target) => outcome(self.toggle_fullscreen(target)),
         };
         if !matches!(result, CommandOutcome::Close(_))
@@ -1591,70 +1960,101 @@ mod tests {
         }
     }
 
+    fn dwindle_layout(
+        count: usize,
+        output: TileRect,
+        config: WmConfig,
+    ) -> Vec<(SurfaceKey, TileRect)> {
+        let mut wm = Wm::new();
+        wm.set_config(config);
+        for i in 1..=count as u64 {
+            assert!(wm.map_window_in(key(i), output, output));
+        }
+        wm.layout_in_output(0, output, output)
+    }
+
     #[test]
-    fn layout_is_deterministic_non_overlapping_and_last_absorbs_remainder() {
-        let empty: Vec<(SurfaceKey, TileRect)> = layout_workspace(&[], 320, 240);
-        assert!(empty.is_empty());
-
-        let one = layout_workspace(&[key(1)], 320, 240);
-        assert_eq!(one, vec![(key(1), TileRect::new(0, 0, 320, 240))]);
-
-        let two = layout_workspace(&[key(1), key(2)], 320, 240);
+    fn dwindle_layout_matches_pinned_omarchy_reference_geometry() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let config = WmConfig {
+            gaps_in: 5,
+            gaps_out: 10,
+            border_size: 2,
+            active_border: 0x33ccff,
+            inactive_border: 0x595959,
+        };
+        let one = dwindle_layout(1, output, config);
+        assert_eq!(one, vec![(key(1), TileRect::new(12, 12, 296, 216))]);
+        let two = dwindle_layout(2, output, config);
         assert_eq!(
             two,
             vec![
-                (key(1), TileRect::new(0, 0, 160, 240)),
-                (key(2), TileRect::new(160, 0, 160, 240)),
+                (key(1), TileRect::new(12, 12, 141, 216)),
+                (key(2), TileRect::new(167, 12, 141, 216)),
             ]
         );
-
-        let three = layout_workspace(&[key(1), key(2), key(3)], 320, 240);
+        let three = dwindle_layout(3, output, config);
         assert_eq!(
             three,
             vec![
-                (key(1), TileRect::new(0, 0, 106, 240)),
-                (key(2), TileRect::new(106, 0, 106, 240)),
-                (key(3), TileRect::new(212, 0, 108, 240)),
+                (key(1), TileRect::new(12, 12, 141, 216)),
+                (key(2), TileRect::new(167, 12, 141, 101)),
+                (key(3), TileRect::new(167, 127, 141, 101)),
             ]
         );
-        assert_eq!(106 + 106 + 108, 320);
-
-        // Non-overlapping coverage for a range of counts, including remainder.
-        for n in 1..=16usize {
-            let order: Vec<SurfaceKey> = (0..n as u64).map(key).collect();
-            let tiles = layout_workspace(&order, 320, 240);
-            assert_eq!(tiles.len(), n);
-            let mut cursor = 0i32;
-            let mut covered = 0u32;
-            for (i, (_, rect)) in tiles.iter().enumerate() {
-                assert_eq!(rect.x, cursor);
-                assert_eq!(rect.y, 0);
-                assert_eq!(rect.height, 240);
-                assert!(rect.width > 0);
-                cursor += rect.width as i32;
-                covered += rect.width;
-                if i + 1 < n {
-                    assert_eq!(rect.width, 320 / n as u32);
-                }
-            }
-            assert_eq!(covered, 320);
-            assert_eq!(cursor, 320);
-        }
-
-        // Narrower than window count: earlier columns are empty (not presented)
-        // and the last column absorbs the width; zero rects cannot overlap.
-        let narrow = layout_workspace(&[key(1), key(2), key(3)], 2, 10);
+        let four = dwindle_layout(4, output, config);
         assert_eq!(
-            narrow,
+            four,
             vec![
-                (key(1), TileRect::new(0, 0, 0, 10)),
-                (key(2), TileRect::new(0, 0, 0, 10)),
-                (key(3), TileRect::new(0, 0, 2, 10)),
+                (key(1), TileRect::new(12, 12, 141, 216)),
+                (key(2), TileRect::new(167, 12, 141, 101)),
+                (key(3), TileRect::new(167, 127, 61, 101)),
+                (key(4), TileRect::new(242, 127, 66, 101)),
             ]
         );
-        assert!(narrow[0].1.is_empty());
-        assert!(narrow[2].1.contains(1, 5));
-        assert!(!narrow[2].1.contains(2, 5));
+        let five = dwindle_layout(5, output, config);
+        assert_eq!(
+            five,
+            vec![
+                (key(1), TileRect::new(12, 12, 141, 216)),
+                (key(2), TileRect::new(167, 12, 141, 101)),
+                (key(3), TileRect::new(167, 127, 61, 101)),
+                (key(4), TileRect::new(242, 127, 66, 41)),
+                (key(5), TileRect::new(242, 182, 66, 46)),
+            ]
+        );
+        // Default zero gaps/border still uses the dwindle tree.
+        let d3 = dwindle_layout(3, output, WmConfig::default());
+        assert_eq!(
+            d3,
+            vec![
+                (key(1), TileRect::new(0, 0, 160, 240)),
+                (key(2), TileRect::new(160, 0, 160, 120)),
+                (key(3), TileRect::new(160, 120, 160, 120)),
+            ]
+        );
+        // 1280x720 reference-sized dwindle tree with the same pinned style.
+        let big = TileRect::new(0, 0, 1280, 720);
+        let big3 = dwindle_layout(3, big, config);
+        assert_eq!(
+            big3,
+            vec![
+                (key(1), TileRect::new(12, 12, 621, 696)),
+                (key(2), TileRect::new(647, 12, 621, 341)),
+                (key(3), TileRect::new(647, 367, 621, 341)),
+            ]
+        );
+        // Odd dimensions use reference edge rounding; non-empty and bounded.
+        let odd = dwindle_layout(4, TileRect::new(0, 0, 321, 241), WmConfig::default());
+        for (_, rect) in &odd {
+            assert!(!rect.is_empty());
+            assert!(rect.x >= 0 && rect.y >= 0);
+            assert!(rect.x + rect.width as i32 <= 321);
+            assert!(rect.y + rect.height as i32 <= 241);
+        }
+        // Empty usable area produces no presentable tiles.
+        let empty = dwindle_layout(3, TileRect::new(0, 0, 0, 0), WmConfig::default());
+        assert!(empty.iter().all(|(_, rect)| rect.is_empty()));
     }
 
     #[test]
@@ -1682,7 +2082,7 @@ mod tests {
         assert_eq!(wm.focused(), Some(key(2)));
         assert_eq!(
             wm.tile_for(key(2), 320, 240),
-            Some(TileRect::new(0, 0, 106, 240))
+            Some(TileRect::new(0, 0, 160, 240))
         );
 
         // Removing the focused window focuses the window now at the same index
@@ -2039,44 +2439,22 @@ mod tests {
         wm.map_window(key(2), 320, 240);
         wm.map_window(key(3), 320, 240);
         assert_eq!(wm.focused(), Some(key(3)));
-        // Three columns: centers at 1/6, 3/6, 5/6 of the output width.
-        assert!(wm.focus_direction(
-            Direction::Left,
-            TileRect::new(0, 0, 320, 240),
-            TileRect::new(0, 0, 320, 240)
-        ));
-        assert_eq!(wm.focused(), Some(key(2)));
-        assert!(wm.focus_direction(
-            Direction::Left,
-            TileRect::new(0, 0, 320, 240),
-            TileRect::new(0, 0, 320, 240)
-        ));
+        let output = TileRect::new(0, 0, 320, 240);
+        // Dwindle geometry: key 1 left full-height; key 2 top-right; key 3
+        // bottom-right. Directional focus uses authoritative edge geometry and
+        // falls back to center ordering for overlapping floating windows.
+        assert!(wm.focus_direction(Direction::Left, output, output));
         assert_eq!(wm.focused(), Some(key(1)));
-        // No window left of the leftmost: no wrap, unchanged.
-        assert!(!wm.focus_direction(
-            Direction::Left,
-            TileRect::new(0, 0, 320, 240),
-            TileRect::new(0, 0, 320, 240)
-        ));
+        assert!(!wm.focus_direction(Direction::Left, output, output));
         assert_eq!(wm.focused(), Some(key(1)));
-        assert!(wm.focus_direction(
-            Direction::Right,
-            TileRect::new(0, 0, 320, 240),
-            TileRect::new(0, 0, 320, 240)
-        ));
+        assert!(wm.focus_direction(Direction::Right, output, output));
         assert_eq!(wm.focused(), Some(key(2)));
-        assert!(wm.focus_direction(
-            Direction::Right,
-            TileRect::new(0, 0, 320, 240),
-            TileRect::new(0, 0, 320, 240)
-        ));
+        assert!(wm.focus_direction(Direction::Down, output, output));
         assert_eq!(wm.focused(), Some(key(3)));
-        assert!(!wm.focus_direction(
-            Direction::Up,
-            TileRect::new(0, 0, 320, 240),
-            TileRect::new(0, 0, 320, 240)
-        ));
-        assert_eq!(wm.focused(), Some(key(3)));
+        assert!(wm.focus_direction(Direction::Up, output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(!wm.focus_direction(Direction::Right, output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
 
         // Floating windows cascade down/right, enabling up/down directional
         // focus and directional swap.
@@ -2087,7 +2465,6 @@ mod tests {
         assert!(floats.toggle_floating(Some(key(2))));
         // key(2) is floating index 1: (69,56) center right/below key(1) (53,40).
         assert_eq!(floats.focused(), Some(key(2)));
-        let output = TileRect::new(0, 0, 320, 240);
         assert!(floats.focus_direction(Direction::Left, output, output));
         assert_eq!(floats.focused(), Some(key(1)));
         assert!(floats.focus_direction(Direction::Right, output, output));
@@ -2332,13 +2709,18 @@ mod tests {
             .apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, empty)
             .changed());
         assert_eq!(zero.focused(), None);
-        // Very narrow usable area: only the last non-empty column is focusable.
+        // Exhausted work area after gaps_out: tiles are empty and unfocusable.
         let narrow = TileRect::new(0, 0, 1, 10);
         let mut tiny = Wm::new();
+        tiny.set_config(WmConfig {
+            gaps_out: 5,
+            ..WmConfig::default()
+        });
         assert!(tiny.map_window_in(key(1), output, narrow));
         assert!(tiny.map_window_in(key(2), output, narrow));
-        assert_eq!(tiny.focused(), Some(key(2)));
+        assert_eq!(tiny.focused(), None);
         assert!(tiny.is_obscured_in(key(1), output, narrow));
+        assert!(tiny.is_obscured_in(key(2), output, narrow));
         assert!(!tiny
             .apply_command_in(WmCommand::FocusWindow(key(1)), output, narrow)
             .changed());

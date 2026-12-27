@@ -725,6 +725,12 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     assert_eq!(initial["bindings_rejected"], "0");
+    assert_eq!(initial["wm_layout_policy"], "dwindle");
+    assert_eq!(initial["wm_gaps_in"], "5");
+    assert_eq!(initial["wm_gaps_out"], "10");
+    assert_eq!(initial["wm_border_size"], "2");
+    assert_eq!(initial["wm_col_active_border"], "33ccff");
+    assert_eq!(initial["wm_col_inactive_border"], "595959");
 
     // --- SUPER + RETURN from Omarchy's unmodified config opens real foot ---
     let queued_before = initial["adapter_dispatch_queued"].clone();
@@ -736,12 +742,14 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     let (term1_status, term1_layout) = wait_wm(
         &sess,
-        |l| l.len() == 1 && l[0].visible && l[0].configured_w == OUTPUT_WIDTH,
+        |l| l.len() == 1 && l[0].visible && l[0].configured_w == OUTPUT_WIDTH - 24,
         "first foot window from SUPER+RETURN",
     );
     let term1_key = term1_layout[0].key();
-    assert_eq!(term1_layout[0].tile_w, OUTPUT_WIDTH);
-    assert_eq!(term1_layout[0].tile_h, OUTPUT_HEIGHT);
+    assert_eq!(term1_layout[0].x, 12);
+    assert_eq!(term1_layout[0].y, 12);
+    assert_eq!(term1_layout[0].tile_w, OUTPUT_WIDTH - 24);
+    assert_eq!(term1_layout[0].tile_h, OUTPUT_HEIGHT - 24);
     assert_eq!(term1_status["wm_windows"], "1");
     assert_eq!(term1_status["adapter_dispatch_queued"], "1");
     assert_ne!(term1_status["adapter_dispatch_queued"], queued_before);
@@ -840,13 +848,13 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |l| {
             l.iter().any(|e| {
                 e.key() == second_key
-                    && e.x == 53
-                    && e.y == 40
-                    && e.tile_w == 213
-                    && e.tile_h == 160
+                    && e.x == 55
+                    && e.y == 42
+                    && e.tile_w == 209
+                    && e.tile_h == 156
             }) && l
                 .iter()
-                .any(|e| e.key() == first_key && e.x == 0 && e.y == 0 && e.tile_w == 320)
+                .any(|e| e.key() == first_key && e.x == 12 && e.y == 12 && e.tile_w == 296)
         },
         "configured SUPER+T float",
     );
@@ -855,7 +863,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         &sess,
         |l| {
             visible_keys(l) == vec![first_key.clone(), second_key.clone()]
-                && l.iter().all(|e| e.tile_w == 160 && e.tile_h == 240)
+                && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
         },
         "configured SUPER+T unfloat",
     );
@@ -879,7 +887,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         &sess,
         |l| {
             visible_keys(l) == vec![first_key.clone(), second_key.clone()]
-                && l.iter().all(|e| e.tile_w == 160 && e.tile_h == 240)
+                && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
         },
         "configured SUPER+F toggle back",
     );
@@ -1438,7 +1446,12 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     wait_wm(
         &sess,
-        |l| l.iter().filter(|e| e.visible).count() == 2 && l.iter().all(|e| e.tile_w == 160),
+        |l| {
+            l.iter().filter(|e| e.visible).count() == 2
+                && l.iter()
+                    .filter(|e| e.visible)
+                    .all(|e| e.tile_w == 296 && e.tile_h == 101)
+        },
         "re-tiled after configured close",
     );
 

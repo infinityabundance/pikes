@@ -56,6 +56,19 @@ impl SessionState {
         layer.y = tile.y;
         layer.tile_width = tile.width;
         layer.tile_height = tile.height;
+        let cfg = wm.config();
+        layer.border = if wm.is_fullscreen(key) || cfg.border_size == 0 {
+            BorderStyle::default()
+        } else {
+            BorderStyle {
+                width: cfg.border_size,
+                rgb: if wm.focused() == Some(key) {
+                    cfg.active_border
+                } else {
+                    cfg.inactive_border
+                },
+            }
+        };
         Some(layer)
     }
 
@@ -79,6 +92,7 @@ impl SessionState {
         layer.y = rect.y;
         layer.tile_width = rect.width;
         layer.tile_height = rect.height;
+        layer.border = BorderStyle::default();
         Some(layer)
     }
 
@@ -426,17 +440,20 @@ impl SessionState {
         for key in self.wm.visible_windows() {
             if let Some(rect) = self.wm.rect_for(key, output, area) {
                 if !rect.is_empty() {
+                    let fullscreen = self.wm.is_fullscreen(key);
+                    let tiled = !fullscreen && !self.wm.is_floating(key);
                     desired.push((
                         key,
                         rect.width,
                         rect.height,
                         focus == Some(key),
-                        self.wm.is_fullscreen(key),
+                        fullscreen,
+                        tiled,
                     ));
                 }
             }
         }
-        for (key, width, height, active, fullscreen) in desired {
+        for (key, width, height, active, fullscreen, tiled) in desired {
             let Some(surface) = self.surfaces.get(&key) else {
                 continue;
             };
@@ -447,15 +464,31 @@ impl SessionState {
             if record.configured_size == Some((width, height))
                 && record.configured_active == active
                 && record.configured_fullscreen == fullscreen
+                && record.configured_tiled == tiled
             {
                 continue;
             }
-            let mut states = Vec::with_capacity(2);
+            // xdg-shell configure states are an array of native-endian u32
+            // values; wayland-rs exposes the raw array bytes.
+            let mut states = Vec::with_capacity(24);
+            let mut push_state = |state: u8| {
+                states.extend_from_slice(&u32::from(state).to_ne_bytes());
+            };
+            if tiled && record.wm_base_version >= 2 {
+                for state in [
+                    XDG_TOPLEVEL_STATE_TILED_LEFT,
+                    XDG_TOPLEVEL_STATE_TILED_RIGHT,
+                    XDG_TOPLEVEL_STATE_TILED_TOP,
+                    XDG_TOPLEVEL_STATE_TILED_BOTTOM,
+                ] {
+                    push_state(state);
+                }
+            }
             if fullscreen {
-                states.push(XDG_TOPLEVEL_STATE_FULLSCREEN);
+                push_state(XDG_TOPLEVEL_STATE_FULLSCREEN);
             }
             if active {
-                states.push(XDG_TOPLEVEL_STATE_ACTIVATED);
+                push_state(XDG_TOPLEVEL_STATE_ACTIVATED);
             }
             record
                 .toplevel
@@ -468,6 +501,7 @@ impl SessionState {
             record.configured_size = Some((width, height));
             record.configured_active = active;
             record.configured_fullscreen = fullscreen;
+            record.configured_tiled = tiled;
         }
     }
 

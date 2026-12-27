@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-pub const ADAPTER_PROTOCOL_VERSION: u32 = 2;
-pub const HELLO_LINE: &str = "hello 2\n";
+pub const ADAPTER_PROTOCOL_VERSION: u32 = 3;
+pub const HELLO_LINE: &str = "hello 3\n";
 pub const MAX_BINDINGS: usize = 1024;
 pub const MAX_ALIAS_BYTES: usize = 64;
 pub const MAX_COMMAND_BYTES: usize = 1024;
@@ -23,7 +23,6 @@ pub const MOD_CONTROL: u32 = 1 << 2;
 pub const MOD_ALT: u32 = 1 << 3;
 pub const MOD_SUPER: u32 = 1 << 6;
 pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
-
 /// Closed native WM action vocabulary accepted from the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeAction {
@@ -47,61 +46,50 @@ pub enum NativeAction {
     MoveFocusedToWorkspaceFollow(usize),
 }
 
+const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
+    ("focus_prev", NativeAction::FocusPrev),
+    ("focus_next", NativeAction::FocusNext),
+    ("focus_left", NativeAction::FocusLeft),
+    ("focus_right", NativeAction::FocusRight),
+    ("focus_up", NativeAction::FocusUp),
+    ("focus_down", NativeAction::FocusDown),
+    ("swap_prev", NativeAction::SwapPrev),
+    ("swap_next", NativeAction::SwapNext),
+    ("swap_left", NativeAction::SwapLeft),
+    ("swap_right", NativeAction::SwapRight),
+    ("swap_up", NativeAction::SwapUp),
+    ("swap_down", NativeAction::SwapDown),
+    ("close", NativeAction::Close),
+    ("float", NativeAction::ToggleFloat),
+    ("fullscreen", NativeAction::ToggleFullscreen),
+];
+
 impl NativeAction {
     /// Parse the shim's canonical native payload.
     pub fn from_shim_payload(payload: &str) -> Option<Self> {
-        match payload {
-            "focus_prev" => Some(Self::FocusPrev),
-            "focus_next" => Some(Self::FocusNext),
-            "focus_left" => Some(Self::FocusLeft),
-            "focus_right" => Some(Self::FocusRight),
-            "focus_up" => Some(Self::FocusUp),
-            "focus_down" => Some(Self::FocusDown),
-            "swap_prev" => Some(Self::SwapPrev),
-            "swap_next" => Some(Self::SwapNext),
-            "swap_left" => Some(Self::SwapLeft),
-            "swap_right" => Some(Self::SwapRight),
-            "swap_up" => Some(Self::SwapUp),
-            "swap_down" => Some(Self::SwapDown),
-            "close" => Some(Self::Close),
-            "float" => Some(Self::ToggleFloat),
-            "fullscreen" => Some(Self::ToggleFullscreen),
-            other => {
-                let (kind, raw) = other.split_once(':')?;
-                let n = parse_slot(raw)?;
-                match kind {
-                    "switch_workspace" => Some(Self::SwitchWorkspace(n)),
-                    "move_focused_to_workspace_follow" => {
-                        Some(Self::MoveFocusedToWorkspaceFollow(n))
-                    }
-                    "move_focused_to_workspace" => Some(Self::MoveFocusedToWorkspace(n)),
-                    _ => None,
-                }
-            }
+        if let Some((_, action)) = NATIVE_TOKENS.iter().find(|(token, _)| *token == payload) {
+            return Some(*action);
+        }
+        let (kind, raw) = payload.split_once(':')?;
+        let n = parse_slot(raw)?;
+        match kind {
+            "switch_workspace" => Some(Self::SwitchWorkspace(n)),
+            "move_focused_to_workspace_follow" => Some(Self::MoveFocusedToWorkspaceFollow(n)),
+            "move_focused_to_workspace" => Some(Self::MoveFocusedToWorkspace(n)),
+            _ => None,
         }
     }
 
     /// Authority wire action token (closed set in `core::bindings`).
     pub fn wire_token(self) -> String {
+        if let Some((token, _)) = NATIVE_TOKENS.iter().find(|(_, action)| *action == self) {
+            return (*token).to_string();
+        }
         match self {
-            Self::FocusPrev => "focus_prev".to_string(),
-            Self::FocusNext => "focus_next".to_string(),
-            Self::FocusLeft => "focus_left".to_string(),
-            Self::FocusRight => "focus_right".to_string(),
-            Self::FocusUp => "focus_up".to_string(),
-            Self::FocusDown => "focus_down".to_string(),
-            Self::SwapPrev => "swap_prev".to_string(),
-            Self::SwapNext => "swap_next".to_string(),
-            Self::SwapLeft => "swap_left".to_string(),
-            Self::SwapRight => "swap_right".to_string(),
-            Self::SwapUp => "swap_up".to_string(),
-            Self::SwapDown => "swap_down".to_string(),
-            Self::Close => "close".to_string(),
-            Self::ToggleFloat => "float".to_string(),
-            Self::ToggleFullscreen => "fullscreen".to_string(),
             Self::SwitchWorkspace(n) => format!("workspace:{n}"),
             Self::MoveFocusedToWorkspace(n) => format!("move_workspace:{n}"),
             Self::MoveFocusedToWorkspaceFollow(n) => format!("move_workspace_follow:{n}"),
+            _ => String::new(),
         }
     }
 }
@@ -140,6 +128,7 @@ pub struct RawBind {
 pub struct ShimReport {
     pub lua_version: String,
     pub config: String,
+    pub config_values: BTreeMap<String, String>,
     pub raw_binds: Vec<RawBind>,
     pub bind_calls: usize,
     pub records: usize,
@@ -150,6 +139,7 @@ pub struct ShimReport {
 pub struct Translation {
     pub bindings: Vec<WireBinding>,
     pub aliases: Vec<(String, String)>,
+    pub config_values: BTreeMap<String, String>,
     pub native_count: usize,
     pub alias_count: usize,
     pub skipped_total: usize,
@@ -409,6 +399,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
     }
     let mut lua_version = String::new();
     let mut config = String::new();
+    let mut config_values = BTreeMap::new();
     let mut status: Option<String> = None;
     let mut error: Option<String> = None;
     let mut raw_binds = Vec::new();
@@ -433,6 +424,16 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 if fields.len() == 2 {
                     config = unescape(fields[1], 1024)?;
                 }
+            }
+            "cfgval" => {
+                if fields.len() != 3 {
+                    return Err("malformed shim config value".to_string());
+                }
+                let value = unescape(fields[2], 256)?;
+                if value.bytes().any(|b| !b.is_ascii_graphic()) {
+                    return Err("invalid_config".to_string());
+                }
+                config_values.insert(unescape(fields[1], 128)?, value);
             }
             "status" => status = Some(fields.get(1).unwrap_or(&"").to_string()),
             "error" => error = Some(unescape(fields.get(1).unwrap_or(&""), 512)?),
@@ -487,6 +488,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
     Ok(ShimReport {
         lua_version,
         config,
+        config_values,
         raw_binds,
         bind_calls,
         records,
@@ -759,6 +761,7 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
     Ok(Translation {
         bindings,
         aliases,
+        config_values: report.config_values.clone(),
         native_count,
         alias_count,
         skipped_total,
@@ -786,20 +789,18 @@ pub fn encode_install(token: u64, translation: &Translation) -> String {
             )),
         }
     }
+    for (key, value) in &translation.config_values {
+        out.push_str(&format!("cfg {key} {value}\n"));
+    }
     out.push_str(&format!("end {token}\n"));
     out
 }
 
 pub fn parse_hello_response(line: &str) -> Result<(), String> {
     let trimmed = line.trim();
-    if trimmed == "ok hello" {
-        Ok(())
-    } else {
-        Err(format!(
-            "unexpected hello response: {}",
-            truncate(trimmed, 128)
-        ))
-    }
+    (trimmed == "ok hello")
+        .then_some(())
+        .ok_or_else(|| format!("unexpected hello response: {}", truncate(trimmed, 128)))
 }
 
 pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {

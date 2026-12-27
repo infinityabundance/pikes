@@ -160,7 +160,10 @@ fn wm_tiling_configures_focus_workspaces_and_exact_oracle() {
     assert_layout_tiles(&layout, &[(1, 0, 320, 240)]);
     a.wait_toplevel_configure(320, 240, true, T)
         .expect("a full-tile configure");
-    assert_eq!(a.toplevel_configures().last().unwrap().states, vec![4]);
+    assert_eq!(
+        a.toplevel_configures().last().unwrap().states,
+        vec![5, 6, 7, 8, 4]
+    );
 
     let expected = expected_solid_scene(&[SolidLayer {
         x: 0,
@@ -203,7 +206,7 @@ fn wm_tiling_configures_focus_workspaces_and_exact_oracle() {
                 && l[1].configured_active
                 && l[1].focused
         },
-        "two windows tiled as columns",
+        "two windows tiled by dwindle halves",
     );
     assert_layout_tiles(&layout, &[(1, 0, 160, 240), (1, 160, 160, 240)]);
     assert_eq!(layout[0].configured_h, 240);
@@ -552,7 +555,7 @@ fn wm_tiling_configures_focus_workspaces_and_exact_oracle() {
 }
 
 #[test]
-fn wm_three_columns_swap_move_and_focus_fallback() {
+fn wm_three_windows_dwindle_swap_move_and_focus_fallback() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
     let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
@@ -569,51 +572,60 @@ fn wm_three_columns_swap_move_and_focus_fallback() {
         &sess,
         |l| {
             l.len() == 3
-                && l[0].tile_w == 106
-                && l[1].tile_w == 106
-                && l[2].tile_w == 108
+                && l[0].tile_w == 160
+                && l[0].tile_h == 240
+                && l[1].tile_w == 160
+                && l[1].tile_h == 120
+                && l[2].tile_w == 160
+                && l[2].tile_h == 120
                 && l[2].focused
         },
-        "three columns with remainder",
+        "dwindle three windows",
     );
-    assert_layout_tiles(
-        &layout,
-        &[(1, 0, 106, 240), (1, 106, 106, 240), (1, 212, 108, 240)],
+    assert_eq!(
+        layout
+            .iter()
+            .map(|e| (e.workspace, e.x, e.y, e.tile_w, e.tile_h))
+            .collect::<Vec<_>>(),
+        vec![
+            (1, 0, 0, 160, 240),
+            (1, 160, 0, 160, 120),
+            (1, 160, 120, 160, 120),
+        ]
     );
     let a_key = layout[0].key();
     let b_key = layout[1].key();
     let c_key = layout[2].key();
-    assert_eq!(layout.iter().map(|e| e.tile_w).sum::<u32>(), 320);
     let expected = expected_solid_scene(&[
         SolidLayer {
             x: 0,
             y: 0,
-            tile_w: 106,
+            tile_w: 160,
             tile_h: 240,
             src_w: 320,
             src_h: 240,
             color: COL_A,
         },
         SolidLayer {
-            x: 106,
+            x: 160,
             y: 0,
-            tile_w: 106,
-            tile_h: 240,
+            tile_w: 160,
+            tile_h: 120,
             src_w: 320,
             src_h: 240,
             color: COL_B,
         },
         SolidLayer {
-            x: 212,
-            y: 0,
-            tile_w: 108,
-            tile_h: 240,
+            x: 160,
+            y: 120,
+            tile_w: 160,
+            tile_h: 120,
             src_w: 320,
             src_h: 240,
             color: COL_C,
         },
     ]);
-    wait_output(&sess, &expected, "three-column oracle");
+    wait_output(&sess, &expected, "dwindle three-window oracle");
 
     // Focus previous from c -> b, then swap b with previous (a): order [b,a,c].
     shortcut(&sess, MOD_ALT, KEY_H);
@@ -635,65 +647,72 @@ fn wm_three_columns_swap_move_and_focus_fallback() {
         SolidLayer {
             x: 0,
             y: 0,
-            tile_w: 106,
+            tile_w: 160,
             tile_h: 240,
             src_w: 320,
             src_h: 240,
             color: COL_B,
         },
         SolidLayer {
-            x: 106,
-            y: 0,
-            tile_w: 106,
-            tile_h: 240,
-            src_w: 320,
-            src_h: 240,
-            color: COL_A,
-        },
-        SolidLayer {
-            x: 212,
-            y: 0,
-            tile_w: 108,
-            tile_h: 240,
-            src_w: 320,
-            src_h: 240,
-            color: COL_C,
-        },
-    ]);
-    wait_output(&sess, &expected_swap, "swapped column oracle");
-
-    // Destroy focused b: remaining [a,c] re-tile to 160/160 and focus falls
-    // back to the window now at index 0 (a).
-    b.destroy_surface().expect("destroy b");
-    let (status, layout) = wait_layout(
-        &sess,
-        |l| l.len() == 2 && l[0].key() == a_key && l[0].tile_w == 160 && l[0].focused,
-        "destroy b retiles a and c",
-    );
-    assert_eq!(layout[1].key(), c_key);
-    assert_eq!(layout[1].tile_w, 160);
-    assert_eq!(status["wm_focus"], a_key);
-    let expected_two = expected_solid_scene(&[
-        SolidLayer {
-            x: 0,
+            x: 160,
             y: 0,
             tile_w: 160,
-            tile_h: 240,
+            tile_h: 120,
             src_w: 320,
             src_h: 240,
             color: COL_A,
         },
         SolidLayer {
             x: 160,
-            y: 0,
+            y: 120,
             tile_w: 160,
-            tile_h: 240,
+            tile_h: 120,
             src_w: 320,
             src_h: 240,
             color: COL_C,
         },
     ]);
-    wait_output(&sess, &expected_two, "two-column oracle after destroy");
+    wait_output(&sess, &expected_swap, "swapped dwindle oracle");
+
+    // Destroy focused b: remaining [a,c] keep the collapsed vertical split
+    // and focus falls back to the window now at index 0 (a).
+    b.destroy_surface().expect("destroy b");
+    let (status, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == a_key
+                && l[0].tile_w == 320
+                && l[0].tile_h == 120
+                && l[0].focused
+        },
+        "destroy b retiles a and c",
+    );
+    assert_eq!(layout[1].key(), c_key);
+    assert_eq!(layout[1].tile_w, 320);
+    assert_eq!(layout[1].tile_h, 120);
+    assert_eq!(status["wm_focus"], a_key);
+    let expected_two = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 120,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 0,
+            y: 120,
+            tile_w: 320,
+            tile_h: 120,
+            src_w: 320,
+            src_h: 240,
+            color: COL_C,
+        },
+    ]);
+    wait_output(&sess, &expected_two, "collapsed split oracle after destroy");
 
     // Focus next -> c, move c to workspace 3 and follow it atomically:
     // active workspace 3 shows c alone at full size; a stays hidden on ws1.
@@ -3330,8 +3349,12 @@ fn wm_physical_commands_float_fullscreen_direction_close_and_recovery() {
     ]);
     a.wait_toplevel_configure(320, 240, false, T)
         .expect("A full inactive configure");
+    a.wait_toplevel_configure_states(320, 240, &[5, 6, 7, 8], T)
+        .expect("A inactive tiled keeps edge states");
     b.wait_toplevel_configure(213, 160, true, T)
         .expect("B floating active configure");
+    b.wait_toplevel_configure_states(213, 160, &[4], T)
+        .expect("B floating configure clears tiled states");
     wait_output(&sess, &expected_float_b, "floating B over A");
     assert_eq!(layout.len(), 2);
 
@@ -3393,6 +3416,8 @@ fn wm_physical_commands_float_fullscreen_direction_close_and_recovery() {
         .expect("A inactive configure under fullscreen");
     b.wait_toplevel_configure(320, 240, true, T)
         .expect("B fullscreen active configure");
+    b.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("B fullscreen configure clears tiled states");
     let expected_b_full = expected_solid_scene(&[SolidLayer {
         x: 0,
         y: 0,
@@ -3430,6 +3455,8 @@ fn wm_physical_commands_float_fullscreen_direction_close_and_recovery() {
         },
         "B tiled again",
     );
+    b.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("B tiled active restores edge states");
     wait_output(&sess, &expected_ab, "A+B tiled again");
 
     // Alt+Q sends xdg_toplevel.close without mutating state while B ignores it.
@@ -3617,36 +3644,36 @@ fn wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery() {
     assert_eq!(b.key_events().len(), b_keys);
     assert_eq!(c.key_events().len(), c_keys);
 
-    // Directional focus takeover: fullscreen A + focus right selects C, which
-    // takes over fullscreen while A and B tile behind it.
+    // Directional focus takeover: fullscreen A + focus right selects B, which
+    // takes over fullscreen while A and C tile behind it.
     shortcut(&sess, MOD_ALT, key_right);
     let (status, layout) = wait_layout(
         &sess,
         |l| {
             l.len() == 3
                 && l.iter()
-                    .any(|e| e.key() == c_key && e.tile_w == 320 && e.tile_h == 240 && e.focused)
+                    .any(|e| e.key() == b_key && e.tile_w == 320 && e.tile_h == 240 && e.focused)
                 && l.iter()
-                    .filter(|e| e.key() != c_key)
+                    .filter(|e| e.key() != b_key)
                     .all(|e| e.visible && e.tile_w < 320)
         },
-        "directional takeover transfers fullscreen to C",
+        "directional takeover transfers fullscreen to B",
     );
-    assert_eq!(status["wm_focus"], c_key);
+    assert_eq!(status["wm_focus"], b_key);
     assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
-    let expected_c_full = expected_solid_scene(&[SolidLayer {
+    let expected_b_full = expected_solid_scene(&[SolidLayer {
         x: 0,
         y: 0,
         tile_w: 320,
         tile_h: 240,
         src_w: 320,
         src_h: 240,
-        color: COL_C,
+        color: COL_B,
     }]);
     wait_output(
         &sess,
-        &expected_c_full,
-        "C fullscreen after directional takeover",
+        &expected_b_full,
+        "B fullscreen after directional takeover",
     );
 
     // Swap keeps focus on the focusable fullscreen window and its pixels.
@@ -3656,18 +3683,18 @@ fn wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery() {
         |l| {
             l.iter()
                 .find(|e| e.focused)
-                .is_some_and(|e| e.key() == c_key && e.tile_w == 320)
+                .is_some_and(|e| e.key() == b_key && e.tile_w == 320)
         },
-        "swap keeps focus on fullscreen C",
+        "swap keeps focus on fullscreen B",
     );
-    wait_output(&sess, &expected_c_full, "fullscreen C after swap");
+    wait_output(&sess, &expected_b_full, "fullscreen B after swap");
 
-    // Kill/restore the worker while fullscreen C remains focused: fullscreen
+    // Kill/restore the worker while fullscreen B remains focused: fullscreen
     // state, focus, pixels and connections survive; takeover still works.
     let pre = wait_quiet(&sess, "pre-kill quiet");
     let epoch: u64 = pre["epoch"].parse().expect("epoch");
     let connections = pre["active_connection_ids"].clone();
-    assert_eq!(pre["wm_focus"], c_key);
+    assert_eq!(pre["wm_focus"], b_key);
     sess.kill_worker(Signal::KILL);
     let recovered = sess.wait_status(
         |s| {
@@ -3682,22 +3709,22 @@ fn wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery() {
         "worker replacement running",
     );
     assert_eq!(recovered["active_connection_ids"], connections);
-    assert_eq!(recovered["wm_focus"], c_key);
+    assert_eq!(recovered["wm_focus"], b_key);
     let (_, layout) = wait_layout(
         &sess,
         |l| {
             l.len() == 3
                 && l.iter()
                     .find(|e| e.focused)
-                    .is_some_and(|e| e.key() == c_key && e.tile_w == 320)
+                    .is_some_and(|e| e.key() == b_key && e.tile_w == 320)
         },
         "fullscreen focus invariant preserved across recovery",
     );
     assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
-    wait_output(&sess, &expected_c_full, "fullscreen C restored");
-    // Swap reordered [A,B,C] to [A,C,B]; focus prev from C selects A and
+    wait_output(&sess, &expected_b_full, "fullscreen B restored");
+    // Swap reordered [A,B,C] to [B,A,C]; focus next from B selects A and
     // transfers fullscreen to A after recovery.
-    shortcut(&sess, MOD_ALT, KEY_H);
+    shortcut(&sess, MOD_ALT, KEY_L);
     let (status, layout) = wait_layout(
         &sess,
         |l| {
@@ -4462,6 +4489,109 @@ fn output_size_cli_rejects_invalid_and_oversize_geometry_explicitly() {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn wm_xdg_tiled_states_follow_tiling_float_fullscreen_and_client_version() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let key_f: u32 = 33;
+    let key_return: u32 = 28;
+    let mut v1 =
+        WmFixtureClient::connect_wm_base_v1(&sess.socket_path, true).expect("connect v1 client");
+    v1.commit_solid(COL_A, 320, 240, T).expect("v1 commit");
+    v1.wait_toplevel_configure_states(320, 240, &[4], T)
+        .expect("v1 focused tiled configure omits tiled edge states");
+    let mut v2 = WmFixtureClient::connect(&sess.socket_path, true).expect("connect v2 client");
+    v2.commit_solid(COL_B, 320, 240, T).expect("v2 commit");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[1].focused,
+        "two dwindle windows",
+    );
+    let v1_key = layout[0].key();
+    let v2_key = layout[1].key();
+    v2.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("v2 focused tiled configure has all edge states");
+    v1.wait_toplevel_configure_states(160, 240, &[], T)
+        .expect("v1 inactive tiled configure has no edge states");
+
+    shortcut(&sess, MOD_ALT, key_f);
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .any(|e| e.key() == v2_key && e.focused && e.tile_w == 213 && e.tile_h == 160)
+        },
+        "v2 floats",
+    );
+    v2.wait_toplevel_configure_states(213, 160, &[4], T)
+        .expect("floating active configure clears tiled states");
+    v1.wait_toplevel_configure_states(320, 240, &[], T)
+        .expect("v1 inactive full tiled configure without edge states");
+    shortcut(&sess, MOD_ALT, key_f);
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .any(|e| e.key() == v2_key && e.focused && e.tile_w == 160)
+        },
+        "v2 tiles again",
+    );
+    v2.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("unfloat restores tiled edge states");
+
+    shortcut(&sess, MOD_ALT, key_return);
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter().any(|e| {
+                e.key() == v2_key
+                    && e.x == 0
+                    && e.y == 0
+                    && e.tile_w == 320
+                    && e.tile_h == 240
+                    && e.focused
+            })
+        },
+        "v2 fullscreen",
+    );
+    v2.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("fullscreen configure carries fullscreen+activated only");
+    shortcut(&sess, MOD_ALT, key_return);
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .any(|e| e.key() == v2_key && e.focused && e.tile_w == 160)
+        },
+        "v2 leaves fullscreen",
+    );
+    v2.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("fullscreen off restores tiled edge states");
+
+    v2.destroy_surface().expect("destroy v2");
+    wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].key() == v1_key && l[0].focused && l[0].tile_w == 320,
+        "v1 fills output after v2 destroy",
+    );
+    v1.wait_toplevel_configure_states(320, 240, &[4], T)
+        .expect("v1 full active configure still omits tiled edge states");
+    let unmap_seq = v1.unmap().expect("v1 unmap");
+    v1.wait_callback(unmap_seq, T).expect("v1 unmap callback");
+    wait_layout(&sess, |l| l.is_empty(), "v1 unmap leaves workspace empty");
+    v1.remap_initial(T).expect("v1 remap initial configure");
+    v1.commit_solid(COL_A, 320, 240, T)
+        .expect("v1 recommit after remap");
+    wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].key() == v1_key && l[0].focused && l[0].tile_w == 320,
+        "v1 remapped full",
+    );
+    v1.wait_toplevel_configure_states(320, 240, &[4], T)
+        .expect("v1 remap configure");
+    sess.quit();
 }
 
 #[test]

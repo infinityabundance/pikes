@@ -871,6 +871,16 @@ impl SessionState {
             "wm_enabled={}\n",
             u8::from(self.config.wm_enabled)
         ));
+        let wm_cfg = self.wm.config();
+        out.push_str(&format!(
+            "wm_layout_policy={}\nwm_gaps_in={}\nwm_gaps_out={}\nwm_border_size={}\nwm_col_active_border={:06x}\nwm_col_inactive_border={:06x}\n",
+            self.wm.layout_label(),
+            wm_cfg.gaps_in,
+            wm_cfg.gaps_out,
+            wm_cfg.border_size,
+            wm_cfg.active_border,
+            wm_cfg.inactive_border
+        ));
         out.push_str(&format!("workspace={}\n", self.wm.current_workspace() + 1));
         out.push_str(&format!("workspace_count={WORKSPACE_COUNT}\n"));
         out.push_str(&format!("wm_windows={}\n", self.wm.window_count()));

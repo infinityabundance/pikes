@@ -92,9 +92,9 @@ use crate::core::theme::{
 };
 use crate::core::wm::{TileRect, Wm, WmCommand, WORKSPACE_COUNT};
 use crate::core::{
-    ConnectionId, Effect, Event, FailureReason, Layer, OutputGeometry, PixelFormat, SessionCore,
-    SnapshotId, StateError, SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES,
-    MAX_LAYERS, MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
+    BorderStyle, ConnectionId, Effect, Event, FailureReason, Layer, OutputGeometry, PixelFormat,
+    SessionCore, SnapshotId, StateError, SurfaceKey, WorkerEpoch, WorkerPhase,
+    MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_LAYERS, MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
 use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
@@ -130,6 +130,11 @@ const TAKEOVER_TTL: Duration = Duration::from_secs(5);
 const XDG_TOPLEVEL_STATE_FULLSCREEN: u8 = 2;
 /// xdg_toplevel `state` wire value for `activated` (xdg-shell v1/v5).
 const XDG_TOPLEVEL_STATE_ACTIVATED: u8 = 4;
+/// xdg_toplevel tiled edge states (xdg-shell v2..v5).
+const XDG_TOPLEVEL_STATE_TILED_LEFT: u8 = 5;
+const XDG_TOPLEVEL_STATE_TILED_RIGHT: u8 = 6;
+const XDG_TOPLEVEL_STATE_TILED_TOP: u8 = 7;
+const XDG_TOPLEVEL_STATE_TILED_BOTTOM: u8 = 8;
 /// Upper bound for the one-line status layout description.
 const MAX_WM_STATUS_BYTES: usize = 4096;
 /// Upper bound for the native Omarchy adapter state response.
@@ -418,6 +423,7 @@ fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
         tile_height: layer.tile_height,
         format: layer.format,
         stack,
+        border: layer.border,
     }
 }
 
@@ -440,6 +446,10 @@ pub(crate) struct XdgSurfaceRecord {
     pub configured_active: bool,
     /// Last configured fullscreen state sent by the minimal WM path.
     pub configured_fullscreen: bool,
+    /// Last configured tiled state sent by the minimal WM path.
+    pub configured_tiled: bool,
+    /// Bound xdg_wm_base version of this surface's client.
+    pub wm_base_version: u32,
     /// Bounded, control-free xdg_toplevel title (M1.5 adapter display).
     pub title: String,
     /// Bounded, control-free xdg_toplevel app_id (M1.5 adapter display).
@@ -3082,6 +3092,7 @@ impl SessionState {
                 record.configured_size = None;
                 record.configured_active = false;
                 record.configured_fullscreen = false;
+                record.configured_tiled = false;
             }
         }
         self.record_window_unmap(key, self.config.wm_enabled);
@@ -3260,6 +3271,7 @@ impl SessionState {
                     tile_width: self.output_width(),
                     tile_height: self.output_height(),
                     format: PixelFormat::Xrgb8888,
+                    border: BorderStyle::default(),
                 };
                 self.secure_blank_layer = Some(layer);
                 Some(layer)
@@ -3684,6 +3696,7 @@ impl SessionState {
             tile_width: self.output_width(),
             tile_height: self.output_height(),
             format,
+            border: BorderStyle::default(),
         };
         let visible = self.lock_visible_layers(Some(layer));
         let callback_pending = !callbacks.is_empty();
@@ -4559,6 +4572,7 @@ impl SessionState {
                     tile_width: geometry.width,
                     tile_height: geometry.height,
                     format,
+                    border: BorderStyle::default(),
                 };
                 self.layer_commit_transaction(key, layer, pending_state, key.connection, callbacks);
             }
@@ -4691,6 +4705,7 @@ impl SessionState {
                             tile_width: width,
                             tile_height: height,
                             format,
+                            border: BorderStyle::default(),
                         };
                         self.snapshots.insert(snapshot_id, entry);
                         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked
@@ -5491,7 +5506,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     };
     let compositor_state = CompositorState::new::<SessionState>(&dh);
     let shm_state = ShmState::new::<SessionState>(&dh, []);
-    let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(1, ());
+    let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(2, ());
     wayland::create_seat_global(&dh);
     wayland::create_data_device_manager_global(&dh);
     wayland::create_layer_shell_global(&dh);
@@ -6209,6 +6224,7 @@ mod tests {
             tile_height: 4,
             format: PixelFormat::Xrgb8888,
             stack: 0,
+            border: BorderStyle::default(),
         }
     }
 

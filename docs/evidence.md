@@ -7864,3 +7864,132 @@ no network in execution containers, no Python.
   inhibition fallback; nested token trust boundary is same-executable +
   epoch-token, not a same-uid sandbox. Byte-exact outer/inner screenshots and
   parent callback/release confirmation do not become physical scanout claims.
+
+## D103–D105 dwindle layout parity, minimal gaps/borders and xdg-shell tiled states/config (fresh bounded lab)
+
+- **Scope:** implements the reviewer P1 findings with the smallest deterministic
+  compatibility: pure dwindle tree in `src/core/wm.rs`, closed minimal
+  gaps/border config installed atomically through the existing external Lua
+  adapter (`hello 3`/`cfg`), software/GL/nested deterministic border ring
+  composition, IPC v5 layer border metadata, `xdg_wm_base` v2 tiled edge states
+  (`5 6 7 8`) gated by client version. No layout plugin framework, decoration
+  engine, animation, per-side gaps, gradients, rules or new crate. Honest
+  non-claims: minimal dwindle/gaps/borders only, no full layout/decoration/
+  animation/rules config; solid first active gradient color only (alpha
+  ignored); fullscreen suppresses gaps/border; floating keeps bounded 2/3
+  centered cascade; layers/lock never draw WM borders; directional focus uses
+  rect-center heuristic; initial configure remains `0 0 []` (reference
+  initializes to monitor size); Pikes omits Hyprland's `maximized` state `1`;
+  synthetic QEMU TCG guest Hyprland/llvmpipe only; no Omarchy shell/IPC/
+  Xwayland/LLM/physical GPU.
+- **Reference differential (pinned Hyprland 0.57.2
+  `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947` + unmodified pinned Omarchy
+  config, guest 320×240, `compat-court-1798386085` all-mode; guest
+  `compat-court-1798386001`, pikes `compat-court-1798386068`):**
+  `omarchy_config_ready=1`, empty configerrors, `general.layout=dwindle`,
+  `gaps_in=5`, `gaps_out=10`, `border_size=2`, `dwindle.force_split=2`,
+  `dwindle.preserve_split=true`. Reference geometry N=1..5
+  (`omarchyfull_n*_wm`): N1 `12,12 296×216`; N2 `12,12 141×216` +
+  `167,12 141×216`; N3 `12,12 141×216`, `167,12 141×101`, `167,127 141×101`;
+  N4 adds `242,127 66×101`; N5 adds `242,182 66×46` (with N4 `w3 61×101`,
+  `w4 66×101`; N5 `w4 66×41`). Reference configure events: initial
+  `320 240 states 5 6 7 8`, then tile-sized `states 5 6 7 8 1 4` (maximized
+  `1` + activated `4` on top of tiled edges). Default minimal-config reference
+  probe recorded `general.layout=dwindle set:false`,
+  `force_split=int 0 set:false`, `preserve_split=bool false set:false` with
+  states `5 6 7 8` / `5 6 7 8 1 4`. Pikes configured with the pinned config
+  via the adapter reproduced all compared rows:
+  `dwindle_reference_compare=matched=15 mismatched=0 missing=0
+  reference_rows=15`. Pikes dm320 style status:
+  `wm_layout_policy=dwindle wm_gaps_in=5 wm_gaps_out=10 wm_border_size=2
+  wm_col_active_border=33ccff wm_col_inactive_border=595959
+  bindings_mode=configured bindings_records=102 bindings_generation=1`.
+  Pikes 1280×720 computed/observed N1 `12,12 1256×696`; N2 `12,12 621×696`,
+  `647,12 621×696`; N3 `12,12 621×696`, `647,12 621×341`,
+  `647,367 621×341`; N4 `647,367 301×341`, `962,367 306×341`; N5
+  `962,367 306×161`, `962,542 306×166`. Pikes wire configures: initial
+  `configure 0 0 states`, then `configure W H states 5 6 7 8 4` (tiled edges
+  + activated, no maximized state). Configure states strict tests also cover
+  inactive tiled `[5,6,7,8]`, fullscreen active `[2,4]`, unfullscreen
+  `[5,6,7,8,4]`, float clears edges, unmap/remap reset, and v1 clients receive
+  no tiled states (`tests/wm.rs::wm_xdg_tiled_states_follow_tiling_float_fullscreen_and_client_version`;
+  `tests/compat_lua_adapter.rs`). Limited probe scope: 320×240 guest monitor,
+  N1..5 insertion order, pinned Omarchy config only; no claim of full parity
+  for untested rules (manual resize/split bias/smart split/master/scrolling/
+  directional focal-history).
+- **Gaps/borders deterministic composition:** closed `WmConfig` keys parsed
+  from `cfg` lines (`general.layout` only `dwindle`, `gaps_in/out ≤100`,
+  `border_size ≤20`, `rgb`/`rgba` colors) validated atomically with the binding
+  table; bad config rejects whole transaction and keeps last-known-good.
+  Software (`tests/wm.rs`, `tests/compat_lua_adapter.rs` exact pixel/color
+  oracles including gap background and active/inactive border swap),
+  GL (`gl-seam-1798385628`, `tests/accelerated_gl.rs`
+  `gl_border_ring_and_content_match_software_composition` + 6/6 release tests),
+  and nested presenter (`nested-court-1798385828`) all draw identical border
+  rings and content clipping; fullscreen suppresses border/gaps; worker
+  kill/recovery restores exact style pixels in default and guest courts.
+- **Nested guest court extension (`nested-court-1798385828`, seed 20261225,
+  PASS, 17 screenshots, 54 transcript lines):** three real windows dwindle
+  tiled at 1280×720: `order=foot-a:0,0,640x720 foot-b:640,0,640x360
+  seat-client:640,360,640x360`; float/fullscreen toggles; Lua pinned config
+  install `layout=dwindle gaps_in=5 gaps_out=10 border_size=2
+  active=33ccff inactive=595959`; exact pixels before/after worker kill
+  (`lua_style_pixels label=lua-launched|recovered active_border=33ccff
+  inactive_border=595959 gap=background focus_geom=962,367,306,341
+  inactive_geom=647,367,301,341`); `SUPER+RETURN` launched a fourth terminal
+  over the adapter (102 configured bindings? nested fixture configured 8
+  records); worker kill/recovery preserved layout, connections, pixels and
+  typing (`lua_phase_worker_kill_continue ... alive_after_recovery=yes
+  connections_preserved=yes typing_continued=yes`); full interactive
+  transcript steps include open/type/dwindle/focus/workspace/float/fullscreen/
+  pointer/inner lock/parent close/escape/explicit restart/lua binding/shortcut
+  inhibition/kill renderer/continue. Synthetic guest parent + uinput +
+  llvmpipe only, no host devices/physical GPU/parent-desktop security.
+- **Fresh validation (all inside bounded lab; artifacts `lab/artifacts/`):**
+  doctor PASS (`doctor-1798385776`); `fmt-fix-1798385503`/`fmt` PASS;
+  clippy PASS (`clippy-1798385606`), feature seam PASS
+  (`seam-1798385611` 15/15 boundary), GL seam PASS (`gl-seam-1798385628`
+  6/6 incl. border parity); default suite **331 passed / 0 failed / 32
+  ignored** (`test-1798385673`, 37 test binaries; `tests/wm.rs` 21,
+  `compat_lua_adapter` 16, `control_plane` 11, `architecture_budget` 4,
+  `bench` 17, `presenter_nested` 6); faults **101/101 copy + 101/101 arena**
+  (`faults-1798385727`); courts PASS: wm 2/2 (`wm-court-1798385729`),
+  lua-adapter 1/1 (`lua-adapter-court-1798385730`, 102 records=44 native+58
+  aliases, 150 skipped, pinned style 5/10/2 33ccff 595959), native-commands
+  1/1 (`native-commands-court-1798385739`), control-plane 4/4
+  (`control-plane-court-1798385740`), app 2/2 (`app-court-1798385748`),
+  layer 2/2 (`layer-court-1798385749`), lock 4/4 (`lock-court-1798385750`),
+  fallback 7/7 (`fallback-court-1798385752`), omarchy 1/1
+  (`omarchy-court-1798385758`), session-fallback 13/13
+  (`session-fallback-court-1798385760`); integrated mixed smoke
+  **1000/1000** (`faults-extended-1798385482`, wall 12,683 ms,
+  `forbidden_frames_total=0`, 205 kills/24 output faults/30 invalid raw
+  configures); short guest `drm-session-court --count 2` PASS
+  (`drm-session-court-1798386156`, TCG guest VKMS/writeback oracle 640×480,
+  kill-to-restored 211 ms, not physical GPU/R2/R3); compat all-mode PASS
+  (`compat-court-1798386085`, reference_guest=RAN, `dwindle_reference_compare
+  matched=15`, comparison 88 rows unchanged 13 MATCH/67 DIFF/7 UNKNOWN/1
+  ARCH DIFFERENCE; release gate remains separate honest FAIL/not rerun).
+- **Budgets/footprint/perf (fresh):** budget PASS (`budget-1798385776`):
+  authority **29,166/29,250 SLOC** in 37 files (84 headroom; deliberate
+  D103–D105 measured ceiling 29,000→29,250 for essential dwindle/gaps/border/
+  config semantics after consolidating helpers; `session/mod.rs` raw
+  **6,473/6,600**; focused control.rs 2,554/2,650,
+  control_presentation.rs 464/475, control_plane.rs 1,938/1,980,
+  control_cli.rs 790/820); renderer **1,787/1,800**; nested presenter
+  **1,133/1,200**; adapter Rust **1,599/1,600** (bin 790 + protocol 809,
+  unchanged ceiling); shim **753/800**; deployment **33,685/34,000 SLOC**;
+  ready RSS **4,592/6,144 KiB**, idle 0 ns/0 switches; perf-court PASS
+  (`perf-court-1798385818`, frame p50 pooled delta 185,947 ns ≤1,000,000);
+  bench PASS (`bench-1798385813`, 17/17, steady-state arena minflt=0);
+  footprint PASS (`footprint-1798385813`): authority unstripped 29,171,264 B
+  / stripped **3,025,544 B** (≤3,145,728), adapter 2,074,800 / 615,176 B,
+  combined stripped **3,640,720/4,194,304 B**, deps 64 normal / 70 all,
+  hook strings absent, baseline RSS 4,740 KiB.
+- **Remaining unverified / NOT RUN:** full 100k faults-extended NOT RUN
+  (recovery/epoch/fencing state machines unchanged; bounded integrated 1000
+  smoke passes); compat release gate not rerun (separate command; still
+  honestly FAIL/OPEN); no full Hyprland dwindle/config parity, no decoration/
+  animation/rules/monitors, no Omarchy shell/Hyprland IPC/Xwayland/PAM/seat/
+  logind/physical GPU; reference differential limited to 320×240 N=1..5
+  pinned Omarchy config probe.

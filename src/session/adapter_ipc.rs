@@ -24,6 +24,7 @@ use crate::core::bindings::{
     MAX_ALIAS_BYTES, MAX_BINDINGS,
 };
 use crate::core::journal::{BindingTableOutcome, JournalEvent};
+use crate::core::wm::WmConfig;
 
 const SOCKET_NAME: &str = "adapter.sock";
 const MAX_ADAPTER_LINE_BYTES: usize = 512;
@@ -34,7 +35,45 @@ struct PendingInstall {
     token: u64,
     expected: usize,
     records: Vec<BindingRecord>,
+    config: Vec<(String, String)>,
     error: Option<&'static str>,
+}
+
+fn parse_color(value: &str) -> Result<u32, &'static str> {
+    let candidate = [("rgba(", 8), ("rgb(", 6)]
+        .into_iter()
+        .find_map(|(prefix, digits)| {
+            value
+                .strip_prefix(prefix)
+                .and_then(|v| v.strip_suffix(')'))
+                .filter(|v| v.len() == digits && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .ok_or("invalid_config")?;
+    u32::from_str_radix(&candidate[..6], 16).map_err(|_| "invalid_config")
+}
+
+fn parse_bound(value: &str, limit: u32) -> Result<u32, &'static str> {
+    let n: u32 = value.parse().map_err(|_| "invalid_config")?;
+    (n <= limit).then_some(n).ok_or("invalid_config")
+}
+
+fn parse_adapter_config(entries: &[(String, String)]) -> Result<WmConfig, &'static str> {
+    let mut cfg = WmConfig::default();
+    for (key, value) in entries {
+        match key.as_str() {
+            "general.layout" if value == "dwindle" => {}
+            "general.layout" => return Err("unsupported_layout"),
+            "general.gaps_in" => cfg.gaps_in = parse_bound(value, 100)?,
+            "general.gaps_out" => cfg.gaps_out = parse_bound(value, 100)?,
+            "general.border_size" => cfg.border_size = parse_bound(value, 20)?,
+            "general.col.active_border" | "general.col.active_border.colors.1" => {
+                cfg.active_border = parse_color(value)?
+            }
+            "general.col.inactive_border" => cfg.inactive_border = parse_color(value)?,
+            _ => return Err("invalid_config"),
+        }
+    }
+    Ok(cfg)
 }
 
 struct AdapterConnection {
@@ -73,6 +112,7 @@ pub(super) struct AdapterBridge {
     listener: Option<UnixListener>,
     connection: Option<AdapterConnection>,
     bindings: BindingTable,
+    config: WmConfig,
     accepted: u64,
     disconnects: u64,
     installs_ok: u64,
@@ -94,6 +134,7 @@ impl AdapterBridge {
             listener,
             connection: None,
             bindings: BindingTable::new(),
+            config: WmConfig::default(),
             accepted: 0,
             disconnects: 0,
             installs_ok: 0,
@@ -142,6 +183,10 @@ impl AdapterBridge {
 
     pub(super) fn bindings_defaults_active(&self) -> bool {
         !self.bindings.is_installed()
+    }
+
+    pub(super) fn config(&self) -> WmConfig {
+        self.config
     }
 
     fn installs_ok(&self) -> u64 {
@@ -290,7 +335,7 @@ impl AdapterBridge {
             .as_ref()
             .is_some_and(|conn| conn.pending.is_some());
         let command = parts.first().copied();
-        if pending_open && !matches!(command, Some("rec" | "end" | "install")) {
+        if pending_open && !matches!(command, Some("rec" | "cfg" | "end" | "install")) {
             if let Some(pending) = self
                 .connection
                 .as_mut()
@@ -302,7 +347,7 @@ impl AdapterBridge {
         }
         match command {
             Some("hello") => {
-                if parts.len() == 2 && parts[1] == "2" {
+                if parts.len() == 2 && parts[1] == "3" {
                     self.respond("ok hello\n");
                 } else {
                     self.respond("err unsupported_protocol\n");
@@ -327,6 +372,7 @@ impl AdapterBridge {
                         token,
                         expected,
                         records: Vec::with_capacity(expected.min(MAX_BINDINGS)),
+                        config: Vec::new(),
                         error: if nested {
                             Some("nested_install")
                         } else {
@@ -384,6 +430,30 @@ impl AdapterBridge {
                     Err(reason) => pending.error = Some(reason),
                 }
             }
+            Some("cfg") => {
+                let Some(pending) = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.pending.as_mut())
+                else {
+                    self.finish_rejected(0, "no_install");
+                    return;
+                };
+                if pending.error.is_some() {
+                    return;
+                }
+                if parts.len() != 3
+                    || pending.config.len() >= 16
+                    || parts[1].len() > 128
+                    || parts[2].len() > 256
+                {
+                    pending.error = Some("invalid_config");
+                    return;
+                }
+                pending
+                    .config
+                    .push((parts[1].to_string(), parts[2].to_string()));
+            }
             Some("end") => {
                 let token = match parts.len() {
                     2 => parts[1].parse::<u64>().ok(),
@@ -413,8 +483,16 @@ impl AdapterBridge {
                     self.finish_rejected(pending.token, "record_count_mismatch");
                     return;
                 }
+                let config = match parse_adapter_config(&pending.config) {
+                    Ok(config) => config,
+                    Err(reason) => {
+                        self.finish_rejected(pending.token, reason);
+                        return;
+                    }
+                };
                 match self.bindings.install(pending.records) {
                     Ok(summary) => {
+                        self.config = config;
                         self.installs_ok = self.installs_ok.saturating_add(1);
                         let response = format!(
                             "ok install token={} gen={} records={} native={} aliases={} defaults={}\n",
@@ -523,6 +601,20 @@ impl SessionState {
             .installs_rejected()
             .saturating_sub(before_rejected);
         if ok_delta > 0 {
+            let config = self.adapter.config();
+            if self.wm.config() != config {
+                let mut candidate = self
+                    .pending_target
+                    .as_ref()
+                    .map(|pending| pending.wm.clone())
+                    .unwrap_or_else(|| self.wm.clone());
+                candidate.set_config(config);
+                if let Some(pending) = self.pending_target.as_mut() {
+                    pending.wm = candidate;
+                } else if let Err(err) = self.wm_try_apply(candidate, false) {
+                    self.set_last_error(format!("wm config deferred: {err:?}"));
+                }
+            }
             self.record_journal(JournalEvent::BindingTable {
                 outcome: if before_generation == 0 {
                     BindingTableOutcome::Installed

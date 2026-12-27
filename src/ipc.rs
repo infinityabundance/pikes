@@ -18,17 +18,17 @@ use rustix::net::{
 
 use crate::arena::{ARENA_PAGE, MAX_ARENA_BYTES};
 use crate::core::{
-    PixelFormat, SnapshotId, SurfaceKey, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES,
-    MAX_SURFACE_DIM,
+    BorderStyle, PixelFormat, SnapshotId, SurfaceKey, MAX_FDS_PER_MESSAGE, MAX_LAYERS,
+    MAX_MESSAGE_BYTES, MAX_SURFACE_DIM,
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 4;
+pub const IPC_VERSION: u16 = 5;
 pub const IPC_HEADER_LEN: usize = 64;
-const LAYER_RECORD_LEN: usize = 64;
-const ARENA_LAYER_RECORD_LEN: usize = 80;
-const PRESENT_PAYLOAD_LEN: usize = 40;
-const PRESENT_ARENA_PAYLOAD_LEN: usize = 56;
+const LAYER_RECORD_LEN: usize = 72;
+const ARENA_LAYER_RECORD_LEN: usize = 88;
+const PRESENT_PAYLOAD_LEN: usize = 48;
+const PRESENT_ARENA_PAYLOAD_LEN: usize = 64;
 const PRESENTED_PAYLOAD_LEN: usize = 16;
 const MAX_ERROR_TEXT: usize = 512;
 
@@ -67,6 +67,7 @@ pub struct LayerMeta {
     /// vectors are in authority order and carry the matching index; a single
     /// `Present` uses it to place/keep the layer at the authority's position.
     pub stack: u32,
+    pub border: BorderStyle,
 }
 
 /// Presentation-path work counters reported with `Presented`. They are
@@ -358,6 +359,9 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     if meta.stack as usize >= MAX_LAYERS {
         return Err(IpcError::Protocol("invalid stack index"));
     }
+    if meta.border.width > 64 {
+        return Err(IpcError::Protocol("invalid border width"));
+    }
     Ok(())
 }
 
@@ -396,6 +400,15 @@ fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_i32(out, meta.y);
     put_u32(out, meta.format.to_wl());
     put_u32(out, meta.stack);
+    put_u32(out, meta.border.width);
+    put_u32(out, meta.border.rgb);
+}
+
+fn decode_border(cur: &mut Cursor<'_>) -> Result<BorderStyle, IpcError> {
+    Ok(BorderStyle {
+        width: cur.u32()?,
+        rgb: cur.u32()?,
+    })
 }
 
 fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
@@ -411,6 +424,7 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
     let y = cur.i32()?;
     let format_raw = cur.u32()?;
     let stack = cur.u32()?;
+    let border = decode_border(cur)?;
     let format =
         PixelFormat::from_wl(format_raw).ok_or(IpcError::Protocol("unsupported pixel format"))?;
     let meta = LayerMeta {
@@ -428,6 +442,7 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
         tile_height,
         format,
         stack,
+        border,
     };
     validate_layer_meta(&meta)?;
     Ok(meta)
@@ -470,6 +485,8 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.tile_height);
             put_u32(out, layer.format.to_wl());
             put_u32(out, layer.stack);
+            put_u32(out, layer.border.width);
+            put_u32(out, layer.border.rgb);
             put_u64(out, layer.snapshot.0);
             (
                 KIND_PRESENT,
@@ -540,6 +557,8 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.tile_height);
             put_u32(out, layer.format.to_wl());
             put_u32(out, layer.stack);
+            put_u32(out, layer.border.width);
+            put_u32(out, layer.border.rgb);
             put_u64(out, layer.snapshot.0);
             put_u64(out, *offset);
             put_u64(out, *len);
@@ -697,6 +716,7 @@ pub fn decode_message(
             let tile_height = payload.u32()?;
             let format_raw = payload.u32()?;
             let stack = payload.u32()?;
+            let border = decode_border(&mut payload)?;
             let snapshot = payload.u64()?;
             let format = PixelFormat::from_wl(format_raw)
                 .ok_or(IpcError::Protocol("unsupported pixel format"))?;
@@ -715,6 +735,7 @@ pub fn decode_message(
                 tile_height,
                 format,
                 stack,
+                border,
             };
             validate_layer_meta(&layer)?;
             Message::Present { epoch, seq, layer }
@@ -812,6 +833,7 @@ pub fn decode_message(
             let tile_height = payload.u32()?;
             let format_raw = payload.u32()?;
             let stack = payload.u32()?;
+            let border = decode_border(&mut payload)?;
             let snapshot = payload.u64()?;
             let offset = payload.u64()?;
             let len = payload.u64()?;
@@ -832,6 +854,7 @@ pub fn decode_message(
                 tile_height,
                 format,
                 stack,
+                border,
             };
             validate_arena_slice(&layer, offset, len)?;
             Message::PresentArena {
@@ -1050,6 +1073,7 @@ mod tests {
             tile_height: 6,
             format: PixelFormat::Xrgb8888,
             stack: 0,
+            border: BorderStyle::default(),
         }
     }
 

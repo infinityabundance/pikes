@@ -268,6 +268,7 @@ fn layer_meta() -> LayerMeta {
         tile_height: FIXTURE_HEIGHT,
         format: PixelFormat::Xrgb8888,
         stack: 0,
+        border: pikes::core::BorderStyle::default(),
     }
 }
 
@@ -2341,6 +2342,7 @@ fn primitive_layer(n: u64) -> Layer {
         tile_width: FIXTURE_WIDTH,
         tile_height: FIXTURE_HEIGHT,
         format: PixelFormat::Xrgb8888,
+        border: pikes::core::BorderStyle::default(),
     }
 }
 
@@ -2627,9 +2629,9 @@ fn wm_two_scene(frames: [u32; 2]) -> Vec<u8> {
 
 fn wm_three_scene(frames: [u32; 3]) -> Vec<u8> {
     expected_solid_scene(&[
-        wm_solid_layer(0, 0, 106, 240, 106, 240, wm_color(0, frames[0])),
-        wm_solid_layer(106, 0, 106, 240, 106, 240, wm_color(1, frames[1])),
-        wm_solid_layer(212, 0, 108, 240, 108, 240, wm_color(2, frames[2])),
+        wm_solid_layer(0, 0, 160, 240, 160, 240, wm_color(0, frames[0])),
+        wm_solid_layer(160, 0, 160, 120, 160, 120, wm_color(1, frames[1])),
+        wm_solid_layer(160, 120, 160, 120, 160, 120, wm_color(2, frames[2])),
     ])
 }
 
@@ -3586,9 +3588,9 @@ fn run_w10_case(mode: WmBenchMode) -> WmMetrics {
     let idle_authority_rss_kib = sess.rss_kib();
     let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
     let mut clients = vec![
-        wm_map_client(&sess, 106, 240, 4, wm_color(0, 0), 1, T),
-        wm_map_client(&sess, 106, 240, 4, wm_color(1, 0), 2, T),
-        wm_map_client(&sess, 108, 240, 4, wm_color(2, 0), 3, T),
+        wm_map_client(&sess, 160, 240, 4, wm_color(0, 0), 1, T),
+        wm_map_client(&sess, 160, 120, 4, wm_color(1, 0), 2, T),
+        wm_map_client(&sess, 160, 120, 4, wm_color(2, 0), 3, T),
     ];
     drain_wm_clients(&mut clients).expect("w10 drain");
     sess.wait_output_raw(epoch, &wm_three_scene([0, 0, 0]), T, "w10 initial output");
@@ -3681,7 +3683,7 @@ fn workload10_wm_three_window_independent_updaters() {
     let warm: u32 = if cfg!(debug_assertions) { 2 } else { 6 };
     let fpc: u32 = if cfg!(debug_assertions) { 5 } else { 250 };
     println!(
-        "bench: workload10_wm_three_window_independent_updaters profile={} geometry=320x240 headless clients=3 sources=106x240+106x240+108x240 buffers=4 frames_per_client={fpc} total_frames={} warmup={warm} workload=three_window_tiled_all_updating_modes=monolithic_control,split_arena,split_copy",
+        "bench: workload10_wm_three_window_independent_updaters profile={} geometry=320x240 headless clients=3 sources=160x240+160x120+160x120 buffers=4 frames_per_client={fpc} total_frames={} warmup={warm} workload=three_window_tiled_all_updating_modes=monolithic_control,split_arena,split_copy",
         profile_name(),
         fpc * 3
     );
@@ -4176,13 +4178,24 @@ fn workload13_wm_hidden_workspace_animation() {
 }
 
 fn wm_eight_scene(frames: &[u32; 8]) -> Vec<u8> {
+    let tiles = [
+        (0, 0, 160, 240),
+        (160, 0, 160, 120),
+        (160, 120, 80, 120),
+        (240, 120, 80, 60),
+        (240, 180, 40, 60),
+        (280, 180, 40, 30),
+        (280, 210, 20, 30),
+        (300, 210, 20, 30),
+    ];
     let mut layers = Vec::with_capacity(8);
     for (i, frame) in frames.iter().enumerate() {
+        let (x, y, tile_w, tile_h) = tiles[i];
         layers.push(wm_solid_layer(
-            (i as i32) * 40,
-            0,
-            40,
-            240,
+            x,
+            y,
+            tile_w,
+            tile_h,
             40,
             240,
             wm_color(i, *frame),
@@ -4674,9 +4687,9 @@ fn run_w14_case(mode: WmBenchMode) -> WmMetrics {
     let worker_pid = sess.worker_pid();
     let epoch = sess.epoch();
     let mut clients = vec![
-        wm_map_client(&sess, 106, 240, 4, wm_color(0, 0), 1, T),
-        wm_map_client(&sess, 106, 240, 4, wm_color(1, 0), 2, T),
-        wm_map_client(&sess, 108, 240, 4, wm_color(2, 0), 3, T),
+        wm_map_client(&sess, 160, 240, 4, wm_color(0, 0), 1, T),
+        wm_map_client(&sess, 160, 120, 4, wm_color(1, 0), 2, T),
+        wm_map_client(&sess, 160, 120, 4, wm_color(2, 0), 3, T),
     ];
     drain_wm_clients(&mut clients).expect("w14 drain");
     let expected = wm_three_scene([0, 0, 0]);
@@ -4769,7 +4782,7 @@ fn run_w14_case(mode: WmBenchMode) -> WmMetrics {
 #[test]
 fn workload14_wm_static_multi_window_idle() {
     println!(
-        "bench: workload14_wm_static_multi_window_idle profile={} geometry=320x240 headless clients=3 sources=106x240+106x240+108x240 frames=0 interval_ms={WM_IDLE_INTERVAL_MS} warmup=settle_50ms workload=three_window_tiled_static_idle_modes=monolithic_control,split_arena,split_copy",
+        "bench: workload14_wm_static_multi_window_idle profile={} geometry=320x240 headless clients=3 sources=160x240+160x120+160x120 frames=0 interval_ms={WM_IDLE_INTERVAL_MS} warmup=settle_50ms workload=three_window_tiled_static_idle_modes=monolithic_control,split_arena,split_copy",
         profile_name()
     );
     let mono = run_w14_case(WmBenchMode::Monolithic);

@@ -140,7 +140,7 @@ same `authority_session_id`, `authority_state_generation`,
   source/configured geometry, configured-active/focused/floating/fullscreen/
   visible flags, scene presence/generation, bounded app_id/title metadata.
   Floating windows use deterministic bounded 2/3 usable-area rects and
-  fullscreen uses the full output rect; both are excluded from column tiling
+  fullscreen uses the full output rect; both are excluded from dwindle tiling
   and stack above tiled windows within the regular layer (tiled < floating <
   fullscreen < layer top/overlay). Metadata is
   explicitly `untrusted_desktop_metadata`: bounded, control-stripped,
@@ -168,7 +168,10 @@ same `authority_session_id`, `authority_state_generation`,
   thresholds/budget, lock phase/locked/lock output counts (committed vs
   verified-secure)/required generation/trusted-locker policy+count, input
   source policy/enabled/trusted count, theme source, binding-table mode
-  (`default`|`configured`)/generation/records/defaults_active (D90). No
+  (`default`|`configured`)/generation/records/defaults_active (D90), and
+  minimal WM style config `wm_layout_policy` (`dwindle`), `wm_gaps_in`,
+  `wm_gaps_out`, `wm_border_size`, `wm_col_active_border`,
+  `wm_col_inactive_border` (D103–D105). No
   secrets, env or paths.
 - `recovery`: worker/output epochs, last fault class, recovery in progress,
   last recovery journal event/seq/gen/epoch, last detect/recover durations,
@@ -553,9 +556,11 @@ compromised same-UID process.
 The frozen six-operation protocol implements the eight closed actions above
 through the shared native command reducer: reversible move/swap/focus/
 workspace/float/fullscreen plus irreversible `window.close`. This is still a
-**minimal** WM semantics surface: column tiling, ten workspaces, deterministic
-floating/fullscreen geometry and directional focus only — no gaps/config
-rules/monitors/visual effects/popups/CSD, no full Hyprland config/Lua
+**minimal** WM semantics surface: deterministic dwindle tiling, ten
+workspaces, minimal closed gaps/focus borders, deterministic
+floating/fullscreen geometry and directional focus only — no full layout/
+decoration/monitor/visual effects/popups/CSD config rules,
+no full Hyprland config/Lua
 semantics/IPC, and no Omarchy shell integration. There is **no** general
 configuration transaction system, presenter/policy mutation action, delegated/
 scoped agent permission model, agent proposal engine, LLM/inference/model

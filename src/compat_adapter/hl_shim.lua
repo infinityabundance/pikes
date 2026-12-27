@@ -65,6 +65,20 @@ end
 local lines = {}
 local counts = {}
 local config_values = {}
+local WANTED_CONFIG = {
+  "general.layout",
+  "general.gaps_in",
+  "general.gaps_out",
+  "general.border_size",
+  "general.col.active_border",
+  "general.col.active_border.colors.1",
+  "general.col.inactive_border",
+}
+local WANTED_SET = {}
+for _, key in ipairs(WANTED_CONFIG) do
+  WANTED_SET[key] = true
+end
+local wanted_config = {}
 local bind_count = 0
 local line_overflow = false
 
@@ -109,13 +123,13 @@ local function flatten(prefix, value, depth)
   end
   if type(value) == "table" then
     local keys = {}
-    for key in pairs(value) do
-      keys[#keys + 1] = tostring(key)
+    for key, nested_value in pairs(value) do
+      keys[#keys + 1] = { text = tostring(key), value = nested_value }
     end
-    table.sort(keys)
+    table.sort(keys, function(a, b) return a.text < b.text end)
     for _, key in ipairs(keys) do
-      local nested = prefix == "" and key or (prefix .. "." .. key)
-      flatten(nested, value[key], depth + 1)
+      local nested = prefix == "" and key.text or (prefix .. "." .. key.text)
+      flatten(nested, key.value, depth + 1)
     end
   else
     local shown = value
@@ -123,6 +137,9 @@ local function flatten(prefix, value, depth)
       shown = "<function>"
     end
     add_line("config\t" .. esc(prefix) .. "\t" .. esc(type(value)) .. "\t" .. esc(shown))
+    if WANTED_SET[prefix] then
+      wanted_config[prefix] = shown
+    end
   end
 end
 
@@ -706,6 +723,12 @@ else
 end
 out[#out + 1] = "records\t" .. tostring(#lines)
 out[#out + 1] = "bind_calls\t" .. tostring(bind_count)
+for _, key in ipairs(WANTED_CONFIG) do
+  local value = wanted_config[key]
+  if value ~= nil then
+    out[#out + 1] = "cfgval\t" .. esc(key) .. "\t" .. esc(value)
+  end
+end
 if line_overflow then
   out[#out + 1] = "overflow\t1"
 end

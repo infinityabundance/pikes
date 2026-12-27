@@ -159,15 +159,27 @@ impl Rect {
     }
 }
 
-/// Effective drawn layer rectangle: source `(width, height)` clipped to the
-/// destination tile `(tile_width, tile_height)` at the layer origin `(x, y)`.
-/// In the unmanaged mode the tile size equals the source size.
-pub fn layer_rect(meta: &LayerMeta) -> Rect {
+fn content_rect(meta: &LayerMeta) -> Rect {
     Rect::from_xywh(
         meta.x as i64,
         meta.y as i64,
         meta.width.min(meta.tile_width) as i64,
         meta.height.min(meta.tile_height) as i64,
+    )
+}
+
+/// Effective drawn layer rectangle: content plus solid border ring, bounded
+/// to the output by callers. In unmanaged mode the tile equals the source.
+pub fn layer_rect(meta: &LayerMeta) -> Rect {
+    let bw = i64::from(meta.border.width);
+    if bw == 0 {
+        return content_rect(meta);
+    }
+    Rect::from_xywh(
+        i64::from(meta.x) - bw,
+        i64::from(meta.y) - bw,
+        i64::from(meta.tile_width) + 2 * bw,
+        i64::from(meta.tile_height) + 2 * bw,
     )
 }
 
@@ -181,11 +193,58 @@ pub fn opaque_layer_rect(layer: &LayerView<'_>) -> Option<Rect> {
     if expected == 0 || layer.pixels.len() != expected {
         return None;
     }
+    if layer.meta.border.width > 0
+        && (layer.meta.width < layer.meta.tile_width || layer.meta.height < layer.meta.tile_height)
+    {
+        return None;
+    }
     let rect = layer_rect(&layer.meta);
     if rect.is_empty() {
         None
     } else {
         Some(rect)
+    }
+}
+
+fn composite_border_in_region(
+    out: &mut [u8],
+    width: u32,
+    height: u32,
+    meta: &LayerMeta,
+    region: Rect,
+) {
+    let bw = i64::from(meta.border.width);
+    if bw == 0 || meta.tile_width == 0 || meta.tile_height == 0 {
+        return;
+    }
+    let rgb = meta.border.rgb;
+    let color = [
+        (rgb & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        ((rgb >> 16) & 0xFF) as u8,
+        0xFF,
+    ];
+    let x0 = i64::from(meta.x);
+    let y0 = i64::from(meta.y);
+    let x1 = x0 + i64::from(meta.tile_width);
+    let y1 = y0 + i64::from(meta.tile_height);
+    for (bx0, by0, bx1, by1) in [
+        (x0 - bw, y0 - bw, x1 + bw, y0),
+        (x0 - bw, y1, x1 + bw, y1 + bw),
+        (x0 - bw, y0, x0, y1),
+        (x1, y0, x1 + bw, y1),
+    ] {
+        let band = Rect {
+            x0: bx0,
+            y0: by0,
+            x1: bx1,
+            y1: by1,
+        }
+        .clip_to(width, height)
+        .intersect(region);
+        if !band.is_empty() {
+            fill_background_rect(out, width, band, color);
+        }
     }
 }
 
@@ -391,10 +450,13 @@ fn composite_layer_in_region(
     if expected == 0 || layer.pixels.len() != expected {
         return;
     }
+    composite_border_in_region(out, width, height, &layer.meta, region);
     let start_x = layer.meta.x as i64;
     let start_y = layer.meta.y as i64;
     let output = Rect::from_xywh(0, 0, width as i64, height as i64);
-    let clip = layer_rect(&layer.meta).intersect(output).intersect(region);
+    let clip = content_rect(&layer.meta)
+        .intersect(output)
+        .intersect(region);
     if clip.is_empty() {
         return;
     }
@@ -473,17 +535,8 @@ pub fn compose_views_into_with_background(
     }
     let out_w = width as i64;
     let out_h = height as i64;
-    fill_background_rect(
-        out,
-        width,
-        Rect {
-            x0: 0,
-            y0: 0,
-            x1: out_w,
-            y1: out_h,
-        },
-        background,
-    );
+    let output = Rect::from_xywh(0, 0, out_w, out_h);
+    fill_background_rect(out, width, output, background);
 
     for layer in layers {
         let lw = layer.meta.width as i64;
@@ -495,6 +548,7 @@ pub fn compose_views_into_with_background(
         if expected == 0 || layer.pixels.len() != expected {
             continue;
         }
+        composite_border_in_region(out, width, height, &layer.meta, output);
         let start_x = layer.meta.x as i64;
         let start_y = layer.meta.y as i64;
         let drawn_w = lw.min(layer.meta.tile_width as i64);
@@ -578,6 +632,7 @@ pub(crate) mod tests {
             tile_height: h,
             format,
             stack: 0,
+            border: crate::core::BorderStyle::default(),
         }
     }
 
@@ -708,6 +763,7 @@ pub(crate) mod tests {
             tile_height: h,
             format,
             stack: 0,
+            border: crate::core::BorderStyle::default(),
         }
     }
 

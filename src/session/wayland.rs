@@ -1156,7 +1156,7 @@ fn keymap_memfd() -> std::io::Result<(File, u32)> {
 }
 
 /*
- * Minimal xdg-shell v1 subset.
+ * Minimal xdg-shell v1/v2 subset.
  */
 
 pub struct XdgWmBaseData;
@@ -1269,6 +1269,8 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                         configured_size: None,
                         configured_active: false,
                         configured_fullscreen: false,
+                        configured_tiled: false,
+                        wm_base_version: data.wm_base.version(),
                         title: String::new(),
                         app_id: String::new(),
                     },

@@ -1445,6 +1445,20 @@ run_guest() {
     cp -aL /usr/share/xkeyboard-config-2/. "$_rt/xkb/" 2>/dev/null || true
     cp -aL /usr/share/X11/locale/. "$_rt/x11-locale/" 2>/dev/null || true
     cp -aL /usr/share/libinput/. "$_rt/libinput/" 2>/dev/null || true
+    # Native Rust deterministic xdg-shell probe client for reference configure
+    # state and dwindle geometry observations (built offline in the bounded
+    # container; never linked into Pikes).
+    if cargo build --locked --offline -j "$CARGO_BUILD_JOBS" --example wmprobe \
+            > "$_gf/wmprobe-build.log" 2>&1; then
+        _wprobe="${CARGO_TARGET_DIR:-/lab/target}/debug/examples/wmprobe"
+        if [ -x "$_wprobe" ]; then
+            stage_lib_closure "$_wprobe" "$_rt/lib" || true
+            if [ -f "$_rt/lib/wmprobe" ]; then
+                mv "$_rt/lib/wmprobe" "$_rt/wmprobe"
+                chmod 755 "$_rt/wmprobe"
+            fi
+        fi
+    fi
     # Stage the pinned Omarchy Hyprland config (read-only fixture copy) so the
     # guest can attempt the actual pinned configuration alongside the minimal
     # default-config reference run.
@@ -1611,6 +1625,60 @@ emit_fs_clients() {
       /^[ \t]*focusHistoryID:/ { v=$0; sub(/^[ \t]*focusHistoryID:[ \t]*/, "", v); fh=v }
       END { emit() }
     ' /tmp/fs-clients.txt 2>/dev/null || true
+}
+emit_probe_clients() {
+    _lbl=$1
+    hyprctl clients > /tmp/probe-clients.txt 2>/dev/null || true
+    awk -v lbl="$_lbl" '
+      function emit() {
+        if (cls ~ /^compat-(dw|dm)-/) {
+          printf "PIKES-COMPAT: %s_wm class=%s mapped=%s at=%s size=%s floating=%s fullscreen=%s focusHistoryID=%s\n", lbl, cls, mapped, at, size, fl, fs, fh
+        }
+      }
+      /^Window / { emit(); cls=""; mapped=""; fs=""; fl=""; at=""; size=""; fh=""; next }
+      /^[ \t]*class:/ { v=$0; sub(/^[ \t]*class:[ \t]*/, "", v); cls=v }
+      /^[ \t]*mapped:/ { v=$0; sub(/^[ \t]*mapped:[ \t]*/, "", v); mapped=v }
+      /^[ \t]*floating:/ { v=$0; sub(/^[ \t]*floating:[ \t]*/, "", v); fl=v }
+      /^[ \t]*fullscreen:/ { v=$0; sub(/^[ \t]*fullscreen:[ \t]*/, "", v); fs=v }
+      /^[ \t]*at:/ { v=$0; sub(/^[ \t]*at:[ \t]*/, "", v); at=v }
+      /^[ \t]*size:/ { v=$0; sub(/^[ \t]*size:[ \t]*/, "", v); size=v }
+      /^[ \t]*focusHistoryID:/ { v=$0; sub(/^[ \t]*focusHistoryID:[ \t]*/, "", v); fh=v }
+      END { emit() }
+    ' /tmp/probe-clients.txt 2>/dev/null || true
+}
+dwindle_probe() {
+    _p=$1
+    _tag=$2
+    say "${_p}_dwindle_probe=start"
+    for _opt in general:gaps_in general:gaps_out general:border_size general:layout dwindle:force_split dwindle:preserve_split; do
+        _key=$(printf '%s' "$_opt" | tr ':' '_')
+        _v=$(hyprctl getoption "$_opt" 2>/dev/null | tr '\n' ' ' | head -c 160)
+        say "${_p}_opt_${_key}=${_v:-missing}"
+    done
+    if [ ! -x "$R/wmprobe" ]; then
+        say "${_p}_dwindle_probe=no_probe_client"
+        return 0
+    fi
+    _pids=""
+    _i=1
+    while [ "$_i" -le 5 ]; do
+        "$R/wmprobe" "compat-${_tag}-w${_i}" > "/tmp/probe-${_tag}-${_i}.log" 2>&1 &
+        _pids="$_pids $!"
+        _w=0
+        while [ "$_w" -lt 30 ]; do
+            hyprctl clients 2>/dev/null | grep -q "compat-${_tag}-w${_i}" && break
+            sleep 0.2
+            _w=$((_w + 1))
+        done
+        sleep 0.5
+        _cfg=$(tr '\n' '|' < "/tmp/probe-${_tag}-${_i}.log" 2>/dev/null | head -c 400)
+        say "${_p}_w${_i}_cfgs=${_cfg:-none}"
+        emit_probe_clients "${_p}_n${_i}"
+        _i=$((_i + 1))
+    done
+    kill $_pids 2>/dev/null || true
+    sleep 0.5
+    say "${_p}_dwindle_probe=done"
 }
 fullscreen_probe() {
     _p=$1
@@ -1846,6 +1914,7 @@ if [ "$ready" = "1" ]; then
         sleep 0.5
         # Default pinned Hyprland reference fullscreen/focus probe (minimal config).
         fullscreen_probe default
+        dwindle_probe default dw
     else
         say "wayland_socket=missing"
     fi
@@ -1909,6 +1978,7 @@ if [ "$_om_ready" = "1" ]; then
         export WAYLAND_DISPLAY="${_om_wl##*/}"
         say "omarchy_wayland_socket=${_om_wl##*/}"
         fullscreen_probe omarchyfull
+        dwindle_probe omarchyfull dm
     else
         say "omarchy_wayland_socket=missing"
     fi
@@ -2163,12 +2233,17 @@ run_pikes() {
     _pf="$OUT/pikes"
     mkdir -p "$_pf/home" "$_pf/run" "$_pf/tmp"
     chmod 700 "$_pf/home" "$_pf/run" "$_pf/tmp" || true
-    if ! cargo build --locked --offline --features lab-hooks -j "$CARGO_BUILD_JOBS" --bin pikes > "$_pf/build.log" 2>&1; then
+    if ! cargo build --locked --offline --features lab-hooks -j "$CARGO_BUILD_JOBS" \
+            --bin pikes --bin pikes-compat-lua --example wmprobe > "$_pf/build.log" 2>&1; then
         printf 'result=FAIL reason=cargo_build_failed\n' > "$_pf/result.txt"
         receipt "mode=pikes result=FAIL reason=cargo_build_failed"
         return 1
     fi
-    BIN=/lab/target/debug/pikes
+    _target="${CARGO_TARGET_DIR:-/lab/target}"
+    BIN="$_target/debug/pikes"
+    ADAPTER_BIN="$_target/debug/pikes-compat-lua"
+    WMPROBE_BIN="$_target/debug/examples/wmprobe"
+    LUA_BIN="$(command -v lua 2>/dev/null || command -v lua5.5 2>/dev/null || true)"
     [ -x "$BIN" ] || { printf 'result=FAIL reason=binary_missing\n' > "$_pf/result.txt"; return 1; }
     export HOME="$_pf/home" XDG_RUNTIME_DIR="$_pf/run" XDG_CACHE_HOME="$_pf/home/.cache" TMPDIR="$_pf/tmp"
     PIKES_PID=""
@@ -2214,6 +2289,140 @@ run_pikes() {
         timeout 8 wayland-info > "$_pf/wayland-info.txt" 2> "$_pf/wayland-info.err" || true
     fi
     cleanup_pikes
+    # Configured dwindle/gaps/border differential probe against the real pinned
+    # Omarchy config through the external Lua adapter (headless software WM).
+    _dwfile="$OUT/pikes-dwindle.txt"
+    : > "$_dwfile"
+    dwindle_say() {
+        receipt "$*"
+        printf 'PIKES-COMPAT: %s\n' "$*" >> "$_dwfile"
+    }
+    dwindle_pikes_probe() {
+        _sz="$1"; _tag="$2"; _mode="$3"
+        _dir="$_pf/dw-$_tag"
+        rm -rf "$_dir"
+        mkdir -p "$_dir/home/.config/hypr" "$_dir/home/.local/state" "$_dir/home/.local/share" \
+            "$_dir/home/.cache" "$_dir/home/bin" "$_dir/run" "$_dir/tmp"
+        chmod 700 "$_dir/home" "$_dir/run" "$_dir/tmp" || true
+        if [ "$_mode" = "configured" ]; then
+            cp -aL /usr/share/omarchy/config/hypr/. "$_dir/home/.config/hypr/" 2>/dev/null || true
+            [ -f /usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list ] && \
+                cp -L /usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list \
+                    "$_dir/home/.config/xdg-terminals.list" 2>/dev/null || true
+            cat > "$_dir/home/bin/uwsm-app" <<'UWSM_EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+exec "$@"
+UWSM_EOF
+            chmod 755 "$_dir/home/bin/uwsm-app"
+        fi
+        export HOME="$_dir/home" XDG_RUNTIME_DIR="$_dir/run" XDG_CACHE_HOME="$_dir/home/.cache" \
+            XDG_CONFIG_HOME="$_dir/home/.config" XDG_STATE_HOME="$_dir/home/.local/state" \
+            XDG_DATA_HOME="$_dir/home/.local/share" TMPDIR="$_dir/tmp"
+        unset WAYLAND_DISPLAY || true
+        "$BIN" session --runtime-dir "$_dir/run" --output-size "$_sz" --presenter software --wm \
+            > "$_dir/session.log" 2>&1 &
+        _spid=$!
+        _i=0
+        while [ "$_i" -lt 100 ]; do
+            if [ -S "$_dir/run/wayland-0" ] && [ -S "$_dir/run/ctl.sock" ]; then break; fi
+            kill -0 "$_spid" 2>/dev/null || break
+            sleep 0.1; _i=$((_i + 1))
+        done
+        if [ ! -S "$_dir/run/wayland-0" ] || [ ! -S "$_dir/run/ctl.sock" ]; then
+            dwindle_say "pikes_dwindle_${_tag}=session_not_ready"
+            kill "$_spid" 2>/dev/null || true
+            return 0
+        fi
+        _apid=""
+        if [ "$_mode" = "configured" ]; then
+            if [ -z "$LUA_BIN" ] || [ ! -x "$ADAPTER_BIN" ]; then
+                dwindle_say "pikes_dwindle_${_tag}=adapter_unavailable"
+                "$BIN" ctl --runtime-dir "$_dir/run" quit >/dev/null 2>&1 || true
+                sleep 0.2; kill "$_spid" 2>/dev/null || true
+                return 0
+            fi
+            env -i \
+                PATH="$_dir/home/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+                HOME="$_dir/home" XDG_CONFIG_HOME="$_dir/home/.config" \
+                XDG_STATE_HOME="$_dir/home/.local/state" XDG_CACHE_HOME="$_dir/home/.cache" \
+                XDG_DATA_HOME="$_dir/home/.local/share" XDG_RUNTIME_DIR="$_dir/run" \
+                WAYLAND_DISPLAY=wayland-0 XDG_CURRENT_DESKTOP=Hyprland \
+                OMARCHY_PATH=/usr/share/omarchy SHELL=/bin/sh LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+                TMPDIR="$_dir/tmp" \
+                "$ADAPTER_BIN" --runtime-dir "$_dir/run" \
+                --config "$_dir/home/.config/hypr/hyprland.lua" --home "$_dir/home" \
+                --omarchy-path /usr/share/omarchy --lua "$LUA_BIN" --log "$_dir/adapter.log" \
+                --lua-timeout-ms 3000 --config-mode trusted \
+                < /dev/null > "$_dir/adapter.out" 2>&1 &
+            _apid=$!
+            _i=0
+            while [ "$_i" -lt 150 ]; do
+                _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+                if printf '%s\n' "$_st" | grep -q '^bindings_installed=1' && \
+                        printf '%s\n' "$_st" | grep -q '^wm_gaps_in=5'; then
+                    break
+                fi
+                kill -0 "$_apid" 2>/dev/null || break
+                sleep 0.1; _i=$((_i + 1))
+            done
+            _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+            _cfg="$(printf '%s\n' "$_st" | grep -E '^(bindings_mode|bindings_generation|bindings_records|wm_layout_policy|wm_gaps_in|wm_gaps_out|wm_border_size|wm_col_active_border|wm_col_inactive_border)=' | tr '\n' ' ')"
+            dwindle_say "pikes_dwindle_${_tag}_config=${_cfg:-missing}"
+            if ! printf '%s\n' "$_st" | grep -q '^wm_gaps_in=5'; then
+                dwindle_say "pikes_dwindle_${_tag}_adapter_log=$(tail -n 4 "$_dir/adapter.log" 2>/dev/null | tr '\n' ' ' | head -c 500)"
+            fi
+        fi
+        export WAYLAND_DISPLAY=wayland-0
+        _pids=""
+        _i=1
+        while [ "$_i" -le 5 ]; do
+            "$WMPROBE_BIN" "compat-pk-${_tag}-w${_i}" > "$_dir/probe-w${_i}.log" 2>&1 &
+            _pids="$_pids $!"
+            _w=0
+            while [ "$_w" -lt 60 ]; do
+                _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+                printf '%s\n' "$_st" | grep -q "^wm_windows=${_i}$" && break
+                kill -0 "$_spid" 2>/dev/null || break
+                sleep 0.1; _w=$((_w + 1))
+            done
+            sleep 0.2
+            _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+            _cfg="$(tr '\n' '|' < "$_dir/probe-w${_i}.log" 2>/dev/null | head -c 400)"
+            dwindle_say "pikes_dwindle_${_tag}_w${_i}_cfgs=${_cfg:-none}"
+            printf '%s\n' "$_st" | awk -v n="$_i" -v tag="$_tag" '
+              /^wm_layout=/ {
+                s = substr($0, 11)
+                count = split(s, rows, ";")
+                for (idx = 1; idx <= count && idx <= n; idx++) {
+                  split(rows[idx], f, ":")
+                  printf "pikes_dwindle_%s_n%d_w%d at=%s,%s size=%s,%s focused=%s\n", tag, n, idx, f[4], f[5], f[6], f[7], f[13]
+                }
+              }' > "$_dir/layout-${_i}.txt"
+            while IFS= read -r _line; do
+                [ -n "$_line" ] && dwindle_say "$_line"
+            done < "$_dir/layout-${_i}.txt"
+            _i=$((_i + 1))
+        done
+        kill $_pids 2>/dev/null || true
+        if [ -n "$_apid" ]; then kill "$_apid" 2>/dev/null || true; fi
+        "$BIN" ctl --runtime-dir "$_dir/run" quit >/dev/null 2>&1 || true
+        sleep 0.2
+        kill "$_spid" 2>/dev/null || true
+        wait "$_spid" 2>/dev/null || true
+        export HOME="$_pf/home" XDG_RUNTIME_DIR="$_pf/run" XDG_CACHE_HOME="$_pf/home/.cache" \
+            TMPDIR="$_pf/tmp"
+        unset WAYLAND_DISPLAY || true
+    }
+    dwindle_pikes_probe 320x240 dm320 configured
+    dwindle_pikes_probe 1280x720 dm1280 configured
     # Normalize measured observations.
     _obs="$OUT/pikes-observation.txt"
     {
@@ -2277,6 +2486,43 @@ run_all() {
     run_guest || _guest_rc=$?
     _pk_rc=0
     run_pikes || _pk_rc=$?
+    _dw_cmp=none
+    if [ -f "$OUT/guest/receipt.txt" ] && [ -f "$OUT/pikes-dwindle.txt" ]; then
+        awk -v out="$OUT/dwindle-compare.txt" '
+          /^PIKES-COMPAT: omarchyfull_n[0-9]+_wm / {
+            n=$2; sub(/^omarchyfull_n/, "", n); sub(/_wm$/, "", n)
+            at=""; size=""; w=""
+            for (i=1; i<=NF; i++) {
+              if ($i ~ /^class=compat-dm-w/) { w=$i; sub(/^class=compat-dm-w/, "", w) }
+              if ($i ~ /^at=/) at=$i
+              if ($i ~ /^size=/) size=$i
+            }
+            if (n != "" && w != "" && at != "" && size != "") ref[n SUBSEP w] = at " " size
+          }
+          /^PIKES-COMPAT: pikes_dwindle_dm320_n[0-9]+_w[0-9]+ / {
+            tag=$2
+            n=tag; sub(/^pikes_dwindle_dm320_n/, "", n); sub(/_w[0-9]+$/, "", n)
+            w=tag; sub(/^.*_w/, "", w)
+            pks[n SUBSEP w] = $3 " " $4
+          }
+          END {
+            matched=0; mismatched=0; missing=0
+            for (k in ref) {
+              split(k, a, SUBSEP)
+              if (!(k in pks)) {
+                missing++; printf "missing n=%s w=%s ref=%s\n", a[1], a[2], ref[k] >> out
+              } else if (ref[k] == pks[k]) {
+                matched++; printf "match n=%s w=%s %s\n", a[1], a[2], ref[k] >> out
+              } else {
+                mismatched++; printf "mismatch n=%s w=%s ref=%s pikes=%s\n", a[1], a[2], ref[k], pks[k] >> out
+              }
+            }
+            printf "reference_rows=%d matched=%d mismatched=%d missing=%d\n", length(ref), matched, mismatched, missing >> out
+            printf "matched=%d mismatched=%d missing=%d reference_rows=%d\n", matched, mismatched, missing, length(ref)
+          }' "$OUT/guest/receipt.txt" "$OUT/pikes-dwindle.txt" > "$OUT/dwindle-compare-summary.txt"
+        _dw_cmp="$(cat "$OUT/dwindle-compare-summary.txt" 2>/dev/null)"
+        receipt "dwindle_reference_compare=${_dw_cmp:-none}"
+    fi
     if [ -f "$OUT/reference/hyprland-run.log" ]; then
         n=$(grep -acE 'libseat|DRM Backend|no allocator|No backend|Cannot open backend|CBackend::create' "$OUT/reference/hyprland-run.log" 2>/dev/null || true)
         receipt "reference_log_hits=$n"
@@ -2325,6 +2571,7 @@ run_all() {
         printf 'comparison_summary=%s\n' "${_cmp_summary:-none}"
         printf 'comparison_classification=%s\n' "${_cmp_classification:-none}"
         printf 'comparison_incompleteness=%s\n' "${_cmp_incomplete:-none}"
+        printf 'dwindle_reference_compare=%s\n' "${_dw_cmp:-none}"
         printf 'classification_manifest=%s\n' "$MANIFEST_REL"
         printf 'release_gate=separate_command_compat-gate_not_run_by_diagnostic_all\n'
         printf 'evidence_scope=%s\n' "$_scope"

@@ -7162,3 +7162,125 @@ integration or model is implemented.
   fullscreen+focused or leaves two fullscreen windows; map takeover exceeds one
   layout-intent transaction; zero-area/non-presentable windows steal focus/
   fullscreen; or recovery/rollback loses the takeover state.
+
+## D103 — Deterministic dwindle layout policy and pinned-reference verification
+
+- **Context:** Reviewer P1 found the equal-column tiling did not match the
+  pinned Hyprland 0.57.2 + Omarchy default dwindle layout.
+- **Decision:** `src/core/wm.rs` now keeps a deterministic binary dwindle tree
+  per workspace (`DwindleNode::Split { split_top, first, second }`) over the
+  usable-area work area inset by `gaps_out`. A single tiled window fills the
+  work area. Mapping a new tiled window splits the focused (else
+  last-presentable in stable order) tiled leaf: side-by-side when the anchor
+  leaf box is `w > h`, else top-over-bottom; anchor stays first, new window
+  second. Boxes split `h/2`/`h - h/2` (or `w/2`/`w - w/2`) and round leaf
+  edges once. Swap exchanges leaf identities and updates stable order; focus
+  keeps deterministic cycle/fallback/directional heuristics; removal collapses
+  the parent into the surviving sibling promoted to the parent's box (so an
+  orientation can persist after swap+remove); workspace moves re-insert into
+  the target tree; float/fullscreen toggles leave the tiled tree intact so
+  toggling back restores prior tiling; cached layout, scene/input/configure
+  geometry and worker recovery stay exact. `WmConfig` defaults to zero
+  gaps/border; `layout_label()` is `dwindle`. The Lua adapter's
+  `general.layout = "dwindle"` is accepted; other layouts reject atomically.
+- **Reference evidence:** pinned Hyprland 0.57.2
+  (`11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`) + unmodified Omarchy config
+  in the bounded QEMU TCG guest (`compat-court-1798386085`/`1798386001`,
+  320×240): `omarchyfull_opt_general_layout=str: dwindle set: true`,
+  gaps_in=5, gaps_out=10, border_size=2, dwindle `force_split=2`,
+  `preserve_split=true`; N=1..5 geometry rows recorded. Pikes configured via
+  the pinned Lua config through the external adapter matched all 15 compared
+  rows (`dwindle_reference_compare=matched=15 mismatched=0 missing=0
+  reference_rows=15`), including N=4/N=5 remainders (e.g. 320×240 N4:
+  `12,12 141×216`, `167,12 141×101`, `167,127 61×101`, `242,127 66×101`;
+  Pikes also computed 1280×720 N1..5, e.g. N3 `12,12 621×696`,
+  `647,12 621×341`, `647,367 621×341`).
+- **Deviations / non-claims:** no `force_split=0/1`, `smart_split`,
+  `split_bias`, `preserve_split=false`, `use_active_for_splits`, manual
+  resize/layout messages, `master`/`scrolling`/`pseudotile`; directional
+  focus uses the deterministic rect-center heuristic rather than Hyprland
+  focal history; floating rect remains the simplified 2/3 centered cascade.
+- **Reverse if:** dwindle insertion/removal/swap/workspace/float/fullscreen/
+  recovery geometry diverges from the pure model or the tested pinned
+  reference rows; or a non-`dwindle` layout is accepted.
+
+## D104 — Minimal configurable gaps and focus borders from the pinned Omarchy config
+
+- **Context:** Reviewer P1 required minimal gaps/borders derived from the
+  pinned Omarchy Lua config without a decoration framework.
+- **Decision:** Closed `WmConfig { gaps_in ≤100, gaps_out ≤100, border_size
+  ≤20, active_border, inactive_border }` (defaults zero gaps/border) parsed
+  only inside the adapter install transaction (`cfg <key> <value>` lines,
+  closed key set, printable ASCII values, ≤16 entries, `hello 3`). Shim
+  `hl_shim.lua` captures only wanted scalar config paths
+  (`general.layout`, `general.gaps_in`, `general.gaps_out`,
+  `general.border_size`, `general.col.active_border`,
+  `general.col.active_border.colors.1`, `general.col.inactive_border`) and
+  emits `cfgval` lines; adapter protocol normalizes/validates
+  `rgb(...)`/`rgba(...)` to 6 hex digits (alpha ignored; active border uses
+  the first gradient color) and rejects unsupported layout/invalid values,
+  retaining last-known-good bindings+config atomically on any error. Accepted
+  config applies with the binding table in one WM layout-intent transaction.
+  Composition: work area is usable area inset by `gaps_out`; tiled visual
+  boxes inset by `gaps_in` on internal edges (zero on work-area boundary);
+  content rect is the visual box inset by `border_size`; a solid border ring
+  of `border_size` is drawn outside the content rect within the visual box,
+  in `active_border` for the authoritative focused window and
+  `inactive_border` otherwise; fullscreen windows and layer/lock surfaces
+  draw no border (fullscreen suppresses gaps/border); floating windows keep
+  the bounded 2/3 centered cascade with border inset. Software and GL workers
+  include border rings in layer rect/damage/opaque bounds; nested presenter
+  composes the same layers. IPC v5 adds border width/RGB to layer/present
+  records; status and `inspect policies` report the config.
+- **Evidence:** `tests/compat_lua_adapter.rs` atomic config
+  install/reject/exact style pixel oracle (active/inactive border + gap
+  background), fullscreen suppression and worker recovery; `tests/wm.rs`
+  dwindle geometry/configure state tests; `lua-adapter-court-1798385730`
+  installed pinned config (5/10/2, `33ccff`/`595959`); `gl-seam-1798385628`
+  GL border ring/content match software composition; `nested-court-1798385828`
+  real foot + deterministic clients at 1280×720 verified exact border/gap
+  pixels before and after worker kill
+  (`lua_style_pixels ... active_border=33ccff inactive_border=595959
+  gap=background focus_geom=962,367,306,341 inactive_geom=647,367,301,341`).
+- **Non-claims / reverse if:** no per-side CSS gaps, gradient/angle/rounding/
+  shadow/blur/animation, no rules; if config is not atomic with bindings,
+  unvalidated keys/values are accepted, fullscreen/layers draw borders, or
+  recovery/GL/software/nested pixels disagree.
+
+## D105 — xdg-shell tiled states and closed adapter config protocol (v3)
+
+- **Context:** Reviewer P1 required correct minimal xdg-shell tiled state
+  negotiation and config transport through the existing adapter.
+- **Decision:** `xdg_wm_base` global is raised to v2 (clients may still bind
+  v1). `wm_sync_configures` sends `xdg_toplevel.configure(w,h,states)` with
+  `states` as a native-endian `u32` array (the wayland-rs raw array bytes):
+  tiled non-fullscreen windows bound to v2 get `5 6 7 8` (tiled
+  left/right/top/bottom), fullscreen gets `2`, focused gets `4`; inactive
+  floating gets no states; v1 clients omit `5..8`. Dedup covers size,
+  active, fullscreen and tiled flags; configures clear on float/fullscreen/
+  unmap/remap reset and re-send on re-tile/focus/workspace changes; client
+  `set_tiled`/maximize requests remain ignored/no-op. Adapter protocol v3:
+  `hello 3`, install transaction gains `cfg` lines validated atomically with
+  `rec` lines, shim emits `cfgval`. Reference pinned Hyprland sends
+  `5 6 7 8 1 4` (includes maximized state `1`); Pikes deliberately omits
+  maximized (`1`) and initial configure remains `0 0 []` (documented
+  deviation), while tiled edges/activated/fullscreen values match.
+- **Evidence:** `tests/wm.rs::wm_xdg_tiled_states_follow_tiling_float_fullscreen_and_client_version`;
+  `tests/compat_lua_adapter.rs` tiled state assertions (inactive tiled
+  `[5,6,7,8]`, active `[5,6,7,8,4]`, fullscreen `[2,4]`, unfullscreen
+  `[5,6,7,8,4]`, v1 no tiled); `compat-court-1798386085` guest reference
+  configure states around `5 6 7 8 1 4` vs Pikes `5 6 7 8 4`; real foot
+  geometry/pixels in `lua-adapter-court`/`nested-court`.
+- **Budget notes:** authority deliberate measured ceiling 29,000→29,250
+  SLOC (measured 29,166 in 37 files, 84 headroom) for the pure dwindle tree,
+  border/config validation and IPC/status/control fields after consolidating
+  traversal/removal/encode/parse helpers (-101 SLOC from first cut); adapter
+  Rust compacted to 1,599/1,600 (unchanged ceiling), shim 753/800, renderer
+  1,787/1,800, nested presenter 1,133/1,200, deployment 33,685/34,000; ready
+  RSS 4,592/6,144 KiB, stripped authority 3,025,544 B, deployment stripped
+  3,640,720/4,194,304 B, no new crate. Actual numbers freshly measured in
+  `budget-1798385776`/`footprint-1798385813`.
+- **Reverse if:** tiled states are emitted for v1 clients or as raw bytes
+  instead of native-endian u32s, stale on float/fullscreen/unmap, or config
+  bypasses atomic adapter validation; or budgets silently exceed ceilings
+  without measured documentation.

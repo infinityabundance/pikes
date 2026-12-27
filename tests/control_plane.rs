@@ -2883,12 +2883,13 @@ fn control_plane_shared_commands_ten_workspaces_float_fullscreen_focus_close() {
     sess.wait_output_raw(1, &expected_b_full, T, "fullscreen B covers output");
     b.wait_toplevel_configure(320, 240, true, T)
         .expect("fullscreen B configure");
-    a.wait_toplevel_configure(320, 240, false, T)
-        .expect("tiled A full-output configure");
+    a.wait_toplevel_configure(160, 240, false, T)
+        .expect("tiled A keeps its dwindle tile behind fullscreen B");
     let ws_full = inspect_workspace(&sess);
     assert!(bool_field(window_by_key(&ws_full, &key_b), "fullscreen"));
     assert_eq!(u64_field(window_by_key(&ws_full, &key_b), "width"), 320);
     assert_eq!(u64_field(window_by_key(&ws_full, &key_b), "height"), 240);
+    assert_eq!(u64_field(window_by_key(&ws_full, &key_a), "width"), 160);
     let epoch_before = sess.epoch();
     sess.kill_worker(Signal::KILL);
     let recovered = sess.wait_status(
@@ -3294,7 +3295,7 @@ fn control_plane_follow_move_and_fullscreen_focus_invariant() {
     wait_quiet(&sess, "quiet after silent rollback");
 
     // Explicit fullscreen A while B is focused moves focus to the visible
-    // fullscreen window; API focus/direction targeting obscured B is rejected.
+    // fullscreen window; API focus/direction with no candidate is rejected.
     let full_a = ControlAction::ToggleFullscreen { window_id: id_a };
     let validate = validate_action(&sess, full_a, l, &session);
     assert!(
@@ -3323,7 +3324,7 @@ fn control_plane_follow_move_and_fullscreen_focus_invariant() {
     sess.wait_output_raw(1, &expected_a_full, T, "fullscreen A covers output");
     let direction = ControlAction::FocusDirection {
         window_id: id_a,
-        direction: pikes::core::wm::Direction::Right,
+        direction: pikes::core::wm::Direction::Left,
     };
     let validate_dir = validate_action(&sess, direction, l, &session);
     assert!(!bool_field(&validate_dir, "valid"));

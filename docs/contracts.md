@@ -50,13 +50,18 @@ runtime accelerated behavior is implemented.
   v1 comes from `CompositorState::new` (presence only).
 - `wl_compositor`/`wl_shm`/`wl_output` semantics come from Smithay; see
   `docs/upstreams.md` for the inspected commit/buffer/SIGBUS paths.
-- **Minimal xdg-shell v1 toplevel subset:**
+- **Minimal xdg-shell toplevel subset (D105; `xdg_wm_base` v2 global):**
   - On the first `wl_surface.commit` for an xdg toplevel, the authority sends
     `xdg_toplevel.configure(0, 0, [])` and `xdg_surface.configure(serial)`
     with a monotonically increasing nonzero serial. In the opt-in `--wm` mode,
-    after a toplevel maps and whenever its tile or activation changes the
-    authority additionally sends tile-size/activated configures per §21; the
-    initial 0×0 configure and ack serial handling above are unchanged.
+    after a toplevel maps and whenever its tile, tiled-edge set or activation
+    changes the authority additionally sends tile-size/activated/tiled-edge
+    configures per §21; the initial 0×0 configure and ack serial handling
+    above are unchanged. Configure `states` are a native-endian `u32` array on
+    the wire: clients binding `xdg_wm_base` v2 receive `5 6 7 8` (tiled
+    left/right/top/bottom) for tiled windows, `2` for fullscreen and `4` for
+    activated; v1 clients receive only `2`/`4` (tiled states gated by the
+    client's bound `xdg_wm_base` version).
   - `xdg_surface.ack_configure(serial)` is accepted; only a matching current
     serial is recorded as acked. The authority does not change behavior on
     missing/mismatched acks in M0.
@@ -360,7 +365,8 @@ invariants are specified in §25 (not present at M0).
   buffer contents are never interpreted, and buffers remain bounded.
 - Message kinds (M0; IPC version 3 added atomic scene transactions; D45 bumps
   to version 4 with explicit stacking metadata, snapshot identity and
-  presentation stats):
+  presentation stats; D103–D105 bumps to version 5 with per-layer border
+  width/RGB):
   - authority → worker: `Hello { epoch, seq, layers }` (+ one sealed fd per
     layer), `Present { epoch, seq, layer }` (+ exactly one snapshot fd),
     `HelloArena { epoch, seq, layers }` (zero fds; each layer carries
@@ -390,11 +396,11 @@ invariants are specified in §25 (not present at M0).
   bounds and occlusion/hit-test semantics; `Hello` restoration preserves the
   same explicit order. Any validation/import failure fails the epoch without
   publishing a partial/mixed frame.
-  **Wire sizes (IPC version 4; old version-3 frames rejected):**
-  `LAYER_RECORD_LEN = 64` (`surface` connection+id, `snapshot` id, generation,
-  width/height, tile_width/tile_height, x/y, format, stack),
-  `ARENA_LAYER_RECORD_LEN = 80` (+ offset/len), `PRESENT_PAYLOAD_LEN = 40`,
-  `PRESENT_ARENA_PAYLOAD_LEN = 56`, `PRESENTED_PAYLOAD_LEN = 16` (composed
+  **Wire sizes (IPC version 5; old version-4 frames rejected):**
+  `LAYER_RECORD_LEN = 72` (`surface` connection+id, `snapshot` id, generation,
+  width/height, tile_width/tile_height, x/y, format, stack, border width + RGB),
+  `ARENA_LAYER_RECORD_LEN = 88` (+ offset/len), `PRESENT_PAYLOAD_LEN = 48`,
+  `PRESENT_ARENA_PAYLOAD_LEN = 64`, `PRESENTED_PAYLOAD_LEN = 16` (composed
   pixels, reused layers, full/damage/skipped flags, zero reserved).
   **Snapshot reuse and damage recomposition (D45):** worker layer identity is
   `(surface, snapshot id, generation, geometry/tile/format)` ignoring `stack`,
@@ -834,7 +840,7 @@ poisoned descriptor bytes, damage-only 80×60 recompose counter,
 identical-scene skipped publication with unchanged header seq, reorder full
 recompose), `backend::worker::tests::present_places_layers_at_authority_stack_index_and_skips_identical`
 (Present explicit stack placement and identical skip), `ipc::tests::presented_stats_roundtrip_and_stack_order_validation`
-(IPC v4 stats/order validation), and
+(IPC v5 stats/order/border validation), and
 `core::tests::explicit_wm_order_is_preserved_across_scene_updates_and_hello`
 (WM opposite-id visible order across Scene/Hello/stack index and unmanaged
 ascending-SurfaceKey convention). `tests/integration.rs` adds
@@ -2178,9 +2184,12 @@ full 100k campaign).
   minimal window-management mode selected by `--wm` on `pikes session` (default
   off: the M0/M1 unmanaged stacked-toplevel contract above remains the default
   and is what all existing M0–M1.1 courts exercise). With `--wm`, the authority
-  owns ten workspaces, a fixed non-overlapping column tiling policy, focus,
+  owns ten workspaces, a deterministic dwindle tiling policy, focus,
   window order, tile/floating/fullscreen geometry, configures and
-  hidden-workspace snapshot retention. D88 adds a closed shared typed native
+  hidden-workspace snapshot retention. Minimal WM style configuration
+  (`general.layout = dwindle`, `gaps_in`, `gaps_out`, `border_size`,
+  `col.active_border`, `col.inactive_border`) can be installed atomically
+  only through the external Lua adapter's closed config-key set (D104). D88 adds a closed shared typed native
   command vocabulary (`Focus`, `Move`/`Swap`, `Close`, `Float`, `Fullscreen`,
   `Workspace`) with one authority reducer shared by physical bindings, the
   external Lua adapter and the control plane. D90 adds atomic
@@ -2198,8 +2207,8 @@ full 100k campaign).
   Evidence is headless software
   320×240 with synthetic keyboard/pointer input through the existing private
   `ctl.sock` hooks; the only real app is unmodified `foot 1.29.0-2` plus
-  deterministic SHM test clients. There is **no gaps/workspace config, no
-  user config protocol, no full WM/compositor config protocol, no
+  deterministic SHM test clients. There is **no arbitrary gaps/workspace/user
+  config protocol, no full WM/compositor config protocol, no
   layer-shell/panel management, no seat/login integration (and no session lock
   beyond §25), no physical GPU/input, no popups/subsurfaces/CSD, and no broad
   Hyprland/Quickshell compatibility claim**. Floating, fullscreen, directional
@@ -2218,15 +2227,55 @@ full 100k campaign).
     `Close(surface)`; control-plane explicit targets resolve to `Some(surface)`
     while physical/Lua shortcuts resolve the focused/current target at dispatch
     time.
-  - **Tiling policy:** for N≥1 windows in a workspace on output `W×H`, a
-    single window gets `(0,0,W,H)`. For N≥2, `base = W / N`; window i (stable
-    order, 0-based) gets `x = base*i`, `y = 0`, `height = H`, `width = base`
-    for i<N-1 and `width = W - base*(N-1)` for the last window (the last window
-    absorbs the integer remainder). Tiles are non-overlapping, gapless,
-    bounded by the output, and cover the full output width; if `W < N` then
-    `base=0`, earlier columns have zero width (empty, never presented) and the
-    last column gets `W`. No gaps or overlap. Floating windows are excluded
-    from column tiling and use a deterministic bounded rect of `2/3` of the
+  - **Dwindle tiling policy (D103):** non-floating windows of a workspace
+    form a deterministic binary dwindle tree over a work area = usable area
+    inset by `gaps_out` on all four sides. A single tiled window fills the
+    work area. Mapping a new tiled window splits the focused (else
+    last-presentable in stable order) tiled leaf: the anchor leaf box is
+    split side-by-side when `w > h`, otherwise top-over-bottom; the anchor
+    stays the first child and the new window becomes the second child. Each
+    split allocates `h/2` then `h - h/2` (or `w/2` then `w - w/2`) and leaf
+    edges are rounded once, so integer remainders are deterministic. Focus
+    and swap operate on leaf identities/stable order (swap exchanges leaves);
+    removal collapses the parent into the surviving sibling promoted to the
+    parent's full box (so a vertical/horizontal orientation can persist after
+    a swap and removal, as in the reference); workspace moves re-insert the
+    window into the target workspace tree; float/fullscreen toggles leave the
+    tree intact so toggling back restores prior tiling. This matched the
+    pinned Hyprland 0.57.2 + unmodified Omarchy config reference for N=1..5
+    at 320×240 and computed 1280×720 (D103/evidence); documented deviations:
+    no `force_split=0/1`, `smart_split`, `split_bias`, `preserve_split=false`,
+    `use_active_for_splits`, manual resize/layout messages, `master`/
+    `scrolling`/`pseudotile`; directional focus uses the deterministic
+    rect-center heuristic rather than focal-window history.
+  - **Minimal gaps, borders and WM config (D104):** the closed config surface
+    is `WmConfig { gaps_in ≤100, gaps_out ≤100, border_size ≤20,
+    active_border, inactive_border }` with defaults zero gaps/border. Tiled
+    layout boxes are computed on the work area; each tiled node's visual box
+    is inset by `gaps_in` on internal edges (edges on the work-area boundary
+    get none, matching the reference pixel geometry: at 320×240 with pinned
+    Omarchy gaps/border a two-window layout yields content `12,12 141×216`
+    and `167,12 141×216`). A window's content rect is its visual box inset by
+    `border_size`; the solid border ring of `border_size` is drawn outside
+    the content rect (within the visual box) in the authoritative focus color
+    (`active_border` for the focused window, `inactive_border` otherwise)
+    with full alpha and no gradient/shadow/rounding/animation. Fullscreen
+    windows, floating windows' gaps (floating rect stays the bounded 2/3
+    centered cascade, border ring inset) and layer/lock surfaces use zero
+    border; layers/locks never draw WM borders. Software and GL workers draw
+    the same border ring over background/under-content and include it in
+    damage/opaque bounds; the nested presenter composes the same layers.
+    Config is accepted only inside an adapter install transaction as `cfg
+    key value` lines (closed keys, printable ASCII, ≤16 entries) and is
+    validated atomically with the binding table: any bad key/value rejects
+    the whole transaction and retains the last-known-good bindings/config;
+    an accepted install applies binding table and config in one WM
+    transition (new layout generation, scene/configure/pixels). Status and
+    `inspect policies` report `wm_layout_policy=dwindle`, `wm_gaps_in`,
+    `wm_gaps_out`, `wm_border_size`, `wm_col_active_border`,
+    `wm_col_inactive_border`. Worker kill/replacement restores identical
+    layout/gaps/border pixels. Floating windows are excluded
+    from tiling and use a deterministic bounded rect of `2/3` of the
     usable area width/height centered in the usable area and cascaded by
     `16 px * floating_index` (clamped inside the usable area). Fullscreen
     windows use the full output rect (ignoring exclusive zones) and are
@@ -2239,7 +2288,8 @@ full 100k campaign).
     layer-shell exclusive zones, and every WM/focus/scene/input/configure/
     floating/fullscreen/status/control/lock-restore consumer uses that pair.
     `Wm::map_window_in` (first buffer map), cached layout (keyed by
-    `(layout_version, output, area)`), `rect_for`, scene layer construction,
+    `(layout_version, output, area)` plus `WmConfig` through layout intent),
+    `rect_for`, scene layer construction,
     configure sync, input hit-testing, focus validation and geometry checks all
     consume the same cached result; lock-path layer changes also re-run focus
     enforcement against the same geometry. A valid window rect is presentable
@@ -2251,9 +2301,8 @@ full 100k campaign).
     usable area and makes the window visible/focused with an active configure.
     Fullscreen still covers the full output even when usable area is zero and
     remains focusable; toggling it off returns to the zero-area hidden state.
-    Very small usable areas clamp tiles deterministically (earlier columns can
-    be zero-width; the last column receives remainder width) and only
-    non-empty in-output rects are focusable.
+    Very small usable areas clamp tiles deterministically (leaves can be
+    zero-width/height; only non-empty in-output rects are focusable).
   - **Map/focus/remove:** a newly mapped xdg_toplevel is appended to the
     current workspace, becomes its remembered focus when it is focusable, and
     is visible; repeated commits do not change focus. Removing/destroying/
@@ -2296,7 +2345,7 @@ full 100k campaign).
     window is obscured when its applied rect is empty/off-output or any
     higher-stacked visible regular window's applied rect covers its full
     applied rect (a fullscreen window covers all other windows on the workspace;
-    tiled columns do not cover each other). The focused regular window must
+    tiled window boxes do not cover each other). The focused regular window must
     never be obscured and must always have a presentable in-output rect.
     Explicit focus commands (`FocusWindow`, `FocusPrev/Next`, `FocusDirection`)
     take over fullscreen: when the target has a presentable rect and every
@@ -2379,12 +2428,16 @@ full 100k campaign).
 - **Protocol geometry, configures and normative configure/ack state machine:**
   the initial `xdg_toplevel.configure(0, 0, [])` /
   `xdg_surface.configure(serial)` path above is unchanged. In `--wm` mode,
-  after a window maps (first buffer commit) and whenever its tile size or
-  activation changes (map/destroy/re-tile/move/workspace switch/focus change),
-  the authority sends, per visible window whose last configured state differs,
-  `xdg_toplevel.configure(tile_w, tile_h, states)` with state wire value `4`
-  (`activated`) for the focused window, `2` (`fullscreen`) while the window is
-  fullscreen, and `[]` otherwise, followed by
+  after a window maps (first buffer commit) and whenever its tile size,
+  tiled-edge set or activation changes (map/destroy/re-tile/swap/move/
+  workspace switch/focus change), the authority sends, per visible window
+  whose last configured state differs,
+  `xdg_toplevel.configure(tile_w, tile_h, states)` where `states` is a
+  native-endian `u32` array on the wire: state `5 6 7 8` (tiled
+  left/right/top/bottom) for tiled non-fullscreen windows when the client
+  bound `xdg_wm_base` version ≥2 (v1 clients omit them), `2` (`fullscreen`)
+  while the window is fullscreen, and `4` (`activated`) for the focused
+  window, followed by
   `xdg_surface.configure(serial)` using a monotonically increasing nonzero
   serial. Client-requested `xdg_toplevel.set_fullscreen`/
   `unset_fullscreen` map onto the same `ToggleFullscreen` command when state
@@ -2428,14 +2481,15 @@ full 100k campaign).
 - **Scene/composer, atomic transactions, backpressure and IPC metadata:** every
   `Layer`/`LayerMeta` carries source `width`/`height` (snapshot pixel
   dimensions) and destination `tile_width`/`tile_height` at `(x,y)` (unmanaged
-  mode sets tile=source). IPC version is 4 (D45): `LAYER_RECORD_LEN=64`
-  (adds `snapshot` id and explicit `stack` index), `ARENA_LAYER_RECORD_LEN=80`,
-  `PRESENT_PAYLOAD_LEN=40`, `PRESENT_ARENA_PAYLOAD_LEN=56`, `PRESENTED_PAYLOAD_LEN=16`
+  mode sets tile=source). IPC version is 5 (D103–D105): `LAYER_RECORD_LEN=72`
+  (adds `snapshot` id, explicit `stack` index and border width/RGB),
+  `ARENA_LAYER_RECORD_LEN=88`,
+  `PRESENT_PAYLOAD_LEN=48`, `PRESENT_ARENA_PAYLOAD_LEN=64`, `PRESENTED_PAYLOAD_LEN=16`
   (bounded presentation stats); atomic `Scene`/`SceneArena` messages in §5 reuse
   the same ordered layer records (vector order = authority bottom→top stacking
-  order, `stack` == index), and old version-3 frames are rejected. Worker
+  order, `stack` == index), and old version-4 frames are rejected. Worker
   layers are stored in that explicit order (not keyed by `SurfaceKey`);
-  unchanged `(surface, snapshot, generation, geometry/tile/format)` layers
+  unchanged `(surface, snapshot, generation, geometry/tile/format/border)` layers
   reuse their import, and content-only `Scene`/`Present` updates damage
   only the clipped old/new rect union (full recompose on order/membership
   change or `Hello`; identical/covered updates skip publication while still
@@ -2499,7 +2553,9 @@ full 100k campaign).
   `worker_damage_recomposes`, `worker_skipped_composes`,
   `worker_reused_layers`, `worker_composed_pixels`,
   `worker_last_reused_layers`, `worker_last_composed_pixels` (from
-  `Presented.stats`; stale/duplicate completions ignored), and `wm_layout`
+  `Presented.stats`; stale/duplicate completions ignored), `wm_layout_policy`
+  (`dwindle`), `wm_gaps_in`, `wm_gaps_out`, `wm_border_size`,
+  `wm_col_active_border`, `wm_col_inactive_border`, and `wm_layout`
   (one line of `;`-separated entries ordered by workspace then window order;
   each entry is
   `conn:surface:ws:x:y:tile_w:tile_h:src_w:src_h:cfg_w:cfg_h:cfg_active:focus:visible`,
@@ -2518,7 +2574,7 @@ full 100k campaign).
   and D94 `usable_area_geometry_controls_map_and_focus_presentability`;
   `src/core/input.rs` WM input sync; `src/core/mod.rs`
   hidden-retention/visible-only Hello; `src/backend/software.rs` tile clipping),
-  plus `tests/wm.rs` 20 real-Wayland-SHM integration tests (the original
+  plus `tests/wm.rs` 21 real-Wayland-SHM integration tests (the original
   tiling/swap/move/destroy/recovery tests plus D88 physical
   float/fullscreen/directional/close/recovery coverage, D90
   `wm_follow_move_under_saturation_is_atomic_and_converges` proving one
@@ -2533,7 +2589,11 @@ full 100k campaign).
   layer-shell panels reserving all usable height and width: new window tracked
   hidden/zero-size with no focus/configure/input, fullscreen still covers the
   output and remains focusable, panel unmap restores visible/focused/configured/
-  input/pixels, worker recovery preserves):
+  input/pixels, worker recovery preserves),
+  D103–D105 `wm_three_windows_dwindle_swap_move_and_focus_fallback`,
+  `wm_xdg_tiled_states_follow_tiling_float_fullscreen_and_client_version`
+  (v1 client gets no tiled states; v2 client gets `5 6 7 8` and clears on
+  float/fullscreen/unmap/remap) and tiled-state/recovery assertions:
   workspace
   switch/swap/repeated
   switches under a saturated 64-entry in-flight budget on a `recv_pause`-stalled
@@ -2560,12 +2620,12 @@ full 100k campaign).
   watermark enforcement; `src/core/mod.rs` unit tests cover all-or-nothing
   transaction admission/generation, restoration coalescing, hidden retention
   and explicit WM stacking order across scene updates/`Hello`;
-  `src/ipc.rs` covers `Scene`/`SceneArena` round-trips, v4 record/payload
-  sizes, `stack` validation and `Presented` stats.
+  `src/ipc.rs` covers `Scene`/`SceneArena` round-trips, v5 record/payload
+  sizes, `stack`/border validation and `Presented` stats.
   `./lab/run wm-court` runs `tests/wm_court.rs` (2 ignored tests, bounded
   `PIKES_WM_COURT_TIMEOUT=300`, artifacts under `lab/artifacts/wm-court-*`):
   two real unmodified `foot` terminals (`csd.preferred=none`, DejaVu Sans Mono
-  size 8, 320×240 initial) tiled as 160×240 columns with authority configure
+  size 8, 320×240 initial) dwindle-tiled at 160×240 each with authority configure
   sizes verified in status and foot source buffers resizing (observed
   156×234 after tile configure; foot rounds to its cell grid), exact output
   pixels for deterministic solid clients, focus shortcut typing to each
@@ -2838,7 +2898,7 @@ full 100k campaign).
   layer, mapped surfaces keep stable **authority insertion order** assigned
   at `get_layer_surface` (never surface protocol ids; opposite-id insertion
   is verified against the independent scalar oracle). The ordered layer
-  vector is integrated into the existing explicit authority order / IPC v4
+  vector is integrated into the existing explicit authority order / IPC v5
   `LayerMeta.stack` bottom→top order and worker/GL/guest composition, so the
   existing full/damage recomposition and unchanged-layer reuse rules apply.
   Layer surfaces are not WM windows: they are excluded from `wm_layout`,
@@ -2865,9 +2925,9 @@ full 100k campaign).
   the output (`usable_area = x,y,w,h` status; a fully reserved axis yields
   zero extent). Zero and -1 zones reserve nothing; this minimal subset does
   **not** reposition non-reserving (`0`/`-1`) layer surfaces around other
-  zones. WM tiling uses the usable area for regular windows: a single window
-  fills the usable rect (e.g. 320×216 below a 24 px top panel); multiple
-  windows tile columns inside it. Mapping, state/zone/size change, unmap or
+  zones. WM tiling uses the usable area as the dwindle root work area: a single
+  window fills the usable rect (e.g. 320×216 below a 24 px top panel); multiple
+  windows recursively split boxes inside it. Mapping, state/zone/size change, unmap or
   destroy of a reserving panel recomputes struts/usable area and re-tiles
   affected regular windows atomically in the same D42 WM/scene transaction
   (one scene generation/message/frame); under backpressure the whole target
@@ -4843,7 +4903,9 @@ no nested/physical session evidence.
   quarantine requests/hold); `policies` (WM/snapshot/fallback/lock/trusted-
   locker/input-source/theme/binding-table policy state without secrets/env/paths;
   `policies` includes `bindings_mode` (`default`|`configured`),
-  `bindings_generation`, `bindings_records`, `bindings_defaults_active`);
+  `bindings_generation`, `bindings_records`, `bindings_defaults_active`,
+  `wm_layout_policy`, `wm_gaps_in`, `wm_gaps_out`, `wm_border_size`,
+  `wm_col_active_border`, `wm_col_inactive_border`);
   `recovery`
   (epochs, fault class, in-progress, last recovery journal event/seq/gen/
   epoch, last detect/recover durations, restore watermark, presenter
@@ -5085,7 +5147,8 @@ no nested/physical session evidence.
   `presentation_superseded` otherwise). Artifacts under
   `lab/artifacts/control-plane-court-*`.
 - **Honest non-claims:** eight closed actions over the minimal shared WM
-  semantics (ten workspaces, column tiling, deterministic float/fullscreen,
+  semantics (ten workspaces, deterministic dwindle tiling, minimal
+  gaps/focus borders, deterministic float/fullscreen,
   directional focus, close request) with explicit targets; the D91/D96
   fullscreen/focus visibility invariant uses pinned-Omarchy takeover semantics
   for explicit focus (the reference `compat-court-1798353205` ran pinned
@@ -5093,8 +5156,10 @@ no nested/physical session evidence.
   configerrors and option `misc.on_focus_under_fullscreen=1`: explicit focus
   transferred fullscreen to A while B tiled; default Hyprland option 2 only
   unfullscreened; D102 mapping a new regular window while fullscreen also
-  matches option-1 takeover atomically); no gaps/config
-  rules/monitors/visual effects, no full Hyprland config/Lua/IPC or Omarchy
+  matches option-1 takeover atomically); minimal closed gaps/border config
+  only via the adapter (no per-side CSS gaps, gradients, rounding, shadows or
+  animations, no general layout/rules/monitors/visual effects), no full
+  Hyprland config/Lua/IPC or Omarchy
   shell, no general config/presenter/policy transactions, no delegated/scoped
   agent permission model, no agent proposal engine, no LLM/model/inference/
   provider, no network, no durable journal, no real Omarchy shell/Hyprland
@@ -5828,9 +5893,15 @@ no nested/physical session evidence.
   for new socket readiness; incomplete lines wait normally for more data. No
   busy spin (zero-timeout only while a complete buffered line exists), no
   blocking, and other events are dispatched between batches. Protocol:
-  `hello 2` → `ok hello`; `install <token> <count>` then `<count>` `rec <mods>
-  <keycode> native <token>|alias <alias>` lines then `end <token>`; a full
-  install is staged and validated atomically at `end`, with exactly one
+  `hello 3` → `ok hello` (v2 rejected); `install <token> <count>` then `<count>`
+  `rec <mods> <keycode> native <token>|alias <alias>` lines plus optional
+  `cfg <key> <value>` lines (≤16; closed keys `general.layout` only
+  `dwindle`, `general.gaps_in`/`general.gaps_out` ≤100,
+  `general.border_size` ≤20, `general.col.active_border` /
+  `general.col.active_border.colors.1` and `general.col.inactive_border`
+  `rgb(...)`/`rgba(...)` 6 hex digits, printable ASCII values ≤256 bytes),
+  then `end <token>`; a full
+  install binding table and config is staged and validated atomically at `end`, with exactly one
   token-echoing `ok install token=.. gen=.. records=.. native=.. aliases=..
   defaults=0` (or status `defaults=1` only before/without an installed table)
   or `err install token=.. reason=..` response per attempt; a successful
@@ -5838,13 +5909,16 @@ no nested/physical session evidence.
   generation, records, defaults_active) and a rejected one records `rejected`
   while retaining the previous table. Status reports `bindings_mode=default|
   configured`, `bindings_defaults_active=0|1`, `bindings_generation`,
-  `bindings_records` and existing counters. Malformed,
+  `bindings_records`, `wm_layout_policy`, `wm_gaps_in`, `wm_gaps_out`,
+  `wm_border_size`, `wm_col_active_border`, `wm_col_inactive_border` and
+  existing counters. Malformed,
   incomplete or inconsistent transactions reject the ENTIRE transaction and
-  retain the last-known-good table: bad header/unknown token, nested install
+  retain the last-known-good table and WM config: bad header/unknown token, nested install
   (truncated previous), unexpected line in the middle, missing end/disconnect
   or extra out-of-transaction end, token mismatch, short/over record count,
   invalid record/action/modifier/keycode/alias/workspace, duplicate chord,
-  oversize count (>1024) and oversized raw line/connection drop. Individual
+  invalid/unknown/out-of-range config key/value (`invalid_config`,
+  `unsupported_layout`), oversize count (>1024) and oversized raw line/connection drop. Individual
   unsupported Lua declarations are skipped/reported by the adapter before
   installation; they are never malformed authority transactions. `dispatch
   <alias>` events queue into the bounded buffer; missing connection/full
@@ -5871,12 +5945,13 @@ no nested/physical session evidence.
 - **Court and default tests:** `./lab/run lua-adapter-court`
   (`tests/lua_adapter_court.rs`, feature `lock-fixture,lab-hooks`, ignored in
   default suite, timeout 600 s, artifacts
-  `lab/artifacts/lua-adapter-court-*`; fresh `lua-adapter-court-1798353357`
-  PASS 1/1, 102 records = 44 native/58 aliases/150 skips, authority FD
-  12→19, RSS 7,528–9,808 KiB, adapter2 RSS 3,200 KiB/5 FDs, duration 4,683 ms)
+  `lab/artifacts/lua-adapter-court-*`; fresh `lua-adapter-court-1798385730`
+  PASS 1/1, 102 records = 44 native/58 aliases/150 skips, pinned config
+  style installed `gaps_in=5 gaps_out=10 border_size=2 active=33ccff
+  inactive=595959`)
   covers: byte-identical unmodified pinned config copy + real Lua 5.5.1
   execution/record counts + atomic install; `SUPER+RETURN` → adapter alias →
-  real unmodified foot window tiled + typing; configured native
+  real unmodified foot window dwindle-tiled + typing; configured native
   workspace/focus/swap/move/float/fullscreen/close shortcuts executed directly
   in Rust with zero adapter dispatches; configured binding table replaces
   defaults (defaults disabled, unbound default chord passes through to focused
@@ -5895,9 +5970,13 @@ no nested/physical session evidence.
   3 replaces records atomically; malformed Lua/infinite loop timeout/oversized
   config all log explicit errors and retain last-known-good; pinned config
   restored gen 5; authority FD/RSS and adapter RSS/FD bounded checks. Default-
-  suite `tests/compat_lua_adapter.rs` (14 tests) covers
-  protocol parsing/translation/bounds/response strictness, authority socket
-  validation/last-known-good/conflict/bounds/action dispatch/drop/restart and
+  suite `tests/compat_lua_adapter.rs` (16 tests) covers
+  protocol parsing/translation/bounds/response strictness (including
+  `cfgval` parsing/rejection and `cfg` transaction emission), authority socket
+  validation/last-known-good/conflict/bounds/action dispatch/drop/restart,
+  D103–D105 atomic WM config install/reject/style pixel oracle (active/inactive
+  border + gap background, fullscreen border/gap suppression, worker recovery)
+  and xdg-shell tiled configure-state assertions, plus
   lock/input binding isolation without real Lua; it also covers **fragmented
   installs at 127/128/129/251/1024 bindings** split across reads/service calls
   with all lines processed and no timeout, the 1024-binding input dispatch
@@ -5910,19 +5989,25 @@ no nested/physical session evidence.
   matching ack, old-alias unknown after reload, duplicate ack ignored,
   rejected reload retaining the previous map), plus D90
   `configured_binding_table_replaces_defaults_atomically_and_unbound_chords_pass_through`
-  and `native_move_follow_payloads_map_to_distinct_wire_tokens` (`hello 2`,
-  required `defaults=` ack field, defaults disabled when configured active).
+  and `native_move_follow_payloads_map_to_distinct_wire_tokens` (`hello 3`,
+  required `defaults=` ack field, defaults disabled when configured active,
+  config `cfg` round-trip).
   `core::bindings` unit tests
   cover chord/action/install/conflict/bounds and a full 1024-entry sorted
   lookup; `tests/bench.rs` measures 1024-binding lookup latency (100,000
-  samples). Budgets are split (D84/D85/D90/D94–D96): authority 28,120/28,500
-  SLOC (`session/mod.rs` raw 6,368/6,600) and adapter Rust SLOC/shim lines/
-  adapter binary sizes measured separately (`ADAPTER_*` in `lab/budgets.env`;
-  fresh `budget-1798353436` PASS: adapter Rust 1,598/1,600 SLOC = bin 790 +
-  protocol 808 with the unchanged 1,600 ceiling; shim 730/800 lines; adapter
-  stripped 603,768 B; deployment 31,323/32,000 SLOC and 3,557,024/4,194,304 B
-  stripped; authority stripped 2,953,256 B; ready RSS 4,520 KiB).
+  samples). Budgets are split (D84/D85/D90/D94–D105): authority 29,166/29,250
+  SLOC (`session/mod.rs` raw 6,473/6,600; deliberate measured ceiling +250
+  from 29,000 for dwindle/gaps/border/config semantics, 84 headroom) and
+  adapter Rust 1,599/1,600 SLOC (`bin 790 + protocol 809`), shim 753/800
+  lines, renderer 1,787/1,800, nested presenter 1,133/1,200, deployment
+  33,685/34,000 SLOC; fresh `budget-1798385776` / `footprint-1798385813` PASS:
+  adapter stripped 615,176 B; deployment stripped 3,640,720/4,194,304 B;
+  authority stripped 3,025,544 B; ready RSS 4,592 KiB).
 - **Honest open gaps / non-claims:** no full Omarchy config compatibility;
+  only the closed minimal WM config keys above are parsed (solid first active
+  border color only, alpha/gradient/angle/rounding/shadow/blur unsupported,
+  no per-side gaps, no `dwindle:force_split`/`smart_split`/`split_bias`/
+  `preserve_split`/`use_active_for_splits`, no manual resize/layoutmsg);
   window rules/monitors/layers/animations/curves/gestures/env effects,
   timers/events, arbitrary Lua callbacks, `hyprctl`/`.socket*`/
   `omarchy-shell` IPC, Quickshell, PAM/lock UI, Xwayland, portals/clipboard/

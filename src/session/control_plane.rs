@@ -548,6 +548,19 @@ impl SessionState {
         self.control_common(&mut b, "inspect");
         b.label("target", "policies");
         b.bool("wm_enabled", self.config.wm_enabled);
+        let cfg = self.wm.config();
+        b.label("wm_layout_policy", self.wm.layout_label());
+        b.u64("wm_gaps_in", u64::from(cfg.gaps_in));
+        b.u64("wm_gaps_out", u64::from(cfg.gaps_out));
+        b.u64("wm_border_size", u64::from(cfg.border_size));
+        b.label(
+            "wm_col_active_border",
+            &format!("{:06x}", cfg.active_border),
+        );
+        b.label(
+            "wm_col_inactive_border",
+            &format!("{:06x}", cfg.inactive_border),
+        );
         b.u64("workspace_count", WORKSPACE_COUNT as u64);
         b.label(
             "snapshot_transport",

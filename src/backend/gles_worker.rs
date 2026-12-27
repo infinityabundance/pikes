@@ -62,6 +62,7 @@ fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.tile_width == b.tile_width
         && a.tile_height == b.tile_height
         && a.format == b.format
+        && a.border == b.border
 }
 
 /// A GL texture imported from an authority snapshot plus its placement
@@ -90,6 +91,9 @@ impl GlesLayer {
                 .meta
                 .pixel_len()
                 .is_some_and(|len| len > 0 && !layer_rect(&self.meta).is_empty())
+            && (self.meta.border.width == 0
+                || (self.meta.width >= self.meta.tile_width
+                    && self.meta.height >= self.meta.tile_height))
     }
 }
 
@@ -103,6 +107,7 @@ pub struct GlesCompositor {
     renderer: GlesRenderer,
     target: GlesTexture,
     background: GlesTexture,
+    solid: std::collections::BTreeMap<u32, GlesTexture>,
     width: u32,
     height: u32,
 }
@@ -192,6 +197,7 @@ impl GlesCompositor {
             renderer,
             target,
             background,
+            solid: std::collections::BTreeMap::new(),
             width,
             height,
         })
@@ -248,10 +254,27 @@ impl GlesCompositor {
         let w = width as i32;
         let h = height as i32;
         let full = Rectangle::from_size(Size::from((w, h)));
+        for layer in layers {
+            let rgb = layer.meta.border.rgb;
+            if layer.meta.border.width > 0 && !self.solid.contains_key(&rgb) {
+                let px = [
+                    (rgb & 0xFF) as u8,
+                    ((rgb >> 8) & 0xFF) as u8,
+                    ((rgb >> 16) & 0xFF) as u8,
+                    0xFF,
+                ];
+                let tex = self
+                    .renderer
+                    .import_memory(&px, Fourcc::Xrgb8888, Size::from((1, 1)), false)
+                    .map_err(|e| format!("GL border import: {e}"))?;
+                self.solid.insert(rgb, tex);
+            }
+        }
         let Self {
             renderer,
             target,
             background,
+            solid,
             ..
         } = self;
 
@@ -276,7 +299,53 @@ impl GlesCompositor {
                     &[],
                 )
                 .map_err(|e| format!("GL background draw: {e}"))?;
+            let clip_band =
+                |x0: i32, y0: i32, x1: i32, y1: i32| -> Option<Rectangle<i32, Physical>> {
+                    let x0 = x0.max(0);
+                    let y0 = y0.max(0);
+                    let x1 = x1.min(w);
+                    let y1 = y1.min(h);
+                    (x1 > x0 && y1 > y0)
+                        .then(|| Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()))
+                };
             for layer in layers {
+                let bw = layer.meta.border.width.min(i32::MAX as u32) as i32;
+                if bw > 0 {
+                    let ix0 = layer.meta.x;
+                    let iy0 = layer.meta.y;
+                    let ix1 = ix0.saturating_add(layer.meta.tile_width.min(i32::MAX as u32) as i32);
+                    let iy1 =
+                        iy0.saturating_add(layer.meta.tile_height.min(i32::MAX as u32) as i32);
+                    let Some(tex) = solid.get(&layer.meta.border.rgb) else {
+                        continue;
+                    };
+                    let bands = [
+                        (ix0 - bw, iy0 - bw, ix1 + bw, iy0),
+                        (ix0 - bw, iy1, ix1 + bw, iy1 + bw),
+                        (ix0 - bw, iy0, ix0, iy1),
+                        (ix1, iy0, ix1 + bw, iy1),
+                    ];
+                    for (x0, y0, x1, y1) in bands {
+                        let Some(dest) = clip_band(x0, y0, x1, y1) else {
+                            continue;
+                        };
+                        let src = Rectangle::from_size(Size::from((1, 1))).to_f64();
+                        let local = Rectangle::from_size(dest.size);
+                        frame
+                            .render_texture_from_to(
+                                tex,
+                                src,
+                                dest,
+                                std::slice::from_ref(&local),
+                                std::slice::from_ref(&local),
+                                Transform::Normal,
+                                1.0,
+                                None,
+                                &[],
+                            )
+                            .map_err(|e| format!("GL border draw: {e}"))?;
+                    }
+                }
                 // Destination tile clip: the drawn region is the intersection of
                 // the source buffer and the destination tile at the layer origin.
                 let drawn_w = layer
@@ -1016,6 +1085,7 @@ mod tests {
             tile_height: 120,
             format: PixelFormat::Xrgb8888,
             stack: 0,
+            border: crate::core::BorderStyle::default(),
         };
         let meta2 = LayerMeta {
             surface: SurfaceKey {
@@ -1032,6 +1102,7 @@ mod tests {
             tile_height: 30,
             format: PixelFormat::Xrgb8888,
             stack: 1,
+            border: crate::core::BorderStyle::default(),
         };
         let px1 = xrgb_pattern(160, 120, 1);
         let px2 = xrgb_pattern(40, 30, 9);

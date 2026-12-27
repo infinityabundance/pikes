@@ -167,6 +167,13 @@ impl PixelFormat {
     }
 }
 
+/// Solid border ring drawn around a layer's destination tile (0 = none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BorderStyle {
+    pub width: u32,
+    pub rgb: u32,
+}
+
 /// One composited layer described entirely by metadata and resource ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layer {
@@ -184,6 +191,7 @@ pub struct Layer {
     pub tile_width: u32,
     pub tile_height: u32,
     pub format: PixelFormat,
+    pub border: BorderStyle,
 }
 
 impl Layer {
@@ -198,6 +206,7 @@ impl Layer {
             || self.tile_height == 0
             || self.tile_width > MAX_SURFACE_DIM
             || self.tile_height > MAX_SURFACE_DIM
+            || self.border.width > 64
         {
             return Err(StateError::InvalidGeometry);
         }
@@ -1743,6 +1752,7 @@ mod tests {
             tile_width: 16,
             tile_height: 16,
             format: PixelFormat::Xrgb8888,
+            border: BorderStyle::default(),
         }
     }
 
@@ -2514,6 +2524,7 @@ mod tests {
                                 } else {
                                     PixelFormat::Argb8888
                                 },
+                                border: BorderStyle::default(),
                             },
                         }
                     }

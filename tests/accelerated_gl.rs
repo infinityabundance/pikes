@@ -201,6 +201,7 @@ fn gl_worker_real_client_pixel_oracle_and_two_processes() {
             tile_height: FIXTURE_HEIGHT,
             format: PixelFormat::Xrgb8888,
             stack: 0,
+            border: pikes::core::BorderStyle::default(),
         };
         let mut reference = vec![0u8; (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize];
         assert!(compose_views_into(
@@ -1112,6 +1113,106 @@ fn latency_stats(ns: &[u64]) -> LatencyStats {
 }
 
 #[test]
+fn gl_border_ring_and_content_match_software_composition() {
+    let mut comp = GlesCompositor::new(OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("GL compositor");
+    let metas = [
+        LayerMeta {
+            surface: SurfaceKey {
+                connection: ConnectionId(1),
+                surface: 1,
+            },
+            snapshot: pikes::core::SnapshotId(1),
+            generation: 1,
+            width: 141,
+            height: 216,
+            x: 12,
+            y: 12,
+            tile_width: 141,
+            tile_height: 216,
+            format: PixelFormat::Xrgb8888,
+            stack: 0,
+            border: pikes::core::BorderStyle {
+                width: 2,
+                rgb: 0x33ccff,
+            },
+        },
+        LayerMeta {
+            surface: SurfaceKey {
+                connection: ConnectionId(1),
+                surface: 2,
+            },
+            snapshot: pikes::core::SnapshotId(2),
+            generation: 1,
+            width: 80,
+            height: 60,
+            x: 0,
+            y: 0,
+            tile_width: 141,
+            tile_height: 120,
+            format: PixelFormat::Xrgb8888,
+            stack: 1,
+            border: pikes::core::BorderStyle {
+                width: 2,
+                rgb: 0x595959,
+            },
+        },
+    ];
+    let pixels: Vec<Vec<u8>> = vec![fixture_pixels(3, 141, 216), fixture_pixels(9, 80, 60)];
+    let gl_layers: Vec<_> = metas
+        .iter()
+        .zip(&pixels)
+        .map(|(meta, px)| comp.import_layer(meta, px).expect("GL import"))
+        .collect();
+    let refs: Vec<&pikes::backend::gles_worker::GlesLayer> = gl_layers.iter().collect();
+    let mut gl_out = Vec::new();
+    comp.render_layers(&refs, &mut gl_out)
+        .expect("GL render borders");
+    let views: Vec<LayerView<'_>> = metas
+        .iter()
+        .zip(&pixels)
+        .map(|(meta, px)| LayerView {
+            meta: *meta,
+            pixels: px,
+        })
+        .collect();
+    let mut sw_out = vec![0u8; (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize];
+    assert!(compose_views_into(
+        &mut sw_out,
+        OUTPUT_WIDTH,
+        OUTPUT_HEIGHT,
+        &views
+    ));
+    assert_eq!(gl_out.len(), sw_out.len());
+    let mismatches = gl_out.iter().zip(&sw_out).filter(|(a, b)| a != b).count();
+    assert_eq!(
+        mismatches, 0,
+        "GL border/background/content composition must match software byte-for-byte"
+    );
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * OUTPUT_WIDTH + x) * 4) as usize;
+        gl_out[i..i + 4].try_into().unwrap()
+    };
+    assert_eq!(px(10, 100), [0xff, 0xcc, 0x33, 0xff], "active border left");
+    assert_eq!(
+        px(154, 100),
+        [0xff, 0xcc, 0x33, 0xff],
+        "active border right"
+    );
+    assert_eq!(px(100, 10), [0xff, 0xcc, 0x33, 0xff], "active border top");
+    assert_eq!(
+        px(100, 229),
+        [0xff, 0xcc, 0x33, 0xff],
+        "active border bottom"
+    );
+    let src = fixture_pixels(3, 141, 216);
+    let src_i = ((88 * 141 + 88) * 4) as usize;
+    assert_eq!(
+        px(100, 100),
+        [src[src_i], src[src_i + 1], src[src_i + 2], src[src_i + 3]]
+    );
+}
+
+#[test]
 fn gl_monolithic_control_and_split_worker_timing() {
     const WARMUP: usize = 20;
     const FRAMES: usize = 200;
@@ -1154,6 +1255,7 @@ fn gl_monolithic_control_and_split_worker_timing() {
         tile_height: FIXTURE_HEIGHT,
         format: PixelFormat::Xrgb8888,
         stack: 0,
+        border: pikes::core::BorderStyle::default(),
     };
     let mut pixels = Vec::new();
     let mut frame_buf = Vec::new();

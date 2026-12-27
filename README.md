@@ -153,8 +153,9 @@ seat/input (session lock only as the bounded M1.4 subset), Omarchy/Quickshell
 shell compatibility or diagnostic/model process**. The working tree also adds **M1.2 minimal authority-owned keyboard
 tiling, focus and workspace management** (`./lab/run wm-court`,
 `./lab/run native-commands-court`, `tests/wm_court.rs`, `tests/wm.rs`,
-opt-in `--wm` session flag, D41/D88): ten workspaces, deterministic gapless
-non-overlapping column tiling, deterministic bounded floating/fullscreen
+opt-in `--wm` session flag, D41/D88): ten workspaces, deterministic dwindle
+binary-tree tiling over the usable area with minimal closed gaps/focus border
+config from the pinned Omarchy Lua config (D103–D105), deterministic bounded floating/fullscreen
 geometry/stacking, directional focus/swap, close request and a shared typed
 `WmCommand` reducer, authority-owned `Alt+h/l` focus, `Alt+Shift+h/l` swap,
 `Alt+arrows` directional focus/swap, `Alt+1..9/0` workspace-switch,
@@ -171,9 +172,9 @@ directional/API focus on an obscured target atomically transfers fullscreen to
 the target, matching pinned Hyprland+Omarchy option 1 in guest probe
 `compat-court-1798353205`; mapping behind fullscreen does not steal focus — an
 explicit documented Pikes difference; rollback/worker recovery preserve it),
-xdg_toplevel tile/float/fullscreen geometry and `activated`/`fullscreen`
-configures with xdg-shell configure/ack
-enforcement, destination tile clipping metadata (IPC v4 with atomic
+xdg_toplevel tile/float/fullscreen geometry and native-endian `u32` tiled-edge
+`5 6 7 8` (v2 clients)/`activated`/`fullscreen` configures with xdg-shell configure/ack
+enforcement, destination tile clipping metadata (IPC v5 with atomic
 `Scene`/`SceneArena` transactions, explicit authority stacking order,
 unchanged-layer import reuse and damage-limited recomposition; D45), atomic all-or-nothing layout/visibility/
 commit transactions under in-flight backpressure (one coalesced bounded target),
@@ -187,8 +188,8 @@ configure/ack, and worker layers are stored/composed in authority order
 (verified against the tests-only scalar oracle) rather than sorted by surface
 id. This is **minimal keyboard tiling/focus/workspaces
 only and opt-in**: deterministic minimal float/fullscreen/ten-workspace
-semantics shared by bindings/Lua/control-plane, no configurable floating
-rules/gaps setting, no full WM config, no seat/login (and no session lock
+semantics shared by bindings/Lua/control-plane, minimal closed gaps/border
+config only, no configurable floating rules or full WM config, no seat/login (and no session lock
 beyond the bounded M1.4 subset), no physical GPU/input, no multi-output or
 broad WM/Hyprland/Quickshell compatibility. The working tree also adds **M1.3
 minimal real layer-shell panel, exclusive zones, explicit stacking, Omarchy
@@ -492,7 +493,7 @@ This is not a daily-driver compositor yet.
   on a headless `HEADLESS-1` output (default 320×240; startup
   `--output-size WxH` is validated by D93): `wl_compositor`,
   `wl_surface`, `wl_shm` (ARGB8888/XRGB8888), `wl_output`, a minimal direct
-  `xdg-shell` v1 toplevel subset (popups explicitly rejected), the M1
+  `xdg-shell` toplevel subset (`xdg_wm_base` v2 global, v1 clients supported; popups explicitly rejected), the M1
   synthetic headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no
   physical devices; contract in `docs/contracts.md` §17), and the M1.1 minimal
   `wl_data_device_manager` v3 object graph (no clipboard/DnD transfer) plus
@@ -554,14 +555,19 @@ This is not a daily-driver compositor yet.
   ten workspaces and up to 16 windows with stable per-workspace order and
   remembered focus, deterministic bounded floating/fullscreen state, a closed
   shared `WmCommand` reducer and close requests. Tiling is deterministic and
-  gapless: a single window fills `W×H` (default 320×240; startup
-  `--output-size WxH` validated per D93); N≥2 tiled windows split into equal
-  columns `base=W/N` at `x=base*i` with the last window absorbing the remainder;
-  floating windows use a bounded centered 2/3 usable-area rect cascaded 16 px,
-  fullscreen uses the full output, stacking is tiled < floating < fullscreen
-  (layer top/overlay still above); no gaps/settings.
-  The authority sends tile-size + `activated` xdg_toplevel configures on the
-  existing serial/ack path, tags layers with destination tile metadata so the
+  gapless outside configured `gaps_in`/`gaps_out` and focus borders: a single
+  window fills the usable area inset by `gaps_out` (default 320×240; startup
+  `--output-size WxH` validated per D93); a deterministic dwindle tree splits
+  the focused/else last-presentable anchor leaf side-by-side when `w>h` else
+  top/bottom, with removal collapsing into the sibling and swap/workspace/
+  float/fullscreen preserving/restoring tiling; floating windows use a bounded
+  centered 2/3 usable-area rect cascaded 16 px, fullscreen uses the full output
+  (suppressing gaps/border), stacking is tiled < floating < fullscreen
+  (layer top/overlay still above). Minimal style config from the adapter sets
+  `gaps_in`/`gaps_out`/`border_size`/active/inactive solid colors; border rings
+  and gap background compose identically in software/GL/nested.
+  The authority sends tile-size + `5 6 7 8` tiled-edge (bound v2) + `activated`/
+  `fullscreen` xdg_toplevel configures on the existing serial/ack path, tags layers with destination tile + border metadata so the
   software/GL worker clips `min(source,tile)` without snapshot copies, and
   excludes non-current workspaces' layers/snapshots retained in core while
   excluding them from the worker scene, `Hello` restoration and input
@@ -1131,17 +1137,18 @@ This is not a daily-driver compositor yet.
   seatd/logind/libseat/VT switching, production seat management and DRM-master
   mediation remain unimplemented.
 - **No broad window management**: M1.2 `--wm` is an opt-in minimal keyboard
-  tiling/focus/workspace layer (10 workspaces, equal columns, deterministic
+  tiling/focus/workspace layer (10 workspaces, deterministic dwindle tiling,
+  minimal closed gaps/focus border config, deterministic
   bounded per-window float/fullscreen/directional focus/close, default Alt
   table replaced entirely by any validated configured table, atomic follow
-  move-to-workspace, D94 usable-area focus geometry and D96 fullscreen focus
+  move-to-workspace, D94 usable-area focus geometry, D96 fullscreen focus
   takeover). The external real-Lua adapter can install a validated subset of
   Omarchy keybinding records (44 native actions + 58 opaque external-command
-  aliases from the pinned config) atomically into the authority, with bounded
+  aliases from the pinned config) plus closed style config atomically into the authority, with bounded
   trusted read `io.popen` probes preserving real exit/signal/timeout status vs
   discovery denial; there is no general Hyprland
   config parser, full bind syntax/
-  mousebinds/options, configurable floating layout rules, gaps setting,
+  mousebinds/options, arbitrary layouts, per-side gaps/gradients/decoration,
   tags/special workspaces, multi-output/hotplug, full layer-shell/popups/IME,
   window rules, focus/urgency stacks or Hyprland/Quickshell compatibility. WM
   regular tiles remain non-overlapping; explicit overlapping layer stacking is
@@ -1731,6 +1738,75 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   induction NOT RUN (gaps documented); compat-court guest NOT RUN (no compat
   script change; pinned `compat-court-1798353205` reference remains).
 
+## D103–D105 dwindle layout parity, minimal gaps/borders and xdg-shell tiled states (fresh bounded lab)
+
+- **Implemented:** pure deterministic binary dwindle tree in `src/core/wm.rs`
+  (focused/else last-presentable anchor split side-by-side when `w>h` else
+  top/bottom; collapse/swap/workspace re-insert/float/fullscreen
+  preserve/restore tiling) as the default/only layout (`layout_label=dwindle`);
+  closed `WmConfig` (`gaps_in`/`gaps_out` ≤100, `border_size` ≤20,
+  active/inactive RGB) installed atomically with bindings through adapter
+  protocol v3 (`hello 3`, optional `cfg key value` lines, shim `cfgval`) from
+  the pinned Omarchy Lua config (`general.layout=dwindle`, 5/10/2,
+  `33ccff`/`595959`; defaults zero); solid focus border rings + gap background
+  composed deterministically in software/GL/nested (IPC v5 layer border
+  metadata, status/control `inspect policies` fields, fullscreen suppresses
+  border/gaps, layers/lock none); `xdg_wm_base` v2 sends native-endian `u32`
+  tiled-edge states `5 6 7 8` for tiled non-fullscreen v2 clients (omitted for
+  v1), `2` fullscreen, `4` activated, dedup/clear on float/fullscreen/unmap/
+  remap. Honest limits: minimal dwindle/gaps/borders only, no force_split/
+  smart_split/split_bias/preserve_split=false/manual resize/layoutmsg/master/
+  scrolling/pseudotile, no decoration/gradient/per-side gaps/animation/rules/
+  monitors, initial configure remains `0 0 []`, no maximized state `1`;
+  floating rect unchanged; synthetic QEMU TCG guest Hyprland/llvmpipe only.
+- **Reference differential:** `compat-court-1798386085` (`--mode all`, pinned
+  Hyprland 0.57.2 `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947` + unmodified
+  pinned Omarchy config, guest 320×240): `omarchy_config_ready=1`, empty
+  configerrors, options `general.layout=dwindle`, gaps_in=5, gaps_out=10,
+  border_size=2, force_split=2, preserve_split=true; reference N1..5 geometry
+  matched by Pikes configured through the pinned Lua adapter:
+  `dwindle_reference_compare=matched=15 mismatched=0 missing=0
+  reference_rows=15`; reference configures `5 6 7 8 1 4`, Pikes
+  `5 6 7 8 4`; comparison remains 88 rows 13 MATCH/67 DIFF/7 UNKNOWN/1 ARCH
+  DIFFERENCE; release compat gate remains separate honest FAIL/OPEN.
+- **Nested guest court:** `nested-court-1798385828` PASS (seed 20261225,
+  17 screenshots, 54 transcript lines): three real windows dwindle-tiled
+  1280×720 (`foot-a:0,0,640x720 foot-b:640,0,640x360
+  seat-client:640,360,640x360`), pinned Lua style `5/10/2` active `33ccff`
+  inactive `595959`, exact active/inactive border+gap pixels before/after
+  worker kill (`lua_style_pixels ... focus_geom=962,367,306,341
+  inactive_geom=647,367,301,341`), `SUPER+RETURN` fourth terminal, full
+  interactive transcript steps.
+- **Fresh validation:** doctor PASS (`doctor-1798385776`); fmt-fix/fmt PASS;
+  clippy PASS (`clippy-1798385606`), feature seam 15/15
+  (`seam-1798385611`), GL seam 6/6 incl. border parity
+  (`gl-seam-1798385628`); default suite **331 passed / 0 failed / 32 ignored**
+  (`test-1798385673`; `tests/wm.rs` 21, `compat_lua_adapter` 16,
+  `control_plane` 11, `architecture_budget` 4, `bench` 17,
+  `presenter_nested` 6); faults **101/101 copy + 101/101 arena**
+  (`faults-1798385727`); courts PASS: wm 2/2 (`wm-court-1798385729`),
+  lua-adapter 1/1 (`lua-adapter-court-1798385730`), native-commands 1/1
+  (`native-commands-court-1798385739`), control-plane 4/4
+  (`control-plane-court-1798385740`), app 2/2 (`app-court-1798385748`),
+  layer 2/2 (`layer-court-1798385749`), lock 4/4 (`lock-court-1798385750`),
+  fallback 7/7 (`fallback-court-1798385752`), omarchy 1/1
+  (`omarchy-court-1798385758`), session-fallback 13/13
+  (`session-fallback-court-1798385760`); integrated 1,000 smoke
+  **1000/1000** (`faults-extended-1798385482`, wall 12,683 ms,
+  `forbidden_frames_total=0`); TCG guest `drm-session-court --count 2` PASS
+  (`drm-session-court-1798386156`, synthetic VKMS/writeback only); budget PASS
+  (`budget-1798385776`: authority **29,166/29,250 SLOC** in 37 files, 84
+  headroom, deliberate documented +250 ceiling; renderer 1,787/1,800, nested
+  presenter 1,133/1,200, adapter Rust 1,599/1,600, shim 753/800, deployment
+  33,685/34,000, focused control ceilings hold, ready RSS 4,592/6,144 KiB,
+  idle 0/0, perf-court PASS `perf-court-1798385818`); footprint PASS
+  (`footprint-1798385813`: authority 29,171,264/3,025,544 B stripped, adapter
+  2,074,800/615,176 B, combined 3,640,720/4,194,304 B, baseline RSS
+  4,740 KiB, deps 64/70); bench 17/17 (`bench-1798385813`). Full 100k and
+  compat release gate NOT RUN (recovery/epoch state machines unchanged;
+  bounded smoke and courts pass; gate remains honest FAIL/OPEN); real
+  Omarchy shell/IPC/Xwayland/physical GPU NOT RUN.
+
 ## External real-Lua compatibility adapter vertical slice status (D82–D95)
 
 - **Strategy:** real pinned Lua 5.5.1 in the external adapter (no Lua subset
@@ -2109,7 +2185,7 @@ src/
   backend/seat_client.rs # guest-only deterministic SHM wl_seat proof client (non-default seat-court)
   backend/seat_court.rs  # guest-only seat/input court coordinator: stacking, WM, lock isolation, recovery (non-default seat-court)
   session/mod.rs         # authority event loop orchestration, supervision, snapshots, outbound queue (<=7000 lines)
-  session/wayland.rs     # Smithay handlers + minimal xdg-shell v1 + synthetic wl_seat v5 subset + bounded title/app_id
+  session/wayland.rs     # Smithay handlers + minimal xdg-shell toplevel v1/v2 + synthetic wl_seat v5 subset + bounded title/app_id
   session/{control,control_plane,status,input_source,trust,lock_auth,in_process,snapshot}.rs # extracted control-plane/format/trust/snapshot helpers
   control_cli.rs         # canonical six-operation CLI parsing/human rendering (--json emits canonical response)
   core/control.rs        # single canonical control protocol schema/action/error/limits/JSON parser+builder (deny unsafe)

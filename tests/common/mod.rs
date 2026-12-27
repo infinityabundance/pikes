@@ -132,6 +132,50 @@ pub fn expected_solid_scene_sized(layers: &[SolidLayer], output_w: u32, output_h
     out
 }
 
+/// Independent prediction of a solid scene with optional solid border rings
+/// `(border_width, 0xRRGGBB)` around each layer's destination tile.
+pub fn expected_solid_scene_with_borders(layers: &[(SolidLayer, Option<(u32, u32)>)]) -> Vec<u8> {
+    let mut out = expected_empty_output();
+    let out_w = OUTPUT_WIDTH as i32;
+    let out_h = OUTPUT_HEIGHT as i32;
+    let mut paint = |x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3]| {
+        for oy in y0.max(0)..y1.min(out_h) {
+            for ox in x0.max(0)..x1.min(out_w) {
+                let i = ((oy as usize) * OUTPUT_WIDTH as usize + ox as usize) * 4;
+                out[i..i + 4].copy_from_slice(&[color[0], color[1], color[2], 0xFF]);
+            }
+        }
+    };
+    for (layer, border) in layers {
+        if let Some((bw, rgb)) = border.filter(|(bw, _)| *bw > 0) {
+            let b = bw as i32;
+            let ix0 = layer.x;
+            let iy0 = layer.y;
+            let ix1 = ix0 + layer.tile_w as i32;
+            let iy1 = iy0 + layer.tile_h as i32;
+            let color = [
+                (rgb & 0xFF) as u8,
+                ((rgb >> 8) & 0xFF) as u8,
+                ((rgb >> 16) & 0xFF) as u8,
+            ];
+            paint(ix0 - b, iy0 - b, ix1 + b, iy0, color);
+            paint(ix0 - b, iy1, ix1 + b, iy1 + b, color);
+            paint(ix0 - b, iy0, ix0, iy1, color);
+            paint(ix1, iy0, ix1 + b, iy1, color);
+        }
+        let w = layer.tile_w.min(layer.src_w) as i32;
+        let h = layer.tile_h.min(layer.src_h) as i32;
+        paint(
+            layer.x,
+            layer.y,
+            layer.x + w,
+            layer.y + h,
+            [layer.color[0], layer.color[1], layer.color[2]],
+        );
+    }
+    out
+}
+
 /// One `zwlr_layer_surface_v1.configure` event observed by a client fixture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayerConfigureRecord {
@@ -1230,7 +1274,7 @@ pub struct PointerAxisRecord {
 pub struct ToplevelConfigureRecord {
     pub width: i32,
     pub height: i32,
-    pub states: Vec<u8>,
+    pub states: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -1461,7 +1505,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
             } => state.toplevel_configures.push(ToplevelConfigureRecord {
                 width,
                 height,
-                states,
+                states: states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| u32::from_ne_bytes(*chunk))
+                    .collect(),
             }),
             xdg_toplevel::Event::Close => {
                 state.toplevel_closes = state.toplevel_closes.saturating_add(1);
@@ -2266,6 +2315,19 @@ pub struct WmFixtureClient {
 
 impl WmFixtureClient {
     pub fn connect(socket_path: &Path, with_seat: bool) -> Result<Self, String> {
+        Self::connect_with_wm_base(socket_path, with_seat, 2)
+    }
+
+    /// Connect binding `xdg_wm_base` at version 1 (no tiled edge states).
+    pub fn connect_wm_base_v1(socket_path: &Path, with_seat: bool) -> Result<Self, String> {
+        Self::connect_with_wm_base(socket_path, with_seat, 1)
+    }
+
+    fn connect_with_wm_base(
+        socket_path: &Path,
+        with_seat: bool,
+        wm_base_max: u32,
+    ) -> Result<Self, String> {
         let stream = std::os::unix::net::UnixStream::connect(socket_path)
             .map_err(|e| format!("connect: {e}"))?;
         let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
@@ -2280,7 +2342,7 @@ impl WmFixtureClient {
             .bind(&qh, 1..=1, ())
             .map_err(|e| format!("bind shm: {e:?}"))?;
         let wm_base: xdg_wm_base::XdgWmBase = globals
-            .bind(&qh, 1..=1, ())
+            .bind(&qh, 1..=wm_base_max, ())
             .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
         let (seat, keyboard, pointer) = if with_seat {
             let seat: wl_seat::WlSeat = globals
@@ -2477,6 +2539,31 @@ impl WmFixtureClient {
             |s| s.toplevel_configures.len() >= count,
             timeout,
             &format!("xdg_toplevel configure count {count}"),
+        )
+    }
+
+    /// Wait until the most recent xdg_toplevel configure matches `width` x
+    /// `height` and the exact state wire list.
+    pub fn wait_toplevel_configure_states(
+        &mut self,
+        width: i32,
+        height: i32,
+        states: &[u32],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| {
+                s.toplevel_configures.last().is_some_and(|configure| {
+                    configure.width == width
+                        && configure.height == height
+                        && configure.states == states
+                })
+            },
+            timeout,
+            &format!("xdg_toplevel configure {width}x{height} states={states:?}"),
         )
     }
 

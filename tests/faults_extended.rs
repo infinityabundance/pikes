@@ -3506,25 +3506,200 @@ fn wm_junk_color(color: [u8; 4]) -> [u8; 4] {
     )
 }
 
-fn wm_tile(n: usize, index: usize) -> (i32, u32, u32) {
-    assert!(n > 0 && index < n);
-    let w = OUTPUT_WIDTH as i32;
-    if n == 1 {
-        return (0, OUTPUT_WIDTH, 240);
+#[derive(Clone)]
+enum WmNode {
+    Leaf(usize),
+    Split {
+        split_top: bool,
+        first: Box<WmNode>,
+        second: Box<WmNode>,
+    },
+}
+
+impl WmNode {
+    fn contains(&self, id: usize) -> bool {
+        match self {
+            Self::Leaf(k) => *k == id,
+            Self::Split { first, second, .. } => first.contains(id) || second.contains(id),
+        }
     }
-    let base = w / n as i32;
-    let width = if index + 1 == n {
-        (w - base * (n as i32 - 1)) as u32
-    } else {
-        base as u32
-    };
-    (base * index as i32, width, 240)
+
+    fn first_leaf(&self) -> Option<usize> {
+        match self {
+            Self::Leaf(k) => Some(*k),
+            Self::Split { first, .. } => first.first_leaf(),
+        }
+    }
+
+    fn leaf_box(&self, id: usize, x: f64, y: f64, w: f64, h: f64) -> Option<(f64, f64, f64, f64)> {
+        match self {
+            Self::Leaf(k) => (*k == id).then_some((x, y, w, h)),
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => {
+                if *split_top {
+                    first
+                        .leaf_box(id, x, y, w, h / 2.0)
+                        .or_else(|| second.leaf_box(id, x, y + h / 2.0, w, h - h / 2.0))
+                } else {
+                    first
+                        .leaf_box(id, x, y, w / 2.0, h)
+                        .or_else(|| second.leaf_box(id, x + w / 2.0, y, w - w / 2.0, h))
+                }
+            }
+        }
+    }
+
+    fn layout(&self, x: f64, y: f64, w: f64, h: f64, out: &mut Vec<(usize, i32, i32, u32, u32)>) {
+        match self {
+            Self::Leaf(k) => {
+                let x0 = x.round() as i32;
+                let y0 = y.round() as i32;
+                let x1 = (x + w).round() as i32;
+                let y1 = (y + h).round() as i32;
+                out.push((*k, x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32));
+            }
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => {
+                if *split_top {
+                    first.layout(x, y, w, h / 2.0, out);
+                    second.layout(x, y + h / 2.0, w, h - h / 2.0, out);
+                } else {
+                    first.layout(x, y, w / 2.0, h, out);
+                    second.layout(x + w / 2.0, y, w - w / 2.0, h, out);
+                }
+            }
+        }
+    }
+
+    fn insert_at(self, anchor: usize, id: usize, split_top: bool) -> Self {
+        match self {
+            Self::Leaf(k) if k == anchor => Self::Split {
+                split_top,
+                first: Box::new(Self::Leaf(k)),
+                second: Box::new(Self::Leaf(id)),
+            },
+            Self::Split {
+                split_top: st,
+                first,
+                second,
+            } => {
+                if first.contains(anchor) {
+                    Self::Split {
+                        split_top: st,
+                        first: Box::new(first.insert_at(anchor, id, split_top)),
+                        second,
+                    }
+                } else if second.contains(anchor) {
+                    Self::Split {
+                        split_top: st,
+                        first,
+                        second: Box::new(second.insert_at(anchor, id, split_top)),
+                    }
+                } else {
+                    Self::Split {
+                        split_top: st,
+                        first,
+                        second,
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn remove_leaf(self, id: usize) -> (Option<Self>, bool) {
+        match self {
+            Self::Leaf(k) => {
+                if k == id {
+                    (None, true)
+                } else {
+                    (Some(Self::Leaf(k)), false)
+                }
+            }
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => {
+                let (new_first, hit) = first.remove_leaf(id);
+                if hit {
+                    return match new_first {
+                        Some(f) => (
+                            Some(Self::Split {
+                                split_top,
+                                first: Box::new(f),
+                                second,
+                            }),
+                            true,
+                        ),
+                        None => (Some(*second), true),
+                    };
+                }
+                let Some(first) = new_first else {
+                    return (None, false);
+                };
+                let (new_second, hit2) = second.remove_leaf(id);
+                if hit2 {
+                    return match new_second {
+                        Some(s) => (
+                            Some(Self::Split {
+                                split_top,
+                                first: Box::new(first),
+                                second: Box::new(s),
+                            }),
+                            true,
+                        ),
+                        None => (Some(first), true),
+                    };
+                }
+                let Some(second) = new_second else {
+                    return (None, false);
+                };
+                (
+                    Some(Self::Split {
+                        split_top,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    }),
+                    false,
+                )
+            }
+        }
+    }
+
+    fn swap_leaves(self, a: usize, b: usize) -> Self {
+        match self {
+            Self::Leaf(k) => Self::Leaf(if k == a {
+                b
+            } else if k == b {
+                a
+            } else {
+                k
+            }),
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => Self::Split {
+                split_top,
+                first: Box::new(first.swap_leaves(a, b)),
+                second: Box::new(second.swap_leaves(a, b)),
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
 struct WmTestModel {
     current: usize,
     order: [Vec<usize>; 2],
+    trees: [Option<WmNode>; 2],
     focus: [Option<usize>; 2],
     colors: Vec<[u8; 4]>,
     keys: Vec<String>,
@@ -3536,6 +3711,7 @@ impl WmTestModel {
         Self {
             current: 0,
             order: [Vec::new(), Vec::new()],
+            trees: [None, None],
             focus: [None, None],
             colors,
             keys: vec![String::new(); n],
@@ -3549,6 +3725,29 @@ impl WmTestModel {
     fn map(&mut self, id: usize) {
         let ws = self.current;
         assert!(!self.order[ws].contains(&id));
+        let hint = self.focus[ws];
+        let Some(tree) = self.trees[ws].take() else {
+            self.trees[ws] = Some(WmNode::Leaf(id));
+            self.order[ws].push(id);
+            self.focus[ws] = Some(id);
+            self.keys[id].clear();
+            return;
+        };
+        let anchor = hint
+            .filter(|k| tree.contains(*k))
+            .or_else(|| {
+                self.order[ws]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|k| tree.contains(*k))
+            })
+            .or_else(|| tree.first_leaf())
+            .expect("non-empty tree leaf");
+        let split_top = tree
+            .leaf_box(anchor, 0.0, 0.0, OUTPUT_WIDTH as f64, 240.0)
+            .is_some_and(|(_, _, w, h)| w <= h);
+        self.trees[ws] = Some(tree.insert_at(anchor, id, split_top));
         self.order[ws].push(id);
         self.focus[ws] = Some(id);
         self.keys[id].clear();
@@ -3560,6 +3759,9 @@ impl WmTestModel {
                 continue;
             };
             self.order[ws].remove(index);
+            if let Some(tree) = self.trees[ws].take() {
+                self.trees[ws] = tree.remove_leaf(id).0;
+            }
             if self.focus[ws] == Some(id) {
                 self.focus[ws] = if self.order[ws].is_empty() {
                     None
@@ -3615,18 +3817,32 @@ impl WmTestModel {
         } else {
             (index + 1) % n
         };
+        let other = self.order[ws][neighbor];
         self.order[ws].swap(index, neighbor);
+        if let Some(tree) = self.trees[ws].take() {
+            self.trees[ws] = Some(tree.swap_leaves(focused, other));
+        }
         self.focus[ws] = Some(focused);
     }
 
+    fn geometry(&self, ws: usize, id: usize) -> (i32, i32, u32, u32) {
+        let Some(tree) = self.trees[ws].as_ref() else {
+            return (0, 0, 0, 0);
+        };
+        let mut out = Vec::new();
+        tree.layout(0.0, 0.0, OUTPUT_WIDTH as f64, 240.0, &mut out);
+        out.into_iter()
+            .find_map(|(k, x, y, w, h)| (k == id).then_some((x, y, w, h)))
+            .unwrap_or((0, 0, 0, 0))
+    }
+
     fn expected_ws(&self, ws: usize) -> Vec<u8> {
-        let n = self.order[ws].len();
-        let mut layers = Vec::with_capacity(n);
-        for (index, id) in self.order[ws].iter().enumerate() {
-            let (x, tile_w, tile_h) = wm_tile(n, index);
+        let mut layers = Vec::with_capacity(self.order[ws].len());
+        for id in &self.order[ws] {
+            let (x, y, tile_w, tile_h) = self.geometry(ws, *id);
             layers.push(SolidLayer {
                 x,
-                y: 0,
+                y,
                 tile_w,
                 tile_h,
                 src_w: WM_W,
@@ -3717,21 +3933,21 @@ fn wm_layout_error(model: &WmTestModel, st: &BTreeMap<String, String>) -> Option
     }
     let mut index = 0usize;
     for ws in 0..2 {
-        let n = model.order[ws].len();
-        for (pos, id) in model.order[ws].iter().enumerate() {
+        for id in &model.order[ws] {
             let entry: &WmLayoutEntry = &layout[index];
             index += 1;
-            let (x, tile_w, tile_h) = wm_tile(n, pos);
+            let (x, y, tile_w, tile_h) = model.geometry(ws, *id);
             let focused = model.focus[ws] == Some(*id);
             let visible = ws == model.current;
             let expected = format!(
-                "ws={} x={x} tile={tile_w}x{tile_h} src={WM_W}x{WM_H} focused={focused} visible={visible}",
+                "ws={} x={x} y={y} tile={tile_w}x{tile_h} src={WM_W}x{WM_H} focused={focused} visible={visible}",
                 ws + 1
             );
             let got = format!(
-                "ws={} x={} tile={}x{} src={}x{} focused={} visible={} key={}",
+                "ws={} x={} y={} tile={}x{} src={}x{} focused={} visible={} key={}",
                 entry.workspace,
                 entry.x,
+                entry.y,
                 entry.tile_w,
                 entry.tile_h,
                 entry.src_w,
@@ -3742,7 +3958,7 @@ fn wm_layout_error(model: &WmTestModel, st: &BTreeMap<String, String>) -> Option
             );
             if entry.workspace != ws + 1
                 || entry.x != x
-                || entry.y != 0
+                || entry.y != y
                 || entry.tile_w != tile_w
                 || entry.tile_h != tile_h
                 || entry.src_w != WM_W
@@ -4288,7 +4504,7 @@ fn run_wm_multi_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtS
             0 | 1 => {
                 let next = cmd == 1;
                 wm_focus(&sess, next, &mut counts);
-                model.focus_step(next);
+                model.focus_step(!next);
                 wm.focus_commands += 1;
                 let st = wait_wm_layout(&sess, &model, "wm multi focus layout");
                 let new_focus = model.focus[0].expect("wm multi new focus");
@@ -4323,7 +4539,7 @@ fn run_wm_multi_court(range: Range<u64>, deadline: &Deadline, court: &mut CourtS
             2 | 3 => {
                 let next = cmd == 3;
                 wm_swap(&sess, next, &mut counts);
-                model.swap_step(next);
+                model.swap_step(!next);
                 wm.swap_commands += 1;
                 let _ = wait_wm_layout(&sess, &model, "wm multi swap layout");
                 let expected_swap = model.expected();
@@ -5518,7 +5734,7 @@ fn run_wm_backpressure_court(range: Range<u64>, deadline: &Deadline, court: &mut
         intended.colors[0] = try_colors[63];
         let swap_next = (rng.next() & 1) == 0;
         wm_swap(&sess, swap_next, &mut counts);
-        intended.swap_step(swap_next);
+        intended.swap_step(!swap_next);
         wm.swap_commands += 1;
         let st1 = sess.status();
         assert_eq!(field(&st1, "wm_tx_pending"), "1");
@@ -5540,7 +5756,7 @@ fn run_wm_backpressure_court(range: Range<u64>, deadline: &Deadline, court: &mut
         assert_wm_layout(&model, &st2, "wm bp second pending");
         let focus_next = (rng.next() & 1) == 0;
         wm_focus(&sess, focus_next, &mut counts);
-        intended.focus_step(focus_next);
+        intended.focus_step(!focus_next);
         wm.focus_commands += 1;
         let st3 = sess.status();
         assert_eq!(field(&st3, "wm_tx_pending"), "1");
@@ -6822,7 +7038,7 @@ fn run_wm_mixed_session(
                 let gen0 = field_u64(&pre, "scene_generation");
                 let swap_next = (rng.next() & 1) == 0;
                 wm_swap(&m.sess, swap_next, &mut m.counts);
-                m.model.swap_step(swap_next);
+                m.model.swap_step(!swap_next);
                 m.wm.swap_commands += 1;
                 let _ = m.layout(&format!("{what} swap layout"));
                 let expected = m.model.expected();
@@ -6837,29 +7053,31 @@ fn run_wm_mixed_session(
                 let old_focus = m.model.focus[0].expect("wm mixed old focus");
                 let focus_next = (rng.next() & 1) == 0;
                 wm_focus(&m.sess, focus_next, &mut m.counts);
-                m.model.focus_step(focus_next);
+                m.model.focus_step(!focus_next);
                 m.wm.focus_commands += 1;
                 let st_focus = wait_wm_layout(&m.sess, &m.model, &format!("{what} focus"));
                 let new_focus = m.model.focus[0].expect("wm mixed new focus");
                 assert_ne!(new_focus, old_focus, "{what}: focus did not change");
+                let (_, _, nw, nh) = m.model.geometry(0, new_focus);
+                let (_, _, ow, oh) = m.model.geometry(0, old_focus);
                 match new_focus {
                     0 => {
-                        m.a.wait_toplevel_configure(160, 240, true, T)
+                        m.a.wait_toplevel_configure(nw as i32, nh as i32, true, T)
                             .expect("wm mixed a active configure")
                     }
                     1 => {
-                        m.b.wait_toplevel_configure(160, 240, true, T)
+                        m.b.wait_toplevel_configure(nw as i32, nh as i32, true, T)
                             .expect("wm mixed b active configure")
                     }
                     _ => panic!("{what}: bad focus id"),
                 }
                 match old_focus {
                     0 => {
-                        m.a.wait_toplevel_configure(160, 240, false, T)
+                        m.a.wait_toplevel_configure(ow as i32, oh as i32, false, T)
                             .expect("wm mixed a inactive configure")
                     }
                     1 => {
-                        m.b.wait_toplevel_configure(160, 240, false, T)
+                        m.b.wait_toplevel_configure(ow as i32, oh as i32, false, T)
                             .expect("wm mixed b inactive configure")
                     }
                     _ => panic!("{what}: bad old focus id"),
@@ -10704,13 +10922,13 @@ impl IntMixed {
     }
 
     fn scene(&self, panel: Option<[u8; 4]>) -> Vec<u8> {
-        let n = self.model.order[self.model.current].len();
-        let mut layers = Vec::with_capacity(n + 1);
-        for (index, id) in self.model.order[self.model.current].iter().enumerate() {
-            let (x, tile_w, tile_h) = wm_tile(n, index);
+        let ws = self.model.current;
+        let mut layers = Vec::with_capacity(self.model.order[ws].len() + 1);
+        for id in &self.model.order[ws] {
+            let (x, y, tile_w, tile_h) = self.model.geometry(ws, *id);
             layers.push(SolidLayer {
                 x,
-                y: 0,
+                y,
                 tile_w,
                 tile_h,
                 src_w: WM_W,
@@ -10987,7 +11205,7 @@ fn run_integrated_mixed_adversarial(
                 let gen0 = field_u64(&pre, "scene_generation");
                 let swap_next = (rng.next() & 1) == 0;
                 wm_swap(&m.sess, swap_next, &mut m.counts);
-                m.model.swap_step(swap_next);
+                m.model.swap_step(!swap_next);
                 m.wm.swap_commands += 1;
                 m.hits.mixed_focus_swaps += 1;
                 let _ = m.layout(&format!("{what} swap layout"));
@@ -11003,30 +11221,32 @@ fn run_integrated_mixed_adversarial(
                 let old_focus = m.model.focus[0].expect("mixed old focus");
                 let focus_next = (rng.next() & 1) == 0;
                 wm_focus(&m.sess, focus_next, &mut m.counts);
-                m.model.focus_step(focus_next);
+                m.model.focus_step(!focus_next);
                 m.wm.focus_commands += 1;
                 m.hits.mixed_focus_swaps += 1;
                 let st_focus = wait_wm_layout(&m.sess, &m.model, &format!("{what} focus"));
                 let new_focus = m.model.focus[0].expect("mixed new focus");
                 assert_ne!(new_focus, old_focus, "{what}: focus did not change");
+                let (_, _, nw, nh) = m.model.geometry(0, new_focus);
+                let (_, _, ow, oh) = m.model.geometry(0, old_focus);
                 match new_focus {
                     0 => {
-                        m.a.wait_toplevel_configure(160, 240, true, T)
+                        m.a.wait_toplevel_configure(nw as i32, nh as i32, true, T)
                             .expect("mixed a active configure")
                     }
                     1 => {
-                        m.b.wait_toplevel_configure(160, 240, true, T)
+                        m.b.wait_toplevel_configure(nw as i32, nh as i32, true, T)
                             .expect("mixed b active configure")
                     }
                     _ => panic!("{what}: bad focus"),
                 }
                 match old_focus {
                     0 => {
-                        m.a.wait_toplevel_configure(160, 240, false, T)
+                        m.a.wait_toplevel_configure(ow as i32, oh as i32, false, T)
                             .expect("mixed a inactive configure")
                     }
                     1 => {
-                        m.b.wait_toplevel_configure(160, 240, false, T)
+                        m.b.wait_toplevel_configure(ow as i32, oh as i32, false, T)
                             .expect("mixed b inactive configure")
                     }
                     _ => panic!("{what}: bad old focus"),
