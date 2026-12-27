@@ -104,6 +104,30 @@ fn chord_parser_matches_supported_keymap_names_and_code_syntax() {
 }
 
 #[test]
+fn native_move_follow_payloads_map_to_distinct_wire_tokens() {
+    assert_eq!(
+        NativeAction::from_shim_payload("move_focused_to_workspace:3"),
+        Some(NativeAction::MoveFocusedToWorkspace(3))
+    );
+    assert_eq!(
+        NativeAction::from_shim_payload("move_focused_to_workspace_follow:3"),
+        Some(NativeAction::MoveFocusedToWorkspaceFollow(3))
+    );
+    assert_eq!(
+        NativeAction::MoveFocusedToWorkspace(3).wire_token(),
+        "move_workspace:3"
+    );
+    assert_eq!(
+        NativeAction::MoveFocusedToWorkspaceFollow(3).wire_token(),
+        "move_workspace_follow:3"
+    );
+    assert_eq!(
+        NativeAction::from_shim_payload("move_focused_to_workspace_follow:10"),
+        None
+    );
+}
+
+#[test]
 fn shim_output_translates_supported_subset_and_counts_explicit_gaps() {
     let text = shim_text(&[
         "bind\tSUPER + LEFT\tFocus left\tnative\tfocus_prev\tdescription",
@@ -230,20 +254,30 @@ fn translation_rejects_more_than_max_bindings() {
 fn install_response_parser_is_strict() {
     assert_eq!(parse_hello_response("ok hello\n"), Ok(()));
     assert!(parse_hello_response("ok hello extra").is_err());
-    let ok = parse_install_response("ok install token=7 gen=3 records=73 native=15 aliases=58\n")
-        .expect("parse ok");
+    let ok = parse_install_response(
+        "ok install token=7 gen=3 records=73 native=15 aliases=58 defaults=0\n",
+    )
+    .expect("parse ok");
     assert_eq!(ok.token, 7);
     assert_eq!(ok.generation, 3);
     assert_eq!(ok.records, 73);
     assert_eq!(ok.native, 15);
     assert_eq!(ok.aliases, 58);
+    assert!(!ok.defaults_active);
+    assert!(
+        parse_install_response("ok install token=7 gen=3 records=73 native=15 aliases=58\n")
+            .is_err()
+    );
     assert_eq!(
         parse_install_error("err install token=7 reason=duplicate_chord\n"),
         Ok((7, "duplicate_chord".to_string()))
     );
     assert!(parse_install_error("err install token=bad reason=x\n").is_err());
     assert!(parse_install_response("err install token=7 reason=x\n").is_err());
-    assert!(parse_install_response("ok install gen=1 records=1 native=0 aliases=1\n").is_err());
+    assert!(
+        parse_install_response("ok install gen=1 records=1 native=0 aliases=1 defaults=0\n")
+            .is_err()
+    );
     assert!(parse_install_response("garbage").is_err());
 }
 
@@ -476,7 +510,7 @@ fn authority_fragmented_installs_complete_at_127_128_129_251_and_1024_bindings()
         assert_eq!(
             response,
             format!(
-                "ok install token={token} gen={generation} records={count} native={native} aliases={aliases}\n"
+                "ok install token={token} gen={generation} records={count} native={native} aliases={aliases} defaults=0\n"
             ),
             "count={count} responses"
         );
@@ -551,6 +585,8 @@ fn authority_rejects_malformed_install_transactions_and_keeps_last_known_good() 
         assert_eq!(status["bindings_records"], "2");
         assert_eq!(status["bindings_aliases"], "1");
         assert_eq!(status["bindings_native"], "1");
+        assert_eq!(status["bindings_mode"], "configured");
+        assert_eq!(status["bindings_defaults_active"], "0");
     };
     let expect = |client: &mut AdapterClient, text: &str, response: &str| {
         client.send(text);
@@ -776,6 +812,8 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
     let initial = sess.status();
     assert_eq!(initial["adapter_connected"], "0");
     assert_eq!(initial["bindings_installed"], "0");
+    assert_eq!(initial["bindings_mode"], "default");
+    assert_eq!(initial["bindings_defaults_active"], "1");
     assert_eq!(initial["adapter_socket"], "present");
 
     let mut client = AdapterClient::connect(&sess);
@@ -799,6 +837,8 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
     assert_eq!(status["bindings_native"], "1");
     assert_eq!(status["bindings_aliases"], "1");
     assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_mode"], "configured");
+    assert_eq!(status["bindings_defaults_active"], "0");
 
     // Invalid installations fail closed and retain the previous table.
     let dup = install_records(
@@ -866,14 +906,18 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
     assert_eq!(status["adapter_dispatch_queued"], "1");
     assert_eq!(status["bindings_generation"], "1");
 
-    // Hardcoded default Alt shortcuts remain the fallback for unchained chords.
-    let (press, _) = shortcut(&sess, MOD_ALT, 2);
-    assert!(press.contains("consumed"));
-    let status = sess.wait_status(
-        |s| s.get("workspace") == Some(&"1".to_string()),
-        T,
-        "default fallback workspace switch",
+    // With a configured table installed the default Alt table is disabled:
+    // an unbound default-style chord is not consumed and does not switch.
+    let (press, release) = shortcut(&sess, MOD_ALT, 2);
+    assert!(
+        !press.contains("consumed"),
+        "default chord must not consume: {press}"
     );
+    assert!(!release.contains("consumed"));
+    let status = sess.status();
+    assert_eq!(status["workspace"], "2");
+    assert_eq!(status["bindings_mode"], "configured");
+    assert_eq!(status["bindings_defaults_active"], "0");
     assert_eq!(status["bindings_generation"], "1");
 
     // Adapter loss keeps installed bindings; alias dispatch drops explicitly
@@ -916,6 +960,7 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
     assert_eq!(status["adapter_connected"], "1");
     assert_eq!(status["bindings_generation"], "2");
     assert_eq!(status["bindings_records"], "1");
+    assert_eq!(status["bindings_defaults_active"], "0");
     let (press, _) = shortcut(&sess, MOD_SUPER, 28);
     assert!(press.contains("consumed"));
     assert_eq!(client.recv(), "dispatch c9-1\n");
@@ -1027,7 +1072,8 @@ fn authority_dispatches_shared_native_command_vocabulary_tokens() {
         "configured float toggle back to tiled",
     );
 
-    // Lua native workspace slot 9 targets workspace 10; default Alt+1 returns.
+    // Lua native workspace slot 9 targets workspace 10; the configured table
+    // replaces defaults, so unbound Alt+1 is delivered instead of switching.
     let (press, _) = shortcut(&sess, MOD_SUPER, 3);
     assert!(press.contains("consumed"));
     sess.wait_status(
@@ -1035,12 +1081,16 @@ fn authority_dispatches_shared_native_command_vocabulary_tokens() {
         T,
         "configured workspace 10",
     );
-    let (press, _) = shortcut(&sess, MOD_ALT, 2);
-    assert!(press.contains("consumed"));
+    let (press, release) = shortcut(&sess, MOD_ALT, 2);
+    assert!(!press.contains("consumed") && !release.contains("consumed"));
+    assert_eq!(sess.status()["workspace"], "10");
+    assert_eq!(sess.status()["bindings_mode"], "configured");
+    assert_eq!(sess.status()["bindings_defaults_active"], "0");
+    assert!(sess.ctl("omarchy-workspace 1").starts_with("ok"));
     sess.wait_status(
         |s| s.get("workspace") == Some(&"1".to_string()),
         T,
-        "default fallback workspace 1",
+        "workspace 1 for close",
     );
 
     // Configured close requests xdg_toplevel.close on the focused window.
@@ -1175,7 +1225,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
         .expect("write timeout");
     let mut writer = stream.try_clone().expect("clone socket");
     let mut reader = BufReader::new(stream);
-    assert_eq!(test_socket_read_line(&mut reader), "hello 1\n");
+    assert_eq!(test_socket_read_line(&mut reader), "hello 2\n");
     writer.write_all(b"ok hello\n").expect("hello ack");
     let alias1 = wait_install_request(&mut reader, 1);
     // Lost ack: dispatch must fail closed with an explicit reason and never
@@ -1191,7 +1241,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
     assert!(!proof_path.exists(), "lost-ack dispatch must not execute");
     // Mismatched token ack is ignored while uncertainty remains.
     writer
-        .write_all(b"ok install token=999 gen=1 records=2 native=1 aliases=1\n")
+        .write_all(b"ok install token=999 gen=1 records=2 native=1 aliases=1 defaults=0\n")
         .expect("mismatched ack");
     wait_file_contains(
         &log_path,
@@ -1205,7 +1255,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
     assert!(!proof_path.exists(), "mismatched ack must not install");
     // Matching ack commits generation 1; external dispatch now works.
     writer
-        .write_all(b"ok install token=1 gen=1 records=2 native=1 aliases=1\n")
+        .write_all(b"ok install token=1 gen=1 records=2 native=1 aliases=1 defaults=0\n")
         .expect("matching ack");
     wait_file_contains(
         &log_path,
@@ -1253,7 +1303,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
     );
     // Delayed ack from the old generation is ignored; still fail closed.
     writer
-        .write_all(b"ok install token=1 gen=1 records=2 native=1 aliases=1\n")
+        .write_all(b"ok install token=1 gen=1 records=2 native=1 aliases=1 defaults=0\n")
         .expect("delayed old ack");
     wait_file_contains(
         &log_path,
@@ -1274,7 +1324,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
     );
     // Matching generation-2 ack commits; old alias is unknown, new alias runs B.
     writer
-        .write_all(b"ok install token=2 gen=2 records=2 native=1 aliases=1\n")
+        .write_all(b"ok install token=2 gen=2 records=2 native=1 aliases=1 defaults=0\n")
         .expect("gen2 ack");
     wait_file_contains(
         &log_path,
@@ -1350,7 +1400,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
     );
     // Duplicate ack of committed gen 2 is ignored and does not disturb state.
     writer
-        .write_all(b"ok install token=2 gen=2 records=2 native=1 aliases=1\n")
+        .write_all(b"ok install token=2 gen=2 records=2 native=1 aliases=1 defaults=0\n")
         .expect("duplicate ack");
     wait_file_contains(
         &log_path,
@@ -1441,4 +1491,179 @@ fn locked_session_blocks_configured_bindings_and_alias_dispatch() {
     );
     assert_eq!(status["bindings_installed"], "1");
     assert_eq!(status["bindings_generation"], "1");
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn configured_binding_table_replaces_defaults_atomically_and_unbound_chords_pass_through() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client
+        .commit_solid([0x10, 0x20, 0x30, 0xFF], 320, 240, T)
+        .expect("client commit");
+    sess.wait_status(
+        |s| s.get("wm_windows") == Some(&"1".to_string()),
+        T,
+        "client mapped",
+    );
+    let initial = sess.status();
+    assert_eq!(initial["bindings_installed"], "0");
+    assert_eq!(initial["bindings_mode"], "default");
+    assert_eq!(initial["bindings_defaults_active"], "1");
+
+    // Without a configured table the default Alt table is active.
+    let (press, release) = shortcut(&sess, MOD_ALT, 3);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        T,
+        "default Alt+2 switched workspace",
+    );
+    let (press, release) = shortcut(&sess, MOD_ALT, 2);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    let status = sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "default Alt+1 returned workspace",
+    );
+    assert_eq!(status["bindings_defaults_active"], "1");
+
+    // Installing a validated configured table atomically disables defaults.
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut adapter,
+        1,
+        &[
+            "rec 64 2 native workspace:0",
+            "rec 64 3 native workspace:1",
+            "rec 64 28 alias c-replace-1",
+        ],
+    );
+    assert!(
+        ok.starts_with("ok install token=1 gen=1 records=3 native=2 aliases=1 defaults=0"),
+        "configured install: {ok}"
+    );
+    let status = sess.wait_status(
+        |s| s.get("bindings_generation") == Some(&"1".to_string()),
+        T,
+        "configured table installed",
+    );
+    assert_eq!(status["bindings_mode"], "configured");
+    assert_eq!(status["bindings_defaults_active"], "0");
+
+    // An unbound default-style chord reaches the focused client instead of
+    // being intercepted by the replaced default table.
+    let before = client.key_events().len();
+    let (press, release) = shortcut(&sess, MOD_ALT, 3);
+    assert!(
+        !press.contains("consumed"),
+        "unbound chord consumed: {press}"
+    );
+    assert!(
+        press.contains("applied") || press.contains("no-focus"),
+        "unbound chord not delivered: {press}"
+    );
+    assert!(!release.contains("consumed"));
+    client
+        .wait_key_count(before + 2, T)
+        .expect("focused client receives unbound default-style chord");
+    assert_eq!(sess.status()["workspace"], "1");
+
+    // Configured native chords execute directly in Rust.
+    let (press, release) = shortcut(&sess, MOD_SUPER, 3);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        T,
+        "configured SUPER+2 switched workspace",
+    );
+    let (press, _) = shortcut(&sess, MOD_SUPER, 2);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "configured SUPER+1 returned workspace",
+    );
+
+    // A failed/rejected transaction retains the previous configured table and
+    // does not re-enable defaults.
+    let bad = install_records(
+        &mut adapter,
+        2,
+        &["rec 64 30 native focus_next", "rec 64 30 native focus_prev"],
+    );
+    assert_eq!(bad, "err install token=2 reason=duplicate_chord\n");
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_records"], "3");
+    assert_eq!(status["bindings_mode"], "configured");
+    assert_eq!(status["bindings_defaults_active"], "0");
+    let before = client.key_events().len();
+    let (press, _) = shortcut(&sess, MOD_ALT, 3);
+    assert!(!press.contains("consumed"));
+    client
+        .wait_key_count(before + 2, T)
+        .expect("unbound chord still delivered after rejected install");
+    assert_eq!(sess.status()["workspace"], "1");
+
+    // A second valid install atomically replaces the whole table: old chords
+    // become unbound/pass-through and only the new chord is intercepted.
+    let ok = install_records(&mut adapter, 3, &["rec 64 3 native workspace:1"]);
+    assert!(
+        ok.starts_with("ok install token=3 gen=2 records=1 native=1 aliases=0 defaults=0"),
+        "replacement install: {ok}"
+    );
+    let status = sess.wait_status(
+        |s| s.get("bindings_generation") == Some(&"2".to_string()),
+        T,
+        "replacement table installed",
+    );
+    assert_eq!(status["bindings_records"], "1");
+    assert_eq!(status["bindings_mode"], "configured");
+    assert_eq!(status["bindings_defaults_active"], "0");
+    let before = client.key_events().len();
+    let (press, _) = shortcut(&sess, MOD_SUPER, 2);
+    assert!(!press.contains("consumed"));
+    client
+        .wait_key_count(before + 2, T)
+        .expect("removed configured chord passes through");
+    assert_eq!(sess.status()["workspace"], "1");
+    let (press, _) = shortcut(&sess, MOD_SUPER, 3);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        T,
+        "new configured chord works",
+    );
+    assert!(sess.ctl("omarchy-workspace 1").starts_with("ok"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "back to workspace 1",
+    );
+
+    // Adapter loss keeps the last-known-good configured table and defaults
+    // stay disabled.
+    adapter.stream.shutdown(Shutdown::Both).expect("shutdown");
+    let status = sess.wait_status(
+        |s| s.get("adapter_connected") == Some(&"0".to_string()),
+        T,
+        "adapter disconnected",
+    );
+    assert_eq!(status["bindings_generation"], "2");
+    assert_eq!(status["bindings_records"], "1");
+    assert_eq!(status["bindings_mode"], "configured");
+    assert_eq!(status["bindings_defaults_active"], "0");
+    let before = client.key_events().len();
+    let (press, _) = shortcut(&sess, MOD_ALT, 3);
+    assert!(!press.contains("consumed"));
+    client
+        .wait_key_count(before + 2, T)
+        .expect("unbound chord delivered after adapter loss");
+    assert_eq!(sess.status()["workspace"], "1");
+    assert!(sess.ctl("journal").contains("kind=binding_table"));
+    sess.quit();
 }

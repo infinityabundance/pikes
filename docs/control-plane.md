@@ -165,7 +165,9 @@ same `authority_session_id`, `authority_state_generation`,
 - `policies`: WM enabled/workspace count, snapshot transport/budget, fallback
   thresholds/budget, lock phase/locked/lock output counts (committed vs
   verified-secure)/required generation/trusted-locker policy+count, input
-  source policy/enabled/trusted count, theme source. No secrets, env or paths.
+  source policy/enabled/trusted count, theme source, binding-table mode
+  (`default`|`configured`)/generation/records/defaults_active (D90). No
+  secrets, env or paths.
 - `recovery`: worker/output epochs, last fault class, recovery in progress,
   last recovery journal event/seq/gen/epoch, last detect/recover durations,
   restore watermark, presenter transitions/failures/fallback, journal summary.
@@ -297,8 +299,10 @@ One closed native command reducer (`src/core/wm.rs::WmCommand` +
 tokens, the control plane and the future Hyprland IPC path. Commands are
 `FocusPrev`/`FocusNext`/`FocusDirection(Left|Right|Up|Down)`/`FocusWindow`,
 `SwapPrev`/`SwapNext`/`SwapDirection`,
-`SwitchWorkspace(0..10)`/`MoveToWorkspace`, `Close`, `ToggleFloat`,
-`ToggleFullscreen`. Semantics are shared; permissions are not:
+`SwitchWorkspace(0..10)`/`MoveToWorkspace { window, target, follow }`, `Close`,
+`ToggleFloat`, `ToggleFullscreen` (D90 atomic follow; D91 focus-visibility
+invariant rejects/skips obscured targets so keyboard input never reaches a
+completely covered window). Semantics are shared; permissions are not:
 physical/Lua shortcuts may resolve an implicit focused/current target at
 dispatch time, while control-plane actions require explicit stable targets
 plus exact session and layout-generation preconditions.
@@ -309,27 +313,28 @@ all requiring `--wm`, unlocked session, exact `expected_session_id`, exact
 
 | Action | Target fields | Reversible | Semantics |
 |---|---|---|---|
-| `layout.move_window` | `window_id`, `target_workspace` `1..=10` | yes | append explicit window to target workspace tail; deterministic source/target focus rules |
+| `layout.move_window` | `window_id`, `target_workspace` `1..=10`, optional boolean `follow` (absent=false) | yes | one atomic transition: append explicit window to target workspace tail with deterministic source/target focus; `follow=true` also switches active workspace to target and focuses the moved window in the same transaction/layout-generation advance; CLI `--follow|--no-follow` (move only, default no-follow) |
 | `layout.swap_window` | `window_id`, `direction` | yes | swap explicit window with directional neighbor in stable order |
-| `focus.window` | `window_id` | yes | focus explicit tracked window (switches to its workspace if hidden) |
-| `focus.direction` | `window_id`, `direction` | yes | explicit window must currently be focused; focus nearest directional neighbor on its workspace |
+| `focus.window` | `window_id` | yes | focus explicit tracked window (switches to its workspace if hidden); obscured target validates/applies `no_change` |
+| `focus.direction` | `window_id`, `direction` | yes | explicit window must currently be focused; focus nearest non-obscured directional neighbor on its workspace (`no_target` if only obscured candidates) |
 | `workspace.switch` | `target_workspace` `1..=10` | yes | switch active workspace, restoring remembered focus |
 | `window.toggle_float` | `window_id` | yes | toggle deterministic 2/3 usable-area centered/cascaded floating rect; excluded from tiling; stacks above tiled |
 | `window.toggle_fullscreen` | `window_id` | yes | toggle full-output rect (covers exclusive zones; layer top/overlay still above); restore prior state/order |
 | `window.close` | `window_id` | **no** | send `xdg_toplevel.close`; client may ignore; window stays tracked until actual unmap/destroy; `status:"close_requested"` |
 
 Example canonical action:
-`{"action":"layout.move_window","window_id":5,"target_workspace":10}`.
-Schema: `action` label (closed enum) + `window_id` (monotonic opaque `u64`
-decimal, never 0/reused) and/or `direction` (`left|right|up|down`) or
-`target_workspace` integer `1..=10`. Window ids are assigned by the authority
+`{"action":"layout.move_window","window_id":5,"target_workspace":10,"follow":true}`
+(`follow` optional, absent=false). Schema: `action` label (closed enum) +
+`window_id` (monotonic opaque `u64` decimal, never 0/reused) and/or `direction`
+(`left|right|up|down`), `target_workspace` integer `1..=10`, and optional
+boolean `follow` only for `layout.move_window`. Window ids are assigned by the authority
 on first map, stable for the window's lifetime including unmap/remap while
 protocol objects live, and NEVER reused within an authority session even
 after destroy/disconnect (monotonic counter plus retired id removal; protects
 against Wayland object-id reuse). Unknown, retired, destroyed or other-session
 targets fail `unknown_window` (rollback targets fail `window_gone`). CLI
 examples: `pikes validate move 5 --workspace 10 --if-layout-gen 4812 --session <ID>`
-or `pikes apply focus-direction 5 --direction left --session <ID> --if-layout-gen G`.
+(or `--follow`/`--no-follow`), or `pikes apply focus-direction 5 --direction left --session <ID> --if-layout-gen G`.
 Unknown actions (including the explicit `unsupported_actions` list) return
 `unsupported_action` with `supported_actions`; malformed/out-of-range fields
 return `invalid_action`/`invalid_target`. Close transactions are irreversible;

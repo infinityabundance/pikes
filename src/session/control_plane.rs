@@ -573,6 +573,20 @@ impl SessionState {
             self.config.trusted_input_sources.len() as u64,
         );
         b.label("theme_source", self.control_theme_source());
+        b.label(
+            "bindings_mode",
+            if self.adapter.bindings_active() {
+                "configured"
+            } else {
+                "default"
+            },
+        );
+        b.u64("bindings_generation", self.adapter.bindings_generation());
+        b.u64("bindings_records", self.adapter.bindings_records() as u64);
+        b.bool(
+            "bindings_defaults_active",
+            self.adapter.bindings_defaults_active(),
+        );
         b.finish()
     }
 

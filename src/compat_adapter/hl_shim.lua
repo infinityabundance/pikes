@@ -6,10 +6,15 @@
 -- Usage: lua hl_shim.lua CONFIG_PATH OUT_PATH
 --
 -- The shim is deliberately permissive about declarative registration (recording
--- every hl.* call) and fail-closed about host side effects: io.popen and
--- os.execute never run commands, write-mode io.open and os.remove are denied,
--- and callbacks are recorded but not executed. Real Lua 5.5.1 evaluates the
--- config; only the host API objects are provided here.
+-- every hl.* call) and distinct about host side effects by mode:
+--   discovery/audit (default): io.popen returns nil without executing, os.execute
+--     returns nil, write-mode io.open and os.remove are denied.
+--   trusted live config (PIKES_LUA_CONFIG_MODE=trusted, set only by the
+--     external adapter): read-mode io.popen runs the command bounded by a
+--     timeout, output cap and adapter process-group cleanup; write-mode popen,
+--     os.execute, write-mode io.open and os.remove remain denied.
+-- Callbacks are recorded but not executed. Real Lua 5.5.1 evaluates the config;
+-- only the host API objects are provided here.
 
 local cfg_path = arg[1]
 local out_path = arg[2]
@@ -22,6 +27,28 @@ local real_os_getenv = os.getenv
 local real_dofile = dofile
 local real_loadfile = loadfile
 local real_require = require
+
+local config_mode = real_os_getenv("PIKES_LUA_CONFIG_MODE") or "discovery"
+local trusted_config = config_mode == "trusted"
+local function env_number(name, default, min, max)
+  local raw = real_os_getenv(name)
+  local n = raw and tonumber(raw)
+  if not n then
+    return default
+  end
+  if n < min then
+    return min
+  elseif n > max then
+    return max
+  end
+  return math.floor(n)
+end
+local POPEN_TIMEOUT_MS = env_number("PIKES_LUA_POPEN_TIMEOUT_MS", 1000, 100, 30000)
+local POPEN_MAX_BYTES = env_number("PIKES_LUA_POPEN_MAX_BYTES", 65536, 64, 524288)
+
+local function shell_quote(value)
+  return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+end
 
 local MAX_LINES = 3072
 local MAX_FIELD = 512
@@ -188,11 +215,21 @@ local function classify_dispatch(dispatcher)
           end
           return "unsupported", "workspace_slot_out_of_range:" .. tostring(n)
         end
-        local moved = expr:match("^o%.workspaces%.move_window%(%s*(%d+)%s*[,%)]")
+        local moved, rest = expr:match("^o%.workspaces%.move_window%(%s*(%d+)%s*(.-)%)%s*$")
         if moved then
           local n = tonumber(moved)
           if workspace_slot(n) then
-            return "native", "move_focused_to_workspace:" .. tostring(n - 1)
+            local follow = true
+            if rest ~= "" then
+              local arg = rest:match("^,%s*(%w+)%s*$")
+              if arg == "false" then
+                follow = false
+              elseif arg ~= "true" then
+                return "unsupported", "callback_expression:" .. expr
+              end
+            end
+            return "native", (follow and "move_focused_to_workspace_follow:"
+              or "move_focused_to_workspace:") .. tostring(n - 1)
           end
           return "unsupported", "workspace_slot_out_of_range:" .. tostring(n)
         end
@@ -245,7 +282,15 @@ local function classify_dispatch(dispatcher)
       if ws:match("^%d+$") then
         local n = tonumber(ws)
         if workspace_slot(n) then
-          return "native", "move_focused_to_workspace:" .. tostring(n - 1)
+          local follow = true
+          if arg.follow ~= nil then
+            if type(arg.follow) ~= "boolean" then
+              return "unsupported", "window_move_follow:" .. tostring(arg.follow)
+            end
+            follow = arg.follow
+          end
+          return "native", (follow and "move_focused_to_workspace_follow:"
+            or "move_focused_to_workspace:") .. tostring(n - 1)
         end
       end
       return "unsupported", "window_move_workspace:" .. ws
@@ -557,8 +602,30 @@ io.open = function(path, mode)
 end
 
 io.popen = function(command, mode)
-  rec("io.popen", command, mode)
-  return nil
+  local shown_mode = mode or "r"
+  rec("io.popen", command, shown_mode)
+  if not trusted_config then
+    bump("io.popen_denied")
+    return nil
+  end
+  if type(command) ~= "string" or #command == 0 or #command > 4096 then
+    bump("io.popen_denied")
+    return nil
+  end
+  if shown_mode ~= "r" then
+    rec("io.popen_denied", command, shown_mode)
+    return nil
+  end
+  local wrapped = "timeout --foreground -s KILL " .. string.format("%.3fs", POPEN_TIMEOUT_MS / 1000)
+    .. " sh -c " .. shell_quote(command)
+    .. " | head -c " .. tostring(POPEN_MAX_BYTES)
+  local handle, err = real_io_popen(wrapped, "r")
+  if not handle then
+    rec("io.popen_error", command, tostring(err))
+    return nil
+  end
+  bump("io.popen_exec")
+  return handle
 end
 
 os.execute = function(command)

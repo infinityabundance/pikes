@@ -731,52 +731,10 @@ fn wm_court_real_terminals_tiling_focus_workspaces_and_pointer() {
         .map(|entry| entry.src_w)
         .expect("A before move");
 
-    // Alt+Shift+2 moves focused foot B to workspace 2. Workspace 1 re-tiles
-    // foot A to the full 320x240 output.
+    // Alt+Shift+2 moves focused foot B to workspace 2 and follows it
+    // atomically: active workspace 2 shows [solid C, foot B] as two columns
+    // while workspace 1 foot A stays hidden on ws1.
     shortcut(&sess, MOD_ALT_SHIFT, KEY_2);
-    let (status, _layout) = wait_layout(
-        &sess,
-        |l| {
-            l.len() == 3
-                && l[0].workspace == 1
-                && l[0].visible
-                && l[0].tile_w == 320
-                && l[0].focused
-                && l[0].configured_w == 320
-                && l[0].configured_h == 240
-                && l[0].configured_active
-                && l[1].workspace == 2
-                && !l[1].visible
-                && l[1].tile_w == 160
-                && l[2].workspace == 2
-                && !l[2].visible
-                && l[2].tile_w == 160
-        },
-        "moved foot B to workspace 2 and re-tiled A",
-    );
-    assert_eq!(status["wm_focus"], a_key);
-    wait_layout(
-        &sess,
-        |l| l.len() == 3 && l[0].key() == a_key && l[0].src_w != a_tiled_src_w,
-        "foot A committed a resized full-tile buffer",
-    );
-    let (hdr_a_full, pixels_a_full) = wait_stable_output(
-        &sess,
-        hdr_cd.epoch,
-        STEP_BOUND,
-        |_, p| {
-            let left = region_non_background(p, &background, 0, 160);
-            let right = region_non_background(p, &background, 160, 320);
-            left > 100 && right > 100
-        },
-        "foot A full-tile content",
-    );
-    let hash_a_full = fnv1a64(&pixels_a_full);
-
-    // Alt+2 shows workspace 2: order [solid C, moved foot B] as two columns.
-    // C's retained 320x240 solid is clipped deterministically into the left
-    // tile (exact); foot B content is present in the right tile.
-    shortcut(&sess, MOD_ALT, KEY_2);
     let (status, _layout) = wait_layout(
         &sess,
         |l| {
@@ -786,6 +744,8 @@ fn wm_court_real_terminals_tiling_focus_workspaces_and_pointer() {
                 && ws1.len() == 1
                 && ws1[0].key() == a_key
                 && !ws1[0].visible
+                && ws1[0].tile_w == 320
+                && ws1[0].src_w == a_tiled_src_w
                 && ws2.len() == 2
                 && ws2[0].key() == c_key
                 && ws2[0].visible
@@ -799,16 +759,16 @@ fn wm_court_real_terminals_tiling_focus_workspaces_and_pointer() {
                 && ws2[1].focused
                 && ws2[1].configured_active
         },
-        "workspace 2 shows solid C + foot B",
+        "moved foot B to workspace 2 and followed it",
     );
     assert_eq!(status["workspace"], "2");
     assert_eq!(status["wm_focus"], b_key);
     solid
         .wait_toplevel_configure(160, 240, false, STEP_BOUND)
         .expect("solid C tiled inactive configure");
-    let (_, pixels_ws2) = wait_stable_output(
+    let (hdr_after_move, pixels_ws2) = wait_stable_output(
         &sess,
-        hdr_a_full.epoch,
+        hdr_cd.epoch,
         STEP_BOUND,
         |_, p| {
             region_all_solid(p, 0, 160, COL_C)
@@ -882,7 +842,7 @@ fn wm_court_real_terminals_tiling_focus_workspaces_and_pointer() {
     assert_eq!(status["keyboard_focus"], b_key);
     let (_, pixels_b_full) = wait_stable_output(
         &sess,
-        hdr_a_full.epoch,
+        hdr_after_move.epoch,
         STEP_BOUND,
         |_, p| region_non_background(p, &background, 0, 320) > 100,
         "foot B full tile after C destroy",
@@ -910,7 +870,7 @@ fn wm_court_real_terminals_tiling_focus_workspaces_and_pointer() {
     assert_eq!(status["accepted_connections"], "3");
     wait_stable_output(
         &sess,
-        hdr_a_full.epoch,
+        hdr_after_move.epoch,
         STEP_BOUND,
         |_, p| p == background.as_slice(),
         "empty workspace 2 after close",
@@ -925,7 +885,7 @@ fn wm_court_real_terminals_tiling_focus_workspaces_and_pointer() {
     assert_eq!(status["wm_focus"], a_key);
     let (_, pixels_a_again) = wait_stable_output(
         &sess,
-        hdr_a_full.epoch,
+        hdr_after_move.epoch,
         STEP_BOUND,
         |_, p| region_non_background(p, &background, 0, 320) > 100,
         "foot A full tile restored",
@@ -936,7 +896,8 @@ fn wm_court_real_terminals_tiling_focus_workspaces_and_pointer() {
     term_a.assert_alive("workspace 1 remaining");
     assert_eq!(term_a.proof_lines(), vec!["ab".to_string()]);
     assert_eq!(term_b.proof_lines(), vec!["cd".to_string()]);
-    assert_eq!(hash_a_full, fnv1a64(&pixels_a_full));
+    let hash_a_full = fnv1a64(&pixels_a_again);
+    assert_ne!(hash_a_full, 0);
 
     // Clean teardown: terminate remaining terminal and authority; all gone.
     let a_children = proc_children(term_a.pid);

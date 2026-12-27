@@ -31,6 +31,7 @@ struct Flags {
     session: Option<String>,
     workspace: Option<u64>,
     direction: Option<Direction>,
+    follow: Option<bool>,
     action_json: Option<String>,
     positionals: Vec<String>,
 }
@@ -72,6 +73,7 @@ fn parse_flags(
         session: None,
         workspace: None,
         direction: None,
+        follow: None,
         action_json: None,
         positionals: Vec::new(),
     };
@@ -107,6 +109,8 @@ fn parse_flags(
                     "invalid --direction: expected left|right|up|down".to_string()
                 })?);
             }
+            "--follow" if allow_to_workspace => flags.follow = Some(true),
+            "--no-follow" if allow_to_workspace => flags.follow = Some(false),
             "--action-json" if allow_action_json => {
                 flags.action_json = Some(take_value(args, &mut i, "--action-json")?);
             }
@@ -150,12 +154,13 @@ fn parse_action_spec(flags: &Flags) -> Result<ControlAction, String> {
             .direction
             .ok_or_else(|| "--direction left|right|up|down required".to_string())
     };
-    match first.as_str() {
+    let action = match first.as_str() {
         "move" | "layout.move_window" => Ok(ControlAction::MoveWindow {
             window_id: window_id()?,
             target_workspace: flags
                 .workspace
                 .ok_or_else(|| "--workspace N required for move".to_string())?,
+            follow: flags.follow.unwrap_or(false),
         }),
         "swap" | "layout.swap_window" => Ok(ControlAction::SwapWindow {
             window_id: window_id()?,
@@ -203,7 +208,11 @@ fn parse_action_spec(flags: &Flags) -> Result<ControlAction, String> {
                 ControlErrorCode::UnsupportedAction.code()
             ))
         }
+    }?;
+    if flags.follow.is_some() && !matches!(action, ControlAction::MoveWindow { .. }) {
+        return Err("--follow/--no-follow only valid for move".to_string());
     }
+    Ok(action)
 }
 
 fn compact_json(value: &JsonValue) -> String {

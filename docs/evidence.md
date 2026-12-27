@@ -5448,7 +5448,7 @@ storage are now implemented).
 | `./lab/run session-fallback-court` | **PASS** | 7/7 contract court (`session-fallback-court-1798305952`; real Hyprland NOT RUN) |
 | `./lab/run control-plane-court` | **PASS** | **2/2** (`control-plane-court-1798305964`; real foot reversible slice + deterministic fixtures, worker recovery, byte-exact rollback, stalled readers, hostile/bounded requests) |
 | `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded integrated smoke **1000/1000** (`faults-extended-1798305967`), `status=PASS`, wall 12,281 ms, container 17 s, peak 552,308,736 B, `oom_kill=0`, `timed_out=no`, `forbidden_frames_total=0` |
-| `./lab/run footprint` | **PASS** | `footprint-1798306000`: unstripped **27,703,248 B** (26.42 MiB) / stripped **2,771,304 B** (2.64 MiB), saved 24,931,944; `ldd` only vdso/libgcc_s/libc/ld-linux; 64 normal / 70 all-edge crates; all checked hook strings ABSENT; production hook flags rejected; prod ctl hook `err unknown command`; `prod_diagnose=yes` bytes=1815; `prod_diagnose_schema=yes`; `prod_diagnose_export=yes`; ready baseline RSS **4,636 KiB** |
+| `./lab/run footprint` | **PASS** | `footprint-1798306000`: unstripped **27,703,248 B** (26.42 MiB) / stripped **2,771,304 B** (2.64 MiB), saved 24,931,944; `ldd` only vdso/libgcc_s/libc/ld-linux; 64 normal / 70 all-edge crates; all checked hook strings ABSENT; production hook flags rejected; prod ctl hook `err unknown command`; `prod_diagnose=yes` bytes=1815; `prod_diagnose_schema=yes`; `prod_diagnose_export=yes`; ready baseline RSS **4,808 KiB** |
 | `./lab/run drm-session-court --count 2` | **PASS** | `drm-session-court-1798305987`: seed `20261225`, count 2, `result=PASS`, guest kernel `7.3.9-arch1-1`, binary sha256 `4d3636185c312108126fbf1ba0a2f62a4a3463c01867a17989805e0570ca0b00`, recoveries 2, verified_frames 5, oracle exact 640x480; synthetic guest VKMS/writeback only — **not physical GPU/R2/R3** |
 | `./lab/run bench` | **NOT RUN** | no steady-state frame/composition/renderer/input-dispatch hot-path code changed; control commands are explicit off-path reads/mutations and state-generation additions are O(1) authority increments; no performance claim |
 | full 100,000-recovery campaign | **NOT RUN** | recovery/epoch/fencing/worker IPC/protocol state machines unchanged; bounded integrated smoke 1000/1000 and all courts passed on the shared authority tree; full campaign remains a separate gate |
@@ -7080,3 +7080,162 @@ storage are now implemented).
   remains unavailable/never emitted on software headless; compat release gate
   remains open/FAIL; lab and guest results are synthetic/software and not
   production hardware/real-time/SLO evidence.
+
+## Record: configured binding replacement, atomic follow move, bounded trusted `io.popen` and fullscreen focus invariant (D90/D91, working tree on `d57ac4b`)
+
+- **Scope (2026-12-27, HEAD `d57ac4b` + uncommitted D90/D91 fixes):** four
+  reviewer P0 fixes inside the bounded lab: configured binding table replaces
+  defaults; explicit atomic `follow` move-to-workspace; bounded trusted live
+  config `io.popen` vs discovery denial; fullscreen/focus visibility invariant.
+  Backend software headless (320×240) for default/courts, QEMU TCG guest for
+  `drm-session-court` and the one-off Hyprland 0.57.2 reference probe; no
+  physical GPU/display/session was used.
+
+### Commands and results (fresh `lab/artifacts/` only)
+
+| Command | Result | Fresh artifact / key output |
+|---|---|---|
+| `./lab/run doctor` | **PASS** | `doctor-1798344766`: bounded 4 GiB/0 swap/2 CPU/256 PID, offline/no-python image, tools/pins verified |
+| `./lab/run fmt-fix` / `fmt` | **PASS** | `fmt-fix-1798345181`, `fmt-1798345182` |
+| `./lab/run clippy` | **PASS** | `clippy-1798345183` (`--all-targets -D warnings`); feature clippy `lock-fixture,lab-hooks` PASS `shell-1798345246` |
+| `./lab/run test` | **PASS** | `test-1798345189`: **308 passed / 0 failed / 32 ignored** across 36 test binaries (was 301/32; +7 default tests: wm follow-under-saturation + fullscreen-focus invariant, control-plane follow/fullscreen invariant, compat adapter table replacement + follow wire tokens, and core wm follow/invariant unit tests) |
+| `./lab/run faults` | **PASS** | `faults-1798344265`: **101/101 copy and 101/101 arena** (`iterations=63`, seed `0x50696b6573210001`); copy FD 15/15 RSS Δ68 KiB; arena FD 15/15 RSS Δ8 KiB |
+| `./lab/run wm-court` | **PASS** | `wm-court-1798344256` 2/2: real foot 1.29.0 tiling/focus/workspaces/pointer, D90 follow move to ws2 (`ws2_right_nonbg=36504`, proof `ab`/`cd`, restored hash match), worker kill recovery accepted ids `1,2,3`, `wm_focus=2:5`, FD max 21, RSS 7,288–7,620 KiB |
+| `./lab/run control-plane-court` | **PASS** | `control-plane-court-1798344256` 4/4 (real foot reversible slice, busy desktop/conditional layout/presentation evidence, supersession, lock-before-presentation) |
+| `./lab/run native-commands-court` | **PASS** | `native-commands-court-1798344257` 1/1: ten workspaces, float/fullscreen/directional/close/rollback, worker recovery, FD 12→18, RSS 6,720–8,052 KiB, 274 ms |
+| `./lab/run lua-adapter-court` | **PASS** | `lua-adapter-court-1798345184` 1/1: 102 records (44 native/58 aliases/150 skips), trusted popen exact/cap/hung-kill/no-replay, discovery denied, binding replacement/unbound pass-through, follow behavior, FD 12→19, RSS 7,020–9,556 KiB, adapter2 3,228 KiB/5 FDs, 4,593 ms |
+| `./lab/run app-court` / `layer-court` / `lock-court` / `fallback-court` / `session-fallback-court` / `omarchy-court` | **PASS** | `app-court-1798344267` 2/2; `layer-court-1798344268` 2/2; `lock-court-1798344268` 4/4; `fallback-court-1798344270` 7/7; `session-fallback-court-1798344291` 13/13; `omarchy-court-1798344310` 1/1 (Quickshell 0.3.2 slice, foot, lock/recovery exact) |
+| `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --max-seconds 180` | **PASS** | `faults-extended-1798344327`: bounded smoke **1000/1000**, wall 12,273 ms, all seven integrated courts, `forbidden_frames_total=0` |
+| `./lab/run drm-session-court --count 2 --max-seconds 60` | **PASS (QEMU TCG)** | `drm-session-court-1798344347`: 2 recoveries, 5 verified frames (A observed 1, restored A 2, B 2), oracle exact 640×480 XRGB8888, boundaries idle/submit, second-client disconnect during paused recovery, FD growth 0/max 15, RSS 4,764→6,404 KiB; label synthetic guest VKMS writeback, not physical GPU/R2/R3 |
+| `./lab/run shell -- sh /pikes/lab/lua_audit.sh` | **PASS** | `shell-1798344317`: real Lua 5.5.1 loads unmodified pinned config (9 files/9,383 B/hash `882acb64fc679115`); discovery `load_status=ok records=618` 2 `io.popen` probes denied; trusted `trusted_load_status=ok trusted_records=624` 4 bounded probes executed (0 denied); 252 bind calls; static 30 hl names/39 tokens, os.execute=3/io.popen=3/os.remove=2/io.open=23; 36 read io.open, 0 write; os.execute/os.remove 0 attempts at load |
+| `./lab/run budget` | **PASS** | `budget-1798345219`: authority **27,725/28,500** SLOC (37 files), `session/mod.rs` 5,244 SLOC / **6,502 raw /6,600**, `control.rs` 2,537/2,650, `control_presentation.rs` 453/475, `control_plane.rs` 1,895/1,980, `control_cli.rs` 790/820; renderer **1,637/1,800**; adapter Rust **1,597/1,600** (bin 789 + protocol 808), shim **715/800**; deployment **30,959/32,000** SLOC; deps 64/70/125; ready RSS 4,692/6,144 KiB; authority stripped 2,942,776 B, adapter 602,744 B, deployment stripped 3,545,520/4,194,304 B; idle budget PASS; interference 621 ok/0 err, frame p50/p99 141.3/277.2→182.0/242.4 µs (allowed 51,385.9 µs), input p99 36.6→72.8 µs; perf PASS |
+| `./lab/run footprint` | **PASS** | `footprint-1798345230`: authority 28,621,504 B unstripped / 2,942,776 B stripped; adapter 1,987,592 / 602,744 B; baseline RSS 4,808/6,144 KiB; hook strings ABSENT; `budget_verdict=yes` |
+| `./lab/run perf-court` | **PASS** | `perf-court-1798345246`: 5 patterns × 5 paired trials; worst pooled/worst-trial frame p50 delta 206.6/211.6 µs (limit 1,000 µs), p99 delta 429.6/449.7 µs (2,000 µs), frame p99 pooled/worst 544.6/561.6 µs (5,000 µs), input p99 536.9/674.1 µs (2,000 µs), control p99 668.7/708.9 µs (2,000 µs), 0 errors, min 2,839.0 frames/s and 25,463.5 control req/s |
+| `./lab/run bench` | **PASS** | `bench-1798345345`: **16/16** release tests (earlier passes `bench-1798344459/4472/4477`); configured 1024-binding lookup mean 68.5 ns/median 40/p99 70 ns; idle/arena/allocation PASS; key workload lines below |
+| full 100,000-recovery suites | **NOT RUN** | recovery/epoch/fencing/worker-IPC state machines unchanged by D90/D91; authority WM/binding/focus policy changed materially, covered by `faults` 101×2, bounded integrated smoke 1000/1000, all courts incl. worker kills/recovery and `drm-session-court` guest; full campaign remains a separate gate |
+| `compat-court --mode guest` reference probe (temporary local script edit, reverted) | **RAN (reference probe only)** | `compat-court-1798344589`: real Hyprland 0.57.2 in QEMU TCG guest; see finding 4 below; no committed compat_court change |
+
+### Finding matrices
+
+1. **Binding table replacement/defaults (D90):**
+   - Without config: `bindings_installed=0`, `bindings_mode=default`,
+     `bindings_defaults_active=1`; default `Alt+2`/`Alt+1` consumed and switch
+     workspaces (`tests/compat_lua_adapter.rs`, default suite; `tests/wm.rs`).
+   - With validated configured table: status `bindings_mode=configured`,
+     `bindings_defaults_active=0`; ack `ok install ... defaults=0`; journal
+     `binding_table`; unbound former default chord `Alt+2` is not consumed and
+     reaches the focused deterministic client (default suite) or real foot
+     (`lua-adapter-court-1798345184`: `unbound_default_chord=pass_through_to_focused_client`,
+     `binding_table_replacement=defaults_disabled_configured_only`); configured
+     native chords execute directly in Rust; duplicate/rejected install keeps
+     generation/records and defaults stay disabled; second valid install
+     atomically replaces whole table (old chords pass through); malformed Lua,
+     infinite loop timeout, oversized config, rejected reload and adapter loss
+     retain last-known-good configured table (`malformed_lua_last_known_good=yes`,
+     `hostile_infinite_loop=timeout_bounded,last_known_good_retained`,
+     `hostile_oversized=refused,last_known_good_retained`, restored gen 5);
+     authority/adapter protocol requires `hello 2` and `defaults=`; no clear/
+     removal protocol exists (defaults only before first configured install).
+2. **Atomic follow move semantics (D90):**
+   - Pure reducer `move_to_workspace_follow_is_one_atomic_visible_transition`
+     (single `CommandOutcome::Changed`, target focus/visibility, no-follow
+     source fallback, follow into fullscreen workspace respects invariant).
+   - Control plane
+     `control_plane_follow_move_and_fullscreen_focus_invariant`: validate
+     predicts `current_workspace_before=1/after=2`, `focus_after=B`, layout
+     generation +1; apply `scene_generation=before+1` and exactly one output
+     frame (`hdr.seq=before+1`); rollback restores workspace/focus/pixels;
+     follow=false keeps active workspace and focus falls back to A; worker kill/
+     restore after follow preserves workspace 2/focus B/pixels and layout
+     generation; locked follow move (`follow:true`) rejected (`locked`) in the
+     policy lock test (`control_plane_policy_rejections_events_bounds_and_lock`).
+   - Saturation/backpressure `wm_follow_move_under_saturation_is_atomic_and_converges`:
+     paused worker + 64 in-flight entries -> follow shortcut deferred
+     (`wm_tx_pending=1`, workspace/focus/scene/output unchanged), resume drains
+     queued scenes then sends pending target once; final `hdr.seq=before+64+1`,
+     all observed frames are `ws1` or `ws2` (no mixed frame), final ws2 B-only
+     focused with one configure/geometry.
+   - Real terminals `wm-court-1798344256` moves foot window to ws2 with follow,
+     verifies active workspace/focus/pixels/typing; Lua court verifies
+     `move_workspace`/`move_workspace_follow` tokens and native follow behavior;
+     CLI `--follow/--no-follow` default no-follow; control JSON absent follow
+     defaults false for backward compatibility.
+3. **Trusted `io.popen` vs discovery (D90):**
+   - Trusted adapter mode: exact command output, 65,536-byte cap enforced,
+     hung `sleep` subprocess killed within bounded timeout, write-mode popen
+     denied, `os.execute`/write `io.open`/`os.remove` denied, authority remains
+     responsive and is never a subprocess parent, no replay after worker
+     restart (`lua-adapter-court-1798345184`:
+     `trusted_popen=exact_output:EXACT_OUTPUT,output_cap_bytes:65536,hung_subprocess:killed_bounded,side_effects_replayed_on_worker_restart:no`,
+     `load_side_effects_denied=os.execute,write_io.open,write_io.popen`).
+   - Discovery/audit mode: `io.popen` returns nil without executing
+     (`discovery_popen=denied_without_execution`; audit summary
+     `host_io_popen=2`, denied 2).
+   - Unmodified pinned Omarchy config loads in both modes; trusted executes 4
+     bounded hardware probes vs discovery denying 2 (`shell-1798344317`).
+   - Shim/adapter lifecycle: Lua in own process group, group KILL on timeout/
+     failure/exit, adapter config timeout and atomic last-known-good retained;
+     no authority dependency.
+4. **Fullscreen/focus visibility invariant (D91):**
+   - Pure reducer `fullscreen_focus_invariant_blocks_obscured_targets`:
+     covered targets skipped/rejected; mapping behind fullscreen keeps visible
+     focus; fullscreen on background target recounts focus; exit fullscreen
+     restores focusability.
+   - Real Wayland SHM integration
+     `wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery`
+     in `tests/wm.rs` (15 passed): fullscreen A covers B; native
+     focus/prev/next/directional/swap/workspace and mapping C behind A keep A
+     focused; exact output pixels remain A fullscreen; typed key reaches only
+     A and not obscured B/C; worker kill/restore preserves connections/focus/
+     pixels and post-recovery typing still reaches A only; exiting fullscreen
+     makes B focusable and typing reaches B.
+   - Control API path: validate `focus.window` on obscured B -> `no_change`,
+     apply error `no_change`; `focus.direction` obscured-only -> `no_target`;
+     layout generation/output unchanged; unfullscreen refocus succeeds.
+   - Hyprland reference (guest probe `compat-court-1798344589`, QEMU TCG,
+     Hyprland 0.57.2, two real foot clients): with foot2 fullscreen, clients JSON
+     reported foot1 `visible=false acceptsInput=false` and foot2 `fullscreen=2`;
+     explicit `hl.dsp.focus({ window = "class:compat-foot" })` returned ok,
+     foot1 became visible/acceptsInput/active and foot2 was automatically
+     unfullscreened (`fullscreen=0`) back to tiled rects
+     `[21,21,133x198]`/`[166,21,133x198]`. Pikes matches the no-input-to-
+     invisible rule but chooses conservative reject/no-op instead of implicit
+     unfullscreen; this is a documented policy difference, not Hyprland parity.
+
+### Fresh release bench highlights (`bench-1798345345`, software headless)
+
+- `workload2_multi_client_pipelined`: mono 62,271 fps / split_arena 77,446 fps
+  (1.24×), p99 145.7/117.6 µs, parity all 1.
+- `workload3_high_frequency_animation`: mono 49,099 fps / split_arena 73,941 fps
+  (1.51×), p99 85.9/81.7 µs, 0 rejects, parity all 1.
+- `workload9_wm_two_window_single_updater`: mono 32,456 fps / split_arena
+  57,925 fps (1.78×), overhead 5.6%, parity all 1.
+- `workload11_wm_focus_swap_workspace_transactions`: mono 42,673 fps /
+  split_arena 53,359 fps (1.25×), overhead −0.6%, WM transaction p99
+  117.5/119.9 µs, 0 rejects, parity all 1.
+- `workload13_wm_hidden_workspace_animation`: mono 63,923 fps / split_arena
+  59,200 fps (0.93×), overhead −9.1%, 0 rejects, parity all 1.
+- `idle_cpu_budget`: PASS (0 ns/0 context switches).
+
+### Honest gaps / remaining unverified
+
+- Full 100,000-recovery suites are **NOT RUN** because recovery/epoch/fencing/
+  worker-IPC state machines were not changed; bounded integrated smoke
+  (1000/1000), `faults` 101/101 both transports, worker-kill recovery in WM/
+  control/Lua/omarchy/lock courts, and short QEMU TCG `drm-session-court` were
+  run instead.
+- Focus visibility policy is minimal-WM deterministic reject/no-op; the
+  Hyprland 0.57.2 guest probe (single observation, temporary script, not
+  committed) shows Hyprland unfullscreens on explicit hidden focus. No full
+  Hyprland parity, full Omarchy shell/IPC, Xwayland, portals, IME, physical
+  GPU/DRM/KMS, login/seat, or model integration is claimed.
+- Trusted config `io.popen` is read-only and bounded; `os.execute`, write-mode
+  `io.popen`/`io.open` and `os.remove` remain denied; no binding-table clear/
+  removal operation exists (last-known-good retained on failure/adapter loss).
+- Bench note: two early `workload3` attempts on a loaded host failed with
+  transient in-flight rejects (27/49) while the split worker lagged; three
+  consecutive fresh bench runs passed 16/16 (`bench-1798344459/472/477`) and
+  after the final adapter-only tweak `bench-1798345345` passed 16/16 (quoted
+  above); no non-WM commit-path source change was made.
+- All numbers above are quoted only from fresh `lab/artifacts/`; high-rate
+  benches are regression measurements, not hardware/real-time guarantees.

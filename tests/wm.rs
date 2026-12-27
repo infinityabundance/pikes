@@ -398,59 +398,21 @@ fn wm_tiling_configures_focus_workspaces_and_exact_oracle() {
         "hidden retained contents restored",
     );
 
-    // Alt+Shift+2 moves focused b to workspace 2; a re-tiles to full output.
+    // Alt+Shift+2 moves focused b to workspace 2 and follows it atomically:
+    // the active workspace switches to 2 with b visible/focused and a hidden.
     shortcut(&sess, MOD_ALT_SHIFT, KEY_2);
     let (status, layout) = wait_layout(
         &sess,
         |l| {
             l.len() == 2
                 && l[0].workspace == 1
-                && l[0].visible
-                && l[0].tile_w == 320
-                && l[0].focused
-                && l[1].workspace == 2
-                && !l[1].visible
-        },
-        "moved b to workspace 2 and re-tiled a",
-    );
-    assert_eq!(status["wm_focus"], layout[0].key());
-    a.wait_toplevel_configure(320, 240, true, T)
-        .expect("a full-tile configure after move");
-    let expected = expected_solid_scene(&[SolidLayer {
-        x: 0,
-        y: 0,
-        tile_w: 320,
-        tile_h: 240,
-        src_w: 160,
-        src_h: 240,
-        color: COL_C,
-    }]);
-    wait_output(&sess, &expected, "a clipped into full tile after move");
-    a.commit_solid(COL_C, 320, 240, T).expect("a resized");
-    let expected_full_c = expected_solid_scene(&[SolidLayer {
-        x: 0,
-        y: 0,
-        tile_w: 320,
-        tile_h: 240,
-        src_w: 320,
-        src_h: 240,
-        color: COL_C,
-    }]);
-    wait_output(&sess, &expected_full_c, "a full solid");
-
-    // Alt+2 shows workspace 2 with b alone (full tile); b resizes and commits.
-    shortcut(&sess, MOD_ALT, KEY_2);
-    let (status, layout) = wait_layout(
-        &sess,
-        |l| {
-            l.len() == 2
+                && !l[0].visible
                 && l[1].workspace == 2
                 && l[1].visible
                 && l[1].tile_w == 320
-                && l[0].workspace == 1
-                && !l[0].visible
+                && l[1].focused
         },
-        "workspace 2 shows moved b",
+        "moved b to workspace 2 and followed it",
     );
     assert_eq!(status["workspace"], "2");
     assert_eq!(status["wm_focus"], layout[1].key());
@@ -478,37 +440,33 @@ fn wm_tiling_configures_focus_workspaces_and_exact_oracle() {
     }]);
     wait_output(&sess, &expected_full_b, "b full solid");
 
-    // Alt+Shift+1 moves b back to workspace 1; workspace 2 becomes empty.
+    // Alt+Shift+1 moves b back to workspace 1 and follows it: both windows
+    // are visible on active workspace 1 with b focused, exact two-column oracle.
     shortcut(&sess, MOD_ALT_SHIFT, KEY_1);
-    let (status, _) = wait_layout(
-        &sess,
-        |l| l.len() == 2 && l.iter().all(|entry| entry.workspace == 1),
-        "b moved back to workspace 1",
-    );
-    assert_eq!(status["workspace"], "2");
-    assert_eq!(status["wm_visible"], "0");
-    assert_eq!(status["wm_focus"], "-");
-    assert_eq!(status["keyboard_focus"], "-");
-    wait_output(&sess, &expected_empty_output(), "workspace 2 empty again");
-
-    // Back to workspace 1: order [a, b], exact two-column oracle.
-    shortcut(&sess, MOD_ALT, KEY_1);
-    let (_, layout) = wait_layout(
+    let (status, layout) = wait_layout(
         &sess,
         |l| {
             l.len() == 2
-                && l.iter().all(|entry| entry.visible && entry.tile_w == 160)
+                && l.iter().all(|entry| entry.workspace == 1 && entry.visible)
                 && l[1].focused
-                && !l[0].configured_active
-                && l[1].configured_active
         },
-        "workspace 1 two columns",
+        "b moved back to workspace 1 and followed",
     );
+    assert_eq!(status["workspace"], "1");
+    assert_eq!(status["wm_focus"], layout[1].key());
     assert_layout_tiles(&layout, &[(1, 0, 160, 240), (1, 160, 160, 240)]);
-    a.wait_toplevel_configure(160, 240, false, T)
-        .expect("a tiled inactive");
     b.wait_toplevel_configure(160, 240, true, T)
         .expect("b tiled active");
+    a.commit_solid(COL_C, 320, 240, T).expect("a resized");
+    let expected_full_c = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_C,
+    }]);
     let expected = expected_solid_scene(&[
         SolidLayer {
             x: 0,
@@ -735,7 +693,8 @@ fn wm_three_columns_swap_move_and_focus_fallback() {
     ]);
     wait_output(&sess, &expected_two, "two-column oracle after destroy");
 
-    // Focus next -> c, move c to workspace 3: workspace 1 re-tiles a full.
+    // Focus next -> c, move c to workspace 3 and follow it atomically:
+    // active workspace 3 shows c alone at full size; a stays hidden on ws1.
     shortcut(&sess, MOD_ALT, KEY_L);
     wait_layout(&sess, |l| l[1].focused, "focus c");
     shortcut(&sess, MOD_ALT_SHIFT, 4); // Alt+Shift+3
@@ -745,15 +704,17 @@ fn wm_three_columns_swap_move_and_focus_fallback() {
             l.len() == 2
                 && l[0].key() == a_key
                 && l[0].workspace == 1
-                && l[0].visible
-                && l[0].tile_w == 320
+                && !l[0].visible
                 && l[1].key() == c_key
                 && l[1].workspace == 3
-                && !l[1].visible
+                && l[1].visible
+                && l[1].tile_w == 320
+                && l[1].focused
         },
-        "move c to workspace 3",
+        "move c to workspace 3 and follow",
     );
-    assert_eq!(status["wm_focus"], a_key);
+    assert_eq!(status["workspace"], "3");
+    assert_eq!(status["wm_focus"], c_key);
     let expected_full_a = expected_solid_scene(&[SolidLayer {
         x: 0,
         y: 0,
@@ -763,23 +724,6 @@ fn wm_three_columns_swap_move_and_focus_fallback() {
         src_h: 240,
         color: COL_A,
     }]);
-    wait_output(&sess, &expected_full_a, "a full workspace");
-
-    // Alt+3 switches to workspace 3: c alone fills the output.
-    shortcut(&sess, MOD_ALT, 4);
-    let (status, _) = wait_layout(
-        &sess,
-        |l| {
-            l.len() == 2
-                && l[1].workspace == 3
-                && l[1].visible
-                && l[1].tile_w == 320
-                && l[1].focused
-        },
-        "workspace 3 shows c",
-    );
-    assert_eq!(status["workspace"], "3");
-    assert_eq!(status["wm_focus"], c_key);
     let expected_full_c = expected_solid_scene(&[SolidLayer {
         x: 0,
         y: 0,
@@ -1492,6 +1436,244 @@ fn wm_workspace_switch_under_in_flight_saturation_is_atomic_and_converges() {
         );
         sess.quit();
     }
+}
+
+#[test]
+fn wm_follow_move_under_saturation_is_atomic_and_converges() {
+    let mut sess = SessionProc::launch_wm_with_transport_and_timing(5000, 3000, "arena");
+    sess.wait_epoch_running(1, T);
+    let mut a = SolidPipelinedClient::connect(&sess.socket_path, 160, 120, 8).expect("connect a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    a.submit_solid(COL_A).expect("a initial submit");
+    wait_until(
+        || {
+            let _ = a.pump(Duration::from_millis(2));
+            a.processed_callbacks() >= 1
+        },
+        T,
+        "a initial callback",
+    )
+    .expect("a initial presented");
+    wait_layout(&sess, |l| l.len() == 1 && l[0].visible, "a mapped");
+    b.commit_solid(COL_B, 320, 240, T).expect("b initial");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().all(|entry| entry.visible && entry.tile_w == 160)
+                && l[1].focused
+        },
+        "ws1 two columns",
+    );
+    let b_key = layout[1].key();
+    let ws1_expected = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 160,
+            src_h: 120,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+    ]);
+    wait_output(&sess, &ws1_expected, "ws1 initial oracle");
+    wait_quiet(&sess, "before follow saturation quiet");
+
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(2, T);
+    sess.wait_output_raw(2, &ws1_expected, T, "restored ws1 before follow saturate");
+    let restored = wait_quiet(&sess, "restored before follow saturate");
+    assert_eq!(restored["epoch"], "2");
+    assert_eq!(restored["workspace"], "1");
+    let worker_pid = restored["worker_pid"].clone();
+    let gen_before = u64_status(&restored, "scene_generation");
+    let acked_before = u64_status(&restored, "scene_acked_generation");
+    let accepted_before = u64_status(&restored, "wm_tx_accepted");
+    let deferred_before = u64_status(&restored, "wm_tx_deferred");
+    let rejected_before = u64_status(&restored, "rejected_commits");
+    let focus_before = restored["wm_focus"].clone();
+    let keyboard_before = restored["keyboard_focus"].clone();
+    assert_eq!(focus_before, b_key);
+    assert_eq!(keyboard_before, b_key);
+    let (hdr_before, _) = sess.read_output().expect("pre follow-saturation output");
+    let a_released_before = a.release_total();
+
+    let attempts = 80usize;
+    let mut submitted = 0usize;
+    let deadline = std::time::Instant::now() + T;
+    let mut marker_seen = false;
+    while submitted < attempts {
+        a.dispatch_pending_and_absorb().expect("saturation absorb");
+        while a.has_free_buffer() && submitted < attempts {
+            a.submit_solid(COL_A).expect("saturation submit");
+            submitted += 1;
+            if submitted == 1 && !marker_seen {
+                let marker = sess.wait_fault_marker(T);
+                assert!(marker.exists(), "recv_pause marker missing");
+                marker_seen = true;
+            }
+        }
+        if submitted < attempts {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout submitting follow-saturation frames at {submitted}"
+            );
+            a.pump(Duration::from_millis(2)).expect("pump saturation");
+        }
+    }
+    let deadline = std::time::Instant::now() + T;
+    let saturated = loop {
+        a.dispatch_pending_and_absorb()
+            .expect("saturation absorb drain");
+        let st = sess.status();
+        let released = a.release_total().saturating_sub(a_released_before);
+        let rejected = u64_status(&st, "rejected_commits").saturating_sub(rejected_before);
+        if released == attempts as u64
+            && rejected == (attempts - 64) as u64
+            && st["in_flight"] == "64"
+            && st["pending_callbacks"] == "64"
+        {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout follow-saturation state: st={st:?} released={released}"
+        );
+        a.pump(Duration::from_millis(5))
+            .expect("pump saturation drain");
+    };
+    assert_eq!(saturated["workers_spawned"], "2");
+    assert_eq!(saturated["worker_pid"], worker_pid);
+    assert_eq!(saturated["epoch"], "2");
+    let gen_saturated = u64_status(&saturated, "scene_generation");
+    assert_eq!(gen_saturated, gen_before + 64);
+    assert_eq!(
+        u64_status(&saturated, "scene_acked_generation"),
+        acked_before
+    );
+    let accepted_saturated = u64_status(&saturated, "wm_tx_accepted");
+    assert_eq!(accepted_saturated, accepted_before + 64);
+    let (hdr_saturated, _) = sess.read_output().expect("follow-saturated output");
+    assert_eq!(hdr_saturated.seq, hdr_before.seq);
+    assert_eq!(saturated["wm_focus"], focus_before);
+    assert_eq!(saturated["keyboard_focus"], keyboard_before);
+
+    // A follow move under saturation is deferred atomically: accepted WM,
+    // scene generation, input routing and output stay untouched.
+    shortcut(&sess, MOD_ALT_SHIFT, KEY_2);
+    let pending = sess.status();
+    assert_eq!(pending["wm_tx_pending"], "1");
+    assert_eq!(pending["workspace"], "1");
+    assert_eq!(pending["wm_focus"], focus_before);
+    assert_eq!(pending["keyboard_focus"], keyboard_before);
+    assert_eq!(u64_status(&pending, "scene_generation"), gen_saturated);
+    assert_eq!(u64_status(&pending, "wm_tx_deferred"), deferred_before + 1);
+    assert_eq!(u64_status(&pending, "wm_tx_accepted"), accepted_saturated);
+    let (hdr_pending, _) = sess.read_output().expect("follow-pending output");
+    assert_eq!(hdr_pending.seq, hdr_before.seq);
+
+    let ws2_expected = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_B,
+    }]);
+    sess.release_fault();
+    let deadline = std::time::Instant::now() + T;
+    let mut last_seq = hdr_before.seq;
+    let mut saw_ws2 = false;
+    let final_status = loop {
+        let st = sess.status();
+        if let Some((hdr, pixels)) = sess.read_output() {
+            if hdr.epoch >= 2 && hdr.seq > last_seq {
+                assert!(
+                    pixels == ws1_expected || pixels == ws2_expected,
+                    "mixed frame observed at seq {} during follow saturation",
+                    hdr.seq
+                );
+                if pixels == ws2_expected {
+                    saw_ws2 = true;
+                }
+                last_seq = hdr.seq;
+            }
+        }
+        let drained = st["phase"] == "running"
+            && st["restoring"] == "0"
+            && st["in_flight"] == "0"
+            && st["pending_callbacks"] == "0"
+            && st["wm_tx_pending"] == "0"
+            && st["scene_pending"] == "0"
+            && st["scene_generation"] == st["scene_acked_generation"]
+            && st["workspace"] == "2";
+        if drained && saw_ws2 {
+            if let Some((_, pixels)) = sess.read_output() {
+                if pixels == ws2_expected {
+                    break st;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout follow-saturation convergence: st={st:?} last_seq={last_seq}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let (final_hdr, final_pixels) = sess.read_output().expect("final follow-saturation output");
+    assert_eq!(final_pixels, ws2_expected);
+    assert_eq!(
+        final_hdr.seq,
+        hdr_before.seq + 64 + 1,
+        "one atomic frame per accepted transaction and one for the coalesced follow move"
+    );
+    assert_eq!(final_status["workspace"], "2");
+    assert_eq!(final_status["wm_focus"], b_key);
+    assert_eq!(final_status["keyboard_focus"], b_key);
+    assert_eq!(final_status["wm_visible"], "1");
+    assert_eq!(final_status["wm_tx_pending"], "0");
+    assert_eq!(final_status["stale_rejected"], "0");
+    assert_eq!(final_status["duplicates_ignored"], "0");
+    assert!(u64_status(&final_status, "wm_tx_deferred") > deferred_before);
+    assert!(u64_status(&final_status, "wm_tx_accepted") > accepted_saturated);
+    let (_, final_layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].workspace == 1
+                && !l[0].visible
+                && l[1].workspace == 2
+                && l[1].visible
+                && l[1].tile_w == 320
+                && l[1].focused
+        },
+        "final ws2 single follow layout",
+    );
+    assert_eq!(final_layout[1].key(), b_key);
+    wait_until(
+        || {
+            let _ = a.pump(Duration::from_millis(2));
+            a.processed_callbacks() == a.submitted_frames() as usize
+                && a.release_total() == a.submitted_frames()
+        },
+        T,
+        "follow saturation callbacks and releases",
+    )
+    .expect("all follow saturation callbacks/releases complete");
+    wait_quiet(&sess, "final follow saturation quiet");
+    sess.quit();
 }
 
 #[test]
@@ -3282,5 +3464,193 @@ fn wm_physical_commands_float_fullscreen_direction_close_and_recovery() {
         "B fills output after A close/destroy",
     );
     wait_output(&sess, &expected_b_full_tiled, "B full after A destroy");
+    sess.quit();
+}
+
+#[test]
+fn wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let key_return = 28u32;
+    let key_up = 103u32;
+    let key_left = 105u32;
+    let key_right = 106u32;
+    let key_down = 108u32;
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a frame");
+    let (_, layout) = wait_layout(&sess, |l| l.len() == 1, "a alone");
+    let a_key = layout[0].key();
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b frame");
+    let (_, layout) = wait_layout(&sess, |l| l.len() == 2 && l[1].focused, "b focused");
+    let b_key = layout[1].key();
+
+    shortcut(&sess, MOD_ALT, KEY_H);
+    wait_layout(&sess, |l| l[0].key() == a_key && l[0].focused, "focus a");
+    shortcut(&sess, MOD_ALT, key_return);
+    let (status, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .any(|e| e.key() == a_key && e.tile_w == 320 && e.focused)
+                && l.iter().any(|e| e.key() == b_key && !e.focused)
+        },
+        "A fullscreen focused with B obscured",
+    );
+    assert_eq!(status["wm_focus"], a_key);
+    assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
+    let expected_a_full = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_A,
+    }]);
+    wait_output(&sess, &expected_a_full, "A fullscreen covers B");
+
+    // Native focus/swap/workspace bindings must never focus obscured B.
+    for (mods, key) in [
+        (MOD_ALT, KEY_L),
+        (MOD_ALT, KEY_H),
+        (MOD_ALT, key_left),
+        (MOD_ALT, key_right),
+        (MOD_ALT, key_up),
+        (MOD_ALT, key_down),
+    ] {
+        shortcut(&sess, mods, key);
+        wait_layout(
+            &sess,
+            |l| {
+                l.iter()
+                    .find(|e| e.focused)
+                    .is_some_and(|e| e.key() == a_key)
+            },
+            "obscured focus attempt rejected",
+        );
+    }
+    shortcut(&sess, MOD_ALT_SHIFT, KEY_H);
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .find(|e| e.focused)
+                .is_some_and(|e| e.key() == a_key)
+        },
+        "swap leaves fullscreen focus invariant",
+    );
+    shortcut(&sess, MOD_ALT, KEY_2);
+    wait_layout(&sess, |l| l.iter().all(|e| !e.visible), "empty ws2");
+    shortcut(&sess, MOD_ALT, KEY_1);
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .find(|e| e.focused)
+                .is_some_and(|e| e.key() == a_key)
+        },
+        "workspace return restores fullscreen focus",
+    );
+
+    // Mapping another window behind fullscreen A must not steal keyboard focus.
+    let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("connect c");
+    c.commit_solid(COL_C, 320, 240, T).expect("c frame");
+    let (status, _) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 3
+                && l.iter().filter(|e| e.focused).count() == 1
+                && l.iter()
+                    .find(|e| e.focused)
+                    .is_some_and(|e| e.key() == a_key)
+        },
+        "mapped C does not steal fullscreen focus",
+    );
+    assert_eq!(status["wm_focus"], a_key);
+    wait_output(&sess, &expected_a_full, "A still fullscreen above B and C");
+
+    let a_keys = a.key_events().len();
+    let b_keys = b.key_events().len();
+    let c_keys = c.key_events().len();
+    type_key(&sess, KEY_X);
+    a.wait_key_count(a_keys + 2, T)
+        .expect("typed key reaches visible fullscreen A");
+    b.pump(Duration::from_millis(20)).expect("b pump");
+    c.pump(Duration::from_millis(20)).expect("c pump");
+    assert_eq!(
+        b.key_events().len(),
+        b_keys,
+        "obscured B got keyboard input"
+    );
+    assert_eq!(
+        c.key_events().len(),
+        c_keys,
+        "obscured C got keyboard input"
+    );
+
+    // Worker kill/restore preserves the fullscreen focus invariant and pixels.
+    let pre = wait_quiet(&sess, "pre-kill quiet");
+    let epoch: u64 = pre["epoch"].parse().expect("epoch");
+    let connections = pre["active_connection_ids"].clone();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker replacement running",
+    );
+    assert_eq!(recovered["active_connection_ids"], connections);
+    assert_eq!(recovered["wm_focus"], a_key);
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 3
+                && l.iter()
+                    .find(|e| e.focused)
+                    .is_some_and(|e| e.key() == a_key)
+        },
+        "fullscreen focus invariant preserved across recovery",
+    );
+    assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
+    wait_output(&sess, &expected_a_full, "fullscreen A restored");
+    let a_keys = a.key_events().len();
+    let b_keys = b.key_events().len();
+    let c_keys = c.key_events().len();
+    type_key(&sess, KEY_C);
+    a.wait_key_count(a_keys + 2, T)
+        .expect("post-recovery key reaches A");
+    b.pump(Duration::from_millis(20)).expect("b pump post");
+    c.pump(Duration::from_millis(20)).expect("c pump post");
+    assert_eq!(b.key_events().len(), b_keys);
+    assert_eq!(c.key_events().len(), c_keys);
+
+    // Leaving fullscreen makes the obscured windows focusable again.
+    shortcut(&sess, MOD_ALT, key_return);
+    wait_layout(
+        &sess,
+        |l| l.len() == 3 && l.iter().all(|e| e.tile_w < 320),
+        "fullscreen exited to tiling",
+    );
+    shortcut(&sess, MOD_ALT, KEY_H);
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .find(|e| e.focused)
+                .is_some_and(|e| e.key() == b_key)
+        },
+        "previously obscured B focusable after fullscreen exit",
+    );
+    let b_keys = b.key_events().len();
+    type_key(&sess, KEY_X);
+    b.wait_key_count(b_keys + 2, T)
+        .expect("key reaches B after exiting fullscreen");
     sess.quit();
 }

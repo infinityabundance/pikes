@@ -429,6 +429,7 @@ pub enum ControlAction {
     MoveWindow {
         window_id: u64,
         target_workspace: u64,
+        follow: bool,
     },
     SwapWindow {
         window_id: u64,
@@ -514,6 +515,13 @@ impl ControlAction {
         }
     }
 
+    pub fn follow(self) -> Option<bool> {
+        match self {
+            Self::MoveWindow { follow, .. } => Some(follow),
+            _ => None,
+        }
+    }
+
     pub fn reversible(self) -> bool {
         ACTIONS
             .iter()
@@ -535,6 +543,9 @@ impl ControlAction {
         }
         if let Some(direction) = self.direction() {
             let _ = b.label("direction", direction.label());
+        }
+        if let Some(follow) = self.follow() {
+            let _ = b.bool("follow", follow);
         }
         b.finish().unwrap_or_else(|_| "{}".to_string())
     }
@@ -1101,6 +1112,10 @@ pub const INSPECT_POLICIES_SCHEMA: SchemaDef = SchemaDef {
         f("input_source_enabled", "bool"),
         f("input_source_trusted_sources", "u64"),
         f("theme_source", "label"),
+        f("bindings_mode", "label"),
+        f("bindings_generation", "u64"),
+        f("bindings_records", "u64"),
+        f("bindings_defaults_active", "bool"),
     ],
 };
 
@@ -1324,6 +1339,7 @@ pub const ACTION_SCHEMA: SchemaDef = SchemaDef {
         fo("window_id", "u64"),
         fo("target_workspace", "u64"),
         fo("direction", "label"),
+        fo("follow", "bool"),
     ],
 };
 
@@ -2148,6 +2164,7 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
     let mut window_id: Option<u64> = None;
     let mut target: Option<u64> = None;
     let mut direction_raw: Option<&str> = None;
+    let mut follow: Option<bool> = None;
     for (key, val) in entries {
         match key.as_str() {
             "action" => {
@@ -2161,6 +2178,9 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
             }
             "direction" => {
                 direction_raw = Some(val.as_str().ok_or(ControlErrorCode::InvalidTarget)?);
+            }
+            "follow" => {
+                follow = Some(val.as_bool().ok_or(ControlErrorCode::InvalidAction)?);
             }
             _ => return Err(ControlErrorCode::InvalidAction),
         }
@@ -2198,10 +2218,11 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
             Ok(ControlAction::MoveWindow {
                 window_id: id()?,
                 target_workspace: workspace()?,
+                follow: follow.unwrap_or(false),
             })
         }
         "layout.swap_window" => {
-            if target.is_some() {
+            if target.is_some() || follow.is_some() {
                 return Err(ControlErrorCode::InvalidAction);
             }
             Ok(ControlAction::SwapWindow {
@@ -2210,13 +2231,13 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
             })
         }
         "focus.window" => {
-            if target.is_some() || direction.is_some() {
+            if target.is_some() || direction.is_some() || follow.is_some() {
                 return Err(ControlErrorCode::InvalidAction);
             }
             Ok(ControlAction::FocusWindow { window_id: id()? })
         }
         "focus.direction" => {
-            if target.is_some() {
+            if target.is_some() || follow.is_some() {
                 return Err(ControlErrorCode::InvalidAction);
             }
             Ok(ControlAction::FocusDirection {
@@ -2225,7 +2246,7 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
             })
         }
         "workspace.switch" => {
-            if window_id.is_some() || direction.is_some() {
+            if window_id.is_some() || direction.is_some() || follow.is_some() {
                 return Err(ControlErrorCode::InvalidAction);
             }
             Ok(ControlAction::SwitchWorkspace {
@@ -2233,19 +2254,19 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
             })
         }
         "window.toggle_float" => {
-            if target.is_some() || direction.is_some() {
+            if target.is_some() || direction.is_some() || follow.is_some() {
                 return Err(ControlErrorCode::InvalidAction);
             }
             Ok(ControlAction::ToggleFloat { window_id: id()? })
         }
         "window.toggle_fullscreen" => {
-            if target.is_some() || direction.is_some() {
+            if target.is_some() || direction.is_some() || follow.is_some() {
                 return Err(ControlErrorCode::InvalidAction);
             }
             Ok(ControlAction::ToggleFullscreen { window_id: id()? })
         }
         "window.close" => {
-            if target.is_some() || direction.is_some() {
+            if target.is_some() || direction.is_some() || follow.is_some() {
                 return Err(ControlErrorCode::InvalidAction);
             }
             Ok(ControlAction::CloseWindow { window_id: id()? })
@@ -2629,7 +2650,9 @@ pub fn simulate_action(
     };
     match action {
         ControlAction::MoveWindow {
-            target_workspace, ..
+            target_workspace,
+            follow,
+            ..
         } => {
             let target = action_workspace(target_workspace)?;
             let moved = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
@@ -2650,6 +2673,7 @@ pub fn simulate_action(
                 WmCommand::MoveToWorkspace {
                     window: Some(moved),
                     target,
+                    follow,
                 },
                 output,
                 area,
@@ -2883,6 +2907,7 @@ mod tests {
                 action: ControlAction::MoveWindow {
                     window_id: 9,
                     target_workspace: 2,
+                    follow: true,
                 },
                 expected_layout_generation: 7,
                 expected_session_id: session.clone(),
@@ -2895,7 +2920,8 @@ mod tests {
             ControlCommand::Apply {
                 action: ControlAction::MoveWindow {
                     window_id: 9,
-                    target_workspace: 2
+                    target_workspace: 2,
+                    follow: true
                 },
                 expected_layout_generation: 7,
                 expected_session_id: session,
@@ -2971,7 +2997,18 @@ mod tests {
             ),
             Ok(ControlAction::MoveWindow {
                 window_id: 9,
-                target_workspace: 2
+                target_workspace: 2,
+                follow: false
+            })
+        );
+        assert_eq!(
+            parse_action_json(
+                r#"{"action":"layout.move_window","window_id":9,"target_workspace":2,"follow":true}"#
+            ),
+            Ok(ControlAction::MoveWindow {
+                window_id: 9,
+                target_workspace: 2,
+                follow: true
             })
         );
         assert_eq!(
@@ -3020,6 +3057,7 @@ mod tests {
             ControlAction::MoveWindow {
                 window_id: 2,
                 target_workspace: 2,
+                follow: false,
             },
             &wm,
             &ids,
@@ -3041,6 +3079,7 @@ mod tests {
             ControlAction::MoveWindow {
                 window_id: 1,
                 target_workspace: 2,
+                follow: false,
             },
             &wm,
             &ids,
@@ -3054,7 +3093,8 @@ mod tests {
             simulate_action(
                 ControlAction::MoveWindow {
                     window_id: 2,
-                    target_workspace: 1
+                    target_workspace: 1,
+                    follow: false
                 },
                 &wm,
                 &ids,
@@ -3069,7 +3109,8 @@ mod tests {
             simulate_action(
                 ControlAction::MoveWindow {
                     window_id: 2,
-                    target_workspace: 2
+                    target_workspace: 2,
+                    follow: false
                 },
                 &empty,
                 &ids,

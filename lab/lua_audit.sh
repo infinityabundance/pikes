@@ -26,10 +26,27 @@ if HOME="$WORK/home" \
    XDG_RUNTIME_DIR="$WORK/run" \
    OMARCHY_PATH=/usr/share/omarchy \
    PATH="/usr/share/omarchy/bin:$PATH" \
+   PIKES_LUA_CONFIG_MODE=discovery \
    lua "$SHIM" "$CFG" "$LOG"; then
     echo "lua_exit=0" >> "$SUMMARY"
 else
     echo "lua_exit=nonzero" >> "$SUMMARY"
+fi
+
+# Trusted live-config mode (external adapter mode): read-mode io.popen is
+# bounded and executes; discovery/audit mode above must deny without running.
+TRUSTED_LOG="$OUT/lua-audit-trusted.log"
+if HOME="$WORK/home" \
+   XDG_CONFIG_HOME="$WORK/home/.config" \
+   XDG_STATE_HOME="$WORK/home/.local/state" \
+   XDG_RUNTIME_DIR="$WORK/run" \
+   OMARCHY_PATH=/usr/share/omarchy \
+   PATH="/usr/share/omarchy/bin:$PATH" \
+   PIKES_LUA_CONFIG_MODE=trusted \
+   lua "$SHIM" "$CFG" "$TRUSTED_LOG"; then
+    echo "trusted_lua_exit=0" >> "$SUMMARY"
+else
+    echo "trusted_lua_exit=nonzero" >> "$SUMMARY"
 fi
 
 status=$(awk -F'\t' '$1 == "status" { print $2 }' "$LOG")
@@ -38,6 +55,16 @@ awk -F'\t' '$1 == "error" { print "load_error=" $2 }' "$LOG" >> "$SUMMARY"
 awk -F'\t' '$1 == "records" { print "records=" $2 }' "$LOG" >> "$SUMMARY"
 awk -F'\t' '$1 == "bind_calls" { print "bind_calls=" $2 }' "$LOG" >> "$SUMMARY"
 awk -F'\t' '$1 == "overflow" { print "overflow=" $2 }' "$LOG" >> "$SUMMARY"
+tawk_status=$(awk -F'\t' '$1 == "status" { print $2 }' "$TRUSTED_LOG")
+tawk_records=$(awk -F'\t' '$1 == "records" { print $2 }' "$TRUSTED_LOG")
+tawk_binds=$(awk -F'\t' '$1 == "bind_calls" { print $2 }' "$TRUSTED_LOG")
+tawk_popen=$(awk -F'\t' '$1 == "count" && $2 == "io.popen" { print $3 }' "$TRUSTED_LOG")
+tawk_exec=$(awk -F'\t' '$1 == "count" && $2 == "io.popen_exec" { print $3 }' "$TRUSTED_LOG")
+tawk_deny=$(awk -F'\t' '$1 == "count" && $2 == "io.popen_denied" { print $3 }' "$TRUSTED_LOG")
+printf 'trusted_load_status=%s\n' "${tawk_status:-missing}" >> "$SUMMARY"
+printf 'trusted_records=%s\n' "${tawk_records:-0}" >> "$SUMMARY"
+printf 'trusted_bind_calls=%s\n' "${tawk_binds:-0}" >> "$SUMMARY"
+printf 'trusted_host_io_popen=%s trusted_host_io_popen_exec=%s trusted_host_io_popen_denied=%s\n' "${tawk_popen:-0}" "${tawk_exec:-0}" "${tawk_deny:-0}" >> "$SUMMARY"
 
 echo "== static source token inventory (grep, whole pinned config/default hypr) ==" >> "$SUMMARY"
 cd /usr/share/omarchy
@@ -93,6 +120,8 @@ for kind in io.popen os.execute os.remove io.open write; do
     fi
 done
 awk -F'\t' '$1 == "event" && $2 == "io.popen" { print "popen_attempt " $3 }' "$LOG" >> "$SUMMARY"
+awk -F'\t' '$1 == "event" && $2 == "io.popen" { print "trusted_popen_exec " $3 }' "$TRUSTED_LOG" >> "$SUMMARY"
+awk -F'\t' '$1 == "count" && $2 == "io.popen_denied" { print "host_io_popen_denied=" $3 }' "$LOG" >> "$SUMMARY"
 awk -F'\t' '$1 == "event" && $2 == "os.execute" { print "execute_attempt " $3 }' "$LOG" >> "$SUMMARY"
 awk -F'\t' '$1 == "event" && $2 == "os.remove" { print "remove_attempt " $3 }' "$LOG" >> "$SUMMARY"
 

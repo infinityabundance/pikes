@@ -10,10 +10,12 @@
 //!   token that the authority forwards asynchronously to the adapter.
 //!
 //! No Lua, command string, shell text or arbitrary dispatch is represented
-//! here. Hardcoded `Alt` shortcuts remain the fallback for chords not
-//! overridden by installed records; a configured record for the same chord
-//! shadows the default. Duplicate chords inside one installation are rejected,
-//! and an invalid installation leaves the previous table intact.
+//! here. When no configured table is installed the hardcoded `Alt` defaults
+//! are active. Installing a validated configured table atomically REPLACES the
+//! default table entirely (defaults are disabled); unbound chords pass through
+//! to the focused client. A failed/rejected installation or adapter loss keeps
+//! the last-known-good configured table (or defaults if none was ever
+//! installed). Duplicate chords inside one installation are rejected.
 #![deny(unsafe_code)]
 
 use super::wm::{Direction, WmCommand, MOD_ALT, MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT};
@@ -118,7 +120,8 @@ pub fn validate_alias(alias: &str) -> Result<(), BindError> {
 /// Parse an authority-side action token into the closed shared command enum.
 /// Native tokens: `focus_prev`, `focus_next`, `focus_left|right|up|down`,
 /// `swap_prev`, `swap_next`, `swap_left|right|up|down`, `close`, `float`,
-/// `fullscreen`, `workspace:<0-based N>`, `move_workspace:<0-based N>`.
+/// `fullscreen`, `workspace:<0-based N>`, `move_workspace:<0-based N>`
+/// (no-follow) and `move_workspace_follow:<0-based N>` (follow).
 pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
     let command = match token {
         "focus_prev" => WmCommand::FocusPrev,
@@ -152,11 +155,19 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
             if let Some(raw) = other.strip_prefix("workspace:") {
                 let n = parse_workspace(raw)?;
                 WmCommand::SwitchWorkspace(n)
+            } else if let Some(raw) = other.strip_prefix("move_workspace_follow:") {
+                let n = parse_workspace(raw)?;
+                WmCommand::MoveToWorkspace {
+                    window: None,
+                    target: n,
+                    follow: true,
+                }
             } else if let Some(raw) = other.strip_prefix("move_workspace:") {
                 let n = parse_workspace(raw)?;
                 WmCommand::MoveToWorkspace {
                     window: None,
                     target: n,
+                    follow: false,
                 }
             } else {
                 return Err(BindError::InvalidAction);
@@ -486,7 +497,16 @@ mod tests {
             parse_action_token("move_workspace:2"),
             Ok(BindingAction::Native(WmCommand::MoveToWorkspace {
                 window: None,
-                target: 2
+                target: 2,
+                follow: false
+            }))
+        );
+        assert_eq!(
+            parse_action_token("move_workspace_follow:2"),
+            Ok(BindingAction::Native(WmCommand::MoveToWorkspace {
+                window: None,
+                target: 2,
+                follow: true
             }))
         );
         assert_eq!(

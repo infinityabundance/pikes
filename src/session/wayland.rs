@@ -977,12 +977,15 @@ impl SessionState {
             self.bump_state_generation();
             if pressed {
                 if !self.input.keyboard_focus_is_layer() {
-                    if self.adapter_match_and_dispatch(keycode, self.input.modifiers().depressed) {
-                        return Ok(InputResult::Consumed);
-                    }
-                    if let Some(command) =
-                        match_keybinding(keycode, self.input.modifiers().depressed)
-                    {
+                    let depressed = self.input.modifiers().depressed;
+                    if self.adapter.bindings_active() {
+                        // A validated configured table REPLACES the defaults
+                        // entirely: only configured chords are consumed and an
+                        // unbound chord passes through to the focused client.
+                        if self.adapter_match_and_dispatch(keycode, depressed) {
+                            return Ok(InputResult::Consumed);
+                        }
+                    } else if let Some(command) = match_keybinding(keycode, depressed) {
                         self.wm.consume_key(keycode);
                         self.wm_handle_command(command);
                         return Ok(InputResult::Consumed);

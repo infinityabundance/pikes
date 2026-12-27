@@ -427,6 +427,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
     let action = ControlAction::MoveWindow {
         window_id,
         target_workspace: 2,
+        follow: false,
     };
 
     // Validate dry-run, stale rejection, atomic apply and applied vs presented.
@@ -702,6 +703,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     let move_b = ControlAction::MoveWindow {
         window_id: id_b,
         target_workspace: 3,
+        follow: false,
     };
     let validate = sess.control_cmd(&ControlCommand::Validate {
         action: move_b,
@@ -767,6 +769,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
         action: ControlAction::MoveWindow {
             window_id: id_b,
             target_workspace: 2,
+            follow: false,
         },
         expected_layout_generation: l,
         expected_session_id: session_id.clone(),
@@ -779,6 +782,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
         action: ControlAction::MoveWindow {
             window_id: id_a,
             target_workspace: 3,
+            follow: false,
         },
         expected_layout_generation: l,
         expected_session_id: session_id.clone(),
@@ -878,6 +882,7 @@ fn control_plane_court_busy_desktop_conditional_layout_and_presentation_evidence
     let action = ControlAction::MoveWindow {
         window_id: id_b,
         target_workspace: 2,
+        follow: false,
     };
     let validate = sess.control_cmd(&ControlCommand::Validate {
         action,
@@ -1012,6 +1017,7 @@ fn control_plane_court_presentation_superseded_a_b_a_and_lock_before_presentatio
         action: ControlAction::MoveWindow {
             window_id: id_b,
             target_workspace: 2,
+            follow: false,
         },
         expected_layout_generation: l0,
         expected_session_id: session.clone(),
@@ -1027,6 +1033,7 @@ fn control_plane_court_presentation_superseded_a_b_a_and_lock_before_presentatio
         action: ControlAction::MoveWindow {
             window_id: id_a,
             target_workspace: 2,
+            follow: false,
         },
         expected_layout_generation: g_a,
         expected_session_id: session.clone(),
@@ -1055,6 +1062,7 @@ fn control_plane_court_presentation_superseded_a_b_a_and_lock_before_presentatio
         action: ControlAction::MoveWindow {
             window_id: id_a,
             target_workspace: 1,
+            follow: false,
         },
         expected_layout_generation: g_b,
         expected_session_id: session.clone(),
@@ -1165,6 +1173,7 @@ fn control_plane_court_presentation_superseded_a_b_a_and_lock_before_presentatio
         action: ControlAction::MoveWindow {
             window_id: id_a,
             target_workspace: 2,
+            follow: false,
         },
         expected_layout_generation: l0,
         expected_session_id: session.clone(),
@@ -1213,6 +1222,7 @@ fn control_plane_court_presentation_superseded_a_b_a_and_lock_before_presentatio
         action: ControlAction::MoveWindow {
             window_id: id_a,
             target_workspace: 1,
+            follow: false,
         },
         expected_layout_generation: l_locked,
         expected_session_id: session.clone(),
@@ -1235,6 +1245,7 @@ fn control_plane_court_presentation_superseded_a_b_a_and_lock_before_presentatio
         action: ControlAction::MoveWindow {
             window_id: id_a,
             target_workspace: 1,
+            follow: false,
         },
         expected_layout_generation: g_a,
         expected_session_id: session.clone(),

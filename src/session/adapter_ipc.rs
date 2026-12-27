@@ -23,6 +23,7 @@ use crate::core::bindings::{
     parse_action_token, validate_alias, BindingAction, BindingRecord, BindingTable,
     MAX_ALIAS_BYTES, MAX_BINDINGS,
 };
+use crate::core::journal::{BindingTableOutcome, JournalEvent};
 
 const SOCKET_NAME: &str = "adapter.sock";
 const MAX_ADAPTER_LINE_BYTES: usize = 512;
@@ -125,6 +126,30 @@ impl AdapterBridge {
 
     pub(super) fn match_action(&self, keycode: u32, depressed: u32) -> Option<BindingAction> {
         self.bindings.match_action(keycode, depressed)
+    }
+
+    pub(super) fn bindings_active(&self) -> bool {
+        self.bindings.is_installed()
+    }
+
+    pub(super) fn bindings_generation(&self) -> u64 {
+        self.bindings.generation()
+    }
+
+    pub(super) fn bindings_records(&self) -> usize {
+        self.bindings.record_count()
+    }
+
+    pub(super) fn bindings_defaults_active(&self) -> bool {
+        !self.bindings.is_installed()
+    }
+
+    fn installs_ok(&self) -> u64 {
+        self.installs_ok
+    }
+
+    fn installs_rejected(&self) -> u64 {
+        self.installs_rejected
     }
 
     pub(super) fn dispatch_alias(&mut self, alias: &str) {
@@ -277,7 +302,7 @@ impl AdapterBridge {
         }
         match command {
             Some("hello") => {
-                if parts.len() == 2 && parts[1] == "1" {
+                if parts.len() == 2 && parts[1] == "2" {
                     self.respond("ok hello\n");
                 } else {
                     self.respond("err unsupported_protocol\n");
@@ -392,12 +417,13 @@ impl AdapterBridge {
                     Ok(summary) => {
                         self.installs_ok = self.installs_ok.saturating_add(1);
                         let response = format!(
-                            "ok install token={} gen={} records={} native={} aliases={}\n",
+                            "ok install token={} gen={} records={} native={} aliases={} defaults={}\n",
                             pending.token,
                             summary.generation,
                             summary.records,
                             summary.native,
-                            summary.aliases
+                            summary.aliases,
+                            u8::from(self.bindings_defaults_active())
                         );
                         self.respond(&response);
                     }
@@ -431,6 +457,20 @@ impl AdapterBridge {
             out,
             "bindings_installed={}",
             u8::from(self.bindings.is_installed())
+        );
+        let _ = writeln!(
+            out,
+            "bindings_mode={}",
+            if self.bindings.is_installed() {
+                "configured"
+            } else {
+                "default"
+            }
+        );
+        let _ = writeln!(
+            out,
+            "bindings_defaults_active={}",
+            u8::from(self.bindings_defaults_active())
         );
         let _ = writeln!(out, "bindings_records={}", self.bindings.record_count());
         let _ = writeln!(out, "bindings_native={}", self.bindings.native_count());
@@ -473,6 +513,34 @@ impl SessionState {
     }
 
     pub(super) fn adapter_service(&mut self) {
+        let before_ok = self.adapter.installs_ok();
+        let before_rejected = self.adapter.installs_rejected();
+        let before_generation = self.adapter.bindings_generation();
         self.adapter.service();
+        let ok_delta = self.adapter.installs_ok().saturating_sub(before_ok);
+        let rejected_delta = self
+            .adapter
+            .installs_rejected()
+            .saturating_sub(before_rejected);
+        if ok_delta > 0 {
+            self.record_journal(JournalEvent::BindingTable {
+                outcome: if before_generation == 0 {
+                    BindingTableOutcome::Installed
+                } else {
+                    BindingTableOutcome::Replaced
+                },
+                generation: self.adapter.bindings_generation(),
+                records: self.adapter.bindings_records() as u64,
+                defaults_active: self.adapter.bindings_defaults_active(),
+            });
+        }
+        if rejected_delta > 0 {
+            self.record_journal(JournalEvent::BindingTable {
+                outcome: BindingTableOutcome::Rejected,
+                generation: self.adapter.bindings_generation(),
+                records: self.adapter.bindings_records() as u64,
+                defaults_active: self.adapter.bindings_defaults_active(),
+            });
+        }
     }
 }

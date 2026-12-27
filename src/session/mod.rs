@@ -3927,6 +3927,9 @@ impl SessionState {
                             if let Some(saved) = self.pre_lock_wm_focus {
                                 let _ = self.wm.focus_surface(saved);
                             }
+                            let output = Self::wm_output_rect();
+                            let area = self.usable_area_for(&self.layer_stack);
+                            self.wm.enforce_focus_visibility(output, area);
                         }
                         self.pre_lock_wm_focus = None;
                         self.set_lock_input_active(false);

@@ -42,11 +42,13 @@ const KEY_G: u32 = 34;
 const KEY_RETURN: u32 = 28;
 const KEY_W: u32 = 17;
 const KEY_T: u32 = 20;
+const KEY_Y: u32 = 21;
 const KEY_1: u32 = 2;
 const KEY_2: u32 = 3;
 const KEY_LEFT: u32 = 105;
 const KEY_RIGHT: u32 = 106;
 const MOD_SHIFT: u32 = 1;
+const MOD_ALT: u32 = 8;
 const MOD_SUPER: u32 = 64;
 const MOD_SUPER_SHIFT: u32 = MOD_SUPER | MOD_SHIFT;
 
@@ -239,7 +241,13 @@ struct AdapterProc {
 }
 
 impl AdapterProc {
-    fn spawn(sess: &SessionProc, fx: &Fixture, log: &Path, lua_timeout_ms: u64) -> Self {
+    fn spawn(
+        sess: &SessionProc,
+        fx: &Fixture,
+        log: &Path,
+        lua_timeout_ms: u64,
+        config_mode: &str,
+    ) -> Self {
         let out = log.with_extension("stdout");
         let err = log.with_extension("stderr");
         let out_file = File::create(&out).expect("create adapter stdout");
@@ -257,6 +265,8 @@ impl AdapterProc {
             .arg(log)
             .arg("--lua-timeout-ms")
             .arg(lua_timeout_ms.to_string())
+            .arg("--config-mode")
+            .arg(config_mode)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(out_file))
             .stderr(Stdio::from(err_file));
@@ -561,6 +571,33 @@ fn proc_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+fn proc_cmdlines_with(needle: &str) -> usize {
+    let mut count = 0usize;
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid <= 1 || pid == std::process::id() {
+            continue;
+        }
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let text = String::from_utf8_lossy(&cmdline);
+        if text.contains(needle) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn proof_lines_containing(path: &Path, needle: &str) -> usize {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
 fn kill_fixture_leftovers(base: &Path) {
     for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
         let name = entry.file_name();
@@ -658,7 +695,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
 
     let fx = setup_fixture(&sess);
     let adapter_log = base.join("adapter.log");
-    let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000);
+    let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000, "trusted");
     let initial = wait_adapter_ready(
         &sess,
         &mut adapter,
@@ -865,19 +902,21 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         },
         "configured SUPER+1 switch_workspace",
     );
-    // Move focused window to workspace 2 and back, verifying layout generation
-    // and explicit window identity stay intact.
+    // Move focused window to workspace 2 with follow=true: the move and
+    // workspace switch are one atomic native command, the moved window is
+    // visible/focused on workspace 2, and layout generation advances once.
     let moved_key = second_key.clone();
     let before_move = sess.status();
     shortcut(&sess, MOD_SUPER_SHIFT, KEY_2);
     let after_move = wait_status(
         &sess,
         |s| {
-            s.get("workspace") == Some(&"1".to_string())
+            s.get("workspace") == Some(&"2".to_string())
                 && s.get("wm_visible") == Some(&"1".to_string())
                 && s.get("wm_windows") == Some(&"2".to_string())
+                && s.get("wm_focus") == Some(&moved_key)
         },
-        "configured SUPER+SHIFT+2 move_focused_to_workspace",
+        "configured SUPER+SHIFT+2 follow move",
     );
     let layout = parse_wm_layout(&after_move).unwrap();
     assert_eq!(all_keys_for_workspace(&layout, 1).len(), 1);
@@ -891,15 +930,9 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         before_move["layout_generation"],
         after_move["layout_generation"]
     );
-    shortcut(&sess, MOD_SUPER, KEY_2);
-    wait_status(
-        &sess,
-        |s| s.get("workspace") == Some(&"2".to_string()),
-        "show workspace 2",
-    );
+    // Moving it back with follow=true atomically restores workspace 1.
     shortcut(&sess, MOD_SUPER_SHIFT, KEY_1);
-    shortcut(&sess, MOD_SUPER, KEY_1);
-    let (_, restored_layout) = wait_wm(
+    let (restored_status, restored_layout) = wait_wm(
         &sess,
         |l| {
             l.len() == 2
@@ -908,6 +941,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         },
         "window moved back to workspace 1",
     );
+    assert_eq!(restored_status["workspace"], "1");
     let restored_focus = restored_layout
         .iter()
         .find(|e| e.focused)
@@ -1187,7 +1221,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
 
     // --- Adapter restart reconnects and reinstalls atomically ---
     let adapter2_log = base.join("adapter2.log");
-    let mut adapter2 = AdapterProc::spawn(&sess, &fx, &adapter2_log, 3000);
+    let mut adapter2 = AdapterProc::spawn(&sess, &fx, &adapter2_log, 3000, "trusted");
     let restarted = wait_adapter_ready(&sess, &mut adapter2, 2, 102, 44, 58, "restarted adapter");
     assert_eq!(restarted["adapter_installs_ok"], "2");
     assert_eq!(restarted["bindings_records"], "102");
@@ -1264,6 +1298,9 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     let side_effect_config = format!(
         "os.execute(\"touch {m1}\")\n\
          local p = io.popen(\"touch {m2}\")\n\
+         if p then p:close() end\n\
+         local q = io.popen(\"echo IO_POPEN_LOAD >> {proof}\")\n\
+         if q then q:close() end\n\
          hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo LAST_GOOD_CMD >> {proof}\"))\n\
          hl.bind(\"SUPER + LEFT\", hl.dsp.focus({{ direction = \"l\" }}))\n",
         m1 = side_marker_one.display(),
@@ -1280,11 +1317,11 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert!(
         !side_marker_one.exists(),
-        "load-time os.execute must be denied"
+        "load-time os.execute must remain denied"
     );
     assert!(
-        !side_marker_two.exists(),
-        "load-time io.popen must be denied"
+        side_marker_two.exists(),
+        "trusted load-time read io.popen must execute"
     );
     shortcut(&sess, MOD_SUPER, KEY_RETURN);
     wait_proof_count(
@@ -1404,12 +1441,216 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |l| l.iter().filter(|e| e.visible).count() == 2 && l.iter().all(|e| e.tile_w == 160),
         "re-tiled after configured close",
     );
-    sample(&mut fd_max, &mut rss_min, &mut rss_max);
+
+    // With the configured table installed, an unbound default-style chord is
+    // delivered to the focused client rather than intercepted by defaults.
+    let focus_before_unbound = sess.status()["wm_focus"].clone();
+    let queue_before_unbound = sess.status()["adapter_dispatch_queued"].clone();
+    synth_modifiers(&sess, MOD_ALT);
+    let unbound_press = sess.ctl("synthetic-key 3 pressed");
+    let unbound_release = sess.ctl("synthetic-key 3 released");
+    synth_modifiers(&sess, 0);
+    assert!(
+        !unbound_press.contains("consumed") && !unbound_release.contains("consumed"),
+        "configured table must replace defaults: {unbound_press:?} {unbound_release:?}"
+    );
+    let unbound_status = sess.status();
+    assert_eq!(unbound_status["workspace"], "1");
+    assert_eq!(unbound_status["wm_focus"], focus_before_unbound);
+    assert_eq!(
+        unbound_status["adapter_dispatch_queued"],
+        queue_before_unbound
+    );
+    assert_eq!(unbound_status["bindings_mode"], "configured");
+    assert_eq!(unbound_status["bindings_defaults_active"], "0");
+
+    // Trusted live config: bounded read io.popen executes with exact output,
+    // output cap, per-command timeout, process-group cleanup and denied write
+    // mode; the authority stays responsive while the subprocess runs.
+    let write_marker = base.join("popen-write-marker");
+    let bounded_config = format!(
+        "local function q(s) return \"'\" .. s:gsub(\"'\", \"'\\\\''\") .. \"'\" end\n\
+         local proof = {proof}\n\
+         local function run(cmd)\n\
+           local h = io.popen(cmd)\n\
+           if not h then return \"NIL\" end\n\
+           local out = h:read(\"*a\") or \"\"\n\
+           h:close()\n\
+           return out\n\
+         end\n\
+         local exact = run(\"printf EXACT_OUTPUT\")\n\
+         local cap = run(\"yes x | head -c 200000\")\n\
+         local hung = run(\"sleep 41\")\n\
+         run(\"echo IO_POPEN_LOAD >> \" .. q(proof))\n\
+         local w = io.popen(\"touch {write_marker}\", \"w\")\n\
+         if w then w:close() end\n\
+         local cmd = \"echo OUT=\" .. q(exact) .. \" CAP=\" .. tostring(#cap) .. \" HUNG=\" .. q(hung) .. \" >> \" .. q(proof)\n\
+         hl.bind(\"SUPER + Y\", hl.dsp.exec_cmd(cmd))\n\
+         hl.bind(\"SUPER + LEFT\", hl.dsp.window.cycle_next())\n",
+        proof = sh_quote(&fx.proof),
+        write_marker = sh_quote(&write_marker)
+    );
+    fs::write(&fx.config, &bounded_config).expect("write bounded popen config");
+    let proof_io_before = proof_lines_containing(&fx.proof, "IO_POPEN_LOAD");
+    let lua_loads_before = log_count(&adapter2_log, "event lua_loaded");
+    let installs_before = log_count(&adapter2_log, "event install_ok");
+    let reload_started = Instant::now();
+    adapter2.send_line("reload");
+    let live_started = Instant::now();
+    let live_status = sess.status();
+    assert!(
+        live_started.elapsed() < Duration::from_millis(1000),
+        "authority stalled during adapter config evaluation"
+    );
+    assert!(live_status.contains_key("phase"));
+    wait_log_contains(
+        &adapter2_log,
+        "event install_ok reload=1 gen=6 records=2 native=1 aliases=1 skipped=0 duplicate_shadows=0",
+        "bounded popen config installed",
+    );
+    let bounded_elapsed = reload_started.elapsed();
+    assert!(
+        bounded_elapsed < Duration::from_secs(5),
+        "trusted io.popen config evaluation not bounded: {bounded_elapsed:?}"
+    );
+    wait_log_contains(
+        &adapter2_log,
+        "mode=trusted io_popen=5 io_popen_denied=1",
+        "trusted popen counts",
+    );
+    assert_eq!(
+        log_count(&adapter2_log, "event lua_loaded"),
+        lua_loads_before + 1
+    );
+    assert_eq!(
+        log_count(&adapter2_log, "event install_ok"),
+        installs_before + 1
+    );
+    let bounded = wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"6".to_string())
+                && s.get("bindings_records") == Some(&"2".to_string())
+                && s.get("bindings_native") == Some(&"1".to_string())
+                && s.get("bindings_aliases") == Some(&"1".to_string())
+        },
+        "bounded popen config generation 6",
+    );
+    assert_eq!(bounded["bindings_mode"], "configured");
+    assert_eq!(bounded["bindings_defaults_active"], "0");
+    assert!(!write_marker.exists(), "write-mode io.popen must be denied");
+    assert_eq!(
+        proof_lines_containing(&fx.proof, "IO_POPEN_LOAD"),
+        proof_io_before + 1,
+        "trusted load-time io.popen side effect runs once per config load"
+    );
+    assert_eq!(
+        proc_cmdlines_with("sleep 41"),
+        0,
+        "timed-out popen subprocess must be killed"
+    );
+    shortcut(&sess, MOD_SUPER, KEY_Y);
+    let popen_result = wait_until(
+        || {
+            fs::read_to_string(&fx.proof)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| {
+                    line.contains("OUT=EXACT_OUTPUT CAP=65536 HUNG=") && !line.contains("NIL")
+                })
+        },
+        STEP_BOUND,
+        "trusted popen exact output/cap/hung result",
+    );
+    if let Err(e) = popen_result {
+        panic!(
+            "{e}; proof={:?}; adapter={:?}",
+            fs::read_to_string(&fx.proof).unwrap_or_default(),
+            adapter2.log_text()
+        );
+    }
+    let proof_io_before_kill = proof_lines_containing(&fx.proof, "IO_POPEN_LOAD");
+    let loads_before_kill = log_count(&adapter2_log, "event lua_loaded");
+    let installs_before_kill = log_count(&adapter2_log, "event install_ok");
+    let pre_kill = wait_quiet(&sess, "pre-kill quiet after bounded popen");
+    let epoch_before = pre_kill["epoch"].parse::<u64>().expect("epoch");
+    sess.kill_worker(Signal::KILL);
+    let recovered_bounded = wait_status(
+        &sess,
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        "worker recovery after bounded popen config",
+    );
+    assert_eq!(recovered_bounded["bindings_generation"], "6");
+    assert_eq!(recovered_bounded["bindings_records"], "2");
+    assert_eq!(
+        proof_lines_containing(&fx.proof, "IO_POPEN_LOAD"),
+        proof_io_before_kill,
+        "renderer recovery must not replay load-time io.popen side effects"
+    );
+    assert_eq!(
+        log_count(&adapter2_log, "event lua_loaded"),
+        loads_before_kill,
+        "renderer recovery must not re-evaluate config"
+    );
+    assert_eq!(
+        log_count(&adapter2_log, "event install_ok"),
+        installs_before_kill,
+        "renderer recovery must not reinstall bindings"
+    );
     let adapter2_rss = proc_rss_kib(adapter2.pid);
     let adapter2_fds = proc_fd_count(adapter2.pid);
+    assert!(adapter2_rss > 0, "adapter RSS readable");
+    adapter2.kill();
+
+    // Discovery/audit mode denies io.popen without executing any command.
+    let discovery_marker = base.join("discovery-popen-marker");
+    let discovery_write = base.join("discovery-popen-write-marker");
+    let discovery_config = format!(
+        "local p = io.popen(\"touch {marker}\")\n\
+         local w = io.popen(\"touch {wmarker}\", \"w\")\n\
+         local out = p and p:read(\"*a\") or \"NIL\"\n\
+         hl.bind(\"SUPER + LEFT\", hl.dsp.window.cycle_next())\n",
+        marker = sh_quote(&discovery_marker),
+        wmarker = sh_quote(&discovery_write)
+    );
+    fs::write(&fx.config, &discovery_config).expect("write discovery popen config");
+    let adapter3_log = base.join("adapter3.log");
+    let mut adapter3 = AdapterProc::spawn(&sess, &fx, &adapter3_log, 3000, "discovery");
+    let discovered =
+        wait_adapter_ready(&sess, &mut adapter3, 7, 1, 1, 0, "discovery/audit adapter");
+    wait_log_contains(
+        &adapter3_log,
+        "event lua_loaded lua_version=Lua 5.5",
+        "discovery Lua executed",
+    );
+    wait_log_contains(
+        &adapter3_log,
+        "mode=discovery io_popen=2 io_popen_denied=2",
+        "discovery popen denied counts",
+    );
+    assert!(
+        !discovery_marker.exists(),
+        "discovery io.popen executed command"
+    );
+    assert!(
+        !discovery_write.exists(),
+        "discovery write io.popen executed command"
+    );
+    assert_eq!(discovered["bindings_generation"], "7");
+    assert_eq!(discovered["bindings_records"], "1");
+    assert_eq!(discovered["bindings_mode"], "configured");
+    assert_eq!(discovered["bindings_defaults_active"], "0");
+    assert!(sess.status().contains_key("phase"));
+    sample(&mut fd_max, &mut rss_min, &mut rss_max);
     let authority_final_fds = sess.fd_count();
     let authority_final_rss = sess.rss_kib();
-    assert!(adapter2_rss > 0, "adapter RSS readable");
     assert!(restored["bindings_rejected"] == "0");
 
     // Resource bounds: software headless scale expectations for this court only.
@@ -1464,7 +1705,13 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          alias_drop_ctl_us={alias_latency_us}\n\
          adapter_restart=gen 2 install atomic, external dispatch restored\n\
          config_reload_valid=gen 3 records=3 native=2 aliases=1\n\
-         load_side_effects_denied=os.execute,io.popen\n\
+         load_side_effects_denied=os.execute,write_io.open,write_io.popen\n\
+         trusted_popen=exact_output:EXACT_OUTPUT,output_cap_bytes:65536,hung_subprocess:killed_bounded,side_effects_replayed_on_worker_restart:no\n\
+         discovery_popen=denied_without_execution\n\
+         unbound_default_chord=pass_through_to_focused_client\n\
+         binding_table_replacement=defaults_disabled_configured_only\n\
+         bindings_bounded_reload_gen=6\n\
+         bindings_discovery_install_gen=7\n\
          malformed_lua_last_known_good=yes explicit_error=yes\n\
          hostile_infinite_loop=timeout_bounded,last_known_good_retained\n\
          hostile_oversized=refused,last_known_good_retained\n\
@@ -1488,6 +1735,6 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     copy_artifact("adapter.log", &adapter_log);
     copy_artifact("adapter2.log", &adapter2_log);
 
-    adapter2.kill();
+    adapter3.kill();
     kill_fixture_leftovers(&base);
 }

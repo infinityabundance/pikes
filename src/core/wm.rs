@@ -29,21 +29,34 @@
 //! - Focus fallback on removal is deterministic: the window now at
 //!   `min(old_index, new_len - 1)` becomes focused, else the workspace has no
 //!   focus.
-//! - Directional focus picks the nearest other visible window on the current
-//!   workspace whose doubled rect-center lies strictly in the requested
+//! - Directional focus picks the nearest other focusable visible window on the
+//!   current workspace whose doubled rect-center lies strictly in the requested
 //!   direction, ordered by primary axis gap, orthogonal gap and stable order
 //!   index; ties resolve to the earlier stable order. No candidate leaves focus
 //!   unchanged (no wrap; no focus is also unchanged).
+//! - Focus visibility invariant: a focused window must not be completely
+//!   covered by a higher-stacked visible regular window (in particular a
+//!   fullscreen window covers every window below it). Focus commands skip or
+//!   reject obscured targets; mapping/toggling/moving recomputes the focused
+//!   window to the topmost focusable window when the remembered focus becomes
+//!   obscured, so keyboard input is never routed to a completely hidden window.
+//! - `MoveToWorkspace { window, target, follow }` removes the target from its
+//!   source workspace and appends it to `target` in one atomic reducer step.
+//!   With `follow` the active workspace switches to `target` in the same step
+//!   and the moved window becomes focused (subject to the focus visibility
+//!   invariant); without `follow` the active workspace stays and source focus
+//!   falls back deterministically.
 //! - Keyboard shortcuts are matched purely from authority-owned input keycodes
 //!   and the depressed XKB modifier mask. Only Alt (`Mod1`, bit 3 / value 8)
 //!   shortcuts are bound; Control suppresses them. `Alt+h`/`Alt+l` focus the
 //!   previous/next tile, `Alt+Shift+h`/`Alt+Shift+l` swap with it,
 //!   `Alt+Left/Right/Up/Down` focus directionally and with Shift swap
 //!   directionally, `Alt+1..9/0` switch workspace 1..9/10,
-//!   `Alt+Shift+1..9/0` move the focused window to that workspace, `Alt+q`
-//!   closes, `Alt+f` toggles floating and `Alt+Return` toggles fullscreen.
-//!   Bound presses and their matching releases are consumed by the authority
-//!   and never forwarded to clients.
+//!   `Alt+Shift+1..9/0` move the focused window to that workspace (following
+//!   it, matching Hyprland/Omarchy `movetoworkspace`), `Alt+q` closes,
+//!   `Alt+f` toggles floating and `Alt+Return` toggles fullscreen. Bound
+//!   presses and their matching releases are consumed by the authority and
+//!   never forwarded to clients.
 #![deny(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,6 +247,7 @@ pub enum WmCommand {
     MoveToWorkspace {
         window: Option<SurfaceKey>,
         target: usize,
+        follow: bool,
     },
     Close(Option<SurfaceKey>),
     ToggleFloat(Option<SurfaceKey>),
@@ -295,6 +309,7 @@ pub fn match_keybinding(keycode: u32, depressed: u32) -> Option<WmCommand> {
             WmCommand::MoveToWorkspace {
                 window: None,
                 target,
+                follow: true,
             }
         } else {
             WmCommand::SwitchWorkspace(target)
@@ -403,11 +418,10 @@ impl Wm {
             .unwrap_or(&[])
     }
 
-    /// Windows on the current workspace in regular-layer stacking order:
-    /// tiled (stable order) < floating (stable order) < fullscreen (stable
-    /// order). With no floating/fullscreen windows this equals workspace order.
-    pub fn visible_windows(&self) -> Vec<SurfaceKey> {
-        let order = self.workspace_windows(self.current);
+    /// Windows on one workspace in regular-layer stacking order: tiled
+    /// (stable order) < floating (stable order) < fullscreen (stable order).
+    pub fn stacked_windows(&self, workspace: usize) -> Vec<SurfaceKey> {
+        let order = self.workspace_windows(workspace);
         let mut out = Vec::with_capacity(order.len());
         for rank in 0..3u8 {
             for key in order {
@@ -427,6 +441,100 @@ impl Wm {
             }
         }
         out
+    }
+
+    /// Windows on the current workspace in regular-layer stacking order.
+    pub fn visible_windows(&self) -> Vec<SurfaceKey> {
+        self.stacked_windows(self.current)
+    }
+
+    fn covers(outer: TileRect, inner: TileRect) -> bool {
+        if outer.is_empty() || inner.is_empty() {
+            return false;
+        }
+        let ox0 = i64::from(outer.x);
+        let oy0 = i64::from(outer.y);
+        let ox1 = ox0.saturating_add(i64::from(outer.width));
+        let oy1 = oy0.saturating_add(i64::from(outer.height));
+        let ix0 = i64::from(inner.x);
+        let iy0 = i64::from(inner.y);
+        let ix1 = ix0.saturating_add(i64::from(inner.width));
+        let iy1 = iy0.saturating_add(i64::from(inner.height));
+        ox0 <= ix0 && oy0 <= iy0 && ox1 >= ix1 && oy1 >= iy1
+    }
+
+    /// Whether `surface` is completely obscured (or has no presentable rect)
+    /// on its workspace by any higher-stacked visible regular window.
+    pub fn is_obscured_in(&self, surface: SurfaceKey, output: TileRect, area: TileRect) -> bool {
+        let Some(workspace) = self.workspace_of(surface) else {
+            return true;
+        };
+        let stacked = self.stacked_windows(workspace);
+        let Some(index) = stacked.iter().position(|key| *key == surface) else {
+            return true;
+        };
+        let layout = self.layout_in_output(workspace, output, area);
+        let Some(rect) = layout
+            .iter()
+            .find_map(|(key, rect)| (*key == surface).then_some(*rect))
+        else {
+            return true;
+        };
+        if rect.is_empty() {
+            return true;
+        }
+        stacked[index + 1..].iter().any(|higher| {
+            layout
+                .iter()
+                .find_map(|(key, other)| (*key == *higher).then_some(*other))
+                .is_some_and(|other| Self::covers(other, rect))
+        })
+    }
+
+    fn is_focusable_in(
+        &self,
+        surface: SurfaceKey,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        self.workspace_of(surface) == Some(workspace) && !self.is_obscured_in(surface, output, area)
+    }
+
+    fn fallback_focus_in(
+        &self,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> Option<SurfaceKey> {
+        self.stacked_windows(workspace)
+            .into_iter()
+            .rev()
+            .find(|key| self.is_focusable_in(*key, workspace, output, area))
+    }
+
+    /// Enforce the focus visibility invariant on every workspace: a remembered
+    /// focus that is missing or completely obscured by a higher-stacked window
+    /// falls back to the topmost focusable window (or none). Returns whether
+    /// any remembered focus changed.
+    pub fn enforce_focus_visibility(&mut self, output: TileRect, area: TileRect) -> bool {
+        let mut changed = false;
+        for workspace in 0..WORKSPACE_COUNT {
+            let desired = match self.focused_in(workspace) {
+                Some(focused) if self.is_focusable_in(focused, workspace, output, area) => {
+                    Some(focused)
+                }
+                _ => self.fallback_focus_in(workspace, output, area),
+            };
+            let Some(ws) = self.workspaces.get_mut(workspace) else {
+                continue;
+            };
+            if ws.focused != desired {
+                ws.focused = desired;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Focused window of the current workspace, if any.
@@ -566,20 +674,18 @@ impl Wm {
         })
     }
 
-    fn ensure_workspace_focus(&mut self, workspace: usize) {
-        let Some(ws) = self.workspaces.get_mut(workspace) else {
-            return;
-        };
-        if let Some(focused) = ws.focused {
-            if ws.order.contains(&focused) {
-                return;
-            }
+    fn ensure_workspace_focus(&mut self, workspace: usize, output: TileRect, area: TileRect) {
+        let valid = self
+            .focused_in(workspace)
+            .filter(|focused| self.is_focusable_in(*focused, workspace, output, area));
+        let desired = valid.or_else(|| self.fallback_focus_in(workspace, output, area));
+        if let Some(ws) = self.workspaces.get_mut(workspace) {
+            ws.focused = desired;
         }
-        ws.focused = ws.order.last().copied();
     }
 
     /// Track a newly mapped toplevel on the current workspace.
-    pub fn map_window(&mut self, surface: SurfaceKey, _out_w: u32, _out_h: u32) -> bool {
+    pub fn map_window(&mut self, surface: SurfaceKey, out_w: u32, out_h: u32) -> bool {
         if self.windows.contains_key(&surface) || self.is_full() {
             return false;
         }
@@ -597,6 +703,8 @@ impl Wm {
                 fullscreen: false,
             },
         );
+        let output = TileRect::new(0, 0, out_w, out_h);
+        self.enforce_focus_visibility(output, output);
         true
     }
 
@@ -625,51 +733,66 @@ impl Wm {
         } else if ws.focused.is_some_and(|f| !ws.order.contains(&f)) {
             ws.focused = ws.order.last().copied();
         }
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.enforce_focus_visibility(output, output);
+        true
+    }
+
+    fn switch_workspace_in(&mut self, workspace: usize, output: TileRect, area: TileRect) -> bool {
+        if workspace >= WORKSPACE_COUNT || workspace == self.current {
+            return false;
+        }
+        self.current = workspace;
+        self.ensure_workspace_focus(workspace, output, area);
         true
     }
 
     /// Switch the current workspace, restoring its remembered focus.
     pub fn switch_workspace(&mut self, workspace: usize) -> bool {
-        if workspace >= WORKSPACE_COUNT || workspace == self.current {
-            return false;
-        }
-        self.current = workspace;
-        self.ensure_workspace_focus(workspace);
-        true
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.switch_workspace_in(workspace, output, output)
     }
 
     pub fn focus_prev(&mut self) -> bool {
-        self.focus_step(true)
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.focus_step_in(true, output, output)
     }
 
     pub fn focus_next(&mut self) -> bool {
-        self.focus_step(false)
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.focus_step_in(false, output, output)
     }
 
-    fn focus_step(&mut self, previous: bool) -> bool {
+    fn focus_step_in(&mut self, previous: bool, output: TileRect, area: TileRect) -> bool {
         let current = self.current;
-        let Some(ws) = self.workspaces.get_mut(current) else {
-            return false;
-        };
-        let n = ws.order.len();
+        let candidates: Vec<SurfaceKey> = self
+            .workspace_windows(current)
+            .iter()
+            .copied()
+            .filter(|key| self.is_focusable_in(*key, current, output, area))
+            .collect();
+        let n = candidates.len();
         if n == 0 {
             return false;
         }
-        let current_index = ws
-            .focused
-            .and_then(|f| ws.order.iter().position(|s| *s == f));
+        let current_focused = self.workspaces.get(current).and_then(|ws| ws.focused);
+        let current_index = current_focused.and_then(|f| candidates.iter().position(|s| *s == f));
         let next_index = match (current_index, previous) {
             (Some(i), true) => (i + n - 1) % n,
             (Some(i), false) => (i + 1) % n,
             (None, true) => n - 1,
             (None, false) => 0,
         };
-        let next = ws.order[next_index];
-        if ws.focused == Some(next) {
+        let next = candidates[next_index];
+        if self.workspaces.get(current).and_then(|ws| ws.focused) == Some(next) {
             return false;
         }
-        ws.focused = Some(next);
-        true
+        if let Some(ws) = self.workspaces.get_mut(current) {
+            ws.focused = Some(next);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn swap_prev(&mut self) -> bool {
@@ -709,8 +832,8 @@ impl Wm {
         true
     }
 
-    /// Nearest other visible window on `surface`'s workspace whose doubled
-    /// rect center lies strictly in `direction`; bounded deterministic
+    /// Nearest other focusable visible window on `surface`'s workspace whose
+    /// doubled rect center lies strictly in `direction`; bounded deterministic
     /// tie-break by primary gap, orthogonal gap and stable order index.
     fn directional_neighbor(
         &self,
@@ -720,6 +843,9 @@ impl Wm {
         area: TileRect,
     ) -> Option<SurfaceKey> {
         let workspace = self.workspace_of(surface)?;
+        if !self.is_focusable_in(surface, workspace, output, area) {
+            return None;
+        }
         let layout = self.layout_in_output(workspace, output, area);
         let source = layout
             .iter()
@@ -728,7 +854,10 @@ impl Wm {
         let src_cy = i64::from(source.y) * 2 + i64::from(source.height);
         let mut best: Option<(SurfaceKey, i64, i64, usize)> = None;
         for (index, (key, rect)) in layout.iter().enumerate() {
-            if *key == surface || rect.is_empty() {
+            if *key == surface
+                || rect.is_empty()
+                || !self.is_focusable_in(*key, workspace, output, area)
+            {
                 continue;
             }
             let cx = i64::from(rect.x) * 2 + i64::from(rect.width);
@@ -814,11 +943,13 @@ impl Wm {
         true
     }
 
-    /// Focus an explicit tracked window; switches to its workspace when hidden.
-    pub fn focus_window(&mut self, surface: SurfaceKey) -> bool {
+    fn focus_window_in(&mut self, surface: SurfaceKey, output: TileRect, area: TileRect) -> bool {
         let Some(meta) = self.windows.get(&surface).copied() else {
             return false;
         };
+        if !self.is_focusable_in(surface, meta.workspace, output, area) {
+            return false;
+        }
         let mut changed = false;
         if meta.workspace != self.current {
             self.current = meta.workspace;
@@ -835,6 +966,13 @@ impl Wm {
             changed = true;
         }
         changed
+    }
+
+    /// Focus an explicit tracked window; switches to its workspace when hidden
+    /// and rejects targets completely obscured by a higher-stacked window.
+    pub fn focus_window(&mut self, surface: SurfaceKey) -> bool {
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.focus_window_in(surface, output, output)
     }
 
     /// Toggle floating state of an explicit or focused window.
@@ -867,8 +1005,18 @@ impl Wm {
     /// source workspace's remembered focus; moving a non-focused window leaves
     /// the current focus unchanged. The target remembers the moved window when
     /// it had no focus or when the moved window was the current focused window;
-    /// otherwise the target's remembered focus is preserved.
-    pub fn move_window_to_workspace(&mut self, surface: SurfaceKey, target: usize) -> bool {
+    /// otherwise the target's remembered focus is preserved. With `follow` the
+    /// active workspace switches to `target` and the moved window becomes the
+    /// target focus in the same atomic transition (subject to the visibility
+    /// invariant); without `follow` the active workspace is unchanged.
+    fn move_window_to_workspace_in(
+        &mut self,
+        surface: SurfaceKey,
+        target: usize,
+        follow: bool,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
         if target >= WORKSPACE_COUNT {
             return false;
         }
@@ -911,7 +1059,7 @@ impl Wm {
             let existing = dst
                 .focused
                 .filter(|f| dst.order.contains(f) && *f != surface);
-            if existing.is_none() || (source == self.current && source_was_focused) {
+            if follow || existing.is_none() || (source == self.current && source_was_focused) {
                 dst.focused = Some(surface);
             } else {
                 dst.focused = existing;
@@ -920,12 +1068,41 @@ impl Wm {
         if let Some(meta) = self.windows.get_mut(&surface) {
             meta.workspace = target;
         }
+        if follow {
+            self.current = target;
+        }
+        self.enforce_workspace_focus(source, output, area);
+        self.enforce_workspace_focus(target, output, area);
         true
     }
 
-    /// Move the focused window of the current workspace to `target`, appended
-    /// at the top of that workspace's order. Moving to the current workspace is
-    /// a no-op.
+    fn enforce_workspace_focus(
+        &mut self,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        let focused = self.focused_in(workspace);
+        let desired = match focused {
+            Some(key) if self.is_focusable_in(key, workspace, output, area) => Some(key),
+            _ => self.fallback_focus_in(workspace, output, area),
+        };
+        if let Some(ws) = self.workspaces.get_mut(workspace) {
+            if ws.focused != desired {
+                ws.focused = desired;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn move_window_to_workspace(&mut self, surface: SurfaceKey, target: usize) -> bool {
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.move_window_to_workspace_in(surface, target, false, output, output)
+    }
+
+    /// Move the focused window of the current workspace to `target` without
+    /// following it. Moving to the current workspace is a no-op.
     pub fn move_focused_to_workspace(&mut self, target: usize) -> bool {
         if target >= WORKSPACE_COUNT || target == self.current {
             return false;
@@ -956,24 +1133,30 @@ impl Wm {
         output: TileRect,
         area: TileRect,
     ) -> CommandOutcome {
-        match command {
-            WmCommand::FocusPrev => outcome(self.focus_prev()),
-            WmCommand::FocusNext => outcome(self.focus_next()),
+        let result = match command {
+            WmCommand::FocusPrev => outcome(self.focus_step_in(true, output, area)),
+            WmCommand::FocusNext => outcome(self.focus_step_in(false, output, area)),
             WmCommand::FocusDirection(direction) => {
                 outcome(self.focus_direction(direction, output, area))
             }
-            WmCommand::FocusWindow(surface) => outcome(self.focus_window(surface)),
+            WmCommand::FocusWindow(surface) => outcome(self.focus_window_in(surface, output, area)),
             WmCommand::SwapPrev => outcome(self.swap_prev()),
             WmCommand::SwapNext => outcome(self.swap_next()),
             WmCommand::SwapDirection { window, direction } => {
                 outcome(self.swap_direction(window, direction, output, area))
             }
-            WmCommand::SwitchWorkspace(workspace) => outcome(self.switch_workspace(workspace)),
-            WmCommand::MoveToWorkspace { window, target } => {
+            WmCommand::SwitchWorkspace(workspace) => {
+                outcome(self.switch_workspace_in(workspace, output, area))
+            }
+            WmCommand::MoveToWorkspace {
+                window,
+                target,
+                follow,
+            } => {
                 let Some(surface) = self.resolve_target(window) else {
                     return CommandOutcome::Unchanged;
                 };
-                outcome(self.move_window_to_workspace(surface, target))
+                outcome(self.move_window_to_workspace_in(surface, target, follow, output, area))
             }
             WmCommand::Close(target) => match self.resolve_target(target) {
                 Some(surface) => CommandOutcome::Close(surface),
@@ -981,7 +1164,13 @@ impl Wm {
             },
             WmCommand::ToggleFloat(target) => outcome(self.toggle_floating(target)),
             WmCommand::ToggleFullscreen(target) => outcome(self.toggle_fullscreen(target)),
+        };
+        if !matches!(result, CommandOutcome::Close(_))
+            && self.enforce_focus_visibility(output, area)
+        {
+            return CommandOutcome::Changed;
         }
+        result
     }
 
     /// Remember that a key press was consumed as a WM shortcut. Bounded by the
@@ -1016,6 +1205,10 @@ impl Wm {
             return false;
         };
         if workspace != self.current {
+            return false;
+        }
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        if self.is_obscured_in(surface, output, output) {
             return false;
         }
         let Some(ws) = self.workspaces.get_mut(workspace) else {
@@ -1326,14 +1519,16 @@ mod tests {
             match_keybinding(KEY_1, MOD_ALT | MOD_SHIFT),
             Some(WmCommand::MoveToWorkspace {
                 window: None,
-                target: 0
+                target: 0,
+                follow: true
             })
         );
         assert_eq!(
             match_keybinding(KEY_3, MOD_ALT | MOD_SHIFT),
             Some(WmCommand::MoveToWorkspace {
                 window: None,
-                target: 2
+                target: 2,
+                follow: true
             })
         );
         assert_eq!(
@@ -1344,7 +1539,8 @@ mod tests {
             match_keybinding(10, MOD_ALT | MOD_SHIFT),
             Some(WmCommand::MoveToWorkspace {
                 window: None,
-                target: 8
+                target: 8,
+                follow: true
             })
         );
         assert_eq!(
@@ -1355,7 +1551,8 @@ mod tests {
             match_keybinding(KEY_0, MOD_ALT | MOD_SHIFT),
             Some(WmCommand::MoveToWorkspace {
                 window: None,
-                target: 9
+                target: 9,
+                follow: true
             })
         );
         // Unmodified, Control-suppressed, or unknown keys are forwarded.
@@ -1587,6 +1784,107 @@ mod tests {
             CommandOutcome::Unchanged
         );
         assert_eq!(focus.window_count(), 1);
+    }
+
+    #[test]
+    fn move_to_workspace_follow_is_one_atomic_visible_transition() {
+        let mut wm = Wm::new();
+        wm.map_window(key(1), 320, 240);
+        wm.map_window(key(2), 320, 240);
+        wm.map_window(key(3), 320, 240);
+        assert!(wm.focus_prev());
+        assert_eq!(wm.focused(), Some(key(2)));
+        // Without follow: active workspace stays, source focus falls back,
+        // target remembers the moved window.
+        assert_eq!(
+            wm.apply_command(WmCommand::MoveToWorkspace {
+                window: None,
+                target: 1,
+                follow: false,
+            }),
+            CommandOutcome::Changed
+        );
+        assert_eq!(wm.current_workspace(), 0);
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert_eq!(wm.focused_in(1), Some(key(2)));
+        // With follow: move and workspace switch are one reducer transition;
+        // the moved window is visible and focused on the target.
+        assert_eq!(
+            wm.apply_command(WmCommand::MoveToWorkspace {
+                window: None,
+                target: 2,
+                follow: true,
+            }),
+            CommandOutcome::Changed
+        );
+        assert_eq!(wm.current_workspace(), 2);
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert_eq!(wm.workspace_of(key(3)), Some(2));
+        assert_eq!(wm.workspace_of(key(1)), Some(0));
+        assert_eq!(wm.focused_in(0), Some(key(1)));
+        // Follow into a workspace with a covering fullscreen window keeps the
+        // visibility invariant: focus lands on the topmost fullscreen window.
+        let mut target = Wm::new();
+        target.map_window(key(10), 320, 240);
+        target.switch_workspace(1);
+        target.map_window(key(11), 320, 240);
+        assert!(target.toggle_fullscreen(Some(key(11))));
+        target.switch_workspace(0);
+        target.map_window(key(12), 320, 240);
+        target.apply_command(WmCommand::MoveToWorkspace {
+            window: None,
+            target: 1,
+            follow: true,
+        });
+        assert_eq!(target.current_workspace(), 1);
+        assert_eq!(target.focused(), Some(key(11)));
+        assert_eq!(target.workspace_of(key(12)), Some(1));
+    }
+
+    #[test]
+    fn fullscreen_focus_invariant_blocks_obscured_targets() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        wm.map_window(key(1), 320, 240);
+        wm.map_window(key(2), 320, 240);
+        // Toggling fullscreen on an explicitly targeted background window
+        // moves focus to the covering fullscreen window deterministically.
+        assert_eq!(
+            wm.apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, output),
+            CommandOutcome::Changed
+        );
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert!(wm.is_obscured_in(key(2), output, output));
+        assert!(!wm.is_obscured_in(key(1), output, output));
+        // No focus command may route keyboard input to the obscured window.
+        assert_eq!(
+            wm.apply_command_in(WmCommand::FocusWindow(key(2)), output, output),
+            CommandOutcome::Unchanged
+        );
+        assert!(!wm
+            .apply_command_in(WmCommand::FocusPrev, output, output)
+            .changed());
+        assert!(!wm
+            .apply_command_in(WmCommand::FocusNext, output, output)
+            .changed());
+        assert!(!wm
+            .apply_command_in(WmCommand::FocusDirection(Direction::Right), output, output)
+            .changed());
+        assert_eq!(wm.focused(), Some(key(1)));
+        // Mapping another window while fullscreen keeps focus on the visible
+        // fullscreen window and marks the new window obscured.
+        assert!(wm.map_window(key(3), 320, 240));
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert!(wm.is_obscured_in(key(3), output, output));
+        // Leaving fullscreen makes the tiled windows visible/focusable again.
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, output)
+            .changed());
+        assert!(!wm.is_obscured_in(key(2), output, output));
+        assert!(wm
+            .apply_command_in(WmCommand::FocusWindow(key(2)), output, output)
+            .changed());
+        assert_eq!(wm.focused(), Some(key(2)));
     }
 
     #[test]

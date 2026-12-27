@@ -2170,7 +2170,12 @@ full 100k campaign).
   hidden-workspace snapshot retention. D88 adds a closed shared typed native
   command vocabulary (`Focus`, `Move`/`Swap`, `Close`, `Float`, `Fullscreen`,
   `Workspace`) with one authority reducer shared by physical bindings, the
-  external Lua adapter and the control plane. Evidence is headless software
+  external Lua adapter and the control plane. D90 adds atomic
+  `MoveToWorkspace { window, target, follow }` follow semantics and makes a
+  validated configured binding table REPLACE the default shortcut table
+  entirely; D91 adds a deterministic focus-visibility invariant (a focused
+  regular window is never completely obscured by a higher-stacked visible
+  regular window, e.g. fullscreen). Evidence is headless software
   320×240 with synthetic keyboard/pointer input through the existing private
   `ctl.sock` hooks; the only real app is unmodified `foot 1.29.0-2` plus
   deterministic SHM test clients. There is **no gaps/workspace config, no
@@ -2187,8 +2192,9 @@ full 100k campaign).
     per-window `floating`/`fullscreen` flags; hidden windows remain tracked
     with their order/focus/layout membership. All mutations flow through the
     single pure `WmCommand` reducer (`FocusPrev/Next/Direction/Window`,
-    `SwapPrev/Next/Direction`, `SwitchWorkspace`/`MoveToWorkspace`, `Close`,
-    `ToggleFloat`, `ToggleFullscreen`) returning `Changed`/`Unchanged` or
+    `SwapPrev/Next/Direction`, `SwitchWorkspace`, `MoveToWorkspace { window,
+    target, follow }`, `Close`, `ToggleFloat`, `ToggleFullscreen`) returning
+    `Changed`/`Unchanged` or
     `Close(surface)`; control-plane explicit targets resolve to `Some(surface)`
     while physical/Lua shortcuts resolve the focused/current target at dispatch
     time.
@@ -2209,26 +2215,61 @@ full 100k campaign).
     order); layer-shell top/overlay still stack above regular windows.
     Pointer hit-testing uses the same visible stacking order.
   - **Map/focus/remove:** a newly mapped xdg_toplevel is appended to the
-    current workspace, becomes its remembered focus, and is visible. Repeated
-    commits to an existing window do not change focus. Removing/destroying/
-    disconnecting a window removes it from its workspace; focus falls back
-    deterministically to the window now at `min(old_index, new_len-1)`, else
-    none. `focus_next`/`focus_prev` cycle with wrap; `swap_next`/`swap_prev`
-    swap the focused window with its neighbor in stable order (focus follows
-    the surface); `switch_workspace(i)` selects workspace `i` and restores its
-    remembered focus; `move_focused_to_workspace(i)` removes the focused window
-    from the current workspace (adjusting source focus), appends it to target
-    workspace `i` as target focus, and makes it hidden when `i != current`.
-    `focus_direction` picks the nearest other visible window on the current
-    workspace whose doubled rect-center lies strictly in the requested
-    direction (primary axis gap, orthogonal gap, stable order tie-break; no
-    wrap and no-op without a candidate). `swap_direction` swaps an explicit or
-    focused window with that directional neighbor in stable order.
-    `toggle_floating`/`toggle_fullscreen` toggle per-window flags preserving
-    stable order so toggling back restores the prior tiled/floating geometry.
-    `Close` resolves a target and returns `Close(surface)` without mutating WM
-    state: the authority sends `xdg_toplevel.close`; a client may ignore it,
-    and the layout/focus updates only when actual unmap/destroy is observed.
+    current workspace, becomes its remembered focus when it is focusable, and
+    is visible; repeated commits do not change focus. Removing/destroying/
+    disconnecting removes the window and focus falls back deterministically to
+    the window now at `min(old_index, new_len-1)`, else none.
+    `focus_next`/`focus_prev` cycle with wrap skipping obscured targets;
+    `swap_next`/`swap_prev` swap the focused window with its neighbor in stable
+    order (focus follows the surface); `switch_workspace(i)` selects workspace
+    `i` and restores its remembered focus; `MoveToWorkspace { window, target,
+    follow }` is one atomic reducer transition: it removes the target from its
+    source workspace (deterministic source focus fallback), appends it to
+    target workspace as remembered focus subject to the focus visibility
+    invariant, and with `follow=true` also switches the active workspace to
+    target in the same transition so the moved window is visible and focused
+    there; with `follow=false` the active workspace stays unchanged (the moved
+    window is hidden when target != current) and source focus falls back.
+    Physical defaults `Alt+Shift+1..9/0` use `follow=true` (matching
+    Hyprland/Omarchy `movetoworkspace`); the Lua shim classifies
+    `o.workspaces.move_window(slot)`/`hl.dsp.window.move({ follow = ... })` with
+    default `follow=true` and explicit `follow=false` as no-follow
+    (`move_workspace_follow:<slot>` / `move_workspace:<slot>` wire tokens);
+    control-plane/CLI `move` defaults to `follow=false` and accepts explicit
+    JSON `follow` or `--follow`/`--no-follow`. There is no two-command
+    composition: one reducer transition, one layout-generation advance and one
+    atomic scene/configure transaction. `focus_direction` picks the nearest
+    other visible, non-obscured window on the current workspace whose doubled
+    rect-center lies strictly in the requested direction (primary axis gap,
+    orthogonal gap, stable order tie-break; no wrap and no-op without a
+    candidate). `swap_direction` swaps an explicit or focused window with that
+    directional neighbor in stable order. `toggle_floating`/`toggle_fullscreen`
+    toggle per-window flags preserving stable order so toggling back restores
+    the prior tiled/floating geometry. `Close` resolves a target and returns
+    `Close(surface)` without mutating WM state: the authority sends
+    `xdg_toplevel.close`; a client may ignore it, and the layout/focus updates
+    only when actual unmap/destroy is observed.
+  - **Fullscreen/focus visibility invariant (D91):** a regular window is
+    completely obscured when any higher-stacked visible regular window's
+    applied rect covers its full applied rect (a fullscreen window covers all
+    other windows on the workspace; tiled columns do not cover each other).
+    The focused regular window must never be obscured: focus/prev/next/window
+    commands skip or reject obscured targets (API `focus.window` to an obscured
+    target validates `no_change` and apply rejects `no_change`; API
+    `focus.direction` toward an obscured-only side rejects `no_target`),
+    directional focus excludes obscured candidates, swap never moves focus onto
+    an obscured window, mapping a window behind fullscreen does not steal
+    focus, enabling fullscreen on a background target re-counts focus to the
+    covering fullscreen window, and removal/workspace-switch/move/lock/unlock/
+    restore paths call `Wm::enforce_focus_visibility` before comparison.
+    Keyboard and pointer input are never routed to a completely hidden window;
+    exiting fullscreen restores focusability. This is a conservative Pikes
+    policy, not a parity claim: a pinned Hyprland 0.57.2 guest probe
+    (`compat-court-1798344589`, QEMU TCG) observed a covered client as
+    `visible=false`/`acceptsInput=false` and an explicit focus dispatch on it
+    unfullscreening the covering window and restoring tiled geometry; Pikes
+    deterministically rejects/no-ops the obscured focus instead of implicitly
+    exiting fullscreen.
   - **Visibility:** only the current workspace's windows are in the authority's
     presented/visible scene and interactive input set. Other workspaces' windows
     stay connected with retained authority snapshots/layers, are absent from
@@ -2240,24 +2281,34 @@ full 100k campaign).
     clients are never blocked. All state is bounded; hostile duplicate/unknown
     surfaces, out-of-range workspace indices and full-window-limit maps are
     ignored/rejected without panics.
-- **Keyboard shortcuts (authority before client dispatch):** matched from the
-  authority-owned physical evdev keycode and `wl_keyboard.modifiers` depressed
-  mask (`Shift=1`, `Control=4`, `Mod1/Alt=8`; other latched/locked bits ignored;
-  Control suppresses Alt shortcuts). Only keys present in the static basic-US
-  keymap are bound: `Alt+h`/`Alt+l` focus previous/next tile; `Alt+Shift+h`/
-  `Alt+Shift+l` swap with previous/next; `Alt+Left/Right/Up/Down` focus
-  directionally and with Shift swap directionally; `Alt+1..9/0` switch
-  workspace 1..9/10 and `Alt+Shift+1..9/0` move the focused window there;
+- **Keyboard shortcuts (authority before client dispatch; D90 table
+  replacement):** matched from authority-owned physical evdev keycode and
+  `wl_keyboard.modifiers` depressed mask (`Shift=1`, `Control=4`, `Mod1/Alt=8`;
+  other latched/locked bits ignored; Control suppresses Alt shortcuts). Only
+  keys present in the static basic-US keymap are bound. When no configured
+  table has ever been installed the fixed default table is active: `Alt+h`/
+  `Alt+l` focus previous/next tile; `Alt+Shift+h`/`Alt+Shift+l` swap with
+  previous/next; `Alt+Left/Right/Up/Down` focus directionally and with Shift
+  swap directionally; `Alt+1..9/0` switch workspace 1..9/10 and
+  `Alt+Shift+1..9/0` move the focused window there with `follow=true`;
   `Alt+q` closes, `Alt+f` toggles floating and `Alt+Return` toggles fullscreen.
-  Configured Lua adapter native tokens (`focus_left|right|up|down`,
-  `swap_*`, `close`, `float`, `fullscreen`, `workspace:0..9`,
-  `move_workspace:0..9`) map to the same shared commands and execute directly
-  in Rust without an adapter round trip. Bound presses
+  Installing a validated configured table from the external adapter atomically
+  REPLACES the default table entirely (defaults are disabled): only configured
+  chords are matched/consumed and an unbound chord — including any former
+  default Alt chord — passes through to the focused client. A failed/rejected
+  install or reload, malformed/looping/oversized config, or adapter loss keeps
+  the last-known-good configured table (defaults are not re-enabled); there is
+  no clear/removal protocol in this slice, so defaults apply only before the
+  first successful configured install in an authority session. Configured Lua
+  adapter native tokens (`focus_left|right|up|down`, `swap_*`, `close`,
+  `float`, `fullscreen`, `workspace:0..9`, `move_workspace:0..9` no-follow,
+  `move_workspace_follow:0..9` follow) map to the same shared commands and
+  execute directly in Rust without an adapter round trip. Bound presses
   execute the WM action and are consumed (`synthetic-key` returns
   `ok synthetic-key consumed`; journal outcome code `Consumed=7`, a closed
   schema extension); the matching release is also consumed and neither key
-  event nor held-key entry leaks to clients (`wl_keyboard.enter` keys exclude
-  consumed keys). Unbound keys (including when no client is focused, and
+  event nor held-key entry leaks to clients. Unbound keys (including
+  configured-table pass-through chords, when no client is focused, and
   shortcuts when no window is focused) preserve the existing physical
   press/release/modifier semantics, serials and focused-client delivery.
   Missing/unknown/out-of-range keys are ignored/rejected safely. Shortcuts work
@@ -2398,11 +2449,20 @@ full 100k campaign).
   return `ok synthetic-key consumed`. No new ctl commands or crates.
 - **Courts, bounds and artifacts:** default `./lab/run test` runs pure reducer
   unit tests (`src/core/wm.rs` layout/remainder/focus/swap/workspace/move/
-  bounds/keybindings; `src/core/input.rs` WM input sync; `src/core/mod.rs`
+  bounds/keybindings including D90
+  `move_to_workspace_follow_is_one_atomic_visible_transition` follow/no-follow
+  atomic transition and D91 `fullscreen_focus_invariant_blocks_obscured_targets`;
+  `src/core/input.rs` WM input sync; `src/core/mod.rs`
   hidden-retention/visible-only Hello; `src/backend/software.rs` tile clipping),
-  plus `tests/wm.rs` 13 real-Wayland-SHM integration tests (the original
+  plus `tests/wm.rs` 15 real-Wayland-SHM integration tests (the original
   tiling/swap/move/destroy/recovery tests plus D88 physical
-  float/fullscreen/directional/close/recovery coverage: workspace
+  float/fullscreen/directional/close/recovery coverage, D90
+  `wm_follow_move_under_saturation_is_atomic_and_converges` proving one
+  deferred/coalesced follow move under a 64-entry saturated worker publishes
+  exactly one composed frame with no intermediate mixed frame, and D91
+  `wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery`
+  adversarial fullscreen/obscured focus, typing and worker-recovery proof:
+  workspace
   switch/swap/repeated
   switches under a saturated 64-entry in-flight budget on a `recv_pause`-stalled
   worker with coalesced pending target, untouched accepted WM/input/configure
@@ -2438,8 +2498,9 @@ full 100k campaign).
   156×234 after tile configure; foot rounds to its cell grid), exact output
   pixels for deterministic solid clients, focus shortcut typing to each
   terminal's real PTY proof file (`ab`/`cd`), empty workspace + deterministic
-  solid full-output oracle, move to workspace with re-tile and exact solid+
-  foot-content tile, pointer hit-testing over tile rects, destroy re-tile with
+  solid full-output oracle, D90 move-to-workspace with follow switching the
+  active workspace, re-tile and exact solid+foot-content tile (and return with
+  follow), pointer hit-testing over tile rects, destroy re-tile with
   deterministic focus fallback and real foot close/disconnect re-tile; and a
   second recovery court with two real foot windows tiled on workspace 1 plus a
   deterministic solid client on workspace 2: idle and active (`restore_pause`
@@ -4507,7 +4568,7 @@ no nested/physical session evidence.
   status; or authority state generation stops covering an authoritative apply
   point.
 
-## 34. P1 canonical native control-plane protocol, layout generation, explicit window targets and busy-desktop regression court (D63/D66/D69)
+## 34. P1 canonical native control-plane protocol, layout generation, explicit window targets and busy-desktop regression court (D63/D66/D69/D90/D91)
 
 - **Scope and non-claims:** implements the reviewer-agreed six operations
   (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`)
@@ -4526,8 +4587,11 @@ no nested/physical session evidence.
   `focus.direction`, `workspace.switch`, `window.toggle_float`,
   `window.toggle_fullscreen`, plus irreversible `window.close` (validated/
   applied with explicit targets and a bounded rollback history for reversible
-  transactions); there is no general config transaction system, proposal
-  engine, model integration, durable event store or daemon.
+  transactions). D90 adds an optional boolean `follow` to `layout.move_window`
+  (absent=false for backward compatibility) with one atomic move/follow
+  transaction and layout-generation advance, plus binding-table policy state;
+  there is no general config transaction system, proposal engine, model
+  integration, durable event store or daemon.
 - **Three generation concepts (D69):** (1) **authority state generation**
   (`authority_state_generation`) advances on any observable authoritative state
   change; (2) **layout generation** (`layout_generation`) advances ONLY on
@@ -4571,7 +4635,8 @@ no nested/physical session evidence.
   (name, permission, read-only, requires `expected_layout_generation`,
   response bound, transport), the closed `ActionDef` table (eight actions;
   `layout.move_window`/`workspace.switch` target workspace `1..=10`,
-  explicit `window_id`/`direction` where applicable, `window.close`
+  `layout.move_window` optional boolean `follow` (absent=false), explicit
+  `window_id`/`direction` where applicable, `window.close`
   `reversible:false`/`reverse_action=none_irreversible`; all require `--wm`,
   session/layout generation and unlocked session), explicit `UNSUPPORTED_ACTIONS`
   (`config.set`, `presenter.set_preference`, `lock.takeover`, `input.inject`,
@@ -4648,7 +4713,10 @@ no nested/physical session evidence.
   bytes/free/allocations/reuses/retiring/quarantine+direct reclaims,
   reader-epoch entries, accepted/active connections, retired workers/
   quarantine requests/hold); `policies` (WM/snapshot/fallback/lock/trusted-
-  locker/input-source/theme policy state without secrets/env/paths); `recovery`
+  locker/input-source/theme/binding-table policy state without secrets/env/paths;
+  `policies` includes `bindings_mode` (`default`|`configured`),
+  `bindings_generation`, `bindings_records`, `bindings_defaults_active`);
+  `recovery`
   (epochs, fault class, in-progress, last recovery journal event/seq/gen/
   epoch, last detect/recover durations, restore watermark, presenter
   transitions/failures/fallback, journal summary); `metrics` (bounded counters
@@ -4674,7 +4742,9 @@ no nested/physical session evidence.
   `returned`, `events`; each event has `seq`, `epoch`, `generation`,
   `layout_generation`, `presentation_seq`, `session_id`, closed `kind`,
   scalar `a..d`, typed detail fields and `confirmation_level` where a
-  milestone proves one. New journal kinds: `control_transaction`
+  milestone proves one. New journal kinds: `binding_table` (outcome
+  `installed|replaced|rejected`, generation, records, defaults_active),
+  `control_transaction`
   (`applied|rejected`, closed action code, txn, generation, layout_generation;
   applied events carry `confirmation_level=accepted`), `control_rollback`
   (`rolled_back|rejected`, target_txn, new_txn, generation, layout_generation;
@@ -4702,7 +4772,8 @@ no nested/physical session evidence.
   structural (fixed scalar records).
 - **Action schema and `validate`:** closed action objects for the eight
   actions above: `layout.move_window` (`window_id` nonzero stable id +
-  `target_workspace` `1..=10`), `layout.swap_window` (`window_id` + `direction`),
+  `target_workspace` `1..=10` + optional boolean `follow`, absent=false for
+  backward compatibility), `layout.swap_window` (`window_id` + `direction`),
   `focus.window` (`window_id`), `focus.direction` (`window_id` + `direction`),
   `workspace.switch` (`target_workspace` `1..=10`),
   `window.toggle_float`/`window.toggle_fullscreen`/`window.close`
@@ -4729,9 +4800,10 @@ no nested/physical session evidence.
   closed `validation_errors`, and when valid a `delta` containing focus
   before/after, visible windows after, per-workspace before/after order+focus
   with `floating`/`fullscreen` flags and resulting layout/configure rectangles
-  (for moves also moved window/id and source/target workspace+indices). Rejected
-  validation has no delta/predicted generation and state/generations are
-  unchanged.
+  (for moves also moved window/id, source/target workspace+indices and
+  `current_workspace_before`/`current_workspace_after` showing atomic follow).
+  Rejected validation has no delta/predicted generation and state/generations
+  are unchanged.
 - **`apply`:** requires explicit `expected_session_id` matching
   `authority_session_id` and explicit `expected_layout_generation`; ordered
   preconditions (`wm_disabled`, `locked`, `busy` pending target,
@@ -4760,13 +4832,20 @@ no nested/physical session evidence.
   `control_transaction_presentation_superseded`
   (`outcome=presentation_superseded`) and expires the pending record so it can
   never confirm later. Rejections record bounded rejected events and never
-  partially change state or advance generation. Deterministic order/focus rules for an
-  explicit target: the source/target orders always exclude/append the target
-  window; if the moved window was focused, source focus falls back to the
-  window now at the same index, last remaining, or none; if the moved window
-  was not focused, focus is preserved; target workspace remembers the moved
-  window only when it had no focus or when the source was the active workspace
-  and the moved window was focused; active workspace unchanged.
+  partially change state or advance generation. D90 atomic follow semantics for
+  explicit `layout.move_window`: with `follow:true` the same accepted
+  transition switches the active workspace to `target_workspace` and focuses
+  the moved window there (subject to the focus visibility invariant), with one
+  layout-generation advance and one scene/configure transaction; with
+  `follow:false` (also the default when the JSON field is absent) the active
+  workspace is unchanged and source focus falls back deterministically to the
+  window now at the same index, last remaining, or none; target remembers the
+  moved window only when it had no focus or when the source was the active
+  workspace and the moved window was focused. A focus/swap/directional target
+  that is completely obscured by a higher-stacked/fullscreen window is
+  rejected/no-op (`no_change` for API focus of an obscured window, `no_target`
+  for a direction with only obscured candidates); fullscreen on a background
+  target re-counts focus to the visible covering window (D91).
 - **`rollback`:** addressed by `txn` + required `expected_session_id` and
   `expected_layout_generation`. Bounded history (16 records; oldest pruned with
   `history_dropped`) stores pure before/after WM snapshots, layer intent,
@@ -4795,7 +4874,8 @@ no nested/physical session evidence.
 - **CLI (`src/main.rs`, `src/control_cli.rs`, `src/ctl.rs`):** `pikes
   capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback` emit
   canonical JSON with `--json` (no independent reshaping) and concise human
-  summaries otherwise; `validate`/`apply` accept `move WINDOW_ID --workspace N`,
+  summaries otherwise; `validate`/`apply` accept `move WINDOW_ID --workspace N
+  [--follow|--no-follow]` (default no-follow; follow flags rejected on non-move),
   `swap WINDOW_ID --direction D`, `focus WINDOW_ID`, `focus-direction WINDOW_ID
   --direction D`, `workspace N`, `float WINDOW_ID`, `fullscreen WINDOW_ID`,
   `close WINDOW_ID` (and dotted canonical names), a single action JSON
@@ -4807,9 +4887,13 @@ no nested/physical session evidence.
   session commands are unchanged. CLI validates the canonical response
   envelope and rejects corrupt/hostile responses; exit 0 for `ok:true` and 1
   for `ok:false`; `validate` invalid returns `ok:true valid:false`.
-- **Tests/courts:** default `tests/control_plane.rs` (10 integration tests,
+- **Tests/courts:** default `tests/control_plane.rs` (11 integration tests,
   including D88 `control_plane_shared_commands_ten_workspaces_float_fullscreen_focus_close`
-  covering validate/apply/rollback for all eight actions, ten-workspace
+  covering validate/apply/rollback for all eight actions and D90/D91
+  `control_plane_follow_move_and_fullscreen_focus_invariant` covering atomic
+  follow/no-follow moves with generation predictions and rollback, fullscreen
+  focus recount, API obscured focus/direction rejection and unfullscreen
+  refocus, ten-workspace
   move/switch, float/fullscreen geometry+configure+pixels+rollback,
   directional focus/swap/focus-window, `not_focused`/stale-source rejects,
   close `close_requested`/irreversible rollback/honored-destroy layout
@@ -4867,7 +4951,10 @@ no nested/physical session evidence.
   `lab/artifacts/control-plane-court-*`.
 - **Honest non-claims:** eight closed actions over the minimal shared WM
   semantics (ten workspaces, column tiling, deterministic float/fullscreen,
-  directional focus, close request) with explicit targets; no gaps/config
+  directional focus, close request) with explicit targets; the D91
+  fullscreen/focus visibility invariant is a conservative reject/no-op policy
+  (the pinned Hyprland 0.57.2 guest probe shows explicit focus unfullscreening
+  the covering window, which Pikes does not emulate); no gaps/config
   rules/monitors/visual effects, no full Hyprland config/Lua/IPC or Omarchy
   shell, no general config/presenter/policy transactions, no delegated/scoped
   agent permission model, no agent proposal engine, no LLM/model/inference/
@@ -5383,7 +5470,7 @@ no nested/physical session evidence.
   or a production fairness change alters D35 budgets/semantics without updated
   contract, ablation and court evidence.
 
-## 37. External real-Lua compatibility adapter vertical slice (`./lab/run lua-adapter-court`, D82/D83/D84)
+## 37. External real-Lua compatibility adapter vertical slice (`./lab/run lua-adapter-court`, D82/D83/D84/D90)
 
 - **Scope and ownership boundary:** the compatibility adapter is a **separate
   process and binary** (`pikes-compat-lua`, source under
@@ -5399,10 +5486,14 @@ no nested/physical session evidence.
   adapter process. Pikes does not reimplement a subset of Lua; it implements
   only the measured required subset of Hyprland's `hl.*` API (D82).
 - **Measured required Lua API inventory (`lab/lua_audit.sh`, fresh artifact
-  `shell-1798338083`, D88):** unmodified `config/hypr/hyprland.lua` copied
+  `shell-1798344317`, D90):** unmodified `config/hypr/hyprland.lua` copied
   byte-identically to a private `HOME` (9 files, 9,383 bytes, identical content
-  hash) evaluates under real Lua 5.5.1 with `load_status=ok`, `records=618`,
-  252 `hl.bind` calls, 87 `require` calls. Static source surface: 30 distinct
+  hash) evaluates under real Lua 5.5.1 in both modes: discovery/audit
+  `load_status=ok`, `records=618`, 252 `hl.bind` calls, 2 load-time `io.popen`
+  hardware probes denied without execution; trusted `trusted_load_status=ok`,
+  `trusted_records=624`, 252 bind calls, 4 bounded `io.popen` probes executed
+  (`omarchy-hw-aarch64-apple`, `omarchy-hw-nvidia`, `omarchy-hw-nvidia-display`,
+  `omarchy-hw-nvidia-gsp`). Static source surface: 30 distinct
   `hl.*` function/table names and 39 `hl.*` tokens (including `hl.dsp.*`
   namespaces). 15 top-level `hl.*` names are triggered at load (`bind` 252,
   `window_rule` 76, `on` 23, `animation` 18, `env` 15, `layer_rule` 7,
@@ -5416,9 +5507,14 @@ no nested/physical session evidence.
   `get_workspace_windows`, `get_workspaces`,
   `exec_scheduled_prop_refresh_immediately`). 23 `hl.on` calls register 16
   distinct events; they are recorded and never executed (autostart is never
-  replayed). Shim side-effect policy: `os.execute` never runs, `io.popen`
-  returns nil (2 load-time hardware probes denied), write-mode `io.open` and
-  `os.remove` are denied, 36 `io.open` reads, 0 write attempts. Baseline binds
+  replayed). Static source counts: `os.execute` 3, `io.popen` 3, `os.remove`
+  2, `io.open` 23 occurrences (3 `os.execute` calls are callback-only and not
+  run at load). Shim side-effect policy: in discovery/audit mode `io.popen`
+  returns nil without executing (2 load-time probes denied); in trusted live
+  config mode read-mode `io.popen` executes within bounded timeout/output-cap/
+  process-group controls; both modes deny `os.execute`, write-mode `io.open`,
+  write-mode `io.popen` and `os.remove`; 36 read `io.open` calls, 0 write
+  attempts. Baseline binds
   classify as **44 native** (D88 adds directional focus/swap, close, float,
   fullscreen and workspace slots 1..10), **96 exec** and **112 unsupported**;
   after adapter key/option validation the installed set is **102 records = 44
@@ -5434,6 +5530,17 @@ no nested/physical session evidence.
   protocol (≤512 KiB, ≤3072 lines, ≤1024 raw binds, bounded field lengths),
   returns permissive dispatch/keybind objects for unmodified config, and
   converts an oversized/errored run into explicit `status=error`/`overflow`.
+  `PIKES_LUA_CONFIG_MODE=trusted|discovery` (default `discovery`) separates
+  audit from trusted live config: trusted read-mode `io.popen(cmd[, "r"])`
+  requires a non-empty command ≤4096 bytes and runs
+  `timeout --foreground -s KILL <PIKES_LUA_POPEN_TIMEOUT_MS> sh -c <quoted cmd>
+  | head -c <PIKES_LUA_POPEN_MAX_BYTES>` with adapter-supplied timeout
+  `min(lua_timeout,1000)` ms (env clamp 100–30000), output cap default 65,536
+  bytes (clamp 64–524288), write modes/invalid commands denied and counted;
+  discovery mode denies without spawning. The adapter spawns Lua in its own
+  process group and kills the whole group on Lua exit/timeout/failure so
+  bounded popen descendants cannot outlive evaluation; the authority is never
+  involved and a hung subprocess affects only its own bounded adapter load.
   Adapter protocol pin rejects any script output not from `Lua 5.5`.
   **Installed-binding ceiling:** `MAX_BINDINGS = 1024` in both the adapter
   protocol and authority table. The 512-byte adapter IPC line cap still holds
@@ -5446,13 +5553,17 @@ no nested/physical session evidence.
 - **External adapter architecture:**
   - CLI: `pikes-compat-lua --runtime-dir DIR --config PATH [--home DIR]
     [--omarchy-path PATH] [--lua PATH] [--log PATH] [--work-dir DIR]
-    [--lua-timeout-ms N] [--version]`. It preserves user config/home/env
-    (`HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`,
-    `XDG_CURRENT_DESKTOP`, `OMARCHY_PATH`, `PATH`, `SHELL`) and runs no
-    network operations. Its private work directory holds the generated shim
-    and bounded Lua result file; config file size is capped at 512 KiB before
-    spawning Lua; Lua evaluation is bounded by timeout (default 3 s, 200 ms–
-    30 s clamp) and killed on expiry; stdout/stderr are discarded.
+    [--lua-timeout-ms N] [--config-mode trusted|discovery] [--version]
+    (config mode default `trusted`; discovery is the audit mode). It preserves
+    user config/home/env (`HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
+    `XDG_RUNTIME_DIR`, `XDG_CURRENT_DESKTOP`, `OMARCHY_PATH`, `PATH`, `SHELL`)
+    and runs no network operations. Its private work directory holds the
+    generated shim and bounded Lua result file; config file size is capped at
+    512 KiB before spawning Lua; Lua evaluation is bounded by timeout (default
+    3 s, 200 ms–30 s clamp), spawned in its own process group, and the whole
+    group is killed on expiry/failure/exit; stdout/stderr are discarded. Logs
+    include `lua_loaded ... mode= io_popen= io_popen_denied=` and `install_ok
+    ... defaults=`.
   - Validation/translation: chord parser requires at least one known modifier
     (`SHIFT`/`CTRL`/`ALT`/`SUPER`) and a key token in the authority's static
     keymap (`code:N` maps XKB keycode N to evdev N−8; accepted keycodes are
@@ -5461,7 +5572,8 @@ no nested/physical session evidence.
     Space/arrows). Actions are the closed enum `focus_prev`, `focus_next`,
     `focus_left|right|up|down`, `swap_prev`, `swap_next`,
     `swap_left|right|up|down`, `close`, `float`, `fullscreen`,
-    `workspace:0..9`, `move_workspace:0..9` or an opaque adapter alias token
+    `workspace:0..9`, `move_workspace:0..9` (no-follow),
+    `move_workspace_follow:0..9` (follow) or an opaque adapter alias token
     `[A-Za-z0-9_.-]{1,64}`; these wire tokens map onto the shared authority
     `WmCommand` reducer. Alias tokens are
     generation-bound and never reused: the adapter creates one process nonce
@@ -5477,13 +5589,21 @@ no nested/physical session evidence.
   - Control/reload: stdin lines `reload` (re-evaluate config, validate,
     atomically install; on any Lua/adapter/authority error log explicit
     `reload_error` and keep old aliases/bindings), `status`, `quit`. Each
-    transaction is acknowledged with an echoed token: authority replies
-    `ok install token=<t> gen=<g> records=<r> native=<n> aliases=<a>` or
-    `err install token=<t> reason=<label>`; the adapter swaps its alias map
-    only after a matching token/generation/count acknowledgement. A reload
-    with a syntactically valid config that attempts `os.execute`/`io.popen`
-    still installs its declarative binds while the side-effect markers stay
-    absent.
+    transaction is acknowledged with an echoed token: protocol v2 authority
+    replies `ok install token=<t> gen=<g> records=<r> native=<n> aliases=<a>
+    defaults=<0|1>` or `err install token=<t> reason=<label>`; the adapter
+    swaps its alias map only after a matching token/generation/count
+    acknowledgement and rejects an inconsistent acknowledgement while a
+    configured table is active (`defaults=1`). A validated installation
+    atomically REPLACES the authority default shortcut table (only configured
+    chords consumed; unbound chords pass through); a rejected/malformed/
+    looping/oversized reload or adapter loss keeps the last-known-good
+    configured table and never re-enables defaults. In trusted live config
+    mode bounded read `io.popen` hardware probes may execute during config
+    evaluation; declarative binds still install, while `os.execute`, write
+    popen/io.open and `os.remove` remain denied. In discovery/audit mode
+    `io.popen` never executes. Renderer/worker replacement never re-evaluates
+    config, restarts the adapter, or replays load-time side effects/autostart.
   - **Alias/transaction uncertainty policy (fail closed):** the adapter marks
     installation uncertain as soon as a transaction is sent and keeps it
     uncertain across lost acknowledgements, timeouts, mismatched/stale tokens,
@@ -5519,21 +5639,26 @@ no nested/physical session evidence.
   sorted at install by a precomputed packed chord key
   `((modifiers & mask) << 8) | keycode`; lookup is a binary search over the
   sorted array (no linear scan, no allocation per lookup beyond the bounded
-  ≤64-byte alias clone for alias actions). Hardcoded `Alt+h/l/1..9/0`,
-  `Alt+arrows`, `Alt+q/f/Return` shortcuts remain the fallback for chords not
-  overridden (same shared `WmCommand` reducer); an installed configured chord
-  shadows the default for the same chord. Duplicate chords inside one
-  installation are rejected; invalid installs increment rejection counters
-  and leave the previous records/generation intact. `match_action` rejects
-  unsupported keycodes, ignores unsupported modifier bits (e.g. CapsLock/
-  NumLock), masks to the allowed mask. Native configured actions run directly
-  in `SessionState::adapter_match_and_dispatch` before default matching (no
+  ≤64-byte alias clone for alias actions). Table replacement is binary and
+  atomic: before the first successful configured install the hardcoded
+  defaults (`Alt+h/l/1..9/0`, `Alt+arrows`, `Alt+q/f/Return`) are active; once
+  any validated configured table is installed it REPLACES defaults entirely
+  (only configured chords are consumed, unbound chords pass through to the
+  focused client); failed/rejected installs and adapter loss retain the
+  last-known-good configured table (no defaults re-enabled and no clear/removal
+  protocol exists in this slice). Duplicate chords inside one installation
+  are rejected; invalid installs increment rejection counters and leave the
+  previous records/generation intact. `match_action` rejects unsupported
+  keycodes, ignores unsupported modifier bits (e.g. CapsLock/NumLock), masks
+  to the allowed mask. Native configured actions run directly in
+  `SessionState::adapter_match_and_dispatch` before any default matching (no
   Lua/IPC round trip, no adapter dependency) and preserve D34 physical input/
   consumed-key state, D42 WM transaction/layout generation semantics and the
-  existing fixed shortcuts for tests/courts. Lock isolation: configured
-  bindings and alias dispatch are only matched on the `--wm` unlocked input
-  path and additionally guard `core.lock_active()`; while locked keys route to
-  the lock surface unchanged and no binding is consumed/dispatched.
+  existing fixed shortcuts when no configured table is active. Lock
+  isolation: configured bindings and alias dispatch are only matched on the
+  `--wm` unlocked input path and additionally guard `core.lock_active()`;
+  while locked keys route to the lock surface unchanged and no binding is
+  consumed/dispatched.
 - **Authority private adapter IPC (`src/session/adapter_ipc.rs`, D85/D86):**
   binds `<runtime>/adapter.sock` mode 0600 inside the 0700 runtime dir, checks
   peer `uid == getuid`, accepts one active nonblocking connection (replacing a
@@ -5546,11 +5671,17 @@ no nested/physical session evidence.
   for new socket readiness; incomplete lines wait normally for more data. No
   busy spin (zero-timeout only while a complete buffered line exists), no
   blocking, and other events are dispatched between batches. Protocol:
-  `hello 1` → `ok hello`; `install <token> <count>` then `<count>` `rec <mods>
+  `hello 2` → `ok hello`; `install <token> <count>` then `<count>` `rec <mods>
   <keycode> native <token>|alias <alias>` lines then `end <token>`; a full
   install is staged and validated atomically at `end`, with exactly one
-  token-echoing `ok install token=.. gen=.. records=.. native=.. aliases=..`
-  or `err install token=.. reason=..` response per attempt. Malformed,
+  token-echoing `ok install token=.. gen=.. records=.. native=.. aliases=..
+  defaults=0` (or status `defaults=1` only before/without an installed table)
+  or `err install token=.. reason=..` response per attempt; a successful
+  configured install records journal `binding_table` (`installed|replaced`,
+  generation, records, defaults_active) and a rejected one records `rejected`
+  while retaining the previous table. Status reports `bindings_mode=default|
+  configured`, `bindings_defaults_active=0|1`, `bindings_generation`,
+  `bindings_records` and existing counters. Malformed,
   incomplete or inconsistent transactions reject the ENTIRE transaction and
   retain the last-known-good table: bad header/unknown token, nested install
   (truncated previous), unexpected line in the middle, missing end/disconnect
@@ -5567,8 +5698,15 @@ no nested/physical session evidence.
 - **Trust boundary vs native typed Pikes AI API:** user Omarchy/Hyprland Lua is
   a separate trusted-config path owned by the external adapter and may dispatch
   configured external commands when a binding fires; its arbitrary external
-  side effects are not transactional. Agents/automation use the native typed
-  Pikes control API (frozen six operations), never generated Lua. The authority
+  side effects are not transactional. In trusted live-config mode the external
+  adapter may also run bounded read-mode `io.popen` probes during config
+  evaluation (timeout, output cap, process-group cleanup); discovery/audit
+  mode never executes them, and `os.execute`/write popen/write io.open/
+  `os.remove` remain denied in both modes. A hung subprocess cannot affect the
+  authority (adapter-only bounded evaluation and existing config timeout/atomic
+  last-known-good), and renderer recovery never replays config side effects or
+  autostart. Agents/automation use the native typed Pikes control API (frozen
+  six operations), never generated Lua. The authority
   exposes no Lua evaluation, shell/command strings, arbitrary dispatch,
   pixels/keystrokes/clipboard/credentials, and no new AI operation is added;
   Lua runtime is never linked into the authority and is not required for frame
@@ -5576,21 +5714,28 @@ no nested/physical session evidence.
 - **Court and default tests:** `./lab/run lua-adapter-court`
   (`tests/lua_adapter_court.rs`, feature `lock-fixture,lab-hooks`, ignored in
   default suite, timeout 600 s, artifacts
-  `lab/artifacts/lua-adapter-court-*`; fresh `lua-adapter-court-1798337970`
-  PASS 1/1, 102 records = 44 native/58 aliases/150 skips) covers:
-  byte-identical unmodified pinned config copy + real Lua 5.5.1 execution/
-  record counts + atomic install;
-  `SUPER+RETURN` → adapter alias → real unmodified foot window tiled + typing;
-  configured native workspace/focus/swap/move shortcuts executed directly in
-  Rust with zero adapter dispatches; worker SIGKILL idle + active restore-pause
-  preservation with no autostart/terminal replay; lock isolation + lock-surface
-  key routing; adapter SIGKILL keeps existing window typing/native bindings and
-  alias drop bounded (<500 ms) with explicit counters; adapter restart gen 2
-  reinstall restores external dispatch; valid reload gen 3 replaces records
-  atomically; load-time `os.execute`/`io.popen` denied; malformed Lua/infinite
-  loop timeout/oversized config all log explicit errors and retain
-  last-known-good; pinned config restored gen 5; authority FD/RSS and adapter
-  RSS/FD bounded checks. Default-suite `tests/compat_lua_adapter.rs` covers
+  `lab/artifacts/lua-adapter-court-*`; fresh `lua-adapter-court-1798345184`
+  PASS 1/1, 102 records = 44 native/58 aliases/150 skips, authority FD
+  12→19, RSS 7,020–9,556 KiB, adapter2 RSS 3,228 KiB/5 FDs, duration 4,593 ms)
+  covers: byte-identical unmodified pinned config copy + real Lua 5.5.1
+  execution/record counts + atomic install; `SUPER+RETURN` → adapter alias →
+  real unmodified foot window tiled + typing; configured native
+  workspace/focus/swap/move/float/fullscreen/close shortcuts executed directly
+  in Rust with zero adapter dispatches; configured binding table replaces
+  defaults (defaults disabled, unbound default chord passes through to focused
+  real foot); trusted live-config `io.popen` exact output, 65,536-byte output
+  cap, hung `sleep` subprocess killed bounded with no authority impact and no
+  replay after worker restart; discovery/audit-mode `io.popen` denied without
+  execution and write-mode popen denied; explicit follow and no-follow move
+  behavior; worker SIGKILL idle + active restore-pause preservation with no
+  autostart/terminal replay; lock isolation + lock-surface key routing; adapter
+  SIGKILL keeps existing window typing/native bindings and alias drop bounded
+  (adapter drop 4,188 µs, native focus control 89 µs) with explicit counters;
+  adapter restart gen 2 reinstall restores external dispatch; valid reload gen
+  3 replaces records atomically; malformed Lua/infinite loop timeout/oversized
+  config all log explicit errors and retain last-known-good; pinned config
+  restored gen 5; authority FD/RSS and adapter RSS/FD bounded checks. Default-
+  suite `tests/compat_lua_adapter.rs` (14 tests) covers
   protocol parsing/translation/bounds/response strictness, authority socket
   validation/last-known-good/conflict/bounds/action dispatch/drop/restart and
   lock/input binding isolation without real Lua; it also covers **fragmented
@@ -5603,16 +5748,20 @@ no nested/physical session evidence.
   process regression with a fake authority socket and shim-output fixture
   (lost ack, mismatched/delayed old ack, fail-closed dispatch drop, recovered
   matching ack, old-alias unknown after reload, duplicate ack ignored,
-  rejected reload retaining the previous map). `core::bindings` unit tests
+  rejected reload retaining the previous map), plus D90
+  `configured_binding_table_replaces_defaults_atomically_and_unbound_chords_pass_through`
+  and `native_move_follow_payloads_map_to_distinct_wire_tokens` (`hello 2`,
+  required `defaults=` ack field, defaults disabled when configured active).
+  `core::bindings` unit tests
   cover chord/action/install/conflict/bounds and a full 1024-entry sorted
   lookup; `tests/bench.rs` measures 1024-binding lookup latency (100,000
-  samples). Budgets are split (D84/D85): trusted authority SLOC ≤26,500 and
-  `session/mod.rs` raw ≤7,000 remain; adapter Rust SLOC/shim lines and adapter
-  binary sizes are measured separately (`ADAPTER_*` in `lab/budgets.env`;
-  adapter Rust measured 1,559/1,600 SLOC = bin 758 + protocol 801, shim
-  648/800 lines in fresh `budget-1798337988`; D88 also added the shared
-  native close/float/fullscreen/directional tokens and ten-workspace/native
-  shim classification).
+  samples). Budgets are split (D84/D85/D90): authority 27,725/28,500 SLOC
+  (`session/mod.rs` raw 6,502/6,600) and adapter Rust SLOC/shim lines/adapter
+  binary sizes measured separately (`ADAPTER_*` in `lab/budgets.env`; fresh
+  `budget-1798345219` PASS: adapter Rust 1,597/1,600 SLOC = bin 791 + protocol
+  808 after consolidating option parsing and native-payload parsing without
+  raising the 1,600 ceiling; shim 715/800 lines; adapter stripped 602,744 B;
+  deployment 30,959/32,000 SLOC and 3,545,520/4,194,304 B stripped).
 - **Honest open gaps / non-claims:** no full Omarchy config compatibility;
   window rules/monitors/layers/animations/curves/gestures/env effects,
   timers/events, arbitrary Lua callbacks, `hyprctl`/`.socket*`/
@@ -5620,4 +5769,8 @@ no nested/physical session evidence.
   IME, physical GPU/DRM/input/seat/login are not provided by this slice; the
   lab runs software headless only and the external adapter uses a lab-side
   `uwsm-app`/xdg-terminals list environment substitution plus a fixture shell
-  to observe typing. Full Target compatibility profile gates remain OPEN.
+  to observe typing. Trusted config `io.popen` is read-only and bounded;
+  `os.execute`, write-mode popen/io.open and `os.remove` remain denied in
+  trusted and discovery modes; there is no clear/remove binding-table
+  operation (last-known-good is retained on failure/adapter loss). Full
+  Target compatibility profile gates remain OPEN.

@@ -62,6 +62,7 @@ pub enum JournalKind {
     ControlRollback,
     ControlTransactionPresented,
     ControlTransactionPresentationSuperseded,
+    BindingTable,
 }
 
 impl JournalKind {
@@ -106,6 +107,7 @@ impl JournalKind {
             Self::ControlTransactionPresentationSuperseded => {
                 "control_transaction_presentation_superseded"
             }
+            Self::BindingTable => "binding_table",
         }
     }
 
@@ -146,6 +148,7 @@ impl JournalKind {
         Self::ControlRollback,
         Self::ControlTransactionPresented,
         Self::ControlTransactionPresentationSuperseded,
+        Self::BindingTable,
     ];
 }
 
@@ -200,6 +203,16 @@ pub enum InputOutcome {
     Ignored = 5,
     Rejected = 6,
     Consumed = 7,
+}
+
+/// Closed binding-table install outcomes (counts/generation only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BindingTableOutcome {
+    Installed = 1,
+    Replaced = 2,
+    Rejected = 3,
+    Kept = 4,
 }
 
 /// Closed WM scene transaction outcomes (counts/metadata only).
@@ -551,6 +564,12 @@ pub enum JournalEvent {
         action: ControlActionCode,
         committed_layout_generation: u64,
     },
+    BindingTable {
+        outcome: BindingTableOutcome,
+        generation: u64,
+        records: u64,
+        defaults_active: bool,
+    },
 }
 
 impl JournalEvent {
@@ -722,6 +741,20 @@ impl JournalEvent {
                     scene_generation,
                     action as u64,
                     committed_layout_generation,
+                ],
+            ),
+            Self::BindingTable {
+                outcome,
+                generation,
+                records,
+                defaults_active,
+            } => (
+                JournalKind::BindingTable,
+                [
+                    outcome as u64,
+                    generation,
+                    records,
+                    u64::from(defaults_active),
                 ],
             ),
         }

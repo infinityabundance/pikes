@@ -229,11 +229,14 @@ impl SessionState {
     /// pending layer commit resources and changes nothing.
     pub(super) fn apply_scene_target(
         &mut self,
-        target: PendingTarget,
+        mut target: PendingTarget,
         superseded: bool,
         what: &'static str,
         count_tx: bool,
     ) -> Result<(), StateError> {
+        let output = Self::wm_output_rect();
+        let area = self.usable_area_for(&target.layers);
+        target.wm.enforce_focus_visibility(output, area);
         let commit_layer = target.commit.as_ref().map(|commit| commit.layer);
         let layout_intent_changed = !crate::core::control::wm_layout_equal(&self.wm, &target.wm)
             || crate::core::layer::layout_intent_changed(&self.layer_stack, &target.layers);
@@ -458,8 +461,11 @@ impl SessionState {
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             let mut candidate = self.wm.clone();
             let changed = candidate.remove_window(key);
+            let output = Self::wm_output_rect();
+            let area = self.usable_area_for(&self.layer_stack);
+            let enforced = candidate.enforce_focus_visibility(output, area);
             self.wm = candidate;
-            if changed {
+            if changed || enforced {
                 self.bump_layout_generation();
             }
             if self.core.scene.contains_key(&key) {

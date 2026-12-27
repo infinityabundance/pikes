@@ -6475,3 +6475,125 @@ integration or model is implemented.
   authority count; code is moved to `src/backend`/`src/compat_adapter`/
   `src/bin` purely to avoid the authority counter; or combined deployment
   artifacts exceed the separate/combined ceilings.
+
+## D90 — Configured binding-table replacement, atomic follow move, and bounded trusted-config `io.popen`
+
+- **Decision:** (1) Installing a validated configured binding table from the
+  external adapter atomically **replaces** the hardcoded default `Alt`
+  shortcut table entirely; defaults are active only before the first
+  configured install in an authority session. While configured, only
+  configured chords are consumed and unbound chords pass through to the
+  focused client. Failed/rejected installs or reloads, malformed/looping/
+  oversized configs, and adapter loss retain the last-known-good configured
+  table and never re-enable defaults; no clear/remove operation is added in
+  this slice. This supersedes D83's "defaults remain the fallback / configured
+  chord shadows default" behavior. Adapter protocol v2 (`hello 2`) requires
+  `ok install ... defaults=0`, the adapter rejects an inconsistent
+  `defaults=1` ack, authority status exposes `bindings_mode=default|configured`
+  and `bindings_defaults_active`, and journal records `binding_table`
+  (`installed|replaced|rejected`, generation, records, defaults_active).
+  (2) `MoveToWorkspace { window, target, follow }` implements explicit atomic
+  follow semantics in one reducer transition: `follow=true` switches the active
+  workspace to target and focuses the moved window there; `follow=false` leaves
+  the active workspace unchanged with deterministic source focus fallback.
+  Physical `Alt+Shift+1..9/0` defaults follow (matching Hyprland/Omarchy
+  `movetoworkspace`); the pinned Omarchy Lua binds pass `follow=true` by
+  default (e.g. `monitor-workspaces.lua` `M.move_window(slot, follow)` emits
+  `follow = follow ~= false`, and scratchpad/qconsole binds pass
+  `follow=false`) and the shim/wire protocol preserves both tokens
+  (`move_workspace_follow:<slot>` / `move_workspace:<slot>`). The control
+  action `layout.move_window` accepts optional boolean `follow` (absent=false
+  for backward compatibility); CLI adds `--follow|--no-follow` for move only.
+  One transition advances layout generation once and produces one atomic
+  scene/configure transaction; validation predicts the current-workspace
+  change and rollback is exact; no two-command compose exists. (3) Trusted
+  live-config mode (distinct from discovery/audit mode) permits bounded
+  read-mode `io.popen`: adapter supplies a timeout `min(lua_timeout,1000)` ms
+  and 65,536-byte output cap, wraps the command with `timeout --foreground -s
+  KILL ... | head -c ...`, spawns Lua in its own process group and kills the
+  group on exit/timeout/failure, and blocks the authority from ever spawning or
+  waiting on user commands. Discovery/audit mode denies `io.popen` without
+  executing; `os.execute`, write-mode `io.popen`/`io.open` and `os.remove`
+  remain denied in both modes. A hung subprocess is bounded and cannot affect
+  the authority; renderer/worker recovery never re-evaluates config or replays
+  load-time side effects/autostart. Pinned `default.hypr.helpers`
+  `shell_succeeds` and `require_all` load-time read probes now work in trusted
+  mode (`shell-1798344317`: 4 bounded hardware probes executed; discovery: 2
+  denied, no execution).
+- **Constraints:** `hl_shim.lua` stays well under its 800-line budget (715);
+  adapter Rust is consolidated rather than raised: option parsing and native
+  payload parsing were simplified, landing at **1,597/1,600 SLOC** (bin 791 +
+  protocol 808) in fresh `budget-1798345219` without a ceiling change. No Lua,
+  shell text or command strings enter the authority; aliases remain opaque
+  generation-bound tokens; configured native chords execute in Rust and no new
+  subsystem/crate is added.
+- **Evidence:** `tests/compat_lua_adapter.rs` 14 tests (default suite) and
+  `tests/lua_adapter_court.rs` (`lua-adapter-court-1798345184` PASS: configured
+  table replacement/unbound pass-through to real foot, trusted popen exact/
+  cap/hung-kill/no-replay, discovery denial, follow/no-follow native behavior,
+  last-known-good retained across malformed/loop/oversized reload and adapter
+  restart); `tests/wm.rs` follow reducer/integration tests including
+  `wm_follow_move_under_saturation_is_atomic_and_converges` (deferred follow
+  move under 64-entry saturation, exact one frame, no mixed frame);
+  `wm-court-1798344256` follow move/pixels;
+  `control_plane_follow_move_and_fullscreen_focus_invariant` in
+  `tests/control_plane.rs` (one scene-generation bump/exactly one output frame,
+  worker kill/restore preserving workspace/focus/pixels and layout generation,
+  lock rejection with follow=true, rollback); `shell-1798344317` lua audit
+  summary; `lab/lua_audit.sh` now reports discovery and trusted-mode loads
+  separately.
+- **Reverse if:** configured tables again supplement defaults; failed reload
+  re-enables defaults or loses last-known-good; move-to-workspace splits into
+  two transitions/generation advances; discovery mode executes user commands;
+  trusted popen lacks timeout/output-cap/process-group cleanup or outlives the
+  adapter; renderer recovery replays config side effects; or the adapter
+  budget is raised without consolidation.
+
+## D91 — Fullscreen/focus visibility invariant for keyboard and API focus
+
+- **Decision:** Keyboard input must never be routed to a focused regular
+  window that is completely covered by a higher-stacked visible regular window
+  (in particular a fullscreen window). The WM reducer treats a window as
+  obscured iff some higher member of the workspace's regular stacking order
+  (tiled < floating < fullscreen) has an applied rect that covers the full
+  applied rect. Focus/previous/next/window and directional focus skip or reject
+  obscured targets; swap never moves focus onto an obscured window; mapping a
+  background window behind fullscreen does not steal focus; enabling fullscreen
+  on a background target re-counts focus to the covering fullscreen window;
+  removal, workspace switch, move (both follow modes), lock/unlock and
+  restoration paths call `enforce_focus_visibility` so the focused window is
+  always the topmost focusable window or none. API `focus.window` targeting an
+  obscured window validates `no_change` and apply rejects `no_change`; API
+  `focus.direction` with only obscured candidates rejects `no_target`;
+  leaving fullscreen restores focusability. This is a conservative Pikes
+  policy deliberately chosen over implicit unfullscreen.
+- **Pinned Hyprland reference probe (evidence, no parity claim):** a temporary
+  probe was run inside the disposable QEMU TCG compat guest with real pinned
+  Hyprland 0.57.2 (artifact `compat-court-1798344589`, probe lines retained in
+  its guest receipt): with two real foot clients and foot2 fullscreen on the
+  single output, Hyprland reported foot1 `visible=false`,
+  `acceptsInput=false` and foot2 `fullscreen=2`; an explicit Lua focus dispatch
+  (`hl.dsp.focus({ window = "class:compat-foot" })`) on the covered client
+  returned ok, made foot1 `visible=true`/`acceptsInput=true` and active, and
+  automatically cleared foot2 to `fullscreen=0` restoring tiled rects
+  `[21,21,133x198]`/`[166,21,133x198]`. Thus Hyprland upholds the same
+  "no input to invisible" invariant by unfullscreening on explicit focus;
+  Pikes intentionally chooses deterministic no-op/reject instead. The probe
+  script edit was reverted and is not part of the committed tree; this is one
+  reference observation, not full Hyprland parity.
+- **Evidence:** `tests/wm.rs`
+  `wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery`
+  (real Wayland SHM clients: fullscreen A, native focus/swap/workspace and
+  mapping C behind A leave A focused; typed keys reach only A; worker kill/
+  restore preserves focus/pixels/connections; unfullscreen makes B focusable
+  and typing reaches B); `src/core/wm.rs`
+  `fullscreen_focus_invariant_blocks_obscured_targets`;
+  `tests/control_plane.rs` API validation/apply rejection, exact output pixels
+  and unfullscreen refocus; full default suite 308 passed/32 ignored
+  (`test-1798345189`); `native-commands-court-1798344257`,
+  `wm-court-1798344256`, `control-plane-court-1798344256` PASS.
+- **Reverse if:** focus/input can reach a completely obscured window; API or
+  directional focus selects an obscured target without revealing it;
+  fullscreen/mapping/removal/workspace/move/recovery paths can leave a stale
+  obscured focus; or the policy is changed without updating the contract,
+  tests, and reference comparison note.

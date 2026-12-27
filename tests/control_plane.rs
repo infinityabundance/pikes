@@ -76,6 +76,15 @@ fn move_action(window_id: u64, target_workspace: u64) -> ControlAction {
     ControlAction::MoveWindow {
         window_id,
         target_workspace,
+        follow: false,
+    }
+}
+
+fn move_action_follow(window_id: u64, target_workspace: u64, follow: bool) -> ControlAction {
+    ControlAction::MoveWindow {
+        window_id,
+        target_workspace,
+        follow,
     }
 }
 
@@ -686,6 +695,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let action_b_move = ControlAction::MoveWindow {
         window_id: id_b,
         target_workspace: 2,
+        follow: false,
     };
     let validate_cmd = ControlCommand::Validate {
         action: action_b_move,
@@ -1102,6 +1112,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         action: ControlAction::MoveWindow {
             window_id: id_b,
             target_workspace: 3,
+            follow: false,
         },
         expected_layout_generation: l,
         expected_session_id: session_id.clone(),
@@ -1115,6 +1126,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         action: ControlAction::MoveWindow {
             window_id: id_a,
             target_workspace: 2,
+            follow: false,
         },
         expected_layout_generation: l,
         expected_session_id: session_id.clone(),
@@ -1147,6 +1159,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         action: ControlAction::MoveWindow {
             window_id: id_a,
             target_workspace: 3,
+            follow: false,
         },
         expected_layout_generation: l,
         expected_session_id: session_id.clone(),
@@ -1255,6 +1268,7 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     let plain_action = ControlAction::MoveWindow {
         window_id: 1,
         target_workspace: 2,
+        follow: false,
     };
     let apply = plain.control_cmd(&ControlCommand::Apply {
         action: plain_action,
@@ -1342,6 +1356,7 @@ fn control_plane_policy_rejections_events_bounds_and_lock() {
     let locked_action = ControlAction::MoveWindow {
         window_id: locked_id,
         target_workspace: 2,
+        follow: true,
     };
     let locked_apply = sess.control_cmd(&ControlCommand::Apply {
         action: locked_action,
@@ -1481,6 +1496,7 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
     let action = ControlAction::MoveWindow {
         window_id: id_a,
         target_workspace: 2,
+        follow: false,
     };
     let validate_optional = sess.control_cmd(&ControlCommand::Validate {
         action,
@@ -1608,6 +1624,7 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
     let fresh_action = ControlAction::MoveWindow {
         window_id: fresh_id,
         target_workspace: 2,
+        follow: false,
     };
     let old_session_apply = fresh.control_cmd(&ControlCommand::Apply {
         action: fresh_action,
@@ -1694,6 +1711,7 @@ fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
     let action = ControlAction::MoveWindow {
         window_id: id_a,
         target_workspace: 2,
+        follow: false,
     };
     let apply = sess.control_cmd(&ControlCommand::Apply {
         action,
@@ -2734,6 +2752,7 @@ fn control_plane_shared_commands_ten_workspaces_float_fullscreen_focus_close() {
     let move_b = ControlAction::MoveWindow {
         window_id: id_b,
         target_workspace: 10,
+        follow: false,
     };
     let validate = validate_action(&sess, move_b, l, &session);
     assert!(
@@ -2999,6 +3018,7 @@ fn control_plane_shared_commands_ten_workspaces_float_fullscreen_focus_close() {
     let move_a = ControlAction::MoveWindow {
         window_id: id_a,
         target_workspace: 10,
+        follow: false,
     };
     let apply = apply_action(&sess, move_a, l, &session);
     assert!(bool_field(&apply, "ok"), "move A to ws10: {apply:?}");
@@ -3137,5 +3157,206 @@ fn control_plane_shared_commands_ten_workspaces_float_fullscreen_focus_close() {
         window_by_key(&after_unlock, &key_b),
         "floating"
     ));
+    sess.quit();
+}
+
+#[test]
+fn control_plane_follow_move_and_fullscreen_focus_invariant() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "follow/invariant initial quiet");
+    let policies = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Policies,
+    });
+    assert_eq!(str_field(&policies, "bindings_mode"), "default");
+    assert!(bool_field(&policies, "bindings_defaults_active"));
+    assert_eq!(u64_field(&policies, "bindings_generation"), 0);
+
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.set_app_id("pikes.alpha");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.set_app_id("pikes.beta");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let expected_ab = expected_ab();
+    sess.wait_output_raw(1, &expected_ab, T, "a+b tiled");
+    wait_quiet(&sess, "a+b quiet");
+    let ws = inspect_workspace(&sess);
+    let session = str_field(&ws, "authority_session_id").to_string();
+    let key_a = str_field(&array_field(&ws, "windows")[0], "key").to_string();
+    let key_b = str_field(&array_field(&ws, "windows")[1], "key").to_string();
+    let id_a = window_id_by_key(&ws, &key_a);
+    let id_b = window_id_by_key(&ws, &key_b);
+    let mut l = layout_gen(&ws);
+
+    // follow=true switches active workspace atomically with the move: one
+    // scene transaction/generation bump and one composed frame.
+    let scene_before_follow = expected_scene_fields(&sess);
+    let (hdr_before_follow, _) = sess.read_output().expect("pre-follow output");
+    let follow = move_action_follow(id_b, 2, true);
+    let validate = validate_action(&sess, follow, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "follow validate: {validate:?}"
+    );
+    let delta = validate.field("delta").expect("follow delta");
+    assert_eq!(u64_field(delta, "current_workspace_before"), 1);
+    assert_eq!(u64_field(delta, "current_workspace_after"), 2);
+    assert_eq!(str_field(delta, "focus_after"), key_b);
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l + 1);
+    let apply = apply_action(&sess, follow, l, &session);
+    assert!(bool_field(&apply, "ok"), "follow apply: {apply:?}");
+    assert_eq!(
+        u64_field(&apply, "scene_generation"),
+        scene_before_follow + 1,
+        "follow move must be one scene transaction"
+    );
+    let txn_follow = u64_field(&apply, "txn");
+    l += 1;
+    wait_quiet(&sess, "quiet after follow move");
+    assert_eq!(expected_scene_fields(&sess), scene_before_follow + 1);
+    let (hdr_after_follow, _) = sess.read_output().expect("post-follow output");
+    assert_eq!(
+        hdr_after_follow.seq,
+        hdr_before_follow.seq + 1,
+        "follow move must publish exactly one frame with no intermediate frame"
+    );
+    let moved = inspect_workspace(&sess);
+    assert_eq!(u64_field(&moved, "workspace"), 2);
+    assert_eq!(str_field(&moved, "focus"), key_b);
+    assert!(!bool_field(window_by_key(&moved, &key_a), "visible"));
+    assert!(bool_field(window_by_key(&moved, &key_b), "visible"));
+    let expected_b_full = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_B,
+    }]);
+    sess.wait_output_raw(1, &expected_b_full, T, "follow moved B full");
+    // Worker recovery after the follow move preserves workspace/focus/pixels
+    // without advancing layout generation.
+    let connections = sess.status()["active_connection_ids"].clone();
+    let epoch_before = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker recovery after follow move",
+    );
+    assert_eq!(recovered["active_connection_ids"], connections);
+    assert_eq!(recovered["workspace"], "2");
+    assert_eq!(recovered["wm_focus"], key_b);
+    let epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    sess.wait_output_raw(epoch, &expected_b_full, T, "recovered follow B full");
+    wait_quiet(&sess, "quiet after follow recovery");
+    let after_recovery = inspect_workspace(&sess);
+    assert_eq!(layout_gen(&after_recovery), l);
+    assert_eq!(u64_field(&after_recovery, "workspace"), 2);
+    assert_eq!(str_field(&after_recovery, "focus"), key_b);
+    let rollback = rollback_action(&sess, txn_follow, l, &session);
+    assert!(bool_field(&rollback, "ok"), "follow rollback: {rollback:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after follow rollback");
+    let restored = inspect_workspace(&sess);
+    assert_eq!(u64_field(&restored, "workspace"), 1);
+    assert_eq!(str_field(&restored, "focus"), key_b);
+    assert!(bool_field(window_by_key(&restored, &key_a), "visible"));
+    sess.wait_output_raw(1, &expected_ab, T, "rollback restored A+B");
+
+    // follow=false keeps the active workspace and deterministic focus fallback.
+    let silent = move_action_follow(id_b, 2, false);
+    let apply = apply_action(&sess, silent, l, &session);
+    assert!(bool_field(&apply, "ok"), "silent move: {apply:?}");
+    let txn_silent = u64_field(&apply, "txn");
+    l += 1;
+    wait_quiet(&sess, "quiet after no-follow move");
+    let stay = inspect_workspace(&sess);
+    assert_eq!(u64_field(&stay, "workspace"), 1);
+    assert_eq!(str_field(&stay, "focus"), key_a);
+    assert!(bool_field(window_by_key(&stay, &key_a), "visible"));
+    assert!(!bool_field(window_by_key(&stay, &key_b), "visible"));
+    let rollback = rollback_action(&sess, txn_silent, l, &session);
+    assert!(bool_field(&rollback, "ok"), "silent rollback: {rollback:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after silent rollback");
+
+    // Explicit fullscreen A while B is focused moves focus to the visible
+    // fullscreen window; API focus/direction targeting obscured B is rejected.
+    let full_a = ControlAction::ToggleFullscreen { window_id: id_a };
+    let validate = validate_action(&sess, full_a, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "fullscreen A validate: {validate:?}"
+    );
+    let delta = validate.field("delta").expect("fullscreen delta");
+    assert_eq!(str_field(delta, "focus_before"), key_b);
+    assert_eq!(str_field(delta, "focus_after"), key_a);
+    let apply = apply_action(&sess, full_a, l, &session);
+    assert!(bool_field(&apply, "ok"), "fullscreen A apply: {apply:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after fullscreen A");
+    let full = inspect_workspace(&sess);
+    assert_eq!(str_field(&full, "focus"), key_a);
+    assert!(bool_field(window_by_key(&full, &key_a), "fullscreen"));
+    let expected_a_full = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_A,
+    }]);
+    sess.wait_output_raw(1, &expected_a_full, T, "fullscreen A covers output");
+    let focus_b = ControlAction::FocusWindow { window_id: id_b };
+    let validate_b = validate_action(&sess, focus_b, l, &session);
+    assert!(!bool_field(&validate_b, "valid"));
+    assert!(array_field(&validate_b, "validation_errors")
+        .iter()
+        .any(|code| code.as_str() == Some("no_change")));
+    let apply_b = apply_action(&sess, focus_b, l, &session);
+    assert!(!bool_field(&apply_b, "ok"));
+    assert_eq!(str_field(&apply_b, "error"), "no_change");
+    let direction = ControlAction::FocusDirection {
+        window_id: id_a,
+        direction: pikes::core::wm::Direction::Right,
+    };
+    let validate_dir = validate_action(&sess, direction, l, &session);
+    assert!(!bool_field(&validate_dir, "valid"));
+    assert!(array_field(&validate_dir, "validation_errors")
+        .iter()
+        .any(|code| code.as_str() == Some("no_target")));
+    let unchanged = inspect_workspace(&sess);
+    assert_eq!(layout_gen(&unchanged), l);
+    assert_eq!(str_field(&unchanged, "focus"), key_a);
+    assert!(bool_field(window_by_key(&unchanged, &key_a), "fullscreen"));
+    sess.wait_output_raw(1, &expected_a_full, T, "rejected focus keeps A");
+
+    // Leaving fullscreen makes B focusable through the API again.
+    let unfull = ControlAction::ToggleFullscreen { window_id: id_a };
+    let apply = apply_action(&sess, unfull, l, &session);
+    assert!(bool_field(&apply, "ok"), "unfullscreen: {apply:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after unfullscreen");
+    let validate_b = validate_action(&sess, focus_b, l, &session);
+    assert!(
+        bool_field(&validate_b, "valid"),
+        "focus B after unfull: {validate_b:?}"
+    );
+    let apply = apply_action(&sess, focus_b, l, &session);
+    assert!(bool_field(&apply, "ok"), "focus B apply: {apply:?}");
+    wait_quiet(&sess, "quiet after focus B");
+    assert_eq!(str_field(&inspect_workspace(&sess), "focus"), key_b);
     sess.quit();
 }

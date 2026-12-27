@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-pub const ADAPTER_PROTOCOL_VERSION: u32 = 1;
-pub const HELLO_LINE: &str = "hello 1\n";
+pub const ADAPTER_PROTOCOL_VERSION: u32 = 2;
+pub const HELLO_LINE: &str = "hello 2\n";
 pub const MAX_BINDINGS: usize = 1024;
 pub const MAX_ALIAS_BYTES: usize = 64;
 pub const MAX_COMMAND_BYTES: usize = 1024;
@@ -44,6 +44,7 @@ pub enum NativeAction {
     ToggleFullscreen,
     SwitchWorkspace(usize),
     MoveFocusedToWorkspace(usize),
+    MoveFocusedToWorkspaceFollow(usize),
 }
 
 impl NativeAction {
@@ -66,14 +67,15 @@ impl NativeAction {
             "float" => Some(Self::ToggleFloat),
             "fullscreen" => Some(Self::ToggleFullscreen),
             other => {
-                if let Some(raw) = other.strip_prefix("switch_workspace:") {
-                    let n = parse_slot(raw)?;
-                    Some(Self::SwitchWorkspace(n))
-                } else if let Some(raw) = other.strip_prefix("move_focused_to_workspace:") {
-                    let n = parse_slot(raw)?;
-                    Some(Self::MoveFocusedToWorkspace(n))
-                } else {
-                    None
+                let (kind, raw) = other.split_once(':')?;
+                let n = parse_slot(raw)?;
+                match kind {
+                    "switch_workspace" => Some(Self::SwitchWorkspace(n)),
+                    "move_focused_to_workspace_follow" => {
+                        Some(Self::MoveFocusedToWorkspaceFollow(n))
+                    }
+                    "move_focused_to_workspace" => Some(Self::MoveFocusedToWorkspace(n)),
+                    _ => None,
                 }
             }
         }
@@ -99,6 +101,7 @@ impl NativeAction {
             Self::ToggleFullscreen => "fullscreen".to_string(),
             Self::SwitchWorkspace(n) => format!("workspace:{n}"),
             Self::MoveFocusedToWorkspace(n) => format!("move_workspace:{n}"),
+            Self::MoveFocusedToWorkspaceFollow(n) => format!("move_workspace_follow:{n}"),
         }
     }
 }
@@ -162,6 +165,7 @@ pub struct InstallResponse {
     pub records: usize,
     pub native: usize,
     pub aliases: usize,
+    pub defaults_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -811,6 +815,7 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
     let mut records = None;
     let mut native = None;
     let mut aliases = None;
+    let mut defaults = None;
     for field in rest.split_whitespace() {
         let Some((key, value)) = field.split_once('=') else {
             return Err("malformed install response field".to_string());
@@ -824,6 +829,7 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
             "records" => records = Some(parsed as usize),
             "native" => native = Some(parsed as usize),
             "aliases" => aliases = Some(parsed as usize),
+            "defaults" if parsed <= 1 => defaults = Some(parsed != 0),
             _ => return Err("unknown install response field".to_string()),
         }
     }
@@ -833,6 +839,7 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
         records: records.ok_or_else(|| "missing install records".to_string())?,
         native: native.ok_or_else(|| "missing install native".to_string())?,
         aliases: aliases.ok_or_else(|| "missing install aliases".to_string())?,
+        defaults_active: defaults.ok_or_else(|| "missing install defaults".to_string())?,
     })
 }
 

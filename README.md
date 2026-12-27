@@ -54,8 +54,10 @@ Diagnose (`status`, `journal`, `omarchy-state`, canonical 76-field `diagnose`
 the P1 canonical six-operation local control protocol vertical slice
 (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`, D88
 protocol v3 with eight closed shared-vocabulary actions over the same
-`WmCommand` reducer as bindings/Lua: reversible `layout.move_window`,
-`layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`
+`WmCommand` reducer as bindings/Lua: reversible `layout.move_window` (optional
+boolean `follow`, absent=false; CLI `--follow|--no-follow`; one atomic
+move/workspace transaction), `layout.swap_window`, `focus.window`,
+`focus.direction`, `workspace.switch`
 (1..=10), `window.toggle_float`, `window.toggle_fullscreen` and irreversible
 `window.close`; explicit stable targets, separate
 authority-state/layout/presentation generations, bounded rollback history,
@@ -156,8 +158,17 @@ non-overlapping column tiling, deterministic bounded floating/fullscreen
 geometry/stacking, directional focus/swap, close request and a shared typed
 `WmCommand` reducer, authority-owned `Alt+h/l` focus, `Alt+Shift+h/l` swap,
 `Alt+arrows` directional focus/swap, `Alt+1..9/0` workspace-switch,
-`Alt+Shift+1..9/0` move-to-workspace, `Alt+q` close, `Alt+f` float and
-`Alt+Return` fullscreen shortcuts consumed before client dispatch,
+`Alt+Shift+1..9/0` followed move-to-workspace, `Alt+q` close, `Alt+f` float and
+`Alt+Return` fullscreen shortcuts consumed before client dispatch (D90: a
+validated configured Lua binding table atomically replaces the default Alt
+table; unbound chords pass through and failed reload/adapter loss keeps
+last-known-good), D91 fullscreen/focus visibility invariant (a focused regular
+window is never completely covered by higher-stacked/fullscreen windows;
+obscured focus is rejected/skipped, mapping behind fullscreen does not steal
+focus, leaving fullscreen restores focusability, and worker recovery preserves
+the invariant; pinned Hyprland 0.57.2 guest probe `compat-court-1798344589`
+unfullscreens on explicit hidden focus while Pikes conservatively rejects/no-ops
+— documented policy difference, no parity claim),
 xdg_toplevel tile/float/fullscreen geometry and `activated`/`fullscreen`
 configures with xdg-shell configure/ack
 enforcement, destination tile clipping metadata (IPC v4 with atomic
@@ -268,28 +279,35 @@ This is not a daily-driver compositor yet.
   `src/compat_adapter/{protocol.rs,hl_shim.lua}`, `src/core/bindings.rs`,
   `src/session/adapter_ipc.rs`, `tests/lua_adapter_court.rs`,
   `tests/compat_lua_adapter.rs`, `./lab/run lua-adapter-court`, `lab/lua_audit.sh`,
-  `docs/contracts.md` §37, D82–D88): the pinned system Lua 5.5.1 runs in a
+  `docs/contracts.md` §37, D82–D90): the pinned system Lua 5.5.1 runs in a
   separate adapter process/binary (never linked into the authority) over the
   unmodified pinned Omarchy `config/hypr/hyprland.lua` via a bounded recording
-  `hl.*` shim. Measured audit (`shell-1798338083`): config loads `status=ok`,
-  618 records, 252 `hl.bind` calls; 30 static `hl.*` names/39 tokens; 23
-  `hl.on` registrations recorded (never executed/autostart never replayed);
-  load-time `io.popen`/`os.execute` side effects denied. Adapter validation
-  installs **102 records = 44 native + 58 aliases**, explicitly skipping 150
-  unsupported binds; D88 native tokens include directional focus/swap, close,
-  float, fullscreen and workspace slots 1..10. `SUPER+RETURN` from Omarchy's own config dispatches
+  `hl.*` shim. Measured audit (`shell-1798344317`): discovery/audit load
+  `load_status=ok` (618 records, 2 `io.popen` probes denied without execution);
+  trusted live-config `trusted_load_status=ok` (624 records, 4 bounded read
+  `io.popen` hardware probes executed); 252 `hl.bind` calls; 30 static `hl.*`
+  names/39 tokens; 23 `hl.on` registrations recorded (never executed/autostart
+  never replayed); `os.execute`, write popen/write io.open and `os.remove`
+  denied in both modes. Adapter validation installs **102 records = 44 native
+  + 58 aliases**, explicitly skipping 150 unsupported binds; native tokens
+  include directional focus/swap, close, float, fullscreen, workspace slots
+  1..10 and follow/no-follow move. Configured tables replace defaults entirely
+  and unbound chords reach the focused client; trusted `io.popen` is bounded by
+  timeout, 65,536-byte output cap and adapter process-group cleanup, a hung
+  subprocess cannot affect the authority and renderer recovery never replays
+  side effects. `SUPER+RETURN` from Omarchy's own config dispatches
   `omarchy-launch-terminal` asynchronously and opens a real unmodified foot
-  terminal (typing verified); configured workspace/focus/swap/move shortcuts
-  execute directly in Rust with zero adapter/Lua round trips; renderer idle+
+  terminal (typing verified); configured workspace/focus/swap/move/follow
+  shortcuts execute directly in Rust with zero adapter/Lua round trips; renderer idle+
   active kill preserves windows/bindings/config without autostart/terminal
   replay; lock isolates bindings; adapter kill keeps existing windows/native
   bindings and drops alias events bounded (<500 ms) with explicit counters;
   adapter restart/reload reinstall atomically and malformed/hostile configs
-  keep last-known-good (`lua-adapter-court-1798337970`, PASS 1/1). Complete
+  keep last-known-good (`lua-adapter-court-1798345184`, PASS 1/1). Complete
   buffered adapter IPC lines are scheduled across bounded zero-timeout poll
   iterations (no lost responses after the kernel socket drains), the binding
   table supports a 1,024-record hard ceiling with sorted packed-key binary
-  search (release 100k lookups: mean 70.5 ns / p99 70 ns), aliases are
+  search (release 100k lookups: mean 68.5 ns / p99 70 ns), aliases are
   generation-bound/non-reused with token-echoed acknowledgements and
   fail-closed dispatch uncertainty, and malformed/incomplete install
   transactions reject the whole transaction while retaining last-known-good
@@ -1092,11 +1110,14 @@ This is not a daily-driver compositor yet.
   mediation remain unimplemented.
 - **No broad window management**: M1.2 `--wm` is an opt-in minimal keyboard
   tiling/focus/workspace layer (10 workspaces, equal columns, deterministic
-  bounded per-window float/fullscreen/directional focus/close, fixed Alt
-  defaults extended to 1..9/0). The external real-Lua adapter can install a
-  validated subset of Omarchy keybinding records (44 native actions + 58
-  opaque external-command aliases from the pinned config) atomically into the
-  authority; there is no general Hyprland config parser, full bind syntax/
+  bounded per-window float/fullscreen/directional focus/close, default Alt
+  table replaced entirely by any validated configured table, atomic follow
+  move-to-workspace and D91 fullscreen/focus visibility invariant). The
+  external real-Lua adapter can install a validated subset of Omarchy
+  keybinding records (44 native actions + 58 opaque external-command aliases
+  from the pinned config) atomically into the authority, with bounded trusted
+  read `io.popen` probes vs discovery denial; there is no general Hyprland
+  config parser, full bind syntax/
   mousebinds/options, configurable floating layout rules, gaps setting,
   tags/special workspaces, multi-output/hotplug, full layer-shell/popups/IME,
   window rules, focus/urgency stacks or Hyprland/Quickshell compatibility. WM
@@ -1606,62 +1627,68 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   changes, lock/unlock, authority restart and renderer restart. No LLM/
   inference/network/arbitrary commands; production code (no lab-hooks); this is
   a minimal WM action set — general config transactions, proposal engine and
-  model integration remain open. D88 fresh validation: default test 301/32
-  ignored (`test-1798338344`), control-plane court 4/4, native-commands court
-  PASS (`native-commands-court-1798337974`), lua-adapter court 1/1
-  (`lua-adapter-court-1798337970`), budget PASS (`budget-1798337988`:
-  authority 27,408/28,500 SLOC, renderer 1,637/1,800, adapter 1,559/1,600,
-  shim 648/800, deployment 30,604/32,000 SLOC / 3,555,304/4,194,304 B
-  stripped), faults-extended integrated smoke 1000/1000, DRM TCG guest court
-  PASS (`drm-session-court-1798338058`).
+  model integration remain open. D90/D91 fresh validation: default test
+  **308 passed / 32 ignored** (`test-1798345189`, includes atomic follow move
+  under saturation, follow lock/recovery, fullscreen focus invariant and
+  binding replacement); control-plane court 4/4
+  (`control-plane-court-1798344256`), native-commands court 1/1
+  (`native-commands-court-1798344257`), wm-court 2/2 (`wm-court-1798344256`),
+  lua-adapter court 1/1 (`lua-adapter-court-1798345184`), budget PASS
+  (`budget-1798345219`: authority 27,725/28,500 SLOC, renderer 1,637/1,800,
+  adapter 1,597/1,600, shim 715/800, deployment 30,959/32,000 SLOC /
+  3,545,520/4,194,304 B stripped), faults-extended integrated smoke 1000/1000,
+  DRM TCG guest court PASS (`drm-session-court-1798344347`).
 - **Fresh validation (bounded lab, this tree, artifacts `lab/artifacts/`):**
-  doctor PASS (`doctor-1798320848`); fmt-fix/fmt/clippy PASS
-  (`fmt-fix-1798320894`, `fmt-1798321085`, `clippy-1798321086`) and feature
-  `lock-fixture,lab-hooks,accelerated-gl` clippy PASS (`shell-1798320954`);
-  test **275 passed + 0 failed + 28 ignored** (`test-1798320901`; lib 119
-  incl. 5 canonical control unit tests, `tests/control_plane.rs` 9);
-  faults **101/101 copy + 101/101 arena** (`faults-1798320964`); app/wm/layer
-  courts 2/2 each (`app-court-1798320969`, `wm-court-1798320970`,
-  `layer-court-1798320971`), lock 4/4 (`lock-court-1798320972`), fallback 7/7
-  (`fallback-court-1798320976`), omarchy 1/1 (`omarchy-court-1798320997`),
-  session-fallback 11/11 contract (`session-fallback-court-1798320999`),
-  control-plane court **4/4** (`control-plane-court-1798320949`; real foot +
-  deterministic fixtures, worker recovery, byte-exact rollback pixels, stalled
-  reader fairness, hostile/bounded requests, busy-desktop, A→B→A supersession
-  and lock-before-presentation); bounded integrated smoke **1000/1000** debug,
-  wall 12,815 ms, peak 547,254,272 B, `oom_kill=0`, `forbidden_frames_total=0`
-  (`faults-extended-1798321051`); short guest `drm-session-court --count 2`
-  **PASS** (`drm-session-court-1798321071`; synthetic guest VKMS/writeback
-  oracle only, TCG, not physical GPU/R2/R3); budget PASS
-  (`budget-1798321010`, 34 files 25,513/26,500 SLOC, ready RSS 3,840 KiB,
-  idle 0 ns/0 switches, perf court PASS); footprint (`footprint-1798321048`):
-  unstripped **28,042,776 bytes** / stripped **2,844,272 bytes** (2.71 MiB),
-  64 normal / 70 all-edge crates, hook strings absent, `prod_diagnose=yes`
-  (1815 bytes), `prod_diagnose_schema=yes`, `prod_diagnose_export=yes`,
-  baseline RSS 3,796 KiB. `bench` NOT RUN (control acks remain off the
-  frame/input hot path; budget ran outer interference + perf court); full 100k
-  NOT RUN (recovery/epoch/fencing state machines unchanged; bounded integrated
-  1000 smoke and all courts pass); real Hyprland / actual Omarchy shell /
-  Xwayland / PAM / physical GPU **NOT RUN (gates OPEN)**.
+  doctor PASS (`doctor-1798344766`); fmt-fix/fmt/clippy PASS
+  (`fmt-fix-1798345181`, `fmt-1798345182`, `clippy-1798345183`) and feature
+  `lock-fixture,lab-hooks` clippy PASS (`shell-1798345246`);
+  test **308 passed + 0 failed + 32 ignored** (`test-1798345189`;
+  `tests/control_plane.rs` 11 incl. follow/fullscreen invariant,
+  `tests/wm.rs` 15, `tests/compat_lua_adapter.rs` 14);
+  faults **101/101 copy + 101/101 arena** (`faults-1798344265`); app/wm/layer
+  courts 2/2 each (`app-court-1798344267`, `wm-court-1798344256`,
+  `layer-court-1798344268`), lock 4/4 (`lock-court-1798344268`), fallback 7/7
+  (`fallback-court-1798344270`), omarchy 1/1 (`omarchy-court-1798344310`),
+  session-fallback 13/13 contract (`session-fallback-court-1798344291`),
+  control-plane court **4/4** (`control-plane-court-1798344256`;
+  native-commands court 1/1 `native-commands-court-1798344257`); bounded
+  integrated smoke **1000/1000** debug (`faults-extended-1798344327`, wall
+  12,273 ms, `forbidden_frames_total=0`); short guest `drm-session-court
+  --count 2` **PASS** (`drm-session-court-1798344347`; synthetic guest
+  VKMS/writeback oracle only, TCG, not physical GPU/R2/R3); budget PASS
+  (`budget-1798345219`, 37 files 27,725/28,500 SLOC, ready RSS 4,692 KiB,
+  idle 0 ns/0 switches, perf court PASS); footprint (`footprint-1798345230`):
+  unstripped **28,621,504 bytes** / stripped **2,942,776 bytes** (2.81 MiB),
+  adapter **1,987,592 / 602,744 B**, 64 normal / 70 all-edge crates, hook
+  strings absent, baseline RSS 4,808 KiB; perf-court PASS
+  (`perf-court-1798345246`); bench **16/16** PASS (`bench-1798345345`). Full
+  100k NOT RUN (recovery/epoch/fencing state machines unchanged; bounded
+  integrated 1000 smoke and all courts pass); real Hyprland / actual Omarchy
+  shell / Xwayland / PAM / physical GPU **NOT RUN (gates OPEN)**; pinned
+  Hyprland 0.57.2 guest focus probe observed for D91 only
+  (`compat-court-1798344589`, temporary script reverted, no parity claim).
 
-## External real-Lua compatibility adapter vertical slice status (D82–D84)
+## External real-Lua compatibility adapter vertical slice status (D82–D90)
 
 - **Strategy:** real pinned Lua 5.5.1 in the external adapter (no Lua subset
   reimplementation, no Lua linked in authority); required `hl.*` API subset
-  measured empirically (`shell-1798338083`) and recorded in
+  measured empirically (`shell-1798344317`) and recorded in
   `docs/compatibility-audit.md` §5.1 and `docs/contracts.md` §37.
 - **Command:** `./lab/run lua-adapter-court` (`tests/lua_adapter_court.rs`,
-  feature `lock-fixture,lab-hooks`, `lua-adapter-court-1798337970`) **PASS 1/1**:
+  feature `lock-fixture,lab-hooks`, `lua-adapter-court-1798345184`) **PASS 1/1**:
   unmodified pinned config byte-identical copy + real Lua 5.5.1 load (252
   bind calls) → atomic 102 records (44 native/58 aliases, 150 explicit skips);
-  Omarchy `SUPER+RETURN` → real foot window + typing; native configured
-  shortcuts direct in Rust with zero adapter dispatches; worker idle/active
-  kills preserve windows/bindings/config with no autostart/terminal replay;
-  lock isolation; adapter kill/restart; valid reload; malformed/loop/oversized
-  config last-known-good. Audit command:
-  `./lab/run shell -- sh /pikes/lab/lua_audit.sh` → `shell-1798338083`.
-  D88 adds shared native directional/close/float/fullscreen/workspace-1..10
-  tokens. D85/D86 hardening: scheduled buffered IPC (≤16 complete lines per bounded
+  configured binding table replaces defaults/unbound pass-through; trusted
+  bounded read `io.popen` exact/cap/hung-kill/no-replay and discovery denial;
+  follow/no-follow moves; Omarchy `SUPER+RETURN` → real foot window + typing;
+  native configured shortcuts direct in Rust with zero adapter dispatches;
+  worker idle/active kills preserve windows/bindings/config with no autostart/
+  terminal replay; lock isolation; adapter kill/restart; valid reload;
+  malformed/loop/oversized config last-known-good. Audit command:
+  `./lab/run shell -- sh /pikes/lab/lua_audit.sh` → `shell-1798344317`
+  (discovery 2 probes denied, trusted 4 probes executed). D88/D90 add shared
+  native directional/close/float/fullscreen/workspace-1..10 and follow tokens.
+  D85/D86 hardening: scheduled buffered IPC (≤16 complete lines per bounded
   iteration, zero-timeout continuation while a complete buffered line remains),
   1,024-binding hard ceiling with sorted packed-key binary lookup, fragmented
   installs at 127/128/129/251/1024 bindings, whole-transaction rejection with
@@ -1670,25 +1697,30 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   uncertain (pure `AliasBook` matrix + deterministic real-adapter lost/delayed/
   mismatched/duplicate-ack process regression). Fallback-court assertion D87
   asserts the observed `unlocked` diagnostic label without weakening
-  fail-closed checks (`session-fallback-court-1798334458` 13/13 PASS).
-- **Default suite:** `tests/compat_lua_adapter.rs` 11 tests + `core::bindings`
+  fail-closed checks (`session-fallback-court-1798344291` 13/13 PASS).
+- **Default suite:** `tests/compat_lua_adapter.rs` 14 tests + `core::bindings`
   unit tests + `architecture_budget` 3 tests + `tests/bench.rs` 1024-binding
-  lookup measurement; fresh default suite **296 passed + 0 failed + 31
-  ignored** (`test-1798334393`), fixed `faults` **101/101 copy + 101/101 arena**
-  (`faults-1798334443`), all courts green, integrated smoke **1000/1000**
-  (`faults-extended-1798334548`). Budget/footprint: `budget-1798334522` PASS
-  (authority **26,461/26,500 SLOC**, `session/mod.rs` 6,997/7,000 raw; adapter
-  **1,526/1,600 SLOC**, budget deliberately raised 1,400→1,600; authority
-  binary 28,308,232 B / 2,887,576 B stripped, adapter 1,958,472 B / 594,104 B;
-  ready RSS 3,772 KiB), `footprint-1798334545` PASS (hook strings absent;
-  baseline RSS 3,904 KiB; deps unchanged 64/70/125).
+  lookup measurement; fresh default suite **308 passed + 0 failed + 32
+  ignored** (`test-1798345189`), fixed `faults` **101/101 copy + 101/101 arena**
+  (`faults-1798344265`), all courts green, integrated smoke **1000/1000**
+  (`faults-extended-1798344327`). Budget/footprint: `budget-1798345219` PASS
+  (authority **27,725/28,500 SLOC**, `session/mod.rs` 6,502/6,600 raw; adapter
+  **1,597/1,600 SLOC** after consolidation, bin 789 + protocol 808, shim
+  715/800; authority binary 28,621,504 B / 2,942,776 B stripped, adapter
+  1,987,592 B / 602,744 B; ready RSS 4,692 KiB;
+  deployment 30,959/32,000 SLOC / 3,545,520/4,194,304 B),
+  `footprint-1798345230` PASS (hook strings absent; baseline RSS 4,808 KiB;
+  deps unchanged 64/70/125).
 - **Honest open gates / non-claims:** bounded config-load/keybinding slice
   only — no full Omarchy config semantics (window rules, monitors, layers,
   animations, curves, gestures, env effects, timers, arbitrary Lua callbacks,
   autostart execution), no `hyprctl`/Hyprland IPC/`omarchy-shell`/Quickshell,
   no PAM/Xwayland/portals/clipboard/IME/physical GPU/DRM/seat/login; no Lua
-  5.4 claim; external command side effects are trusted-config/adapter-owned
-  and not transactional; agents use the native typed API, never generated Lua.
+  5.4 claim; trusted `io.popen` is bounded read-only (discovery denies;
+  `os.execute`/write popen/write io.open/`os.remove` denied; no binding-table
+  clear operation), external command side effects are trusted-config/adapter-
+  owned and not transactional, and renderer recovery never replays them;
+  agents use the native typed API, never generated Lua.
 
 ## Differential compatibility court and release gate status (D68/D72/D77/D78)
 

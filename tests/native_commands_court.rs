@@ -597,6 +597,7 @@ fn native_commands_court_real_foot_deterministic_oracle_ten_workspaces_recovery(
     let move_a = ControlAction::MoveWindow {
         window_id: id_a,
         target_workspace: 10,
+        follow: false,
     };
     let validate = validate_action(&sess, move_a, l, &session);
     assert!(

@@ -58,19 +58,25 @@ struct Options {
     log: Option<PathBuf>,
     work_dir: Option<PathBuf>,
     lua_timeout_ms: u64,
+    trusted_config: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: pikes-compat-lua --runtime-dir DIR --config PATH [--home DIR] [--omarchy-path PATH] [--lua PATH] [--log PATH] [--work-dir DIR] [--lua-timeout-ms N] [--version]"
+        "usage: pikes-compat-lua --runtime-dir DIR --config PATH [--home DIR] [--omarchy-path PATH] [--lua PATH] [--log PATH] [--work-dir DIR] [--lua-timeout-ms N] [--config-mode trusted|discovery] [--version]"
     );
     std::process::exit(2);
 }
 
-fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
     args.get(*i)
         .cloned()
         .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn next_path(args: &[String], i: &mut usize, flag: &str) -> Result<PathBuf, String> {
+    Ok(PathBuf::from(next_value(args, i, flag)?))
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -82,50 +88,36 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut log = None;
     let mut work_dir = None;
     let mut lua_timeout_ms = DEFAULT_LUA_TIMEOUT_MS;
+    let mut trusted_config = true;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--runtime-dir" => {
-                i += 1;
-                runtime_dir = Some(PathBuf::from(take_value(args, &mut i, "--runtime-dir")?));
-            }
-            "--config" => {
-                i += 1;
-                config = Some(PathBuf::from(take_value(args, &mut i, "--config")?));
-            }
-            "--home" => {
-                i += 1;
-                home = Some(PathBuf::from(take_value(args, &mut i, "--home")?));
-            }
-            "--omarchy-path" => {
-                i += 1;
-                omarchy_path = Some(PathBuf::from(take_value(args, &mut i, "--omarchy-path")?));
-            }
-            "--lua" => {
-                i += 1;
-                lua = Some(take_value(args, &mut i, "--lua")?);
-            }
-            "--log" => {
-                i += 1;
-                log = Some(PathBuf::from(take_value(args, &mut i, "--log")?));
-            }
-            "--work-dir" => {
-                i += 1;
-                work_dir = Some(PathBuf::from(take_value(args, &mut i, "--work-dir")?));
-            }
+            "--runtime-dir" => runtime_dir = Some(next_path(args, &mut i, "--runtime-dir")?),
+            "--config" => config = Some(next_path(args, &mut i, "--config")?),
+            "--home" => home = Some(next_path(args, &mut i, "--home")?),
+            "--omarchy-path" => omarchy_path = Some(next_path(args, &mut i, "--omarchy-path")?),
+            "--lua" => lua = Some(next_value(args, &mut i, "--lua")?),
+            "--log" => log = Some(next_path(args, &mut i, "--log")?),
+            "--work-dir" => work_dir = Some(next_path(args, &mut i, "--work-dir")?),
             "--lua-timeout-ms" => {
-                i += 1;
-                let raw = take_value(args, &mut i, "--lua-timeout-ms")?;
+                let raw = next_value(args, &mut i, "--lua-timeout-ms")?;
                 let parsed: u64 = raw
                     .parse()
                     .map_err(|_| format!("invalid --lua-timeout-ms value: {raw}"))?;
                 lua_timeout_ms = parsed.clamp(MIN_LUA_TIMEOUT_MS, MAX_LUA_TIMEOUT_MS);
             }
+            "--config-mode" => {
+                trusted_config = match next_value(args, &mut i, "--config-mode")?.as_str() {
+                    "trusted" => true,
+                    "discovery" => false,
+                    other => return Err(format!("invalid --config-mode: {other}")),
+                };
+            }
             "--version" => {
+                let version = lua.as_deref().unwrap_or("lua");
                 println!(
-                    "pikes-compat-lua protocol={} lua={}",
-                    protocol::ADAPTER_PROTOCOL_VERSION,
-                    lua.as_deref().unwrap_or("lua")
+                    "pikes-compat-lua protocol={} lua={version}",
+                    protocol::ADAPTER_PROTOCOL_VERSION
                 );
                 std::process::exit(0);
             }
@@ -151,7 +143,18 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         log,
         work_dir,
         lua_timeout_ms,
+        trusted_config,
     })
+}
+
+fn kill_process_group(pid: u32) {
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -KILL -- -{pid} 2>/dev/null || true"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn log_escape(value: &str) -> String {
@@ -348,12 +351,23 @@ impl Adapter {
             return Err("config file too large".to_string());
         }
         let _ = fs::remove_file(&self.result_path);
+        let mode = if self.opts.trusted_config {
+            "trusted"
+        } else {
+            "discovery"
+        };
         let mut cmd = Command::new(&self.lua_path);
         cmd.arg(&self.shim_path)
             .arg(&self.opts.config)
             .arg(&self.result_path)
             .env("HOME", &self.opts.home)
             .env("OMARCHY_PATH", &self.opts.omarchy_path)
+            .env("PIKES_LUA_CONFIG_MODE", mode)
+            .env(
+                "PIKES_LUA_POPEN_TIMEOUT_MS",
+                self.opts.lua_timeout_ms.min(1000).to_string(),
+            )
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -364,24 +378,34 @@ impl Adapter {
             .spawn()
             .map_err(|e| format!("spawn lua {:?}: {e}", self.lua_path))?;
         let deadline = Instant::now() + Duration::from_millis(self.opts.lua_timeout_ms);
+        let mut timed_out = false;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     if !status.success() {
+                        kill_process_group(child.id());
                         return Err(format!("lua exited with {status}"));
                     }
                     break;
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        kill_process_group(child.id());
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err("lua config evaluation timed out".to_string());
+                        timed_out = true;
+                        break;
                     }
                     thread::sleep(Duration::from_millis(2));
                 }
                 Err(e) => return Err(format!("lua wait: {e}")),
             }
+        }
+        // Clean up any descriptor-holding descendants still in the Lua
+        // process group (bounded io.popen children on timeout/exit).
+        kill_process_group(child.id());
+        if timed_out {
+            return Err("lua config evaluation timed out".to_string());
         }
         let file = File::open(&self.result_path).map_err(|e| format!("read shim result: {e}"))?;
         let mut bytes = Vec::new();
@@ -395,11 +419,14 @@ impl Adapter {
         let report = parse_shim_output(text)?;
         let translation = translate(&report, alias_prefix)?;
         self.logger.log(&format!(
-            "event lua_loaded lua_version={} raw_binds={} bind_calls={} records={}",
+            "event lua_loaded lua_version={} raw_binds={} bind_calls={} records={} mode={} io_popen={} io_popen_denied={}",
             log_escape(&report.lua_version),
             report.raw_binds.len(),
             report.bind_calls,
-            report.records
+            report.records,
+            mode,
+            report.counts.get("io.popen").copied().unwrap_or(0),
+            report.counts.get("io.popen_denied").copied().unwrap_or(0)
         ));
         Ok(translation)
     }
@@ -534,6 +561,13 @@ impl Adapter {
             return ReplyDisposition::Ignored;
         }
         match parse_install_response(trimmed) {
+            Ok(response) if response.defaults_active => {
+                self.logger.log(&format!(
+                    "event install_response_inconsistent token={} expected={expected_token}",
+                    response.token
+                ));
+                ReplyDisposition::Inconsistent
+            }
             Ok(response) => match self.book.resolve_ok(
                 response.token,
                 response.generation,
@@ -585,9 +619,10 @@ impl Adapter {
 
     fn log_install_ok(&mut self, reload: bool, response: &InstallResponse, t: &Translation) {
         self.logger.log(&format!(
-            "event install_ok reload={} gen={} records={} native={} aliases={} skipped={} duplicate_shadows={} token={}",
+            "event install_ok reload={} gen={} records={} native={} aliases={} skipped={} duplicate_shadows={} token={} defaults={}",
             u8::from(reload), response.generation, response.records, response.native,
-            response.aliases, t.skipped_total, t.duplicate_shadows, response.token
+            response.aliases, t.skipped_total, t.duplicate_shadows, response.token,
+            u8::from(response.defaults_active)
         ));
         if !t.skipped_reasons.is_empty() {
             let reasons = t
