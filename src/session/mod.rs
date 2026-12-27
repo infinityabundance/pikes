@@ -1039,8 +1039,6 @@ pub struct SessionState {
     pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
     pub(crate) hierarchy: surface::SurfaceHierarchy,
     pub(crate) staged_commits: Vec<StagedCommit>,
-    /// Bounded input-serial ownership records (connection/seat/surface).
-    pub(crate) input_serials: VecDeque<wayland::InputSerialRecord>,
     pub(crate) next_hierarchy_order: u64,
     pub(crate) layer_records: std::collections::HashMap<ObjectId, LayerSurfaceRecord>,
     /// Authority-owned ext-session-lock state (M1.4). Lock state survives
@@ -1101,7 +1099,7 @@ pub struct SessionState {
     pub(crate) keyboards: Vec<wayland::KeyboardRecord>,
     pub(crate) pointers: Vec<wayland::PointerRecord>,
     /// Live `wl_seat` objects owned by each accepted connection.
-    pub(crate) seat_bindings: Vec<(ObjectId, ConnectionId)>,
+    pub(crate) seat_bindings: Vec<(ObjectId, ConnectionId, u32)>,
     seat_objects: u32,
     synthetic_input_events: u64,
     synthetic_input_ignored: u64,
@@ -2486,7 +2484,8 @@ impl SessionState {
             .arg("--background")
             .arg(xrgb_bytes_to_hex(self.config.background))
             .arg("--output-size")
-            .arg(format!("{}x{}", self.output_width(), self.output_height()));
+            .arg(format!("{}x{}", self.output_width(), self.output_height()))
+            .env("PIKES_SESSION_ID", &self.authority_session_id);
         if let Some(raw) = child_arena_raw {
             cmd.arg("--arena-fd").arg(raw.to_string());
         }
@@ -3421,6 +3420,7 @@ impl SessionState {
         if active && self.config.wm_enabled {
             self.wm.clear_consumed();
         }
+        self.input.clear_serial_grants();
         let delta = self.input.set_lock_active(active);
         self.apply_input_delta(delta);
     }
@@ -3883,6 +3883,7 @@ impl SessionState {
         }
         lock.locked();
         self.lock_phase = SessionLockPhase::Locked;
+        self.input.clear_serial_grants();
         self.bump_state_generation();
         self.bump_layout_generation();
         self.record_journal(JournalEvent::SessionLock {
@@ -3972,6 +3973,7 @@ impl SessionState {
             return;
         }
         self.lock_phase = SessionLockPhase::Lost;
+        self.input.clear_serial_grants();
         self.lock_retain_on_loss = retain;
         self.lock_lost_owner_connection = Some(connection);
         self.lock_takeover_challenges.clear();
@@ -5702,7 +5704,6 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         decoration_records: std::collections::HashMap::new(),
         hierarchy: surface::SurfaceHierarchy::default(),
         staged_commits: Vec::new(),
-        input_serials: VecDeque::new(),
         next_hierarchy_order: 1,
         layer_records: std::collections::HashMap::new(),
         lock_phase: SessionLockPhase::Unlocked,
@@ -6223,7 +6224,6 @@ mod tests {
             decoration_records: std::collections::HashMap::new(),
             hierarchy: surface::SurfaceHierarchy::default(),
             staged_commits: Vec::new(),
-            input_serials: VecDeque::new(),
             next_hierarchy_order: 1,
             layer_records: std::collections::HashMap::new(),
             lock_phase: SessionLockPhase::Unlocked,

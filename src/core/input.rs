@@ -23,13 +23,15 @@
 //!   session authority.
 #![deny(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::layer::{KeyboardInteractivity, LayerKind};
-use super::{SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use super::{ConnectionId, SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 
 /// Maximum simultaneously pressed synthetic keys tracked for one seat.
 pub const MAX_KEYS_DOWN: usize = 32;
+/// Maximum pending authority input-serial grants (bounded single-use ring).
+pub const MAX_SERIAL_GRANTS: usize = 32;
 /// Maximum simultaneously pressed synthetic pointer buttons tracked for one seat.
 pub const MAX_POINTER_BUTTONS: usize = 16;
 /// Synthetic input coordinates are accepted only in
@@ -96,6 +98,44 @@ pub struct LayerInputSurface {
     pub layer: LayerKind,
     pub keyboard: KeyboardInteractivity,
     pub order: u64,
+}
+
+/// Provenance of one authority-delivered input serial. Only genuine user
+/// actions may authorize target-bound protocol operations; focus-enter,
+/// leave and configures are notifications and never authorize a popup grab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialProvenance {
+    PointerButtonPress,
+    KeyboardKeyPress,
+    FocusEnter,
+    Notification,
+}
+
+impl SerialProvenance {
+    pub fn is_user_action(self) -> bool {
+        matches!(self, Self::PointerButtonPress | Self::KeyboardKeyPress)
+    }
+}
+
+/// One bounded single-use authorization grant bound to the delivering
+/// connection/surface and seat token. Reusable by popup grabs and future
+/// clipboard or target-bound input operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SerialGrant {
+    pub serial: u32,
+    pub surface: SurfaceKey,
+    pub seat: u32,
+    pub provenance: SerialProvenance,
+}
+
+/// Validation failure for a target-bound serial authorization request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialAuthError {
+    Unknown,
+    NotUserAction,
+    WrongConnection,
+    WrongSeat,
+    TargetNotAuthorized,
 }
 
 /// Wayland `wl_keyboard.modifiers` values, owned by the authority.
@@ -177,6 +217,8 @@ pub struct InputState {
     output_width: u32,
     output_height: u32,
     next_serial: u32,
+    next_seat_token: u32,
+    serial_grants: VecDeque<SerialGrant>,
     keyboard_focus: Option<SurfaceKey>,
     pointer_focus: Option<SurfaceKey>,
     pointer_x: i32,
@@ -237,6 +279,8 @@ impl InputState {
             output_width: OUTPUT_WIDTH,
             output_height: OUTPUT_HEIGHT,
             next_serial: 1,
+            next_seat_token: 1,
+            serial_grants: VecDeque::new(),
             keyboard_focus: None,
             pointer_focus: None,
             // Outside the headless output: no pointer focus until a synthetic
@@ -387,6 +431,85 @@ impl InputState {
     /// Next serial that will be allocated (for read-only status reporting).
     pub fn next_serial_preview(&self) -> u32 {
         self.next_serial
+    }
+
+    /// Allocate a non-reused opaque token for one live `wl_seat` object; the
+    /// serial registry binds grants to this token (protocol handles stay out
+    /// of this pure module).
+    pub fn allocate_seat_token(&mut self) -> u32 {
+        let token = self.next_seat_token;
+        self.next_seat_token = self.next_seat_token.wrapping_add(1).max(1);
+        token
+    }
+
+    /// Record a delivered serial with provenance (bounded single-use ring).
+    pub fn grant_serial(
+        &mut self,
+        serial: u32,
+        surface: SurfaceKey,
+        seat: u32,
+        provenance: SerialProvenance,
+    ) {
+        if serial == 0 || self.serial_grants.iter().any(|g| g.serial == serial) {
+            return;
+        }
+        self.serial_grants.push_back(SerialGrant {
+            serial,
+            surface,
+            seat,
+            provenance,
+        });
+        while self.serial_grants.len() > MAX_SERIAL_GRANTS {
+            self.serial_grants.pop_front();
+        }
+    }
+
+    /// Invalidate every outstanding grant (lock transitions/fence).
+    pub fn clear_serial_grants(&mut self) {
+        self.serial_grants.clear();
+    }
+
+    pub fn clear_serial_grants_for_connection(&mut self, connection: ConnectionId) {
+        self.serial_grants
+            .retain(|grant| grant.surface.connection != connection);
+    }
+
+    pub fn clear_serial_grants_for_seat(&mut self, seat: u32) {
+        self.serial_grants.retain(|grant| grant.seat != seat);
+    }
+
+    /// Validate and consume one single-use target-bound grant. `allowed`
+    /// checks surface relation (for example same root tree as a popup parent).
+    /// Rejected requests never consume another connection's grant.
+    pub fn authorize_serial<F: FnOnce(SurfaceKey) -> bool>(
+        &mut self,
+        serial: u32,
+        connection: ConnectionId,
+        seat: u32,
+        allowed: F,
+    ) -> Result<SerialGrant, SerialAuthError> {
+        let Some(index) = self
+            .serial_grants
+            .iter()
+            .position(|grant| grant.serial == serial)
+        else {
+            return Err(SerialAuthError::Unknown);
+        };
+        let grant = self.serial_grants[index];
+        if !grant.provenance.is_user_action() {
+            return Err(SerialAuthError::NotUserAction);
+        }
+        if grant.surface.connection != connection {
+            return Err(SerialAuthError::WrongConnection);
+        }
+        if grant.seat != seat {
+            return Err(SerialAuthError::WrongSeat);
+        }
+        if !allowed(grant.surface) {
+            return Err(SerialAuthError::TargetNotAuthorized);
+        }
+        self.serial_grants.remove(index);
+        Ok(grant)
     }
 
     pub fn keyboard_focus(&self) -> Option<SurfaceKey> {
@@ -1329,6 +1452,78 @@ mod tests {
         });
         assert_eq!(input.press_key(38), Ok(InputResult::Applied));
         assert_eq!(input.release_key(38), Ok(InputResult::Applied));
+    }
+
+    #[test]
+    fn serial_grants_are_provenance_owner_seat_target_bound_and_single_use() {
+        let mut input = InputState::new();
+        let a = SurfaceKey {
+            connection: ConnectionId(1),
+            surface: 10,
+        };
+        let other = SurfaceKey {
+            connection: ConnectionId(1),
+            surface: 11,
+        };
+        let b = SurfaceKey {
+            connection: ConnectionId(2),
+            surface: 20,
+        };
+        let seat_a = input.allocate_seat_token();
+        let seat_b = input.allocate_seat_token();
+        assert_ne!(seat_a, seat_b);
+        input.grant_serial(1, a, seat_a, SerialProvenance::PointerButtonPress);
+        input.grant_serial(2, a, seat_a, SerialProvenance::KeyboardKeyPress);
+        input.grant_serial(3, a, seat_a, SerialProvenance::FocusEnter);
+        input.grant_serial(4, a, seat_a, SerialProvenance::Notification);
+        assert_eq!(
+            input.authorize_serial(3, ConnectionId(1), seat_a, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        assert_eq!(
+            input.authorize_serial(4, ConnectionId(1), seat_a, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        assert_eq!(
+            input.authorize_serial(1, ConnectionId(2), seat_a, |_| true),
+            Err(SerialAuthError::WrongConnection)
+        );
+        assert_eq!(
+            input.authorize_serial(1, ConnectionId(1), seat_b, |_| true),
+            Err(SerialAuthError::WrongSeat)
+        );
+        assert_eq!(
+            input.authorize_serial(1, ConnectionId(1), seat_a, |s| s == other),
+            Err(SerialAuthError::TargetNotAuthorized)
+        );
+        assert_eq!(
+            input.authorize_serial(1, ConnectionId(1), seat_a, |s| s == a),
+            Ok(SerialGrant {
+                serial: 1,
+                surface: a,
+                seat: seat_a,
+                provenance: SerialProvenance::PointerButtonPress,
+            })
+        );
+        assert_eq!(
+            input.authorize_serial(1, ConnectionId(1), seat_a, |_| true),
+            Err(SerialAuthError::Unknown)
+        );
+        assert!(input
+            .authorize_serial(2, ConnectionId(1), seat_a, |_| true)
+            .is_ok());
+        input.grant_serial(5, b, seat_b, SerialProvenance::KeyboardKeyPress);
+        input.clear_serial_grants_for_connection(ConnectionId(2));
+        assert_eq!(
+            input.authorize_serial(5, ConnectionId(2), seat_b, |_| true),
+            Err(SerialAuthError::Unknown)
+        );
+        input.grant_serial(6, a, seat_a, SerialProvenance::PointerButtonPress);
+        input.clear_serial_grants();
+        assert_eq!(
+            input.authorize_serial(6, ConnectionId(1), seat_a, |_| true),
+            Err(SerialAuthError::Unknown)
+        );
     }
 
     #[test]

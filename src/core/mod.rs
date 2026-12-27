@@ -344,11 +344,14 @@ pub enum Event {
     RetainCommit {
         layer: Layer,
     },
-    /// Atomically retain a complete synchronized commit batch (parent plus
-    /// children) while locked. Validates every layer and the aggregate
-    /// `MAX_LAYERS` limit before mutating the retained ordinary scene.
+    /// Atomically retain a synchronized commit batch (parent plus children)
+    /// and/or retire unmapped ordinary surface keys while locked. Validates
+    /// every layer, removal, overlap and the aggregate `MAX_LAYERS` limit
+    /// before mutating the retained ordinary scene; snapshots of replaced or
+    /// removed entries are released only when no other use references them.
     RetainCommits {
         layers: Vec<Layer>,
+        remove: Vec<SurfaceKey>,
     },
     WorkerReady {
         epoch: WorkerEpoch,
@@ -847,33 +850,66 @@ impl SessionCore {
                     }
                 }
             }
-            Event::RetainCommits { layers } => {
+            Event::RetainCommits { layers, remove } => {
                 if !self.lock_active {
                     return Err(StateError::InvalidGeometry);
+                }
+                if layers.len() > MAX_LAYERS || remove.len() > MAX_LAYERS {
+                    return Err(StateError::LayerLimit);
+                }
+                let mut remove_set = BTreeSet::new();
+                for surface in &remove {
+                    if !remove_set.insert(*surface) || self.lock_keys.contains(surface) {
+                        return Err(StateError::InvalidGeometry);
+                    }
                 }
                 let mut seen = BTreeSet::new();
                 let mut new_keys = BTreeSet::new();
                 for layer in &layers {
                     layer.validate()?;
-                    if self.lock_keys.contains(&layer.surface) || !seen.insert(layer.surface) {
+                    if self.lock_keys.contains(&layer.surface)
+                        || remove_set.contains(&layer.surface)
+                        || !seen.insert(layer.surface)
+                    {
                         return Err(StateError::InvalidGeometry);
                     }
                     if !self.scene.contains_key(&layer.surface) {
                         new_keys.insert(layer.surface);
                     }
                 }
-                if self.regular_scene_len().saturating_add(new_keys.len()) > MAX_LAYERS {
+                let remove_present = remove_set
+                    .iter()
+                    .filter(|surface| self.scene.contains_key(surface))
+                    .count();
+                if self
+                    .regular_scene_len()
+                    .saturating_sub(remove_present)
+                    .saturating_add(new_keys.len())
+                    > MAX_LAYERS
+                {
                     return Err(StateError::LayerLimit);
                 }
                 // All validation passed: apply the complete batch atomically.
+                let mut old_snapshots = BTreeSet::new();
+                for surface in remove {
+                    if let Some(old) = self.scene.remove(&surface) {
+                        old_snapshots.insert(old.snapshot);
+                    }
+                    self.visible.remove(&surface);
+                    self.restore_synth.remove(&surface);
+                    self.restore_removes.retain(|key| *key != surface);
+                }
                 for layer in layers {
                     let old = self.scene.insert(layer.surface, layer);
                     self.commits = self.commits.saturating_add(1);
+                    self.restore_synth.remove(&layer.surface);
                     if let Some(old) = old {
-                        if old.snapshot != layer.snapshot && !self.snapshot_referenced(old.snapshot)
-                        {
-                            effects.push(Effect::ReleaseSnapshot(old.snapshot));
-                        }
+                        old_snapshots.insert(old.snapshot);
+                    }
+                }
+                for snapshot in old_snapshots {
+                    if !self.snapshot_referenced(snapshot) {
+                        effects.push(Effect::ReleaseSnapshot(snapshot));
                     }
                 }
             }

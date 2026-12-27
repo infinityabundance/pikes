@@ -104,6 +104,14 @@ case "$mode" in
         mark_pre_admission
         exit "$exit_code"
         ;;
+    authority-pre-admission-exit-delayed)
+        # Deterministic timing regression: stays alive after publishing
+        # pre_admission but exposes no private control endpoint, so the
+        # supervisor must never release admission while it is alive.
+        mark_pre_admission
+        sleep 0.3
+        exit "$exit_code"
+        ;;
     authority-pre-admission-exit-malformed-gate)
         # Contradictory/unreadable gate marker fixture: fails closed.
         if [ -z "${PIKES_ADMISSION_GATE_DIR:-}" ] || [ ! -d "$PIKES_ADMISSION_GATE_DIR" ]; then

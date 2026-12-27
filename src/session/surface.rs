@@ -7,6 +7,7 @@
 //! only the resulting ordered `Layer` list.
 
 use super::*;
+use crate::core::input::SerialAuthError;
 use crate::core::surface::{
     clamp_window_geometry, popup_geometry, PopupGeometry, Positioner, WindowGeometry,
 };
@@ -1452,37 +1453,6 @@ impl SessionState {
         if serial == 0 {
             return Err((xdg_popup::Error::InvalidGrab, "invalid grab serial"));
         }
-        let Some(serial_index) = self
-            .input_serials
-            .iter()
-            .position(|record| record.serial == serial)
-        else {
-            return Err((xdg_popup::Error::InvalidGrab, "unknown grab serial"));
-        };
-        let record = self.input_serials[serial_index].clone();
-        if record.surface.connection != key.connection {
-            return Err((
-                xdg_popup::Error::InvalidGrab,
-                "grab serial belongs to another client",
-            ));
-        }
-        let seat_owner = self
-            .seat_bindings
-            .iter()
-            .find(|(id, _)| *id == seat_id)
-            .map(|(_, connection)| *connection);
-        if seat_owner != Some(key.connection) {
-            return Err((
-                xdg_popup::Error::InvalidGrab,
-                "seat is not bound by the popup client",
-            ));
-        }
-        if record.seat != seat_id {
-            return Err((
-                xdg_popup::Error::InvalidGrab,
-                "grab serial was not delivered on this seat",
-            ));
-        }
         let Some(node) = self.hierarchy.nodes.get(&key).cloned() else {
             return Err((xdg_popup::Error::InvalidGrab, "popup is not live"));
         };
@@ -1494,7 +1464,7 @@ impl SessionState {
                 xdg_popup::Error::InvalidGrab,
                 "grab requested after mapping",
             ));
-        };
+        }
         let Some(parent) = node.parent else {
             return Err((xdg_popup::Error::InvalidGrab, "popup has no parent"));
         };
@@ -1513,7 +1483,59 @@ impl SessionState {
                 ));
             }
         }
-        self.input_serials.remove(serial_index);
+        let seat = self
+            .seat_bindings
+            .iter()
+            .find(|(id, _, _)| *id == seat_id)
+            .map(|(_, owner, token)| (*owner, *token));
+        let Some((seat_owner, seat_token)) = seat else {
+            return Err((
+                xdg_popup::Error::InvalidGrab,
+                "seat is not bound by the popup client",
+            ));
+        };
+        if seat_owner != key.connection {
+            return Err((
+                xdg_popup::Error::InvalidGrab,
+                "seat is not bound by the popup client",
+            ));
+        }
+        let root = self.hierarchy.root_of(key);
+        let hierarchy = &self.hierarchy;
+        match self
+            .input
+            .authorize_serial(serial, key.connection, seat_token, |surface| {
+                root.is_some() && hierarchy.root_of(surface) == root
+            }) {
+            Ok(_) => {}
+            Err(SerialAuthError::Unknown) => {
+                return Err((xdg_popup::Error::InvalidGrab, "unknown grab serial"))
+            }
+            Err(SerialAuthError::NotUserAction) => {
+                return Err((
+                    xdg_popup::Error::InvalidGrab,
+                    "grab serial was not a genuine user action",
+                ))
+            }
+            Err(SerialAuthError::WrongConnection) => {
+                return Err((
+                    xdg_popup::Error::InvalidGrab,
+                    "grab serial belongs to another client",
+                ))
+            }
+            Err(SerialAuthError::WrongSeat) => {
+                return Err((
+                    xdg_popup::Error::InvalidGrab,
+                    "grab serial was not delivered on this seat",
+                ))
+            }
+            Err(SerialAuthError::TargetNotAuthorized) => {
+                return Err((
+                    xdg_popup::Error::InvalidGrab,
+                    "grab serial was not delivered to the popup parent surface tree",
+                ))
+            }
+        }
         if let Some(state) = self.popup_state_mut(key) {
             state.grabbing = true;
             state.grab_serial = Some(serial);
@@ -2302,6 +2324,7 @@ impl SessionState {
             }
             match self.core.reduce(Event::RetainCommits {
                 layers: commits.clone(),
+                remove: remove_keys.clone(),
             }) {
                 Ok(effects) => {
                     if new_toplevel {
@@ -2310,8 +2333,10 @@ impl SessionState {
                     }
                     self.hierarchy = candidate;
                     self.commit_hierarchy_geometry(&root_sid, committed_geometry);
-                    self.hidden_commits = self.hidden_commits.saturating_add(commits.len() as u64);
-                    if !commits.is_empty() || geometry_changed {
+                    self.hidden_commits = self
+                        .hidden_commits
+                        .saturating_add((commits.len() + remove_keys.len()) as u64);
+                    if !commits.is_empty() || !remove_keys.is_empty() || geometry_changed {
                         self.bump_state_generation();
                     }
                     self.apply_effects(effects, 0);

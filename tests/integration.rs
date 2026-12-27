@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use common::{expected_empty_output, expected_output, FixtureClient, SessionProc};
-use rustix::process::Signal;
+use rustix::process::{kill_process, Pid, Signal};
 
 const T: Duration = Duration::from_secs(10);
 
@@ -284,6 +284,83 @@ fn second_client_makes_progress_while_first_is_stalled() {
     let status = sess.status();
     assert_eq!(status["accepted_connections"], "2");
     assert_eq!(status["active_connections"], "2");
+    sess.quit();
+}
+
+#[test]
+fn worker_sigstop_stall_is_detected_at_default_timeout_and_recovers() {
+    let mut sess = SessionProc::launch(500, 5000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("client");
+    client.commit_frame(1, T).expect("frame 1");
+    sess.wait_output(1, 1, T);
+    let epoch0 = sess.epoch();
+    let old_pid = sess.worker_pid();
+    let conns_before = sess.status()["active_connection_ids"].clone();
+    assert!(old_pid > 0);
+    sess.kill_worker(Signal::STOP);
+    let stop_start = std::time::Instant::now();
+    let seq = client.begin_frame(2).expect("commit during stopped worker");
+    let st = sess.wait_status(
+        |s| {
+            s.get("phase").map(String::as_str) == Some("running")
+                && s.get("worker_pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .is_some_and(|p| p != 0 && p != old_pid)
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|e| e > epoch0)
+        },
+        T,
+        "SIGSTOP stall recovery at default timeout",
+    );
+    let detect_us = st["last_detect_us"].parse::<u64>().unwrap_or(0);
+    assert!(
+        (300_000..=3_000_000).contains(&detect_us),
+        "default 500 ms stall detect time out of bounds: {detect_us} us"
+    );
+    let new_epoch = sess.epoch();
+    sess.wait_output(new_epoch, 2, T);
+    client
+        .wait_callback(seq, T)
+        .expect("callback after stall recovery");
+    assert_eq!(sess.status()["accepted_connections"], "1");
+    assert_eq!(sess.status()["active_connection_ids"], conns_before);
+    assert_eq!(sess.epoch(), new_epoch);
+    assert!(stop_start.elapsed() < T);
+    // Resume the stopped old worker after replacement: its epoch is fenced and
+    // any stale completion is rejected without touching the new epoch.
+    let stale_before = sess.val_u64("stale_rejected");
+    kill_process(Pid::from_raw(old_pid as i32).expect("pid"), Signal::CONT)
+        .expect("SIGCONT old worker");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let old_alive = std::path::Path::new(&format!("/proc/{old_pid}")).exists();
+        if !old_alive
+            || sess.val_u64("stale_rejected") > stale_before
+            || std::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = sess.status();
+    assert_eq!(after["epoch"], new_epoch.to_string());
+    assert_eq!(after["worker_pid"], st["worker_pid"]);
+    let old_alive_after = std::path::Path::new(&format!("/proc/{old_pid}")).exists();
+    assert!(
+        sess.val_u64("stale_rejected") > stale_before || !old_alive_after,
+        "old stopped worker neither fenced nor stale-rejected after SIGCONT"
+    );
+    sess.wait_output(new_epoch, 2, T);
+    client
+        .commit_frame(3, T)
+        .expect("continue input after recovery");
+    sess.wait_output(new_epoch, 3, T);
+    let old_still = std::path::Path::new(&format!("/proc/{old_pid}")).exists();
+    if old_still {
+        let _ = kill_process(Pid::from_raw(old_pid as i32).expect("pid"), Signal::KILL);
+    }
     sess.quit();
 }
 

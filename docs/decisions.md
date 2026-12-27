@@ -7619,3 +7619,170 @@ integration or model is implemented.
 - **Reverse if:** hidden/unacknowledged parent causes worker failure, restart,
   epoch advance, window recreation or unbounded pending memory; worker health
   is inferred from parent ack; or latest content is lost on show/crash.
+
+## D117 — Stable per-session nested app_id and parent-enforced hidden placement
+
+- **Context:** Reviewer P0 found the hidden worker-kill court used `hyprctl` to
+  move the replacement outer window back to workspace 1, so it did not prove
+  actual recovery preserves the original hidden placement without manual help.
+- **Decision:** The authority supplies one neutral opaque per-session identity
+  `PIKES_SESSION_ID=<authority_session_id>` to the worker at spawn; it is
+  stable across worker epochs/replacements and independent of worker PID/epoch.
+  The nested worker derives a bounded app_id `pikes-<sid>` from the first ≤16
+  ASCII hex digits of that id (fallback `pikes`, max 22 bytes; title remains
+  `pikes`) and sets `xdg_toplevel.set_app_id` from it, so every replacement
+  outer window carries the same identity. The authority contains no
+  parent-compositor placement/window-rule logic and the worker only sets
+  app_id; placement remains owned by the parent compositor's existing rules.
+  In the guest court the pinned parent Hyprland 0.57.2 rule
+  `hl.window_rule({ match = { class = "pikes-<sid>" }, workspace = "1 silent" })`
+  is installed via `hyprctl eval` before hiding; the court performs no
+  `hyprctl`/dispatch window move afterward. A replacement window must appear on
+  hidden workspace 1 while the parent active workspace stays 2, with no focus
+  theft and no entry on the visible workspace; when the rule workspace is also
+  the parent's active workspace (visible SIGSTOP case) the replacement appears
+  normally on workspace 1 and its outer pixels match the inner output. Hidden
+  placement is thus defined as parent-rule workspace differing from the active
+  workspace, verified by parent window metadata (`class`, `workspace`,
+  `activeWorkspace`, focus) rather than by a Pikes move.
+- **Acceptance:** `nested_worker` unit test
+  `stable_session_app_id_is_bounded_and_epoch_independent`; fresh
+  `./lab/run nested-court` (`nested-court-1798410724`, seed 20261225, guest wall
+  253 s, 29 screenshots, 70 transcript lines): session id `dff00bdcbc945f77`,
+  app_id `pikes-dff00bdcbc945f77`, rule `hyprctl_eval=ok`; hidden crash kill
+  PID 199/epoch 1 → 268/epoch 2 wall 11,378 ms and two hidden placement kill
+  cycles (268/2 → 290/3 in 11,472 ms, 290/3 → 313/4 in 11,441 ms) all show
+  `hidden_workspace=1`, `active_workspace_during_recovery=2`,
+  `focus_stolen=no`, `visible_workspace_entry=no`, `hyprctl_move_used=no`,
+  preserved inner connections/PIDs, byte-exact restored inner content and
+  continued input (`g`/`h`/`l`). Budget: nested presenter 1,200 → 1,225 SLOC
+  deliberate measured revision (+15 SLOC for bounded app_id derivation,
+  measured 1,214, 11 headroom; authority/deployment ceilings unchanged).
+- **Reverse if:** app_id embeds worker PID/epoch, authority contains parent
+  placement logic or moves windows, a replacement steals focus or appears on
+  the visible workspace while hidden, the court uses `hyprctl move`, or inner
+  connections/content are lost across replacement.
+
+## D118 — Genuine hidden and visible SIGSTOP stall detection
+
+- **Context:** Reviewer P0/P1 noted SIGKILL only proves process-exit recovery,
+  not genuine stall detection while hidden; the normal production watchdog must
+  detect a stopped worker without parent acknowledgement.
+- **Decision:** Authority worker stall detection remains the normal
+  IPC-completion/progress watchdog, independent of parent callbacks/buffer
+  release and parent ack. A genuinely stopped (`SIGSTOP`) worker while hidden
+  or visible is detected at the normal timeout: production default 500 ms
+  (verified in hostless `tests/integration.rs::worker_sigstop_stall_is_detected_
+  at_default_timeout_and_recovers`, detecting within 300 ms..3 s), while the
+  guest nested court uses a bounded `--worker-stall-ms 2000` and
+  `--worker-retire-grace-ms 15000` because QEMU TCG startup cannot reliably
+  meet 500 ms (switching the court to 500 ms produced a real timing failure:
+  `restore_pause marker missing for paused replacement worker`,
+  `nested-court-1798409948`; this is documented timing sensitivity, not a
+  weakened detector). Detection replaces the worker with a new epoch/token/PID,
+  preserves the stable app_id and parent-enforced hidden placement, preserves
+  inner connections/PIDs/committed state, restores the latest content and
+  continues input. After replacement, `SIGCONT` of the old stopped worker is
+  fenced: its input token is stale/rejected and stale/epoch completions cannot
+  publish or attach (or the authority has already retired it). Parent callback
+  inactivity alone still never triggers the stall watchdog.
+- **Acceptance:** fresh `nested-court-1798410724`: hidden SIGSTOP PID 313/
+  epoch 4 → 338/epoch 5, detection 2,002,604 µs, wall 2,277 ms, first verified
+  frame 2,519 ms, `old_sigcont_stale_rejected=true`,
+  `old_sigcont_terminated=false`, `old_worker_cannot_publish=yes`, hidden
+  workspace 1/active 2, no focus steal, no `hyprctl` move, inner preserved,
+  latest outer matches inner, continued input `j`; visible SIGSTOP PID 338/
+  epoch 5 → 360/epoch 6, detection 2,002,420 µs, wall 2,282 ms, first verified
+  frame 4,839 ms, `old_sigcont_stale_rejected=false`,
+  `old_sigcont_terminated=true`, workspace 1/active 1, same preservation and
+  continued input `k`; default hostless 500 ms stall test green in
+  `test-1798410524`; parent inactivity still informational only.
+- **Reverse if:** parent callback/release inactivity triggers restart/stall,
+  a resumed old worker can publish or attach, hidden placement/content is lost
+  on stall recovery, or the court/watchdog is weakened to avoid a timing issue.
+
+## D119 — Atomic locked hierarchy removal and reusable serial provenance authorization
+
+- **Context:** Reviewer P1 found the locked hierarchy path did not pass
+  accompanying `remove_keys` into the batched `RetainCommits` transaction, so a
+  synchronized child unmap during a parent content commit could partially
+  retire/resurrect stale snapshots; and popup grab serials accepted any
+  recorded input (including focus-enter) without binding to the popup's
+  surface hierarchy or invalidating across lock transitions.
+- **Decision (removal atomicity):** `Event::RetainCommits { layers, remove }`
+  validates every layer, every removal key, duplicate/overlapping keys,
+  lock-scene keys and the aggregate `MAX_LAYERS` budget accounting removals
+  before mutating the retained ordinary scene; it removes retained entries/
+  visible/restore-synthetic tracking and inserts layers atomically, releasing
+  old/removed snapshots only when unreferenced. The locked hierarchy branch
+  (`Engaging`/`Locked`/`Lost`/recovering) passes `remove_keys` in the same
+  transaction as parent content layers, counts removals in `hidden_commits`
+  and bumps state generation for removals; the unlocked path stays consistent.
+  A synchronized child unmap plus parent content commit while locked releases
+  the obsolete child snapshot, completes callbacks, keeps the secure lock scene
+  and commit counters intact, never partially accepts and cannot reappear after
+  unlock unless recommitted; worker recovery restores the consistent hierarchy.
+  **Decision (serial provenance/authorization):** `src/core/input.rs` owns a
+  bounded reusable registry (`MAX_SERIAL_GRANTS=32`) of single-use
+  `SerialGrant { serial, surface, connection, seat: u32 token, provenance }`
+  entries with seat-token allocation. Provenance distinguishes genuine user
+  actions (`PointerButtonPress`, `KeyboardKeyPress`) from non-authorizing
+  `FocusEnter` (keyboard/pointer/focus enter) and `Notification` (releases/
+  configures/etc.). `authorize_serial(serial, connection, seat_token,
+  predicate)` checks ownership/provenance/target and consumes once, with
+  explicit `Unknown`/`NotUserAction`/`WrongConnection`/`WrongSeat`/
+  `TargetNotAuthorized` errors. Popup grab requires the serial surface to be in
+  the same hierarchy root tree as the popup (parent/ancestor/descendant/related;
+  unrelated same-client toplevel rejected; subsurface descendant of the popup
+  parent accepted). Lock engage, confirmed `Locked`, lock-owner loss and unlock
+  clear all pending grants; seat destroy/disconnect clear their grants. This is
+  the reusable target-bound authorization mechanism intended for future
+  clipboard/agent-input operations; no new subsystem or protocol is added.
+- **Acceptance:** `tests/surface_hierarchy.rs` `locked_hierarchy_removal_
+  releases_child_and_never_resurrects` (Locked, Engaging, Lost and recovering
+  `restore_pause`; synchronized child unmap + parent content commit; snapshot
+  release/live-byte drop, callback completion, lock scene intact, worker
+  recovery, unlock child absent and recommit returns) and `popup_grab_serial_
+  provenance_relation_lock_and_recovery` (keyboard user serial accepted across
+  worker kill/recovery; keyboard and pointer focus-enter serials rejected;
+  same-client unrelated toplevel rejected; descendant subsurface accepted;
+  pre-lock serial rejected after lock/unlock) plus `core/input.rs` unit test
+  for provenance/owner/seat/target/single-use/clear; fresh default suite
+  `test-1798410524` 360 passed/0 failed/33 ignored (`surface_hierarchy`
+  18/18); budgets authority 33,247/33,500 (unchanged), `session/mod.rs` raw
+  6,624/6,700, nested presenter revised 1,214/1,225, adapter 1,599/1,600,
+  deployment 37,813/38,000.
+- **Reverse if:** locked removal is non-atomic, resurrects a child after
+  unlock or leaks snapshots/callbacks; focus-enter/notification or unrelated-
+  surface/cross-client/wrong-seat serials authorize; lock transitions preserve
+  old grants; or the registry grows unbounded/adds a new subsystem.
+
+## D120 — Early-exit fallback gate-release race requires a live control endpoint
+
+- **Context:** Reviewer left intermittent `early_exit_fallback` timing
+  sensitivity open until understood. Analysis found a real supervisor race:
+  `release_authority_gate` could write the `admit` token after observing a
+  `pre_admission` marker even when a dying fixture/authority had no live
+  control endpoint, racing the 20 ms probe interval and occasionally producing
+  contradictory release/ambiguous classification.
+- **Decision:** The supervisor releases the gate only when the authority's
+  private `<runtime-dir>/ctl.sock` exists as a socket (the deterministic
+  pre-admission contract already requires that private control socket before
+  publishing `pre_admission`), otherwise it returns without writing `admit`
+  and re-classifies the death; it still re-checks child exit immediately before
+  writing `admit`. No post-hoc release is introduced and fail-closed ambiguity
+  semantics are preserved. `lab/session-supervisor-fixture.sh` adds
+  `authority-pre-admission-exit-delayed` (writes only the marker, sleeps 0.3 s
+  without `ctl.sock` or client sockets, exits);
+  `tests/session_supervisor.rs::delayed_pre_admission_exit_without_control_
+  endpoint_never_releases_gate` asserts deterministic pre-admission fallback
+  with no `admit`/`admitted` and
+  `startup_fallback_proof=pre_admission_unreleased`.
+- **Acceptance:** fresh `test-1798410524`: `session_supervisor` 16/16 and full
+  suite 360 passed/0 failed/33 ignored; fresh `session-fallback-court` 13/13
+  twice (`session-fallback-court-1798410611`,
+  `session-fallback-court-1798410620`); no security weakening or relaxed
+  positive-proof matrix.
+- **Reverse if:** the gate is released without a live control endpoint, a
+  delayed/no-endpoint death becomes ambiguous or eligible fallback, or the
+  supervisor writes `admit` post hoc after child exit.

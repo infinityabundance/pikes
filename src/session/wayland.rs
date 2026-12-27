@@ -59,7 +59,9 @@ use super::{
     bounded_label, DecorationRecord, LayerSurfaceRecord, LockRequestDecision, PikesClientData,
     SessionState, XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
 };
-use crate::core::input::{InputDelta, InputRect, InputResult, InputState, Modifiers};
+use crate::core::input::{
+    InputDelta, InputRect, InputResult, InputState, Modifiers, SerialProvenance,
+};
 use crate::core::journal::{JournalEvent, SeatEventKind};
 use crate::core::layer::{
     Anchor, KeyboardInteractivity, LayerKind, LayerState, Margins, MAX_EXCLUSIVE_ZONE,
@@ -283,15 +285,6 @@ pub(crate) struct PointerRecord {
     pub seat_id: ObjectId,
     pub pointer: wl_pointer::WlPointer,
     pub enter_serial: u32,
-}
-
-/// One authoritative input serial bound to the connection, seat and surface
-/// that received the delivered event. Single-use for popup grabs.
-#[derive(Clone)]
-pub(crate) struct InputSerialRecord {
-    pub serial: u32,
-    pub surface: SurfaceKey,
-    pub seat: ObjectId,
 }
 
 pub struct SeatBinding {
@@ -518,7 +511,8 @@ impl GlobalDispatch<wl_seat::WlSeat, (), SessionState> for SessionState {
             .map(|data| data.connection)
             .unwrap_or(ConnectionId(0));
         let seat = data_init.init(resource, SeatBinding { connection });
-        state.seat_bindings.push((seat.id(), connection));
+        let token = state.input.allocate_seat_token();
+        state.seat_bindings.push((seat.id(), connection, token));
         state.seat_objects = state.seat_objects.saturating_add(1);
         state.record_journal(JournalEvent::SeatLifecycle {
             event: SeatEventKind::Bind,
@@ -631,7 +625,14 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
         _data: &SeatBinding,
     ) {
         let seat_id = resource.id();
-        state.seat_bindings.retain(|(id, _)| *id != seat_id);
+        if let Some(pos) = state
+            .seat_bindings
+            .iter()
+            .position(|(id, _, _)| *id == seat_id)
+        {
+            let (_, _, token) = state.seat_bindings.remove(pos);
+            state.input.clear_serial_grants_for_seat(token);
+        }
         state.seat_objects = state.seat_objects.saturating_sub(1);
         state.record_journal(JournalEvent::SeatLifecycle {
             event: SeatEventKind::Release,
@@ -752,25 +753,22 @@ impl SessionState {
         surface.is_alive().then_some(surface)
     }
 
-    pub(super) fn note_user_serial(&mut self, serial: u32, surface: SurfaceKey, seat: ObjectId) {
-        if serial == 0 {
-            return;
-        }
-        if self
-            .input_serials
+    pub(super) fn note_serial(
+        &mut self,
+        serial: u32,
+        surface: SurfaceKey,
+        seat: ObjectId,
+        provenance: SerialProvenance,
+    ) {
+        let Some(token) = self
+            .seat_bindings
             .iter()
-            .any(|record| record.serial == serial)
-        {
+            .find(|(id, _, _)| *id == seat)
+            .map(|(_, _, token)| *token)
+        else {
             return;
-        }
-        self.input_serials.push_back(InputSerialRecord {
-            serial,
-            surface,
-            seat,
-        });
-        while self.input_serials.len() > 32 {
-            self.input_serials.pop_front();
-        }
+        };
+        self.input.grant_serial(serial, surface, token, provenance);
     }
 
     fn keys_array(&self) -> Vec<u8> {
@@ -864,7 +862,7 @@ impl SessionState {
             return;
         };
         let serial = self.input.next_serial();
-        self.note_user_serial(serial, focus, seat);
+        self.note_serial(serial, focus, seat, SerialProvenance::FocusEnter);
         let keys = self.keys_array();
         keyboard.enter(serial, &surface, keys);
         self.send_keyboard_modifiers(keyboard);
@@ -889,7 +887,7 @@ impl SessionState {
             return;
         };
         let serial = self.input.next_serial();
-        self.note_user_serial(serial, focus, seat);
+        self.note_serial(serial, focus, seat, SerialProvenance::FocusEnter);
         pointer.enter(serial, &surface, f64::from(x), f64::from(y));
         let id = pointer.id();
         if let Some(record) = self.pointers.iter_mut().find(|record| record.id == id) {
@@ -924,7 +922,7 @@ impl SessionState {
             if let Some(surface) = self.live_surface(new) {
                 for (_, seat, keyboard) in targets {
                     let serial = self.input.next_serial();
-                    self.note_user_serial(serial, new, seat);
+                    self.note_serial(serial, new, seat, SerialProvenance::FocusEnter);
                     let keys = self.keys_array();
                     keyboard.enter(serial, &surface, keys);
                     self.send_keyboard_modifiers(&keyboard);
@@ -961,7 +959,7 @@ impl SessionState {
                 if let Some((x, y)) = self.input.pointer_local(new) {
                     for (id, seat, pointer) in &targets {
                         let serial = self.input.next_serial();
-                        self.note_user_serial(serial, new, seat.clone());
+                        self.note_serial(serial, new, seat.clone(), SerialProvenance::FocusEnter);
                         pointer.enter(serial, &surface, f64::from(x), f64::from(y));
                         if let Some(record) =
                             self.pointers.iter_mut().find(|record| &record.id == id)
@@ -1045,9 +1043,9 @@ impl SessionState {
             .retain(|record| record.connection != connection);
         self.pointers
             .retain(|record| record.connection != connection);
-        self.input_serials
-            .retain(|record| record.surface.connection != connection);
-        self.seat_bindings.retain(|(_, owner)| *owner != connection);
+        self.input.clear_serial_grants_for_connection(connection);
+        self.seat_bindings
+            .retain(|(_, owner, _)| *owner != connection);
         if self.config.wm_enabled {
             // WM mode reconciles visible geometry/focus per removed surface in
             // remove_surface_key; hidden windows are not in the interactive set.
@@ -1115,7 +1113,16 @@ impl SessionState {
                 let targets = self.keyboard_targets(focus.connection);
                 for (_, seat, keyboard) in targets {
                     let serial = self.input.next_serial();
-                    self.note_user_serial(serial, focus, seat);
+                    self.note_serial(
+                        serial,
+                        focus,
+                        seat,
+                        if pressed {
+                            SerialProvenance::KeyboardKeyPress
+                        } else {
+                            SerialProvenance::Notification
+                        },
+                    );
                     let state = if pressed {
                         wl_keyboard::KeyState::Pressed
                     } else {
@@ -1139,7 +1146,16 @@ impl SessionState {
                 let targets = self.keyboard_targets(focus.connection);
                 for (_, seat, keyboard) in targets {
                     let serial = self.input.next_serial();
-                    self.note_user_serial(serial, focus, seat);
+                    self.note_serial(
+                        serial,
+                        focus,
+                        seat,
+                        if pressed {
+                            SerialProvenance::KeyboardKeyPress
+                        } else {
+                            SerialProvenance::Notification
+                        },
+                    );
                     let state = if pressed {
                         wl_keyboard::KeyState::Pressed
                     } else {
@@ -1226,7 +1242,16 @@ impl SessionState {
                 let targets = self.pointer_targets(focus.connection);
                 for (_, seat, pointer) in targets {
                     let serial = self.input.next_serial();
-                    self.note_user_serial(serial, focus, seat);
+                    self.note_serial(
+                        serial,
+                        focus,
+                        seat,
+                        if pressed {
+                            SerialProvenance::PointerButtonPress
+                        } else {
+                            SerialProvenance::Notification
+                        },
+                    );
                     let state = if pressed {
                         wl_pointer::ButtonState::Pressed
                     } else {

@@ -8399,3 +8399,161 @@ no network in execution containers, no Python.
   surface-hierarchy/nested courts are fresh evidence; recovery/epoch state
   machines unchanged, only presentation liveness/authority surface paths
   changed); compat-court **NOT RUN** (compat scripts/fixtures unchanged).
+
+## Record: Stable session app_id parent hidden placement, hidden/visible SIGSTOP stall detection, atomic locked removal and serial provenance authorization (D117–D120, working tree on `59f5ce6`)
+
+- **Scope changed:** `src/session/mod.rs` (neutral per-session `PIKES_SESSION_ID`
+  at worker spawn; seat-binding tuple without separate input-serial ring;
+  serial grant clearing on lock engage/Locked/Lost/unlock),
+  `src/backend/nested_worker.rs` (bounded stable `pikes-<sid>` app_id),
+  `src/backend/nested_court.rs` (parent rule hidden placement, repeated hidden
+  kills without court move, hidden+visible SIGSTOP with old-worker SIGCONT),
+  `src/core/input.rs` (bounded reusable `SerialGrant` provenance/authorization
+  registry), `src/core/mod.rs` (`RetainCommits { layers, remove }` atomic
+  validation/removal), `src/session/{surface,wayland}.rs` (locked removal
+  atomicity, popup grab relation/provenance/lock invalidation),
+  `src/supervisor.rs` (gate release requires live private `ctl.sock`),
+  `lab/session-supervisor-fixture.sh` + `tests/{session_supervisor,integration,
+  surface_hierarchy,common/surface}.rs`, `lab/budgets.env` (nested presenter
+  measured revision 1,200→1,225). No new crate, daemon, protocol or subsystem.
+- **D117 stable app_id / parent hidden placement:** authority passes neutral
+  `PIKES_SESSION_ID=<authority_session_id>` to the worker (stable across worker
+  epochs, independent of PID/epoch); nested worker derives bounded `pikes-<sid>`
+  (≤16 hex chars of session id, max 22 bytes, fallback `pikes`; title `pikes`)
+  and sets `xdg_toplevel.set_app_id`; no parent placement logic exists in the
+  authority. Guest court installs the pinned parent Hyprland 0.57.2 rule via
+  `hyprctl eval`: `hl.window_rule({ match = { class = "pikes-dff00bdcbc945f77" },
+  workspace = "1 silent" })` and performs no window move in hidden paths.
+- **D118 hidden/visible SIGSTOP:** normal authority IPC-completion/progress
+  watchdog (production default 500 ms verified hostless; guest court bounded
+  `--worker-stall-ms 2000` + `--worker-retire-grace-ms 15000` due QEMU TCG
+  startup; 500 ms court attempt failed `restore_pause marker missing for paused
+  replacement worker` in `nested-court-1798409948`). Parent callback inactivity
+  remains informational only.
+- **D119 locked hierarchy removal atomicity + serial provenance:**
+  `RetainCommits { layers, remove }` validates layers/removals/duplicates/
+  overlapping keys/lock keys/aggregate `MAX_LAYERS` (removals accounted) before
+  mutation, removes retained tracking and releases old/removed snapshots only
+  if unreferenced. Locked hierarchy passes `remove_keys` atomically with parent
+  content layers (removals counted in `hidden_commits`/generation).
+  `core/input.rs` registry `MAX_SERIAL_GRANTS=32`, single-use `SerialGrant`
+  (serial, surface, connection, seat u32 token, provenance: user
+  `PointerButtonPress`/`KeyboardKeyPress` vs non-authorizing `FocusEnter`/
+  `Notification`), errors `Unknown`/`NotUserAction`/`WrongConnection`/
+  `WrongSeat`/`TargetNotAuthorized`; popup grab requires same hierarchy root
+  tree relation; lock engage/Locked/Lost/unlock, seat destroy and disconnect
+  clear grants; reusable for future clipboard/agent target-bound input.
+- **D120 early-exit race:** `release_authority_gate` could write `admit` after
+  seeing `pre_admission` while a dying fixture/authority had no live control
+  endpoint, racing the 20 ms probe. Fixed to release only when
+  `<runtime-dir>/ctl.sock` exists as a socket (already required before
+  publishing `pre_admission`); still re-checks child exit before `admit`;
+  fail-closed ambiguity preserved. Added
+  `authority-pre-admission-exit-delayed` fixture (marker, 0.3 s without ctl
+  socket, exit) and deterministic process test.
+- **Validation commands (all via `./lab/run`, fresh artifacts):**
+
+| Command | Result | Fresh artifact / notes |
+|---|---|---|
+| `./lab/run doctor` | **PASS** | `doctor-1798410724` (bounded 4 GiB/0 swap/2 CPU/256 PID, isolation/pins) |
+| `./lab/run fmt-fix` / `fmt` | **PASS** | `fmt-fix-1798410501`, `fmt-1798410503` |
+| `./lab/run clippy` / feature clippy | **PASS** | `clippy-1798410504`; `shell-1798410512` (`--features nested-presenter,nested-court,lab-hooks --all-targets -D warnings`, `-j 2`) |
+| `./lab/run test` | **PASS** | `test-1798410524`: **360 passed / 0 failed / 33 ignored** (39 targets; `surface_hierarchy` 18/18, `session_supervisor` 16/16, `integration` 23/23, `architecture_budget` 4/4) |
+| `./lab/run faults` | **PASS** | `faults-1798410557`: **101/101 copy + 101/101 arena** |
+| `./lab/run surface-hierarchy-court` | **PASS** | `surface-hierarchy-court-1798410564`: 8 cycles/8 worker-kill recoveries, epoch 9, fd 17/17, RSS max 8,584 KiB, hashes `a77215d608baad55`→`bac01ce6af5b545d` |
+| `./lab/run app-court` / `wm-court` / `layer-court` / `lock-court` | **PASS** | 2/2 (`app-court-1798410568`), 2/2 (`wm-court-1798410569`), 2/2 (`layer-court-1798410569`), 4/4 (`lock-court-1798410570`) |
+| `./lab/run fallback-court` / `omarchy-court` / `control-plane-court` / `lua-adapter-court` / `native-commands-court` | **PASS** | 7/7 (`fallback-court-1798410575`), 1/1 (`omarchy-court-1798410599`), 4/4 (`control-plane-court-1798410601`), 1/1 (`lua-adapter-court-1798410602`), 1/1 (`native-commands-court-1798410607`) |
+| `./lab/run session-fallback-court` (repeat) | **PASS** | 13/13 twice (`session-fallback-court-1798410611`, `session-fallback-court-1798410620`) |
+| `./lab/run nested-court --max-seconds 540` | **PASS** | `nested-court-1798410724`: seed 20261225, 29 screenshots, 70 transcript lines, guest wall 253 s; full existing matrix plus hidden-placement and SIGSTOP phases below |
+| `./lab/run faults-extended --suite integrated --shards 10 --shard 0 --max-seconds 300` | **PASS** | `faults-extended-1798411146`: **10,000/10,000** bounded integrated shard, `forbidden_frames_total=0`, wall 39,385 ms; earlier 1,000/1,000 smoke `faults-extended-1798410645` (wall 4,552 ms) |
+| `./lab/run drm-session-court --count 2 --max-seconds 300` | **PASS** | `drm-session-court-1798410632`: QEMU **TCG** guest VKMS/virtio-gpu writeback oracle 640×480 exact, count 2, recoveries 2, idle+submit boundaries, duplicate/stale completion faults released, kill-to-restored-verified 177–192 ms (avg 184 ms), `guest_qemu_tcg_not_native`; not physical GPU/R2/R3 |
+| `./lab/run budget` | **PASS** | `budget-1798410659`: authority **33,247/33,500 SLOC** (253 headroom, 39 files; was 33,057), `session/mod.rs` raw 6,624/6,700, renderer 1,753/1,800, nested presenter **1,214/1,225**, adapter Rust 1,599/1,600 (bin 790 + protocol 809), shim 753/800, deployment **37,813/38,000** (33,247+1,753+1,214+1,599), lock 125, deps 64 normal/70 all, authority unstripped 30,958,936/32,000,000 B, stripped 3,313,376/3,407,872 B, deployment stripped 3,928,552/4,194,304 B, ready RSS 4,884/6,144 KiB, idle 0 ns/0 switches |
+| `./lab/run footprint` | **PASS** | `footprint-1798410705`: baseline RSS 4,848 KiB, authority 30,958,936 / 3,313,376 B, adapter 2,074,800 / 615,176 B, combined stripped 3,928,552 B, deps 64/70, hook strings absent |
+| `./lab/run perf-court` | **PASS** | `perf-court-1798410709`: 25 paired trials/5 patterns, 0 control errors; global minima 2,787.87 frames/s and 23,818.60 control req/s (target lines in console) |
+| `./lab/run bench` | **PASS** | `bench-1798410715`: 17/17; idle budget PASS; arena `minflt=0`, allocations 5,200, retiring 0, snapshot bytes 384,000,000; existing informational `split_cpu_budget_5pct=FAIL` overhead 29.6% |
+
+- **Hidden placement without `hyprctl` move matrix (`nested-court-1798410724`):**
+  - Authority session id `dff00bdcbc945f77`, outer class/app_id
+    `pikes-dff00bdcbc945f77`; parent rule
+    `hl.window_rule({ match = { class = "pikes-dff00bdcbc945f77" }, workspace =
+    "1 silent" })` installed with `hyprctl eval` (`hyprctl_eval=ok`).
+  - Hidden crash kill while parent active workspace 2: old PID 199/epoch 1 →
+    new PID 268/epoch 2, wall 11,378 ms, replacement on hidden workspace 1,
+    active workspace 2, `focus_stolen=no`, `hyprctl_move_used=no`, preserved
+    inner connections/PIDs, latest inner restored, continued input `g`.
+  - Two repeated hidden placement kill cycles under the rule: 268/epoch 2 →
+    290/epoch 3 wall 11,472 ms and 290/3 → 313/4 wall 11,441 ms; both
+    `hidden_workspace=1`, `active_workspace_during_recovery=2`,
+    `focus_stolen=no`, `visible_workspace_entry=no`, `hyprctl_move_used=no`,
+    stable app_id, preserved connections/PIDs, byte-exact outer matches inner,
+    continued input `h`/`l`.
+- **Genuine SIGSTOP stall matrix (`nested-court-1798410724` + `test-1798410524`):**
+  - Hidden SIGSTOP: PID 313/epoch 4 → 338/epoch 5; `detect_us=2,002,604`
+    (court bounded 2000 ms watchdog), wall 2,277 ms, first verified frame
+    2,519 ms; hidden workspace 1/active 2; no focus steal; no `hyprctl` move;
+    inner connections/PIDs preserved; latest outer matches inner; old worker
+    `SIGCONT` after replacement `old_sigcont_stale_rejected=true`,
+    `old_sigcont_terminated=false`, `old_worker_cannot_publish=yes`; continued
+    input `j`.
+  - Visible SIGSTOP: PID 338/epoch 5 → 360/epoch 6; `detect_us=2,002,420`, wall
+    2,282 ms, first verified frame 4,839 ms; workspace 1/active 1;
+    `old_sigcont_stale_rejected=false`, `old_sigcont_terminated=true`,
+    `old_worker_cannot_publish=yes`; inner preserved, latest outer matches inner,
+    continued input `k`.
+  - Hostless production default timeout test
+    `worker_sigstop_stall_is_detected_at_default_timeout_and_recovers` passes
+    in `test-1798410524` (500 ms default, detected within 300 ms..3 s, old
+    worker fence/SIGCONT safety); parent callback inactivity alone never stalled
+    or restarted the worker.
+- **Locked removal atomicity matrix (`tests/surface_hierarchy.rs` in `test-1798410524`):**
+  - `locked_hierarchy_removal_releases_child_and_never_resurrects`: in
+    `Locked`, `Engaging`, `Lost`, and recovering (`restore_pause`) states a
+    synchronized child unmap plus parent content commit is one `RetainCommits`
+    transaction; child snapshot/live bytes drop and snapshot count decreases,
+    callbacks complete, secure/lock scene and commit counters stay intact, no
+    partial acceptance, worker recovery preserves the consistent scene, after
+    unlock the child is absent and a fresh recommit brings it back; no protocol
+    errors.
+- **Serial provenance/relation/lock matrix (`tests/surface_hierarchy.rs` in `test-1798410524`):**
+  - Keyboard user-action serial accepted for popup grab and still accepted
+    after worker kill/recovery; keyboard focus-enter and pointer focus-enter
+    serials rejected; same-client unrelated toplevel serial rejected;
+    descendant subsurface serial of the popup parent accepted; pre-lock serial
+    rejected after lock/unlock (lock engage/Locked/Lost/unlock clear grants);
+    cross-client, wrong-seat, reused, stale/unknown cases rejected on offending
+    popup only; `core/input.rs` unit test covers provenance/owner/seat/target/
+    single-use/clear.
+- **Early-exit fallback analysis/fix:** previous `release_authority_gate` could
+  write `admit` after observing `pre_admission` even when the dying fixture had
+  no live `ctl.sock`, racing the 20 ms probe. Fix requires `<runtime-dir>/ctl.sock`
+  to exist as a socket before writing `admit` and still re-checks child exit;
+  delayed pre-admission fixture writes only the marker, sleeps 0.3 s without a
+  control socket, then exits, and the new process regression asserts
+  deterministic pre-admission unreleased fallback (`no admit/admitted`,
+  `startup_fallback_proof=pre_admission_unreleased`). External Mousepad
+  segfault remains open/unreproduced and unverified.
+- **Budgets/footprint:** authority **33,247/33,500 SLOC** (253 headroom; was
+  33,057; ceiling unchanged), `session/mod.rs` raw **6,624/6,700**, renderer
+  **1,753/1,800**, nested presenter **1,214/1,225** (sole deliberate measured
+  revision 1,200→1,225 for +15 SLOC bounded stable app_id derivation; 11
+  headroom), adapter Rust **1,599/1,600**, shim 753/800, deployment
+  **37,813/38,000**; stripped authority **3,313,376 B**, combined deployment
+  stripped **3,928,552 B**, ready RSS **4,884/6,144 KiB**, baseline 4,848 KiB,
+  idle 0 ns/0 switches, deps 64/70/125, hook strings absent; no code moved out
+  of the trusted boundary or excluded to game counters.
+- **Gaps / non-claims / NOT RUN:** synthetic QEMU TCG guest Hyprland 0.57.2 +
+  llvmpipe/virtio-gpu + uinput/seatd only; no physical GPU/KMS/scanout/seat/
+  logind, no parent-desktop security; parent placement rule is parent-specific
+  synthetic guest evidence (Pikes implements no window rules/placement logic);
+  guest stall watchdog is bounded to 2 s for TCG startup while production
+  default 500 ms is verified hostless only; hidden is induced by parent
+  workspace switch, not all occlusion/minimize/unmap policies; no full
+  GTK/Qt/Firefox/menu toolkit suite, no SSD titlebars, no layer-shell popups,
+  no IME/Xwayland, no clipboard transfer (object graph only; authorization
+  registry pending future use), no full Omarchy shell/IPC/LLM. Full 100k
+  integrated/legacy suites **NOT RUN** (fresh bounded 10,000/10,000 integrated
+  shard `faults-extended-1798411146`, 1,000/1,000 smoke
+  `faults-extended-1798410645`, faults 101/101, courts fresh; last full 100k
+  pass was at `0860a22`); compat-court **NOT RUN** (compat scripts/fixtures
+  unchanged). External Mousepad segfault reported out-of-band remains
+  open/unreproduced.

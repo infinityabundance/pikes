@@ -84,6 +84,22 @@ fn ctrl_alt_from_modifiers(mods_depressed: u32) -> bool {
 fn is_escape_combo(ctrl_alt: bool, evdev: u32) -> bool {
     ctrl_alt && evdev == KEY_ESCAPE
 }
+
+/// Stable per-authority-session app_id shared across worker epochs so parent
+/// compositor rules can place every replacement window consistently.
+fn nested_app_id(raw: Option<&str>) -> String {
+    let sid: String = raw
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(16)
+        .collect();
+    if sid.is_empty() {
+        "pikes".to_string()
+    } else {
+        format!("pikes-{sid}")
+    }
+}
 const MAX_OUTSTANDING_CALLBACKS: usize = 2;
 /// No parent `wl_surface.frame` callback progress for this interval marks the
 /// presenter invisible/occluded. Informational only: never a failure or
@@ -967,7 +983,9 @@ impl NestedPresenter {
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
         toplevel.set_title("pikes".to_string());
-        toplevel.set_app_id("pikes".to_string());
+        toplevel.set_app_id(nested_app_id(
+            std::env::var("PIKES_SESSION_ID").ok().as_deref(),
+        ));
         toplevel.set_min_size(NESTED_WIDTH as i32, NESTED_HEIGHT as i32);
         toplevel.set_max_size(NESTED_WIDTH as i32, NESTED_HEIGHT as i32);
         surface.commit();
@@ -1414,6 +1432,16 @@ mod tests {
         assert!(removed.changed && removed.release_keyboard && removed.release_pointer);
         let readded = seat_transition(keyboard_only, both);
         assert!(readded.changed && readded.create_pointer && !readded.create_keyboard);
+    }
+
+    #[test]
+    fn stable_session_app_id_is_bounded_and_epoch_independent() {
+        let a = nested_app_id(Some("0123456789abcdef"));
+        assert_eq!(a, "pikes-0123456789abcdef");
+        assert_eq!(a, nested_app_id(Some("0123456789abcdefjunk")));
+        assert_eq!(nested_app_id(Some("zz")), "pikes");
+        assert_eq!(nested_app_id(None), "pikes");
+        assert!(nested_app_id(Some(&"a".repeat(64))).len() <= 22);
     }
 
     #[test]

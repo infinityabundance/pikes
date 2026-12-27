@@ -393,8 +393,8 @@ Observed facts:
 | Capability | Pinned fixture evidence | Lab execution status |
 |---|---|---|
 | Clipboard transfer | `plugins/clipboard/{Clipboard.qml,capture.sh,persist.sh}` uses `wl-paste`/`wl-copy`; both missing in pinned image | **OPEN** — no end-to-end transfer probe; Pikes has no `wl_data_device` transfer |
-| Subsurface composition | No direct shell QML use observed; real toolkits/apps depend on `wl_subcompositor`; Pikes now implements minimal synchronized/desynchronized wl_subsurface with parent-relative below/above stacking (D109/D114) | **IMPLEMENTED minimal subset** — deterministic real-client sync/desync/position/parent-relative stacking/clipping/destroy/role/cycle/limit/worker-recovery probes in `tests/surface_hierarchy.rs` (16/16 incl. below/above opaque parent, pointer hits, recovery) + `./lab/run surface-hierarchy-court`; full unmodified toolkit/shell composition probe and layer-shell subsurface composition remain **OPEN** |
-| xdg popups/window geometry/client-side decoration | Stock apps/toolkits depend on `xdg_popup`, `set_window_geometry`, `xdg-decoration`; reviewer P0/P1 reported app termination/ignored geometry/absent negotiation/grab ownership | **IMPLEMENTED minimal subset (D109–D111, D113)** — real SHM-client deterministic positioner/configure/ack/serial-owned grab/dismissal/nested-chain/reposition/parent-retirement, popup keyboard focus with parent leave/held-key restore, shadow/geometry/input/oracle, client-side-only decoration tests and ignored recovery court; real unmodified GTK/Qt/Firefox suite not run; no SSD/toolkit; clipboard remains OPEN |
+| Subsurface composition | No direct shell QML use observed; real toolkits/apps depend on `wl_subcompositor`; Pikes now implements minimal synchronized/desynchronized wl_subsurface with parent-relative below/above stacking (D109/D114/D119) | **IMPLEMENTED minimal subset** — deterministic real-client sync/desync/position/parent-relative stacking/clipping/destroy/role/cycle/limit/worker-recovery probes in `tests/surface_hierarchy.rs` (18/18 incl. below/above opaque parent, pointer hits, recovery, atomic locked child removal) + `./lab/run surface-hierarchy-court`; full unmodified toolkit/shell composition probe and layer-shell subsurface composition remain **OPEN** |
+| xdg popups/window geometry/client-side decoration | Stock apps/toolkits depend on `xdg_popup`, `set_window_geometry`, `xdg-decoration`; reviewer P0/P1 reported app termination/ignored geometry/absent negotiation/grab ownership | **IMPLEMENTED minimal subset (D109–D111, D113, D119)** — real SHM-client deterministic positioner/configure/ack/serial-authorized grab (bounded reusable provenance registry: user pointer/keyboard press only, focus-enter/notification rejected, same hierarchy root-tree target, lock transitions clear, single-use)/dismissal/nested-chain/reposition/parent-retirement, popup keyboard focus with parent leave/held-key restore, shadow/geometry/input/oracle, client-side-only decoration tests and ignored recovery court; real unmodified GTK/Qt/Firefox suite not run; no SSD/toolkit; clipboard remains OPEN |
 | Global shortcuts | `shell.qml:1886` + `default/omarchy/shortcuts` + Quickshell `_GlobalShortcuts` → `hyprland_global_shortcuts_manager_v1` | **OPEN** — requires unmodified stock shell execution |
 | Focus grab | `PopupCard.qml:89`, `DockWindow.qml:395` → `hyprland_focus_grab_manager_v1` | **OPEN** — requires unmodified shell dock/popup focus probe |
 | Night light | `nightlight/Service.qml:51,60` + `hyprctl hyprsunset`; `hyprsunset` missing in image | **OPEN** — requires renderer/backend color transform probe |
@@ -450,8 +450,12 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `zwp_keyboard_shortcuts_inhibit_manager_v1` behavior verified against the
   pinned Hyprland 0.57.2 guest parent, and three non-interchangeable
   presentation evidence levels (never physical on software/nested/synthetic
-  guest paths). Real seat hotplug, parent backpressure induction and
-  old-worker SIGSTOP resumption in guest remain explicit gaps.
+  guest paths). Real seat hotplug and parent backpressure induction in guest
+  remain explicit gaps; hidden/visible SIGSTOP stall detection with old-worker
+  `SIGCONT` fencing is now induced in guest at the bounded 2 s TCG watchdog
+  (D118) and the production 500 ms default is verified hostless; the parent
+  hidden-placement rule is synthetic guest Hyprland evidence and Pikes
+  implements no window rules/placement logic (D117).
 - D103–D105 add only the minimal deterministic dwindle tree, closed
   gaps/border style config from the pinned Omarchy Lua config, solid focus
   border rings/gap composition in software/GL/nested, and `xdg_wm_base` v2
@@ -463,7 +467,7 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   full decoration/toolkit,
   gradients/animations/rules/monitors, or Omarchy shell/IPC/Xwayland/physical
   GPU support. The compat gate remains separate and honestly FAIL/OPEN.
-- D109–D116 add only a minimal deterministic authority surface hierarchy for
+- D109–D119 add only a minimal deterministic authority surface hierarchy for
   xdg-shell v3 popups/positioners/grab/configure/ack/reposition,
   wl_subsurface sync/desync/position/parent-relative stacking/clipping/input,
   xdg window geometry (shadows excluded from layout/input) and client-side-only
@@ -472,12 +476,18 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   topmost grabbing popup keyboard focus; D114 gives genuine parent-relative
   below/above stacking; D115 makes locked/unlocked synchronized hierarchy
   commits atomic under layer/snapshot exhaustion; D116 separates nested worker
-  liveness from parent callback progress. Evidence is deterministic real
-  Wayland SHM clients (`tests/surface_hierarchy.rs` 16/16,
-  `surface-hierarchy-court-1798406063` PASS, `test-1798406443` 355 passed/
-  33 ignored) plus existing
+  liveness from parent callback progress; D117 supplies a stable per-session
+  nested app_id so parent rules can preserve hidden placement across worker
+  epochs (no Pikes placement/window-rule logic); D118 adds genuine hidden/
+  visible SIGSTOP stall detection with old-worker SIGCONT fencing; D119 makes
+  locked hierarchy child removal atomic with `RetainCommits` and replaces
+  broad serial acceptance with the bounded reusable provenance/root-tree
+  authorization registry (lock transitions clear grants). Evidence is
+  deterministic real Wayland SHM clients (`tests/surface_hierarchy.rs` 18/18,
+  `surface-hierarchy-court-1798410564` PASS, `test-1798410524` 360 passed/
+  33 ignored, `nested-court-1798410724` PASS) plus existing
   foot/waybar/Quickshell-slice courts; no full desktop menu framework, no full
   GTK/Qt/Firefox application suite, no SSD titlebars/decoration toolkit, no
-  layer-shell popups/subsurfaces, and clipboard/primary/DnD transfer remains
-  **OPEN** (object graph only). The compat gate was not rerun and remains
+  layer-shell popups/subsurfaces, no Pikes window rules, and clipboard/primary/
+  DnD transfer remains **OPEN** (object graph only). The compat gate was not rerun and remains
   separate honestly FAIL/OPEN.

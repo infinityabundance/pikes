@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1099,6 +1099,15 @@ fn read_gate_marker(dir: &Path, name: &str, expected: &str) -> Result<bool, Stri
 
 fn release_authority_gate(m: &mut Managed, sup: &mut SessionSupervisor, now_ms: u64) {
     if m.gate_admit_sent || sup.admission != AdmissionState::PreAdmission {
+        return;
+    }
+    // The pre-admission contract includes a live private control socket. A
+    // process that only published a marker (for example a dying early-exit
+    // fixture without a control endpoint) must never race the supervisor into
+    // releasing admission; this keeps pre-admission early exits deterministic
+    // without changing the gate marker handshake or releasing after exit.
+    let ctl = m.session.run_dir.join("ctl.sock");
+    if !fs::symlink_metadata(&ctl).is_ok_and(|meta| meta.file_type().is_socket()) {
         return;
     }
     // Re-check child exit immediately before releasing so a dying authority is

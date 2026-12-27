@@ -1024,6 +1024,58 @@ fn early_exit_fallback_requires_positive_unreleased_pre_admission_proof() {
 }
 
 #[test]
+fn delayed_pre_admission_exit_without_control_endpoint_never_releases_gate() {
+    let root = Root::new("early-exit-delayed");
+    let proof_dir = root.path().join("proof");
+    fs::create_dir_all(&proof_dir).expect("proof dir");
+    let mut args = isolated_args();
+    args.push("--freshly-authenticated-startup".to_string());
+    add_flag(&mut args, "--authority", "/bin/sh");
+    add_flag(
+        &mut args,
+        "--authority-arg",
+        &fixture_script().to_string_lossy(),
+    );
+    add_flag(
+        &mut args,
+        "--authority-arg",
+        "authority-pre-admission-exit-delayed",
+    );
+    add_flag(&mut args, "--authority-arg", "--runtime-dir");
+    add_flag(&mut args, "--authority-arg", "{runtime-dir}");
+    fallback_fixture(
+        &mut args,
+        "fallback-healthy",
+        &proof_dir,
+        &["--lifetime-ms", "150"],
+    );
+    add_flag(&mut args, "--fallback-ready-file", "ready");
+    let mut child = spawn_supervisor(root.path(), &args, &[], &[]);
+    let status = wait_exit(&mut child, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(i32::from(EXIT_OK)));
+    let map = read_receipt(root.path());
+    assert_eq!(
+        map.get("outcome").map(String::as_str),
+        Some("fallback_exited_clean")
+    );
+    assert_eq!(
+        map.get("admission").map(String::as_str),
+        Some("pre_admission")
+    );
+    assert_eq!(
+        map.get("startup_fallback_proof").map(String::as_str),
+        Some("pre_admission_unreleased")
+    );
+    assert_eq!(map.get("session_begun").map(String::as_str), Some("0"));
+    assert_eq!(map.get("fallback_used").map(String::as_str), Some("1"));
+    let gate = only_launch_dir(root.path()).join("authority-1/gate");
+    assert!(gate.join("pre_admission").is_file());
+    assert!(!gate.join("admit").exists(), "gate must never be released");
+    assert!(!gate.join("admitted").exists());
+    assert!(proof_dir.join("fallback-ran.txt").is_file());
+}
+
+#[test]
 fn retired_launch_dirs_have_bounded_retention_and_preserve_active_unproven_unrelated() {
     let root = Root::new("retention");
     let retired_names: Vec<String> = (1..=12).map(|i| format!("l-{i:012x}")).collect();

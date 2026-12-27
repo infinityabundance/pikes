@@ -124,20 +124,28 @@ fn find_proc_by_cmdline(needle: &str) -> Option<u32> {
     None
 }
 
-fn kill9(pid: u32) -> Result<(), String> {
+fn send_signal(pid: u32, signal: i32) -> Result<(), String> {
     if pid == 0 {
-        return Err("refusing to kill pid 0".to_string());
+        return Err("refusing to signal pid 0".to_string());
     }
-    // SAFETY: SIGKILL on a validated positive pid; ESRCH handled as success.
-    let rc = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    // SAFETY: signal on a validated positive pid; ESRCH handled as success.
+    let rc = unsafe { libc::kill(pid as i32, signal) };
     if rc != 0 {
         let e = io::Error::last_os_error();
         if e.raw_os_error() == Some(libc::ESRCH) {
             return Ok(());
         }
-        return Err(format!("SIGKILL pid {pid}: {e}"));
+        return Err(format!("signal {signal} pid {pid}: {e}"));
     }
     Ok(())
+}
+
+fn kill9(pid: u32) -> Result<(), String> {
+    send_signal(pid, libc::SIGKILL)
+}
+
+fn is_pikes_class(class: &str) -> bool {
+    class == "pikes" || class.starts_with("pikes-")
 }
 
 fn proc_fd_count(pid: u32) -> usize {
@@ -239,6 +247,7 @@ struct Foot {
     expected: Vec<String>,
 }
 
+#[derive(Debug)]
 struct ParentWindow {
     address: String,
     pid: u32,
@@ -246,9 +255,19 @@ struct ParentWindow {
     y: i32,
     w: u32,
     h: u32,
+    class: String,
+    workspace: u32,
 }
 
-type PendingParentWindow = (String, bool, Option<(i32, i32)>, Option<(u32, u32)>, u32);
+type PendingParentWindow = (
+    String,
+    bool,
+    Option<(i32, i32)>,
+    Option<(u32, u32)>,
+    u32,
+    String,
+    u32,
+);
 
 struct Court {
     exe: PathBuf,
@@ -273,6 +292,7 @@ struct Court {
     screenshots: Vec<String>,
     shortcut_inhibit_protocol: Option<bool>,
     seat_proof: Option<PathBuf>,
+    hidden_rule_installed: bool,
 }
 
 impl Court {
@@ -647,8 +667,8 @@ impl Court {
         let mut out = Vec::new();
         let mut current: Option<PendingParentWindow> = None;
         let mut finish = |cur: &Option<PendingParentWindow>| {
-            if let Some((addr, mapped, at, size, pid)) = cur {
-                if *mapped {
+            if let Some((addr, mapped, at, size, pid, class, workspace)) = cur {
+                if *mapped && is_pikes_class(class) {
                     if let (Some((x, y)), Some((w, h))) = (at, size) {
                         out.push(ParentWindow {
                             address: addr.clone(),
@@ -657,6 +677,8 @@ impl Court {
                             y: *y,
                             w: *w,
                             h: *h,
+                            class: class.clone(),
+                            workspace: *workspace,
                         });
                     }
                 }
@@ -666,18 +688,15 @@ impl Court {
             if line.starts_with("Window ") {
                 finish(&current);
                 let addr = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                current = Some((addr, false, None, None, 0));
+                current = Some((addr, false, None, None, 0, String::new(), 0));
                 continue;
             }
-            let Some((addr, mapped, at, size, pid)) = current.as_mut() else {
+            let Some((_addr, mapped, at, size, pid, class, workspace)) = current.as_mut() else {
                 continue;
             };
             let trimmed = line.trim();
             if let Some(v) = trimmed.strip_prefix("class:") {
-                if v.trim() != "pikes" {
-                    current = None;
-                    continue;
-                }
+                *class = v.trim().to_string();
             } else if let Some(v) = trimmed.strip_prefix("mapped:") {
                 *mapped = v.trim() == "1";
             } else if let Some(v) = trimmed.strip_prefix("at:") {
@@ -694,10 +713,15 @@ impl Court {
                         *size = Some((w, h));
                     }
                 }
+            } else if let Some(v) = trimmed.strip_prefix("workspace:") {
+                *workspace = v
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
             } else if let Some(v) = trimmed.strip_prefix("pid:") {
                 *pid = v.trim().parse().unwrap_or(0);
             }
-            let _ = addr;
         }
         finish(&current);
         Ok(out)
@@ -717,8 +741,8 @@ impl Court {
                         windows
                             .iter()
                             .map(|w| format!(
-                                "{}@{}x{}:{},{},pid={}",
-                                w.address, w.w, w.h, w.x, w.y, w.pid
+                                "{}@{}x{}:{},{},pid={},class={},workspace={}",
+                                w.address, w.w, w.h, w.x, w.y, w.pid, w.class, w.workspace
                             ))
                             .collect::<Vec<_>>()
                             .join(";")
@@ -798,7 +822,7 @@ impl Court {
 
     fn ensure_parent_focus(&mut self) -> Result<ParentWindow, String> {
         let win = self.wait_pikes_window(Duration::from_secs(20), None)?;
-        if self.active_class() == "pikes" {
+        if is_pikes_class(&self.active_class()) {
             return Ok(win);
         }
         let cx = win.x + (win.w / 2) as i32;
@@ -808,7 +832,7 @@ impl Court {
         self.uinput(&format!("btn {BTN_LEFT} release"))?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if self.active_class() == "pikes" {
+            if is_pikes_class(&self.active_class()) {
                 return Ok(win);
             }
             let _ = self.focus_parent_window(&win.address);
@@ -944,7 +968,7 @@ impl Court {
             .arg("--worker-stall-ms")
             .arg("2000")
             .arg("--worker-retire-grace-ms")
-            .arg("3000")
+            .arg("15000")
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
         let proc = Proc::spawn(cmd, "authority", false)?;
@@ -989,10 +1013,95 @@ impl Court {
         self.authority_fd_max = self.authority_fd_start;
         self.authority_rss_start = proc_rss_kib(pid);
         self.authority_rss_max = self.authority_rss_start;
+        let app_id = self.expected_app_id()?;
+        check(
+            win.class == app_id,
+            format!(
+                "outer window app_id mismatch: class={:?} expected={:?}",
+                win.class, app_id
+            ),
+        )?;
         self.record(&format!(
-            "authority_nested_started worker_presenter=nested input_source=pikes-nested outer_window={}@{}x{}:{},{}",
-            win.address, win.w, win.h, win.x, win.y
+            "authority_nested_started worker_presenter=nested input_source=pikes-nested authority_session_id={} app_id={} outer_window={}@{}x{}:{},{}",
+            app_id.trim_start_matches("pikes-"),
+            app_id,
+            win.address,
+            win.w,
+            win.h,
+            win.x,
+            win.y
         ));
+        Ok(())
+    }
+
+    fn expected_app_id(&self) -> Result<String, String> {
+        let st = self.status()?;
+        let sid = st
+            .get("authority_session_id")
+            .ok_or_else(|| "status missing authority_session_id".to_string())?;
+        Ok(format!("pikes-{sid}"))
+    }
+
+    fn ensure_hidden_placement_rule(&mut self, app_id: &str) -> Result<(), String> {
+        if self.hidden_rule_installed {
+            return Ok(());
+        }
+        let expr = format!(
+            "hl.window_rule({{ match = {{ class = \"{app_id}\" }}, workspace = \"1 silent\" }})"
+        );
+        let out = self.hyprctl(&["eval", &expr])?;
+        self.hidden_rule_installed = true;
+        self.record(&format!(
+            "parent_hidden_placement_rule app_id={app_id} rule={expr} hyprctl_eval={}",
+            sanitize(out.trim(), 120)
+        ));
+        Ok(())
+    }
+
+    fn assert_hidden_placement_window(
+        &mut self,
+        label: &str,
+        app_id: &str,
+        win: &ParentWindow,
+        expect_visible_workspace: u32,
+    ) -> Result<(), String> {
+        check(
+            win.class == app_id,
+            format!(
+                "{label}: replacement app_id changed: {} != {app_id}",
+                win.class
+            ),
+        )?;
+        check(
+            win.workspace == 1,
+            format!(
+                "{label}: replacement window workspace={} expected hidden workspace 1",
+                win.workspace
+            ),
+        )?;
+        let active = self.parent_active_workspace()?;
+        check(
+            active == expect_visible_workspace,
+            format!("{label}: active workspace changed to {active} (expected {expect_visible_workspace})"),
+        )?;
+        let windows = self.parent_windows()?;
+        check(
+            windows.iter().all(|w| w.workspace == 1),
+            format!("{label}: pikes window appeared on visible workspace: {windows:?}"),
+        )?;
+        let active_window = self.hyprctl(&["activewindow"]).unwrap_or_default();
+        let active_addr = active_window
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Window "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("");
+        check(
+            active_addr != win.address,
+            format!(
+                "{label}: replacement window stole parent focus ({} active)",
+                win.address
+            ),
+        )?;
         Ok(())
     }
 
@@ -1200,7 +1309,7 @@ impl Court {
             }
             let trimmed = line.trim();
             if let Some(v) = trimmed.strip_prefix("class:") {
-                is_pikes = v.trim() == "pikes";
+                is_pikes = is_pikes_class(v.trim());
             } else if let Some(v) = trimmed.strip_prefix("mapped:") {
                 mapped = v.trim() == "1";
             } else if let Some(v) = trimmed.strip_prefix("pid:") {
@@ -1249,7 +1358,7 @@ impl Court {
         ])?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if self.active_class() == "pikes" {
+            if is_pikes_class(&self.active_class()) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(40));
@@ -1765,8 +1874,9 @@ impl Court {
             for frame in 0..8u32 {
                 self.seat_commit(10 + cycle * 10 + frame)?;
             }
-            // Stay hidden past the authority worker-stall interval (2 s in
-            // this court) to show the presenter is not failed or restarted.
+            // Stay hidden past the court's bounded authority worker-stall
+            // interval (2 s; QEMU TCG startup can exceed the 500 ms production
+            // default) to show the presenter is not failed or restarted.
             while hidden_start.elapsed() < Duration::from_millis(2400) {
                 let st = self.status()?;
                 check(
@@ -1882,7 +1992,11 @@ impl Court {
 
         // Actual worker crash while hidden: immediate recovery, new outer
         // window, inner connections/PIDs preserved and latest content restored.
+        // The parent's own exact-app_id rule places every replacement on the
+        // hidden workspace without any court move dispatch.
         self.expired("hidden-crash")?;
+        let app_id = self.expected_app_id()?;
+        self.ensure_hidden_placement_rule(&app_id)?;
         self.focus_parent_workspace(2)?;
         self.seat_commit(98)?;
         self.wait_worker_log_count(
@@ -1947,6 +2061,7 @@ impl Court {
         let new_pid = st.get("worker_pid").cloned().unwrap_or_default();
         let new_win =
             self.wait_pikes_window(Duration::from_secs(15), Some(new_pid.parse().unwrap_or(0)))?;
+        self.assert_hidden_placement_window("hidden-crash", &app_id, &new_win, 2)?;
         let restored = self.wait_headless(
             Duration::from_secs(20),
             "hidden crash restored frame",
@@ -1963,28 +2078,370 @@ impl Court {
             &proofs_before,
             &pids_before,
         )?;
-        // Return the recovered outer window to workspace 1 and show it: the
+        // Reveal workspace 1 through the parent's normal workspace switch; the
         // replacement presenter re-presents the retained latest frame on show.
-        let moved_addr = lua_window_address(&new_win.address);
-        self.hyprctl(&[
-            "dispatch",
-            &format!(
-                "hl.dsp.window.move({{ workspace = \"1\", follow = true, window = \"address:{moved_addr}\" }})"
-            ),
-        ])?;
         self.focus_parent_workspace(1)?;
-        self.focus_parent_window(&new_win.address)?;
         self.wait_outer_matches_inner("hidden-crash-restored", &restored, Duration::from_secs(15))?;
+        self.ensure_parent_focus()?;
+        self.type_into_foot(0, &[KEY_G], "g")?;
+        let after_input = self.wait_headless(
+            Duration::from_secs(15),
+            "hidden crash continued input",
+            |p| !p.is_empty(),
+        )?;
+        self.wait_outer_matches_inner("hidden-crash-input", &after_input, Duration::from_secs(15))?;
         self.record(&format!(
-            "worker_kill_while_hidden old_worker_pid={old_pid} old_epoch={old_epoch} new_worker_pid={new_pid} new_epoch={:?} wall_recover_ms={} old_outer_window={} new_outer_window={} pid={} latest_inner_restored=yes inner_connections_preserved=yes no_pending_unbounded=yes",
+            "worker_kill_while_hidden old_worker_pid={old_pid} old_epoch={old_epoch} new_worker_pid={new_pid} new_epoch={:?} wall_recover_ms={} old_outer_window={} new_outer_window={} pid={} app_id={} hidden_workspace=1 parent_active_workspace_during_recovery=2 focus_stolen=no hyprctl_move_used=no latest_inner_restored=yes inner_connections_preserved=yes continued_input=yes no_pending_unbounded=yes",
             st.get("epoch"),
             recover_start.elapsed().as_millis(),
             win.address,
             new_win.address,
-            new_win.pid
+            new_win.pid,
+            app_id
         ));
         self.record(&format!(
-            "hidden_presenter_liveness verdict=PASS hide_show_cycles={hide_cycles} worker_stall_ms_court=2000 parent_hidden_detect_ms=2000 hidden_interval_ms=2400 no_restart=yes no_epoch_advance=yes no_window_recreation=yes pending_frames_max=1 idle_cpu_measured=yes worker_crash_while_hidden_recovered=yes"
+            "hidden_presenter_liveness verdict=PASS hide_show_cycles={hide_cycles} worker_stall_ms_court=2000 parent_hidden_detect_ms=2000 hidden_interval_ms=2400 no_restart=yes no_epoch_advance=yes no_window_recreation=yes pending_frames_max=1 idle_cpu_measured=yes worker_crash_while_hidden_recovered=yes stable_app_id=yes parent_rule_hidden_placement=yes"
+        ));
+        Ok(())
+    }
+
+    fn hidden_placement_and_stall_phase(&mut self) -> Result<(), String> {
+        let app_id = self.expected_app_id()?;
+        self.ensure_hidden_placement_rule(&app_id)?;
+        // Repeated hidden worker kills: the parent's exact-app_id rule alone
+        // keeps every replacement on hidden workspace 1 without focus steal.
+        for cycle in 0..2u32 {
+            self.expired("hidden-placement-kill")?;
+            let old_win = self.ensure_parent_focus()?;
+            let base_frame = self.wait_headless(
+                Duration::from_secs(15),
+                "base hidden placement frame",
+                |p| !p.is_empty(),
+            )?;
+            self.seat_commit(120 + cycle * 2)?;
+            let latest =
+                self.wait_headless(Duration::from_secs(15), "pre hidden placement frame", |p| {
+                    !p.is_empty() && p != base_frame
+                })?;
+            let before = self.status()?;
+            let conns_before = before
+                .get("active_connection_ids")
+                .cloned()
+                .unwrap_or_default();
+            let accepted_before = before
+                .get("accepted_connections")
+                .cloned()
+                .unwrap_or_default();
+            let (proofs_before, pids_before) = self.snapshot_foots();
+            let old_epoch: u64 = before
+                .get("epoch")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let old_pid: u32 = before
+                .get("worker_pid")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            check(old_pid != 0, "hidden placement kill: missing worker pid")?;
+            self.focus_parent_workspace(2)?;
+            self.seat_commit(121 + cycle * 2)?;
+            let latest_hidden = self.wait_headless(
+                Duration::from_secs(15),
+                "hidden placement pre-kill frame",
+                |p| !p.is_empty() && p != latest,
+            )?;
+            kill9(old_pid)?;
+            let recover_start = Instant::now();
+            let st = self.wait_status(
+                Duration::from_secs(40),
+                &format!("hidden placement recovery cycle {cycle}"),
+                |s| {
+                    let pid = s
+                        .get("worker_pid")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let epoch = s
+                        .get("epoch")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    pid != 0
+                        && pid != old_pid
+                        && epoch > old_epoch
+                        && s.get("phase").is_some_and(|v| v == "running")
+                        && s.get("restoring").is_some_and(|v| v == "0")
+                },
+            )?;
+            self.wait_status(
+                Duration::from_secs(10),
+                "hidden placement input source reattached",
+                |s| {
+                    s.get("input_source_connected").map(String::as_str) == Some("1")
+                        && s.get("input_source_name").map(String::as_str) == Some("pikes-nested")
+                        && s.get("input_source_token_epoch") == s.get("epoch")
+                        && s.get("input_source_epoch") == s.get("epoch")
+                },
+            )?;
+            let new_pid = st.get("worker_pid").cloned().unwrap_or_default();
+            let new_win = self
+                .wait_pikes_window(Duration::from_secs(20), Some(new_pid.parse().unwrap_or(0)))?;
+            self.assert_hidden_placement_window(
+                &format!("hidden-placement-cycle{cycle}"),
+                &app_id,
+                &new_win,
+                2,
+            )?;
+            let restored = self.wait_headless(
+                Duration::from_secs(20),
+                "hidden placement restored frame",
+                |p| !p.is_empty(),
+            )?;
+            check(
+                restored == latest_hidden,
+                format!(
+                    "hidden placement cycle {cycle}: latest inner content not restored byte-exact"
+                ),
+            )?;
+            self.verify_preservation(
+                &format!("hidden-placement-cycle{cycle}"),
+                &conns_before,
+                &accepted_before,
+                &proofs_before,
+                &pids_before,
+            )?;
+            self.focus_parent_workspace(1)?;
+            self.wait_outer_matches_inner(
+                &format!("hidden-placement-cycle{cycle}-revealed"),
+                &restored,
+                Duration::from_secs(15),
+            )?;
+            self.ensure_parent_focus()?;
+            let (key, line) = if cycle == 0 {
+                (KEY_H, "h")
+            } else {
+                (KEY_L, "l")
+            };
+            self.type_into_foot(0, &[key], line)?;
+            let after_input = self.wait_headless(
+                Duration::from_secs(15),
+                "hidden placement continued input frame",
+                |p| !p.is_empty(),
+            )?;
+            self.wait_outer_matches_inner(
+                &format!("hidden-placement-cycle{cycle}-input"),
+                &after_input,
+                Duration::from_secs(15),
+            )?;
+            let active = self.parent_active_workspace()?;
+            check(
+                active == 1,
+                format!("hidden placement cycle {cycle}: reveal active workspace {active}"),
+            )?;
+            let _ = old_win;
+            self.record(&format!(
+                "hidden_placement_kill cycle={cycle} old_worker_pid={old_pid} old_epoch={old_epoch} new_worker_pid={new_pid} new_epoch={:?} wall_recover_ms={} app_id={app_id} hidden_workspace=1 active_workspace_during_recovery=2 focus_stolen=no visible_workspace_entry=no hyprctl_move_used=no latest_inner_restored=yes outer_matches_inner=yes inner_connections_preserved=yes continued_input=yes",
+                st.get("epoch"),
+                recover_start.elapsed().as_millis()
+            ));
+        }
+        self.sigstop_stall_case(&app_id, true)?;
+        self.sigstop_stall_case(&app_id, false)?;
+        Ok(())
+    }
+
+    fn sigstop_stall_case(&mut self, app_id: &str, hidden: bool) -> Result<(), String> {
+        let label = if hidden {
+            "hidden-sigstop"
+        } else {
+            "visible-sigstop"
+        };
+        self.expired(label)?;
+        self.focus_parent_workspace(1)?;
+        let old_win = self.ensure_parent_focus()?;
+        let base_frame = self.wait_headless(
+            Duration::from_secs(15),
+            &format!("{label} base frame"),
+            |p| !p.is_empty(),
+        )?;
+        self.seat_commit(if hidden { 140 } else { 150 })?;
+        let before_frame = self.wait_headless(
+            Duration::from_secs(15),
+            &format!("{label} pre-stop frame"),
+            |p| !p.is_empty() && p != base_frame,
+        )?;
+        if hidden {
+            self.focus_parent_workspace(2)?;
+            self.seat_commit(141)?;
+            let hidden_frame = self.wait_headless(
+                Duration::from_secs(15),
+                &format!("{label} hidden frame"),
+                |p| !p.is_empty() && p != before_frame,
+            )?;
+            let _ = hidden_frame;
+        }
+        let before = self.status()?;
+        let conns_before = before
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default();
+        let accepted_before = before
+            .get("accepted_connections")
+            .cloned()
+            .unwrap_or_default();
+        let (proofs_before, pids_before) = self.snapshot_foots();
+        let old_epoch: u64 = before
+            .get("epoch")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let old_pid: u32 = before
+            .get("worker_pid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        check(old_pid != 0, format!("{label}: missing worker pid"))?;
+        send_signal(old_pid, libc::SIGSTOP)?;
+        let stop_start = Instant::now();
+        // Force an in-flight authority operation the stopped worker cannot ack.
+        self.seat_commit(if hidden { 142 } else { 151 })?;
+        let st = self.wait_status(
+            Duration::from_secs(40),
+            &format!("{label} stall recovery"),
+            |s| {
+                let pid = s
+                    .get("worker_pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let epoch = s
+                    .get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                pid != 0
+                    && pid != old_pid
+                    && epoch > old_epoch
+                    && s.get("phase").is_some_and(|v| v == "running")
+                    && s.get("restoring").is_some_and(|v| v == "0")
+            },
+        )?;
+        let recover_wall_ms = stop_start.elapsed().as_millis();
+        let detect_us = st.get("last_detect_us").cloned().unwrap_or_default();
+        self.wait_status(
+            Duration::from_secs(10),
+            &format!("{label} input source reattached"),
+            |s| {
+                s.get("input_source_connected").map(String::as_str) == Some("1")
+                    && s.get("input_source_name").map(String::as_str) == Some("pikes-nested")
+                    && s.get("input_source_token_epoch") == s.get("epoch")
+                    && s.get("input_source_epoch") == s.get("epoch")
+            },
+        )?;
+        let new_pid = st.get("worker_pid").cloned().unwrap_or_default();
+        let new_pid_num: u32 = new_pid.parse().unwrap_or(0);
+        let new_win = self.wait_pikes_window(Duration::from_secs(20), Some(new_pid_num))?;
+        if hidden {
+            self.assert_hidden_placement_window(label, app_id, &new_win, 2)?;
+        } else {
+            check(
+                new_win.class == app_id,
+                format!("{label}: replacement app_id changed: {}", new_win.class),
+            )?;
+            check(
+                new_win.workspace == 1,
+                format!("{label}: replacement workspace {}", new_win.workspace),
+            )?;
+        }
+        let restored = self.wait_headless(
+            Duration::from_secs(20),
+            &format!("{label} restored frame"),
+            |p| !p.is_empty() && p != before_frame,
+        )?;
+        let first_frame_ms = stop_start.elapsed().as_millis();
+        self.verify_preservation(
+            label,
+            &conns_before,
+            &accepted_before,
+            &proofs_before,
+            &pids_before,
+        )?;
+        // SIGCONT the old stopped worker after replacement: its epoch token is
+        // fenced, so it must either die on the revoked input fence or have its
+        // stale completion rejected; it can never replace the new epoch output.
+        let stale_before = self
+            .status()?
+            .get("stale_rejected")
+            .cloned()
+            .unwrap_or_default();
+        send_signal(old_pid, libc::SIGCONT)?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (stale_observed, old_dead) = loop {
+            let s = self.status()?;
+            let stale_now = s.get("stale_rejected").cloned().unwrap_or_default();
+            let stale_observed = stale_now != stale_before;
+            let old_dead = !proc_alive(old_pid);
+            check(
+                s.get("worker_pid").and_then(|v| v.parse::<u32>().ok()) == Some(new_pid_num),
+                format!("{label}: current worker changed after old SIGCONT: {s:?}"),
+            )?;
+            if stale_observed || old_dead || Instant::now() >= deadline {
+                break (stale_observed, old_dead);
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        };
+        let after_cont = self.status()?;
+        check(
+            stale_observed || old_dead,
+            format!("{label}: SIGCONT old worker neither fenced nor stale-rejected"),
+        )?;
+        check(
+            after_cont
+                .get("worker_pid")
+                .and_then(|v| v.parse::<u32>().ok())
+                == Some(new_pid_num)
+                && after_cont.get("epoch").map(String::as_str)
+                    == st.get("epoch").map(String::as_str),
+            format!("{label}: old worker changed current epoch after SIGCONT: {after_cont:?}"),
+        )?;
+        let headless_after_cont = self.wait_headless(
+            Duration::from_secs(10),
+            &format!("{label} stable output after old SIGCONT"),
+            |p| p == restored,
+        )?;
+        check(
+            headless_after_cont == restored,
+            format!("{label}: old worker published/changed output"),
+        )?;
+        if proc_alive(old_pid) {
+            kill9(old_pid)?;
+        }
+        if hidden {
+            self.focus_parent_workspace(1)?;
+            self.wait_outer_matches_inner(
+                &format!("{label}-revealed"),
+                &restored,
+                Duration::from_secs(15),
+            )?;
+        } else {
+            self.wait_outer_matches_inner(
+                &format!("{label}-visible"),
+                &restored,
+                Duration::from_secs(15),
+            )?;
+        }
+        self.ensure_parent_focus()?;
+        let (key, line) = if hidden { (KEY_K, "k") } else { (KEY_J, "j") };
+        self.type_into_foot(0, &[key], line)?;
+        let after_input = self.wait_headless(
+            Duration::from_secs(15),
+            &format!("{label} continued input frame"),
+            |p| !p.is_empty(),
+        )?;
+        self.wait_outer_matches_inner(
+            &format!("{label}-input"),
+            &after_input,
+            Duration::from_secs(15),
+        )?;
+        let _ = old_win;
+        self.record(&format!(
+            "worker_sigstop_stall label={label} hidden={} old_worker_pid={old_pid} old_epoch={old_epoch} new_worker_pid={new_pid} new_epoch={:?} detect_us={detect_us} wall_recover_ms={recover_wall_ms} first_verified_frame_ms={first_frame_ms} watchdog=court_bounded_2000ms app_id={app_id} hidden_workspace=1 active_workspace_during_recovery={} focus_stolen=no hyprctl_move_used=no parent_inactivity_not_stall=yes latest_inner_restored=yes outer_matches_inner=yes inner_connections_preserved=yes old_sigcont_stale_rejected={stale_observed} old_sigcont_terminated={old_dead} old_worker_cannot_publish=yes continued_input=yes",
+            u8::from(hidden),
+            st.get("epoch"),
+            if hidden { 2 } else { 1 },
         ));
         Ok(())
     }
@@ -2887,6 +3344,7 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
         screenshots: Vec::new(),
         shortcut_inhibit_protocol: None,
         seat_proof: None,
+        hidden_rule_installed: false,
     };
     emit(
         "court_start",
@@ -2957,6 +3415,7 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
         // recreation while hidden, bounded pending, latest content on show,
         // immediate recovery on a real hidden crash.
         court.hidden_liveness_phase()?;
+        court.hidden_placement_and_stall_phase()?;
 
         // Idle worker kill: same inner connections/PIDs/contents, new outer
         // window, restored scene in both inner output and outer presentation.

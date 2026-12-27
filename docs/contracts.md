@@ -4121,7 +4121,13 @@ no nested/physical session evidence.
   authority bind the client-facing listeners, spawn its initial worker, write
   `ready`, and atomically publish `admitted`; the supervisor releases only
   after that confirmation path and never writes `admit` after observing child
-  exit. Pre-admission connection attempts to Wayland/trusted-locker/input
+  exit. In addition `release_authority_gate` writes `admit` only when the
+  authority's private `<runtime-dir>/ctl.sock` exists as a live socket (the
+  pre-admission contract requires the private ctl socket before publishing
+  `pre_admission`); if it is absent the supervisor returns without admitting and
+  re-classifies the death, so a dying fixture/authority that leaves a
+  `pre_admission` marker but no control endpoint cannot race into an
+  ambiguous release (D120; delayed pre-admission fixture regression). Pre-admission connection attempts to Wayland/trusted-locker/input
   sockets fail (the sockets do not exist/are not listening); no other
   client-accepting path exists. The gate prevents accidental/racy admission
   and is not a same-uid security sandbox (the runtime/gate dirs are owned by
@@ -4232,8 +4238,11 @@ no nested/physical session evidence.
   An authority that exits after the supervisor already observed `pre_admission`
   and released the gate (or with contradiction/unreadable evidence) is
   ambiguous and never falls back: the supervisor reaps/re-checks the child
-  immediately before writing the `admit` token so a dying authority is never
-  released post hoc.
+  immediately before writing the `admit` token and requires the authority's
+  live private `ctl.sock` socket, so a dying authority/fixture without a control
+  endpoint is never released post hoc (D120; delayed pre-admission exit
+  regression `delayed_pre_admission_exit_without_control_endpoint_never_
+  releases_gate`, bounded timeout remains fail-closed).
 
   One fallback attempt only (`FALLBACK_MAX_ATTEMPTS = 1`); fallback failure,
   early exit or health timeout fails closed with
@@ -4396,12 +4405,14 @@ no nested/physical session evidence.
   `--test-session-stall-status-after` are non-default `lab-hooks`, compiled
   out of production and verified absent by footprint/boundary checks. The
   pre-admission fixture mode `authority-pre-admission-exit` writes only the
-  deterministic gate confirmation and exits; it never opens sockets.
-  Default-suite tests: 14 pure policy unit tests (incl. the positive-basis
+  deterministic gate confirmation and exits; `authority-pre-admission-exit-
+  delayed` writes the marker, delays 0.3 s without opening `ctl.sock` or any
+  client socket, and exits; neither opens client sockets. Default-suite tests:
+  14 pure policy unit tests (incl. the positive-basis
   proof test and five-case startup taxonomy: spawn-failed permitted, confirmed
   pre-admission permitted after retirement proof, releasing/admitted fail
   closed, unknown/ambiguous fail closed, running crash requires reauth) + 6
-  fail-closed `/proc` unit tests (fake proc roots) + 15
+  fail-closed `/proc` unit tests (fake proc roots) + 16
   `tests/session_supervisor.rs` process regressions (unconfirmed death
   ambiguous, spawn-failed fallback/refusal, confirmed pre-admission no-proof
   refusal, fresh-auth pre-admission fallback + role-specific env preservation,
@@ -4413,7 +4424,8 @@ no nested/physical session evidence.
   needs reauth, surviving child retirement fail-closed + cleanup, fallback
   failure bounded no rollback, argv0 alias, pre-admission authority refuses
   Wayland/trusted-locker/input listeners until admitted, early-exit positive
-  proof contradiction matrix, and bounded retired-launch retention with
+  proof contradiction matrix, delayed pre-admission exit without control
+  endpoint never releases the gate, and bounded retired-launch retention with
   active/unproven/unrelated preservation) plus one static boundary guard.
 - **Exact definition: contract test vs real Hyprland:** the default court is a
   **labeled contract test** using `lab/session-supervisor-fixture.sh` (POSIX sh,
@@ -6118,10 +6130,23 @@ default presentation paths are unchanged.
   as a regular Wayland client to the parent compositor using `WAYLAND_DISPLAY`
   from its inherited session environment. It binds `wl_compositor`, `wl_shm`,
   `xdg_wm_base` and `wl_seat`, creates a fixed 1280×720 `xdg_toplevel` titled
-  `pikes` (app_id `pikes`, min=max 1280×720) and presents already-composed
+  `pikes` with a **stable per-session app_id** (D117: `pikes-<sid>` where
+  `<sid>` is the first ≤16 ASCII hex digits of the authority session identity,
+  e.g. `pikes-dff00bdcbc945f77`; bounded to 22 bytes, fallback `pikes` when no
+  valid session id is passed; min=max 1280×720) and presents already-composed
   XRGB8888 frames through two double-buffered memfd `wl_shm` buffers
   (2×1280×720×4 bytes), attaching/damaging/committing the surface and tracking
-  `wl_buffer.release`. Frame presentation to the parent is **asynchronous and
+  `wl_buffer.release`. The authority supplies one neutral opaque
+  `PIKES_SESSION_ID` environment value per authority session at worker spawn;
+  it is stable across every worker epoch/replacement, independent of worker
+  PID/epoch, and the authority contains no parent-compositor placement logic.
+  The replacement outer window therefore carries the same app_id, allowing the
+  parent compositor to enforce workspace placement through its existing rules.
+  The guest court configures the pinned parent Hyprland 0.57.2 rule
+  `hl.window_rule({ match = { class = "pikes-<sid>" }, workspace = "1 silent" })`
+  through `hyprctl eval` before hiding the window, so a replacement window is
+  automatically placed on the hidden workspace without focus theft or a court
+  `hyprctl` move (D117). Frame presentation to the parent is **asynchronous and
   nonblocking**: `present_frame` never waits for a parent frame callback,
   buffer release or flush; `WouldBlock` and a full buffer queue are retained as
   pending state and pumped from the worker's idle parent-event loop. Only a
@@ -6236,13 +6261,28 @@ byte-exact on the same accepted connections). `parent_acknowledged` evidence
 callback/release is observed for the presenter epoch it remains reported for
 that epoch (reset on worker replacement); it never claims the latest frame was
 displayed and never promotes to parent/physical presentation confirmation.
+**Genuine stall detection (D118):** a truly stalled worker (SIGSTOP) while
+hidden or visible is detected by the same authority IPC-completion/progress
+watchdog at its normal timeout (production default 500 ms, verified by the
+hostless `tests/integration.rs::worker_sigstop_stall_is_detected_at_default_
+timeout_and_recovers` test within 300 ms..3 s; the guest nested court uses a
+bounded `--worker-stall-ms 2000` because QEMU TCG startup cannot reliably
+meet 500 ms, and `--worker-retire-grace-ms 15000`). Detection replaces the
+worker with a new epoch/token/PID, the stable app_id keeps parent-enforced
+hidden placement, inner connections/PIDs/content are preserved, and a later
+`SIGCONT` of the old stopped worker cannot publish or attach: its input token
+is fenced and stale completions are rejected (or the authority has already
+retired it). Parent callback inactivity alone never triggers this watchdog.
 Deterministic unit tests cover the pure hidden/visible transition and the
 WouldBlock flush/socketpair recovery; the guest court hides the outer window
 (parent workspace switch) beyond the 2 s court stall interval with two
 repeated hide/show cycles, nine animated deterministic inner update frames per
 cycle, byte-exact latest content on show, bounded pending/coalesced counters,
 1.2 s idle authority/worker CPU tick and RSS sampling, unchanged
-epoch/PID/window identity, and a SIGKILL-while-hidden recovery case.
+epoch/PID/window identity, a SIGKILL-while-hidden recovery case, repeated
+hidden worker kills under the parent placement rule (no court move), and
+genuine hidden+visible SIGSTOP stall detection with old-worker SIGCONT
+fencing.
 
 **Presentation evidence levels (D108).** Evidence uses five distinct,
 precisely scoped levels: `accepted` (authority scene transaction committed),
@@ -6326,9 +6366,24 @@ pixel comparison against the inner headless output). The scenario sequence:
    transition, pending stays one coalesced frame, epoch/PID/restart counters and
    outer window identity are unchanged, wait past the 2 s authority stall
    interval, sample idle CPU ticks/RSS, then show again and assert the outer
-   window shows the latest inner frame byte-exact; finally SIGKILL the worker
-   while hidden and verify immediate recovery/restore of the latest inner
-   content with preserved inner connections/PIDs.
+   window shows the latest inner frame byte-exact. Before the hidden recovery
+   matrix the court reads the authority session identity, derives the expected
+   `pikes-<sid>`, verifies the outer `class`, and installs the parent Hyprland
+   rule `hl.window_rule({ match = { class = "pikes-<sid>" }, workspace = "1
+   silent" })`; the court performs no window move afterward. Repeated hidden
+   SIGKILLs then verify the replacement outer window is automatically placed on
+   hidden workspace 1 by that parent rule while the active parent workspace
+   remains 2, with no focus theft, no entry on the visible workspace, unchanged
+   stable app_id and inner connections/PIDs, byte-exact latest inner content
+   after reveal and continued typing. A genuine **SIGSTOP** stall of the current
+   worker is then induced both while hidden and while visible: the authority
+   watchdog detects the real stall at the bounded court timeout (2,000 ms,
+   measured ~2.002 s), replaces the worker (new epoch/PID, same stable app_id,
+   hidden placement preserved when hidden), preserves inner connections/PIDs,
+   restores latest content byte-exact on reveal, continues input, and after
+   `SIGCONT` of the old worker asserts it cannot publish or attach (stale
+   rejection or prior termination) and the current worker/epoch/output remain
+   unchanged.
 3. Kill the worker while idle, while active after a typing/commit trigger,
    and while recovering/paused (`restore_pause` with marker); each time wait
    for a new worker PID/epoch with `restoring=0`, input source reattached with
@@ -6390,16 +6445,23 @@ Hyprland 0.57.2 guest parent in the fresh court does advertise
 `zwp_keyboard_shortcuts_inhibit_manager_v1`, so focused shortcut inhibition
 and release-on-close are real guest evidence there; parents lacking the
 protocol take the honest no-global-inhibition path (protocol lifecycle still
-unit-tested), and real seat-capability hotplug removal, real parent
-backpressure induction and old-worker SIGSTOP resumption are not induced in
-guest (covered by pure/unit/socketpair and deterministic stale-connection
-regression tests instead); the hidden-parent case is induced through a real
+unit-tested), and real seat-capability hotplug removal and real parent
+backpressure induction are not induced in guest (covered by pure/unit/
+socketpair and deterministic stale-connection regression tests instead).
+Genuine hidden and visible SIGSTOP stall detection is induced in guest at the
+court's bounded 2 s watchdog (production default 500 ms is verified by the
+hostless integration test); old-worker SIGCONT resumption is covered both in
+guest and deterministically. The stable app_id and parent rule are synthetic
+guest Hyprland 0.57.2 evidence, not a general window-manager placement contract:
+Pikes contains no parent-specific placement logic and does not implement
+window rules; the hidden-parent case is induced through a real
 parent workspace switch (not every occlusion/minimize/unmap policy) and CPU
 bounds are guest TCG regression observations, not hardware real-time claims.
 Full 100k-recovery suites are not claimed to cover
-the nested feature; bounded default/Fault courts, six worker SIGKILLs across
-five scenario boundaries plus two intentional closes/explicit restarts per
-guest run are the nested evidence.
+the nested feature; bounded default/Fault courts, repeated SIGKILLs across all
+scenario boundaries, two genuine SIGSTOP stall recoveries (hidden and
+visible), and two intentional closes/explicit restarts per guest run are the
+nested evidence.
 
 ## 39. Minimal authority surface hierarchy: popups, subsurfaces, window geometry and client-side decoration (D109–D112)
 
@@ -6458,15 +6520,30 @@ guest run are the nested evidence.
   positioner, emits `repositioned(token)` then a new popup+surface configure;
   the new position applies only after ack. Reactive popups are reconstrained
   after accepted WM/layout scene changes (new configure; applied on ack).
-  `grab` validates a non-zero serial recorded when the authority delivered an
-  input event (keyboard enter/key, pointer enter/button) to a specific client
-  connection and surface through a specific bound `wl_seat` object (bounded 32
-  records). The requesting popup's connection must own the serial record, the
-  `seat` argument must be that client's live `wl_seat` object and the exact
-  seat that delivered the event (seat capability ownership), and the serial is
-  consumed on successful grab (single-use; reused, stale/unknown and
-  cross-client/wrong-seat serials raise `invalid_grab`/bad_grab code 0 on the
-  offending popup only). The popup must be unmapped/not dismissed, parent
+  `grab` authorizes a non-zero serial through a bounded, reusable **serial
+  provenance/authorization registry** in `src/core/input.rs` (D119:
+  `MAX_SERIAL_GRANTS=32`, single-use `SerialGrant` entries binding serial,
+  destination surface, connection and live bound `wl_seat` token). Each grant
+  records provenance: only genuine user actions (`PointerButtonPress`,
+  `KeyboardKeyPress`) are user-action serials; `FocusEnter` (keyboard/pointer
+  enter and focus enter) and `Notification` (releases/configures/other
+  notifications) are recorded for diagnostics but can never authorize a grab.
+  `authorize_serial` checks connection ownership, live seat token, user-action
+  provenance, and a target predicate, consuming the grant once on success
+  (reused, stale/unknown, focus-enter/notification, cross-client, wrong-seat
+  and unauthorized-target serials raise `invalid_grab`/bad_grab code 0 on the
+  offending popup only without consuming another client's record). The popup
+  grab target predicate requires the serial's surface to be in the **same
+  hierarchy root tree** as the requesting popup (parent/ancestor/descendant or
+  related node in that tree; an unrelated same-client toplevel's serial is
+  rejected even when connection and seat match; a subsurface descendant of the
+  popup parent is accepted as related). Lock transitions invalidate obsolete
+  authorization: lock engage, confirmed `Locked`, lock-owner loss and unlock
+  all clear pending grants (`clear_serial_grants`), so only fresh post-unlock
+  user-action serials authorize; seat destroy and client disconnect also clear
+  the relevant grants. This registry is the intended reusable authorization
+  mechanism for future target-bound clipboard and agent-input operations (no
+  new subsystem or protocol is added here). The popup must be unmapped/not dismissed, parent
   mapped and, for nested popups, parent popup grabbing; otherwise
   `invalid_grab` (code 0). An active grab captures pointer enter/motion/button/
   axis through the topmost mapped grabbing popup (local coordinates may fall
@@ -6565,38 +6642,54 @@ guest run are the nested evidence.
   exact pixels. Grabbing popups are dismissed on workspace switch/focus loss.
   Worker failure/replacement restores the complete flattened hierarchy from
   the authority scene with unchanged accepted connection identity and exact
-  oracle pixels. **Atomic hierarchy commits (D115):** a root commit and its
-  synchronized subsurface batch are validated/installed as one all-or-nothing
-  unit in both unlocked and locked (`Engaging`/`Locked`/`Lost`) states:
-  snapshot acquisition, candidate hierarchy, mapped-node flags and geometry
-  are staged, and `RetainCommits` validates every layer and the aggregate
-  `MAX_LAYERS` budget before mutating the retained ordinary scene. Resource
-  exhaustion (layer limit or snapshot budget) rejects the whole synchronized
-  parent+child commit: zero individual layers are retained, no half hierarchy
-  is installed, the secure lock scene/output and commit counters are unchanged,
-  new snapshots are released and callbacks complete immediately; after unlock
-  (or with room) a fresh commit succeeds. Content-only commits of an
-  already-mapped toplevel take a clone-free fast path (no hierarchy/WM clone)
-  while structural/geometry commits still use the validated candidate. All
-  rejection paths release snapshots/buffers and complete or retain frame
-  callbacks according to visible/hidden commit rules; bound queues/nodes/
-  pre-role pending edges prevent leaks.
-- **Tests and budget:** default `tests/surface_hierarchy.rs` (16 tests: popup
+  oracle pixels. **Atomic hierarchy commits (D115) and atomic removal (D119):**
+  a root commit and its synchronized subsurface batch are validated/installed
+  as one all-or-nothing unit in both unlocked and locked
+  (`Engaging`/`Locked`/`Lost`/recovering) states: snapshot acquisition,
+  candidate hierarchy, mapped-node flags and geometry are staged, and
+  `RetainCommits { layers, remove }` validates every layer, every removal key,
+  duplicate/overlapping keys, lock-scene keys and the aggregate `MAX_LAYERS`
+  budget (with removals accounted) before mutating the retained ordinary scene.
+  It removes retained entries/visible/restore-synthetic tracking and inserts
+  layers atomically, releasing old/removed snapshots only when unreferenced.
+  The locked hierarchy branch passes synchronized child unmap `remove_keys` in
+  the same `RetainCommits` transaction as parent content layers (and counts
+  removals in `hidden_commits`/state generation), so a synchronized child unmap
+  during a parent content commit while locked releases the obsolete child
+  snapshot, completes callbacks and cannot reappear after unlock unless
+  recommitted; the secure lock scene/output and commit counters stay intact and
+  worker recovery retains the consistent hierarchy. Resource exhaustion (layer
+  limit or snapshot budget) rejects the whole synchronized parent+child commit:
+  zero individual layers are retained, no half hierarchy is installed, the
+  secure lock scene/output and commit counters are unchanged, new snapshots are
+  released and callbacks complete immediately; after unlock (or with room) a
+  fresh commit succeeds. Content-only commits of an already-mapped toplevel
+  take a clone-free fast path (no hierarchy/WM clone) while structural/geometry
+  commits still use the validated candidate. All rejection paths release
+  snapshots/buffers and complete or retain frame callbacks according to
+  visible/hidden commit rules; bound queues/nodes/pre-role pending edges
+  prevent leaks.
+- **Tests and budget:** default `tests/surface_hierarchy.rs` (18 tests: popup
   anchor/gravity/offset/flip/slide/resize matrix, configure/ack errors,
   recreate/reposition/ack, nested chain/stacking/parent-destroy popup_done,
   pointer grab/outside click/Escape/parent unmap, independent clipped/scrolled
   oracle pixel checks, subsurface sync/desync/position/stacking/clipping/destroy,
   window geometry offsets/hit-testing/clamping/invalid errors, decoration
   negotiation, worker-kill recovery, WM hidden-workspace retention + grab
-  dismissal, lock dismissal/suppression/restore, protocol/limit errors); ignored
-  bounded court `tests/surface_hierarchy_court.rs` via
-  `./lab/run surface-hierarchy-court` (repeated worker SIGKILL recovery cycles,
-  exact oracle pixels, unchanged connections/PIDs, FD/RSS bounds, artifact).
-  D112 is the single deliberate measured authority/deployment budget revision
-  for this essential interoperability work; D113–D115 added popup grab serial
-  ownership/keyboard focus, parent-relative subsurface stacking and atomic
-  locked/unlocked synchronized hierarchy admission (with a clone-free
-  content-only fast path), and D116 added asynchronous hidden-presenter
-  liveness, all without a further ceiling revision (consolidated within
-  1,199 nested-presenter SLOC). Clipboard transfer remains a separate
-  follow-up and is not faked.
+  dismissal, lock dismissal/suppression/restore, protocol/limit errors,
+  locked/Engaging/Lost/recovering synchronized child-unmap removal atomicity
+  and serial provenance/relation/lock/recovery matrix); ignored bounded court
+  `tests/surface_hierarchy_court.rs` via `./lab/run surface-hierarchy-court`
+  (repeated worker SIGKILL recovery cycles, exact oracle pixels, unchanged
+  connections/PIDs, FD/RSS bounds, artifact). D112 is the single deliberate
+  measured authority/deployment budget revision for this essential
+  interoperability work; D113–D116 added popup grab serial ownership/keyboard
+  focus, parent-relative subsurface stacking, atomic locked/unlocked
+  synchronized hierarchy admission (with a clone-free content-only fast path),
+  and asynchronous hidden-presenter liveness; D117–D120 added stable session
+  app_id/parent hidden placement, hidden+visible SIGSTOP stall detection,
+  atomic locked removal, serial provenance/lock invalidation and the
+  pre-admission gate socket check, with authority/deployment ceilings unchanged
+  (the sole measured revision is nested presenter 1,200→1,225 SLOC for bounded
+  app_id derivation, measured 1,214; rationale in `docs/decisions.md`).
+  Clipboard transfer remains a separate follow-up and is not faked.

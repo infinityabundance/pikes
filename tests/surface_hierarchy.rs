@@ -13,6 +13,7 @@ use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
 const BTN_LEFT: u32 = 272;
+const KEY_A: u32 = 30;
 const KEY_ESC: u32 = 1;
 const MOD_ALT: u32 = 8;
 const KEY_2: u32 = 3;
@@ -89,6 +90,24 @@ fn map_toplevel(
     client.wait_configure(label, 1, T)?;
     client.ack_latest_configure(label)?;
     client.commit_solid(label, color, width, height)
+}
+
+fn map_parent_with_subsurface(
+    client: &mut SurfaceClient,
+    parent: usize,
+    child: usize,
+    parent_color: [u8; 4],
+    child_color: [u8; 4],
+) -> Result<(u32, u32), String> {
+    client.create_toplevel(parent, "pikes.removal.parent")?;
+    client.commit_empty(parent)?;
+    client.wait_configure(parent, 1, T)?;
+    client.ack_latest_configure(parent)?;
+    client.create_subsurface(child, parent)?;
+    client.subsurface_set_position(child, 10, 10)?;
+    client.commit_solid(child, child_color, 50, 40)?;
+    client.commit_solid(parent, parent_color, 100, 80)?;
+    Ok((client.surface_id(parent)?, client.surface_id(child)?))
 }
 
 fn open_popup(
@@ -719,6 +738,249 @@ fn popup_grab_captures_input_and_dismisses_on_outside_click_escape_and_parent_un
     sess.quit();
 }
 
+fn grab_spec() -> PositionerSpec {
+    PositionerSpec {
+        width: 40,
+        height: 30,
+        anchor_x: 10,
+        anchor_y: 10,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    }
+}
+
+fn last_key_press_serial(client: &SurfaceClient, key: u32) -> u32 {
+    client
+        .keyboard_keys()
+        .iter()
+        .rev()
+        .find(|(_, k, pressed)| *k == key && *pressed)
+        .map(|(serial, _, _)| *serial)
+        .expect("pressed keyboard serial")
+}
+
+fn expect_invalid_grab(client: &mut SurfaceClient, label: usize, serial: u32, what: &str) {
+    client.popup_grab(label, serial).expect("send grab");
+    let (code, message) = client
+        .wait_protocol_error(T)
+        .unwrap_or_else(|| panic!("{what}: expected protocol error"));
+    assert_eq!(code, 0, "{what}: xdg_popup.grab bad_grab: {message}");
+}
+
+#[test]
+fn popup_grab_serial_provenance_relation_lock_and_recovery() {
+    let spec = grab_spec();
+    // Genuine keyboard user-action serial authorizes a popup grab and survives
+    // presentation-worker replacement (authority-owned input state).
+    let (mut sess, mut client) = launch_unmanaged(true);
+    map_toplevel(&mut client, 1, RED, 100, 80).expect("map parent");
+    let parent_id = client.surface_id(1).expect("parent id");
+    client
+        .wait_until(
+            |s| s.keyboard_enters.last().copied() == Some(parent_id),
+            T,
+            "keyboard focus parent",
+        )
+        .expect("parent focus");
+    ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+    client
+        .wait_until(
+            |s| {
+                s.keyboard_keys
+                    .last()
+                    .is_some_and(|(_, k, pressed)| *k == KEY_A && *pressed)
+            },
+            T,
+            "keyboard press",
+        )
+        .expect("key press");
+    let key_serial = last_key_press_serial(&client, KEY_A);
+    ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(2, T);
+    wait_quiet(&sess, "recovered parent");
+    let _ = open_popup(&mut client, 2, 1, &spec).expect("popup after recovery");
+    client
+        .popup_grab(2, key_serial)
+        .expect("keyboard user serial accepted after worker recovery");
+    let popup_id = client.surface_id(2).expect("popup id");
+    client.commit_solid(2, BLUE, 40, 30).expect("map popup");
+    client
+        .wait_until(
+            |s| s.keyboard_enters.last().copied() == Some(popup_id),
+            T,
+            "popup focus after recovery",
+        )
+        .expect("popup focus");
+    ctl_ok(&sess, &format!("synthetic-key {KEY_ESC} pressed"));
+    ctl_ok(&sess, &format!("synthetic-key {KEY_ESC} released"));
+    client.wait_popup_done(2, 1, T).expect("popup dismissed");
+    sess.quit();
+
+    // Focus-enter notification serials (keyboard and pointer enter) are never
+    // user-action grants and cannot authorize a grab.
+    let (mut sess, mut a) = launch_unmanaged(true);
+    map_toplevel(&mut a, 1, RED, 100, 80).expect("map focus parent");
+    let a_id = a.surface_id(1).expect("a id");
+    a.wait_until(
+        |s| s.keyboard_enter_serials.last().is_some() && s.keyboard_enters.last() == Some(&a_id),
+        T,
+        "keyboard enter serial",
+    )
+    .expect("keyboard enter serial");
+    let kb_enter = *a.keyboard_enter_serials().last().expect("keyboard enter");
+    let _ = open_popup(&mut a, 2, 1, &spec).expect("keyboard enter popup");
+    expect_invalid_grab(&mut a, 2, kb_enter, "keyboard focus-enter serial");
+    drop(a);
+    let mut b = SurfaceClient::connect(&sess.socket_path, true).expect("connect pointer enter");
+    map_toplevel(&mut b, 11, BLUE, 100, 80).expect("map pointer parent");
+    ctl_ok(&sess, "synthetic-pointer-move 20 20");
+    b.wait_until(
+        |s| s.pointer_enter_serials.last().is_some(),
+        T,
+        "pointer enter serial",
+    )
+    .expect("pointer enter serial");
+    let ptr_enter = *b.pointer_enter_serials().last().expect("pointer enter");
+    let _ = open_popup(&mut b, 12, 11, &spec).expect("pointer enter popup");
+    expect_invalid_grab(&mut b, 12, ptr_enter, "pointer focus-enter serial");
+    drop(b);
+    sess.quit();
+
+    // Same client, serial delivered to an unrelated toplevel surface (different
+    // root tree) is rejected; a serial from a subsurface descendant of the
+    // popup parent is accepted as related.
+    let (mut sess, mut same) = launch_unmanaged(true);
+    map_toplevel(&mut same, 1, RED, 100, 80).expect("map related parent");
+    map_toplevel(&mut same, 2, BLUE, 100, 80).expect("map unrelated toplevel");
+    let unrelated_id = same.surface_id(2).expect("unrelated id");
+    same.wait_until(
+        |s| s.keyboard_enters.last().copied() == Some(unrelated_id),
+        T,
+        "unrelated toplevel focused",
+    )
+    .expect("unrelated focus");
+    ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+    same.wait_until(
+        |s| {
+            s.keyboard_keys
+                .last()
+                .is_some_and(|(_, k, pressed)| *k == KEY_A && *pressed)
+        },
+        T,
+        "unrelated key press",
+    )
+    .expect("unrelated key press");
+    let unrelated_serial = last_key_press_serial(&same, KEY_A);
+    ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+    let _ = open_popup(&mut same, 3, 1, &spec).expect("related popup");
+    expect_invalid_grab(
+        &mut same,
+        3,
+        unrelated_serial,
+        "same-client unrelated surface serial",
+    );
+    drop(same);
+    let mut related = SurfaceClient::connect(&sess.socket_path, true).expect("connect related");
+    map_toplevel(&mut related, 11, GREEN, 100, 80).expect("map parent");
+    related.create_subsurface(12, 11).expect("child subsurface");
+    related
+        .subsurface_set_position(12, 0, 0)
+        .expect("child pos");
+    related
+        .commit_solid(12, YELLOW, 30, 30)
+        .expect("child stage");
+    related
+        .commit_solid(11, GREEN, 100, 80)
+        .expect("parent+child");
+    let child_id = related.surface_id(12).expect("child id");
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    related
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == child_id)
+            },
+            T,
+            "pointer over child subsurface",
+        )
+        .expect("pointer over child");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+    );
+    related
+        .wait_until(|s| !s.pointer_buttons.is_empty(), T, "related button")
+        .expect("related button");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} released"),
+    );
+    related.pump(Duration::from_millis(10)).expect("pump");
+    let child_serial = last_button_serial(&related);
+    let _ = open_popup(&mut related, 13, 11, &spec).expect("popup on parent");
+    related
+        .popup_grab(13, child_serial)
+        .expect("descendant surface serial accepted as related");
+    sess.quit();
+
+    // Lock transitions invalidate obsolete grants; only post-unlock action
+    // serials authorize popups.
+    let (mut sess, mut client) = launch_unmanaged(true);
+    map_toplevel(&mut client, 1, RED, 100, 80).expect("map lock parent");
+    ctl_ok(&sess, "synthetic-pointer-move 20 20");
+    let parent_id = client.surface_id(1).expect("parent id");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == parent_id)
+            },
+            T,
+            "pointer over parent",
+        )
+        .expect("pointer over parent");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+    );
+    client
+        .wait_until(|s| !s.pointer_buttons.is_empty(), T, "prelock button")
+        .expect("prelock button");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} released"),
+    );
+    client.pump(Duration::from_millis(10)).expect("pump");
+    let prelock_serial = last_button_serial(&client);
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T).expect("lock");
+    lock.wait_locked(T).expect("locked");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked",
+    );
+    let _ = open_popup(&mut client, 2, 1, &spec).expect("post-unlock popup");
+    expect_invalid_grab(
+        &mut client,
+        2,
+        prelock_serial,
+        "pre-lock serial after unlock",
+    );
+    drop(client);
+    sess.quit();
+}
+
 #[test]
 fn popup_grab_serial_is_owned_by_client_seat_and_single_use() {
     let (mut sess, mut a) = launch_unmanaged(true);
@@ -1206,6 +1468,240 @@ fn locked_and_unlocked_synchronized_hierarchy_commits_are_atomic() {
         st["rejected_commits"],
         (rejected_lost.parse::<u64>().unwrap() + 1).to_string()
     );
+    sess.quit();
+}
+
+#[test]
+fn locked_hierarchy_removal_releases_child_and_never_resurrects() {
+    let child_bytes = 50u64 * 40 * 4;
+    let parent_scene = expected_scene(&[OracleLayer::solid(0, 0, 100, 80, BLUE)]);
+
+    // Locked phase: child unmap + parent content commit in one synchronized
+    // transaction; snapshot released, callback completes, worker recovery keeps
+    // the lock scene, unlock shows only the parent until the child recommits.
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = SurfaceClient::connect(&sess.socket_path, false).expect("connect");
+    let _ = map_parent_with_subsurface(&mut client, 1, 2, RED, GREEN).expect("map pair");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, RED),
+            OracleLayer::solid(10, 10, 50, 40, GREEN),
+        ]),
+        "parent+child",
+    );
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T).expect("lock");
+    lock.wait_locked(T).expect("locked");
+    let lock_scene = expected_scene(&[OracleLayer::solid(0, 0, 320, 240, LOCK_COL)]);
+    wait_output(&sess, &lock_scene, "locked before removal");
+    let before = sess.status();
+    let live_before: u64 = before["live_snapshot_bytes"].parse().expect("live bytes");
+    let snaps_before: usize = before["snapshots"].parse().expect("snapshots");
+    let hidden_before: u64 = before["hidden_commits"].parse().expect("hidden");
+    let commits_before: u64 = before["commits"].parse().expect("commits");
+    let rejected_before = before["rejected_commits"].clone();
+    client.commit_null(2).expect("stage child unmap");
+    client
+        .commit_solid_callback(1, BLUE, 100, 80, 901)
+        .expect("parent content + child unmap locked");
+    client.wait_callback(901, T).expect("callback completed");
+    wait_quiet(&sess, "locked removal");
+    assert_output(&sess, &lock_scene, "lock scene intact after removal");
+    let after = sess.status();
+    assert_eq!(after["rejected_commits"], rejected_before);
+    assert_eq!(
+        after["commits"].parse::<u64>().unwrap(),
+        commits_before + 1,
+        "only parent layer retained"
+    );
+    assert_eq!(
+        after["hidden_commits"].parse::<u64>().unwrap(),
+        hidden_before + 2,
+        "parent commit + child removal counted hidden"
+    );
+    assert_eq!(
+        after["snapshots"].parse::<usize>().unwrap(),
+        snaps_before - 1,
+        "obsolete child snapshot released"
+    );
+    assert_eq!(
+        after["live_snapshot_bytes"].parse::<u64>().unwrap() + child_bytes,
+        live_before,
+        "live snapshot bytes drop by released child"
+    );
+    // Worker replacement while locked restores the secure scene, then unlock
+    // shows the new parent content without resurrecting the unmapped child.
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(2, T);
+    wait_output(&sess, &lock_scene, "lock scene after worker recovery");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked",
+    );
+    wait_output(&sess, &parent_scene, "child absent after unlock");
+    client
+        .commit_solid(2, GREEN, 50, 40)
+        .expect("stage child recommit");
+    client
+        .commit_solid(1, BLUE, 100, 80)
+        .expect("parent + recommitted child");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, BLUE),
+            OracleLayer::solid(10, 10, 50, 40, GREEN),
+        ]),
+        "child returns only after recommit",
+    );
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+
+    // Engaging phase: same atomic removal keeps the secure blank scene and the
+    // retained parent survives into unlock.
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = SurfaceClient::connect(&sess.socket_path, false).expect("connect");
+    let _ = map_parent_with_subsurface(&mut client, 1, 2, RED, GREEN).expect("map pair");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, RED),
+            OracleLayer::solid(10, 10, 50, 40, GREEN),
+        ]),
+        "engaging pair",
+    );
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
+    lock.request_lock().expect("lock request");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "engaging"),
+        T,
+        "engaging",
+    );
+    let blank = expected_scene(&[OracleLayer::solid(0, 0, 320, 240, [0, 0, 0, 0xFF])]);
+    wait_output(&sess, &blank, "engaging blank");
+    let live_before: u64 = sess.status()["live_snapshot_bytes"].parse().unwrap();
+    client.commit_null(2).expect("stage engaging unmap");
+    client
+        .commit_solid_callback(1, BLUE, 100, 80, 902)
+        .expect("engaging removal commit");
+    client.wait_callback(902, T).expect("engaging callback");
+    assert_output(&sess, &blank, "engaging blank intact");
+    assert_eq!(
+        sess.status()["live_snapshot_bytes"].parse::<u64>().unwrap() + child_bytes,
+        live_before
+    );
+    lock.get_lock_surface().expect("lock surface");
+    let configure = lock.wait_lock_configure(T).expect("lock configure");
+    lock.ack_configure(configure.serial).expect("ack");
+    lock.commit_lock_solid(LOCK_COL, 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "engaging unlocked",
+    );
+    wait_output(&sess, &parent_scene, "engaging removal persists");
+    sess.quit();
+
+    // Lost phase: locked branch still applies atomic removal while retaining
+    // the secure lock scene.
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = SurfaceClient::connect(&sess.socket_path, false).expect("connect");
+    let _ = map_parent_with_subsurface(&mut client, 1, 2, RED, GREEN).expect("map pair");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, RED),
+            OracleLayer::solid(10, 10, 50, 40, GREEN),
+        ]),
+        "lost pair",
+    );
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T).expect("lock");
+    lock.wait_locked(T).expect("locked");
+    lock.destroy_lock().expect("destroy lock");
+    let _ = lock.wait_protocol_error(T).expect("invalid_destroy");
+    let lost = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("lock_retain_on_loss").is_some_and(|v| v == "1")
+        },
+        T,
+        "lost",
+    );
+    let lock_scene = expected_scene(&[OracleLayer::solid(0, 0, 320, 240, LOCK_COL)]);
+    let live_before: u64 = lost["live_snapshot_bytes"].parse().unwrap();
+    client.commit_null(2).expect("stage lost unmap");
+    client
+        .commit_solid_callback(1, BLUE, 100, 80, 903)
+        .expect("lost removal commit");
+    client.wait_callback(903, T).expect("lost callback");
+    assert_output(&sess, &lock_scene, "lost lock scene intact");
+    assert_eq!(
+        sess.status()["live_snapshot_bytes"].parse::<u64>().unwrap() + child_bytes,
+        live_before
+    );
+    sess.quit();
+
+    // Recovering phase: worker replacement while locked still accepts the
+    // atomic removal once and restores only the retained lock scene.
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = SurfaceClient::connect(&sess.socket_path, false).expect("connect");
+    let _ = map_parent_with_subsurface(&mut client, 1, 2, RED, GREEN).expect("map pair");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, RED),
+            OracleLayer::solid(10, 10, 50, 40, GREEN),
+        ]),
+        "recovering pair",
+    );
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T).expect("lock");
+    lock.wait_locked(T).expect("locked");
+    wait_quiet(&sess, "pre recovering removal");
+    sess.arm_fault("restore_pause");
+    sess.kill_worker(Signal::KILL);
+    let marker = sess.wait_fault_marker(T);
+    sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "recovering")
+                && s.get("lock_phase").is_some_and(|v| v == "locked")
+        },
+        T,
+        "locked recovering",
+    );
+    let lock_scene = expected_scene(&[OracleLayer::solid(0, 0, 320, 240, LOCK_COL)]);
+    let live_before: u64 = sess.status()["live_snapshot_bytes"].parse().unwrap();
+    client.commit_null(2).expect("stage recovering unmap");
+    client
+        .commit_solid_callback(1, BLUE, 100, 80, 904)
+        .expect("recovering removal commit");
+    client.wait_callback(904, T).expect("recovering callback");
+    assert_eq!(
+        sess.status()["live_snapshot_bytes"].parse::<u64>().unwrap() + child_bytes,
+        live_before
+    );
+    let mut release = marker.as_os_str().to_os_string();
+    release.push(".release");
+    std::fs::write(std::path::PathBuf::from(release), b"go\n").expect("release");
+    sess.wait_epoch_running(2, T);
+    wait_output(&sess, &lock_scene, "recovering lock scene");
+    lock.unlock_and_destroy().expect("unlock recovering");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "recovering unlocked",
+    );
+    wait_output(&sess, &parent_scene, "recovering removal persists");
     sess.quit();
 }
 

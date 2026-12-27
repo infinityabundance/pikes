@@ -242,10 +242,12 @@ pub struct SurfaceState {
     pub repositioned: BTreeMap<usize, Vec<u32>>,
     pub decoration_configures: BTreeMap<usize, Vec<u32>>,
     pub pointer_enters: Vec<(u32, f64, f64)>,
+    pub pointer_enter_serials: Vec<u32>,
     pub pointer_leaves: Vec<u32>,
     pub pointer_motions: Vec<(f64, f64)>,
     pub pointer_buttons: Vec<(u32, u32, bool)>,
     pub keyboard_enters: Vec<u32>,
+    pub keyboard_enter_serials: Vec<u32>,
     pub keyboard_leaves: Vec<u32>,
     pub keyboard_enter_keys: Vec<(u32, Vec<u8>)>,
     pub keyboard_keys: Vec<(u32, u32, bool)>,
@@ -425,13 +427,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for SurfaceState {
     ) {
         match event {
             wl_pointer::Event::Enter {
+                serial,
                 surface,
                 surface_x,
                 surface_y,
                 ..
-            } => state
-                .pointer_enters
-                .push((surface.id().protocol_id(), surface_x, surface_y)),
+            } => {
+                state
+                    .pointer_enters
+                    .push((surface.id().protocol_id(), surface_x, surface_y));
+                state.pointer_enter_serials.push(serial);
+            }
             wl_pointer::Event::Leave { surface, .. } => {
                 state.pointer_leaves.push(surface.id().protocol_id());
             }
@@ -465,9 +471,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for SurfaceState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, keys, .. } => {
+            wl_keyboard::Event::Enter {
+                serial,
+                surface,
+                keys,
+                ..
+            } => {
                 let id = surface.id().protocol_id();
                 state.keyboard_enters.push(id);
+                state.keyboard_enter_serials.push(serial);
                 state.keyboard_enter_keys.push((id, keys));
             }
             wl_keyboard::Event::Leave { surface, .. } => {
@@ -1385,6 +1397,10 @@ impl SurfaceClient {
         &self.state.pointer_enters
     }
 
+    pub fn pointer_enter_serials(&self) -> &[u32] {
+        &self.state.pointer_enter_serials
+    }
+
     pub fn pointer_leaves(&self) -> &[u32] {
         &self.state.pointer_leaves
     }
@@ -1399,6 +1415,10 @@ impl SurfaceClient {
 
     pub fn keyboard_enters(&self) -> &[u32] {
         &self.state.keyboard_enters
+    }
+
+    pub fn keyboard_enter_serials(&self) -> &[u32] {
+        &self.state.keyboard_enter_serials
     }
 
     pub fn keyboard_leaves(&self) -> &[u32] {

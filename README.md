@@ -2012,14 +2012,16 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   evidence is never a pass. Real waybar Pikes layer-court is separate subset
   evidence, not stock Omarchy shell behavior.
 
-## Nested presentation backend vertical slice status (D97–D102, D116)
+## Nested presentation backend vertical slice status (D97–D102, D116–D118)
 
 The replaceable worker architecture now has a non-default nested presentation
 mode: `session --presenter nested --output-size 1280x720` with
 `worker --presenter nested` (feature `nested-presenter`, using the already
 pinned `wayland-client`; no new crate and no graphics framework). The worker
 connects to the parent compositor from inherited `WAYLAND_DISPLAY`, creates a
-fixed 1280×720 `xdg_toplevel` titled `pikes`, and presents the shared software
+fixed 1280×720 `xdg_toplevel` titled `pikes` with a stable per-session app_id
+`pikes-<sid>` (derived from the authority-supplied neutral session id and
+stable across worker epochs; bounded ≤22 bytes), and presents the shared software
 worker's already-composed XRGB8888 frames through double-buffered `wl_shm`
 buffers. The authority stays neutral (only the existing presenter label/code
 and `--input-socket` plumbing; no parent Wayland logic in core/session). A
@@ -2052,21 +2054,34 @@ is pending/coalesced, at most two frame callbacks are outstanding, callback
 progress (not buffer release) is the informational 2 s visibility signal, and
 hiding the parent window via workspace switch for two cycles causes no worker
 restart/epoch advance/window recreation while retaining latest content for
-byte-exact show and immediate SIGKILL-while-hidden recovery. Fresh evidence:
-`nested-court-1798406121` (seed 20261225, PASS, guest wall 187 s) with 20 PNG
-screenshots + 60-line transcript under `lab/artifacts/nested-court-*/guest-out/`;
-default suite `test-1798406443` **355 passed/33 ignored/0 failed**; budget
-`budget-1798405989` PASS (authority 33,057/33,500, renderer 1,753/1,800,
-nested presenter 1,199/1,200, adapter 1,599/1,600, deployment 37,608/38,000;
-D113–D116 no ceiling revision). Honest limits: the parent is a
+byte-exact show and immediate SIGKILL-while-hidden recovery. D117 adds the
+stable per-session app_id and verifies parent-enforced hidden placement without
+any court `hyprctl move`: the guest parent Hyprland 0.57.2 rule
+`hl.window_rule({ match = { class = "pikes-<sid>" }, workspace = "1 silent" })`
+puts replacement windows back on hidden workspace 1 while the active workspace
+stays 2, with no focus theft/visible entry and preserved inner connections/PIDs;
+Pikes authority contains no parent placement logic. D118 adds genuine hidden
+and visible `SIGSTOP` stall detection through the normal authority watchdog
+(bounded 2 s court timeout for TCG; production default 500 ms verified hostless
+in `tests/integration.rs`), replacing the worker with a new epoch/PID and
+demonstrating that `SIGCONT` of the old worker cannot publish or attach.
+Fresh evidence: `nested-court-1798410724` (seed 20261225, PASS, guest wall
+253 s) with 29 PNG screenshots + 70-line transcript under
+`lab/artifacts/nested-court-*/guest-out/`; default suite `test-1798410524`
+**360 passed/33 ignored/0 failed**; budget `budget-1798410659` PASS (authority
+33,247/33,500, renderer 1,753/1,800, nested presenter 1,214/1,225 (sole
+measured revision 1,200→1,225 for bounded app_id derivation), adapter
+1,599/1,600, deployment 37,813/38,000). Honest limits: the parent is a
 synthetic guest Hyprland + llvmpipe + virtio-gpu under QEMU TCG, input is
 synthetic guest uinput, not a physical/host desktop; hidden is induced by
 workspace switch (not every occlusion/minimize policy), idle CPU ticks are TCG
-observations, inner lock is not parent-desktop security; no runtime resize, no
-physical GPU/scanout, no full Omarchy shell/IPC/Xwayland, no LLM; real seat
-hotplug/backpressure/SIGSTOP guest induction, full 100k and parents lacking
+observations, the guest SIGSTOP watchdog is 2 s while production 500 ms is
+hostless-verified, inner lock is not parent-desktop security, and the parent
+placement rule is synthetic guest evidence (Pikes implements no window rules);
+no runtime resize, no physical GPU/scanout, no full Omarchy shell/IPC/
+Xwayland, no LLM; real seat hotplug/backpressure, full 100k and parents lacking
 shortcut-inhibit protocol (use honest no-global-inhibition fallback) remain
-unverified/documented. See `docs/contracts.md` §38, D97–D102/D116 and the
+unverified/documented. See `docs/contracts.md` §38, D97–D102/D116–D118 and the
 `docs/evidence.md` record.
 
 ## Lab usage
@@ -2077,7 +2092,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (355 passed + 33 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (360 passed + 33 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
@@ -2093,7 +2108,7 @@ host. There is no Python anywhere.
 ./lab/run compat-gate [--self-test | --reference PATH --pikes PATH [--behavioral-evidence PATH]]  # fail-closed release compatibility gate (compat-requirements/3 predicates, compat-compare/4, compat-gate/2 + fresh paired-court provenance): required-row DIFF/UNKNOWN/missing/behavior-not-proven/provenance-invalid/version-below-floor, unclassified rows, or empty/incomplete/malformed observations/reports FAIL; --self-test is fixture-only harness contract
 ./lab/run compat-behavior  # executable behavioral court contracts for required behavioral rows; reports honest OPEN until real end-to-end probes execute (presence is never a pass)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
-./lab/run nested-court [--seed N] [--max-seconds N]  # replaceable nested 1280x720 parent-Wayland presenter court in pinned QEMU TCG guest: real Hyprland 0.57.2 parent + virtio-gpu/llvmpipe + guest uinput/evdev + guest seatd, real foot terminals + deterministic client, parent keyboard/pointer/shortcuts, six worker SIGKILLs across five scenarios with inner-session preservation vs outer-window recreation, two hidden-presenter hide/show cycles via parent workspace switch (callback-only informational visibility, bounded pending/coalescing, idle CPU/RSS, byte-exact latest on show, no restart/window recreation) + SIGKILL-while-hidden recovery, per-epoch input token fencing, intentional parent-close/Ctrl+Alt+Escape no-respawn + explicit `restart-presenter`, focused scoped shortcut inhibition/release-on-close, parent-presentation-confirmed evidence (never physical), inner lock isolation (not parent-desktop security), external Lua binding launch/recovery, log-redaction scan, screenshots/transcript artifacts (features nested-court,lab-hooks; 900 s bound)
+./lab/run nested-court [--seed N] [--max-seconds N]  # replaceable nested 1280x720 parent-Wayland presenter court in pinned QEMU TCG guest: real Hyprland 0.57.2 parent + virtio-gpu/llvmpipe + guest uinput/evdev + guest seatd, real foot terminals + deterministic client, parent keyboard/pointer/shortcuts, stable per-session app_id + parent window rule hidden placement (no court hyprctl move) across repeated hidden kills, genuine hidden+visible SIGSTOP stall detection with old-worker SIGCONT fencing, six worker SIGKILLs across scenarios with inner-session preservation vs outer-window recreation, two hidden-presenter hide/show cycles via parent workspace switch (callback-only informational visibility, bounded pending/coalescing, idle CPU/RSS, byte-exact latest on show, no restart/window recreation) + SIGKILL-while-hidden recovery, per-epoch input token fencing, intentional parent-close/Ctrl+Alt+Escape no-respawn + explicit `restart-presenter`, focused scoped shortcut inhibition/release-on-close, parent-presentation-confirmed evidence (never physical), inner lock isolation (not parent-desktop security), external Lua binding launch/recovery, log-redaction scan, screenshots/transcript artifacts (features nested-court,lab-hooks; 900 s bound)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default), WM-enabled or integrated new-path suite (release; receipts)
@@ -2285,7 +2300,7 @@ tests/
   fallback_court.rs      # ignored D51 feature-gated real foot/waybar accelerated-to-software fallback court (run via ./lab/run fallback-court)
   omarchy_adapter.rs     # M1.5 default-suite adapter state/commands/watch/fail-closed tests
   omarchy_court.rs       # ignored M1.5 real Quickshell slice + adapter + two foot + lock worker-kill recovery court (run via ./lab/run omarchy-court)
-  session_supervisor.rs  # default-suite supervisor regressions (15 tests: reauth after session start, fresh-auth startup fallback/spawn-failed/role-specific env, unique per-launch runtime ownership + preserved user XDG_RUNTIME_DIR/authority absolute WAYLAND_DISPLAY, positive early-exit proof matrix, bounded retired-launch retention, retirement fail-closed, fallback failure, argv0 alias)
+  session_supervisor.rs  # default-suite supervisor regressions (16 tests: reauth after session start, fresh-auth startup fallback/spawn-failed/role-specific env, unique per-launch runtime ownership + preserved user XDG_RUNTIME_DIR/authority absolute WAYLAND_DISPLAY, positive early-exit proof matrix, delayed pre-admission exit without control endpoint never releasing the gate, bounded retired-launch retention, retirement fail-closed, fallback failure, argv0 alias)
   control_plane.rs       # default-suite canonical control protocol: capabilities/CLI parity, inspect all targets + surface --explain, validate purity/prediction, stale/apply/events/rollback lifecycle, recovery, byte-exact restore, locked/no-wm/hostile/bounds/fairness, A→B→A presentation supersession, lock-before-presentation, pending confirmation across renderer restart
   control_plane_court.rs # ignored P1 court: real foot reversible slice + deterministic fixtures, worker recovery, byte-exact rollback pixels, supersession/window-gone, hostile/bounded requests, stalled readers, A→B→A and lock-before-presentation presentation supersession (run via ./lab/run control-plane-court)
   diagnose.rs            # default-suite canonical `diagnose` schema/alignment, session id/state generation, committed-vs-verified lock evidence, recovery counters, stalled-ctl responsiveness and schema-driven export-fixture tests
