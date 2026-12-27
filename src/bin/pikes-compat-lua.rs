@@ -363,6 +363,7 @@ impl Adapter {
             .env("HOME", &self.opts.home)
             .env("OMARCHY_PATH", &self.opts.omarchy_path)
             .env("PIKES_LUA_CONFIG_MODE", mode)
+            .env("PIKES_LUA_WORK_DIR", &self.work_dir)
             .env(
                 "PIKES_LUA_POPEN_TIMEOUT_MS",
                 self.opts.lua_timeout_ms.min(1000).to_string(),

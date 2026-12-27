@@ -250,8 +250,9 @@ Observed facts:
 
 Measured inside the bounded lab with the pinned system Lua runtime (no host
 execution; `./lab/run shell -- sh /pikes/lab/lua_audit.sh`, artifact
-`shell-1798344317`, and `./lab/run lua-adapter-court`, artifact
-`lua-adapter-court-1798345184`; D90 added trusted/discovery mode separation):
+`shell-1798353369`, and `./lab/run lua-adapter-court`, artifact
+`lua-adapter-court-1798353357`; D90 added trusted/discovery mode separation
+and D95 bounded subprocess completion status):
 
 - **Runtime pin:** `/usr/sbin/lua`, `Lua 5.5.1` (`lua 5.5.1-1` in
   `lab/image-packages.lock`; also a Hyprland 0.57.2 dependency, so Hyprland's
@@ -266,8 +267,11 @@ execution; `./lab/run shell -- sh /pikes/lab/lua_audit.sh`, artifact
   trusted live-config mode `trusted_load_status=ok`, 624 recorded lines, 252
   bind calls, and four bounded read `io.popen` probes executed
   (`omarchy-hw-aarch64-apple`, `omarchy-hw-nvidia`, `omarchy-hw-nvidia-display`,
-  `omarchy-hw-nvidia-gsp`; timeout/output cap/process-group cleanup, no write
-  popen). Both modes deny `os.execute`, write-mode `io.open` and `os.remove`;
+  `omarchy-hw-nvidia-gsp`; timeout/output cap/remainder-drain, real
+  exit/signal/timeout status preserved on `handle:close()`, process-group/temp
+  cleanup, no write popen; `lua-adapter-court-1798353357` verifies exact/cap
+  output, exit 0/7, signal 15 and bounded-timeout status+no-replay). Both modes
+  deny `os.execute`, write-mode `io.open` and `os.remove`;
   36 `io.open` calls are reads (0 write attempts); `os.execute`/`os.remove`
   executions at load time = 0. Static source occurrence counts in the pinned
   Lua are `require` 91, `io.open` 23, `package.` 14, `io.popen` 3,
@@ -341,9 +345,11 @@ execution; `./lab/run shell -- sh /pikes/lab/lua_audit.sh`, artifact
   `omarchy-cmd-terminal-cwd`, which logs a nonfatal `hyprctl: command not
   found` in the lab and falls back to `$HOME`; no `hyprctl` compatibility is
   claimed. Trusted live-config mode runs only bounded read `io.popen` probes
-  during config evaluation; discovery/audit mode never runs them, and
-  `os.execute`/write popen/write io.open/`os.remove` remain denied in both
-  modes. The adapter's config acceptance proves real Lua evaluated the
+  during config evaluation (D95 preserves real exit/signal/timeout completion
+  status on `handle:close()` while truncating over-cap output and draining the
+  remainder with process-group/temp cleanup); discovery/audit mode never runs
+  them, and `os.execute`/write popen/write io.open/`os.remove` remain denied in
+  both modes. The adapter's config acceptance proves real Lua evaluated the
   unmodified pinned config and that the validated keybinding subset was
   installed atomically; it is **not** a claim that every Omarchy config side
   effect/window rule/autostart/theme/monitor/Quickshell feature works.
@@ -392,9 +398,9 @@ Observed facts:
 | Focus grab | `PopupCard.qml:89`, `DockWindow.qml:395` → `hyprland_focus_grab_manager_v1` | **OPEN** — requires unmodified shell dock/popup focus probe |
 | Night light | `nightlight/Service.qml:51,60` + `hyprctl hyprsunset`; `hyprsunset` missing in image | **OPEN** — requires renderer/backend color transform probe |
 | Layer-shell stock shell | `PanelWindow` bar/dock/background/overlays/lock; real waybar subset court exists separately | **OPEN** for stock Omarchy shell; real waybar Pikes `layer-court` 2/2 is subset evidence only |
-| Config acceptance | `config/hypr/hyprland.lua` + 4,524-line Lua subset; reference guest minimal Lua config no configerrors | **PARTIAL** — real pinned Lua 5.5.1 external adapter loads the unmodified config (discovery `load_status=ok` 2 probes denied; trusted `trusted_load_status=ok` 4 bounded probes executed; 252 bind calls) and atomically installs 102 validated records (44 native/58 aliases); 150 binds/kinds explicitly skipped; configured table replaces defaults, unbound chords pass through; window rules/monitors/autostart/hyprctl/Quickshell/config semantics remain **OPEN** (`lua-adapter-court-1798345184`, `shell-1798344317`) |
+| Config acceptance | `config/hypr/hyprland.lua` + 4,524-line Lua subset; reference guest minimal Lua config no configerrors | **PARTIAL** — real pinned Lua 5.5.1 external adapter loads the unmodified config (discovery `load_status=ok` 2 probes denied; trusted `trusted_load_status=ok` 4 bounded probes executed; 252 bind calls) and atomically installs 102 validated records (44 native/58 aliases); 150 binds/kinds explicitly skipped; configured table replaces defaults, unbound chords pass through; window rules/monitors/autostart/hyprctl/Quickshell/config semantics remain **OPEN** (`lua-adapter-court-1798353357`, `shell-1798353369`) |
 | Hyprland IPC semantic | `.socket`/`.socket2`, `hyprctl` commands and `omarchy-shell` IPC observed; agent has none of these endpoints | **OPEN** — Pikes native adapter is not Hyprland IPC |
-| Fullscreen/focus reference behavior | Pinned Hyprland 0.57.2 guest probe `compat-court-1798344589` (two real foot clients, temporary probe script reverted) | **OBSERVED (reference only)** — fullscreen foot2 made foot1 `visible=false`/`acceptsInput=false`; explicit `hl.dsp.focus({ window = "class:compat-foot" })` returned ok and automatically unfullscreened foot2 (`fullscreen=0`) restoring tiled rects. Pikes D91 chooses conservative reject/no-op for obscured focus instead of implicit unfullscreen (no Hyprland parity claim) |
+| Fullscreen/focus reference behavior | Pinned Hyprland 0.57.2 guest probe `compat-court-1798353205` (real foot A/B/C; default minimal config vs unmodified pinned Omarchy config loaded read-only, `omarchy_config_ready=1`/empty configerrors) | **REFERENCE OBSERVED / PIKES D96 IMPLEMENTED** — pinned Omarchy config sets `misc:on_focus_under_fullscreen = int: 1 set: true`: explicit focus A from fullscreen B makes A `fullscreen=2` at 0,0 active and B `fullscreen=0` tiled; mapping C behind fullscreen B makes C `fullscreen=2` focused; focusing A transfers fullscreen to A and unfullscreens C. Default minimal Hyprland config sets option int 2 (`set: false`) and only unfullscreens B without transferring fullscreen. Pikes implements option-1 takeover atomically (explicit/window/cycle/directional/API focus, rollback and worker recovery) and retains D91's map-behind-fullscreen no-steal rule, an explicit documented difference from pinned Hyprland+Omarchy; limited probe scope, no full shell/IPC/Xwayland/physical-GPU parity claim |
 
 Executable contract lines live in `lab/compat_behavior_court.sh`
 (`./lab/run compat-behavior`, currently `result=OPEN open=9 pass=0`). Presence
@@ -419,14 +425,18 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   authority still links no Lua runtime, no `hyprctl`/IPC event socket, no
   QML/Quickshell engine and no arbitrary command execution. Trusted live-config
   mode permits only bounded read `io.popen` probes inside the adapter process
-  (timeout/output cap/process-group cleanup); discovery/audit mode denies them
+  (timeout/output cap/remainder-drain, real exit/signal/timeout completion
+  status on `handle:close()`, process-group/temp cleanup); discovery/audit mode denies them
   without execution, `os.execute`/write popen/write io.open/`os.remove` remain
   denied in both modes, no binding-table clear/removal operation exists, and
   renderer recovery never replays side effects. Full unmodified Omarchy config
   compatibility (all dispatch/global callbacks, window rules, monitors,
   animations, autostart, `hyprctl`, Quickshell, PAM/lock UI) remains OPEN.
-- The Hyprland 0.57.2 fullscreen/focus observation (`compat-court-1798344589`)
-  came from a temporary local guest probe script that was reverted; it is one
-  reference observation (QEMU TCG, two foot clients), not a committed reference
-  court or a Hyprland parity claim. Pikes D91 uses conservative obscured-focus
-  rejection/no-op instead of implicit unfullscreen.
+- The Hyprland 0.57.2 fullscreen/focus observation (`compat-court-1798353205`)
+  is a committed `lab/compat_court.sh` guest probe (QEMU TCG, three real foot
+  clients, default minimal config vs unmodified pinned Omarchy config). It is
+  one bounded reference observation, not full Omarchy shell/Quickshell/IPC/
+  autostart/Xwayland runtime or a Hyprland parity claim; the compat gate
+  remains FAIL honestly. Pikes D96 implements the pinned-Omarchy option-1
+  fullscreen takeover while intentionally retaining its map-behind-fullscreen
+  no-steal rule (a documented difference).

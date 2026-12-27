@@ -11,8 +11,10 @@
 --     returns nil, write-mode io.open and os.remove are denied.
 --   trusted live config (PIKES_LUA_CONFIG_MODE=trusted, set only by the
 --     external adapter): read-mode io.popen runs the command bounded by a
---     timeout, output cap and adapter process-group cleanup; write-mode popen,
---     os.execute, write-mode io.open and os.remove remain denied.
+--     timeout, output cap (first bytes returned, remainder drained), preserved
+--     exit/signal/timeout completion status on handle:close(), and adapter
+--     process-group cleanup; write-mode popen, os.execute, write-mode io.open
+--     and os.remove remain denied.
 -- Callbacks are recorded but not executed. Real Lua 5.5.1 evaluates the config;
 -- only the host API objects are provided here.
 
@@ -45,6 +47,7 @@ local function env_number(name, default, min, max)
 end
 local POPEN_TIMEOUT_MS = env_number("PIKES_LUA_POPEN_TIMEOUT_MS", 1000, 100, 30000)
 local POPEN_MAX_BYTES = env_number("PIKES_LUA_POPEN_MAX_BYTES", 65536, 64, 524288)
+local POPEN_TMP = real_os_getenv("PIKES_LUA_WORK_DIR") or "/tmp"
 
 local function shell_quote(value)
   return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
@@ -616,9 +619,21 @@ io.popen = function(command, mode)
     rec("io.popen_denied", command, shown_mode)
     return nil
   end
-  local wrapped = "timeout --foreground -s KILL " .. string.format("%.3fs", POPEN_TIMEOUT_MS / 1000)
+  -- Direct bounded subprocess: run under timeout (TERM, then bounded KILL),
+  -- keep only the first POPEN_MAX_BYTES on the pipe while draining the rest,
+  -- capture the command's status in a private temp file and exit with it.
+  -- Shell status 128+N is re-raised as signal N so Lua handle:close() sees
+  -- the same exit/signal/timeout completion status as a direct popen.
+  local wrapped = "d=$(mktemp -d " .. shell_quote(POPEN_TMP .. "/popen.XXXXXX")
+    .. ") || exit 125; trap 'rm -rf \"$d\"' EXIT; "
+    .. "( timeout --foreground -s TERM -k 0.2 "
+    .. string.format("%.3fs", POPEN_TIMEOUT_MS / 1000)
     .. " sh -c " .. shell_quote(command)
-    .. " | head -c " .. tostring(POPEN_MAX_BYTES)
+    .. "; rc=$?; printf '%s\\n' \"$rc\" > \"$d/rc\" )"
+    .. " | { head -c " .. tostring(POPEN_MAX_BYTES) .. "; cat >/dev/null; }; "
+    .. "rc=1; [ -f \"$d/rc\" ] && rc=$(cat \"$d/rc\"); rm -rf \"$d\"; "
+    .. "if [ \"${rc:-1}\" -gt 128 ] && [ \"${rc:-1}\" -lt 193 ]; then "
+    .. "kill -$((rc - 128)) $$; fi; exit \"${rc:-1}\""
   local handle, err = real_io_popen(wrapped, "r")
   if not handle then
     rec("io.popen_error", command, tostring(err))

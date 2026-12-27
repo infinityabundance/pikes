@@ -36,10 +36,15 @@
 //!   unchanged (no wrap; no focus is also unchanged).
 //! - Focus visibility invariant: a focused window must not be completely
 //!   covered by a higher-stacked visible regular window (in particular a
-//!   fullscreen window covers every window below it). Focus commands skip or
-//!   reject obscured targets; mapping/toggling/moving recomputes the focused
-//!   window to the topmost focusable window when the remembered focus becomes
-//!   obscured, so keyboard input is never routed to a completely hidden window.
+//!   fullscreen window covers every window below it), and must have a
+//!   presentable non-empty rect within the output. Explicit focus commands
+//!   (`FocusWindow`, `FocusPrev/Next`, `FocusDirection`) take over fullscreen:
+//!   they atomically clear the covering fullscreen window(s) and transfer
+//!   fullscreen to the focused target in one reducer transition. Mapping/
+//!   toggling/moving recomputes the focused window to the topmost focusable
+//!   window when the remembered focus becomes obscured, so keyboard input is
+//!   never routed to a completely hidden window; mapping behind fullscreen
+//!   never steals focus.
 //! - `MoveToWorkspace { window, target, follow }` removes the target from its
 //!   source workspace and appends it to `target` in one atomic reducer step.
 //!   With `follow` the active workspace switches to `target` in the same step
@@ -582,6 +587,48 @@ impl Wm {
         f(layout)
     }
 
+    fn presentable(rect: TileRect, output: TileRect) -> bool {
+        if rect.is_empty() || output.is_empty() {
+            return false;
+        }
+        let x0 = i64::from(rect.x);
+        let y0 = i64::from(rect.y);
+        let x1 = x0.saturating_add(i64::from(rect.width));
+        let y1 = y0.saturating_add(i64::from(rect.height));
+        let ox0 = i64::from(output.x);
+        let oy0 = i64::from(output.y);
+        let ox1 = ox0.saturating_add(i64::from(output.width));
+        let oy1 = oy0.saturating_add(i64::from(output.height));
+        x0 >= ox0 && y0 >= oy0 && x1 <= ox1 && y1 <= oy1
+    }
+
+    fn layout_rect_in(
+        &self,
+        surface: SurfaceKey,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> Option<TileRect> {
+        self.with_layout(workspace, output, area, |layout| {
+            layout
+                .iter()
+                .find_map(|(key, rect)| (*key == surface).then_some(*rect))
+        })
+    }
+
+    fn is_presentable_in(
+        &self,
+        surface: SurfaceKey,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        self.workspace_of(surface) == Some(workspace)
+            && self
+                .layout_rect_in(surface, workspace, output, area)
+                .is_some_and(|rect| Self::presentable(rect, output))
+    }
+
     /// Whether `surface` is completely obscured (or has no presentable rect)
     /// on its workspace by any higher-stacked visible regular window.
     pub fn is_obscured_in(&self, surface: SurfaceKey, output: TileRect, area: TileRect) -> bool {
@@ -599,7 +646,7 @@ impl Wm {
             else {
                 return true;
             };
-            if rect.is_empty() {
+            if !Self::presentable(rect, output) {
                 return true;
             }
             stacked[index + 1..].iter().any(|higher| {
@@ -619,6 +666,95 @@ impl Wm {
         area: TileRect,
     ) -> bool {
         self.workspace_of(surface) == Some(workspace) && !self.is_obscured_in(surface, output, area)
+    }
+
+    /// Fullscreen takeover plan: when `surface` has a presentable rect and is
+    /// obscured only by higher-stacked fullscreen windows, return those windows
+    /// if clearing their fullscreen flag and transferring fullscreen to
+    /// `surface` makes it focusable.
+    fn reveal_plan_in(
+        &self,
+        surface: SurfaceKey,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> Option<Vec<SurfaceKey>> {
+        let rect = self.layout_rect_in(surface, workspace, output, area)?;
+        if !Self::presentable(rect, output) {
+            return None;
+        }
+        let stacked = self.stacked_windows(workspace);
+        let index = stacked.iter().position(|key| *key == surface)?;
+        let mut targets = Vec::new();
+        for higher in &stacked[index + 1..] {
+            let Some(other) = self.layout_rect_in(*higher, workspace, output, area) else {
+                continue;
+            };
+            if !Self::covers(other, rect) {
+                continue;
+            }
+            if !self.windows.get(higher).is_some_and(|meta| meta.fullscreen) {
+                return None;
+            }
+            targets.push(*higher);
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        let mut trial = self.clone();
+        for key in &targets {
+            if let Some(meta) = trial.windows.get_mut(key) {
+                meta.fullscreen = false;
+            }
+        }
+        if let Some(meta) = trial.windows.get_mut(&surface) {
+            meta.fullscreen = true;
+        }
+        trial.note_layout_intent();
+        trial
+            .is_focusable_in(surface, workspace, output, area)
+            .then_some(targets)
+    }
+
+    /// Atomically transfer fullscreen from covering fullscreen windows to
+    /// `surface` so it becomes focusable. `Some(true)` means fullscreen state
+    /// changed, `Some(false)` means `surface` was already focusable, `None`
+    /// means it cannot be focused.
+    fn take_over_focus_in(
+        &mut self,
+        surface: SurfaceKey,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> Option<bool> {
+        if self.is_focusable_in(surface, workspace, output, area) {
+            return Some(false);
+        }
+        let targets = self.reveal_plan_in(surface, workspace, output, area)?;
+        for key in targets {
+            if let Some(meta) = self.windows.get_mut(&key) {
+                meta.fullscreen = false;
+            }
+        }
+        if let Some(meta) = self.windows.get_mut(&surface) {
+            meta.fullscreen = true;
+        }
+        self.note_layout_intent();
+        self.is_focusable_in(surface, workspace, output, area)
+            .then_some(true)
+    }
+
+    fn can_take_over_focus_in(
+        &self,
+        surface: SurfaceKey,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        self.is_focusable_in(surface, workspace, output, area)
+            || self
+                .reveal_plan_in(surface, workspace, output, area)
+                .is_some()
     }
 
     fn fallback_focus_in(
@@ -773,8 +909,9 @@ impl Wm {
         }
     }
 
-    /// Track a newly mapped toplevel on the current workspace.
-    pub fn map_window(&mut self, surface: SurfaceKey, out_w: u32, out_h: u32) -> bool {
+    /// Track a newly mapped toplevel on the current workspace using the same
+    /// output and usable-area geometry as scene/input/configure construction.
+    pub fn map_window_in(&mut self, surface: SurfaceKey, output: TileRect, area: TileRect) -> bool {
         if self.windows.contains_key(&surface) || self.is_full() {
             return false;
         }
@@ -793,9 +930,14 @@ impl Wm {
             },
         );
         self.note_layout_intent();
-        let output = TileRect::new(0, 0, out_w, out_h);
-        self.enforce_focus_visibility(output, output);
+        self.enforce_focus_visibility(output, area);
         true
+    }
+
+    /// Track a newly mapped toplevel using the legacy full-output area.
+    pub fn map_window(&mut self, surface: SurfaceKey, out_w: u32, out_h: u32) -> bool {
+        let output = TileRect::new(0, 0, out_w, out_h);
+        self.map_window_in(surface, output, output)
     }
 
     /// Remove a window from its workspace (destroy/unmap/disconnect). Focus
@@ -871,7 +1013,7 @@ impl Wm {
             .workspace_windows(current)
             .iter()
             .copied()
-            .filter(|key| self.is_focusable_in(*key, current, output, area))
+            .filter(|key| self.can_take_over_focus_in(*key, current, output, area))
             .collect();
         let n = candidates.len();
         if n == 0 {
@@ -887,6 +1029,12 @@ impl Wm {
         };
         let next = candidates[next_index];
         if self.workspaces.get(current).and_then(|ws| ws.focused) == Some(next) {
+            return false;
+        }
+        if self
+            .take_over_focus_in(next, current, output, area)
+            .is_none()
+        {
             return false;
         }
         if let Some(ws) = self.workspaces.get_mut(current) {
@@ -946,9 +1094,15 @@ impl Wm {
         direction: Direction,
         output: TileRect,
         area: TileRect,
+        allow_takeover: bool,
     ) -> Option<SurfaceKey> {
         let workspace = self.workspace_of(surface)?;
-        if !self.is_focusable_in(surface, workspace, output, area) {
+        let source_ok = if allow_takeover {
+            self.is_focusable_in(surface, workspace, output, area)
+        } else {
+            self.is_presentable_in(surface, workspace, output, area)
+        };
+        if !source_ok {
             return None;
         }
         let layout = self.layout_in_output(workspace, output, area);
@@ -959,10 +1113,15 @@ impl Wm {
         let src_cy = i64::from(source.y) * 2 + i64::from(source.height);
         let mut best: Option<(SurfaceKey, i64, i64, usize)> = None;
         for (index, (key, rect)) in layout.iter().enumerate() {
-            if *key == surface
-                || rect.is_empty()
-                || !self.is_focusable_in(*key, workspace, output, area)
-            {
+            if *key == surface || rect.is_empty() {
+                continue;
+            }
+            let candidate_ok = if allow_takeover {
+                self.can_take_over_focus_in(*key, workspace, output, area)
+            } else {
+                self.is_presentable_in(*key, workspace, output, area)
+            };
+            if !candidate_ok {
                 continue;
             }
             let cx = i64::from(rect.x) * 2 + i64::from(rect.width);
@@ -998,15 +1157,22 @@ impl Wm {
         let Some(source) = self.focused() else {
             return false;
         };
-        let Some(target) = self.directional_neighbor(source, direction, output, area) else {
+        let current = self.current;
+        let Some(target) = self.directional_neighbor(source, direction, output, area, true) else {
             return false;
         };
-        let Some(ws) = self.workspaces.get_mut(self.current) else {
-            return false;
-        };
-        if ws.focused == Some(target) {
+        if self.workspaces.get(current).and_then(|ws| ws.focused) == Some(target) {
             return false;
         }
+        if self
+            .take_over_focus_in(target, current, output, area)
+            .is_none()
+        {
+            return false;
+        }
+        let Some(ws) = self.workspaces.get_mut(current) else {
+            return false;
+        };
         ws.focused = Some(target);
         true
     }
@@ -1023,7 +1189,8 @@ impl Wm {
         let Some(surface) = self.resolve_target(window) else {
             return false;
         };
-        let Some(neighbor) = self.directional_neighbor(surface, direction, output, area) else {
+        let Some(neighbor) = self.directional_neighbor(surface, direction, output, area, false)
+        else {
             return false;
         };
         let Some(workspace) = self.workspace_of(surface) else {
@@ -1055,10 +1222,10 @@ impl Wm {
         let Some(meta) = self.windows.get(&surface).copied() else {
             return false;
         };
-        if !self.is_focusable_in(surface, meta.workspace, output, area) {
+        let Some(mut changed) = self.take_over_focus_in(surface, meta.workspace, output, area)
+        else {
             return false;
-        }
-        let mut changed = false;
+        };
         if meta.workspace != self.current {
             self.current = meta.workspace;
             changed = true;
@@ -1314,16 +1481,17 @@ impl Wm {
     }
 
     /// Restore focus to a still-tracked window on its workspace when the
-    /// workspace is current (used after lock unlock restoration).
-    pub fn focus_surface(&mut self, surface: SurfaceKey) -> bool {
+    /// workspace is current, using explicit output/usable geometry.
+    pub fn focus_surface_in(
+        &mut self,
+        surface: SurfaceKey,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
         let Some(workspace) = self.workspace_of(surface) else {
             return false;
         };
-        if workspace != self.current {
-            return false;
-        }
-        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
-        if self.is_obscured_in(surface, output, output) {
+        if workspace != self.current || !self.is_focusable_in(surface, workspace, output, area) {
             return false;
         }
         let Some(ws) = self.workspaces.get_mut(workspace) else {
@@ -1334,6 +1502,12 @@ impl Wm {
         }
         ws.focused = Some(surface);
         true
+    }
+
+    /// Restore focus using the legacy full-output area.
+    pub fn focus_surface(&mut self, surface: SurfaceKey) -> bool {
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.focus_surface_in(surface, output, output)
     }
 
     /// Copy the live transient consumed-key set from `other`.
@@ -1957,7 +2131,7 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_focus_invariant_blocks_obscured_targets() {
+    fn fullscreen_focus_takeover_transfers_fullscreen_atomically_and_preserves_invariant() {
         let output = TileRect::new(0, 0, 320, 240);
         let mut wm = Wm::new();
         wm.map_window(key(1), 320, 240);
@@ -1971,35 +2145,123 @@ mod tests {
         assert_eq!(wm.focused(), Some(key(1)));
         assert!(wm.is_obscured_in(key(2), output, output));
         assert!(!wm.is_obscured_in(key(1), output, output));
-        // No focus command may route keyboard input to the obscured window.
-        assert_eq!(
-            wm.apply_command_in(WmCommand::FocusWindow(key(2)), output, output),
-            CommandOutcome::Unchanged
-        );
-        assert!(!wm
-            .apply_command_in(WmCommand::FocusPrev, output, output)
-            .changed());
-        assert!(!wm
-            .apply_command_in(WmCommand::FocusNext, output, output)
-            .changed());
-        assert!(!wm
-            .apply_command_in(WmCommand::FocusDirection(Direction::Right), output, output)
-            .changed());
-        assert_eq!(wm.focused(), Some(key(1)));
         // Mapping another window while fullscreen keeps focus on the visible
         // fullscreen window and marks the new window obscured.
         assert!(wm.map_window(key(3), 320, 240));
         assert_eq!(wm.focused(), Some(key(1)));
         assert!(wm.is_obscured_in(key(3), output, output));
-        // Leaving fullscreen makes the tiled windows visible/focusable again.
+        assert!(wm.is_fullscreen(key(1)));
+        // Explicit focus takeover transfers fullscreen to the target atomically.
+        assert_eq!(
+            wm.apply_command_in(WmCommand::FocusWindow(key(2)), output, output),
+            CommandOutcome::Changed
+        );
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(!wm.is_fullscreen(key(1)));
+        assert!(wm.is_fullscreen(key(2)));
+        assert!(!wm.is_obscured_in(key(2), output, output));
+        // Cycle and directional focus take over the same way.
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(key(3))), output, output)
+            .changed());
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert!(wm.is_fullscreen(key(3)));
+        let before = wm.layout_version();
+        assert!(wm
+            .apply_command_in(WmCommand::FocusNext, output, output)
+            .changed());
+        assert!(wm.layout_version() > before);
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert!(wm.is_fullscreen(key(1)));
+        assert!(!wm.is_fullscreen(key(2)));
+        assert!(!wm.is_fullscreen(key(3)));
         assert!(wm
             .apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, output)
             .changed());
-        assert!(!wm.is_obscured_in(key(2), output, output));
+        assert!(!wm.is_fullscreen(key(1)));
+        assert_eq!(wm.focused(), Some(key(1)));
         assert!(wm
-            .apply_command_in(WmCommand::FocusWindow(key(2)), output, output)
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(key(3))), output, output)
             .changed());
-        assert_eq!(wm.focused(), Some(key(2)));
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert!(wm
+            .apply_command_in(WmCommand::FocusDirection(Direction::Left), output, output)
+            .changed());
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert!(wm.is_fullscreen(key(1)));
+        assert!(!wm.is_fullscreen(key(3)));
+        // Swap never moves focus onto an obscured window under fullscreen.
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(key(2))), output, output)
+            .changed());
+        let focused = wm.focused().expect("fullscreen focus");
+        assert_eq!(focused, key(2));
+        assert!(wm.is_fullscreen(focused));
+        let _ = wm.apply_command_in(WmCommand::SwapNext, output, output);
+        assert_eq!(wm.focused(), Some(focused));
+        assert!(wm.is_fullscreen(focused));
+        // Leaving fullscreen on each fullscreen window restores tiled focus.
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(focused)), output, output)
+            .changed());
+        let focused = wm.focused().expect("remaining fullscreen focus");
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(focused)), output, output)
+            .changed());
+        assert!(wm.focused().is_some());
+        for key in [key(1), key(2), key(3)] {
+            assert!(!wm.is_obscured_in(key, output, output));
+            assert!(!wm.is_fullscreen(key));
+        }
+    }
+
+    #[test]
+    fn usable_area_geometry_controls_map_and_focus_presentability() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut zero = Wm::new();
+        let empty = TileRect::new(0, 240, 320, 0);
+        assert!(zero.map_window_in(key(1), output, empty));
+        assert_eq!(zero.focused(), None);
+        assert_eq!(
+            zero.rect_for(key(1), output, empty),
+            Some(TileRect::default())
+        );
+        assert!(zero.is_obscured_in(key(1), output, empty));
+        assert!(!zero
+            .apply_command_in(WmCommand::FocusNext, output, empty)
+            .changed());
+        assert!(!zero
+            .apply_command_in(WmCommand::FocusWindow(key(1)), output, empty)
+            .changed());
+        // Fullscreen covers the full output even with exhausted usable area.
+        assert!(zero
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, empty)
+            .changed());
+        assert_eq!(zero.focused(), Some(key(1)));
+        assert_eq!(zero.rect_for(key(1), output, empty), Some(output));
+        assert!(zero
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, empty)
+            .changed());
+        assert_eq!(zero.focused(), None);
+        // Very narrow usable area: only the last non-empty column is focusable.
+        let narrow = TileRect::new(0, 0, 1, 10);
+        let mut tiny = Wm::new();
+        assert!(tiny.map_window_in(key(1), output, narrow));
+        assert!(tiny.map_window_in(key(2), output, narrow));
+        assert_eq!(tiny.focused(), Some(key(2)));
+        assert!(tiny.is_obscured_in(key(1), output, narrow));
+        assert!(!tiny
+            .apply_command_in(WmCommand::FocusWindow(key(1)), output, narrow)
+            .changed());
+        assert!(!tiny
+            .apply_command_in(WmCommand::FocusPrev, output, narrow)
+            .changed());
+        // Off-output/negative-area geometry is never focusable.
+        let off = TileRect::new(400, 0, 10, 10);
+        let mut outside = Wm::new();
+        assert!(outside.map_window_in(key(9), output, off));
+        assert_eq!(outside.focused(), None);
+        assert!(outside.is_obscured_in(key(9), output, off));
     }
 
     fn assert_layout_matches_uncached_oracle(wm: &Wm, output: TileRect, area: TileRect) {

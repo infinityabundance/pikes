@@ -3319,15 +3319,6 @@ fn control_plane_follow_move_and_fullscreen_focus_invariant() {
         color: COL_A,
     }]);
     sess.wait_output_raw(1, &expected_a_full, T, "fullscreen A covers output");
-    let focus_b = ControlAction::FocusWindow { window_id: id_b };
-    let validate_b = validate_action(&sess, focus_b, l, &session);
-    assert!(!bool_field(&validate_b, "valid"));
-    assert!(array_field(&validate_b, "validation_errors")
-        .iter()
-        .any(|code| code.as_str() == Some("no_change")));
-    let apply_b = apply_action(&sess, focus_b, l, &session);
-    assert!(!bool_field(&apply_b, "ok"));
-    assert_eq!(str_field(&apply_b, "error"), "no_change");
     let direction = ControlAction::FocusDirection {
         window_id: id_a,
         direction: pikes::core::wm::Direction::Right,
@@ -3337,11 +3328,77 @@ fn control_plane_follow_move_and_fullscreen_focus_invariant() {
     assert!(array_field(&validate_dir, "validation_errors")
         .iter()
         .any(|code| code.as_str() == Some("no_target")));
-    let unchanged = inspect_workspace(&sess);
-    assert_eq!(layout_gen(&unchanged), l);
-    assert_eq!(str_field(&unchanged, "focus"), key_a);
-    assert!(bool_field(window_by_key(&unchanged, &key_a), "fullscreen"));
-    sess.wait_output_raw(1, &expected_a_full, T, "rejected focus keeps A");
+    // Explicit focus.window targeting obscured B takes over fullscreen: it
+    // validates as one atomic layout transaction, clears A and transfers
+    // fullscreen to B.
+    let focus_b = ControlAction::FocusWindow { window_id: id_b };
+    let validate_b = validate_action(&sess, focus_b, l, &session);
+    assert!(
+        bool_field(&validate_b, "valid"),
+        "focus B takeover validate: {validate_b:?}"
+    );
+    assert_eq!(u64_field(&validate_b, "predicted_layout_generation"), l + 1);
+    let delta = validate_b.field("delta").expect("takeover delta");
+    assert_eq!(str_field(delta, "focus_before"), key_a);
+    assert_eq!(str_field(delta, "focus_after"), key_b);
+    let apply_b = apply_action(&sess, focus_b, l, &session);
+    assert!(
+        bool_field(&apply_b, "ok"),
+        "focus B takeover apply: {apply_b:?}"
+    );
+    let txn_takeover = u64_field(&apply_b, "txn");
+    assert_eq!(u64_field(&apply_b, "committed_layout_generation"), l + 1);
+    l += 1;
+    wait_quiet(&sess, "quiet after focus takeover");
+    let taken = inspect_workspace(&sess);
+    assert_eq!(str_field(&taken, "focus"), key_b);
+    assert!(!bool_field(window_by_key(&taken, &key_a), "fullscreen"));
+    assert!(bool_field(window_by_key(&taken, &key_b), "fullscreen"));
+    assert!(bool_field(window_by_key(&taken, &key_a), "visible"));
+    assert!(bool_field(window_by_key(&taken, &key_b), "visible"));
+    assert_eq!(layout_gen(&taken), l);
+    sess.wait_output_raw(1, &expected_b_full, T, "takeover fullscreens B");
+    let b_keys = b.key_events().len();
+    let press = sess.ctl(&format!("synthetic-key {KEY_X} pressed"));
+    assert!(press.starts_with("ok"), "key press after takeover: {press}");
+    let release = sess.ctl(&format!("synthetic-key {KEY_X} released"));
+    assert!(
+        release.starts_with("ok"),
+        "key release after takeover: {release}"
+    );
+    b.wait_key_count(b_keys + 2, T)
+        .expect("takeover focuses input on B");
+    // Worker kill/restore preserves the takeover result without advancing the
+    // layout generation; rollback then restores fullscreen A exactly.
+    let epoch_before = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker recovery after takeover",
+    );
+    assert_eq!(recovered["wm_focus"], key_b);
+    wait_quiet(&sess, "quiet after takeover recovery");
+    assert_eq!(layout_gen(&inspect_workspace(&sess)), l);
+    sess.wait_output_raw(1, &expected_b_full, T, "takeover result restored");
+    let rollback = rollback_action(&sess, txn_takeover, l, &session);
+    assert!(
+        bool_field(&rollback, "ok"),
+        "takeover rollback: {rollback:?}"
+    );
+    l += 1;
+    wait_quiet(&sess, "quiet after takeover rollback");
+    let restored = inspect_workspace(&sess);
+    assert_eq!(str_field(&restored, "focus"), key_a);
+    assert!(bool_field(window_by_key(&restored, &key_a), "fullscreen"));
+    sess.wait_output_raw(1, &expected_a_full, T, "rollback restores fullscreen A");
 
     // Leaving fullscreen makes B focusable through the API again.
     let unfull = ControlAction::ToggleFullscreen { window_id: id_a };

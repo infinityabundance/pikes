@@ -1445,6 +1445,14 @@ run_guest() {
     cp -aL /usr/share/xkeyboard-config-2/. "$_rt/xkb/" 2>/dev/null || true
     cp -aL /usr/share/X11/locale/. "$_rt/x11-locale/" 2>/dev/null || true
     cp -aL /usr/share/libinput/. "$_rt/libinput/" 2>/dev/null || true
+    # Stage the pinned Omarchy Hyprland config (read-only fixture copy) so the
+    # guest can attempt the actual pinned configuration alongside the minimal
+    # default-config reference run.
+    mkdir -p "$_rt/omarchy/config" "$_rt/omarchy/default/omarchy"
+    cp -aL /usr/share/omarchy/config/hypr "$_rt/omarchy/config/" 2>/dev/null || true
+    cp -aL /usr/share/omarchy/default/hypr "$_rt/omarchy/default/" 2>/dev/null || true
+    cp -L /usr/share/omarchy/default/omarchy/shortcuts \
+        "$_rt/omarchy/default/omarchy/shortcuts" 2>/dev/null || true
     # Stage closure of Mesa EGL vendor and DRI swrast driver too.
     [ -f /usr/lib/libEGL_mesa.so.0 ] && stage_lib_closure /usr/lib/libEGL_mesa.so.0 "$_rt/lib" || true
     # Recent Mesa DRI drivers may be symlinks into /usr/lib/mesa-dri or contain
@@ -1583,6 +1591,72 @@ set -u
 export PATH=/bin:/mnt/runtime
 R=/mnt/runtime
 say() { echo "PIKES-COMPAT: $*"; }
+# Normalize hyprctl clients output for the fullscreen/focus reference probe.
+emit_fs_clients() {
+    _lbl=$1
+    hyprctl clients > /tmp/fs-clients.txt 2>/dev/null || true
+    awk -v lbl="$_lbl" '
+      function emit() {
+        if (cls ~ /^compat-fs-/) {
+          printf "PIKES-COMPAT: %s_client class=%s mapped=%s hidden=%s fullscreen=%s at=%s size=%s focusHistoryID=%s\n", lbl, cls, mapped, hidden, fs, at, size, fh
+        }
+      }
+      /^Window / { emit(); cls=""; mapped=""; hidden=""; fs=""; at=""; size=""; fh=""; next }
+      /^[ \t]*class:/ { v=$0; sub(/^[ \t]*class:[ \t]*/, "", v); cls=v }
+      /^[ \t]*mapped:/ { v=$0; sub(/^[ \t]*mapped:[ \t]*/, "", v); mapped=v }
+      /^[ \t]*hidden:/ { v=$0; sub(/^[ \t]*hidden:[ \t]*/, "", v); hidden=v }
+      /^[ \t]*fullscreen:/ { v=$0; sub(/^[ \t]*fullscreen:[ \t]*/, "", v); fs=v }
+      /^[ \t]*at:/ { v=$0; sub(/^[ \t]*at:[ \t]*/, "", v); at=v }
+      /^[ \t]*size:/ { v=$0; sub(/^[ \t]*size:[ \t]*/, "", v); size=v }
+      /^[ \t]*focusHistoryID:/ { v=$0; sub(/^[ \t]*focusHistoryID:[ \t]*/, "", v); fh=v }
+      END { emit() }
+    ' /tmp/fs-clients.txt 2>/dev/null || true
+}
+fullscreen_probe() {
+    _p=$1
+    say "${_p}_probe=start"
+    _opt=$(hyprctl getoption misc:on_focus_under_fullscreen 2>/dev/null | tr '\n' ' ' | head -c 200)
+    say "${_p}_option_on_focus_under_fullscreen=${_opt:-missing}"
+    foot --app-id=compat-fs-a --title=compat-fs-a -e /bin/sh -c 'sleep 90' >/tmp/fs-a.log 2>&1 &
+    _pa=$!
+    _w=0; while [ "$_w" -lt 30 ]; do hyprctl clients 2>/dev/null | grep -q 'compat-fs-a' && break; sleep 0.5; _w=$((_w + 1)); done
+    foot --app-id=compat-fs-b --title=compat-fs-b -e /bin/sh -c 'sleep 90' >/tmp/fs-b.log 2>&1 &
+    _pb=$!
+    _w=0; while [ "$_w" -lt 30 ]; do hyprctl clients 2>/dev/null | grep -q 'compat-fs-b' && break; sleep 0.5; _w=$((_w + 1)); done
+    sleep 1
+    emit_fs_clients "${_p}_initial"
+    _out=$(hyprctl dispatch 'hl.dsp.window.fullscreen({ mode = "fullscreen", action = "set", window = "class:compat-fs-b" })' 2>&1 | tr '\n' ' ' | head -c 200)
+    say "${_p}_dispatch_fullscreen_b=${_out:-empty}"
+    sleep 1
+    emit_fs_clients "${_p}_fullscreen_b"
+    # Explicit focus of A while B is fullscreen (no new mapping involved).
+    _out=$(hyprctl dispatch 'hl.dsp.focus({ window = "class:compat-fs-a" })' 2>&1 | tr '\n' ' ' | head -c 200)
+    say "${_p}_dispatch_focus_a_from_fullscreen_b=${_out:-empty}"
+    sleep 1
+    emit_fs_clients "${_p}_focus_a_from_fullscreen_b"
+    # Put B back focused and fullscreen before mapping a new client behind it.
+    _out=$(hyprctl dispatch 'hl.dsp.focus({ window = "class:compat-fs-b" })' 2>&1 | tr '\n' ' ' | head -c 200)
+    say "${_p}_dispatch_refocus_b=${_out:-empty}"
+    sleep 0.5
+    _out=$(hyprctl dispatch 'hl.dsp.window.fullscreen({ mode = "fullscreen", action = "set", window = "class:compat-fs-b" })' 2>&1 | tr '\n' ' ' | head -c 200)
+    say "${_p}_dispatch_refullscreen_b=${_out:-empty}"
+    sleep 1
+    emit_fs_clients "${_p}_refullscreen_b"
+    foot --app-id=compat-fs-c --title=compat-fs-c -e /bin/sh -c 'sleep 90' >/tmp/fs-c.log 2>&1 &
+    _pc=$!
+    _w=0; while [ "$_w" -lt 30 ]; do hyprctl clients 2>/dev/null | grep -q 'compat-fs-c' && break; sleep 0.5; _w=$((_w + 1)); done
+    sleep 1
+    emit_fs_clients "${_p}_mapped_c"
+    _out=$(hyprctl dispatch 'hl.dsp.focus({ window = "class:compat-fs-a" })' 2>&1 | tr '\n' ' ' | head -c 200)
+    say "${_p}_dispatch_focus_a_from_mapped_c=${_out:-empty}"
+    sleep 1
+    emit_fs_clients "${_p}_focus_a"
+    say "${_p}_active=$(hyprctl activewindow 2>/dev/null | sed -n 's/^[[:space:]]*class: *//p' | head -n1)"
+    say "${_p}_clients_raw=$(hyprctl -j clients 2>/dev/null | head -c 1800 | tr '\n' ' ')"
+    kill "$_pa" "$_pb" "$_pc" 2>/dev/null || true
+    sleep 0.3
+    say "${_p}_probe=done"
+}
 say "mode=guest start kernel=$(uname -r) uid=$(id -u 2>/dev/null || echo 0)"
 export HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run XDG_CACHE_HOME=/tmp/home/.cache XDG_CONFIG_HOME=/tmp/home/.config
 export LD_LIBRARY_PATH="$R/lib"
@@ -1769,6 +1843,9 @@ if [ "$ready" = "1" ]; then
         say "grim_magic=$(head -c 8 /tmp/shot.png 2>/dev/null | od -An -tx1 | tr -d ' \n')"
         say "grim_ihdr=$(head -c 24 /tmp/shot.png 2>/dev/null | tail -c 8 | od -An -tx1 | tr -d ' \n')"
         kill "$foot_pid" 2>/dev/null || true
+        sleep 0.5
+        # Default pinned Hyprland reference fullscreen/focus probe (minimal config).
+        fullscreen_probe default
     else
         say "wayland_socket=missing"
     fi
@@ -1795,6 +1872,56 @@ if [ -n "$(ls /tmp/run/hypr/*/hyprland.log 2>/dev/null || true)" ]; then
 fi
 kill "$hypr_pid" 2>/dev/null || true
 sleep 1
+# Pinned Omarchy-config fullscreen/focus reference phase: run pinned Hyprland
+# over the unmodified pinned Omarchy config staged in $_rt/omarchy. If that
+# full config cannot start, report it honestly; otherwise probe the actual
+# configured behavior under the same workload.
+rm -rf /tmp/run/hypr /tmp/run/wayland-* /tmp/omarchy-home 2>/dev/null || true
+mkdir -p /tmp/omarchy-home/.config/hypr /tmp/omarchy-home/.local/state /tmp/omarchy-home/.cache /tmp/run 2>/dev/null || true
+if [ -d "$R/omarchy/config/hypr" ]; then
+    cp -a "$R/omarchy/config/hypr/." /tmp/omarchy-home/.config/hypr/ 2>/dev/null || true
+fi
+_old_home=$HOME; _old_xdg_cfg=$XDG_CONFIG_HOME; _old_xdg_state=${XDG_STATE_HOME:-}; _old_omarchy=${OMARCHY_PATH:-}
+_old_hypr_sig=${HYPRLAND_INSTANCE_SIGNATURE:-}
+export HOME=/tmp/omarchy-home XDG_CONFIG_HOME=/tmp/omarchy-home/.config XDG_STATE_HOME=/tmp/omarchy-home/.local/state OMARCHY_PATH="$R/omarchy"
+unset HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY || true
+"$R/Hyprland" --i-am-really-stupid -c /tmp/omarchy-home/.config/hypr/hyprland.lua > /tmp/hypr-omarchy.log 2>&1 &
+_om_pid=$!
+_om_ready=0; _om_sig=""; _j=0
+while [ "$_j" -lt 90 ]; do
+    _om_sig=$(ls /tmp/run/hypr 2>/dev/null | head -n1 || true)
+    if [ -n "$_om_sig" ] && [ -d "/tmp/run/hypr/$_om_sig" ]; then
+        if XDG_RUNTIME_DIR=/tmp/run HYPRLAND_INSTANCE_SIGNATURE="$_om_sig" "$R/hyprctl" -j version >/tmp/om-version.json 2>/tmp/om-version.err; then
+            _om_ready=1; break
+        fi
+    fi
+    if ! kill -0 "$_om_pid" 2>/dev/null; then break; fi
+    sleep 1; _j=$((_j + 1))
+done
+say "omarchy_config_ready=$_om_ready wait_s=$_j sig=${_om_sig:-none}"
+if [ "$_om_ready" = "1" ]; then
+    export HYPRLAND_INSTANCE_SIGNATURE="$_om_sig"
+    hyprctl configerrors > /tmp/om-configerrors.txt 2>/dev/null || true
+    _om_ce=$(tr '\n' ' ' < /tmp/om-configerrors.txt 2>/dev/null | head -c 400)
+    say "omarchy_config_errors=${_om_ce:-none}"
+    _om_wl=$(ls /tmp/run/wayland-* 2>/dev/null | head -n1 || true)
+    if [ -n "$_om_wl" ]; then
+        export WAYLAND_DISPLAY="${_om_wl##*/}"
+        say "omarchy_wayland_socket=${_om_wl##*/}"
+        fullscreen_probe omarchyfull
+    else
+        say "omarchy_wayland_socket=missing"
+    fi
+else
+    say "omarchy_config_tail=$(tail -n 8 /tmp/hypr-omarchy.log 2>/dev/null | tr '\n' ' ' | head -c 500)"
+fi
+kill "$_om_pid" 2>/dev/null || true
+sleep 1
+export HOME="$_old_home" XDG_CONFIG_HOME="$_old_xdg_cfg"
+if [ -n "$_old_xdg_state" ]; then export XDG_STATE_HOME="$_old_xdg_state"; else unset XDG_STATE_HOME || true; fi
+if [ -n "$_old_omarchy" ]; then export OMARCHY_PATH="$_old_omarchy"; else unset OMARCHY_PATH || true; fi
+if [ -n "$_old_hypr_sig" ]; then export HYPRLAND_INSTANCE_SIGNATURE="$_old_hypr_sig"; else unset HYPRLAND_INSTANCE_SIGNATURE || true; fi
+unset WAYLAND_DISPLAY || true
 # Supervisor fallback-role real Hyprland verification (D79): run the real
 # Pikes session-supervisor early-exit fallback path in the guest and launch
 # real pinned Hyprland as the fallback compositor role via a wrapper.

@@ -13,8 +13,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use common::{
-    expected_empty_output, expected_solid_scene, expected_solid_scene_sized, parse_wm_layout,
-    wait_until, SessionProc, SolidLayer, SolidPipelinedClient, WmFixtureClient, WmLayoutEntry,
+    expected_empty_output, expected_solid_scene, expected_solid_scene_sized, parse_usable_area,
+    parse_wm_layout, wait_until, FixtureLayer, LayerFixtureClient, SessionProc, SolidLayer,
+    SolidPipelinedClient, WmFixtureClient, WmLayoutEntry,
 };
 use rustix::process::Signal;
 
@@ -3469,14 +3470,11 @@ fn wm_physical_commands_float_fullscreen_direction_close_and_recovery() {
 }
 
 #[test]
-fn wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery() {
+fn wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
     let key_return = 28u32;
-    let key_up = 103u32;
-    let key_left = 105u32;
     let key_right = 106u32;
-    let key_down = 108u32;
     let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
     a.commit_solid(COL_A, 320, 240, T).expect("a frame");
     let (_, layout) = wait_layout(&sess, |l| l.len() == 1, "a alone");
@@ -3485,21 +3483,6 @@ fn wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery() {
     b.commit_solid(COL_B, 320, 240, T).expect("b frame");
     let (_, layout) = wait_layout(&sess, |l| l.len() == 2 && l[1].focused, "b focused");
     let b_key = layout[1].key();
-
-    shortcut(&sess, MOD_ALT, KEY_H);
-    wait_layout(&sess, |l| l[0].key() == a_key && l[0].focused, "focus a");
-    shortcut(&sess, MOD_ALT, key_return);
-    let (status, layout) = wait_layout(
-        &sess,
-        |l| {
-            l.iter()
-                .any(|e| e.key() == a_key && e.tile_w == 320 && e.focused)
-                && l.iter().any(|e| e.key() == b_key && !e.focused)
-        },
-        "A fullscreen focused with B obscured",
-    );
-    assert_eq!(status["wm_focus"], a_key);
-    assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
     let expected_a_full = expected_solid_scene(&[SolidLayer {
         x: 0,
         y: 0,
@@ -3509,38 +3492,28 @@ fn wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery() {
         src_h: 240,
         color: COL_A,
     }]);
-    wait_output(&sess, &expected_a_full, "A fullscreen covers B");
-
-    // Native focus/swap/workspace bindings must never focus obscured B.
-    for (mods, key) in [
-        (MOD_ALT, KEY_L),
-        (MOD_ALT, KEY_H),
-        (MOD_ALT, key_left),
-        (MOD_ALT, key_right),
-        (MOD_ALT, key_up),
-        (MOD_ALT, key_down),
-    ] {
-        shortcut(&sess, mods, key);
-        wait_layout(
-            &sess,
-            |l| {
-                l.iter()
-                    .find(|e| e.focused)
-                    .is_some_and(|e| e.key() == a_key)
-            },
-            "obscured focus attempt rejected",
-        );
-    }
-    shortcut(&sess, MOD_ALT_SHIFT, KEY_H);
+    shortcut(&sess, MOD_ALT, KEY_H);
+    wait_layout(&sess, |l| l[0].key() == a_key && l[0].focused, "focus a");
+    shortcut(&sess, MOD_ALT, key_return);
     wait_layout(
         &sess,
         |l| {
             l.iter()
-                .find(|e| e.focused)
-                .is_some_and(|e| e.key() == a_key)
+                .any(|e| e.key() == a_key && e.tile_w == 320 && e.focused)
+                && l.iter().any(|e| e.key() == b_key && !e.focused)
         },
-        "swap leaves fullscreen focus invariant",
+        "A fullscreen focused with B obscured",
     );
+    wait_output(&sess, &expected_a_full, "A fullscreen covers B");
+    let a_keys = a.key_events().len();
+    let b_keys = b.key_events().len();
+    type_key(&sess, KEY_X);
+    a.wait_key_count(a_keys + 2, T)
+        .expect("typed key reaches visible fullscreen A");
+    b.pump(Duration::from_millis(20)).expect("b pump obscured");
+    assert_eq!(b.key_events().len(), b_keys, "obscured B got input");
+
+    // Workspace switch preserves the fullscreen state and focus.
     shortcut(&sess, MOD_ALT, KEY_2);
     wait_layout(&sess, |l| l.iter().all(|e| !e.visible), "empty ws2");
     shortcut(&sess, MOD_ALT, KEY_1);
@@ -3549,15 +3522,21 @@ fn wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery() {
         |l| {
             l.iter()
                 .find(|e| e.focused)
-                .is_some_and(|e| e.key() == a_key)
+                .is_some_and(|e| e.key() == a_key && e.tile_w == 320)
         },
         "workspace return restores fullscreen focus",
     );
+    wait_output(
+        &sess,
+        &expected_a_full,
+        "fullscreen A after workspace return",
+    );
 
-    // Mapping another window behind fullscreen A must not steal keyboard focus.
+    // Mapping another window behind fullscreen A must not steal focus or
+    // unfullscreen A.
     let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("connect c");
     c.commit_solid(COL_C, 320, 240, T).expect("c frame");
-    let (status, _) = wait_layout(
+    let (status, layout) = wait_layout(
         &sess,
         |l| {
             l.len() == 3
@@ -3569,31 +3548,102 @@ fn wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery() {
         "mapped C does not steal fullscreen focus",
     );
     assert_eq!(status["wm_focus"], a_key);
+    let c_key = layout
+        .iter()
+        .find(|e| e.key() != a_key && e.key() != b_key)
+        .expect("C key")
+        .key();
     wait_output(&sess, &expected_a_full, "A still fullscreen above B and C");
 
+    // Focus-cycle takeover: the target takes over fullscreen atomically; A/C
+    // become tiled behind focused fullscreen B and input follows B.
     let a_keys = a.key_events().len();
     let b_keys = b.key_events().len();
     let c_keys = c.key_events().len();
-    type_key(&sess, KEY_X);
-    a.wait_key_count(a_keys + 2, T)
-        .expect("typed key reaches visible fullscreen A");
-    b.pump(Duration::from_millis(20)).expect("b pump");
-    c.pump(Duration::from_millis(20)).expect("c pump");
-    assert_eq!(
-        b.key_events().len(),
-        b_keys,
-        "obscured B got keyboard input"
+    shortcut(&sess, MOD_ALT, KEY_L);
+    let (status, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 3
+                && l.iter()
+                    .any(|e| e.key() == b_key && e.tile_w == 320 && e.tile_h == 240 && e.focused)
+                && l.iter()
+                    .filter(|e| e.key() != b_key)
+                    .all(|e| e.visible && e.tile_w < 320)
+        },
+        "focus cycle takeover transfers fullscreen to B",
     );
-    assert_eq!(
-        c.key_events().len(),
-        c_keys,
-        "obscured C got keyboard input"
+    assert_eq!(status["wm_focus"], b_key);
+    assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
+    let expected_b_full = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_B,
+    }]);
+    wait_output(&sess, &expected_b_full, "B fullscreen after cycle takeover");
+    type_key(&sess, KEY_X);
+    b.wait_key_count(b_keys + 2, T)
+        .expect("takeover focus receives typed key");
+    a.pump(Duration::from_millis(20)).expect("a pump takeover");
+    c.pump(Duration::from_millis(20)).expect("c pump takeover");
+    assert_eq!(a.key_events().len(), a_keys);
+    assert_eq!(c.key_events().len(), c_keys);
+
+    // Directional focus takeover: fullscreen B + focus right selects C, which
+    // takes over fullscreen while A and B tile behind it.
+    shortcut(&sess, MOD_ALT, key_right);
+    let (status, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 3
+                && l.iter()
+                    .any(|e| e.key() == c_key && e.tile_w == 320 && e.tile_h == 240 && e.focused)
+                && l.iter()
+                    .filter(|e| e.key() != c_key)
+                    .all(|e| e.visible && e.tile_w < 320)
+        },
+        "directional takeover transfers fullscreen to C",
+    );
+    assert_eq!(status["wm_focus"], c_key);
+    assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
+    let expected_c_full = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_C,
+    }]);
+    wait_output(
+        &sess,
+        &expected_c_full,
+        "C fullscreen after directional takeover",
     );
 
-    // Worker kill/restore preserves the fullscreen focus invariant and pixels.
+    // Swap keeps focus on the focusable fullscreen window and its pixels.
+    shortcut(&sess, MOD_ALT_SHIFT, KEY_H);
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .find(|e| e.focused)
+                .is_some_and(|e| e.key() == c_key && e.tile_w == 320)
+        },
+        "swap keeps focus on fullscreen C",
+    );
+    wait_output(&sess, &expected_c_full, "fullscreen C after swap");
+
+    // Kill/restore the worker while fullscreen C remains focused: fullscreen
+    // state, focus, pixels and connections survive; takeover still works.
     let pre = wait_quiet(&sess, "pre-kill quiet");
     let epoch: u64 = pre["epoch"].parse().expect("epoch");
     let connections = pre["active_connection_ids"].clone();
+    assert_eq!(pre["wm_focus"], c_key);
     sess.kill_worker(Signal::KILL);
     let recovered = sess.wait_status(
         |s| {
@@ -3608,52 +3658,353 @@ fn wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery() {
         "worker replacement running",
     );
     assert_eq!(recovered["active_connection_ids"], connections);
-    assert_eq!(recovered["wm_focus"], a_key);
+    assert_eq!(recovered["wm_focus"], c_key);
     let (_, layout) = wait_layout(
         &sess,
         |l| {
             l.len() == 3
                 && l.iter()
                     .find(|e| e.focused)
-                    .is_some_and(|e| e.key() == a_key)
+                    .is_some_and(|e| e.key() == c_key && e.tile_w == 320)
         },
         "fullscreen focus invariant preserved across recovery",
     );
     assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
-    wait_output(&sess, &expected_a_full, "fullscreen A restored");
-    let a_keys = a.key_events().len();
-    let b_keys = b.key_events().len();
-    let c_keys = c.key_events().len();
-    type_key(&sess, KEY_C);
-    a.wait_key_count(a_keys + 2, T)
-        .expect("post-recovery key reaches A");
-    b.pump(Duration::from_millis(20)).expect("b pump post");
-    c.pump(Duration::from_millis(20)).expect("c pump post");
-    assert_eq!(b.key_events().len(), b_keys);
-    assert_eq!(c.key_events().len(), c_keys);
-
-    // Leaving fullscreen makes the obscured windows focusable again.
-    shortcut(&sess, MOD_ALT, key_return);
-    wait_layout(
-        &sess,
-        |l| l.len() == 3 && l.iter().all(|e| e.tile_w < 320),
-        "fullscreen exited to tiling",
-    );
+    wait_output(&sess, &expected_c_full, "fullscreen C restored");
+    // Swap reordered [A,B,C] to [A,C,B]; focus prev from C selects A and
+    // transfers fullscreen to A after recovery.
     shortcut(&sess, MOD_ALT, KEY_H);
+    let (status, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 3
+                && l.iter()
+                    .any(|e| e.key() == a_key && e.tile_w == 320 && e.tile_h == 240 && e.focused)
+                && l.iter()
+                    .filter(|e| e.key() != a_key)
+                    .all(|e| e.visible && e.tile_w < 320)
+        },
+        "takeover after recovery transfers fullscreen to A",
+    );
+    assert_eq!(status["wm_focus"], a_key);
+    assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
+    wait_output(
+        &sess,
+        &expected_a_full,
+        "A fullscreen after post-recovery takeover",
+    );
+    let a_keys = a.key_events().len();
+    type_key(&sess, KEY_X);
+    a.wait_key_count(a_keys + 2, T)
+        .expect("post-recovery takeover target receives input");
+    // Toggling fullscreen off restores tiled geometry; toggling on restores
+    // fullscreen pixels and focus.
+    shortcut(&sess, MOD_ALT, key_return);
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 3
+                && l.iter().all(|e| e.visible && e.tile_w < 320)
+                && l.iter()
+                    .find(|e| e.focused)
+                    .is_some_and(|e| e.key() == a_key)
+        },
+        "toggle fullscreen off restores tiled geometry",
+    );
+    let colors = [(&a_key, COL_A), (&b_key, COL_B), (&c_key, COL_C)];
+    let expected_tiled = expected_solid_scene(
+        &layout
+            .iter()
+            .filter(|e| e.visible)
+            .map(|e| SolidLayer {
+                x: e.x,
+                y: e.y,
+                tile_w: e.tile_w,
+                tile_h: e.tile_h,
+                src_w: e.src_w,
+                src_h: e.src_h,
+                color: colors
+                    .iter()
+                    .find(|(key, _)| *key == &e.key())
+                    .map(|(_, color)| *color)
+                    .expect("color for key"),
+            })
+            .collect::<Vec<_>>(),
+    );
+    wait_output(&sess, &expected_tiled, "tiled scene after toggle off");
+    shortcut(&sess, MOD_ALT, key_return);
     wait_layout(
         &sess,
         |l| {
             l.iter()
-                .find(|e| e.focused)
-                .is_some_and(|e| e.key() == b_key)
+                .any(|e| e.key() == a_key && e.tile_w == 320 && e.tile_h == 240 && e.focused)
         },
-        "previously obscured B focusable after fullscreen exit",
+        "toggle fullscreen on restores fullscreen A",
     );
-    let b_keys = b.key_events().len();
-    type_key(&sess, KEY_X);
-    b.wait_key_count(b_keys + 2, T)
-        .expect("key reaches B after exiting fullscreen");
+    wait_output(&sess, &expected_a_full, "fullscreen A restored by toggle");
     sess.quit();
+}
+
+#[test]
+fn wm_panel_exhausted_usable_area_blocks_map_focus_and_recovers() {
+    for (vertical, anchor, panel_w, panel_h, zone) in [
+        (true, 1u32 | 4 | 8, 0u32, 24u32, 240i32),
+        (false, 4u32 | 1 | 2, 24u32, 0u32, 320i32),
+    ] {
+        let mut sess = SessionProc::launch_wm(1000, 3000, None);
+        sess.wait_epoch_running(1, T);
+        let mut panel = LayerFixtureClient::connect(
+            &sess.socket_path,
+            FixtureLayer::Overlay,
+            "pikes-exhaust",
+            false,
+        )
+        .expect("connect panel");
+        panel.set_anchor(anchor);
+        panel.set_size(panel_w, panel_h);
+        panel.set_exclusive_zone(zone);
+        panel.set_keyboard_interactivity(0);
+        let configure = panel.handshake(T).expect("panel handshake");
+        let committed_w = if panel_w == 0 { 320 } else { panel_w };
+        let committed_h = if panel_h == 0 { 240 } else { panel_h };
+        assert_eq!(
+            (configure.width, configure.height),
+            (committed_w, committed_h)
+        );
+        panel
+            .commit_solid(COL_C, committed_w, committed_h, T)
+            .expect("panel buffer");
+        let status = sess.wait_status(
+            |s| {
+                s.get("usable_area").is_some_and(|v| {
+                    v == if vertical {
+                        "0,240,320,0"
+                    } else {
+                        "320,0,0,240"
+                    }
+                })
+            },
+            T,
+            "panel exhausted usable area",
+        );
+        assert_eq!(
+            status["usable_area"],
+            if vertical {
+                "0,240,320,0"
+            } else {
+                "320,0,0,240"
+            }
+        );
+        assert_eq!(
+            parse_usable_area(&status).unwrap(),
+            if vertical {
+                (0, 240, 320, 0)
+            } else {
+                (320, 0, 0, 240)
+            }
+        );
+        let expected_panel = expected_solid_scene(&[SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: committed_w,
+            tile_h: committed_h,
+            src_w: committed_w,
+            src_h: committed_h,
+            color: COL_C,
+        }]);
+        wait_output(&sess, &expected_panel, "panel pixels only");
+
+        // New window maps in WM state but has a zero-size tile: hidden, no
+        // focus, no configure and no input routing; no panic/underflow.
+        let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+        let configures_before = a.toplevel_configures().len();
+        a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+        let (status, layout) = wait_layout(
+            &sess,
+            |l| {
+                l.len() == 1
+                    && l[0].workspace == 1
+                    && l[0].tile_w == 0
+                    && l[0].tile_h == 0
+                    && !l[0].visible
+                    && !l[0].focused
+            },
+            "new window hidden with exhausted usable area",
+        );
+        let a_key = layout[0].key();
+        assert_eq!(status["wm_windows"], "1");
+        assert_eq!(status["wm_focus"], "-");
+        assert_eq!(a.toplevel_configures().len(), configures_before);
+        wait_output(&sess, &expected_panel, "panel only after hidden map");
+        let press = sess.ctl(&format!("synthetic-key {KEY_X} pressed"));
+        assert!(
+            press.contains("no-focus"),
+            "zero-area window should have no focus target: {press}"
+        );
+        let _ = sess.ctl(&format!("synthetic-key {KEY_X} released"));
+        a.pump(Duration::from_millis(30)).expect("a pump hidden");
+        assert_eq!(a.key_events().len(), 0, "zero-area window got input");
+
+        // Explicit fullscreen still covers the full output (documented) and
+        // becomes focusable; unfullscreen returns to zero-area hidden state.
+        let ws = sess.control_cmd(&pikes::core::control::ControlCommand::Inspect {
+            target: pikes::core::control::InspectTarget::Workspace,
+        });
+        let session = ws
+            .field("authority_session_id")
+            .and_then(pikes::core::control::JsonValue::as_str)
+            .expect("session")
+            .to_string();
+        let layout_gen = ws
+            .field("layout_generation")
+            .and_then(pikes::core::control::JsonValue::as_u64)
+            .expect("layout_generation");
+        let window_id = ws
+            .field("windows")
+            .and_then(pikes::core::control::JsonValue::as_array)
+            .and_then(|w| w.first())
+            .and_then(|w| w.field("window_id"))
+            .and_then(pikes::core::control::JsonValue::as_u64)
+            .expect("window_id");
+        let full = pikes::core::control::ControlAction::ToggleFullscreen { window_id };
+        let apply = sess.control_cmd(&pikes::core::control::ControlCommand::Apply {
+            action: full,
+            expected_layout_generation: layout_gen,
+            expected_session_id: session.clone(),
+        });
+        assert!(
+            apply
+                .field("ok")
+                .and_then(pikes::core::control::JsonValue::as_bool)
+                == Some(true),
+            "fullscreen apply: {apply:?}"
+        );
+        let layout_gen = layout_gen + 1;
+        let (status, _layout) = wait_layout(
+            &sess,
+            |l| {
+                l.len() == 1
+                    && l[0].key() == a_key
+                    && l[0].tile_w == 320
+                    && l[0].tile_h == 240
+                    && l[0].visible
+                    && l[0].focused
+            },
+            "fullscreen window covers output despite zero usable area",
+        );
+        assert_eq!(status["wm_focus"], a_key);
+        let expected_a_full = expected_solid_scene(&[SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        }]);
+        let expected_a_full_panel = expected_solid_scene(&[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 320,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: committed_w,
+                tile_h: committed_h,
+                src_w: committed_w,
+                src_h: committed_h,
+                color: COL_C,
+            },
+        ]);
+        wait_output(
+            &sess,
+            &expected_a_full_panel,
+            "fullscreen over exhausted area below overlay panel",
+        );
+        let unfull = pikes::core::control::ControlAction::ToggleFullscreen { window_id };
+        let apply = sess.control_cmd(&pikes::core::control::ControlCommand::Apply {
+            action: unfull,
+            expected_layout_generation: layout_gen,
+            expected_session_id: session,
+        });
+        assert!(
+            apply
+                .field("ok")
+                .and_then(pikes::core::control::JsonValue::as_bool)
+                == Some(true),
+            "unfullscreen apply: {apply:?}"
+        );
+        wait_layout(
+            &sess,
+            |l| {
+                l.len() == 1
+                    && l[0].key() == a_key
+                    && l[0].tile_w == 0
+                    && l[0].tile_h == 0
+                    && !l[0].visible
+                    && !l[0].focused
+            },
+            "unfullscreen returns to zero-area hidden",
+        );
+        assert_eq!(sess.status()["wm_focus"], "-");
+        wait_output(&sess, &expected_panel, "panel only after unfullscreen");
+
+        // Unmapping the panel restores usable area: the window becomes visible,
+        // focused, configured for the full output and receives input; worker
+        // recovery preserves the state and pixels.
+        panel.unmap().expect("unmap panel");
+        sess.wait_status(
+            |s| s.get("usable_area").is_some_and(|v| v == "0,0,320,240"),
+            T,
+            "usable area restored",
+        );
+        let (status, _) = wait_layout(
+            &sess,
+            |l| {
+                l.len() == 1
+                    && l[0].key() == a_key
+                    && l[0].tile_w == 320
+                    && l[0].tile_h == 240
+                    && l[0].visible
+                    && l[0].focused
+            },
+            "window visible and focused after panel unmap",
+        );
+        assert_eq!(status["wm_focus"], a_key);
+        a.wait_toplevel_configure(320, 240, true, T)
+            .expect("active configure after usable area restored");
+        wait_output(&sess, &expected_a_full, "window pixels after restoration");
+        let keys = a.key_events().len();
+        type_key(&sess, KEY_X);
+        a.wait_key_count(keys + 2, T)
+            .expect("key reaches window after restoration");
+        let pre = wait_quiet(&sess, "pre-kill restored usable area");
+        let epoch: u64 = pre["epoch"].parse().expect("epoch");
+        let connections = pre["active_connection_ids"].clone();
+        sess.kill_worker(Signal::KILL);
+        let recovered = sess.wait_status(
+            |s| {
+                s.get("phase").is_some_and(|v| v == "running")
+                    && s.get("epoch")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_some_and(|v| v > epoch)
+                    && s.get("restoring").is_some_and(|v| v == "0")
+                    && s.get("in_flight").is_some_and(|v| v == "0")
+            },
+            T,
+            "worker recovery after area restoration",
+        );
+        assert_eq!(recovered["active_connection_ids"], connections);
+        assert_eq!(recovered["wm_focus"], a_key);
+        wait_output(&sess, &expected_a_full, "pixels restored after worker kill");
+        sess.quit();
+    }
 }
 
 #[test]

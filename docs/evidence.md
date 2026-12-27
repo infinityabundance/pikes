@@ -7365,3 +7365,172 @@ storage are now implemented).
   and TCG `drm-session-court --count 2` were run instead. All numbers are
   fresh `lab/artifacts/` release-lab regression measurements, not hardware,
   real-time, physical GPU/DRM/KMS or Hyprland performance-parity claims.
+
+## Record: usable-area focus geometry, io.popen completion status and fullscreen takeover against pinned Omarchy (D94–D96, working tree after `3240211`)
+
+Date 2026-12-27. All commands ran only through `./lab/run ...` inside the
+bounded offline/unprivileged Docker lab (no host cargo/tests/installs, no
+Python); fresh artifacts are under `lab/artifacts/`.
+
+### Changes and validation summary
+
+- **D94 usable-area geometry/focus presentability:** `map_window_in(surface,
+  output, area)` is the real map path (locked and unlocked commit paths); it
+  validates focus against the same `(output, usable_area)` pair consumed by
+  cached layout, scene/input/configures, floating/fullscreen policies,
+  directional focus/swap, lock restore (`focus_surface_in`) and lock-path layer
+  changes (`wm_enforce_focus_geometry`). Presentable means non-empty,
+  non-negative and contained in output; empty/negative/off-output rects are
+  obscured and never focusable. **Zero usable area regression:** real
+  layer-shell overlay panels reserving all usable height (top `0x24`/zone 240)
+  and all usable width (left `24x0`/zone 320) in
+  `tests/wm.rs::wm_panel_exhausted_usable_area_blocks_map_focus_and_recovers`:
+  a newly mapped window is tracked zero-size/not visible, not configured, gets
+  no input and is not focused (`synthetic-key no-focus`); fullscreen still
+  covers the full output below the overlay panel (exact pixel oracle), toggling
+  fullscreen off returns to zero-size hidden, unmapping the panel restores
+  visible/focused/configured/input/pixels, and worker recovery preserves the
+  state. Unit coverage in `src/core/wm.rs`
+  `usable_area_geometry_controls_map_and_focus_presentability`; no panic or
+  underflow observed.
+- **D95 `io.popen` real completion status:** trusted read-mode `io.popen` no
+  longer masks status through a `head`-tail pipeline. The shim runs the
+  command under `timeout --foreground -s TERM -k 0.2 <ms> sh -c <cmd>` with a
+  private temp status directory under adapter-provided `PIKES_LUA_WORK_DIR`, a
+  status file written inside the subshell, output truncated to the cap with
+  the remainder drained to `/dev/null`, shell status `128<rc<193` re-raised as
+  signal `rc-128`, and exit status preserved for Lua 5.5.1 `handle:close()`.
+  `tests/lua_adapter_court.rs` matrix (8 trusted popens + 1 denied) verified:
+  exact output, exit 0 (`true,"exit",0`), exit 7 (`nil,"exit",7`), signal 15
+  (`nil,"signal",15`), 65,536-byte cap with status 0, hung `sleep 41` bounded
+  timeout status, load side-effect non-replay on worker restart, and write-mode
+  denial. Adapter log `mode=trusted io_popen=8 io_popen_denied=1`; summary
+  `trusted_popen=exact_output:EXACT_OUTPUT,output_cap_bytes:65536,
+  exit_status:0/7,signal_status:nil:signal:15,hung_subprocess:killed_bounded_
+  timeout_status,side_effects_replayed_on_worker_restart:no`. Discovery mode
+  still denies without execution.
+- **D96 fullscreen takeover reference and policy:** `lab/compat_court.sh` was
+  extended to stage pinned `/usr/share/omarchy/config/hypr` read-only and run
+  the real-foot A/B/C fullscreen/focus probe twice (`./lab/run compat-court`,
+  artifact `compat-court-1798353205`, PASS, 57 s, peak RSS 1,766,645,760 B,
+  QEMU TCG guest, result lines in `guest/receipt.txt`). Pinned Hyprland 0.57.2
+  loading the unmodified pinned Omarchy config (`omarchy_config_ready=1`,
+  `omarchy_config_errors=` empty, `misc:on_focus_under_fullscreen = int: 1 set:
+  true`) observed: fullscreen B; explicit focus A -> A `fullscreen=2` at
+  `0,0 320x240` focusHistoryID 0/active, B `fullscreen=0` tiled
+  `167,12 141x216`; refocus/refullscreen B works; mapping C behind fullscreen
+  B -> C `fullscreen=2` focused at `0,0`, A/B tiled `141x101`; focusing A
+  makes A `fullscreen=2` and C `fullscreen=0` tiled. Default minimal Hyprland
+  config reports `misc:on_focus_under_fullscreen = int: 2 set: false` and only
+  unfullscreens B on explicit focus without transferring fullscreen (A/B tiled
+  `133x198`), and mapping C unfullscreens B/focuses C. **Pikes implements the
+  pinned-Omarchy option-1 takeover** in the atomic `WmCommand` reducer
+  (`reveal_plan_in`/`take_over_focus_in`/`can_take_over_focus_in`): explicit
+  focus/window/cycle/directional focus on a presentable obscured target clears
+  covering fullscreen window(s), transfers fullscreen to the target and makes
+  focus one layout-generation/scene/configure transaction with rollback and
+  worker-recovery preservation; API obscured `focus.window` validates
+  `predicted_layout_generation = current+1` and applies; `focus.direction`
+  without a geometric candidate remains `no_target`; swap never focuses an
+  obscured window; zero/off-output targets remain unfocusable. Pikes retains
+  D91's map-behind-fullscreen no-steal rule, which differs from pinned
+  Hyprland+Omarchy (it focuses newly opened C and transfers fullscreen) — an
+  explicit documented difference, not parity. Evidence:
+  `tests/wm.rs::wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery`,
+  `src/core/wm.rs::fullscreen_focus_takeover_transfers_fullscreen_atomically_and_preserves_invariant`,
+  `tests/control_plane.rs::control_plane_follow_move_and_fullscreen_focus_invariant`.
+
+### Fresh commands and artifacts (bounded lab)
+
+- `./lab/run doctor` PASS `doctor-1798352473` (4 GiB/2 CPU/256 PID, no
+  privileges, network none).
+- `./lab/run fmt-fix` PASS `fmt-fix-1798353283`; `./lab/run fmt` PASS
+  `fmt-1798353340`; `./lab/run clippy` PASS `clippy-1798353340`; feature clippy
+  `cargo clippy --locked --offline --features accelerated-gl,lock-fixture,lab-hooks
+  --all-targets -- -D warnings` PASS `shell-1798353347`.
+- `./lab/run test` PASS **316 passed, 0 failed, 32 ignored** (`test-1798353284`;
+  36 binaries ok; `tests/wm.rs` 20, `tests/control_plane.rs` 11,
+  `tests/compat_lua_adapter.rs` 14).
+- `./lab/run faults` PASS **101/101 copy + 101/101 arena**
+  (`faults-1798353381`).
+- Courts PASS: `app-court-1798353386` 2/2; `wm-court-1798353387` 2/2;
+  `layer-court-1798353387` 2/2; `lock-court-1798353391` 4/4;
+  `fallback-court-1798353393` 7/7; `omarchy-court-1798353414` 1/1;
+  `session-fallback-court-1798353419` 13/13 contract; `control-plane-court-1798353428`
+  4/4 (includes D96 takeover validate/apply/rollback/pixels/typing/recovery);
+  `native-commands-court-1798353429` 1/1.
+- `./lab/run lua-adapter-court` PASS 1/1 `lua-adapter-court-1798353357`:
+  config 9 files/9,383 B/hash `882acb64fc679115`; 102 records = 44 native/58
+  aliases/150 explicit skips; authority FD 12→19; authority RSS
+  7,528–9,808 KiB; adapter2 RSS 3,200 KiB/5 FDs; duration 4,683 ms; idle
+  worker kill epoch 1→2 detect 0/recover 2,362 µs; active epoch 2→4 detect
+  2,531/recover 27,026 µs; native focus control 101 µs; alias drop 4,190 µs;
+  trusted popen matrix 8/denied 1; discovery popen denied.
+- `./lab/run shell -- sh /pikes/lab/lua_audit.sh` PASS `shell-1798353369`:
+  discovery `load_status=ok records=618`, 2 load-time popen denied without
+  execution; trusted `trusted_load_status=ok records=624`, 4 hardware probes
+  executed/0 denied; 252 bind calls; static 30 `hl.*` names/39 tokens;
+  `os.execute=3`, `io.popen=3`, `os.remove=2`, `io.open=23`; 36 read `io.open`,
+  0 write; modules including workspace modes/layouts/toggles.
+- `./lab/run budget` PASS `budget-1798353436` (`budget_verdict=PASS`):
+  authority **28,120/28,500 SLOC** (37 files, 380 headroom); top
+  `session/mod.rs` 5,118 SLOC / raw **6,368/6,600**, `core/control.rs`
+  2,537/2,650, `control_presentation.rs` 453/475, `session/control_plane.rs`
+  1,895/1,980, `control_cli.rs` 790/820, `core/wm.rs` 1,235; renderer
+  1,605/1,800; adapter Rust **1,598/1,600** (bin 790 + protocol 808; ceiling
+  unchanged), shim 730/800; deployment SLOC 31,323/32,000; authority binary
+  unstripped 28,754,656 / stripped **2,953,256 B**, adapter 1,988,688 /
+  **603,768 B**, combined stripped **3,557,024/4,194,304 B**; deps 64 normal/
+  70 all/125 lock; ready RSS **4,520 KiB**, idle CPU 0 ns/0 ctx switches;
+  arena `minflt=0`, allocations 5,200, retiring 0, snapshot bytes 384,000,000;
+  interference 616 ok/0 err, frame p50/p99 119.0/258.4 → 180.9/278.6 µs
+  (allowed p99 51,291.9 µs), input p99 24.6→57.4 µs (limit 250,000 µs);
+  embedded perf court PASS. No ceiling was raised for this change; the +1
+  adapter Rust SLOC (1,597→1,598) is the `PIKES_LUA_WORK_DIR` env pass-through
+  and fits the unchanged 1,600 ceiling.
+- `./lab/run footprint` PASS `footprint-1798353478`: authority baseline RSS
+  4,504 KiB; diagnose 1,815 B; binary numbers above; `budget_verdict=yes`.
+- `./lab/run perf-court` PASS `perf-court-1798353479`: 25 paired trials over 5
+  patterns; worst pooled frame p50 delta 207,906 ns / worst-trial 218,567 ns
+  (`many_connections`); worst pooled frame p99 delta 423,980 ns / worst-trial
+  450,971 ns; pooled frame p99 577,246 ns; input p99 pooled 441,944 ns;
+  control p99 pooled 634,703 ns / worst-trial 658,096 ns; 0 errors; min
+  2,866.94 frames/s and 26,687.70 control req/s. Pre-existing non-gating
+  `split_cpu_budget_5pct=FAIL` (overhead 20.2%) remains diagnostic only.
+- `./lab/run bench` PASS **17/17** `bench-1798353480`: workload15 content
+  aggregate mono total 19.62±0.74 / authority+worker 13.42±0.72 µs/frame,
+  p50 391.8±22.7; split 26.38±1.35 / 18.72±1.21, p50 348.1±4.9; 0 layout
+  recomputes, 8,670 cache reuses, 0 configures. Layout mono total 30.18±0.74 /
+  authority+worker 18.49±0.66, p50 407.0±4.3; split 31.55±0.22 / 19.60±0.12,
+  p50 350.7±5.3; 18 recomputes/9,234 reuses/36 configures; all parity flags 1;
+  idle CPU budget PASS; arena steady-state allocation PASS.
+- `./lab/run faults-extended --suite integrated --shard 0 --shards 100` PASS
+  **1,000/1,000** `faults-extended-1798353496` (release, all seven integrated
+  courts PASS, remaining 0, `forbidden_frames_total=0`, wall_ms 4,584).
+- `./lab/run drm-session-court --count 2` PASS `drm-session-court-1798353513`:
+  **synthetic QEMU TCG guest VKMS/virtio-gpu writeback oracle, not physical
+  GPU**; seed 20261225 count 2; exact 640×480 scanout; kill_to_restored
+  218–221 ms; B commit to verified 86–89 ms; authority detect 0–21,234 µs;
+  recover 107,670–109,806 µs; boundaries idle+submit; stale/duplicate rejected;
+  second client disconnect during recovery with focus restored; worker evidence
+  starts 4/preps 9/retires 9/acks 9; final active connections 1; no DRM FDs in
+  authority (`coordinator_drm_fds=none`).
+
+### Gaps / honest non-claims
+
+- Full 100,000-recovery suites are **NOT RUN**: recovery/epoch/fencing/worker-
+  IPC state machines were not materially changed; this change altered WM
+  focus/usable-area geometry, the adapter popen wrapper and fullscreen focus
+  policy. Fresh bounded coverage: default suite, faults 101×2, all courts,
+  integrated 1,000 smoke, and TCG guest count 2.
+- The D96 reference run proves pinned Hyprland 0.57.2 with the unmodified
+  pinned Omarchy config loaded (`omarchy_config_ready=1`, no config errors,
+  option `misc:on_focus_under_fullscreen=1`) in the limited guest A/B/C probe
+  only. It is not full Omarchy shell/Quickshell/autostart/IPC/`hyprctl`/
+  Xwayland runtime, not a physical GPU/seat/login test, and not a Hyprland
+  parity claim; the compat gate remains FAIL honestly. Pikes map-behind-
+  fullscreen no-steal intentionally differs from pinned Hyprland+Omarchy.
+- No physical GPU/DRM/KMS/seat/login, no LLM/model inference or network, no
+  full Omarchy shell/Quickshell integration, no Xwayland, and no runtime
+  `output.resize` (D93) are claimed; `split_cpu_budget_5pct` is a pre-existing
+  non-gating diagnostic.

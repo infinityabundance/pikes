@@ -1473,18 +1473,21 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          local proof = {proof}\n\
          local function run(cmd)\n\
            local h = io.popen(cmd)\n\
-           if not h then return \"NIL\" end\n\
+           if not h then return \"NIL\", \"close=NIL\" end\n\
            local out = h:read(\"*a\") or \"\"\n\
-           h:close()\n\
-           return out\n\
+           local ok, kind, code = h:close()\n\
+           return out, tostring(ok) .. \":\" .. tostring(kind) .. \":\" .. tostring(code)\n\
          end\n\
-         local exact = run(\"printf EXACT_OUTPUT\")\n\
-         local cap = run(\"yes x | head -c 200000\")\n\
-         local hung = run(\"sleep 41\")\n\
+         local exact, exact_close = run(\"printf EXACT_OUTPUT\")\n\
+         local zero, zero_close = run(\"exit 0\")\n\
+         local nz, nz_close = run(\"exit 7\")\n\
+         local sig, sig_close = run(\"sh -c 'kill -TERM $$'\")\n\
+         local cap, cap_close = run(\"yes x | head -c 200000\")\n\
+         local hung, hung_close = run(\"sleep 41\")\n\
          run(\"echo IO_POPEN_LOAD >> \" .. q(proof))\n\
          local w = io.popen(\"touch {write_marker}\", \"w\")\n\
          if w then w:close() end\n\
-         local cmd = \"echo OUT=\" .. q(exact) .. \" CAP=\" .. tostring(#cap) .. \" HUNG=\" .. q(hung) .. \" >> \" .. q(proof)\n\
+         local cmd = \"echo OUT=\" .. q(exact) .. \" CAP=\" .. tostring(#cap) .. \" CAPCLOSE=\" .. q(cap_close) .. \" ZERO=\" .. q(zero_close) .. \" NZ=\" .. q(nz_close) .. \" SIG=\" .. q(sig_close) .. \" HUNG=\" .. q(hung) .. \" HUNGCLOSE=\" .. q(hung_close) .. \" >> \" .. q(proof)\n\
          hl.bind(\"SUPER + Y\", hl.dsp.exec_cmd(cmd))\n\
          hl.bind(\"SUPER + LEFT\", hl.dsp.window.cycle_next())\n",
         proof = sh_quote(&fx.proof),
@@ -1515,7 +1518,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     wait_log_contains(
         &adapter2_log,
-        "mode=trusted io_popen=5 io_popen_denied=1",
+        "mode=trusted io_popen=8 io_popen_denied=1",
         "trusted popen counts",
     );
     assert_eq!(
@@ -1556,11 +1559,18 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
                 .unwrap_or_default()
                 .lines()
                 .any(|line| {
-                    line.contains("OUT=EXACT_OUTPUT CAP=65536 HUNG=") && !line.contains("NIL")
+                    line.contains("OUT=EXACT_OUTPUT CAP=65536 CAPCLOSE=true:exit:0")
+                        && line.contains("ZERO=true:exit:0")
+                        && line.contains("NZ=nil:exit:7")
+                        && line.contains("SIG=nil:signal:15")
+                        && line.contains("HUNG=")
+                        && !line.contains("HUNG=NIL")
+                        && !line.contains("HUNGCLOSE=true")
+                        && line.contains("HUNGCLOSE=nil:exit:")
                 })
         },
         STEP_BOUND,
-        "trusted popen exact output/cap/hung result",
+        "trusted popen exact output/cap/exit/signal/timeout result",
     );
     if let Err(e) = popen_result {
         panic!(
@@ -1706,7 +1716,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          adapter_restart=gen 2 install atomic, external dispatch restored\n\
          config_reload_valid=gen 3 records=3 native=2 aliases=1\n\
          load_side_effects_denied=os.execute,write_io.open,write_io.popen\n\
-         trusted_popen=exact_output:EXACT_OUTPUT,output_cap_bytes:65536,hung_subprocess:killed_bounded,side_effects_replayed_on_worker_restart:no\n\
+         trusted_popen=exact_output:EXACT_OUTPUT,output_cap_bytes:65536,exit_status:0/7,signal_status:nil:signal:15,hung_subprocess:killed_bounded_timeout_status,side_effects_replayed_on_worker_restart:no\n\
          discovery_popen=denied_without_execution\n\
          unbound_default_chord=pass_through_to_focused_client\n\
          binding_table_replacement=defaults_disabled_configured_only\n\

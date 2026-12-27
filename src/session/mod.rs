@@ -3941,11 +3941,11 @@ impl SessionState {
                         self.lock_required_generation = 0;
                         self.secure_blank_layer = None;
                         if self.config.wm_enabled {
-                            if let Some(saved) = self.pre_lock_wm_focus {
-                                let _ = self.wm.focus_surface(saved);
-                            }
                             let output = self.wm_output_rect();
                             let area = self.usable_area_for(&self.layer_stack);
+                            if let Some(saved) = self.pre_lock_wm_focus {
+                                let _ = self.wm.focus_surface_in(saved, output, area);
+                            }
                             self.wm.enforce_focus_visibility(output, area);
                         }
                         self.pre_lock_wm_focus = None;
@@ -4063,6 +4063,7 @@ impl SessionState {
             ) {
                 self.bump_layout_generation();
             }
+            self.wm_enforce_focus_geometry();
             self.bump_state_generation();
             if removal {
                 if self.core.scene.contains_key(&key) {
@@ -4140,6 +4141,7 @@ impl SessionState {
                     ) {
                         self.bump_layout_generation();
                     }
+                    self.wm_enforce_focus_geometry();
                     self.hidden_commits = self.hidden_commits.saturating_add(1);
                     self.bump_state_generation();
                     self.apply_effects(effects, 0);
@@ -4229,6 +4231,7 @@ impl SessionState {
                 self.bump_layout_generation();
                 self.bump_state_generation();
             }
+            self.wm_enforce_focus_geometry();
             if self.core.scene.contains_key(&key) {
                 if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
                     self.apply_effects(effects, 0);

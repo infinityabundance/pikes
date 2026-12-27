@@ -25,6 +25,16 @@ impl SessionState {
         TileRect::new(0, 0, self.output_width(), self.output_height())
     }
 
+    /// Re-check WM focus against the current output/usable-area geometry after
+    /// a lock-path layer change that bypasses scene target enforcement.
+    pub(super) fn wm_enforce_focus_geometry(&mut self) {
+        let output = self.wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
+        if self.wm.enforce_focus_visibility(output, area) {
+            self.bump_layout_generation();
+        }
+    }
+
     fn wm_rect_for_in(&self, wm: &Wm, layers: &LayerRegistry, key: SurfaceKey) -> Option<TileRect> {
         let area = self.usable_area_for(layers);
         wm.rect_for(key, self.wm_output_rect(), area)
@@ -590,7 +600,7 @@ impl SessionState {
         let area = self.usable_area_for(&self.layer_stack);
         let mut candidate = was_new.then(|| self.wm.clone());
         if let Some(candidate) = candidate.as_mut() {
-            if !candidate.map_window(key, output.width, output.height) {
+            if !candidate.map_window_in(key, output, area) {
                 self.rejected_commits = self.rejected_commits.saturating_add(1);
                 self.record_journal(JournalEvent::CommitRejected {
                     reason: state_error_code(&StateError::LayerLimit),
@@ -672,7 +682,7 @@ impl SessionState {
         let area = self.usable_area_for(&self.layer_stack);
         let mut candidate = was_new.then(|| self.wm.clone());
         if let Some(candidate) = candidate.as_mut() {
-            if !candidate.map_window(key, output.width, output.height) {
+            if !candidate.map_window_in(key, output, area) {
                 self.rejected_commits = self.rejected_commits.saturating_add(1);
                 self.record_journal(JournalEvent::CommitRejected {
                     reason: state_error_code(&StateError::LayerLimit),

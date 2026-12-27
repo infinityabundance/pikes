@@ -2175,7 +2175,11 @@ full 100k campaign).
   validated configured binding table REPLACE the default shortcut table
   entirely; D91 adds a deterministic focus-visibility invariant (a focused
   regular window is never completely obscured by a higher-stacked visible
-  regular window, e.g. fullscreen). Evidence is headless software
+  regular window, e.g. fullscreen); D94 unifies map/focus/scene/input/configure
+  geometry on the output+usable-area source; D96 implements the pinned-Omarchy
+  fullscreen focus-takeover semantics (explicit focus transfers fullscreen
+  atomically to the target while map-behind-fullscreen still never steals
+  focus). Evidence is headless software
   320×240 with synthetic keyboard/pointer input through the existing private
   `ctl.sock` hooks; the only real app is unmodified `foot 1.29.0-2` plus
   deterministic SHM test clients. There is **no gaps/workspace config, no
@@ -2214,16 +2218,37 @@ full 100k campaign).
     tiled (stable order) < floating (stable order) < fullscreen (stable
     order); layer-shell top/overlay still stack above regular windows.
     Pointer hit-testing uses the same visible stacking order.
+  - **Usable-area geometry source (D94):** the authority derives one
+    `(output, usable_area)` pair from the configured output geometry and the
+    layer-shell exclusive zones, and every WM/focus/scene/input/configure/
+    floating/fullscreen/status/control/lock-restore consumer uses that pair.
+    `Wm::map_window_in` (first buffer map), cached layout (keyed by
+    `(layout_version, output, area)`), `rect_for`, scene layer construction,
+    configure sync, input hit-testing, focus validation and geometry checks all
+    consume the same cached result; lock-path layer changes also re-run focus
+    enforcement against the same geometry. A valid window rect is presentable
+    only when non-empty, non-negative and contained in the output. When a
+    panel reserves all (or most) usable area, a newly mapped window is still
+    tracked deterministically but has a zero/empty tile: it is not presented,
+    not configured, receives no input and is not focused (`wm_focus=-`); there
+    is no panic, underflow or off-output focus. Releasing the panel recomputes
+    usable area and makes the window visible/focused with an active configure.
+    Fullscreen still covers the full output even when usable area is zero and
+    remains focusable; toggling it off returns to the zero-area hidden state.
+    Very small usable areas clamp tiles deterministically (earlier columns can
+    be zero-width; the last column receives remainder width) and only
+    non-empty in-output rects are focusable.
   - **Map/focus/remove:** a newly mapped xdg_toplevel is appended to the
     current workspace, becomes its remembered focus when it is focusable, and
     is visible; repeated commits do not change focus. Removing/destroying/
     disconnecting removes the window and focus falls back deterministically to
     the window now at `min(old_index, new_len-1)`, else none.
-    `focus_next`/`focus_prev` cycle with wrap skipping obscured targets;
-    `swap_next`/`swap_prev` swap the focused window with its neighbor in stable
-    order (focus follows the surface); `switch_workspace(i)` selects workspace
-    `i` and restores its remembered focus; `MoveToWorkspace { window, target,
-    follow }` is one atomic reducer transition: it removes the target from its
+    `focus_next`/`focus_prev` cycle with wrap through every presentable window
+    (including ones obscured by fullscreen; selecting one performs takeover,
+    below); `swap_next`/`swap_prev` swap the focused window with its neighbor in
+    stable order (focus follows the surface); `switch_workspace(i)` selects
+    workspace `i` and restores its remembered focus; `MoveToWorkspace { window,
+    target, follow }` is one atomic reducer transition: it removes the target from its
     source workspace (deterministic source focus fallback), appends it to
     target workspace as remembered focus subject to the focus visibility
     invariant, and with `follow=true` also switches the active workspace to
@@ -2239,37 +2264,55 @@ full 100k campaign).
     JSON `follow` or `--follow`/`--no-follow`. There is no two-command
     composition: one reducer transition, one layout-generation advance and one
     atomic scene/configure transaction. `focus_direction` picks the nearest
-    other visible, non-obscured window on the current workspace whose doubled
-    rect-center lies strictly in the requested direction (primary axis gap,
-    orthogonal gap, stable order tie-break; no wrap and no-op without a
-    candidate). `swap_direction` swaps an explicit or focused window with that
-    directional neighbor in stable order. `toggle_floating`/`toggle_fullscreen`
+    other presentable window on the current workspace whose doubled rect-center
+    lies strictly in the requested direction (primary axis gap, orthogonal gap,
+    stable order tie-break; no wrap and no-op without a candidate); selecting a
+    target obscured by fullscreen performs the same takeover as explicit focus.
+    `swap_direction` swaps an explicit or focused presentable window with that
+    directional neighbor in stable order (it never moves focus onto an obscured
+    window). `toggle_floating`/`toggle_fullscreen`
     toggle per-window flags preserving stable order so toggling back restores
     the prior tiled/floating geometry. `Close` resolves a target and returns
     `Close(surface)` without mutating WM state: the authority sends
     `xdg_toplevel.close`; a client may ignore it, and the layout/focus updates
     only when actual unmap/destroy is observed.
-  - **Fullscreen/focus visibility invariant (D91):** a regular window is
-    completely obscured when any higher-stacked visible regular window's
-    applied rect covers its full applied rect (a fullscreen window covers all
-    other windows on the workspace; tiled columns do not cover each other).
-    The focused regular window must never be obscured: focus/prev/next/window
-    commands skip or reject obscured targets (API `focus.window` to an obscured
-    target validates `no_change` and apply rejects `no_change`; API
-    `focus.direction` toward an obscured-only side rejects `no_target`),
-    directional focus excludes obscured candidates, swap never moves focus onto
-    an obscured window, mapping a window behind fullscreen does not steal
-    focus, enabling fullscreen on a background target re-counts focus to the
-    covering fullscreen window, and removal/workspace-switch/move/lock/unlock/
-    restore paths call `Wm::enforce_focus_visibility` before comparison.
-    Keyboard and pointer input are never routed to a completely hidden window;
-    exiting fullscreen restores focusability. This is a conservative Pikes
-    policy, not a parity claim: a pinned Hyprland 0.57.2 guest probe
-    (`compat-court-1798344589`, QEMU TCG) observed a covered client as
-    `visible=false`/`acceptsInput=false` and an explicit focus dispatch on it
-    unfullscreening the covering window and restoring tiled geometry; Pikes
-    deterministically rejects/no-ops the obscured focus instead of implicitly
-    exiting fullscreen.
+  - **Fullscreen/focus visibility invariant and takeover (D91/D96):** a regular
+    window is obscured when its applied rect is empty/off-output or any
+    higher-stacked visible regular window's applied rect covers its full
+    applied rect (a fullscreen window covers all other windows on the workspace;
+    tiled columns do not cover each other). The focused regular window must
+    never be obscured and must always have a presentable in-output rect.
+    Explicit focus commands (`FocusWindow`, `FocusPrev/Next`, `FocusDirection`)
+    take over fullscreen: when the target has a presentable rect and every
+    higher-stacked covering window is fullscreen, one reducer transition clears
+    those fullscreen flags, sets the target fullscreen and focuses it (the
+    target takes over fullscreen; a target that was already fullscreen keeps
+    it). This is the pinned-Omarchy behavior: the reference guest run
+    (`compat-court-1798353205`, QEMU TCG) ran pinned Hyprland 0.57.2 over the
+    unmodified pinned Omarchy config (`omarchy_config_ready=1`/empty
+    configerrors; `misc.on_focus_under_fullscreen` = int 1 set true) and observed explicit
+    focus of A under fullscreen B making A `fullscreen=2` active at 0,0 and B
+    `fullscreen=0` tiled. With default Hyprland (option default int 2
+    unset/`:2`) the same explicit focus unfullscreen B without transferring
+    fullscreen; that distinction is documented, and Pikes implements the
+    Omarchy-configured option-1 takeover. Takeover is one atomic layout
+    generation/scene/configure transaction with exact rollback and
+    worker-recovery preservation. Mapping a window behind fullscreen still does
+    not steal focus or unfullscreen it (Pikes retains D91's deterministic map
+    rule; pinned Hyprland+Omarchy focuses newly opened windows and transfers
+    fullscreen to them — an explicit documented difference). Enabling
+    fullscreen on a background target re-counts focus to the covering
+    fullscreen window; swap preserves focus on a focusable window and never
+    moves focus onto an obscured one; removal/workspace-switch/move/lock/unlock/
+    restore paths call `Wm::enforce_focus_visibility` against the same usable-
+    area geometry. Zero-size/off-output/negative rects are never focusable (even
+    if a fullscreen window would cover the output). Keyboard and pointer input
+    are never routed to a completely hidden window; toggling fullscreen off
+    restores the target's prior tiled/floating geometry and toggling it on again
+    restores fullscreen pixels/focus. API `focus.window` targeting an obscured
+    window validates as a takeover (`predicted_layout_generation = current+1`)
+    and applies it; `focus.direction` with no geometry candidate still returns
+    `no_target`. This supersedes D91's conservative skip/reject/no-op policy.
   - **Visibility:** only the current workspace's windows are in the authority's
     presented/visible scene and interactive input set. Other workspaces' windows
     stay connected with retained authority snapshots/layers, are absent from
@@ -2451,17 +2494,26 @@ full 100k campaign).
   unit tests (`src/core/wm.rs` layout/remainder/focus/swap/workspace/move/
   bounds/keybindings including D90
   `move_to_workspace_follow_is_one_atomic_visible_transition` follow/no-follow
-  atomic transition and D91 `fullscreen_focus_invariant_blocks_obscured_targets`;
+  atomic transition, D91/D96
+  `fullscreen_focus_takeover_transfers_fullscreen_atomically_and_preserves_invariant`,
+  and D94 `usable_area_geometry_controls_map_and_focus_presentability`;
   `src/core/input.rs` WM input sync; `src/core/mod.rs`
   hidden-retention/visible-only Hello; `src/backend/software.rs` tile clipping),
-  plus `tests/wm.rs` 15 real-Wayland-SHM integration tests (the original
+  plus `tests/wm.rs` 20 real-Wayland-SHM integration tests (the original
   tiling/swap/move/destroy/recovery tests plus D88 physical
   float/fullscreen/directional/close/recovery coverage, D90
   `wm_follow_move_under_saturation_is_atomic_and_converges` proving one
   deferred/coalesced follow move under a 64-entry saturated worker publishes
-  exactly one composed frame with no intermediate mixed frame, and D91
-  `wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery`
-  adversarial fullscreen/obscured focus, typing and worker-recovery proof:
+  exactly one composed frame with no intermediate mixed frame, D91/D96
+  `wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery`
+  adversarial fullscreen focus takeover (cycle/directional transfer, map
+  behind fullscreen no-steal, swap invariant, toggle-off/on, typing, workspace
+  switch and worker-kill/restore proof), and D94
+  `wm_panel_exhausted_usable_area_blocks_map_focus_and_recovers` (real
+  layer-shell panels reserving all usable height and width: new window tracked
+  hidden/zero-size with no focus/configure/input, fullscreen still covers the
+  output and remains focusable, panel unmap restores visible/focused/configured/
+  input/pixels, worker recovery preserves):
   workspace
   switch/swap/repeated
   switches under a saturated 64-entry in-flight budget on a `recv_pause`-stalled
@@ -4622,7 +4674,7 @@ no nested/physical session evidence.
   status; or authority state generation stops covering an authoritative apply
   point.
 
-## 34. P1 canonical native control-plane protocol, layout generation, explicit window targets and busy-desktop regression court (D63/D66/D69/D90/D91)
+## 34. P1 canonical native control-plane protocol, layout generation, explicit window targets and busy-desktop regression court (D63/D66/D69/D90/D91/D94/D96)
 
 - **Scope and non-claims:** implements the reviewer-agreed six operations
   (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`)
@@ -4895,11 +4947,17 @@ no nested/physical session evidence.
   workspace is unchanged and source focus falls back deterministically to the
   window now at the same index, last remaining, or none; target remembers the
   moved window only when it had no focus or when the source was the active
-  workspace and the moved window was focused. A focus/swap/directional target
-  that is completely obscured by a higher-stacked/fullscreen window is
-  rejected/no-op (`no_change` for API focus of an obscured window, `no_target`
-  for a direction with only obscured candidates); fullscreen on a background
-  target re-counts focus to the visible covering window (D91).
+  workspace and the moved window was focused. Explicit `focus.window` (and
+  directional/cycle focus) targeting a window obscured by a fullscreen window
+  performs D96 takeover: the action validates as one atomic layout change
+  (`predicted_layout_generation = current+1`), clears the covering fullscreen
+  window(s), transfers fullscreen to the target and focuses it; `no_change` is
+  returned only when focus/layout is genuinely unchanged (e.g. already focused
+  or non-presentable target). `focus.direction` with no geometric candidate
+  returns `no_target`; `swap_window` never changes focus onto an obscured
+  window. Fullscreen on a background target re-counts focus to the visible
+  covering window; rollback restores the exact pre-takeover fullscreen/focus
+  state and pixels.
 - **`rollback`:** addressed by `txn` + required `expected_session_id` and
   `expected_layout_generation`. Bounded history (16 records; oldest pruned with
   `history_dropped`) stores pure before/after WM snapshots, layer intent,
@@ -4943,11 +5001,12 @@ no nested/physical session evidence.
   for `ok:false`; `validate` invalid returns `ok:true valid:false`.
 - **Tests/courts:** default `tests/control_plane.rs` (11 integration tests,
   including D88 `control_plane_shared_commands_ten_workspaces_float_fullscreen_focus_close`
-  covering validate/apply/rollback for all eight actions and D90/D91
+  covering validate/apply/rollback for all eight actions and D90/D96
   `control_plane_follow_move_and_fullscreen_focus_invariant` covering atomic
   follow/no-follow moves with generation predictions and rollback, fullscreen
-  focus recount, API obscured focus/direction rejection and unfullscreen
-  refocus, ten-workspace
+  focus recount, API obscured-focus takeover validation/apply/pixels/input/
+  worker-recovery/rollback, directional no-target and unfullscreen refocus,
+  ten-workspace
   move/switch, float/fullscreen geometry+configure+pixels+rollback,
   directional focus/swap/focus-window, `not_focused`/stale-source rejects,
   close `close_requested`/irreversible rollback/honored-destroy layout
@@ -5005,10 +5064,14 @@ no nested/physical session evidence.
   `lab/artifacts/control-plane-court-*`.
 - **Honest non-claims:** eight closed actions over the minimal shared WM
   semantics (ten workspaces, column tiling, deterministic float/fullscreen,
-  directional focus, close request) with explicit targets; the D91
-  fullscreen/focus visibility invariant is a conservative reject/no-op policy
-  (the pinned Hyprland 0.57.2 guest probe shows explicit focus unfullscreening
-  the covering window, which Pikes does not emulate); no gaps/config
+  directional focus, close request) with explicit targets; the D91/D96
+  fullscreen/focus visibility invariant uses pinned-Omarchy takeover semantics
+  for explicit focus (the reference `compat-court-1798353205` ran pinned
+  Hyprland 0.57.2 over the unmodified pinned Omarchy config with no
+  configerrors and option `misc.on_focus_under_fullscreen=1`: explicit focus
+  transferred fullscreen to A while B tiled; default Hyprland option 2 only
+  unfullscreened; map-behind-fullscreen no-steal is a documented Pikes
+  difference); no gaps/config
   rules/monitors/visual effects, no full Hyprland config/Lua/IPC or Omarchy
   shell, no general config/presenter/policy transactions, no delegated/scoped
   agent permission model, no agent proposal engine, no LLM/model/inference/
@@ -5530,7 +5593,7 @@ no nested/physical session evidence.
   or a production fairness change alters D35 budgets/semantics without updated
   contract, ablation and court evidence.
 
-## 37. External real-Lua compatibility adapter vertical slice (`./lab/run lua-adapter-court`, D82/D83/D84/D90)
+## 37. External real-Lua compatibility adapter vertical slice (`./lab/run lua-adapter-court`, D82/D83/D84/D90/D95)
 
 - **Scope and ownership boundary:** the compatibility adapter is a **separate
   process and binary** (`pikes-compat-lua`, source under
@@ -5546,7 +5609,7 @@ no nested/physical session evidence.
   adapter process. Pikes does not reimplement a subset of Lua; it implements
   only the measured required subset of Hyprland's `hl.*` API (D82).
 - **Measured required Lua API inventory (`lab/lua_audit.sh`, fresh artifact
-  `shell-1798344317`, D90):** unmodified `config/hypr/hyprland.lua` copied
+  `shell-1798353369`, D90/D95):** unmodified `config/hypr/hyprland.lua` copied
   byte-identically to a private `HOME` (9 files, 9,383 bytes, identical content
   hash) evaluates under real Lua 5.5.1 in both modes: discovery/audit
   `load_status=ok`, `records=618`, 252 `hl.bind` calls, 2 load-time `io.popen`
@@ -5592,15 +5655,26 @@ no nested/physical session evidence.
   converts an oversized/errored run into explicit `status=error`/`overflow`.
   `PIKES_LUA_CONFIG_MODE=trusted|discovery` (default `discovery`) separates
   audit from trusted live config: trusted read-mode `io.popen(cmd[, "r"])`
-  requires a non-empty command ≤4096 bytes and runs
-  `timeout --foreground -s KILL <PIKES_LUA_POPEN_TIMEOUT_MS> sh -c <quoted cmd>
-  | head -c <PIKES_LUA_POPEN_MAX_BYTES>` with adapter-supplied timeout
-  `min(lua_timeout,1000)` ms (env clamp 100–30000), output cap default 65,536
-  bytes (clamp 64–524288), write modes/invalid commands denied and counted;
-  discovery mode denies without spawning. The adapter spawns Lua in its own
-  process group and kills the whole group on Lua exit/timeout/failure so
-  bounded popen descendants cannot outlive evaluation; the authority is never
-  involved and a hung subprocess affects only its own bounded adapter load.
+  requires a non-empty command ≤4096 bytes and runs a bounded completion-status
+  wrapper (D95): the command runs under
+  `timeout --foreground -s TERM -k 0.2 <PIKES_LUA_POPEN_TIMEOUT_MS> sh -c <quoted
+  cmd>` inside the adapter pipeline; its exact shell exit status is written to
+  a private per-call status file under `PIKES_LUA_WORK_DIR` (private
+  `mktemp -d`, trap cleanup) rather than relying on a pipe-tail helper. Output
+  is bounded to `<PIKES_LUA_POPEN_MAX_BYTES>` bytes (`head -c`) while the
+  remainder is drained to `/dev/null`, so exceeding the cap truncates output
+  without changing completion status. `handle:close()` returns the real
+  completion result: `true,"exit",0` for success, `nil,"exit",N` for a nonzero
+  command status (including timeout exit 124 or 137), and `nil,"signal",N`
+  when the shell reports a signal completion (`128 < code < 193` is re-raised
+  as signal `code-128`). Timeout is adapter-supplied `min(lua_timeout,1000)` ms
+  (env clamp 100–30000), output cap default 65,536 bytes (clamp 64–524288),
+  write modes/invalid commands denied and counted; discovery mode denies
+  without spawning. The adapter spawns Lua in its own process group and kills
+  the whole group on Lua exit/timeout/failure so bounded popen descendants
+  cannot outlive evaluation (process-group cleanup, bounded temp/status
+  files); the authority is never involved and a hung subprocess affects only
+  its own bounded adapter load.
   Adapter protocol pin rejects any script output not from `Lua 5.5`.
   **Installed-binding ceiling:** `MAX_BINDINGS = 1024` in both the adapter
   protocol and authority table. The 512-byte adapter IPC line cap still holds
@@ -5774,23 +5848,26 @@ no nested/physical session evidence.
 - **Court and default tests:** `./lab/run lua-adapter-court`
   (`tests/lua_adapter_court.rs`, feature `lock-fixture,lab-hooks`, ignored in
   default suite, timeout 600 s, artifacts
-  `lab/artifacts/lua-adapter-court-*`; fresh `lua-adapter-court-1798345184`
+  `lab/artifacts/lua-adapter-court-*`; fresh `lua-adapter-court-1798353357`
   PASS 1/1, 102 records = 44 native/58 aliases/150 skips, authority FD
-  12→19, RSS 7,020–9,556 KiB, adapter2 RSS 3,228 KiB/5 FDs, duration 4,593 ms)
+  12→19, RSS 7,528–9,808 KiB, adapter2 RSS 3,200 KiB/5 FDs, duration 4,683 ms)
   covers: byte-identical unmodified pinned config copy + real Lua 5.5.1
   execution/record counts + atomic install; `SUPER+RETURN` → adapter alias →
   real unmodified foot window tiled + typing; configured native
   workspace/focus/swap/move/float/fullscreen/close shortcuts executed directly
   in Rust with zero adapter dispatches; configured binding table replaces
   defaults (defaults disabled, unbound default chord passes through to focused
-  real foot); trusted live-config `io.popen` exact output, 65,536-byte output
-  cap, hung `sleep` subprocess killed bounded with no authority impact and no
-  replay after worker restart; discovery/audit-mode `io.popen` denied without
-  execution and write-mode popen denied; explicit follow and no-follow move
+  real foot); trusted live-config `io.popen` completion matrix (D95): exact
+  output, 65,536-byte output cap with remainder drained and status preserved,
+  exit 0 `true,"exit",0`, nonzero exit 7 `nil,"exit",7`, signal 15 via
+  `kill -TERM $$` `nil,"signal",15`, hung `sleep` subprocess killed bounded by
+  timeout with explicit status and no authority impact, no replay after worker
+  restart; discovery/audit-mode `io.popen` denied without execution and
+  write-mode popen denied; explicit follow and no-follow move
   behavior; worker SIGKILL idle + active restore-pause preservation with no
   autostart/terminal replay; lock isolation + lock-surface key routing; adapter
   SIGKILL keeps existing window typing/native bindings and alias drop bounded
-  (adapter drop 4,188 µs, native focus control 89 µs) with explicit counters;
+  (adapter drop 4,190 µs, native focus control 101 µs) with explicit counters;
   adapter restart gen 2 reinstall restores external dispatch; valid reload gen
   3 replaces records atomically; malformed Lua/infinite loop timeout/oversized
   config all log explicit errors and retain last-known-good; pinned config
@@ -5815,13 +5892,13 @@ no nested/physical session evidence.
   `core::bindings` unit tests
   cover chord/action/install/conflict/bounds and a full 1024-entry sorted
   lookup; `tests/bench.rs` measures 1024-binding lookup latency (100,000
-  samples). Budgets are split (D84/D85/D90): authority 27,725/28,500 SLOC
-  (`session/mod.rs` raw 6,502/6,600) and adapter Rust SLOC/shim lines/adapter
-  binary sizes measured separately (`ADAPTER_*` in `lab/budgets.env`; fresh
-  `budget-1798345219` PASS: adapter Rust 1,597/1,600 SLOC = bin 791 + protocol
-  808 after consolidating option parsing and native-payload parsing without
-  raising the 1,600 ceiling; shim 715/800 lines; adapter stripped 602,744 B;
-  deployment 30,959/32,000 SLOC and 3,545,520/4,194,304 B stripped).
+  samples). Budgets are split (D84/D85/D90/D94–D96): authority 28,120/28,500
+  SLOC (`session/mod.rs` raw 6,368/6,600) and adapter Rust SLOC/shim lines/
+  adapter binary sizes measured separately (`ADAPTER_*` in `lab/budgets.env`;
+  fresh `budget-1798353436` PASS: adapter Rust 1,598/1,600 SLOC = bin 790 +
+  protocol 808 with the unchanged 1,600 ceiling; shim 730/800 lines; adapter
+  stripped 603,768 B; deployment 31,323/32,000 SLOC and 3,557,024/4,194,304 B
+  stripped; authority stripped 2,953,256 B; ready RSS 4,520 KiB).
 - **Honest open gaps / non-claims:** no full Omarchy config compatibility;
   window rules/monitors/layers/animations/curves/gestures/env effects,
   timers/events, arbitrary Lua callbacks, `hyprctl`/`.socket*`/
@@ -5829,8 +5906,10 @@ no nested/physical session evidence.
   IME, physical GPU/DRM/input/seat/login are not provided by this slice; the
   lab runs software headless only and the external adapter uses a lab-side
   `uwsm-app`/xdg-terminals list environment substitution plus a fixture shell
-  to observe typing. Trusted config `io.popen` is read-only and bounded;
-  `os.execute`, write-mode popen/io.open and `os.remove` remain denied in
-  trusted and discovery modes; there is no clear/remove binding-table
-  operation (last-known-good is retained on failure/adapter loss). Full
-  Target compatibility profile gates remain OPEN.
+  to observe typing. Trusted config `io.popen` is read-only, bounded and
+  preserves real exit/signal/timeout completion status on `handle:close()`
+  (output beyond the cap truncated, remainder drained, process group/temp
+  status file cleaned up); `os.execute`, write-mode popen/io.open and
+  `os.remove` remain denied in trusted and discovery modes; there is no
+  clear/remove binding-table operation (last-known-good is retained on
+  failure/adapter loss). Full Target compatibility profile gates remain OPEN.

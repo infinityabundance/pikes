@@ -6715,3 +6715,150 @@ integration or model is implemented.
   invalid/oversize start creates output state; or a runtime `output.resize`
   action is advertised/applied without the full generation-bound transactional
   contract/tests above.
+
+## D94 — Usable-area geometry source and focus presentability for WM mapping
+
+- **Context:** Reviewer P1: `Wm::map_window` validated focus using only the
+  full output geometry (`Wm` width/height) while scene construction, input,
+  configures, layout and policy consumed the usable area after layer-shell
+  exclusive zones. With a panel reserving most/all space these could disagree.
+- **Decision:** Make `(output, usable_area)` the single geometry pair for all
+  WM/focus/input/scene/configure/floating/fullscreen/status/control/lock
+  consumers. `map_window_in(surface, output, area)` (used by both locked and
+  unlocked commit paths) validates focus and presentability against the same
+  pair; legacy `map_window(surface, width, height)` delegates with the full
+  output rect for tests. Cached layout is keyed by
+  `(layout_version, output, area)`; `rect_for`, `is_obscured_in`,
+  `is_focusable_in`, `layout_rect_in`, `is_presentable_in`, directional focus/
+  swap and `focus_surface_in` all consume the cached area. A rect is presentable
+  only when non-empty, non-negative and contained in the output; anything else
+  is obscured/not focusable. Lock-path layer state/commit/drop changes call
+  `SessionState::wm_enforce_focus_geometry()` to re-check focus against the
+  current usable area and bump layout generation if focus changed. Zero usable
+  area policy: a newly mapped regular window is tracked with a zero/empty tile,
+  absent from scene/input/configures and not focused (`wm_focus=-`); no panic or
+  underflow; fullscreen still covers the full output and remains focusable;
+  toggling fullscreen off returns to the hidden zero-area state; releasing the
+  panel recomputes usable area and restores visible/focused/configured state.
+  Very small usable areas clamp deterministically (earlier columns can be
+  zero-width; last column absorbs remainder width); only non-empty in-output
+  rects are focusable and focused windows can never point to zero/negative/
+  off-output rects. Runtime transactional output resize remains OPEN (D93).
+- **Evidence:** `src/core/wm.rs`
+  `usable_area_geometry_controls_map_and_focus_presentability`; `tests/wm.rs`
+  `wm_panel_exhausted_usable_area_blocks_map_focus_and_recovers` (real
+  layer-shell overlay panels reserving all usable height and all usable width,
+  deterministic layer clients; verifies zero-size/not visible/no focus/no
+  configure/no input/`synthetic-key no-focus`, fullscreen over exhausted area
+  covering output below the overlay panel with exact pixel oracle, unfullscreen
+  returns zero-size, panel unmap restores visibility/focus/configure/input/
+  pixels and worker recovery preserves it); fresh default suite
+  `test-1798353284` 316 passed/32 ignored; budget `budget-1798353436`.
+- **Reverse if:** map/focus validation can disagree with scene/input/configure/
+  layout geometry; a focused window can be zero/negative/off-output; exhausted
+  usable area panics, underflows, or focuses an unreachable window; or lock/
+  panel changes bypass focus geometry enforcement.
+
+## D95 — Direct bounded external-Lua `io.popen` with real completion status
+
+- **Context:** Reviewer P1: the trusted read-mode `io.popen` helper piped the
+  command through `head -c`, which can mask the command's original exit/signal/
+  timeout status. Config scripts checking `handle:close()` could differ from
+  Hyprland.
+- **Decision:** Keep execution inside the external adapter/shim and replace the
+  status-masking pipeline with a bounded completion-status wrapper: a private
+  per-call temp dir under `PIKES_LUA_WORK_DIR` (private `mktemp -d`, trap
+  cleanup; adapter passes its work dir), `( timeout --foreground -s TERM -k 0.2
+  <ms> sh -c <quoted cmd>; rc=$?; printf '%s\n' "$rc" > "$d/rc" ) | {
+  head -c <cap>; cat >/dev/null; }` so output is truncated to the cap while
+  remaining bytes are drained; the wrapper then reads and removes the status
+  file, re-raises shell status `128 < rc < 193` as signal `rc-128`, and exits
+  with `rc`. Lua 5.5.1 `handle:close()` therefore returns `true,"exit",0` for
+  success, `nil,"exit",N` for nonzero exit (including timeout exit 124 or KILL
+  fallback 137), and `nil,"signal",N` for signal termination. Existing bounds
+  remain: trusted read-mode only, command ≤4096 bytes non-empty, timeout
+  `min(lua_timeout,1000)` ms (env clamp 100–30000), output cap default 65,536
+  bytes (clamp 64–524288), Lua/adapter process-group cleanup so descendants
+  cannot outlive evaluation, discovery/audit mode denies without spawning,
+  write-mode popen/io.open/os.execute/os.remove denied and counted, no
+  authority involvement/no authority impact from a hung subprocess, no replay
+  after worker restart. No authority code changed.
+- **Evidence:** `tests/lua_adapter_court.rs` trusted popen matrix (8 trusted
+  popens + 1 denied): exact output, cap 65,536 with remainder drained,
+  exit 0/7, `kill -TERM $$` signal 15, hung `sleep 41` killed bounded with
+  explicit status, load side-effect non-replay and write denial; fresh
+  `lua-adapter-court-1798353357` PASS 1/1 (`trusted_popen=exact_output...,
+  exit_status:0/7,signal_status:nil:signal:15,hung_subprocess:killed_bounded_
+  timeout_status,...`; `io_popen=8 io_popen_denied=1`; adapter RSS 3,200 KiB/
+  5 FDs; duration 4,683 ms); `shell-1798353369` audit; budget
+  `budget-1798353436` adapter Rust 1,598/1,600 (bin 790 + protocol 808), shim
+  730/800 (no ceiling raised).
+- **Reverse if:** `handle:close()` masks or misreports exit/signal/timeout
+  status; over-cap output loses bounded draining or deadlocks; timeout/kill or
+  process-group/temp cleanup leaks processes/files; discovery mode executes;
+  or any authority path depends on Lua/popen execution.
+
+## D96 — Fullscreen focus takeover semantics against pinned Hyprland + pinned Omarchy configuration
+
+- **Context:** Reviewer P1: D91 implemented a conservative reject/no-op policy
+  for focusing an obscured window and cited a default-Hyprland probe. The
+  compatibility reference is pinned Hyprland 0.57.2 running pinned Omarchy
+  configuration under an equivalent workload; the policy must be corrected to
+  that reference rather than treated as a new feature.
+- **Reference evidence (QEMU TCG guest, honest scope):** `lab/compat_court.sh`
+  (`compat-court-1798353205`, PASS, guest receipt `guest/receipt.txt`) runs the
+  same real-foot A/B/C fullscreen/focus probe twice. (1) Pinned Omarchy config
+  staged read-only and copied unmodified to the guest home
+  (`omarchy_config_ready=1`, `omarchy_config_errors=` empty); Hyprland reports
+  `misc:on_focus_under_fullscreen = int: 1 set: true`. Fullscreen B; explicit
+  `hl.dsp.focus` on A -> A `fullscreen=2` at `0,0 320x240`, focusHistoryID 0,
+  active; B `fullscreen=0` tiled `167,12 141x216`. Refocus/refullscreen B
+  works. Mapping C behind fullscreen B -> C `fullscreen=2` at `0,0 320x240`,
+  focused; A/B tiled `141x101`. Focusing A makes A `fullscreen=2` at `0,0` and
+  C `fullscreen=0` tiled. (2) Default minimal Hyprland config reports
+  `misc:on_focus_under_fullscreen = int: 2 set: false`; explicit focus A while
+  B fullscreen unfullscreens B without transferring fullscreen (A/B tiled
+  `133x198`); mapping C unfullscreens B and focuses C. Thus the pinned-Omarchy
+  reference is option 1: focus takeover transfers fullscreen to the focused
+  window. This is limited to pinned config load and focus/fullscreen toggle
+  behavior in this guest probe; full Omarchy shell/Quickshell/IPC/Xwayland
+  runtime is not claimed.
+- **Decision:** Implement option-1 takeover in the existing pure atomic
+  `WmCommand` reducer. `reveal_plan_in`/`take_over_focus_in`/
+  `can_take_over_focus_in`: for explicit focus commands (`FocusWindow`,
+  `FocusPrev/Next`, `FocusDirection`) targeting a presentable window obscured
+  only by higher-stacked fullscreen window(s), one reducer transition clears
+  those fullscreen flags, sets the target fullscreen (a target already
+  fullscreen keeps its state) and focuses it, with one layout-intent/
+  layout-generation advance, one scene/configure transaction, exact rollback
+  and worker-recovery preservation. Zero-size/off-output/negative targets are
+  never focusable even if fullscreen would cover output. Directional focus
+  considers takeover candidates; swap never moves focus onto an obscured
+  window and keeps focus on a presentable target. Control plane validate
+  predicts generation `current+1` for obscured `focus.window` takeover, apply
+  performs it and rollback restores exact pre-takeover fullscreen/focus/pixels.
+  `focus.direction` with no geometric candidate still returns `no_target`.
+  Mapping a window behind fullscreen deliberately retains D91's deterministic
+  no-steal/no-unfullscreen rule: pinned Hyprland+Omarchy focuses a newly opened C
+  and transfers fullscreen to it; this is an explicit documented difference,
+  not a parity claim. D91's visibility invariant/input-safety requirement
+  remains; this decision supersedes only its conservative reject/skip/no-op
+  focus policy (D91 text left as historical record).
+- **Evidence:** `src/core/wm.rs`
+  `fullscreen_focus_takeover_transfers_fullscreen_atomically_and_preserves_invariant`;
+  `tests/wm.rs`
+  `wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery`
+  (cycle/directional takeover, map behind fullscreen no-steal, swap invariant,
+  toggle-off/on, typing, workspace switch, worker kill/restore, exact pixel
+  oracles); `tests/control_plane.rs`
+  `control_plane_follow_move_and_fullscreen_focus_invariant` (validate/apply/
+  pixels/typing/recovery/rollback, directional `no_target`); fresh default
+  suite `test-1798353284` 316 passed/32 ignored, courts
+  `control-plane-court-1798353428` 4/4, `wm-court-1798353387` 2/2,
+  `native-commands-court-1798353429` 1/1; reference artifact
+  `compat-court-1798353205` (compat gate still FAIL honestly).
+- **Reverse if:** explicit focus/directional/API focus on an obscured presentable
+  window fails or leaves focus/fullscreen inconsistent; takeover is not one
+  atomic layout-generation/rollback/recovery-preserving transition; input
+  reaches a hidden window; or reference evidence/policy claims exceed what
+  `compat-court-1798353205` proves.
