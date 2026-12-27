@@ -278,6 +278,7 @@ impl SessionState {
             Some(FailureReason::Protocol) => "protocol",
             Some(FailureReason::SpawnFailed) => "spawn_failed",
             Some(FailureReason::WorkerError) => "worker_error",
+            Some(FailureReason::PresenterClosed) => "presenter_closed",
         };
         let recovery_event = self.journal.last_matching(is_recovery_journal_kind);
         let (event_label, event_seq, event_gen, event_epoch) = match recovery_event {
@@ -554,6 +555,13 @@ impl SessionState {
             WorkerPhase::Degraded => "degraded",
         };
         out.push_str(&format!("phase={phase}\n"));
+        out.push_str(&format!(
+            "presenter_closed={}\n",
+            u8::from(
+                self.core.phase == WorkerPhase::Degraded
+                    && self.core.last_failure == Some(FailureReason::PresenterClosed)
+            )
+        ));
         out.push_str(&format!("admission={}\n", self.admission_label()));
         out.push_str(&format!(
             "authority_session_id={}\n",
@@ -647,6 +655,27 @@ impl SessionState {
         out.push_str(&format!("commits={}\n", self.core.commits));
         out.push_str(&format!("rejected_commits={}\n", self.rejected_commits));
         out.push_str(&format!("presented_seq={}\n", self.core.presented_seq));
+        let worker_confirmed = self.core.presented_seq > 0;
+        let parent_confirmed = worker_confirmed && self.worker_parent_confirmed;
+        out.push_str(&format!(
+            "presentation_worker_confirmed={}\n",
+            u8::from(worker_confirmed)
+        ));
+        out.push_str(&format!(
+            "presentation_parent_presentation_confirmed={}\n",
+            u8::from(parent_confirmed)
+        ));
+        out.push_str("presentation_physical_presentation_confirmed=0\n");
+        out.push_str(&format!(
+            "presentation_confirmation_level={}\n",
+            if parent_confirmed {
+                "parent_presentation_confirmed"
+            } else if worker_confirmed {
+                "worker_confirmed"
+            } else {
+                "unavailable"
+            }
+        ));
         out.push_str(&format!("stale_rejected={}\n", self.core.stale_rejected));
         out.push_str(&format!(
             "duplicates_ignored={}\n",
@@ -812,11 +841,19 @@ impl SessionState {
             focus_label(self.input.pointer_focus())
         ));
         let (pointer_x, pointer_y) = self.input.pointer_position();
-        out.push_str(&format!("pointer_x={pointer_x}\npointer_y={pointer_y}\n"));
+        let pointer_inside = pointer_x >= 0
+            && pointer_y >= 0
+            && pointer_x < self.output_width() as i32
+            && pointer_y < self.output_height() as i32;
+        out.push_str(&format!("pointer_inside={}\n", u8::from(pointer_inside)));
         let modifiers = self.input.modifiers();
+        let modifiers_active = modifiers.depressed != 0
+            || modifiers.latched != 0
+            || modifiers.locked != 0
+            || modifiers.group != 0;
         out.push_str(&format!(
-            "modifiers={}:{}:{}:{}\n",
-            modifiers.depressed, modifiers.latched, modifiers.locked, modifiers.group
+            "modifiers_active={}\n",
+            u8::from(modifiers_active)
         ));
         out.push_str(&format!("keys_down={}\n", self.input.keys_down().len()));
         out.push_str(&format!(
@@ -1072,6 +1109,22 @@ impl SessionState {
         out.push_str(&format!(
             "input_source_pending={}\n",
             self.input_source_pending.len()
+        ));
+        out.push_str(&format!(
+            "input_source_token_epoch={}\n",
+            self.input_source_token_epoch()
+        ));
+        out.push_str(&format!(
+            "input_source_epoch={}\n",
+            self.input_source_epoch()
+        ));
+        out.push_str(&format!(
+            "input_source_epoch_fenced={}\n",
+            self.input_source_epoch_fenced
+        ));
+        out.push_str(&format!(
+            "input_source_token_rejected={}\n",
+            self.input_source_token_rejected
         ));
         out.push_str(&format!("journal_capacity={}\n", self.journal.capacity()));
         out.push_str(&format!(

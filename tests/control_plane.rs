@@ -431,16 +431,21 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         confirmation_names,
         vec![
             "accepted",
-            "presented_worker_confirmed",
-            "scanout_kernel_confirmed"
+            "worker_confirmed",
+            "parent_presentation_confirmed",
+            "physical_presentation_confirmed"
         ]
     );
     assert!(bool_field(&confirmations[0], "available"));
     assert!(bool_field(&confirmations[1], "available"));
-    assert!(!bool_field(&confirmations[2], "available"));
     assert_eq!(
-        str_field(&confirmations[2], "evidence"),
-        "not_available_software_headless_worker"
+        bool_field(&confirmations[2], "available"),
+        cfg!(feature = "nested-presenter")
+    );
+    assert!(!bool_field(&confirmations[3], "available"));
+    assert_eq!(
+        str_field(&confirmations[3], "evidence"),
+        "not_available_software_nested_guest_paths"
     );
 
     let (cli_ok, cli_raw, cli_caps) = cli_json(&["capabilities"], &sess.runtime_dir);
@@ -834,7 +839,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     );
     assert!(!bool_field(&apply, "presented_verified"));
     assert_eq!(str_field(&apply, "confirmation_level"), "accepted");
-    assert!(!bool_field(&apply, "scanout_kernel_confirmed"));
+    assert!(!bool_field(&apply, "physical_presentation_confirmed"));
     assert!(bool_field(&apply, "reversible"));
     assert_eq!(u64_field(&apply, "history_stored"), 1);
     // Cover the CLI append path too (a later rollback is invoked via CLI).
@@ -936,7 +941,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert_eq!(str_field(&presented_event, "session_id"), session_id);
     assert_eq!(
         str_field(&presented_event, "confirmation_level"),
-        "presented_worker_confirmed"
+        "worker_confirmed"
     );
     let rejected_event = wait_event(
         &sess,
@@ -1479,15 +1484,18 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
         },
     });
     let visible_explain = visible_surface.field("explain").expect("explain");
-    assert!(bool_field(visible_explain, "presented_worker_confirmed"));
-    assert!(!bool_field(visible_explain, "kernel_scanout_verified"));
+    assert!(bool_field(visible_explain, "worker_confirmed"));
+    assert!(!bool_field(
+        visible_explain,
+        "physical_presentation_confirmed"
+    ));
     assert_eq!(
         str_field(visible_explain, "confirmation_level"),
-        "presented_worker_confirmed"
+        "worker_confirmed"
     );
     assert!(array_field(visible_explain, "decision_codes")
         .iter()
-        .any(|code| code.as_str() == Some("presented_worker_confirmed")));
+        .any(|code| code.as_str() == Some("worker_confirmed")));
     let wrong = "ffffffffffffffff".to_string();
     assert_ne!(session_a, wrong);
 
@@ -1561,16 +1569,13 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
     let txn_a = u64_field(&apply, "txn");
     assert_eq!(txn_a, 1);
     assert_eq!(str_field(&apply, "confirmation_level"), "accepted");
-    assert!(!bool_field(&apply, "scanout_kernel_confirmed"));
+    assert!(!bool_field(&apply, "physical_presentation_confirmed"));
     wait_quiet(&sess, "session-a moved quiet");
     let scene = sess.control_cmd(&ControlCommand::Inspect {
         target: InspectTarget::Scene,
     });
-    assert_eq!(
-        str_field(&scene, "confirmation_level"),
-        "presented_worker_confirmed"
-    );
-    assert!(!bool_field(&scene, "kernel_scanout_confirmed"));
+    assert_eq!(str_field(&scene, "confirmation_level"), "worker_confirmed");
+    assert!(!bool_field(&scene, "physical_presentation_confirmed"));
     let surface = sess.control_cmd(&ControlCommand::Inspect {
         target: InspectTarget::Surface {
             surface: pikes::core::control::parse_surface_ref(&key_a).expect("surface a"),
@@ -1578,12 +1583,12 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
         },
     });
     let explain = surface.field("explain").expect("explain");
-    assert!(!bool_field(explain, "presented_worker_confirmed"));
-    assert!(!bool_field(explain, "kernel_scanout_verified"));
+    assert!(!bool_field(explain, "worker_confirmed"));
+    assert!(!bool_field(explain, "physical_presentation_confirmed"));
     assert_eq!(str_field(explain, "confirmation_level"), "unavailable");
     assert!(array_field(explain, "unavailable")
         .iter()
-        .any(|code| code.as_str() == Some("scanout_kernel_confirmed")));
+        .any(|code| code.as_str() == Some("physical_presentation_confirmed")));
     let events_a = events_since(&sess, seq);
     assert_eq!(str_field(&events_a, "authority_session_id"), session_a);
     for event in array_field(&events_a, "events") {
@@ -1592,7 +1597,7 @@ fn control_plane_stale_session_fresh_restart_and_evidence_vocabulary() {
             .field("confirmation_level")
             .and_then(JsonValue::as_str)
         {
-            assert_ne!(level, "scanout_kernel_confirmed");
+            assert_ne!(level, "physical_presentation_confirmed");
         }
     }
     sess.quit();
@@ -1723,7 +1728,7 @@ fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
     let scene_generation = u64_field(&apply, "scene_generation");
     assert!(!bool_field(&apply, "presented_verified"));
     assert_eq!(str_field(&apply, "confirmation_level"), "accepted");
-    assert!(!bool_field(&apply, "scanout_kernel_confirmed"));
+    assert!(!bool_field(&apply, "physical_presentation_confirmed"));
     let marker = sess.wait_fault_marker(T);
     assert!(marker.exists(), "worker should be paused at recv");
     let applied = wait_event(
@@ -1750,7 +1755,7 @@ fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
             event
                 .field("confirmation_level")
                 .and_then(JsonValue::as_str),
-            Some("scanout_kernel_confirmed")
+            Some("physical_presentation_confirmed")
         );
     }
     let scene_before = sess.control_cmd(&ControlCommand::Inspect {
@@ -1760,7 +1765,10 @@ fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
         str_field(&scene_before, "confirmation_level"),
         "unavailable"
     );
-    assert!(!bool_field(&scene_before, "kernel_scanout_confirmed"));
+    assert!(!bool_field(
+        &scene_before,
+        "physical_presentation_confirmed"
+    ));
     let pre_ack_workspace = inspect_workspace(&sess);
     let moved_window = window_by_key(&pre_ack_workspace, &key_a);
     assert_eq!(u64_field(moved_window, "workspace"), 2);
@@ -1782,25 +1790,22 @@ fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
     );
     assert_eq!(
         str_field(&presented, "confirmation_level"),
-        "presented_worker_confirmed"
+        "worker_confirmed"
     );
     assert_eq!(str_field(&presented, "session_id"), session_id);
     wait_quiet(&sess, "paused test post-release quiet");
     let scene = sess.control_cmd(&ControlCommand::Inspect {
         target: InspectTarget::Scene,
     });
-    assert_eq!(
-        str_field(&scene, "confirmation_level"),
-        "presented_worker_confirmed"
-    );
-    assert!(!bool_field(&scene, "kernel_scanout_confirmed"));
+    assert_eq!(str_field(&scene, "confirmation_level"), "worker_confirmed");
+    assert!(!bool_field(&scene, "physical_presentation_confirmed"));
     let all_events = events_since(&sess, 0);
     for event in array_field(&all_events, "events") {
         assert_ne!(
             event
                 .field("confirmation_level")
                 .and_then(JsonValue::as_str),
-            Some("scanout_kernel_confirmed")
+            Some("physical_presentation_confirmed")
         );
     }
     sess.quit();
@@ -2331,7 +2336,7 @@ fn control_plane_presentation_confirmation_a_b_a_supersession() {
     assert_eq!(str_field(&presented_a2, "outcome"), "presented");
     assert_eq!(
         str_field(&presented_a2, "confirmation_level"),
-        "presented_worker_confirmed"
+        "worker_confirmed"
     );
     assert_eq!(u64_field(&presented_a2, "layout_generation"), g_a2);
     assert_eq!(str_field(&presented_a2, "session_id"), session);
@@ -2368,9 +2373,9 @@ fn control_plane_presentation_confirmation_a_b_a_supersession() {
     });
     assert_eq!(
         str_field(&scene_after, "confirmation_level"),
-        "presented_worker_confirmed"
+        "worker_confirmed"
     );
-    assert!(!bool_field(&scene_after, "kernel_scanout_confirmed"));
+    assert!(!bool_field(&scene_after, "physical_presentation_confirmed"));
     assert!(u64_field(&scene_after, "scene_acked_generation") >= scene_a2);
 
     // Stale preconditions for superseded layout generations fail explicitly.
@@ -2583,7 +2588,7 @@ fn control_plane_presentation_confirmation_lock_before_presentation() {
     );
     assert_eq!(
         str_field(&presented, "confirmation_level"),
-        "presented_worker_confirmed"
+        "worker_confirmed"
     );
     wait_quiet(&sess, "lock-before-presentation final quiet");
     let metrics = sess.control_cmd(&ControlCommand::Inspect {
@@ -2682,7 +2687,7 @@ fn control_plane_pending_presentation_survives_renderer_restart() {
     assert_eq!(str_field(&presented, "outcome"), "presented");
     assert_eq!(
         str_field(&presented, "confirmation_level"),
-        "presented_worker_confirmed"
+        "worker_confirmed"
     );
     assert_eq!(u64_field(&presented, "layout_generation"), g_a);
     assert_eq!(str_field(&presented, "session_id"), session);
@@ -2701,11 +2706,8 @@ fn control_plane_pending_presentation_survives_renderer_restart() {
     let scene = sess.control_cmd(&ControlCommand::Inspect {
         target: InspectTarget::Scene,
     });
-    assert_eq!(
-        str_field(&scene, "confirmation_level"),
-        "presented_worker_confirmed"
-    );
-    assert!(!bool_field(&scene, "kernel_scanout_confirmed"));
+    assert_eq!(str_field(&scene, "confirmation_level"), "worker_confirmed");
+    assert!(!bool_field(&scene, "physical_presentation_confirmed"));
     sess.quit();
 }
 

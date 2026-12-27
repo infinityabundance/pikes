@@ -7710,3 +7710,157 @@ no network in execution containers, no Python.
   guest DRM count 2, and two fresh nested guest runs (six kills each). No
   nested 100k-recovery trend is claimed; the guest court samples FD/RSS bounds
   only.
+
+---
+
+## D99–D102 nested reviewer P0/P1 closure: epoch-fenced input, redacted logs, intentional close/backpressure, scoped shortcut inhibition, fullscreen map takeover and three presentation evidence levels
+
+- **Scope:** Completed in the bounded Docker/QEMU TCG lab on branch `main`
+  (base HEAD `3a1284c`) with no host cargo/rustc/docker/qemu/tests/installs, no
+  Python, no new crates (only the already-cached `wayland-protocols` feature
+  set), no graphics framework, and no history rewrite. Changes cover reviewer
+  findings 1–9: per-worker-epoch input token/fencing (D99), raw input log
+  redaction + scoped shortcut inhibition + seat capability lifecycle (D100),
+  intentional parent/escape close + bounded backpressure + three presentation
+  evidence levels (D101), Omarchy option-1 fullscreen map takeover (D102), and
+  fresh tests/docs/budgets. Source/tests/lab/docs only are committed; no
+  `lab/.state` or `lab/artifacts`.
+- **Fresh validation commands and artifacts (`lab/artifacts/`):**
+
+| Command | Result | Evidence |
+|---|---|---|
+| `./lab/run doctor` | **PASS** | `doctor-1798380785` (QEMU 11.1.4 TCG/no /dev/kvm, pinned guest tools) |
+| `./lab/run fmt-fix` + `./lab/run fmt` | **PASS** | `fmt-fix-1798380545`, `fmt-1798380547` |
+| `./lab/run clippy` | **PASS** | `clippy-1798380548` |
+| feature clippy (`lab-hooks,nested-court`) and (`accelerated-gl,lock-fixture,lab-hooks`) | **PASS** | `shell-1798380555`, `shell-1798380563` (`-D warnings`) |
+| `./lab/run test` | **PASS** | `test-1798380574`: **328 passed / 0 failed / 32 ignored** (was 324; +4 new regressions incl. epoch fence, intentional close/restart, log redaction scan, map takeover unit) |
+| `./lab/run faults` | **PASS** | `faults-1798380620`: **101/101 copy + 101/101 arena** |
+| app / wm / layer / lock / fallback / omarchy / session-fallback courts | **PASS** | `app-court-1798380631` 2/2, `wm-court-1798380632` 2/2, `layer-court-1798380632` 2/2, `lock-court-1798380633` 4/4, `fallback-court-1798380638` 7/7, `omarchy-court-1798380658` 1/1, `session-fallback-court-1798380660` 13/13 |
+| control-plane / lua-adapter / native-commands courts | **PASS** | `control-plane-court-1798380669` 4/4, `lua-adapter-court-1798380670` 1/1, `native-commands-court-1798380676` 1/1 |
+| `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | `faults-extended-1798380681`: bounded integrated smoke **1000/1000** across 7 courts, wall 12,262 ms, `forbidden_frames_total=0` |
+| `./lab/run seat-court` | **PASS** | `seat-court-1798380698` (guest-local uinput/evdev -> broker -> authority, 3 phases, lock isolation/recovery/broker restart) |
+| `./lab/run drm-session-court --count 2` | **PASS (TCG synthetic guest)** | `drm-session-court-1798380709`: count 2, 2 recoveries, oracle exact 640×480 VKMS writeback, FD growth 0, RSS growth 176 KiB; **not physical GPU/R2/R3** |
+| `./lab/run budget` | **PASS** | `budget-1798380722`: `budget_verdict=PASS` |
+| `./lab/run footprint` | **PASS** | `footprint-1798380758`: `budget_verdict=yes` |
+| `./lab/run perf-court` | **PASS** | `perf-court-1798380759`: 25 paired trials / 5 patterns, 0 errors, all targets ok |
+| `./lab/run bench` | **PASS** | `bench-1798380760`: **17/17**, idle 0 ns / 0 ctx, interference budget PASS |
+| `./lab/run nested-court --seed 20261225` (fresh final) | **PASS** | `nested-court-1798380786`: guest wall 162 s (TCG), 17 PNGs, 49 transcript lines; synthetic parent Hyprland 0.57.2 + llvmpipe + virtio-gpu + guest uinput; **not physical GPU/host input/parent-desktop security** |
+| `./lab/run nested-court --seed 20261226` (repeat) | **PASS** | `nested-court-1798380363`: same phases/scenarios, seed 20261226, guest wall 161 s |
+| full 100,000-recovery campaigns | **NOT RUN** | Recovery/epoch fencing state machines changed only for intentional `PresenterClosed` no-spawn degrade and input fence; bounded coverage: faults 101×2, integrated 1000/1000, all courts, seat-court, short TCG guest DRM count 2, and two full nested guest runs. The full campaign remains a separate gate. |
+| `compat-court` guest | **NOT RUN** | No `lab/compat_*` script/Omarchy config probe changed; D102 matches the pinned reference observation already recorded in `compat-court-1798353205` (mapping C while fullscreen B makes C fullscreen+focused). |
+
+- **Epoch-fenced nested input / token lifecycle (D99):** `src/session/input_source.rs`
+  generates a 128-bit `/dev/urandom` token per worker epoch, passes it only
+  on that worker's spawn command line (`--input-token` with `--epoch`), validates
+  `hello ... epoch=N token=...` before replace, marks it single-use, rejects
+  replay/stale/wrong tokens, and re-checks current epoch on every active line.
+  `fence_worker_input()` on retirement/failure/epoch advance/intentional close
+  clears pending handshakes, invalidates the token, closes the active input
+  connection (discarding buffered bytes) and releases held keys/buttons/
+  modifiers through focused D34 routing without changing lock state. Status
+  exposes only `input_source_token_epoch`, `input_source_epoch`,
+  `input_source_epoch_fenced`, `input_source_token_rejected` (never the token).
+  Default lock regression
+  `input_source_epoch_fencing_revokes_retired_worker_and_releases_held_state`
+  proves wrong/replay/retired tokens rejected, held state released, the
+  retired connection kept open cannot deliver late/buffered events to the lock
+  client, lock/connections unchanged, and a fresh 32-hex replacement token
+  attaches/delivers. Guest nested court records token epoch == worker epoch on
+  every reattach/restart and fenced token on both intentional closes.
+  **Trust boundary:** same-executable allowlist + current-epoch single-use
+  token, not a same-uid sandbox.
+- **Logging redaction (D100):** nested worker logs contain only aggregate
+  `input_summary key_events=... modifier_events=... motion_events=...
+  button_events=... axis_events=... released=... dropped=... inhibitor_*`
+  and `presented count/buffer/released/parent_confirmed` outcomes; raw parent
+  keycode/modifier logs removed; nested-input fixture emits only
+  `key/tap/btn/rel/wheel commands=N`; status exposes `pointer_inside` and
+  `modifiers_active` booleans instead of coordinates/modifier bitmask; status
+  never emits raw input values. Tests: source-scan
+  `nested_production_logs_and_fixture_output_never_include_raw_input_content`,
+  status raw-marker assertions in the epoch-fence test, guest
+  `worker_log_redaction=ok` scan of authority/worker logs; existing journal/
+  diagnose redaction tests remain green.
+- **Intentional close vs failure, explicit restart, backpressure (D101):**
+  Parent `xdg_toplevel.close` and local focused `Ctrl+Alt+Escape` report
+  `ERROR_CODE_PRESENTER_CLOSED`; authority retires/fences worker and enters
+  `Degraded` with `presenter_closed=1` and **no** auto-spawn/epoch advance/
+  outer-window recreation/inner state loss. Private ctl `restart-presenter`
+  (only when closed) starts a new epoch/token and restores the committed inner
+  scene. Temporary `WouldBlock` is classified pending and retried bounded
+  (unit `would_block_flush_is_pending_and_recovers_when_writable` includes a
+  real nonblocking full socketpair drain/recovery); bounded 2 s flush/free-
+  buffer deadlines remain fatal per policy. Default test
+  `presenter_intentional_close_stops_recovery_and_restarts_only_explicitly`;
+  guest court verifies parent-close and escape: `outer_window_closed=yes
+  auto_respawn=no inner_connections_preserved=yes inner_frame_retained=yes
+  input_source_fenced=yes`, explicit restart creates new outer window with
+  byte-exact restore and typing continues (`j`/`k`).
+- **Scoped shortcut inhibition / seat capability lifecycle (D100):** Parent
+  `wayland-info` in guest reports
+  `interface: 'zwp_keyboard_shortcuts_inhibit_manager_v1', version: 1`;
+  worker `shortcut_inhibit available=yes`. Real-parent focused test: parent
+  binds `SUPER+G` to touch `/tmp/parent-shortcut-leak`; focused nested Pikes
+  adapter receives `SUPER+G` (touch `/tmp/inner-shortcut-received`) and parent
+  binding does **not** execute: `shortcut_inhibition_scope=surface_focused
+  protocol=present parent_binding=SUPER+G inner_received=yes
+  parent_shortcut_executed=no inhibitor_scoped=yes`. After parent close the
+  nested surface is gone and the parent shortcut works again:
+  `shortcut_inhibition_release cause=parent_close parent_shortcut_works=yes`.
+  Worker requests only while focused+keyboard, honors active/inactive, releases
+  on focus loss/keyboard capability loss/close/shutdown; pure unit tests cover
+  add/remove/readd seat caps, inhibitor lifecycle/recovery, escape helper.
+  Parent without protocol takes honest `available=no` fallback (guest recorded
+  protocol presence); real seat hotplug removal is **NOT RUN** in guest (unit
+  lifecycle only — explicit gap).
+- **Presentation evidence levels (D101):** `status`/inspect/capabilities use
+  four distinct levels (`accepted`, `worker_confirmed`,
+  `parent_presentation_confirmed`, `physical_presentation_confirmed`). Nested
+  worker only sets parent confirmation when a parent `wl_surface.frame`
+  callback or `wl_buffer.release` is actually observed for a submitted frame;
+  skipped completions neither consume nor claim parent confirmation. Default
+  software tests assert `worker_confirmed` with parent=0/physical=0; guest
+  nested court receipt records `presentation_evidence worker_confirmed=1
+  parent_presentation_confirmed=1 physical_presentation_confirmed=0
+  level=parent_presentation_confirmed parent_confirmation_source=wl_surface_frame_callback_or_wl_buffer_release`.
+  Physical presentation is unavailable and always false on software/nested/
+  synthetic guest paths.
+- **Fullscreen map takeover (D102):** New presentable regular window mapped
+  while fullscreen atomically becomes fullscreen+focused and clears existing
+  fullscreen window(s) in one layout-intent transaction (zero/exhausted usable
+  area or non-presentable window never takes over). Unit tests assert single
+  `layout_version` bump, zero-area no-steal, exact fullscreen/focus; integration
+  `wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery`
+  verifies mapped C fullscreen+focused exact pixels/input, cycle/directional/API
+  takeover, rollback/worker recovery and swap/toggle. Matches pinned
+  Hyprland+Omarchy observation from `compat-court-1798353205`.
+- **Final budgets/footprint (fresh):** authority **28,631/29,000 SLOC** (37
+  files, 369 headroom; was 28,193/28,500; deliberate measured ceiling
+  increase +435 for required epoch/close/evidence/WM logic); `session/mod.rs`
+  raw **6,457/6,600**; focused ceilings hold: control.rs 2,548/2,650,
+  control_presentation.rs 464/475, control_plane.rs 1,925/1,980, control_cli.rs
+  790/820; renderer **1,733/1,800** (`worker.rs`/`software.rs`; +77 parent
+  confirmation/close plumbing); nested presenter **1,133/1,200** (deliberate
+  measured ceiling from 800 for scoped inhibition/seat lifecycle/parent
+  confirmation/backpressure); adapter Rust **1,598/1,600** (unchanged), shim
+  730/800; complete deployment **33,095/34,000** (28,631+1,733+1,133+1,598;
+  ceiling deliberately raised from 33,000 with 905 headroom); authority ready
+  RSS **4,660 KiB**/6,144 (budget) and baseline 4,504 KiB (footprint); idle CPU
+  0 ns / 0 ctx; arena steady-state PASS; default release authority
+  28,998,928 B unstripped / **2,997,264 B** stripped (≤30,000,000/
+  3,145,728), adapter 1,988,688 / 603,768 B, combined stripped **3,601,032 B**
+  ≤4,194,304; deps unchanged 64 normal / 70 all / 125 lock packages; hook
+  strings absent; no new crate.
+- **Remaining unverified / non-claims:** parent is synthetic QEMU TCG guest
+  Hyprland 0.57.2 + llvmpipe + virtio-gpu, not physical GPU/KMS/scanout or
+  host desktop; guest input is synthetic uinput/evdev, not physical keyboard/
+  pointer/seat/logind; inner lock does not secure parent desktop; no full
+  Omarchy shell/Quickshell/IPC/Xwayland/parent config; no LLM/model/provider.
+  Real seat-capability hotplug removal, real parent backpressure induction,
+  real old-worker SIGSTOP resumption in guest, and full 100k campaigns are
+  **NOT RUN** (covered by pure/unit/socketpair + deterministic stale-
+  connection/epoch tests, and full 1000/recovery court exercise); parents
+  lacking shortcut-inhibit protocol use the documented honest no-global-
+  inhibition fallback; nested token trust boundary is same-executable +
+  epoch-token, not a same-uid sandbox. Byte-exact outer/inner screenshots and
+  parent callback/release confirmation do not become physical scanout claims.

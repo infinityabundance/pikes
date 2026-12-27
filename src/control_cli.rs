@@ -524,7 +524,7 @@ fn print_inspect_human(value: &JsonValue) -> String {
             })
             .unwrap_or_default();
         lines.push(format!(
-            "explain hidden_reason={} present_verified={} confirmation_level={} kernel_scanout_verified={} decision_codes={} unavailable={}",
+            "explain hidden_reason={} present_verified={} confirmation_level={} physical_presentation_confirmed={} decision_codes={} unavailable={}",
             field_str(explain, "hidden_reason").unwrap_or("-"),
             explain
                 .field("present_verified")
@@ -532,7 +532,7 @@ fn print_inspect_human(value: &JsonValue) -> String {
                 .unwrap_or(false),
             field_str(explain, "confirmation_level").unwrap_or("unavailable"),
             explain
-                .field("kernel_scanout_verified")
+                .field("physical_presentation_confirmed")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
             codes,
@@ -605,7 +605,7 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
         }
     } else {
         lines.push(format!(
-            "ok=true op={op} txn={} status={} committed_authority_state_generation={} committed_layout_generation={} scene_generation={} confirmation_level={} scanout_kernel_confirmed={} presented_verified={} reversible={}",
+            "ok=true op={op} txn={} status={} committed_authority_state_generation={} committed_layout_generation={} scene_generation={} confirmation_level={} physical_presentation_confirmed={} presented_verified={} reversible={}",
             value.field("txn").and_then(JsonValue::as_u64).unwrap_or(0),
             field_str(value, "status").unwrap_or("-"),
             value
@@ -622,7 +622,7 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
                 .unwrap_or(0),
             field_str(value, "confirmation_level").unwrap_or("accepted"),
             value
-                .field("scanout_kernel_confirmed")
+                .field("physical_presentation_confirmed")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
             value

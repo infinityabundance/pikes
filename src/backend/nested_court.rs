@@ -39,6 +39,10 @@ const KEY_L: u16 = 38;
 const KEY_1: u16 = 2;
 const KEY_2: u16 = 3;
 const KEY_RETURN: u16 = 28;
+const KEY_ESCAPE: u16 = 1;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_J: u16 = 36;
+const KEY_K: u16 = 37;
 const KEY_LEFTALT: u16 = 56;
 const KEY_LEFTMETA: u16 = 125;
 const BTN_LEFT: u16 = 272;
@@ -250,6 +254,7 @@ struct Court {
     authority_fd_max: usize,
     authority_rss_max: u64,
     screenshots: Vec<String>,
+    shortcut_inhibit_protocol: Option<bool>,
 }
 
 impl Court {
@@ -273,6 +278,255 @@ impl Court {
 
     fn ctl(&self, cmd: &str) -> Result<String, String> {
         crate::ctl::ctl_request(&self.auth_dir, cmd).map_err(|e| format!("ctl {cmd}: {e}"))
+    }
+
+    fn detect_parent_protocol(&mut self) {
+        let output = Command::new("wayland-info").output();
+        let text = output
+            .as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let present = output.as_ref().is_ok_and(|o| o.status.success())
+            && text.contains("zwp_keyboard_shortcuts_inhibit_manager_v1");
+        let global = text
+            .lines()
+            .find(|line| line.contains("zwp_keyboard_shortcuts_inhibit_manager_v1"))
+            .unwrap_or("missing");
+        self.shortcut_inhibit_protocol = Some(present);
+        emit(
+            "parent_shortcut_inhibit_protocol",
+            &format!(
+                "present={} wayland_info_global={}",
+                if present { "yes" } else { "no" },
+                sanitize(global, 220)
+            ),
+        );
+        let log = fs::read_to_string(&self.auth_log).unwrap_or_default();
+        let available = log
+            .lines()
+            .any(|line| line.contains("shortcut_inhibit available=yes"));
+        emit(
+            "worker_shortcut_inhibit_available",
+            if available { "yes" } else { "no" },
+        );
+    }
+
+    fn wait_parent_pikes_absent(&mut self, timeout: Duration, what: &str) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let windows = self.parent_windows()?;
+            if windows.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timeout waiting for no parent pikes window ({what}); still mapped: {}",
+                    windows
+                        .iter()
+                        .map(|w| format!("{} pid={}", w.address, w.pid))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+
+    fn send_super_key(&mut self, key: u16) -> Result<(), String> {
+        self.uinput(&format!("key {KEY_LEFTMETA} press"))?;
+        std::thread::sleep(Duration::from_millis(80));
+        self.key_tap(key)?;
+        std::thread::sleep(Duration::from_millis(40));
+        self.uinput(&format!("key {KEY_LEFTMETA} release"))?;
+        std::thread::sleep(Duration::from_millis(120));
+        Ok(())
+    }
+
+    fn check_shortcut_release(&mut self, cause: &str) -> Result<(), String> {
+        if self.shortcut_inhibit_protocol != Some(true) {
+            self.record(&format!(
+                "shortcut_inhibition_release cause={cause} protocol=absent parent_shortcut_works=not_verified_honest_gap"
+            ));
+            return Ok(());
+        }
+        let marker = PathBuf::from("/tmp/parent-shortcut-leak");
+        let _ = fs::remove_file(&marker);
+        self.send_super_key(KEY_G)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        check(
+            marker.exists(),
+            format!(
+                "{cause}: parent SUPER+G binding did not fire after nested surface close (inhibitor not released?)"
+            ),
+        )?;
+        self.record(&format!(
+            "shortcut_inhibition_release cause={cause} parent_shortcut_works=yes marker_present=yes"
+        ));
+        let _ = fs::remove_file(&marker);
+        Ok(())
+    }
+
+    fn wait_presenter_closed(
+        &mut self,
+        what: &str,
+        epoch_before: u64,
+        restarts_before: &str,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let closed = self.wait_status(
+            Duration::from_secs(20),
+            &format!("intentional presenter close ({what})"),
+            |s| {
+                s.get("presenter_closed").map(String::as_str) == Some("1")
+                    && s.get("phase").map(String::as_str) == Some("degraded")
+                    && s.get("worker_pid").map(String::as_str) == Some("0")
+            },
+        )?;
+        check(
+            closed.get("epoch").map(String::as_str) == Some(epoch_before.to_string().as_str()),
+            format!(
+                "{what}: presenter close advanced epoch: {epoch_before} -> {:?}",
+                closed.get("epoch")
+            ),
+        )?;
+        check(
+            closed.get("restarts").map(String::as_str) == Some(restarts_before),
+            format!(
+                "{what}: presenter close counted a recovery restart: {:?} -> {:?}",
+                restarts_before,
+                closed.get("restarts")
+            ),
+        )?;
+        check(
+            closed.get("input_source_connected").map(String::as_str) == Some("0")
+                && closed.get("input_source_token_epoch").map(String::as_str) == Some("0")
+                && closed.get("input_source_epoch").map(String::as_str) == Some("0"),
+            format!("{what}: presenter close did not fence input source: {closed:?}"),
+        )?;
+        check(
+            closed
+                .get("presentation_physical_presentation_confirmed")
+                .map(String::as_str)
+                == Some("0")
+                && closed
+                    .get("presentation_parent_presentation_confirmed")
+                    .map(String::as_str)
+                    == Some("0"),
+            format!("{what}: presenter close overclaimed presentation evidence: {closed:?}"),
+        )?;
+        self.wait_parent_pikes_absent(Duration::from_secs(10), what)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let stable = self.status()?;
+        check(
+            stable.get("presenter_closed").map(String::as_str) == Some("1")
+                && stable.get("phase").map(String::as_str) == Some("degraded")
+                && stable.get("worker_pid").map(String::as_str) == Some("0")
+                && stable.get("epoch").map(String::as_str)
+                    == Some(epoch_before.to_string().as_str())
+                && stable.get("restarts").map(String::as_str) == Some(restarts_before),
+            format!("{what}: auto-respawn/recreation occurred after intentional close: {stable:?}"),
+        )?;
+        self.wait_parent_pikes_absent(Duration::from_secs(2), what)?;
+        Ok(closed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restart_presenter_and_verify(
+        &mut self,
+        label: &str,
+        old_epoch: u64,
+        old_worker_pid: &str,
+        conns: &str,
+        accepted: &str,
+        proofs: &[Vec<String>],
+        pids: &[u32],
+        expected_frame: &[u8],
+    ) -> Result<(), String> {
+        let response = self.ctl("restart-presenter")?;
+        check(
+            response.starts_with("ok restart-presenter epoch="),
+            format!("{label}: unexpected restart-presenter response: {response:?}"),
+        )?;
+        let st = self.wait_status(
+            Duration::from_secs(30),
+            &format!("explicit presenter restart ({label})"),
+            |s| {
+                let pid = s
+                    .get("worker_pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let epoch = s
+                    .get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                pid != 0
+                    && pid.to_string() != old_worker_pid
+                    && epoch > old_epoch
+                    && s.get("phase").map(String::as_str) == Some("running")
+                    && s.get("presenter_closed").map(String::as_str) == Some("0")
+                    && s.get("restoring").map(String::as_str) == Some("0")
+            },
+        )?;
+        let new_epoch = st.get("epoch").cloned().unwrap_or_default();
+        let new_pid: u32 = st
+            .get("worker_pid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        self.wait_status(
+            Duration::from_secs(15),
+            &format!("nested input reattached after restart ({label})"),
+            |s| {
+                s.get("input_source_connected").map(String::as_str) == Some("1")
+                    && s.get("input_source_name").map(String::as_str) == Some("pikes-nested")
+                    && s.get("input_source_token_epoch") == Some(&new_epoch)
+                    && s.get("input_source_epoch") == Some(&new_epoch)
+            },
+        )?;
+        let new_win = self.wait_pikes_window(Duration::from_secs(20), Some(new_pid))?;
+        self.verify_preservation(label, conns, accepted, proofs, pids)?;
+        let restored = self.wait_headless(
+            Duration::from_secs(20),
+            &format!("restored frame after explicit restart ({label})"),
+            |p| p == expected_frame,
+        )?;
+        self.verify_outer_matches_inner(&format!("{label}-restarted"), &restored)?;
+        self.record(&format!(
+            "presenter_restart_explicit cause={label} old_epoch={old_epoch} new_epoch={new_epoch} old_worker_pid={old_worker_pid} new_worker_pid={new_pid} input_token_epoch={new_epoch} outer_window={} pid={}@{}x{} outer_window_recreated=yes inner_preserved=yes byte_exact_restore=yes",
+            new_win.address, new_win.pid, new_win.w, new_win.h
+        ));
+        Ok(())
+    }
+
+    fn check_worker_log_redaction(&mut self) -> Result<(), String> {
+        let log = fs::read_to_string(&self.auth_log).unwrap_or_default();
+        for forbidden in [
+            "parent_key",
+            "parent_modifiers",
+            "keysym",
+            "key code=",
+            "tap code=",
+            "btn code=",
+            "rel dx=",
+            "wheel value=",
+            "evdev=",
+        ] {
+            check(
+                !log.contains(forbidden),
+                format!("worker/authority log contains raw input marker {forbidden:?}"),
+            )?;
+        }
+        let summary = log
+            .lines()
+            .rfind(|line| line.contains("PIKES-NESTED-WORKER: input_summary"))
+            .unwrap_or("missing")
+            .trim_start_matches("PIKES-NESTED-WORKER: ");
+        self.record(&format!(
+            "worker_log_redaction=ok {}",
+            sanitize(summary, 500)
+        ));
+        Ok(())
     }
 
     fn wait_status<F: FnMut(&BTreeMap<String, String>) -> bool>(
@@ -357,9 +611,10 @@ impl Court {
             .map_err(|e| format!("hyprctl {:?}: {e}", args))?;
         if !out.status.success() {
             return Err(format!(
-                "hyprctl {:?} failed: {}",
+                "hyprctl {:?} failed: {} {}",
                 args,
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&out.stderr).trim(),
+                String::from_utf8_lossy(&out.stdout).trim()
             ));
         }
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
@@ -719,9 +974,12 @@ impl Court {
             |s| {
                 s.get("input_source_connected").map(String::as_str) == Some("1")
                     && s.get("input_source_name").map(String::as_str) == Some("pikes-nested")
+                    && s.get("input_source_token_epoch") == s.get("epoch")
+                    && s.get("input_source_epoch") == s.get("epoch")
             },
         )?;
         let win = self.wait_pikes_window(Duration::from_secs(30), None)?;
+        self.detect_parent_protocol();
         let pid = self.authority_pid;
         self.authority_fd_start = proc_fd_count(pid);
         self.authority_fd_max = self.authority_fd_start;
@@ -999,6 +1257,8 @@ impl Court {
             |s| {
                 s.get("input_source_connected").map(String::as_str) == Some("1")
                     && s.get("input_source_name").map(String::as_str) == Some("pikes-nested")
+                    && s.get("input_source_token_epoch") == s.get("epoch")
+                    && s.get("input_source_epoch") == s.get("epoch")
             },
         )?;
         let new_pid = st.get("worker_pid").cloned().unwrap_or_default();
@@ -1376,6 +1636,116 @@ impl Court {
         Ok(())
     }
 
+    fn intentional_close_phase(&mut self) -> Result<(), String> {
+        // Parent-side intentional close (Hyprland kills the nested outer
+        // window): presenter terminates without recovery/respawn/recreation,
+        // inner connections/PIDs/frame stay alive; only explicit restart works.
+        let before = self.status()?;
+        let conns = before
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default();
+        let accepted = before
+            .get("accepted_connections")
+            .cloned()
+            .unwrap_or_default();
+        let epoch_before: u64 = before
+            .get("epoch")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let restarts_before = before.get("restarts").cloned().unwrap_or_default();
+        let worker_before = before.get("worker_pid").cloned().unwrap_or_default();
+        let (proofs, pids) = self.snapshot_foots();
+        let frame = self.wait_headless(Duration::from_secs(15), "pre-close frame", |p| {
+            !p.is_empty()
+        })?;
+        self.ensure_parent_focus()?;
+        self.hyprctl(&["dispatch", "hl.dsp.window.close()"])?;
+        self.wait_presenter_closed("parent-close", epoch_before, &restarts_before)?;
+        let retained = self.wait_headless(
+            Duration::from_secs(15),
+            "retained frame after parent close",
+            |p| p == frame.as_slice(),
+        )?;
+        check(
+            retained == frame,
+            "parent close altered retained inner frame",
+        )?;
+        self.verify_preservation("parent-close", &conns, &accepted, &proofs, &pids)?;
+        self.record(&format!(
+            "presenter_close cause=parent_close epoch={epoch_before} retired_worker_pid={worker_before} outer_window_closed=yes auto_respawn=no replacement_outer_window=no outer_window_recreated=no inner_connections_preserved=yes inner_frame_retained=yes input_source_fenced=yes"
+        ));
+        self.check_shortcut_release("parent_close")?;
+        self.restart_presenter_and_verify(
+            "parent-close",
+            epoch_before,
+            &worker_before,
+            &conns,
+            &accepted,
+            &proofs,
+            &pids,
+            &frame,
+        )?;
+        self.type_into_foot(0, &[KEY_J], "j")?;
+        self.record("presenter_close_parent typing_continued=j");
+
+        // Local scoped escape (Ctrl+Alt+Escape in the nested worker) is also
+        // intentional: same no-respawn inner-preserving lifecycle.
+        let before = self.status()?;
+        let conns = before
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default();
+        let accepted = before
+            .get("accepted_connections")
+            .cloned()
+            .unwrap_or_default();
+        let epoch_before: u64 = before
+            .get("epoch")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let restarts_before = before.get("restarts").cloned().unwrap_or_default();
+        let worker_before = before.get("worker_pid").cloned().unwrap_or_default();
+        let (proofs, pids) = self.snapshot_foots();
+        let frame = self.wait_headless(Duration::from_secs(15), "pre-escape frame", |p| {
+            !p.is_empty()
+        })?;
+        self.ensure_parent_focus()?;
+        self.uinput(&format!("key {KEY_LEFTCTRL} press"))?;
+        std::thread::sleep(Duration::from_millis(80));
+        self.uinput(&format!("key {KEY_LEFTALT} press"))?;
+        std::thread::sleep(Duration::from_millis(180));
+        self.key_tap(KEY_ESCAPE)?;
+        std::thread::sleep(Duration::from_millis(80));
+        self.uinput(&format!("key {KEY_LEFTALT} release"))?;
+        std::thread::sleep(Duration::from_millis(40));
+        self.uinput(&format!("key {KEY_LEFTCTRL} release"))?;
+        self.wait_presenter_closed("escape", epoch_before, &restarts_before)?;
+        let retained = self.wait_headless(
+            Duration::from_secs(15),
+            "retained frame after escape",
+            |p| p == frame.as_slice(),
+        )?;
+        check(retained == frame, "escape altered retained inner frame")?;
+        self.verify_preservation("escape", &conns, &accepted, &proofs, &pids)?;
+        self.record(&format!(
+            "presenter_close cause=escape_combo epoch={epoch_before} retired_worker_pid={worker_before} outer_window_closed=yes auto_respawn=no replacement_outer_window=no outer_window_recreated=no inner_connections_preserved=yes inner_frame_retained=yes input_source_fenced=yes"
+        ));
+        self.restart_presenter_and_verify(
+            "escape",
+            epoch_before,
+            &worker_before,
+            &conns,
+            &accepted,
+            &proofs,
+            &pids,
+            &frame,
+        )?;
+        self.type_into_foot(0, &[KEY_K], "k")?;
+        self.record("presenter_close_escape typing_continued=k");
+        Ok(())
+    }
+
     fn lua_interactive_phase(&mut self) -> Result<(), String> {
         let dir = self.base.join("lua");
         let home = dir.join("home");
@@ -1386,15 +1756,18 @@ impl Court {
         let foot_cmd =
             "/mnt/runtime/foot --app-id=lua-term --title=lua-term -e /bin/sh -c 'sleep 120'"
                 .to_string();
+        let shortcut_cmd = "/bin/busybox touch /tmp/inner-shortcut-received".to_string();
         let config = format!(
             "hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd({cmd:?}))\n\
+             hl.bind(\"SUPER + G\", hl.dsp.exec_cmd({shortcut_cmd:?}))\n\
              hl.bind(\"ALT + H\", hl.dsp.window.cycle_next({{ next = false }}))\n\
              hl.bind(\"ALT + L\", hl.dsp.window.cycle_next({{ next = true }}))\n\
              hl.bind(\"ALT + 1\", hl.dsp.focus({{ workspace = 1 }}))\n\
              hl.bind(\"ALT + 2\", hl.dsp.focus({{ workspace = 2 }}))\n\
              hl.bind(\"ALT + F\", hl.dsp.window.float())\n\
              hl.bind(\"ALT + RETURN\", hl.dsp.window.fullscreen())\n",
-            cmd = foot_cmd
+            cmd = foot_cmd,
+            shortcut_cmd = shortcut_cmd
         );
         fs::write(&lua_config, config).map_err(|e| format!("write lua config: {e}"))?;
         let adapter_bin = self
@@ -1447,6 +1820,44 @@ impl Court {
             Duration::from_secs(15),
             "adapter install log",
         )?;
+        // Scoped shortcut inhibition while the nested surface is focused: the
+        // parent binds SUPER+G, but a focused nested Pikes must receive it
+        // (adapter touch marker) and the parent binding must not execute.
+        let inner_marker = PathBuf::from("/tmp/inner-shortcut-received");
+        let parent_marker = PathBuf::from("/tmp/parent-shortcut-leak");
+        let _ = fs::remove_file(&inner_marker);
+        let _ = fs::remove_file(&parent_marker);
+        self.ensure_parent_focus()?;
+        std::thread::sleep(Duration::from_millis(300));
+        self.send_super_key(KEY_G)?;
+        if self.shortcut_inhibit_protocol == Some(true) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !inner_marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let inner_received = inner_marker.exists();
+            let parent_leaked = parent_marker.exists();
+            check(
+                inner_received,
+                "shortcut inhibition: focused nested Pikes did not receive SUPER+G",
+            )?;
+            check(
+                !parent_leaked,
+                "shortcut inhibition: parent executed its SUPER+G binding while nested surface focused",
+            )?;
+            self.record(
+                "shortcut_inhibition_scope=surface_focused protocol=present parent_binding=SUPER+G inner_received=yes parent_shortcut_executed=no inhibitor_scoped=yes",
+            );
+        } else {
+            std::thread::sleep(Duration::from_millis(400));
+            self.record(&format!(
+                "shortcut_inhibition_scope=surface_focused protocol=absent inner_received={} parent_shortcut_executed={} fallback=honest_gap_no_global_inhibition",
+                if inner_marker.exists() { "yes" } else { "no" },
+                if parent_marker.exists() { "yes" } else { "no" }
+            ));
+        }
+        let _ = fs::remove_file(&inner_marker);
+        let _ = fs::remove_file(&parent_marker);
         let before = self.status()?;
         let accepted_before: u64 = before
             .get("accepted_connections")
@@ -1837,6 +2248,7 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
         authority_fd_max: 0,
         authority_rss_max: 0,
         screenshots: Vec::new(),
+        shortcut_inhibit_protocol: None,
     };
     emit(
         "court_start",
@@ -1864,6 +2276,28 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
                 .any(|px| px != &[0x20, 0x18, 0x10, 0xFF])
         })?;
         court.verify_outer_matches_inner("after-abc", &abc_frame)?;
+        let evidence = court.wait_status(
+            Duration::from_secs(15),
+            "parent presentation confirmation evidence",
+            |s| {
+                s.get("presentation_worker_confirmed").map(String::as_str) == Some("1")
+                    && s.get("presentation_parent_presentation_confirmed")
+                        .map(String::as_str)
+                        == Some("1")
+                    && s.get("presentation_physical_presentation_confirmed")
+                        .map(String::as_str)
+                        == Some("0")
+                    && s.get("presentation_confirmation_level").map(String::as_str)
+                        == Some("parent_presentation_confirmed")
+            },
+        )?;
+        court.record(&format!(
+            "presentation_evidence worker_confirmed={:?} parent_presentation_confirmed={:?} physical_presentation_confirmed={:?} level={:?} parent_confirmation_source=wl_surface_frame_callback_or_wl_buffer_release",
+            evidence.get("presentation_worker_confirmed"),
+            evidence.get("presentation_parent_presentation_confirmed"),
+            evidence.get("presentation_physical_presentation_confirmed"),
+            evidence.get("presentation_confirmation_level")
+        ));
         court.record(&format!(
             "nested_intro outer_window=1280x720 inner_abc_frame_hash=0x{:016x} outer_matches_inner=yes",
             fnv1a64(&abc_frame)
@@ -2071,6 +2505,12 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
         court.expired("lock")?;
         court.lock_phase()?;
 
+        // Intentional parent close and local Ctrl+Alt+Escape: terminate the
+        // nested presenter without recovery/recreation, preserve the inner
+        // session, and restart only on explicit ctl restart-presenter.
+        court.expired("presenter-close")?;
+        court.intentional_close_phase()?;
+
         // Configured external-Lua binding launch plus renderer kill/continue.
         court.expired("lua")?;
         court.lua_interactive_phase()?;
@@ -2094,6 +2534,7 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
             rss_growth <= 131_072,
             format!("authority RSS growth {rss_growth} KiB exceeds bound"),
         )?;
+        court.check_worker_log_redaction()?;
         court.sample_authority();
         court.record(&format!(
             "resource_bounds_ok authority_fd_start={} authority_fd_max={} fd_growth={} authority_rss_start_kib={} authority_rss_max_kib={} rss_growth_kib={} final_epoch={:?} final_worker_pid={:?} final_wm_windows={:?}",
@@ -2103,14 +2544,14 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
         ));
         let screenshots = court.screenshots.clone();
         court.record(&format!(
-            "interactive_session_complete steps=open_terminals,type,tile,focus,workspace,float,fullscreen,pointer_click,lua_binding,kill_renderer,continue screenshots={}",
+            "interactive_session_complete steps=open_terminals,type,tile,focus,workspace,float,fullscreen,pointer_click,inner_lock,parent_close,escape_close,explicit_restart,lua_binding,shortcut_inhibition,kill_renderer,continue screenshots={}",
             screenshots.len()
         ));
         court.write_artifacts();
         emit(
             "summary",
             &format!(
-                "seed={seed} phases=interactive+pointer+idle_kill+active_kill+recovering_kill+inner_lock+lua_binding screenshots={} transcript_lines={} scope=guest-qemu-tcg-synthetic-parent-hyprland+uinput+llvmpipe-noHostDevices-noPhysicalGpu-noParentDesktopSecurity",
+                "seed={seed} phases=interactive+pointer+idle_kill+active_kill+recovering_kill+inner_lock+parent_close+escape_close+explicit_restart+lua_binding+shortcut_inhibition screenshots={} transcript_lines={} scope=guest-qemu-tcg-synthetic-parent-hyprland+uinput+llvmpipe-noHostDevices-noPhysicalGpu-noParentDesktopSecurity",
                 court.screenshots.len(), court.transcript.len()
             ),
         );

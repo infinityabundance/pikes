@@ -57,6 +57,18 @@ impl FakeBroker {
         self.send(&format!("hello caps={caps} name={name}"));
     }
 
+    fn hello_epoch(&mut self, caps: &str, name: &str, epoch: u64, token: &str) {
+        self.send(&format!(
+            "hello caps={caps} name={name} epoch={epoch} token={token}"
+        ));
+    }
+
+    fn hello_epoch_allowing_closure(&mut self, caps: &str, name: &str, epoch: u64, token: &str) {
+        self.send_allowing_closure(&format!(
+            "hello caps={caps} name={name} epoch={epoch} token={token}"
+        ));
+    }
+
     fn try_send(&mut self, line: &str) -> std::io::Result<()> {
         self.stream.write_all(line.as_bytes())?;
         self.stream.write_all(b"\n")?;
@@ -253,7 +265,7 @@ fn input_source_protocol_translation_capabilities_and_replacement() {
     });
     assert_eq!(st["keys_down"], "0");
     assert_eq!(st["pointer_buttons"], "0");
-    assert_eq!(st["modifiers"], "0:0:0:0");
+    assert_eq!(st["modifiers_active"], "0");
     assert_eq!(st["input_source_rejected"], "0");
 
     // A new same-uid connection replaces the old source deterministically.
@@ -415,7 +427,7 @@ fn input_source_disconnect_releases_held_physical_state_and_partial_lines_are_bo
     let st = wait_status(&sess, "held state recorded", |s| {
         s.get("keys_down").is_some_and(|v| v == "2")
             && s.get("pointer_buttons").is_some_and(|v| v == "1")
-            && s.get("modifiers").is_some_and(|v| v == "1:0:0:0")
+            && s.get("modifiers_active").is_some_and(|v| v == "1")
     });
     assert_eq!(st["input_source_events"], "5");
     client.wait_key_count(2, T).expect("two key presses");
@@ -446,7 +458,7 @@ fn input_source_disconnect_releases_held_physical_state_and_partial_lines_are_bo
         s.get("input_source_connected").is_some_and(|v| v == "0")
             && s.get("keys_down").is_some_and(|v| v == "0")
             && s.get("pointer_buttons").is_some_and(|v| v == "0")
-            && s.get("modifiers").is_some_and(|v| v == "0:0:0:0")
+            && s.get("modifiers_active").is_some_and(|v| v == "0")
     });
     assert!(status_u64(&st, "input_source_disconnects") >= 1);
     client.wait_key_count(6, T).expect("held keys released");
@@ -972,5 +984,218 @@ fn input_source_pending_handshake_never_displaces_active_source_until_swap() {
     let st = sess.status();
     assert_eq!(st["input_source_name"], "replacement-seat");
     assert_eq!(st["accepted_connections"], "1");
+    sess.quit();
+}
+
+#[test]
+fn input_source_epoch_fencing_revokes_retired_worker_and_releases_held_state() {
+    let mut sess = SessionProc::launch_with_input_source_epoch_fence(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock flow");
+    lock.wait_locked(T).expect("locked event");
+    let st = wait_status(&sess, "lock locked", |s| {
+        s.get("lock_phase").is_some_and(|v| v == "locked")
+    });
+    assert_eq!(st["locked"], "1");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "lock output");
+
+    let pid1 = sess.worker_pid();
+    assert_ne!(pid1, 0);
+    let (epoch1, token1) = sess
+        .input_epoch_token_args(pid1)
+        .expect("epoch 1 worker input token");
+    let st = sess.status();
+    assert_eq!(st["input_source_token_epoch"], epoch1.to_string());
+    assert_eq!(st["input_source_epoch"], "0");
+    assert_eq!(st["input_source_connected"], "0");
+    let raw_status = sess.ctl("status");
+    assert!(
+        !raw_status.contains(&token1),
+        "input epoch token exposed in status"
+    );
+    for forbidden in [
+        "pointer_x=",
+        "pointer_y=",
+        "modifiers=",
+        "key code",
+        "keysym",
+    ] {
+        assert!(
+            !raw_status.contains(forbidden),
+            "status exposed raw input content marker {forbidden:?}: {raw_status}"
+        );
+    }
+
+    // Wrong and absent tokens are rejected before any connection exists.
+    let mut wrong = FakeBroker::connect(&sess);
+    wrong.hello_epoch_allowing_closure("keyboard,pointer", "wrong-token", epoch1, &"00".repeat(16));
+    let st = wait_status(&sess, "wrong epoch token rejected", |s| {
+        status_u64(s, "input_source_token_rejected") >= 1
+    });
+    assert_eq!(st["input_source_connected"], "0");
+    assert_eq!(st["input_source_accepted"], "0");
+
+    // The current worker epoch token attaches once.
+    let mut old = FakeBroker::connect(&sess);
+    old.hello_epoch("keyboard,pointer", "epoch-one", epoch1, &token1);
+    let st = wait_status(&sess, "epoch token attached", |s| {
+        s.get("input_source_connected").is_some_and(|v| v == "1")
+            && s.get("input_source_name").is_some_and(|v| v == "epoch-one")
+    });
+    assert_eq!(st["input_source_token_epoch"], epoch1.to_string());
+    assert_eq!(st["input_source_epoch"], epoch1.to_string());
+    assert_eq!(st["input_source_accepted"], "1");
+
+    // The token is single-use: replay cannot attach or displace the active
+    // connection of the same epoch.
+    let rejected_before = status_u64(&st, "input_source_token_rejected");
+    let mut replay = FakeBroker::connect(&sess);
+    replay.hello_epoch_allowing_closure("keyboard,pointer", "replay", epoch1, &token1);
+    let st = wait_status(&sess, "token replay rejected", |s| {
+        status_u64(s, "input_source_token_rejected") > rejected_before
+    });
+    assert_eq!(st["input_source_name"], "epoch-one");
+    assert_eq!(st["input_source_connected"], "1");
+    assert_eq!(st["input_source_accepted"], "1");
+
+    // Hold physical state from the current worker connection; only aggregate
+    // counts appear in status (no raw keycodes/modifier masks/coordinates).
+    old.send(&format!("key {KEY_A} pressed"));
+    old.send(&format!("key {KEY_LEFTSHIFT} pressed"));
+    old.send("modifiers 1 0 0 0");
+    old.send("pointer-move 17 23");
+    old.send(&format!("pointer-button {BTN_LEFT} pressed"));
+    let st = wait_status(&sess, "held worker input state", |s| {
+        s.get("keys_down").is_some_and(|v| v == "2")
+            && s.get("pointer_buttons").is_some_and(|v| v == "1")
+            && s.get("modifiers_active").is_some_and(|v| v == "1")
+    });
+    assert_eq!(st["pointer_inside"], "1");
+    let raw_status = sess.ctl("status");
+    for forbidden in [
+        "pointer_x=",
+        "pointer_y=",
+        "modifiers=",
+        "1 0 0 0",
+        "1:0:0:0",
+    ] {
+        assert!(
+            !raw_status.contains(forbidden),
+            "status exposed raw input content marker {forbidden:?}: {raw_status}"
+        );
+    }
+    lock.wait_key_count(2, T).expect("lock sees held keys");
+    lock.wait_modifier_count(1, T).expect("lock modifier");
+    lock.wait_pointer_button_count(1, T).expect("lock button");
+
+    // Buffer a partial input line from the worker connection before retiring
+    // it; the rest arrives after the fence and must never be delivered.
+    old.raw(b"key ");
+    lock.pump(Duration::from_millis(30))
+        .expect("lock pump partial");
+
+    // Worker retirement fences immediately: token invalidated, connection
+    // dropped, held D34 state released through normal lock routing, lock state
+    // and client connections unchanged and no replacement connection accepted.
+    let active_before = st["active_connection_ids"].clone();
+    let accepted_before = st["accepted_connections"].clone();
+    sess.kill_worker(Signal::KILL);
+    let st = wait_status(&sess, "worker epoch fence", |s| {
+        s.get("phase").is_some_and(|v| v == "running")
+            && s.get("worker_pid")
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|pid| pid != 0 && pid != pid1)
+            && s.get("input_source_token_epoch")
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|epoch| epoch > epoch1)
+            && s.get("input_source_connected").is_some_and(|v| v == "0")
+            && s.get("keys_down").is_some_and(|v| v == "0")
+            && s.get("pointer_buttons").is_some_and(|v| v == "0")
+            && s.get("modifiers_active").is_some_and(|v| v == "0")
+            && status_u64(s, "input_source_epoch_fenced") >= 1
+    });
+    assert_eq!(st["input_source_token_epoch"], "2");
+    assert_eq!(st["input_source_epoch"], "0");
+    assert_eq!(st["lock_phase"], "locked");
+    assert_eq!(st["locked"], "1");
+    assert_eq!(st["active_connection_ids"], active_before);
+    assert_eq!(st["accepted_connections"], accepted_before);
+    let epoch2: u64 = st["input_source_token_epoch"].parse().expect("epoch 2");
+    lock.wait_key_count(4, T)
+        .expect("held keys released after fence");
+    lock.wait_modifier_count(2, T)
+        .expect("modifiers cleared after fence");
+    lock.wait_pointer_button_count(2, T)
+        .expect("button released after fence");
+    let keys = lock.key_events();
+    assert!(
+        keys[2..].iter().all(|event| event.state == 0),
+        "expected releases for both held keys: {:?}",
+        &keys[2..]
+    );
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "lock pixels preserved");
+    lock.pump(Duration::from_millis(50))
+        .expect("lock pump after fence");
+    let lock_keys_after_fence = lock.key_events().len();
+
+    // The retired worker's connection is closed; late/completed buffered
+    // events cannot reach the lock client (or any focused client).
+    old.raw_allowing_closure(format!("{KEY_B} pressed\n").as_bytes());
+    old.send_allowing_closure(&format!("key {KEY_B} released"));
+    lock.pump(Duration::from_millis(80))
+        .expect("lock pump late old events");
+    assert_eq!(
+        lock.key_events().len(),
+        lock_keys_after_fence,
+        "late/buffered events from retired worker were delivered"
+    );
+
+    // Old token reconnect is rejected; no connection appears or replaces.
+    let rejected_before = status_u64(&st, "input_source_token_rejected");
+    let mut old_reconnect = FakeBroker::connect(&sess);
+    old_reconnect.hello_epoch_allowing_closure("keyboard,pointer", "stale", epoch1, &token1);
+    let st = wait_status(&sess, "old token reconnect rejected", |s| {
+        status_u64(s, "input_source_token_rejected") > rejected_before
+    });
+    assert_eq!(st["input_source_connected"], "0");
+    assert_eq!(st["input_source_name"], "-");
+    assert_eq!(st["lock_phase"], "locked");
+
+    // The replacement epoch has a fresh distinct token and works end to end.
+    let pid2: u32 = st["worker_pid"].parse().expect("replacement pid");
+    let (epoch2_args, token2) = sess
+        .input_epoch_token_args(pid2)
+        .expect("replacement worker input token");
+    assert_eq!(epoch2_args, epoch2);
+    assert_ne!(token2, token1);
+    assert_eq!(token2.len(), 32);
+    let mut replacement = FakeBroker::connect(&sess);
+    replacement.hello_epoch("keyboard,pointer", "epoch-two", epoch2, &token2);
+    let st = wait_status(&sess, "replacement token attached", |s| {
+        s.get("input_source_connected").is_some_and(|v| v == "1")
+            && s.get("input_source_name").is_some_and(|v| v == "epoch-two")
+            && s.get("input_source_token_epoch")
+                .is_some_and(|v| v == &epoch2.to_string())
+    });
+    assert_eq!(st["input_source_accepted"], "2");
+    assert_eq!(st["input_source_epoch"], epoch2.to_string());
+    replacement.send(&format!("key {KEY_B} pressed"));
+    lock.wait_key_count(lock_keys_after_fence + 1, T)
+        .expect("replacement key press reaches lock");
+    replacement.send(&format!("key {KEY_B} released"));
+    lock.wait_key_count(lock_keys_after_fence + 2, T)
+        .expect("replacement key release reaches lock");
+    assert_eq!(
+        lock.key_events().last().map(|k| (k.key, k.state)),
+        Some((KEY_B, 0))
+    );
+    let st = sess.status();
+    assert_eq!(st["keys_down"], "0");
+    assert_eq!(st["modifiers_active"], "0");
+    assert_eq!(st["pointer_buttons"], "0");
+    assert_eq!(st["lock_phase"], "locked");
+    assert_eq!(st["locked"], "1");
     sess.quit();
 }

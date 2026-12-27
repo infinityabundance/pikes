@@ -17,12 +17,12 @@ use super::control::{
     DELTA_WINDOW_SCHEMA, DELTA_WORKSPACE_SCHEMA, ERROR_SCHEMA, EVENTS_SCHEMA, EVENT_RECORD_SCHEMA,
     INSPECT_METRICS_SCHEMA, INSPECT_POLICIES_SCHEMA, INSPECT_RECOVERY_SCHEMA,
     INSPECT_RENDERER_SCHEMA, INSPECT_RESOURCES_SCHEMA, INSPECT_SCENE_SCHEMA,
-    INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
-    MAX_CAPABILITIES_BYTES, MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES,
-    MAX_EVENTS_BYTES, MAX_EVENT_RECORDS, MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES,
-    MAX_SCENE_LAYERS_REPORTED, MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, OPERATIONS,
-    RECT_SCHEMA, ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA,
-    WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
+    INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, MAX_CAPABILITIES_BYTES,
+    MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_EVENTS_BYTES, MAX_EVENT_RECORDS,
+    MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED,
+    MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, OPERATIONS,
+    PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA, ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA,
+    SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA, WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
 };
 
 pub const UNSUPPORTED_ACTIONS: &[&str] = &[
@@ -80,7 +80,7 @@ pub const UNSUPPORTED: &[&str] = &[
     "input_injection_via_control_protocol",
     "pixel_or_clipboard_access",
     "shell_evaluation",
-    "scanout_kernel_confirmed_software_headless",
+    "physical_presentation_confirmed_unavailable_software_nested_guest",
 ];
 
 pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
@@ -127,7 +127,7 @@ pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
     ),
     (
         "presentation",
-        "accepted_presented_worker_confirmed_and_scanout_kernel_confirmed_are_distinct",
+        "accepted_worker_parent_and_physical_confirmation_levels_are_distinct",
     ),
     (
         "window_identity",
@@ -222,18 +222,29 @@ const CONFIRMATION_INFOS: &[ConfirmationInfo] = &[
         note: "Authority atomically applied the closed action; no presentation or scanout claim.",
     },
     ConfirmationInfo {
-        name: "presented_worker_confirmed",
+        name: "worker_confirmed",
         source: "worker_scene_ack_at_or_beyond_committed_scene_generation",
         available: true,
         evidence: "scene_acked_generation_gte_transaction_scene_generation_with_unchanged_layout_and_session",
-        note: "Emitted only on worker scene-ack covering the committed scene generation with unchanged committed layout generation, session id and layout intent; layout/security changes record presentation_superseded; never scanout.",
+        note: "Worker scene-ack covering committed scene generation with unchanged layout, session and intent; layout/security changes record presentation_superseded; local composition+submission only, never parent or physical.",
     },
     ConfirmationInfo {
-        name: "scanout_kernel_confirmed",
-        source: "kernel_scanout_or_fence_completion",
-        available: KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
-        evidence: "not_available_software_headless_worker",
-        note: "Requires real kernel DRM scanout or fence completion evidence from a future DRM/guest worker; never emitted on the software headless path.",
+        name: "parent_presentation_confirmed",
+        source: "parent_compositor_frame_callback_or_buffer_release",
+        available: cfg!(feature = "nested-presenter"),
+        evidence: if cfg!(feature = "nested-presenter") {
+            "worker_reported_parent_compositor_confirmation_for_submission"
+        } else {
+            "not_available_without_nested_presenter_feature"
+        },
+        note: "Reported only when the replaceable parent-Wayland presenter receives a parent frame callback or wl_buffer release for the submitted frame; unavailable when absent; never physical.",
+    },
+    ConfirmationInfo {
+        name: "physical_presentation_confirmed",
+        source: "hardware_backed_physical_presentation",
+        available: PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
+        evidence: "not_available_software_nested_guest_paths",
+        note: "Requires hardware-backed physical presentation/scanout evidence; never emitted on software headless, nested or synthetic guest paths.",
     },
 ];
 

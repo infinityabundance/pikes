@@ -40,11 +40,13 @@
 //!   presentable non-empty rect within the output. Explicit focus commands
 //!   (`FocusWindow`, `FocusPrev/Next`, `FocusDirection`) take over fullscreen:
 //!   they atomically clear the covering fullscreen window(s) and transfer
-//!   fullscreen to the focused target in one reducer transition. Mapping/
-//!   toggling/moving recomputes the focused window to the topmost focusable
-//!   window when the remembered focus becomes obscured, so keyboard input is
-//!   never routed to a completely hidden window; mapping behind fullscreen
-//!   never steals focus.
+//!   fullscreen to the focused target in one reducer transition. Mapping a
+//!   new regular window while a fullscreen window covers the workspace matches
+//!   the pinned Omarchy option-1 behavior: the new window is focused and takes
+//!   over fullscreen atomically (clearing the covering fullscreen flag) in the
+//!   same map transaction. A non-presentable (zero-area/off-output) new window
+//!   never takes over; toggling/moving recomputes focus to the topmost
+//!   focusable window so keyboard input is never routed to a hidden window.
 //! - `MoveToWorkspace { window, target, follow }` removes the target from its
 //!   source workspace and appends it to `target` in one atomic reducer step.
 //!   With `follow` the active workspace switches to `target` in the same step
@@ -420,6 +422,10 @@ impl Wm {
         self.layout_version = self.layout_version.saturating_add(1);
     }
 
+    fn invalidate_layout_cache(&self) {
+        *self.layout_cache.borrow_mut() = None;
+    }
+
     pub fn current_workspace(&self) -> usize {
         self.current
     }
@@ -716,6 +722,45 @@ impl Wm {
             .then_some(targets)
     }
 
+    /// Mapping takeover matching the pinned Omarchy option-1 configuration:
+    /// a new presentable regular window mapped onto a workspace with a
+    /// fullscreen window atomically clears fullscreen from the existing
+    /// fullscreen window(s) and makes the new window fullscreen+focused in one
+    /// layout-intent transition. An empty usable area or non-presentable new
+    /// window never takes over.
+    fn take_over_fullscreen_for_map(
+        &mut self,
+        surface: SurfaceKey,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        if !self.is_presentable_in(surface, workspace, output, area) {
+            return false;
+        }
+        let targets: Vec<SurfaceKey> = self
+            .workspace_windows(workspace)
+            .iter()
+            .copied()
+            .filter(|key| {
+                *key != surface && self.windows.get(key).is_some_and(|meta| meta.fullscreen)
+            })
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        for key in targets {
+            if let Some(meta) = self.windows.get_mut(&key) {
+                meta.fullscreen = false;
+            }
+        }
+        if let Some(meta) = self.windows.get_mut(&surface) {
+            meta.fullscreen = true;
+        }
+        self.invalidate_layout_cache();
+        true
+    }
+
     /// Atomically transfer fullscreen from covering fullscreen windows to
     /// `surface` so it becomes focusable. `Some(true)` means fullscreen state
     /// changed, `Some(false)` means `surface` was already focusable, `None`
@@ -739,9 +784,8 @@ impl Wm {
         if let Some(meta) = self.windows.get_mut(&surface) {
             meta.fullscreen = true;
         }
-        self.note_layout_intent();
-        self.is_focusable_in(surface, workspace, output, area)
-            .then_some(true)
+        self.invalidate_layout_cache();
+        Some(true)
     }
 
     fn can_take_over_focus_in(
@@ -930,7 +974,14 @@ impl Wm {
             },
         );
         self.note_layout_intent();
-        self.enforce_focus_visibility(output, area);
+        let takeover = if self.take_over_fullscreen_for_map(surface, workspace, output, area) {
+            Some(true)
+        } else {
+            self.take_over_focus_in(surface, workspace, output, area)
+        };
+        if takeover.is_none() {
+            self.enforce_focus_visibility(output, area);
+        }
         true
     }
 
@@ -1031,11 +1082,11 @@ impl Wm {
         if self.workspaces.get(current).and_then(|ws| ws.focused) == Some(next) {
             return false;
         }
-        if self
-            .take_over_focus_in(next, current, output, area)
-            .is_none()
-        {
+        let Some(changed) = self.take_over_focus_in(next, current, output, area) else {
             return false;
+        };
+        if changed {
+            self.note_layout_intent();
         }
         if let Some(ws) = self.workspaces.get_mut(current) {
             ws.focused = Some(next);
@@ -1164,11 +1215,11 @@ impl Wm {
         if self.workspaces.get(current).and_then(|ws| ws.focused) == Some(target) {
             return false;
         }
-        if self
-            .take_over_focus_in(target, current, output, area)
-            .is_none()
-        {
+        let Some(changed) = self.take_over_focus_in(target, current, output, area) else {
             return false;
+        };
+        if changed {
+            self.note_layout_intent();
         }
         let Some(ws) = self.workspaces.get_mut(current) else {
             return false;
@@ -1226,6 +1277,9 @@ impl Wm {
         else {
             return false;
         };
+        if changed {
+            self.note_layout_intent();
+        }
         if meta.workspace != self.current {
             self.current = meta.workspace;
             changed = true;
@@ -2145,12 +2199,16 @@ mod tests {
         assert_eq!(wm.focused(), Some(key(1)));
         assert!(wm.is_obscured_in(key(2), output, output));
         assert!(!wm.is_obscured_in(key(1), output, output));
-        // Mapping another window while fullscreen keeps focus on the visible
-        // fullscreen window and marks the new window obscured.
+        // Mapping a new regular window while fullscreen takes over fullscreen
+        // and focus atomically in one layout-intent transition (pinned
+        // Omarchy option-1 behavior).
+        let version = wm.layout_version();
         assert!(wm.map_window(key(3), 320, 240));
-        assert_eq!(wm.focused(), Some(key(1)));
-        assert!(wm.is_obscured_in(key(3), output, output));
-        assert!(wm.is_fullscreen(key(1)));
+        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert!(wm.is_fullscreen(key(3)));
+        assert!(!wm.is_fullscreen(key(1)));
+        assert!(!wm.is_obscured_in(key(3), output, output));
         // Explicit focus takeover transfers fullscreen to the target atomically.
         assert_eq!(
             wm.apply_command_in(WmCommand::FocusWindow(key(2)), output, output),
@@ -2213,6 +2271,37 @@ mod tests {
             assert!(!wm.is_obscured_in(key, output, output));
             assert!(!wm.is_fullscreen(key));
         }
+    }
+
+    #[test]
+    fn fullscreen_map_takeover_is_single_transaction_and_skips_empty_area() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let empty = TileRect::new(0, 240, 320, 0);
+        let mut wm = Wm::new();
+        assert!(wm.map_window(key(1), 320, 240));
+        assert_eq!(
+            wm.apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, output),
+            CommandOutcome::Changed
+        );
+        let version = wm.layout_version();
+        assert!(wm.map_window(key(2), 320, 240));
+        assert_eq!(wm.layout_version(), version + 1);
+        assert!(wm.is_fullscreen(key(2)));
+        assert!(!wm.is_fullscreen(key(1)));
+        assert_eq!(wm.focused(), Some(key(2)));
+        // A new window with an exhausted usable area is not presentable and
+        // must not steal fullscreen or focus from the existing fullscreen.
+        let mut zero = Wm::new();
+        assert!(zero.map_window_in(key(1), output, empty));
+        assert!(zero
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, empty)
+            .changed());
+        let version = zero.layout_version();
+        assert!(zero.map_window_in(key(2), output, empty));
+        assert_eq!(zero.layout_version(), version + 1);
+        assert!(zero.is_fullscreen(key(1)));
+        assert!(!zero.is_fullscreen(key(2)));
+        assert_ne!(zero.focused(), Some(key(2)));
     }
 
     #[test]

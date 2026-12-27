@@ -40,11 +40,46 @@ pub(super) const MAX_INPUT_PENDING: usize = 2;
 
 /// One private input-source connection (active or pending handshake). Neutral
 /// normalized events only; no device paths, keymap or driver state live here.
+/// Per-epoch worker input ownership token. Only issued while a replaceable
+/// presentation worker owns the nested input bridge; single-use and never
+/// reused across epochs. The token is a secret capability for the current
+/// worker process (same-executable + token trust boundary, not a same-uid
+/// sandbox); it is never logged or exposed through status.
+pub(super) struct InputEpochToken {
+    pub(super) epoch: u64,
+    token: String,
+    pub(super) used: bool,
+}
+
+type PendingHello = (bool, bool, String, Option<u64>, Option<String>);
+
+impl InputEpochToken {
+    fn matches(&self, epoch: u64, token: &str, current_epoch: u64) -> bool {
+        !self.used && self.epoch == epoch && self.epoch == current_epoch && self.token == token
+    }
+}
+
+/// Bounded 128-bit random hex token from the OS entropy source.
+pub(super) fn generate_input_token() -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|e| format!("input epoch token entropy: {e}"))?;
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
 pub(super) struct InputSourceConnection {
     pub(super) stream: UnixStream,
     read_buf: [u8; MAX_INPUT_LINE_BYTES],
     read_len: usize,
     pub(super) hello_done: bool,
+    pub(super) epoch: Option<u64>,
     caps_keyboard: bool,
     caps_pointer: bool,
     name: String,
@@ -60,6 +95,7 @@ impl InputSourceConnection {
             read_buf: [0u8; MAX_INPUT_LINE_BYTES],
             read_len: 0,
             hello_done: false,
+            epoch: None,
             caps_keyboard: false,
             caps_pointer: false,
             name: String::new(),
@@ -78,11 +114,18 @@ impl InputSourceConnection {
         }
     }
 
-    fn complete_hello(&mut self, caps_keyboard: bool, caps_pointer: bool, name: &str) {
+    fn complete_hello(
+        &mut self,
+        caps_keyboard: bool,
+        caps_pointer: bool,
+        name: &str,
+        epoch: Option<u64>,
+    ) {
         self.hello_done = true;
         self.caps_keyboard = caps_keyboard;
         self.caps_pointer = caps_pointer;
         self.name = name.to_string();
+        self.epoch = epoch;
     }
 
     fn drain_line(&mut self) -> Option<([u8; MAX_INPUT_LINE_BYTES], usize)> {
@@ -106,6 +149,8 @@ pub(super) enum InputSourceLine<'a> {
         caps_keyboard: bool,
         caps_pointer: bool,
         name: &'a str,
+        epoch: Option<u64>,
+        token: Option<&'a str>,
     },
     Key {
         code: u32,
@@ -157,14 +202,16 @@ pub(super) fn parse_input_line(line: &[u8]) -> Result<Option<InputSourceLine<'_>
     };
     let parsed = match tokens.as_slice() {
         ["hello", ..] => {
-            if tokens.len() != 3 {
+            if tokens.len() < 3 || tokens.len() > 5 {
                 return Err("input source hello required");
             }
             let mut caps_keyboard = false;
             let mut caps_pointer = false;
             let mut name: Option<&str> = None;
-            for token in &tokens[1..] {
-                if let Some(caps) = token.strip_prefix("caps=") {
+            let mut epoch: Option<u64> = None;
+            let mut token: Option<&str> = None;
+            for field in &tokens[1..] {
+                if let Some(caps) = field.strip_prefix("caps=") {
                     if caps.is_empty() {
                         return Err("empty input caps");
                     }
@@ -175,9 +222,10 @@ pub(super) fn parse_input_line(line: &[u8]) -> Result<Option<InputSourceLine<'_>
                             _ => return Err("invalid input caps"),
                         }
                     }
-                } else if let Some(value) = token.strip_prefix("name=") {
+                } else if let Some(value) = field.strip_prefix("name=") {
                     if value.is_empty()
                         || value.len() > MAX_INPUT_NAME_LEN
+                        || name.is_some()
                         || !value
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -185,17 +233,36 @@ pub(super) fn parse_input_line(line: &[u8]) -> Result<Option<InputSourceLine<'_>
                         return Err("invalid input source name");
                     }
                     name = Some(value);
+                } else if let Some(value) = field.strip_prefix("epoch=") {
+                    if epoch.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err("invalid input epoch");
+                    }
+                    epoch = Some(value.parse::<u64>().map_err(|_| "invalid input epoch")?);
+                } else if let Some(value) = field.strip_prefix("token=") {
+                    if token.is_some()
+                        || value.len() < 16
+                        || value.len() > 64
+                        || !value.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return Err("invalid input token");
+                    }
+                    token = Some(value);
                 } else {
                     return Err("unknown input hello field");
                 }
             }
-            if (!caps_keyboard && !caps_pointer) || name.is_none() {
+            if (!caps_keyboard && !caps_pointer)
+                || name.is_none()
+                || epoch.is_some() != token.is_some()
+            {
                 return Err("incomplete input hello");
             }
             InputSourceLine::Hello {
                 caps_keyboard,
                 caps_pointer,
                 name: name.unwrap_or("-"),
+                epoch,
+                token,
             }
         }
         ["key", code, dir] => {
@@ -238,6 +305,81 @@ pub(super) fn parse_input_line(line: &[u8]) -> Result<Option<InputSourceLine<'_>
 impl SessionState {
     fn input_source_peer_is_trusted(&self, pid_raw: i32, uid: u32) -> bool {
         peer_matches_trusted_executable(&self.config.trusted_input_sources, pid_raw, uid)
+    }
+
+    /// True when the current presentation worker owns a nested input bridge.
+    pub(super) fn worker_owns_input(&self) -> bool {
+        if !self.config.input_source_enabled {
+            return false;
+        }
+        if self.presenter.current() == PresenterMode::Nested {
+            return true;
+        }
+        #[cfg(feature = "lab-hooks")]
+        {
+            self.config.test_input_epoch_fence
+        }
+        #[cfg(not(feature = "lab-hooks"))]
+        {
+            false
+        }
+    }
+
+    /// Generate and install the single-use input token for one worker epoch
+    /// immediately before spawn. Returns the token passed only to that worker.
+    pub(super) fn prepare_worker_input_token(
+        &mut self,
+        epoch: u64,
+    ) -> Result<Option<String>, String> {
+        if !self.worker_owns_input() {
+            return Ok(None);
+        }
+        let token = generate_input_token()?;
+        self.input_epoch_token = Some(InputEpochToken {
+            epoch,
+            token: token.clone(),
+            used: false,
+        });
+        Ok(Some(token))
+    }
+
+    pub(super) fn clear_worker_input_token(&mut self) {
+        self.input_epoch_token = None;
+    }
+
+    /// Immediately revoke worker-owned nested input on retirement/fence/epoch
+    /// advance: invalidate the token, reject pending handshakes, drop the
+    /// active connection (discarding buffered bytes) and release held physical
+    /// keys/buttons/modifiers through the normal D34 path without touching
+    /// lock state. Generic non-worker input sources are unaffected.
+    pub(super) fn fence_worker_input(&mut self) {
+        if !self.worker_owns_input() {
+            return;
+        }
+        let had_token = self.input_epoch_token.take().is_some();
+        let had_pending = !self.input_source_pending.is_empty();
+        self.input_source_pending.clear();
+        let mut dropped = false;
+        if self.input_source.is_some() {
+            self.drop_input_source("worker epoch fence");
+            dropped = true;
+        }
+        if had_token || had_pending || dropped {
+            self.input_source_epoch_fenced = self.input_source_epoch_fenced.saturating_add(1);
+        }
+    }
+
+    fn input_source_epoch_current(&self, epoch: Option<u64>) -> bool {
+        if self.worker_owns_input() {
+            match (epoch, self.input_epoch_token.as_ref()) {
+                (Some(epoch), Some(active)) => {
+                    epoch == self.core.epoch.0 && active.epoch == epoch && active.used
+                }
+                _ => false,
+            }
+        } else {
+            epoch.is_none()
+        }
     }
 
     fn note_input_source_rejected(&mut self, reason: &str) {
@@ -378,7 +520,7 @@ impl SessionState {
         self.expire_input_source_handshake(now);
         let mut index = 0;
         while index < self.input_source_pending.len() {
-            let outcome: Result<Option<(bool, bool, String)>, ()> = {
+            let outcome: Result<Option<PendingHello>, ()> = {
                 let source = &mut self.input_source_pending[index];
                 let mut reject = false;
                 let mut saw_line = false;
@@ -415,7 +557,15 @@ impl SessionState {
                                 caps_keyboard,
                                 caps_pointer,
                                 name,
-                            })) => Ok(Some((caps_keyboard, caps_pointer, name.to_string()))),
+                                epoch,
+                                token,
+                            })) => Ok(Some((
+                                caps_keyboard,
+                                caps_pointer,
+                                name.to_string(),
+                                epoch,
+                                token.map(str::to_string),
+                            ))),
                             Ok(Some(_)) | Err(_) => Err(()),
                             Ok(None) => Ok(None),
                         },
@@ -433,7 +583,7 @@ impl SessionState {
                     self.note_input_source_rejected("pending input source handshake rejected");
                     continue;
                 }
-                Ok(Some((caps_keyboard, caps_pointer, name))) => {
+                Ok(Some((caps_keyboard, caps_pointer, name, epoch, token))) => {
                     let trusted = {
                         let source = &self.input_source_pending[index];
                         self.input_source_peer_is_trusted(source.peer_pid, source.peer_uid)
@@ -443,8 +593,35 @@ impl SessionState {
                         self.note_input_source_rejected("pending input source identity changed");
                         continue;
                     }
+                    let token_ok = if self.worker_owns_input() {
+                        match (epoch, token.as_deref(), self.input_epoch_token.as_ref()) {
+                            (Some(epoch), Some(token), Some(active)) => {
+                                active.matches(epoch, token, self.core.epoch.0)
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        epoch.is_none() && token.is_none()
+                    };
+                    if !token_ok {
+                        self.input_source_pending.swap_remove(index);
+                        if self.worker_owns_input() {
+                            self.input_source_token_rejected =
+                                self.input_source_token_rejected.saturating_add(1);
+                        }
+                        self.note_input_source_rejected("input source epoch token rejected");
+                        continue;
+                    }
+                    if let Some(active) = self.input_epoch_token.as_mut() {
+                        active.used = true;
+                    }
                     let mut promoted = self.input_source_pending.swap_remove(index);
-                    promoted.complete_hello(caps_keyboard, caps_pointer, &name);
+                    promoted.complete_hello(
+                        caps_keyboard,
+                        caps_pointer,
+                        &name,
+                        self.worker_owns_input().then_some(self.core.epoch.0),
+                    );
                     // Swap ordering (D34/D53): release old held physical state
                     // through normal focused routing, detach old source, then
                     // attach the validated new source.
@@ -466,6 +643,14 @@ impl SessionState {
     /// errors reject and drop the active source fail-closed; capability
     /// violations reject too. Pending connections never reach this path.
     fn handle_input_source_line(&mut self, line: &[u8]) {
+        let current_epoch = self
+            .input_source
+            .as_ref()
+            .is_some_and(|source| self.input_source_epoch_current(source.epoch));
+        if !current_epoch {
+            self.reject_input_source("input source epoch stale");
+            return;
+        }
         let line = match parse_input_line(line) {
             Ok(Some(line)) => line,
             Ok(None) => return,
@@ -556,6 +741,13 @@ impl SessionState {
     /// violation without touching lock state.
     pub(super) fn service_input_source(&mut self, now: Instant) {
         self.service_pending_input_sources(now);
+        let stale_epoch = self
+            .input_source
+            .as_ref()
+            .is_some_and(|source| !self.input_source_epoch_current(source.epoch));
+        if stale_epoch {
+            self.reject_input_source("input source epoch stale");
+        }
         let mut events_left = MAX_INPUT_EVENTS_PER_ITERATION;
         let mut read_calls = 0usize;
         let mut bytes_left = MAX_INPUT_BYTES_PER_ITERATION;
@@ -660,5 +852,19 @@ impl SessionState {
         } else {
             "configured"
         }
+    }
+
+    pub(super) fn input_source_token_epoch(&self) -> u64 {
+        self.input_epoch_token
+            .as_ref()
+            .map(|token| token.epoch)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn input_source_epoch(&self) -> u64 {
+        self.input_source
+            .as_ref()
+            .and_then(|source| source.epoch)
+            .unwrap_or(0)
     }
 }

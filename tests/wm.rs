@@ -3532,8 +3532,9 @@ fn wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery() {
         "fullscreen A after workspace return",
     );
 
-    // Mapping another window behind fullscreen A must not steal focus or
-    // unfullscreen A.
+    // Mapping a new regular window while fullscreen A covers the workspace
+    // matches pinned Omarchy option-1 takeover: C becomes fullscreen and
+    // focused atomically and A returns to tiled geometry.
     let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("connect c");
     c.commit_solid(COL_C, 320, 240, T).expect("c frame");
     let (status, layout) = wait_layout(
@@ -3541,22 +3542,45 @@ fn wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery() {
         |l| {
             l.len() == 3
                 && l.iter().filter(|e| e.focused).count() == 1
+                && l.iter().find(|e| e.focused).is_some_and(|e| {
+                    e.key() != a_key && e.key() != b_key && e.tile_w == 320 && e.tile_h == 240
+                })
                 && l.iter()
-                    .find(|e| e.focused)
-                    .is_some_and(|e| e.key() == a_key)
+                    .any(|e| e.key() == a_key && e.tile_w < 320 && e.visible)
         },
-        "mapped C does not steal fullscreen focus",
+        "mapped C takes over fullscreen focus",
     );
-    assert_eq!(status["wm_focus"], a_key);
     let c_key = layout
         .iter()
         .find(|e| e.key() != a_key && e.key() != b_key)
         .expect("C key")
         .key();
-    wait_output(&sess, &expected_a_full, "A still fullscreen above B and C");
+    assert_eq!(status["wm_focus"], c_key);
+    let expected_c_full = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_C,
+    }]);
+    wait_output(&sess, &expected_c_full, "C fullscreen after map takeover");
+    let a_before_map_key = a.key_events().len();
+    let b_before_map_key = b.key_events().len();
+    let c_keys = c.key_events().len();
+    type_key(&sess, KEY_X);
+    c.wait_key_count(c_keys + 2, T)
+        .expect("mapped fullscreen C receives input");
+    a.pump(Duration::from_millis(20))
+        .expect("a pump map takeover");
+    b.pump(Duration::from_millis(20))
+        .expect("b pump map takeover");
+    assert_eq!(a.key_events().len(), a_before_map_key);
+    assert_eq!(b.key_events().len(), b_before_map_key);
 
-    // Focus-cycle takeover: the target takes over fullscreen atomically; A/C
-    // become tiled behind focused fullscreen B and input follows B.
+    // Focus-cycle takeover from fullscreen C wraps to A: A takes over
+    // fullscreen atomically while B/C become tiled and input follows A.
     let a_keys = a.key_events().len();
     let b_keys = b.key_events().len();
     let c_keys = c.key_events().len();
@@ -3566,34 +3590,34 @@ fn wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery() {
         |l| {
             l.len() == 3
                 && l.iter()
-                    .any(|e| e.key() == b_key && e.tile_w == 320 && e.tile_h == 240 && e.focused)
+                    .any(|e| e.key() == a_key && e.tile_w == 320 && e.tile_h == 240 && e.focused)
                 && l.iter()
-                    .filter(|e| e.key() != b_key)
+                    .filter(|e| e.key() != a_key)
                     .all(|e| e.visible && e.tile_w < 320)
         },
-        "focus cycle takeover transfers fullscreen to B",
+        "focus cycle takeover transfers fullscreen to A",
     );
-    assert_eq!(status["wm_focus"], b_key);
+    assert_eq!(status["wm_focus"], a_key);
     assert_eq!(layout.iter().filter(|e| e.focused).count(), 1);
-    let expected_b_full = expected_solid_scene(&[SolidLayer {
+    let expected_a_full = expected_solid_scene(&[SolidLayer {
         x: 0,
         y: 0,
         tile_w: 320,
         tile_h: 240,
         src_w: 320,
         src_h: 240,
-        color: COL_B,
+        color: COL_A,
     }]);
-    wait_output(&sess, &expected_b_full, "B fullscreen after cycle takeover");
+    wait_output(&sess, &expected_a_full, "A fullscreen after cycle takeover");
     type_key(&sess, KEY_X);
-    b.wait_key_count(b_keys + 2, T)
+    a.wait_key_count(a_keys + 2, T)
         .expect("takeover focus receives typed key");
-    a.pump(Duration::from_millis(20)).expect("a pump takeover");
+    b.pump(Duration::from_millis(20)).expect("b pump takeover");
     c.pump(Duration::from_millis(20)).expect("c pump takeover");
-    assert_eq!(a.key_events().len(), a_keys);
+    assert_eq!(b.key_events().len(), b_keys);
     assert_eq!(c.key_events().len(), c_keys);
 
-    // Directional focus takeover: fullscreen B + focus right selects C, which
+    // Directional focus takeover: fullscreen A + focus right selects C, which
     // takes over fullscreen while A and B tile behind it.
     shortcut(&sess, MOD_ALT, key_right);
     let (status, layout) = wait_layout(

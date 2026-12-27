@@ -16,10 +16,10 @@ use crate::core::control::{
     DELTA_WINDOW_SCHEMA, DELTA_WORKSPACE_SCHEMA, EVENTS_SCHEMA, EVENT_RECORD_SCHEMA,
     INSPECT_METRICS_SCHEMA, INSPECT_POLICIES_SCHEMA, INSPECT_RECOVERY_SCHEMA,
     INSPECT_RENDERER_SCHEMA, INSPECT_RESOURCES_SCHEMA, INSPECT_SCENE_SCHEMA,
-    INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
-    MAX_CAPABILITIES_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_EVENTS_BYTES, MAX_EVENT_RECORDS,
-    MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED,
-    MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, RECT_SCHEMA, ROLLBACK_SCHEMA,
+    INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, MAX_CAPABILITIES_BYTES,
+    MAX_CONTROL_RESPONSE_BYTES, MAX_EVENTS_BYTES, MAX_EVENT_RECORDS, MAX_INSPECT_BYTES,
+    MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED, MAX_TRANSACTION_HISTORY,
+    MAX_WINDOWS_REPORTED, PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA, ROLLBACK_SCHEMA,
     SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA, WINDOW_ENTRY_SCHEMA,
     WORKSPACE_ENTRY_SCHEMA,
 };
@@ -55,6 +55,7 @@ fn fault_last_class_label(reason: Option<FailureReason>) -> &'static str {
         Some(FailureReason::Protocol) => "protocol",
         Some(FailureReason::SpawnFailed) => "spawn_failed",
         Some(FailureReason::WorkerError) => "worker_error",
+        Some(FailureReason::PresenterClosed) => "presenter_closed",
     }
 }
 
@@ -395,20 +396,24 @@ impl SessionState {
         b.label("target", "scene");
         b.u64("scene_generation", self.core.scene_generation);
         b.u64("scene_acked_generation", self.core.scene_acked_generation);
-        let presented_worker_confirmed = self.core.phase == WorkerPhase::Running
+        let worker_confirmed = self.core.phase == WorkerPhase::Running
             && self.core.scene_generation > 0
             && self.core.scene_acked_generation >= self.core.scene_generation;
+        let parent_confirmed = worker_confirmed && self.worker_parent_confirmed;
         b.label(
             "confirmation_level",
-            if presented_worker_confirmed {
-                ConfirmationLevel::PresentedWorkerConfirmed.label()
+            if parent_confirmed {
+                ConfirmationLevel::ParentPresentationConfirmed.label()
+            } else if worker_confirmed {
+                ConfirmationLevel::WorkerConfirmed.label()
             } else {
                 "unavailable"
             },
         );
+        b.bool("parent_presentation_confirmed", parent_confirmed);
         b.bool(
-            "kernel_scanout_confirmed",
-            KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
+            "physical_presentation_confirmed",
+            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
         );
         b.bool("locked", self.control_locked());
         b.u64("visible_count", layers.len() as u64);
@@ -475,6 +480,19 @@ impl SessionState {
         b.bool("wm_enabled", self.config.wm_enabled);
         b.u64("scene_generation", self.core.scene_generation);
         b.u64("scene_acked_generation", self.core.scene_acked_generation);
+        let worker_confirmed = self.core.presented_seq > 0;
+        let parent_confirmed = worker_confirmed && self.worker_parent_confirmed;
+        b.bool(
+            "presenter_closed",
+            self.core.phase == WorkerPhase::Degraded
+                && self.core.last_failure == Some(FailureReason::PresenterClosed),
+        );
+        b.bool("worker_confirmed", worker_confirmed);
+        b.bool("parent_presentation_confirmed", parent_confirmed);
+        b.bool(
+            "physical_presentation_confirmed",
+            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
+        );
         b.finish()
     }
 
@@ -886,14 +904,18 @@ impl SessionState {
         }
         if present_verified {
             codes.push("present_verified");
-            codes.push("presented_worker_confirmed");
+            codes.push("worker_confirmed");
+        }
+        let parent_confirmed = present_verified && self.worker_parent_confirmed;
+        if parent_confirmed {
+            codes.push("parent_presentation_confirmed");
         }
         codes.push("focus_reason");
         let unavailable = [
             "client_pixel_content",
             "layer_opacity_occlusion",
             "worker_internal_frame_state",
-            "scanout_kernel_confirmed",
+            "physical_presentation_confirmed",
         ];
         let mut rect_json = None;
         if tile_verified {
@@ -928,12 +950,18 @@ impl SessionState {
         b.bool("stacking_verified", stacking_verified);
         b.u64("stack_index", u64::from(stack_index.unwrap_or(0)));
         b.bool("present_verified", present_verified);
-        b.bool("presented_worker_confirmed", present_verified);
-        b.bool("kernel_scanout_verified", KERNEL_SCANOUT_EVIDENCE_AVAILABLE);
+        b.bool("worker_confirmed", present_verified);
+        b.bool("parent_presentation_confirmed", parent_confirmed);
+        b.bool(
+            "physical_presentation_confirmed",
+            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
+        );
         b.label(
             "confirmation_level",
-            if present_verified {
-                ConfirmationLevel::PresentedWorkerConfirmed.label()
+            if parent_confirmed {
+                ConfirmationLevel::ParentPresentationConfirmed.label()
+            } else if present_verified {
+                ConfirmationLevel::WorkerConfirmed.label()
             } else {
                 "unavailable"
             },
@@ -999,7 +1027,7 @@ impl SessionState {
                 if record.d > 0 {
                     b.u64("acked_scene_generation", record.d);
                 }
-                confirmation = Some(ConfirmationLevel::PresentedWorkerConfirmed.label());
+                confirmation = Some(ConfirmationLevel::WorkerConfirmed.label());
             }
             JournalKind::ControlTransactionPresentationSuperseded => {
                 let action = ControlActionCode::from_code(record.c)
@@ -1714,14 +1742,15 @@ impl SessionState {
         b.label(
             "confirmation_level",
             if presented_verified {
-                ConfirmationLevel::PresentedWorkerConfirmed.label()
+                ConfirmationLevel::WorkerConfirmed.label()
             } else {
                 ConfirmationLevel::Accepted.label()
             },
         );
+        b.bool("parent_presentation_confirmed", false);
         b.bool(
-            "scanout_kernel_confirmed",
-            KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
+            "physical_presentation_confirmed",
+            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
         );
         b.bool("presented_verified", presented_verified);
         b.bool("reversible", simulation.reversible);
@@ -1943,14 +1972,15 @@ impl SessionState {
         b.label(
             "confirmation_level",
             if presented_verified {
-                ConfirmationLevel::PresentedWorkerConfirmed.label()
+                ConfirmationLevel::WorkerConfirmed.label()
             } else {
                 ConfirmationLevel::Accepted.label()
             },
         );
+        b.bool("parent_presentation_confirmed", false);
         b.bool(
-            "scanout_kernel_confirmed",
-            KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
+            "physical_presentation_confirmed",
+            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
         );
         b.bool("presented_verified", presented_verified);
         b.bool("reversible", false);

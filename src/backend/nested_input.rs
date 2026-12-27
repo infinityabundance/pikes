@@ -187,9 +187,7 @@ fn handle_line(
             let value = parse_direction(direction)?;
             write_events(keyboard, &[(EV_KEY, code, value), (EV_SYN, SYN_REPORT, 0)])?;
             *commands = commands.saturating_add(1);
-            emit(&format!(
-                "key code={code} value={value} commands={commands}"
-            ));
+            emit(&format!("key commands={commands}"));
         }
         ["tap", code] => {
             let code: u16 = code.parse().map_err(|_| "invalid key code".to_string())?;
@@ -205,7 +203,7 @@ fn handle_line(
                 ],
             )?;
             *commands = commands.saturating_add(1);
-            emit(&format!("tap code={code} commands={commands}"));
+            emit(&format!("tap commands={commands}"));
         }
         ["btn", code, direction] => {
             let code: u16 = code
@@ -214,9 +212,7 @@ fn handle_line(
             let value = parse_direction(direction)?;
             write_events(pointer, &[(EV_KEY, code, value), (EV_SYN, SYN_REPORT, 0)])?;
             *commands = commands.saturating_add(1);
-            emit(&format!(
-                "btn code={code} value={value} commands={commands}"
-            ));
+            emit(&format!("btn commands={commands}"));
         }
         ["rel", dx, dy] => {
             let dx: i32 = dx.parse().map_err(|_| "invalid rel dx".to_string())?;
@@ -234,7 +230,7 @@ fn handle_line(
             events.push((EV_SYN, SYN_REPORT, 0));
             write_events(pointer, &events)?;
             *commands = commands.saturating_add(1);
-            emit(&format!("rel dx={dx} dy={dy} commands={commands}"));
+            emit(&format!("rel commands={commands}"));
         }
         ["wheel", value] => {
             let value: i32 = value.parse().map_err(|_| "invalid wheel".to_string())?;
@@ -246,7 +242,7 @@ fn handle_line(
                 &[(EV_REL, REL_WHEEL, value), (EV_SYN, SYN_REPORT, 0)],
             )?;
             *commands = commands.saturating_add(1);
-            emit(&format!("wheel value={value} commands={commands}"));
+            emit(&format!("wheel commands={commands}"));
         }
         ["stats"] => {}
         _ => return Err(format!("unknown nested-input command: {line}")),

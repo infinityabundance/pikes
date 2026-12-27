@@ -103,6 +103,19 @@ impl SessionState {
                 };
                 self.authorize_takeover(peer, nonce)
             }
+            Some("restart-presenter") => {
+                if parts.next().is_some() {
+                    return "err usage: restart-presenter\n".to_string();
+                }
+                if self.core.phase != WorkerPhase::Degraded
+                    || self.core.last_failure != Some(FailureReason::PresenterClosed)
+                {
+                    return "err presenter not closed\n".to_string();
+                }
+                let epoch = self.core.epoch;
+                self.dispatch_event(Event::WorkerFence { epoch }, 0);
+                format!("ok restart-presenter epoch={}\n", self.core.epoch.0)
+            }
             Some("quit") => {
                 self.quitting = true;
                 "ok bye\n".to_string()

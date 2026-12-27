@@ -476,7 +476,9 @@ invariants are specified in §25 (not present at M0).
 - Private `ctl.sock` inside the private 0700 runtime directory.
 - Line commands: production `status`, `journal`, `omarchy-state`,
   `omarchy-workspace N`, `omarchy-focus next|prev`,
-  `lock-takeover-challenge`, `lock-takeover-authorize NONCE`, `quit`; lab-only
+  `lock-takeover-challenge`, `lock-takeover-authorize NONCE`,
+  `restart-presenter` (explicit restart only after intentional presenter close),
+  `quit`; lab-only
   (compiled only with the non-default `lab-hooks` feature) `arm-fault NAME|none`,
   `arm-output-fault STAGE[:COUNT|always]`, `release-fault`,
   `synthetic-key KEYCODE pressed|released`,
@@ -528,8 +530,9 @@ invariants are specified in §25 (not present at M0).
   next epoch rotation without changing production rotation or the real 25 ms
   second-attempt backoff. Invalid stage/count returns `err ...`.
 - Status keys added with the M1 synthetic seat: `keyboard_focus`,
-  `pointer_focus` (`<connection>:<surface>` or `-`), `pointer_x`, `pointer_y`,
-  `modifiers` (`depressed:latched:locked:group`), `keys_down`,
+  `pointer_focus` (`<connection>:<surface>` or `-`), `pointer_inside` (0|1,
+  pointer inside output bounds without exposing coordinates), `modifiers_active`
+  (0|1, no raw modifier mask), `keys_down` (aggregate held key count),
   `pointer_buttons`, `input_serial_next`, `seat_objects`,
   `seat_keyboard_objects`, `seat_pointer_objects`, `synthetic_input_events`,
   `synthetic_input_ignored`, `synthetic_input_rejected`; journal counters
@@ -561,7 +564,17 @@ invariants are specified in §25 (not present at M0).
   `input_source_caps`, `input_source_accepted`, `input_source_events`,
   `input_source_rejected`, `input_source_disconnects`,
   `input_source_policy` (`none|configured`), `input_source_trusted_sources`,
-  `input_source_pending`.
+  `input_source_pending`, `input_source_token_epoch` (current worker-epoch
+  single-use token generation or 0), `input_source_epoch` (attached connection
+  epoch or 0), `input_source_epoch_fenced`, `input_source_token_rejected`.
+  Status never exposes the token, keycodes, keysyms, raw modifier masks or
+  pointer coordinates; nested input ownership is fenced per worker epoch.
+  Presentation status keys: `presenter_closed` (intentional close without
+  recovery), `presentation_worker_confirmed`,
+  `presentation_parent_presentation_confirmed`,
+  `presentation_physical_presentation_confirmed=0` (unavailable on software,
+  nested and synthetic guest paths) and `presentation_confirmation_level`
+  (`unavailable|worker_confirmed|parent_presentation_confirmed`).
 
 ## 7. Headless output contract (`src/output.rs`)
 
@@ -2178,8 +2191,11 @@ full 100k campaign).
   regular window, e.g. fullscreen); D94 unifies map/focus/scene/input/configure
   geometry on the output+usable-area source; D96 implements the pinned-Omarchy
   fullscreen focus-takeover semantics (explicit focus transfers fullscreen
-  atomically to the target while map-behind-fullscreen still never steals
-  focus). Evidence is headless software
+  atomically to the target) and D102 extends the same atomic takeover to
+  mapping a new presentable regular window while fullscreen (clear existing
+  fullscreen window(s), make the new window fullscreen+focused in one
+  layout-intent transition; zero/exhausted usable area never takes over).
+  Evidence is headless software
   320×240 with synthetic keyboard/pointer input through the existing private
   `ctl.sock` hooks; the only real app is unmodified `foot 1.29.0-2` plus
   deterministic SHM test clients. There is **no gaps/workspace config, no
@@ -2297,10 +2313,13 @@ full 100k campaign).
     fullscreen; that distinction is documented, and Pikes implements the
     Omarchy-configured option-1 takeover. Takeover is one atomic layout
     generation/scene/configure transaction with exact rollback and
-    worker-recovery preservation. Mapping a window behind fullscreen still does
-    not steal focus or unfullscreen it (Pikes retains D91's deterministic map
-    rule; pinned Hyprland+Omarchy focuses newly opened windows and transfers
-    fullscreen to them — an explicit documented difference). Enabling
+    worker-recovery preservation. D102 also matches pinned Omarchy option-1
+    map takeover: a newly mapped presentable regular window while fullscreen
+    is atomically fullscreen+focused, the previous fullscreen window(s) become
+    tiled, and the map is one layout-intent transaction (a zero/exhausted
+    usable-area or non-presentable new window never steals fullscreen/focus; a
+    floating/panel window is not mapped as a regular fullscreen taker).
+    Enabling
     fullscreen on a background target re-counts focus to the covering
     fullscreen window; swap preserves focus on a focusable window and never
     moves focus onto an obscured one; removal/workspace-switch/move/lock/unlock/
@@ -2506,9 +2525,10 @@ full 100k campaign).
   deferred/coalesced follow move under a 64-entry saturated worker publishes
   exactly one composed frame with no intermediate mixed frame, D91/D96
   `wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery`
-  adversarial fullscreen focus takeover (cycle/directional transfer, map
-  behind fullscreen no-steal, swap invariant, toggle-off/on, typing, workspace
-  switch and worker-kill/restore proof), and D94
+  adversarial fullscreen focus takeover (cycle/directional transfer, D102
+  map takeover with one layout intent/gen and fullscreen transfer, swap
+  invariant, toggle-off/on, typing, workspace switch and worker-kill/restore
+  proof), and D94
   `wm_panel_exhausted_usable_area_blocks_map_focus_and_recovers` (real
   layer-shell panels reserving all usable height and width: new window tracked
   hidden/zero-size with no focus/configure/input, fullscreen still covers the
@@ -4686,8 +4706,10 @@ no nested/physical session evidence.
   mutation, and no arbitrary command execution or parallel agent/IPC
   framework exists. Mutations (`apply`, `rollback`) are bound to BOTH the
   authority session id and the **layout generation** (D69); confirmation levels
-  are explicitly `accepted`, `presented_worker_confirmed` and
-  `scanout_kernel_confirmed` (unavailable on the software headless path). D88
+  are explicitly `accepted`, `worker_confirmed`, `parent_presentation_confirmed`
+  (actual parent frame callback/buffer release; nested-presenter builds only)
+  and `physical_presentation_confirmed` (unavailable on software headless,
+  nested and synthetic guest paths). D88
   implements eight closed actions over the shared typed native command reducer:
   reversible `layout.move_window`, `layout.swap_window`, `focus.window`,
   `focus.direction`, `workspace.switch`, `window.toggle_float`,
@@ -4790,14 +4812,14 @@ no nested/physical session evidence.
   `scoped_agent_permissions=none_not_implemented`); constraints; limits;
   generation/session semantics (including `presentation_binding` and closed
   `presentation_outcomes=presented_or_presentation_superseded`);
-  `confirmation_levels` (`accepted`/`presented_worker_confirmed` available;
-  `presented_worker_confirmed` evidence is worker scene-ack at or beyond the
+  `confirmation_levels` (`accepted`/`worker_confirmed` available;
+  `worker_confirmed` evidence is worker scene-ack at or beyond the
   committed scene generation with unchanged committed layout generation,
-  session id and layout intent; `scanout_kernel_confirmed` unavailable with
-  `evidence=not_available_software_headless_worker`); machine-readable schema
+  session id and layout intent; `physical_presentation_confirmed` unavailable with
+  `evidence=not_available_software_nested_guest_paths`); machine-readable schema
   descriptors for every canonical response record; and explicit unsupported
   capabilities (incl. `delegated_agent_permissions`,
-  `scoped_agent_permissions`, `scanout_kernel_confirmed_software_headless`).
+  `scoped_agent_permissions`, `physical_presentation_confirmed_unavailable_software_nested_guest`).
 - **`inspect <target>`:** one atomic authority dispatch snapshot stamped with
   the same `authority_session_id`, `authority_state_generation`,
   `layout_generation` and `presentation_seq` for every target. Targets:
@@ -4808,8 +4830,8 @@ no nested/physical session evidence.
   presence/generation, bounded JSON-escaped untrusted app_id/title metadata);
   `scene` (visible layers bottom→top with stack index, optional `window_id` for
   window layers, kind, rects, content generation, opaque snapshot id,
-  scene/acked generations, `confirmation_level` (`presented_worker_confirmed`
-  or `unavailable`), `kernel_scanout_confirmed` (false on software headless),
+  scene/acked generations, `confirmation_level` (`worker_confirmed`
+  or `unavailable`), `physical_presentation_confirmed` (false on software headless),
   visible/retained/hidden counts, locked, truncation); `renderer`
   (presentation mode, worker presenter/phase/epoch/output epoch, spawns/
   refusals/restarts/consecutive failures/retired/cap, presenter transitions/
@@ -4834,9 +4856,9 @@ no nested/physical session evidence.
   `decision_codes` + evidence `*_verified` flags for `hidden_workspace`,
   `locked_override`, `not_mapped`, `tile_rect`, `stacking_order`,
   `focus_reason`, `configure_state`, `buffer_transport`, `present_verified`,
-  `hidden_reason`, `presented_worker_confirmed`, `kernel_scanout_verified=false`,
+  `hidden_reason`, `worker_confirmed`, `physical_presentation_confirmed=false`,
   `confirmation_level`) plus explicit `unavailable` evidence names (incl.
-  `scanout_kernel_confirmed`) — reasons are never fabricated). Redaction:
+  `physical_presentation_confirmed`) — reasons are never fabricated). Redaction:
   metadata is bounded/control-stripped/
   JSON-escaped and never journaled; no pixels, clipboard, keys/keycodes,
   credentials, env, paths or raw worker error text; raw PIDs are not exposed.
@@ -4856,13 +4878,13 @@ no nested/physical session evidence.
   (`rolled_back|rejected`, target_txn, new_txn, generation, layout_generation;
   rolled_back events carry `accepted`), `control_transaction_presented` (txn,
   scene_generation, action, `outcome=presented`, actual
-  `acked_scene_generation`, `confirmation_level=presented_worker_confirmed`;
+  `acked_scene_generation`, `confirmation_level=worker_confirmed`;
   emitted only on worker scene-ack evidence
   `scene_acked_generation >= transaction scene_generation` while the
   transaction's committed `layout_generation`/session id are exact, the
   transaction remains committed/unlocked, and layout intent is still current)
   and `control_transaction_presentation_superseded` (`outcome=presentation_superseded`,
-  distinct from `accepted`/`presented_worker_confirmed`, no confirmation level;
+  distinct from `accepted`/`worker_confirmed`, no confirmation level;
   txn, action, scene_generation, `committed_layout_generation` and
   `current_layout_generation` plus the event layout_generation stamp; emitted
   when any layout/security transition or session mismatch expires a pending
@@ -4871,7 +4893,7 @@ no nested/physical session evidence.
   never called presented-verified from the `applied` response/event alone;
   content-only commits and renderer restart with unchanged layout generation do
   not invalidate it, layout/security-intent changes do, and no
-  event ever emits `scanout_kernel_confirmed` on the software headless path.
+  event ever emits `physical_presentation_confirmed` on the software headless path.
   Existing lock/fault/recovery/presenter-fallback/WM events remain visible with
   typed closed detail where available. Gap/omitted accounting sets
   `resync_required`/`missed`/`has_more` explicitly; deterministic redaction is
@@ -4923,15 +4945,15 @@ no nested/physical session evidence.
   (single scene target, configure/input advance) returning `txn`,
   `status:"committed"`, action, `committed_authority_state_generation`,
   `committed_layout_generation`, `scene_generation`, `confirmation_level`
-  (`accepted`, or `presented_worker_confirmed` only if worker ack evidence is
-  already present), `scanout_kernel_confirmed:false`, `presented_verified`
+  (`accepted`, or `worker_confirmed` only if worker ack evidence is
+  already present), `physical_presentation_confirmed:false`, `presented_verified`
   (false until separate worker evidence), `reversible:true`, bounded history
   counts. `window.close` sends only `xdg_toplevel.close` and returns
   `status:"close_requested"`, `reversible:false`, unchanged layout/scene
   generations; the window remains tracked and layout updates on actual
   unmap/destroy. Journal/events record `applied` (`accepted`) then later
   `control_transaction_presented` (`outcome=presented`,
-  `presented_worker_confirmed`) only on worker ack at or beyond the transaction
+  `worker_confirmed`) only on worker ack at or beyond the transaction
   scene generation with the exact committed layout generation and session
   unchanged, unlocked, committed and layout intent unchanged; an intervening
   layout/security transition or session mismatch emits bounded
@@ -4978,7 +5000,7 @@ no nested/physical session evidence.
   fullscreen state, layout/visibility/configures and output pixels; marks the original
   rolled back with `rolled_back_by`, records a new rollback transaction (new
   id, `confirmation_level` accepted unless worker ack evidence is already
-  present; never `scanout_kernel_confirmed`) plus `control_rollback` and later
+  present; never `physical_presentation_confirmed`) plus `control_rollback` and later
   `control_transaction_presented` events. Rejections are explicit, recorded,
   and never partial. Repeating rollback, superseding transactions, destroyed/
   reused windows, locked/no-WM states, stale sessions and stale layout
@@ -5017,8 +5039,8 @@ no nested/physical session evidence.
   checks, stale-session/wrong-session rejection with no state/generation
   change, fresh-authority session change + non-portable rollback, atomic apply
   with required session+layout generation across worker recovery, applied
-  (`accepted`) vs presented (`presented_worker_confirmed`) events including a
-  paused worker, no `scanout_kernel_confirmed` claim, byte-exact rollback,
+  (`accepted`) vs presented (`worker_confirmed`) events including a
+  paused worker, no `physical_presentation_confirmed` claim, byte-exact rollback,
   repeat/irreversible/superseded/window-gone errors, hostile/malformed/
   oversized/unknown-field requests, real locked rejection, no-WM rejection,
   events session_id/confirmation_level/bounds/resync; new busy-desktop matrix
@@ -5070,17 +5092,18 @@ no nested/physical session evidence.
   Hyprland 0.57.2 over the unmodified pinned Omarchy config with no
   configerrors and option `misc.on_focus_under_fullscreen=1`: explicit focus
   transferred fullscreen to A while B tiled; default Hyprland option 2 only
-  unfullscreened; map-behind-fullscreen no-steal is a documented Pikes
-  difference); no gaps/config
+  unfullscreened; D102 mapping a new regular window while fullscreen also
+  matches option-1 takeover atomically); no gaps/config
   rules/monitors/visual effects, no full Hyprland config/Lua/IPC or Omarchy
   shell, no general config/presenter/policy transactions, no delegated/scoped
   agent permission model, no agent proposal engine, no LLM/model/inference/
   provider, no network, no durable journal, no real Omarchy shell/Hyprland
   execution/Xwayland/PAM/seat/logind/VT or physical GPU/DRM/KMS scanout. Authorization is local same-UID private-socket CLI trust
-  only. `scanout_kernel_confirmed` is unavailable and never emitted on the
-  software headless path; a future DRM/guest worker would need real kernel
-  scanout/fence evidence and the synthetic guest DRM court is not a
-  control-plane confirmation source. Layout generation is intentionally coarse
+  only. `physical_presentation_confirmed` is unavailable and never emitted on the
+  software headless, nested and synthetic guest paths; a future
+  hardware-backed worker would need real kernel scanout/fence evidence and
+  the synthetic guest DRM/nested courts are not physical presentation
+  confirmation sources. Layout generation is intentionally coarse
   (any layout-intent change invalidates; no dependency tracking). Design intent
   and rejected alternatives are recorded in D63/D66/D67/D69 and
   `control-plane.md`/`docs/architecture-budget.md`.
@@ -5101,10 +5124,10 @@ no nested/physical session evidence.
   byte-exact or supersession/window/lock checks are bypassed; a mutation
   succeeds without exact session + layout generation binding; delegated/scoped
   agent permissions are advertised without enforcement;
-  `presented_verified`/`presented_worker_confirmed` is claimed without worker
+  `presented_verified`/`worker_confirmed` is claimed without worker
   ack evidence or after a layout/security/session transition (missing explicit
   `presentation_superseded`), or a pending superseded transaction can later
-  confirm; `scanout_kernel_confirmed` is emitted on the software headless
+  confirm; `physical_presentation_confirmed` is emitted on the software headless
   or the control plane becomes required on the frame/input hot path or
   requires lab hooks in production. Tighter repeated statistical performance
   targets and fairness evidence are specified in §36/D73; the D35 per-iteration
@@ -5914,7 +5937,7 @@ no nested/physical session evidence.
   clear/remove binding-table operation (last-known-good is retained on
   failure/adapter loss). Full Target compatibility profile gates remain OPEN.
 
-## 38. Replaceable nested 1280×720 presenter backend (`./lab/run nested-court`, D97/D98)
+## 38. Replaceable nested 1280×720 presenter backend (`./lab/run nested-court`, D97/D98/D99–D102)
 
 **Scope and neutrality.** The authority stays presentation-backend neutral:
 `session --presenter nested` only carries a new neutral `PresenterMode::Nested`
@@ -5942,9 +5965,20 @@ default presentation paths are unchanged.
   `pikes` (app_id `pikes`, min=max 1280×720) and presents already-composed
   XRGB8888 frames through two double-buffered memfd `wl_shm` buffers
   (2×1280×720×4 bytes), attaching/damaging/committing the surface and tracking
-  `wl_buffer.release`; it waits at most 2 s for a free buffer and errors on
-  parent close/input-thread failure so the existing worker-failure/replacement
-  path replaces it.
+  `wl_buffer.release`. Temporary parent backpressure (`WouldBlock`/`EWOULDBLOCK`
+  on commit/flush/buffer wait) is classified as pending and retried through the
+  bounded parent event loop (2 s flush / 2 s free-buffer bounds); only a
+  genuine protocol/parent error, bounded timeout, epoch loss or intentional
+  close is terminal. Parent `xdg_toplevel.close` (or the local
+  Ctrl+Alt+Escape escape inside the focused nested window) is an **intentional
+  presenter termination** (`presenter_close` / `escape`), reported as
+  `Message::Error` code `ERROR_CODE_PRESENTER_CLOSED`; the authority fences
+  input, retires the worker and enters `Degraded` with `presenter_closed=1`
+  without failure accounting, auto-respawn or outer-window recreation, keeping
+  inner connections/PIDs/committed scene alive. Only explicit private ctl
+  `restart-presenter` (or a later real session restart) starts a new worker
+  epoch. Genuine parent loss/protocol errors still use the normal failure
+  recovery path.
 - The shared software worker still owns snapshot import, damage/scene
   composition, headless output publication, `Presented` evidence, frame
   sequence and epoch accounting. A bounded `FramePresenter` sink receives each
@@ -5962,19 +5996,74 @@ authority's private `input.sock` (`hello caps=keyboard,pointer name=pikes-nested
 Parent Hyprland 0.57.2 delivers Linux evdev keycodes in `wl_keyboard.key`
 (observed pinned guest probe; offset 0); pointer coordinates are finite and
 clamped to 0..1279/0..719 with deduplication, and held keys/buttons are
-released on parent leave. The forwarder uses a bounded 8 KiB non-blocking
-buffer; overflow, write failure or malformed lines fail closed rather than
-bypassing policy. Input-source authentication is unchanged: the authority
-accepts only a same-uid peer whose `/proc/<pid>/exe` matches an existing
-`--trusted-input-source` allowlist entry, completes the bounded `hello`
-handshake, and then applies the existing normalized key/pointer/lock routing
-policy. The nested worker is both the presentation worker and the input-source
-broker; the trusted executable is the allowlisted Pikes binary itself, so the
-same-uid allowlisted-executable trust boundary is explicit (a compromised
-same-uid allowed executable is inside the trust boundary, not outside it).
-No synthetic `ctl` key/pointer hooks are used on the main input path. The
-inner authority still owns focus, serials, consumed chords, lock routing and
-client delivery; lock input isolation/auth semantics are enforced inner-side.
+releases on parent leave. Capability loss (`wl_seat.capabilities` keyboard or
+pointer removal) destroys the affected object and emits releases for all
+held keys/buttons/modifiers through the authority/D34 path; re-advertisement
+creates fresh objects; seat name/version lifecycle is bounded. The forwarder
+uses a bounded 8 KiB non-blocking buffer; overflow, write failure or
+malformed lines fail closed rather than bypassing policy. Input-source
+authentication remains identity+handshake fail-closed: the authority accepts
+only a same-uid peer whose `/proc/<pid>/exe` matches an existing
+`--trusted-input-source` allowlist entry and then requires the bounded
+`hello` handshake. **D99 epoch fencing:** while a nested presenter worker
+owns input, the authority generates a fresh 128-bit random single-use token
+for each worker epoch, passes it only to that worker at spawn
+(`--input-token`, alongside `--epoch`), never logs or exposes it in status,
+and requires `hello ... epoch=N token=...` to match the current epoch and
+unused token before attaching (pending-handshake/replacement ordering and
+capabilities unchanged). The token is consumed once; replay/retired-epoch
+tokens are rejected (`input_source_token_rejected`). On worker retirement,
+failure, presenter close or any epoch advance the authority immediately
+fences ownership (`input_source_epoch_fenced`): pending handshakes are
+dropped, the active connection is closed and its buffered bytes discarded,
+and all held keys/buttons/modifiers are released through normal focused
+D34 routing (lock state untouched). Every active input line also verifies
+the connection epoch equals the current unused/used token epoch, so late or
+retained retired-worker sockets and SIGSTOP-resumed stale writers cannot
+deliver events. A replacement worker gets a new epoch/token and new
+connection; the trust boundary is documented as same-executable identity +
+current-epoch token (not a same-uid sandbox; a compromised allowed
+executable or same-uid `/proc/<pid>/cmdline` observer is inside the boundary).
+**D100 log redaction:** nested worker and nested-input production logs emit
+only aggregate counts/outcomes (`input_summary key_events=...`, dropped/
+released/forwarded/rejected totals, `presented count=... parent_confirmed=`,
+inhibitor state); no keycodes, keysyms, modifier masks, pointer coordinates,
+raw key sequences or input content are logged; status likewise exposes only
+aggregate counts/booleans. No synthetic `ctl` key/pointer hooks are used on
+the main input path. The inner authority still owns focus, serials, consumed
+chords, lock routing and client delivery; lock input isolation/auth
+semantics are enforced inner-side.
+
+**Scoped shortcut inhibition (D100).** When the parent advertises
+`zwp_keyboard_shortcuts_inhibit_manager_v1`, the nested worker requests one
+inhibitor for its own nested `wl_surface`/`wl_seat` **only while that surface
+has keyboard focus and the seat advertises a keyboard**. It honors parent
+`active`/`inactive` policy events (if the parent denies or never activates the
+inhibitor, nested input continues without global inhibition), releases the
+inhibitor on focus loss, keyboard capability loss, intentional close and worker
+shutdown, and a replacement worker/new outer window requests a fresh inhibitor
+when focused again. No global/unconditional inhibition is ever requested.
+Escape remains available through the parent policy (focus loss/parent close)
+and the local focused Ctrl+Alt+Escape chord, which closes only the nested
+presenter (never traps the user; parent shortcuts work again when unfocused or
+closed). When the parent lacks the protocol the worker logs
+`shortcut_inhibit available=no` and operates without it; protocol lifecycle is
+still covered by unit tests and the guest receipt records presence/absence
+honestly.
+
+**Presentation evidence levels (D101).** Evidence uses a four-level vocabulary
+with three explicit presentation levels: `accepted` (authority atomic commit),
+`worker_confirmed` (worker local composition + submission completed and
+acknowledged via scene-ack), `parent_presentation_confirmed`
+(only when the replaceable parent-Wayland presenter actually receives a parent
+`wl_surface.frame` callback or `wl_buffer.release` for the submitted frame;
+reported via `PresentedStats.parent_presentation_confirmed`, never inferred
+from a commit/flush), and `physical_presentation_confirmed` (hardware-backed
+presentation/scanout; unavailable and always false on software headless,
+nested and synthetic guest paths). Status/inspect/capabilities expose the
+same four-level vocabulary and `presentation_confirmation_level`; a missing parent
+confirmation remains `worker_confirmed`, never promoted. Byte-exact screenshots
+and surface `--explain` evidence remain distinct from these levels.
 
 **Worker replacement: inner session vs outer presentation window.** The
 authority preserves the inner session across worker failure/replacement:
@@ -6015,7 +6104,12 @@ pixel comparison against the inner headless output). The scenario sequence:
    connected, outer 1280×720 window at `(0,0)` and a 1280×720 `grim` PNG.
 2. Map real unmodified `foot` terminal A, type `abc` through parent
    uinput→Hyprland→nested worker→authority→foot, verify the fixture proof and
-   byte-exact outer-vs-inner pixels (`mismatches=0`). Map real unmodified
+   byte-exact outer-vs-inner pixels (`mismatches=0`), and verify presentation
+   evidence: status reports `presentation_worker_confirmed=1`,
+   `presentation_parent_presentation_confirmed=1`,
+   `presentation_physical_presentation_confirmed=0` and level
+   `parent_presentation_confirmed` from an actual parent frame callback/buffer
+   release. Map real unmodified
    `foot` terminal B (second client, typed `abc`) and the deterministic
    `pikes seat-client` fixture (pointer/keyboard oracle); move the real parent
    pointer into its tile and click, verify pointer enter and button
@@ -6024,8 +6118,9 @@ pixel comparison against the inner headless output). The scenario sequence:
    `Alt+Return` (`0,0,1280,720`) and outer-vs-inner compare.
 3. Kill the worker while idle, while active after a typing/commit trigger,
    and while recovering/paused (`restore_pause` with marker); each time wait
-   for a new worker PID/epoch with `restoring=0`, input source reattached and
-   a new outer 1280×720 parent window; assert accepted-connection count,
+   for a new worker PID/epoch with `restoring=0`, input source reattached with
+   the new epoch's token (`input_source_token_epoch == input_source_epoch ==
+   epoch`) and a new outer 1280×720 parent window; assert accepted-connection count,
    active connection IDs, foot PIDs and fixture proof contents unchanged (no
    reconnect/replay), byte-exact restored inner scene, outer-vs-inner pixels,
    and continued typing into the same terminals (`d`/`f`/`g`).
@@ -6037,17 +6132,35 @@ pixel comparison against the inner headless output). The scenario sequence:
    while locked and verify lock stays locked, the lock client PID survives,
    restored lock frame is byte-exact and ordinary input remains isolated; then
    unlock and verify restored ordinary scene and outer match.
-5. External Lua adapter configured bindings: install the seven-record
-   configured table from the bounded Lua config and press `SUPER+RETURN`
-   through parent input to launch a real `foot` via the configured binding;
-   kill the worker while that terminal is open and verify adapter connection,
-   binding mode/records, Lua terminal PID, original foot proofs/connections
-   and restored pixels; focus back to an original foot through the configured
-   `Alt+H/L` native chords and continue typing (`h`).
-6. Resource bounds: authority FD/RSS sampled; built-in `max_seconds` timeout
-   bounds the run; guest artifacts are copied to `lab/artifacts/nested-court-*`
+5. Intentional presenter close lifecycle: parent-side close
+   (`hyprctl dispatch "hl.dsp.window.close()"`) and local focused
+   `Ctrl+Alt+Escape` each make the authority report `presenter_closed=1`,
+   `phase=degraded`, `worker_pid=0`, retain epoch/restart counters (no
+   auto-respawn/replacement outer window for 500 ms), release held input),
+   fence the token, keep inner connection IDs/PIDs/proofs and the retained
+   inner frame, then explicit private ctl `restart-presenter` starts a new
+   epoch/token, creates a new outer window, restores the byte-exact inner
+   scene, and typing continues (`j`/`k`). Parent `SUPER+G` works again once
+   the nested surface is closed (inhibitor released) and is delivered to
+   focused nested Pikes without executing the parent binding while open.
+6. External Lua adapter configured bindings: install the eight-record
+   configured table from the bounded Lua config (including `SUPER+G` marker
+   binding and `SUPER+RETURN` launch); with the parent binding the same
+   `SUPER+G` chord, verify scoped shortcut inhibition delivers it to focused
+   nested Pikes (inner marker) and does not execute the parent binding; press
+   `SUPER+RETURN` through parent input to launch a real `foot` via the
+   configured binding; kill the worker while that terminal is open and verify
+   adapter connection, binding mode/records, Lua terminal PID, original foot
+   proofs/connections and restored pixels; focus back to an original foot
+   through the configured `Alt+H/L` native chords and continue typing (`h`).
+   The receipt records parent `wayland-info` protocol presence and worker
+   availability honestly.
+7. Log/evidence hygiene and resource bounds: scan authority/worker logs for
+   raw input-content markers (none allowed; aggregate `input_summary` only);
+   authority FD/RSS sampled; built-in `max_seconds` timeout bounds the run;
+   guest artifacts are copied to `lab/artifacts/nested-court-*`
    (`receipt.txt`, `summary.txt`, `guest-out/nested-session-transcript.txt`,
-   `authority.err`, 15 PNG screenshots).
+   `authority.err`, 17 PNG screenshots).
 
 **Honest non-claims.** The parent is a synthetic guest-local Hyprland 0.57.2
 with llvmpipe and virtio-gpu (QEMU TCG), not a physical GPU/KMS/scanout or a
@@ -6056,7 +6169,17 @@ pointer/seat/logind session; the inner lock covers only the inner Pikes
 content and does not secure the parent desktop; no runtime resize, window
 decoration/scaling/clipboard/IME/Xwayland/full Omarchy shell/Quickshell/IPC,
 no model/LLM inference, and no claim that the outer parent window survives
-worker failure or preserves its parent client identity. Full 100k-recovery
-suites are not claimed to cover the nested feature; bounded default/Fault
-courts and six worker SIGKILLs across five scenario boundaries per guest run
-  are the nested evidence.
+worker failure or preserves its parent client identity; intentional close
+stops the presenter without auto-recovery until explicit restart, and
+physical presentation/scanout confirmation is never claimed. The pinned
+Hyprland 0.57.2 guest parent in the fresh court does advertise
+`zwp_keyboard_shortcuts_inhibit_manager_v1`, so focused shortcut inhibition
+and release-on-close are real guest evidence there; parents lacking the
+protocol take the honest no-global-inhibition path (protocol lifecycle still
+unit-tested), and real seat-capability hotplug removal, real parent
+backpressure induction and old-worker SIGSTOP resumption are not induced in
+the guest (covered by pure/unit/socketpair and deterministic stale-connection
+regression tests instead). Full 100k-recovery suites are not claimed to cover
+the nested feature; bounded default/Fault courts, six worker SIGKILLs across
+five scenario boundaries plus two intentional closes/explicit restarts per
+guest run are the nested evidence.

@@ -14,6 +14,24 @@
 //! recreate the outer parent window (new parent client identity/PID); the
 //! inner authority session, application connections, PIDs and committed
 //! contents are preserved.
+//!
+//! Trust and lifecycle notes:
+//! - Input ownership is fenced per worker epoch by a single-use random token
+//!   passed at spawn and presented in the input handshake; the authority
+//!   revokes it on retirement/epoch advance. The trust boundary is
+//!   same-executable identity + current-epoch token, not a same-uid sandbox.
+//! - Production logs carry only aggregate counts/outcomes. No keycodes,
+//!   keysyms, modifier masks or pointer coordinates are logged.
+//! - Parent close (or the local Ctrl+Alt+Escape escape) is an intentional
+//!   presenter termination reported to the authority without recovery/recreate;
+//!   temporary parent WouldBlock/backpressure is retried bounded, not fatal.
+//! - The shortcut inhibitor is scoped to this nested surface while focused and
+//!   released on focus loss, close or shutdown; parent inhibit policy is
+//!   respected (active/inactive), and no inhibitor is requested when the
+//!   parent lacks the protocol or denies it.
+//! - `wl_surface.frame` callbacks / `wl_buffer.release` supply optional
+//!   parent-compositor presentation confirmation for a submitted frame; absent
+//!   evidence stays worker-confirmed only and never claims physical scanout.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -24,15 +42,21 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+    zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1},
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::backend::worker::{run_worker_with_presenter, FramePresenter, WorkerOptions};
@@ -46,7 +70,22 @@ const FRAME_BYTES: usize = (NESTED_WIDTH as usize) * (NESTED_HEIGHT as usize) * 
 /// protocol also uses Linux input keycodes directly.
 const KEYCODE_OFFSET: u32 = 0;
 const MAX_INPUT_BUFFER: usize = 8192;
-const PARENT_KEY_LOG_LIMIT: u64 = 48;
+const SEAT_CAPABILITY_POINTER: u32 = 1;
+const SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+const MOD_CONTROL: u32 = 1 << 2;
+const MOD_ALT: u32 = 1 << 3;
+const KEY_ESCAPE: u32 = 1;
+
+fn ctrl_alt_from_modifiers(mods_depressed: u32) -> bool {
+    mods_depressed & (MOD_CONTROL | MOD_ALT) == (MOD_CONTROL | MOD_ALT)
+}
+
+fn is_escape_combo(ctrl_alt: bool, evdev: u32) -> bool {
+    ctrl_alt && evdev == KEY_ESCAPE
+}
+const MAX_OUTSTANDING_CALLBACKS: usize = 2;
+const PARENT_CONFIRM_WAIT: Duration = Duration::from_millis(1200);
+const PARENT_FLUSH_WAIT: Duration = Duration::from_secs(2);
 
 fn worker_note(text: &str) {
     eprintln!("PIKES-NESTED-WORKER: {text}");
@@ -62,7 +101,7 @@ struct InputForwarder {
 }
 
 impl InputForwarder {
-    fn connect(socket: &Path) -> Result<Self, String> {
+    fn connect(socket: &Path, epoch: u64, token: Option<&str>) -> Result<Self, String> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let stream = loop {
             match UnixStream::connect(socket) {
@@ -85,7 +124,13 @@ impl InputForwarder {
             last_x: -1,
             last_y: -1,
         };
-        forwarder.queue("hello caps=keyboard,pointer name=pikes-nested");
+        let hello = match token {
+            Some(token) => {
+                format!("hello caps=keyboard,pointer name=pikes-nested epoch={epoch} token={token}")
+            }
+            None => "hello caps=keyboard,pointer name=pikes-nested".to_string(),
+        };
+        forwarder.queue(&hello);
         forwarder.flush()?;
         Ok(forwarder)
     }
@@ -126,20 +171,143 @@ impl InputForwarder {
     }
 }
 
-/// Input-only parent Wayland queue state (separate queue thread).
-struct InputState {
-    input: InputForwarder,
-    _seat: wl_seat::WlSeat,
-    _keyboard: wl_keyboard::WlKeyboard,
-    _pointer: wl_pointer::WlPointer,
-    keys_held: BTreeSet<u32>,
-    buttons_held: BTreeSet<u32>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeatCaps {
+    keyboard: bool,
+    pointer: bool,
+}
+
+fn parse_seat_caps(bits: u32) -> SeatCaps {
+    SeatCaps {
+        keyboard: bits & SEAT_CAPABILITY_KEYBOARD != 0,
+        pointer: bits & SEAT_CAPABILITY_POINTER != 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeatTransition {
+    changed: bool,
+    create_keyboard: bool,
+    create_pointer: bool,
+    release_keyboard: bool,
+    release_pointer: bool,
+}
+
+/// Pure seat-capability lifecycle transition: add hotplug creates the missing
+/// capability object; removal destroys it and releases all held input state for
+/// that capability through the authority bridge/D34 path.
+fn seat_transition(prev: SeatCaps, next: SeatCaps) -> SeatTransition {
+    SeatTransition {
+        changed: prev != next,
+        create_keyboard: !prev.keyboard && next.keyboard,
+        create_pointer: !prev.pointer && next.pointer,
+        release_keyboard: prev.keyboard && !next.keyboard,
+        release_pointer: prev.pointer && !next.pointer,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InhibitAction {
+    None,
+    Create,
+    Release,
+}
+
+/// Pure shortcut-inhibitor lifecycle model. The inhibitor object is requested
+/// only while the nested surface has keyboard focus and the seat advertises a
+/// keyboard; parent active/inactive policy only changes whether shortcuts are
+/// effectively inhibited, never creates global/unconditional inhibition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InhibitModel {
+    available: bool,
+    focused: bool,
+    keyboard: bool,
+    requested: bool,
+    active: bool,
+}
+
+impl InhibitModel {
+    fn sync(&mut self, available: bool, focused: bool, keyboard: bool) -> InhibitAction {
+        self.available = available;
+        self.focused = focused;
+        self.keyboard = keyboard;
+        let want = available && focused && keyboard;
+        if want && !self.requested {
+            self.requested = true;
+            self.active = false;
+            InhibitAction::Create
+        } else if !want && self.requested {
+            self.requested = false;
+            self.active = false;
+            InhibitAction::Release
+        } else if !want {
+            self.active = false;
+            InhibitAction::None
+        } else {
+            InhibitAction::None
+        }
+    }
+
+    fn on_active(&mut self) -> bool {
+        if self.requested && !self.active {
+            self.active = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_inactive(&mut self) -> bool {
+        if self.requested && self.active {
+            self.active = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release(&mut self) {
+        self.requested = false;
+        self.active = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct InputCounts {
     key_events: u64,
     modifier_events: u64,
-    started: Instant,
     motion_events: u64,
     button_events: u64,
     axis_events: u64,
+    released_events: u64,
+    dropped_events: u64,
+    inhibitor_active_events: u64,
+    inhibitor_inactive_events: u64,
+    inhibitor_releases: u64,
+    seat_capability_changes: u64,
+}
+
+/// Input-only parent Wayland queue state (separate queue thread).
+struct InputState {
+    input: InputForwarder,
+    surface: wl_surface::WlSurface,
+    seat: wl_seat::WlSeat,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
+    inhibit_model: InhibitModel,
+    caps_keyboard: bool,
+    caps_pointer: bool,
+    focused: bool,
+    keys_held: BTreeSet<u32>,
+    buttons_held: BTreeSet<u32>,
+    modifiers_active: bool,
+    ctrl_alt_mods: bool,
+    escape_key_down: bool,
+    escaped: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    counts: InputCounts,
     error: Option<String>,
 }
 
@@ -161,54 +329,181 @@ impl InputState {
     }
 
     fn release_keyboard(&mut self) {
-        if !self.keys_held.is_empty() {
-            let keys: Vec<u32> = self.keys_held.iter().copied().collect();
-            for key in keys {
-                self.queue(&format!("key {key} released"));
-            }
-            self.keys_held.clear();
-            self.queue("modifiers 0 0 0 0");
+        let keys: Vec<u32> = self.keys_held.iter().copied().collect();
+        let had_modifiers = self.modifiers_active;
+        for key in keys {
+            self.queue(&format!("key {key} released"));
+            self.counts.released_events = self.counts.released_events.saturating_add(1);
         }
+        self.keys_held.clear();
+        if had_modifiers || self.modifiers_active {
+            self.queue("modifiers 0 0 0 0");
+            self.modifiers_active = false;
+        }
+        self.ctrl_alt_mods = false;
+        self.escape_key_down = false;
     }
 
     fn release_buttons(&mut self) {
-        if !self.buttons_held.is_empty() {
-            let buttons: Vec<u32> = self.buttons_held.iter().copied().collect();
-            for button in buttons {
-                self.queue(&format!("pointer-button {button} released"));
-            }
-            self.buttons_held.clear();
+        let buttons: Vec<u32> = self.buttons_held.iter().copied().collect();
+        for button in buttons {
+            self.queue(&format!("pointer-button {button} released"));
+            self.counts.released_events = self.counts.released_events.saturating_add(1);
         }
+        self.buttons_held.clear();
+    }
+
+    fn release_inhibitor(&mut self) {
+        if let Some(inhibitor) = self.inhibitor.take() {
+            inhibitor.destroy();
+            self.counts.inhibitor_releases = self.counts.inhibitor_releases.saturating_add(1);
+            worker_note("shortcut_inhibitor state=released");
+        }
+        self.inhibit_model.release();
+    }
+
+    fn sync_inhibitor(&mut self, qh: &QueueHandle<Self>) {
+        let available = self.manager.is_some();
+        let action = self
+            .inhibit_model
+            .sync(available, self.focused, self.caps_keyboard);
+        match action {
+            InhibitAction::Create => {
+                if let Some(manager) = self.manager.clone() {
+                    let inhibitor = manager.inhibit_shortcuts(&self.surface, &self.seat, qh, ());
+                    self.inhibitor = Some(inhibitor);
+                    self.inhibit_model.requested = true;
+                    worker_note("shortcut_inhibitor state=requested");
+                }
+            }
+            InhibitAction::Release => self.release_inhibitor(),
+            InhibitAction::None => {}
+        }
+    }
+
+    fn apply_capabilities(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<Self>, bits: u32) {
+        let prev = SeatCaps {
+            keyboard: self.caps_keyboard,
+            pointer: self.caps_pointer,
+        };
+        let next = parse_seat_caps(bits);
+        let transition = seat_transition(prev, next);
+        if transition.changed {
+            self.counts.seat_capability_changes =
+                self.counts.seat_capability_changes.saturating_add(1);
+        }
+        if transition.create_keyboard && self.keyboard.is_none() {
+            self.keyboard = Some(seat.get_keyboard(qh, ()));
+        }
+        if transition.release_keyboard {
+            if let Some(keyboard) = self.keyboard.take() {
+                if keyboard.version() >= 3 {
+                    keyboard.release();
+                }
+            }
+            self.release_keyboard();
+            self.focused = false;
+        }
+        self.caps_keyboard = next.keyboard;
+        if transition.create_pointer && self.pointer.is_none() {
+            self.pointer = Some(seat.get_pointer(qh, ()));
+        }
+        if transition.release_pointer {
+            if let Some(pointer) = self.pointer.take() {
+                if pointer.version() >= 3 {
+                    pointer.release();
+                }
+            }
+            self.release_buttons();
+        }
+        self.caps_pointer = next.pointer;
+        self.sync_inhibitor(qh);
+    }
+
+    fn shutdown(&mut self, conn: &Connection) {
+        self.release_keyboard();
+        self.release_buttons();
+        self.release_inhibitor();
+        if let Some(keyboard) = self.keyboard.take() {
+            if keyboard.version() >= 3 {
+                keyboard.release();
+            }
+        }
+        if let Some(pointer) = self.pointer.take() {
+            if pointer.version() >= 3 {
+                pointer.release();
+            }
+        }
+        if self.seat.version() >= 5 {
+            self.seat.release();
+        }
+        let _ = self.flush();
+        let _ = conn.flush();
+        let c = self.counts;
+        worker_note(&format!(
+            "input_summary key_events={} modifier_events={} motion_events={} button_events={} axis_events={} released={} dropped={} inhibitor_active_events={} inhibitor_inactive_events={} inhibitor_releases={} seat_capability_changes={}",
+            c.key_events, c.modifier_events, c.motion_events, c.button_events, c.axis_events,
+            c.released_events, c.dropped_events, c.inhibitor_active_events,
+            c.inhibitor_inactive_events, c.inhibitor_releases, c.seat_capability_changes
+        ));
     }
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for InputState {
     fn event(
-        _state: &mut Self,
-        _seat: &wl_seat::WlSeat,
-        _event: wl_seat::Event,
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
         _data: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_seat::Event::Capabilities { capabilities } => {
+                let bits = match capabilities {
+                    WEnum::Value(value) => value.bits(),
+                    WEnum::Unknown(value) => value,
+                };
+                state.apply_capabilities(seat, qh, bits);
+            }
+            wl_seat::Event::Name { .. } => {}
+            _ => {}
+        }
     }
 }
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for InputState {
     fn event(
         state: &mut Self,
-        _keyboard: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _data: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        if state
+            .keyboard
+            .as_ref()
+            .is_some_and(|active| active.id() != keyboard.id())
+        {
+            return;
+        }
         match event {
             wl_keyboard::Event::Keymap { fd, .. } => {
                 drop(fd);
             }
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let ours = surface.id() == state.surface.id();
+                state.focused = ours;
+                if !ours {
+                    state.release_keyboard();
+                }
+                state.sync_inhibitor(qh);
+            }
             wl_keyboard::Event::Leave { .. } => {
+                state.focused = false;
                 state.release_keyboard();
+                state.sync_inhibitor(qh);
             }
             wl_keyboard::Event::Key {
                 key,
@@ -222,15 +517,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for InputState {
                 };
                 let evdev = key.saturating_sub(KEYCODE_OFFSET);
                 if evdev == 0 || evdev > 0x3ff {
+                    state.counts.dropped_events = state.counts.dropped_events.saturating_add(1);
                     return;
                 }
-                if state.key_events < PARENT_KEY_LOG_LIMIT {
-                    worker_note(&format!(
-                        "parent_key raw={key} evdev={evdev} state={raw} t_ms={}",
-                        state.started.elapsed().as_millis()
-                    ));
+                if is_escape_combo(state.ctrl_alt_mods, evdev) && raw == 1 {
+                    state.escape_key_down = true;
+                    state.counts.dropped_events = state.counts.dropped_events.saturating_add(1);
+                    state.escaped.store(true, Ordering::Relaxed);
+                    return;
                 }
-                state.key_events = state.key_events.saturating_add(1);
+                if evdev == KEY_ESCAPE && raw == 0 && state.escape_key_down {
+                    state.escape_key_down = false;
+                    return;
+                }
+                state.counts.key_events = state.counts.key_events.saturating_add(1);
                 if raw == 1 {
                     state.keys_held.insert(evdev);
                     state.queue(&format!("key {evdev} pressed"));
@@ -246,13 +546,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for InputState {
                 group,
                 ..
             } => {
-                if state.modifier_events < 12 {
-                    worker_note(&format!(
-                        "parent_modifiers depressed={mods_depressed} latched={mods_latched} locked={mods_locked} group={group} t_ms={}",
-                        state.started.elapsed().as_millis()
-                    ));
-                }
-                state.modifier_events = state.modifier_events.saturating_add(1);
+                state.counts.modifier_events = state.counts.modifier_events.saturating_add(1);
+                state.modifiers_active =
+                    mods_depressed != 0 || mods_latched != 0 || mods_locked != 0 || group != 0;
+                state.ctrl_alt_mods = ctrl_alt_from_modifiers(mods_depressed);
                 state.queue(&format!(
                     "modifiers {mods_depressed} {mods_latched} {mods_locked} {group}"
                 ));
@@ -265,19 +562,26 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for InputState {
 impl Dispatch<wl_pointer::WlPointer, ()> for InputState {
     fn event(
         state: &mut Self,
-        _pointer: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if state
+            .pointer
+            .as_ref()
+            .is_some_and(|active| active.id() != pointer.id())
+        {
+            return;
+        }
         match event {
             wl_pointer::Event::Enter {
                 surface_x,
                 surface_y,
                 ..
             } => {
-                state.motion_events = state.motion_events.saturating_add(1);
+                state.counts.motion_events = state.counts.motion_events.saturating_add(1);
                 send_pointer_position(state, surface_x, surface_y);
             }
             wl_pointer::Event::Leave { .. } => {
@@ -288,7 +592,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for InputState {
                 surface_y,
                 ..
             } => {
-                state.motion_events = state.motion_events.saturating_add(1);
+                state.counts.motion_events = state.counts.motion_events.saturating_add(1);
                 send_pointer_position(state, surface_x, surface_y);
             }
             wl_pointer::Event::Button {
@@ -301,7 +605,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for InputState {
                     WEnum::Value(wl_pointer::ButtonState::Released) => 0,
                     _ => return,
                 };
-                state.button_events = state.button_events.saturating_add(1);
+                state.counts.button_events = state.counts.button_events.saturating_add(1);
                 if raw == 1 {
                     state.buttons_held.insert(button);
                     state.queue(&format!("pointer-button {button} pressed"));
@@ -312,6 +616,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for InputState {
             }
             wl_pointer::Event::Axis { axis, value, .. } => {
                 if !value.is_finite() || value.abs() > 4096.0 {
+                    state.counts.dropped_events = state.counts.dropped_events.saturating_add(1);
                     return;
                 }
                 let axis_index = match axis {
@@ -319,13 +624,44 @@ impl Dispatch<wl_pointer::WlPointer, ()> for InputState {
                     WEnum::Value(wl_pointer::Axis::HorizontalScroll) => 1,
                     _ => return,
                 };
-                state.axis_events = state.axis_events.saturating_add(1);
+                state.counts.axis_events = state.counts.axis_events.saturating_add(1);
                 state.queue(&format!("pointer-axis {axis_index} {value:.3}"));
             }
             _ => {}
         }
     }
 }
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for InputState {
+    fn event(
+        state: &mut Self,
+        _inhibitor: &ZwpKeyboardShortcutsInhibitorV1,
+        event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active
+                if state.inhibit_model.on_active() =>
+            {
+                state.counts.inhibitor_active_events =
+                    state.counts.inhibitor_active_events.saturating_add(1);
+                worker_note("shortcut_inhibitor state=active");
+            }
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive
+                if state.inhibit_model.on_inactive() =>
+            {
+                state.counts.inhibitor_inactive_events =
+                    state.counts.inhibitor_inactive_events.saturating_add(1);
+                worker_note("shortcut_inhibitor state=inactive");
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(InputState: ignore ZwpKeyboardShortcutsInhibitManagerV1);
 
 fn send_pointer_position(state: &mut InputState, surface_x: f64, surface_y: f64) {
     if !surface_x.is_finite() || !surface_y.is_finite() {
@@ -341,56 +677,55 @@ fn send_pointer_position(state: &mut InputState, surface_x: f64, surface_y: f64)
     state.queue(&format!("pointer-move {x} {y}"));
 }
 
-fn input_thread(
+fn run_input_thread(
     conn: Connection,
     mut queue: EventQueue<InputState>,
     mut state: InputState,
     failed: Arc<AtomicBool>,
 ) {
-    loop {
+    let error = loop {
+        if state.stop.load(Ordering::Relaxed) {
+            break None;
+        }
         if let Err(e) = queue.dispatch_pending(&mut state) {
-            worker_note(&format!("input_dispatch_error={e:?}"));
-            failed.store(true, Ordering::Relaxed);
-            return;
+            break Some(format!("{e:?}"));
         }
         if state.flush().is_err() {
-            failed.store(true, Ordering::Relaxed);
-            return;
+            break Some("input forwarder failed".to_string());
         }
         if let Some(err) = state.error.take() {
-            worker_note(&format!("input_error={err}"));
-            failed.store(true, Ordering::Relaxed);
-            return;
+            break Some(err);
         }
-        if conn.flush().is_err() {
-            failed.store(true, Ordering::Relaxed);
-            return;
+        if state.stop.load(Ordering::Relaxed) {
+            break None;
+        }
+        if let Err(e) = conn.flush() {
+            if !is_would_block(&e) {
+                break Some(format!("parent input flush: {e:?}"));
+            }
         }
         if let Some(guard) = queue.prepare_read() {
             let fd = guard.connection_fd();
             let ts = Timespec {
                 tv_sec: 0,
-                tv_nsec: 200_000_000,
+                tv_nsec: 50_000_000,
             };
             let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
             match poll(&mut pfds, Some(&ts)) {
                 Ok(n) if n > 0 => match guard.read() {
                     Ok(_) => {}
-                    Err(wayland_client::backend::WaylandError::Io(e))
-                        if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => {
-                        worker_note(&format!("input_read_error={e:?}"));
-                        failed.store(true, Ordering::Relaxed);
-                        return;
-                    }
+                    Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => break Some(format!("parent input read: {e:?}")),
                 },
                 Ok(_) => drop(guard),
-                Err(_) => {
-                    failed.store(true, Ordering::Relaxed);
-                    return;
-                }
+                Err(_) => break Some("parent input poll failed".to_string()),
             }
         }
+    };
+    state.shutdown(&conn);
+    if let Some(err) = error {
+        worker_note(&format!("input_error={err}"));
+        failed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -400,7 +735,10 @@ struct ParentState {
     configure_serial: Option<u32>,
     closed: bool,
     buffer_busy: [bool; 2],
+    buffer_seq: [u64; 2],
     released: u64,
+    confirmed_seq: u64,
+    callbacks: Vec<wl_callback::WlCallback>,
 }
 
 impl ParentState {
@@ -411,7 +749,10 @@ impl ParentState {
             configure_serial: None,
             closed: false,
             buffer_busy: [false; 2],
+            buffer_seq: [0; 2],
             released: 0,
+            confirmed_seq: 0,
+            callbacks: Vec::new(),
         }
     }
 }
@@ -440,6 +781,26 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for ParentState {
         if matches!(event, wl_buffer::Event::Release) && *data < 2 {
             state.buffer_busy[*data] = false;
             state.released = state.released.saturating_add(1);
+            let seq = state.buffer_seq[*data];
+            if seq > 0 {
+                state.confirmed_seq = state.confirmed_seq.max(seq);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, u64> for ParentState {
+    fn event(
+        state: &mut Self,
+        callback: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        data: &u64,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.confirmed_seq = state.confirmed_seq.max(*data);
+            state.callbacks.retain(|entry| entry.id() != callback.id());
         }
     }
 }
@@ -504,9 +865,22 @@ delegate_noop!(ParentState: ignore wl_surface::WlSurface);
 delegate_noop!(ParentState: ignore wl_shm::WlShm);
 delegate_noop!(ParentState: ignore wl_shm_pool::WlShmPool);
 
+fn is_would_block(error: &WaylandError) -> bool {
+    matches!(error, WaylandError::Io(io) if io.kind() == io::ErrorKind::WouldBlock)
+}
+
+fn classify_flush(result: Result<(), WaylandError>) -> Result<bool, String> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(error) if is_would_block(&error) => Ok(true),
+        Err(error) => Err(format!("parent flush: {error:?}")),
+    }
+}
+
 struct NestedPresenter {
     conn: Connection,
     event_queue: EventQueue<ParentState>,
+    qh: QueueHandle<ParentState>,
     _compositor: wl_compositor::WlCompositor,
     _wm_base: xdg_wm_base::XdgWmBase,
     _shm: wl_shm::WlShm,
@@ -518,13 +892,23 @@ struct NestedPresenter {
     buffers: [wl_buffer::WlBuffer; 2],
     state: ParentState,
     input_failed: Arc<AtomicBool>,
+    input_stop: Arc<AtomicBool>,
+    input_escaped: Arc<AtomicBool>,
+    input_thread: Option<JoinHandle<()>>,
     presents: u64,
+    last_parent_confirmed: bool,
+    close_reason: Option<&'static str>,
+    flush_blocked: bool,
 }
 
 impl NestedPresenter {
-    fn connect(input_socket: Option<&Path>) -> Result<Self, String> {
+    fn connect(
+        input_socket: Option<&Path>,
+        input_token: Option<&str>,
+        epoch: u64,
+    ) -> Result<Self, String> {
         let input = match input_socket {
-            Some(path) => Some(InputForwarder::connect(path)?),
+            Some(path) => Some(InputForwarder::connect(path, epoch, input_token)?),
             None => None,
         };
         let conn = Connection::connect_to_env()
@@ -541,40 +925,6 @@ impl NestedPresenter {
         let wm_base: xdg_wm_base::XdgWmBase = globals
             .bind(&qh, 1..=1, ())
             .map_err(|e| format!("bind parent xdg_wm_base: {e:?}"))?;
-        let input_failed = Arc::new(AtomicBool::new(false));
-        if let Some(forwarder) = input {
-            // Dedicated input event queue thread so composition never stalls
-            // parent keyboard/pointer forwarding to the authority.
-            let input_queue = conn.new_event_queue::<InputState>();
-            let qh_input = input_queue.handle();
-            let input_seat: wl_seat::WlSeat = globals
-                .bind(&qh_input, 1..=5, ())
-                .map_err(|e| format!("bind input wl_seat: {e:?}"))?;
-            let input_keyboard = input_seat.get_keyboard(&qh_input, ());
-            let input_pointer = input_seat.get_pointer(&qh_input, ());
-            let state = InputState {
-                input: forwarder,
-                _seat: input_seat,
-                _keyboard: input_keyboard,
-                _pointer: input_pointer,
-                keys_held: BTreeSet::new(),
-                buttons_held: BTreeSet::new(),
-                key_events: 0,
-                modifier_events: 0,
-                started: Instant::now(),
-                motion_events: 0,
-                button_events: 0,
-                axis_events: 0,
-                error: None,
-            };
-            let thread_conn = conn.clone();
-            let failed = input_failed.clone();
-            let _ = std::thread::Builder::new()
-                .name("pikes-nested-input".to_string())
-                .spawn(move || input_thread(thread_conn, input_queue, state, failed))
-                .map_err(|e| format!("spawn input thread: {e}"))?;
-        };
-        let state = ParentState::new();
         let surface = compositor.create_surface(&qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
@@ -583,8 +933,7 @@ impl NestedPresenter {
         toplevel.set_min_size(NESTED_WIDTH as i32, NESTED_HEIGHT as i32);
         toplevel.set_max_size(NESTED_WIDTH as i32, NESTED_HEIGHT as i32);
         surface.commit();
-        conn.flush()
-            .map_err(|e| format!("flush parent requests: {e:?}"))?;
+        let _ = classify_flush(conn.flush())?;
         let fd = rustix::fs::memfd_create(
             "pikes-nested-shm",
             rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
@@ -612,9 +961,60 @@ impl NestedPresenter {
             &qh,
             1usize,
         );
+        let input_failed = Arc::new(AtomicBool::new(false));
+        let input_stop = Arc::new(AtomicBool::new(false));
+        let input_escaped = Arc::new(AtomicBool::new(false));
+        let mut input_thread = None;
+        if let Some(forwarder) = input {
+            // Dedicated input event queue thread so composition never stalls
+            // parent keyboard/pointer forwarding to the authority.
+            let input_queue = conn.new_event_queue::<InputState>();
+            let qh_input = input_queue.handle();
+            let seat: wl_seat::WlSeat = globals
+                .bind(&qh_input, 1..=5, ())
+                .map_err(|e| format!("bind input wl_seat: {e:?}"))?;
+            let manager: Option<ZwpKeyboardShortcutsInhibitManagerV1> =
+                globals.bind(&qh_input, 1..=1, ()).ok();
+            worker_note(&format!(
+                "shortcut_inhibit available={}",
+                if manager.is_some() { "yes" } else { "no" }
+            ));
+            let state = InputState {
+                input: forwarder,
+                surface: surface.clone(),
+                seat,
+                keyboard: None,
+                pointer: None,
+                manager,
+                inhibitor: None,
+                inhibit_model: InhibitModel::default(),
+                caps_keyboard: false,
+                caps_pointer: false,
+                focused: false,
+                keys_held: BTreeSet::new(),
+                buttons_held: BTreeSet::new(),
+                modifiers_active: false,
+                ctrl_alt_mods: false,
+                escape_key_down: false,
+                escaped: input_escaped.clone(),
+                stop: input_stop.clone(),
+                counts: InputCounts::default(),
+                error: None,
+            };
+            let thread_conn = conn.clone();
+            let failed = input_failed.clone();
+            input_thread = Some(
+                std::thread::Builder::new()
+                    .name("pikes-nested-input".to_string())
+                    .spawn(move || run_input_thread(thread_conn, input_queue, state, failed))
+                    .map_err(|e| format!("spawn input thread: {e}"))?,
+            );
+        }
+        let state = ParentState::new();
         let mut presenter = Self {
             conn,
             event_queue,
+            qh,
             _compositor: compositor,
             _wm_base: wm_base,
             _shm: shm,
@@ -626,7 +1026,13 @@ impl NestedPresenter {
             buffers: [buffer0, buffer1],
             state,
             input_failed,
+            input_stop,
+            input_escaped,
+            input_thread,
             presents: 0,
+            last_parent_confirmed: false,
+            close_reason: None,
+            flush_blocked: false,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while !presenter.state.configured {
@@ -642,10 +1048,39 @@ impl NestedPresenter {
         Ok(presenter)
     }
 
+    fn stop_input(&mut self) {
+        self.input_stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.input_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn check_close(&mut self) -> Result<(), String> {
+        if self.input_escaped.load(Ordering::Relaxed) && self.close_reason.is_none() {
+            self.close_reason = Some("escape");
+            worker_note("intentional_close reason=escape");
+        }
+        if self.state.closed && self.close_reason.is_none() {
+            self.close_reason = Some("parent_close");
+        }
+        if let Some(reason) = self.close_reason {
+            self.stop_input();
+            return Err(format!("nested presenter closed ({reason})"));
+        }
+        Ok(())
+    }
+
+    fn flush_once(&mut self) -> Result<bool, String> {
+        let pending = classify_flush(self.conn.flush())?;
+        self.flush_blocked = pending;
+        Ok(pending)
+    }
+
     fn pump_once(&mut self, timeout_ms: i32) -> Result<(), String> {
         if self.input_failed.load(Ordering::Relaxed) {
             return Err("nested input forwarder failed".to_string());
         }
+        self.check_close()?;
         self.event_queue
             .dispatch_pending(&mut self.state)
             .map_err(|e| format!("parent dispatch: {e:?}"))?;
@@ -655,14 +1090,22 @@ impl NestedPresenter {
                 tv_sec: 0,
                 tv_nsec: i64::from(timeout_ms.max(0)) * 1_000_000,
             };
-            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let mut flags = PollFlags::IN;
+            if self.flush_blocked {
+                flags |= PollFlags::OUT;
+            }
+            let mut pfds = [PollFd::from_borrowed_fd(fd, flags)];
             let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
             if ready {
-                match guard.read() {
-                    Ok(_) => {}
-                    Err(wayland_client::backend::WaylandError::Io(e))
-                        if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(format!("parent read: {e:?}")),
+                let revents = pfds[0].revents();
+                if revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(format!("parent read: {e:?}")),
+                    }
+                } else {
+                    drop(guard);
                 }
             } else {
                 drop(guard);
@@ -671,16 +1114,25 @@ impl NestedPresenter {
         self.event_queue
             .dispatch_pending(&mut self.state)
             .map_err(|e| format!("parent dispatch: {e:?}"))?;
-        self.conn
-            .flush()
-            .map_err(|e| format!("parent flush: {e:?}"))?;
-        if self.state.closed {
-            return Err("parent closed nested window".to_string());
-        }
+        let _pending = self.flush_once()?;
+        self.check_close()?;
         Ok(())
     }
 
-    fn present(&mut self, pixels: &[u8]) -> Result<(), String> {
+    fn flush_until(&mut self, deadline: Instant) -> Result<(), String> {
+        loop {
+            let pending = self.flush_once()?;
+            if !pending {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("timeout flushing parent surface under backpressure".to_string());
+            }
+            self.pump_once(5)?;
+        }
+    }
+
+    fn present(&mut self, frame_seq: u64, pixels: &[u8]) -> Result<(), String> {
         if pixels.len() != FRAME_BYTES {
             return Err(format!(
                 "nested frame size mismatch: {} != {FRAME_BYTES}",
@@ -703,22 +1155,40 @@ impl NestedPresenter {
         self.file
             .write_all_at(pixels, (index * FRAME_BYTES) as u64)
             .map_err(|e| format!("nested shm write: {e}"))?;
+        if self.state.callbacks.len() < MAX_OUTSTANDING_CALLBACKS {
+            let callback = self.surface.frame(&self.qh, frame_seq);
+            self.state.callbacks.push(callback);
+        }
         self.surface.attach(Some(&self.buffers[index]), 0, 0);
         self.surface
             .damage(0, 0, NESTED_WIDTH as i32, NESTED_HEIGHT as i32);
         self.surface.commit();
-        self.conn
-            .flush()
-            .map_err(|e| format!("nested commit flush: {e:?}"))?;
         self.state.buffer_busy[index] = true;
+        self.state.buffer_seq[index] = frame_seq;
+        self.flush_until(Instant::now() + PARENT_FLUSH_WAIT)?;
         self.presents = self.presents.saturating_add(1);
+        let confirm_deadline = Instant::now() + PARENT_CONFIRM_WAIT;
+        let mut confirmed = self.state.confirmed_seq >= frame_seq;
+        while !confirmed && Instant::now() < confirm_deadline {
+            self.pump_once(5)?;
+            confirmed = self.state.confirmed_seq >= frame_seq;
+        }
+        self.last_parent_confirmed = confirmed;
         if self.presents <= 3 || self.presents.is_multiple_of(50) {
             worker_note(&format!(
-                "presented count={} buffer={index} released={}",
-                self.presents, self.state.released
+                "presented count={} buffer={index} released={} parent_confirmed={}",
+                self.presents,
+                self.state.released,
+                if confirmed { "yes" } else { "no" }
             ));
         }
         Ok(())
+    }
+}
+
+impl Drop for NestedPresenter {
+    fn drop(&mut self) {
+        self.stop_input();
     }
 }
 
@@ -727,23 +1197,32 @@ impl FramePresenter for NestedPresenter {
         &mut self,
         width: u32,
         height: u32,
-        _frame_seq: u64,
+        frame_seq: u64,
         pixels: &[u8],
     ) -> Result<(), String> {
         if width != NESTED_WIDTH || height != NESTED_HEIGHT {
             return Err("nested presenter geometry must remain 1280x720".to_string());
         }
-        self.present(pixels)
+        self.present(frame_seq, pixels)
     }
 
     fn pump(&mut self) -> Result<(), String> {
         self.pump_once(0)
+    }
+
+    fn close_reason(&self) -> Option<&'static str> {
+        self.close_reason
+    }
+
+    fn take_parent_confirmation(&mut self) -> bool {
+        std::mem::take(&mut self.last_parent_confirmed)
     }
 }
 
 pub fn run_nested_worker(
     options: WorkerOptions,
     input_socket: Option<PathBuf>,
+    input_token: Option<String>,
 ) -> Result<(), String> {
     OutputGeometry::new(options.width, options.height)?;
     if options.width != NESTED_WIDTH || options.height != NESTED_HEIGHT {
@@ -752,7 +1231,11 @@ pub fn run_nested_worker(
             options.width, options.height
         ));
     }
-    let presenter = NestedPresenter::connect(input_socket.as_deref())?;
+    let presenter = NestedPresenter::connect(
+        input_socket.as_deref(),
+        input_token.as_deref(),
+        options.epoch,
+    )?;
     worker_note(&format!(
         "start epoch={} pid={} input_source={}",
         options.epoch,
@@ -760,4 +1243,164 @@ pub fn run_nested_worker(
         if input_socket.is_some() { "yes" } else { "no" }
     ));
     run_worker_with_presenter(options, Some(Box::new(presenter)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn seat_caps_parse_and_inhibitor_lifecycle() {
+        assert_eq!(
+            parse_seat_caps(SEAT_CAPABILITY_KEYBOARD | SEAT_CAPABILITY_POINTER),
+            SeatCaps {
+                keyboard: true,
+                pointer: true
+            }
+        );
+        let mut model = InhibitModel::default();
+        assert_eq!(model.sync(true, false, true), InhibitAction::None);
+        assert_eq!(model.sync(true, true, true), InhibitAction::Create);
+        assert!(model.requested && !model.active);
+        assert!(model.on_active());
+        assert!(model.active);
+        // Parent inactive policy: operate without inhibition while focused.
+        assert!(model.on_inactive());
+        assert!(!model.active && model.requested);
+        assert!(model.on_active());
+        // Focus loss releases the scoped inhibitor.
+        assert_eq!(model.sync(true, false, true), InhibitAction::Release);
+        assert!(!model.requested && !model.active);
+        assert!(!model.on_inactive());
+        // Capability loss also releases; unavailable parent never requests.
+        assert_eq!(model.sync(true, true, true), InhibitAction::Create);
+        assert_eq!(model.sync(true, true, false), InhibitAction::Release);
+        assert_eq!(model.sync(false, true, true), InhibitAction::None);
+        assert!(!model.requested);
+        // Recovery/new worker model requests again when focused.
+        let mut recovered = InhibitModel::default();
+        assert_eq!(recovered.sync(true, true, true), InhibitAction::Create);
+        assert!(recovered.requested);
+        assert_eq!(recovered.sync(true, false, true), InhibitAction::Release);
+        assert_eq!(recovered.sync(true, true, true), InhibitAction::Create);
+    }
+
+    #[test]
+    fn seat_capability_add_remove_lifecycle_releases_and_recreates() {
+        let none = SeatCaps {
+            keyboard: false,
+            pointer: false,
+        };
+        let both = SeatCaps {
+            keyboard: true,
+            pointer: true,
+        };
+        let keyboard_only = SeatCaps {
+            keyboard: true,
+            pointer: false,
+        };
+        let added = seat_transition(none, both);
+        assert!(added.changed && added.create_keyboard && added.create_pointer);
+        assert!(!added.release_keyboard && !added.release_pointer);
+        let dup = seat_transition(both, both);
+        assert!(!dup.changed && !dup.create_keyboard && !dup.release_keyboard);
+        let pointer_removed = seat_transition(both, keyboard_only);
+        assert!(pointer_removed.changed && pointer_removed.release_pointer);
+        assert!(!pointer_removed.release_keyboard && !pointer_removed.create_pointer);
+        let removed = seat_transition(both, none);
+        assert!(removed.changed && removed.release_keyboard && removed.release_pointer);
+        let readded = seat_transition(keyboard_only, both);
+        assert!(readded.changed && readded.create_pointer && !readded.create_keyboard);
+    }
+
+    #[test]
+    fn scoped_escape_combo_helpers_match_ctrl_alt_escape_only() {
+        assert!(ctrl_alt_from_modifiers(MOD_CONTROL | MOD_ALT));
+        assert!(ctrl_alt_from_modifiers(0b1111));
+        assert!(!ctrl_alt_from_modifiers(MOD_ALT));
+        assert!(!ctrl_alt_from_modifiers(MOD_CONTROL));
+        assert!(!ctrl_alt_from_modifiers(0));
+        assert!(is_escape_combo(true, KEY_ESCAPE));
+        assert!(!is_escape_combo(true, 30));
+        assert!(!is_escape_combo(false, KEY_ESCAPE));
+    }
+
+    #[test]
+    fn would_block_flush_is_pending_and_recovers_when_writable() {
+        for (label, result) in [
+            ("ok", Ok(())),
+            (
+                "wouldblock",
+                Err(WaylandError::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "full",
+                ))),
+            ),
+            (
+                "other",
+                Err(WaylandError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))),
+            ),
+        ] {
+            match label {
+                "ok" => assert!(!classify_flush(result).unwrap()),
+                "wouldblock" => assert!(classify_flush(result).unwrap()),
+                _ => assert!(classify_flush(result).is_err()),
+            }
+        }
+        // Real nonblocking full-pipe EWOULDBLOCK: fill a socketpair until
+        // writable readiness is absent, drain the peer, then recover.
+        let (mut send, mut recv) = UnixStream::pair().expect("socketpair");
+        send.set_nonblocking(true).expect("send nonblocking");
+        let chunk = [7u8; 4096];
+        loop {
+            match send.write(&chunk) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected fill write: {e}"),
+            }
+        }
+        let mut pfds = [PollFd::new(&send, PollFlags::OUT)];
+        assert_eq!(
+            poll(
+                &mut pfds,
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0
+                })
+            )
+            .unwrap(),
+            0
+        );
+        let mut drained = 0usize;
+        let mut buf = [0u8; 4096];
+        recv.set_nonblocking(true).expect("recv nonblocking");
+        while let Ok(n) = recv.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            drained += n;
+            if drained >= 65_536 {
+                break;
+            }
+        }
+        let mut pfds = [PollFd::new(&send, PollFlags::OUT)];
+        assert!(
+            poll(
+                &mut pfds,
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0
+                })
+            )
+            .unwrap()
+                > 0,
+            "drained peer should make sender writable again"
+        );
+        assert!(send.write(&chunk).is_ok());
+    }
 }

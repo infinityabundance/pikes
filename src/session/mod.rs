@@ -98,6 +98,7 @@ use crate::core::{
 };
 use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
+    ERROR_CODE_PRESENTER_CLOSED,
 };
 use crate::output::{
     create_output_file, invalidate_output, FrameWriterState, OutputHeader, OUTPUT_FORMAT_XRGB8888,
@@ -269,6 +270,11 @@ pub struct SessionConfig {
     /// Bind the optional private `input.sock` input-source IPC. Default off:
     /// the synthetic `ctl.sock` hooks remain the only default lab input path.
     pub input_source_enabled: bool,
+    /// Lab-only seam forcing worker-epoch input token fencing with the
+    /// software presenter (the production nested presenter enables it without
+    /// this flag).
+    #[cfg(feature = "lab-hooks")]
+    pub test_input_epoch_fence: bool,
     /// Supervisor-created private admission gate directory (see
     /// `session::admission`). `None` means standalone/direct startup, admitted
     /// immediately without client-facing listener gating.
@@ -317,6 +323,8 @@ impl SessionConfig {
             #[cfg(feature = "lab-hooks")]
             test_quarantine_hold: None,
             input_source_enabled: false,
+            #[cfg(feature = "lab-hooks")]
+            test_input_epoch_fence: false,
             admission_gate_dir: None,
             #[cfg(feature = "lab-hooks")]
             test_presenter_fail: None,
@@ -1075,6 +1083,9 @@ pub struct SessionState {
     input_source_events: u64,
     input_source_rejected: u64,
     input_source_disconnects: u64,
+    input_epoch_token: Option<input_source::InputEpochToken>,
+    input_source_epoch_fenced: u64,
+    input_source_token_rejected: u64,
     journal: Journal,
     state_generation: u64,
     layout_generation: u64,
@@ -1122,6 +1133,10 @@ pub struct SessionState {
     worker_composed_pixels: u64,
     worker_last_reused_layers: u32,
     worker_last_composed_pixels: u32,
+    /// Latest current-epoch worker completion carried parent-compositor
+    /// presentation confirmation evidence (true only when the parent supplied
+    /// a frame callback/buffer release for that submission).
+    worker_parent_confirmed: bool,
 }
 
 impl SessionState {
@@ -1220,6 +1235,9 @@ impl SessionState {
     fn record_worker_stats(&mut self, stats: PresentedStats) {
         self.worker_last_reused_layers = stats.reused_layers;
         self.worker_last_composed_pixels = stats.composed_pixels;
+        if !stats.skipped_compose || stats.parent_presentation_confirmed {
+            self.worker_parent_confirmed = stats.parent_presentation_confirmed;
+        }
         self.worker_reused_layers = self
             .worker_reused_layers
             .saturating_add(u64::from(stats.reused_layers));
@@ -1271,6 +1289,7 @@ impl SessionState {
         };
         self.bump_state_generation();
         if self.core.epoch != old_epoch {
+            self.fence_worker_input();
             self.reader_epochs_dirty = true;
             self.record_journal(JournalEvent::EpochAdvanced {
                 from: old_epoch.0,
@@ -2386,6 +2405,12 @@ impl SessionState {
             (fault, marker, injected_fault)
         };
 
+        let worker_owns_input = self.worker_owns_input();
+        let input_token = if worker_owns_input {
+            self.prepare_worker_input_token(epoch.0)?
+        } else {
+            None
+        };
         let mut cmd = Command::new(exe);
         cmd.arg("worker")
             .arg("--ipc-fd")
@@ -2409,12 +2434,15 @@ impl SessionState {
         if let Some(raw) = child_arena_raw {
             cmd.arg("--arena-fd").arg(raw.to_string());
         }
-        if current_presenter == PresenterMode::Nested && self.config.input_source_enabled {
+        if worker_owns_input {
             // Neutral plumbing: the replaceable worker process (not the
             // authority) connects to the authority's trusted input-source IPC
-            // and forwards parent-compositor key/pointer events.
+            // with the single-use token for this epoch.
             cmd.arg("--input-socket")
                 .arg(self.runtime_dir.join("input.sock"));
+            if let Some(token) = &input_token {
+                cmd.arg("--input-token").arg(token);
+            }
         }
         #[cfg(feature = "lab-hooks")]
         if let Some(name) = &fault {
@@ -2427,11 +2455,18 @@ impl SessionState {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
 
-        let child = cmd.spawn().map_err(|e| format!("spawn worker: {e}"))?;
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                self.clear_worker_input_token();
+                return Err(format!("spawn worker: {e}"));
+            }
+        };
         // Parent's copies of the inherited child descriptors are no longer needed.
         drop(child_fd);
         drop(child_output);
         drop(child_arena);
+        self.worker_parent_confirmed = false;
         self.worker.worker_pid = Some(child.id());
         self.worker.child = Some(child);
         self.worker.ipc = Some(parent_fd);
@@ -2598,6 +2633,10 @@ impl SessionState {
     }
 
     fn retire_or_kill_current(&mut self, reason: FailureReason) {
+        // Revoke nested worker input ownership immediately on retirement,
+        // before dropping worker IPC or scheduling any replacement.
+        self.fence_worker_input();
+        self.worker_parent_confirmed = false;
         // The current epoch can no longer apply pending layer operations.
         // Older epochs remain quarantined via `retired` until reaped.
         self.clear_worker_outbound();
@@ -2617,7 +2656,10 @@ impl SessionState {
         let code = failure_code(reason);
         let had_child = child.is_some();
         let had_ipc = ipc.is_some();
-        let kill_now = reason != FailureReason::Stall;
+        let kill_now = !matches!(
+            reason,
+            FailureReason::Stall | FailureReason::PresenterClosed
+        );
         let (_, quarantined) = self.quarantine_or_reap(child, ipc, self.core.epoch.0, kill_now);
         let killed = if quarantined {
             kill_now || !had_ipc
@@ -2628,6 +2670,34 @@ impl SessionState {
             reason: code,
             killed,
         });
+    }
+
+    /// Intentional presenter termination (parent close or nested escape):
+    /// retire/fence the worker and stop the worker lifetime without recovery,
+    /// failure accounting or outer-window recreation. Inner state stays live;
+    /// explicit restart requires the `restart-presenter` private ctl command.
+    fn handle_presenter_closed(&mut self, epoch: WorkerEpoch, reason: &str) {
+        if epoch != self.core.epoch {
+            return;
+        }
+        self.set_last_error(format!("presenter closed: {reason}"));
+        self.record_journal_at(
+            epoch.0,
+            JournalEvent::WorkerFailed {
+                reason: failure_code(FailureReason::PresenterClosed),
+                detect_us: 0,
+            },
+        );
+        self.worker.pending_spawn = None;
+        self.retire_or_kill_current(FailureReason::PresenterClosed);
+        self.dispatch_event(
+            Event::WorkerFailed {
+                epoch,
+                reason: FailureReason::PresenterClosed,
+            },
+            0,
+        );
+        self.prune_reader_epochs();
     }
 
     fn handle_worker_failure(&mut self, epoch: WorkerEpoch, reason: FailureReason, depth: u32) {
@@ -2730,9 +2800,13 @@ impl SessionState {
                 code,
                 message,
             } => {
-                self.set_last_error(format!("worker error {code}: {message}"));
-                if e == epoch.0 {
-                    self.handle_worker_failure(WorkerEpoch(e), FailureReason::WorkerError, 0);
+                if code == ERROR_CODE_PRESENTER_CLOSED && e == epoch.0 {
+                    self.handle_presenter_closed(WorkerEpoch(e), &message);
+                } else {
+                    self.set_last_error(format!("worker error {code}: {message}"));
+                    if e == epoch.0 {
+                        self.handle_worker_failure(WorkerEpoch(e), FailureReason::WorkerError, 0);
+                    }
                 }
                 true
             }
@@ -5561,6 +5635,9 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         input_source_events: 0,
         input_source_rejected: 0,
         input_source_disconnects: 0,
+        input_epoch_token: None,
+        input_source_epoch_fenced: 0,
+        input_source_token_rejected: 0,
         journal: Journal::new(),
         state_generation: 0,
         layout_generation: 0,
@@ -5604,6 +5681,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         worker_composed_pixels: 0,
         worker_last_reused_layers: 0,
         worker_last_composed_pixels: 0,
+        worker_parent_confirmed: false,
     };
 
     let loop_result: Result<(), String> = (|| {
@@ -6055,6 +6133,9 @@ mod tests {
             input_source_events: 0,
             input_source_rejected: 0,
             input_source_disconnects: 0,
+            input_epoch_token: None,
+            input_source_epoch_fenced: 0,
+            input_source_token_rejected: 0,
             journal: Journal::new(),
             state_generation: 0,
             layout_generation: 0,
@@ -6098,6 +6179,7 @@ mod tests {
             worker_composed_pixels: 0,
             worker_last_reused_layers: 0,
             worker_last_composed_pixels: 0,
+            worker_parent_confirmed: false,
         };
         (state, display, runtime_dir)
     }

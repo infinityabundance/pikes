@@ -437,6 +437,7 @@ struct LaunchSpec<'a> {
     trusted_input_sources: Vec<PathBuf>,
     quarantine_hold: Option<PathBuf>,
     input_source: bool,
+    test_input_epoch_fence: bool,
     test_presenter_fail: Option<&'a str>,
     test_presenter_failure_budget: Option<&'a str>,
 }
@@ -459,6 +460,7 @@ impl<'a> LaunchSpec<'a> {
             trusted_input_sources: default_trusted_input_sources(),
             quarantine_hold: None,
             input_source: false,
+            test_input_epoch_fence: false,
             test_presenter_fail: None,
             test_presenter_failure_budget: None,
         }
@@ -682,6 +684,15 @@ impl SessionProc {
         Self::launch_with_input_source_allowlist(stall_ms, retire_ms, &[])
     }
 
+    /// Launch with the private input-source IPC and lab-only worker-epoch
+    /// token fencing (software presenter; simulates nested worker ownership).
+    pub fn launch_with_input_source_epoch_fence(stall_ms: u64, retire_ms: u64) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.input_source = true;
+        spec.test_input_epoch_fence = true;
+        Self::launch_internal(spec)
+    }
+
     /// Launch with the optional private input-source IPC and the M1.2 WM.
     pub fn launch_with_input_source_wm(stall_ms: u64, retire_ms: u64) -> Self {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
@@ -739,6 +750,7 @@ impl SessionProc {
             trusted_input_sources,
             quarantine_hold,
             input_source,
+            test_input_epoch_fence,
             test_presenter_fail,
             test_presenter_failure_budget,
         } = spec;
@@ -802,6 +814,9 @@ impl SessionProc {
         }
         if input_source {
             cmd.arg("--input-source");
+        }
+        if test_input_epoch_fence {
+            cmd.arg("--test-input-epoch-fence");
         }
         if let Some(fail_spec) = test_presenter_fail {
             cmd.arg("--test-presenter-fail").arg(fail_spec);
@@ -877,6 +892,28 @@ impl SessionProc {
     pub fn set_test_presenter_fail(&self, spec: &str) {
         let r = self.ctl(&format!("test-presenter-fail {spec}"));
         assert!(r.starts_with("ok"), "test-presenter-fail failed: {r}");
+    }
+
+    /// Read the current worker's single-use input epoch token from its spawn
+    /// command line (same-uid /proc visibility is part of the documented trust
+    /// boundary; the token is never logged or exposed in status).
+    pub fn input_epoch_token_args(&self, pid: u32) -> Option<(u64, String)> {
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let args: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).to_string())
+            .collect();
+        let mut epoch = None;
+        let mut token = None;
+        for pair in args.windows(2) {
+            if pair[0] == "--epoch" {
+                epoch = pair[1].parse().ok();
+            } else if pair[0] == "--input-token" {
+                token = Some(pair[1].clone());
+            }
+        }
+        Some((epoch?, token?))
     }
 
     pub fn worker_pid(&self) -> u32 {

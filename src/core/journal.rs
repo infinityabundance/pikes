@@ -316,6 +316,7 @@ pub enum FailureCode {
     Protocol = 3,
     SpawnFailed = 4,
     WorkerError = 5,
+    PresenterClosed = 6,
 }
 
 /// Closed state error codes.
@@ -337,6 +338,7 @@ pub fn failure_code(reason: FailureReason) -> FailureCode {
         FailureReason::Protocol => FailureCode::Protocol,
         FailureReason::SpawnFailed => FailureCode::SpawnFailed,
         FailureReason::WorkerError => FailureCode::WorkerError,
+        FailureReason::PresenterClosed => FailureCode::PresenterClosed,
     }
 }
 
@@ -392,6 +394,7 @@ pub fn failure_code_label(code: u64) -> &'static str {
         3 => "protocol",
         4 => "spawn_failed",
         5 => "worker_error",
+        6 => "presenter_closed",
         _ => "unknown",
     }
 }

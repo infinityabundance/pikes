@@ -26,6 +26,7 @@ use crate::backend::software::{
 use crate::core::{SurfaceKey, MAX_LAYERS};
 use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
+    ERROR_CODE_PRESENTER_CLOSED,
 };
 use crate::output::{FrameWriterState, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
 
@@ -51,6 +52,9 @@ pub const FAULT_STALE_EPOCH: &str = "before_completion_stale_epoch";
 pub const FAULT_STALE_SEQ: &str = "before_completion_stale_seq";
 #[cfg(feature = "lab-hooks")]
 pub const FAULT_STALE_EXIT: &str = "before_completion_stale_exit";
+#[cfg(feature = "lab-hooks")]
+pub const FAULT_PRESENTER_CLOSE: &str = "presenter_close";
+const PRESENTER_CLOSED_ERROR: &str = "presenter_intentional_close";
 
 #[cfg(feature = "lab-hooks")]
 pub const FAULT_NAMES: &[&str] = &[
@@ -65,6 +69,7 @@ pub const FAULT_NAMES: &[&str] = &[
     FAULT_STALE_EPOCH,
     FAULT_STALE_SEQ,
     FAULT_STALE_EXIT,
+    FAULT_PRESENTER_CLOSE,
 ];
 
 #[derive(Debug, Clone)]
@@ -125,7 +130,7 @@ impl FaultState {
             if !FAULT_NAMES.contains(&name.as_str()) {
                 return Err(format!("unknown fault name: {name}"));
             }
-            if name != FAULT_EXIT_START && marker.is_none() {
+            if name != FAULT_EXIT_START && name != FAULT_PRESENTER_CLOSE && marker.is_none() {
                 return Err("fault marker path required".to_string());
             }
         }
@@ -318,6 +323,17 @@ pub(crate) trait FramePresenter {
         pixels: &[u8],
     ) -> WorkerResult<()>;
     fn pump(&mut self) -> WorkerResult<()>;
+    /// Static reason when the presenter ended intentionally (parent close or
+    /// scoped escape); worker-reported errors then become an intentional-close
+    /// message instead of a fatal graphics failure.
+    fn close_reason(&self) -> Option<&'static str> {
+        None
+    }
+    /// Consume parent-compositor presentation confirmation for the submitted
+    /// frame (false when no parent evidence exists).
+    fn take_parent_confirmation(&mut self) -> bool {
+        false
+    }
 }
 
 /// Send one authority/worker IPC message with a bounded short retry on
@@ -501,6 +517,7 @@ struct Worker {
     started: Instant,
     fault: FaultState,
     presenter: Option<Box<dyn FramePresenter>>,
+    presented_frame_pending: bool,
 }
 
 impl Worker {
@@ -508,7 +525,22 @@ impl Worker {
         worker_send(self.ipc.as_fd(), msg, fds, &mut self.send_buf)
     }
 
-    fn send_completion(&mut self, seq: u64, stats: PresentedStats) -> WorkerResult<()> {
+    fn take_presented_frame_confirmation(&mut self, stats: &mut PresentedStats) {
+        if !self.presented_frame_pending {
+            return;
+        }
+        self.presented_frame_pending = false;
+        if self
+            .presenter
+            .as_mut()
+            .is_some_and(|presenter| presenter.take_parent_confirmation())
+        {
+            stats.parent_presentation_confirmed = true;
+        }
+    }
+
+    fn send_completion(&mut self, seq: u64, mut stats: PresentedStats) -> WorkerResult<()> {
+        self.take_presented_frame_confirmation(&mut stats);
         send_completion_message(
             self.ipc.as_fd(),
             &mut self.send_buf,
@@ -555,8 +587,18 @@ impl Worker {
         self.output_state
             .write_frame(&self.output, &header, &self.composer.buffer)
             .map_err(|e| format!("output write failed: {e}"))?;
+        self.presented_frame_pending = false;
         if let Some(presenter) = self.presenter.as_mut() {
-            presenter.present_frame(self.width, self.height, next, &self.composer.buffer)?;
+            if let Err(e) =
+                presenter.present_frame(self.width, self.height, next, &self.composer.buffer)
+            {
+                return Err(if presenter.close_reason().is_some() {
+                    PRESENTER_CLOSED_ERROR.to_string()
+                } else {
+                    e
+                });
+            }
+            self.presented_frame_pending = true;
         }
         self.frame_seq = next;
         Ok(())
@@ -840,8 +882,9 @@ impl Worker {
     fn report_presentation(
         &mut self,
         seq: u64,
-        stats: PresentedStats,
+        mut stats: PresentedStats,
     ) -> WorkerResult<Option<String>> {
+        self.take_presented_frame_confirmation(&mut stats);
         report_presentation_with_fault(
             self.ipc.as_fd(),
             &mut self.send_buf,
@@ -1134,7 +1177,13 @@ impl Worker {
         }
         loop {
             if let Some(presenter) = self.presenter.as_mut() {
-                presenter.pump()?;
+                if let Err(e) = presenter.pump() {
+                    return Err(if presenter.close_reason().is_some() {
+                        PRESENTER_CLOSED_ERROR.to_string()
+                    } else {
+                        e
+                    });
+                }
             }
             match recv_message_into(self.ipc.as_fd(), true, &mut self.recv_buf) {
                 Ok(Some(r)) => return Ok(Some(r)),
@@ -1288,10 +1337,46 @@ pub(crate) fn run_worker_with_presenter(
         started: Instant::now(),
         fault,
         presenter,
+        presented_frame_pending: false,
     };
     worker.fault.hit(FaultPoint::BeforeReady, opts.epoch)?;
     worker.send(&Message::Ready { epoch: opts.epoch }, &[])?;
-    worker.run_loop()
+    #[cfg(feature = "lab-hooks")]
+    if opts.fault.as_deref() == Some(FAULT_PRESENTER_CLOSE) {
+        // Complete the Ready/Hello handshake before reporting intentional close
+        // so the authority sees the same ordering as a post-configure presenter.
+        let _ = worker.wait_message()?;
+        worker.send(
+            &Message::Error {
+                epoch: opts.epoch,
+                code: ERROR_CODE_PRESENTER_CLOSED,
+                message: "test_presenter_close".to_string(),
+            },
+            &[],
+        )?;
+        return Ok(());
+    }
+    let result = worker.run_loop();
+    if result
+        .as_ref()
+        .is_err_and(|error| error == PRESENTER_CLOSED_ERROR)
+    {
+        let reason = worker
+            .presenter
+            .as_ref()
+            .and_then(|presenter| presenter.close_reason())
+            .unwrap_or("closed");
+        let _ = worker.send(
+            &Message::Error {
+                epoch: worker.epoch,
+                code: ERROR_CODE_PRESENTER_CLOSED,
+                message: reason.to_string(),
+            },
+            &[],
+        );
+        return Ok(());
+    }
+    result
 }
 
 /// Helper for tests and CLI: check whether a descriptor is an inherited IPC fd.
@@ -1358,6 +1443,7 @@ mod tests {
             started: Instant::now(),
             fault: FaultState::new(None, None).expect("fault state"),
             presenter: None,
+            presented_frame_pending: false,
         };
         (worker, peer)
     }

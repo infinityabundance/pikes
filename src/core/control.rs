@@ -175,31 +175,32 @@ pub const ACTIONS: &[ActionDef] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmationLevel {
     Accepted,
-    PresentedWorkerConfirmed,
-    ScanoutKernelConfirmed,
+    WorkerConfirmed,
+    ParentPresentationConfirmed,
+    PhysicalPresentationConfirmed,
 }
 
 impl ConfirmationLevel {
     pub fn label(self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
-            Self::PresentedWorkerConfirmed => "presented_worker_confirmed",
-            Self::ScanoutKernelConfirmed => "scanout_kernel_confirmed",
+            Self::WorkerConfirmed => "worker_confirmed",
+            Self::ParentPresentationConfirmed => "parent_presentation_confirmed",
+            Self::PhysicalPresentationConfirmed => "physical_presentation_confirmed",
         }
     }
 
     pub const ALL: &'static [ConfirmationLevel] = &[
         Self::Accepted,
-        Self::PresentedWorkerConfirmed,
-        Self::ScanoutKernelConfirmed,
+        Self::WorkerConfirmed,
+        Self::ParentPresentationConfirmed,
+        Self::PhysicalPresentationConfirmed,
     ];
 }
 
-/// True only if this checkout has a real kernel scanout/fence completion path
-/// feeding the control plane. The software headless worker has none; a future
-/// DRM/guest worker would need explicit kernel fence/scanout completion
-/// evidence before this can become true.
-pub const KERNEL_SCANOUT_EVIDENCE_AVAILABLE: bool = false;
+/// True only if this checkout has real hardware-backed physical presentation
+/// evidence feeding the control plane. Software/nested/guest paths have none.
+pub const PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE: bool = false;
 
 /// Closed error codes. Adding a code is a schema change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,7 +340,7 @@ impl ControlActionCode {
 
 /// Closed presentation outcome vocabulary recorded for control transactions.
 /// `presentation_superseded` is distinct from `accepted` and
-/// `presented_worker_confirmed`: it records that a pending transaction can
+/// `worker_confirmed`: it records that a pending transaction can
 /// never be promoted because its committed layout generation/session intent
 /// was superseded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -994,7 +995,8 @@ pub const INSPECT_SCENE_SCHEMA: SchemaDef = SchemaDef {
         f("scene_generation", "u64"),
         f("scene_acked_generation", "u64"),
         f("confirmation_level", "label"),
-        f("kernel_scanout_confirmed", "bool"),
+        f("parent_presentation_confirmed", "bool"),
+        f("physical_presentation_confirmed", "bool"),
         f("locked", "bool"),
         f("visible_count", "u64"),
         f("retained_count", "u64"),
@@ -1040,6 +1042,10 @@ pub const INSPECT_RENDERER_SCHEMA: SchemaDef = SchemaDef {
         f("wm_enabled", "bool"),
         f("scene_generation", "u64"),
         f("scene_acked_generation", "u64"),
+        f("presenter_closed", "bool"),
+        f("worker_confirmed", "bool"),
+        f("parent_presentation_confirmed", "bool"),
+        f("physical_presentation_confirmed", "bool"),
     ],
 };
 
@@ -1226,8 +1232,9 @@ pub const SURFACE_EXPLAIN_SCHEMA: SchemaDef = SchemaDef {
         f("stacking_verified", "bool"),
         f("stack_index", "u64"),
         f("present_verified", "bool"),
-        f("presented_worker_confirmed", "bool"),
-        f("kernel_scanout_verified", "bool"),
+        f("worker_confirmed", "bool"),
+        f("parent_presentation_confirmed", "bool"),
+        f("physical_presentation_confirmed", "bool"),
         f("confirmation_level", "label"),
         f("scene_generation", "u64"),
         f("scene_acked_generation", "u64"),
@@ -1437,7 +1444,8 @@ pub const APPLY_SCHEMA: SchemaDef = SchemaDef {
         f("committed_layout_generation", "u64"),
         f("scene_generation", "u64"),
         f("confirmation_level", "label"),
-        f("scanout_kernel_confirmed", "bool"),
+        f("parent_presentation_confirmed", "bool"),
+        f("physical_presentation_confirmed", "bool"),
         f("presented_verified", "bool"),
         f("reversible", "bool"),
         f("history_capacity", "u64"),
@@ -1464,7 +1472,8 @@ pub const ROLLBACK_SCHEMA: SchemaDef = SchemaDef {
         f("committed_layout_generation", "u64"),
         f("scene_generation", "u64"),
         f("confirmation_level", "label"),
-        f("scanout_kernel_confirmed", "bool"),
+        f("parent_presentation_confirmed", "bool"),
+        f("physical_presentation_confirmed", "bool"),
         f("presented_verified", "bool"),
         f("reversible", "bool"),
         f("history_capacity", "u64"),
@@ -2887,8 +2896,9 @@ mod tests {
             confirmation_names,
             vec![
                 "accepted",
-                "presented_worker_confirmed",
-                "scanout_kernel_confirmed"
+                "worker_confirmed",
+                "parent_presentation_confirmed",
+                "physical_presentation_confirmed"
             ]
         );
         assert_eq!(

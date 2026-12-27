@@ -63,7 +63,7 @@ move/workspace transaction), `layout.swap_window`, `focus.window`,
 authority-state/layout/presentation generations, bounded rollback history,
 session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
-`accepted`/`presented_worker_confirmed`/`scanout_kernel_confirmed`
+`accepted`/`worker_confirmed`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
 confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference and repeated statistical
@@ -345,8 +345,10 @@ This is not a daily-driver compositor yet.
   `capabilities` also exposes the local same-UID private-socket CLI trust
   boundary (no delegated/scoped agent permissions implemented/advertised),
   frozen six operations and `confirmation_levels` (`accepted`,
-  `presented_worker_confirmed` available; `scanout_kernel_confirmed`
-  unavailable/never emitted on software headless);
+  `worker_confirmed` available; `parent_presentation_confirmed` available only
+  with the non-default nested-presenter feature from actual parent frame
+  callbacks/wl_buffer releases; `physical_presentation_confirmed` unavailable/
+  never emitted on software headless, nested or synthetic guest paths);
   `apply` accepts the eight closed action forms (`move`, `swap --direction`,
   `focus`, `focus-direction --direction`, `workspace N`, `float`,
   `fullscreen`, `close`, or canonical action JSON) with explicit targets and
@@ -364,7 +366,7 @@ This is not a daily-driver compositor yet.
   that is not portable across authority sessions and explicit errors. Journal/events
   include `session_id`/`layout_generation`/`presentation_seq`/
   `confirmation_level`, distinguish applied/rolled_back (`accepted`) from
-  worker scene-ack `presented_worker_confirmed` milestones (ack watermark >=
+  worker scene-ack `worker_confirmed` milestones (ack watermark >=
   transaction scene generation only while the committed layout generation and
   session stay exact, the transaction is committed/unlocked and layout intent
   is unchanged; any layout/security transition records bounded
@@ -616,8 +618,10 @@ This is not a daily-driver compositor yet.
   map/focus/scene/input/configure/floating/fullscreen/status on the same usable
   area with presentability/zero-area policy and a real panel-exhaustion
   regression; D96 implements atomic fullscreen focus takeover (explicit focus
-  transfers fullscreen to the target; map-behind-fullscreen remains no-steal,
-  documented difference from pinned Hyprland+Omarchy); runtime transactional
+  transfers fullscreen to the target) and D102 matches pinned Omarchy option-1
+  map takeover too (new presentable regular window while fullscreen becomes
+  fullscreen+focused in one layout-intent transaction; zero-area never steals);
+  runtime transactional
   `output.resize` remains OPEN/not advertised. Measurements and artifact IDs are
   in `docs/decisions.md` D92–D96 and `docs/evidence.md`.
 - **M1.3 real layer-shell panel and theme court** (`./lab/run layer-court`,
@@ -1621,7 +1625,7 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   decision codes, `*_verified` evidence flags and explicit unavailable
   evidence. `events --since N` exposes bounded journal-backed lifecycles with
   dropped/missed/resync/has-more, `layout_generation`/`presentation_seq` and
-  separate `applied` vs worker-ack `presented_worker_confirmed` milestones
+  separate `applied` vs worker-ack `worker_confirmed` milestones
   (ack watermark >= transaction scene generation only with exact committed
   layout generation/session, committed unlocked state and unchanged layout
   intent; any layout/security/session transition records explicit bounded
@@ -1688,8 +1692,44 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   probe `compat-court-1798353205` ran with unmodified pinned Omarchy config
   loaded read-only (`omarchy_config_ready=1`, option
   `misc:on_focus_under_fullscreen=1`) for D96 option-1 fullscreen takeover;
-  limited guest probe only, compat gate remains FAIL honestly, and Pikes
-  map-behind-fullscreen no-steal is a documented difference.
+  limited guest probe only, compat gate remains FAIL honestly; D102 removes the
+  former map-behind no-steal difference by matching the observed mapping-C
+  fullscreen+focused takeover atomically.
+- **D99–D102 nested reviewer fixes (fresh validation):** epoch-fenced per-worker
+  nested input tokens (single-use/current-epoch; trust boundary same-executable
+  + token, not same-uid sandbox), aggregate-only input logs (raw keycodes/
+  modifiers/coordinates removed from nested logs, fixture and status),
+  intentional parent-close/Ctrl+Alt+Escape lifecycle with no auto-respawn and
+  explicit private ctl `restart-presenter`, bounded parent backpressure,
+  scoped `zwp_keyboard_shortcuts_inhibit_manager_v1` with real pinned guest
+  parent verification/release-on-close and seat capability lifecycle, three
+  presentation evidence levels (worker/parent/physical-never) and fullscreen
+  map takeover. Fresh bounded lab: doctor PASS (`doctor-1798380785`),
+  fmt/fmt-fix/clippy (+feature clippy) PASS (`fmt-fix-1798380545`,
+  `fmt-1798380547`, `clippy-1798380548`, `shell-1798380555`,
+  `shell-1798380563`), default suite **328 passed / 0 failed / 32 ignored**
+  (`test-1798380574`), faults **101/101 copy + 101/101 arena**
+  (`faults-1798380620`), all courts PASS (app/wm/layer/lock/fallback/omarchy/
+  session-fallback/control-plane/lua-adapter/native-commands, fresh artifacts
+  `*-1798380631..1798380676`), integrated 1,000 smoke **1000/1000**
+  (`faults-extended-1798380681`), guest seat-court PASS
+  (`seat-court-1798380698`), TCG drm-session-court count 2 PASS
+  (`drm-session-court-1798380709`), budget PASS (`budget-1798380722`: authority
+  28,631/29,000, renderer 1,733/1,800, nested presenter 1,133/1,200, adapter
+  1,598/1,600, shim 730/800, deployment 33,095/34,000, ready RSS 4,660 KiB,
+  idle 0/0), footprint PASS (`footprint-1798380758`: authority 28,998,928 /
+  2,997,264 B stripped, adapter 1,988,688 / 603,768 B, combined 3,601,032/
+  4,194,304 B, baseline RSS 4,504 KiB, deps 64/70/125), perf-court PASS
+  (`perf-court-1798380759`), bench **17/17** (`bench-1798380760`), nested guest
+  court PASS (`nested-court-1798380786` seed 20261225 guest wall 162 s +
+  repeat `nested-court-1798380363` seed 20261226): parent shortcut inhibit
+  protocol present, focused `SUPER+G` reaches nested Pikes without executing
+  parent binding, inhibitor released on close, parent close/escape no
+  auto-respawn + explicit restart byte-exact restore, presentation
+  `worker_confirmed=1 parent_presentation_confirmed=1 physical=0`, worker log
+  redaction ok. Full 100k and real seat hotplug/backpressure/SIGSTOP
+  induction NOT RUN (gaps documented); compat-court guest NOT RUN (no compat
+  script change; pinned `compat-court-1798353205` reference remains).
 
 ## External real-Lua compatibility adapter vertical slice status (D82–D95)
 
@@ -1829,7 +1869,7 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   evidence is never a pass. Real waybar Pikes layer-court is separate subset
   evidence, not stock Omarchy shell behavior.
 
-## Nested presentation backend vertical slice status (D97–D98)
+## Nested presentation backend vertical slice status (D97–D102)
 
 The replaceable worker architecture now has a non-default nested presentation
 mode: `session --presenter nested --output-size 1280x720` with
@@ -1858,22 +1898,26 @@ deterministic seat-client fixture, `hyprctl`/`grim` outer-window geometry and
 pixel comparison against the inner headless output, keyboard typing/pointer
 click/workspace/focus/float/fullscreen shortcuts through parent input, worker SIGKILLs across five scenarios (idle, active, recovering pause + paused replacement, locked, Lua-active) preserving
 inner connections/PIDs/proofs with restored byte-exact outer pixels and
-continued typing, inner lock fail-closed/input-isolation plus explicit parent
-desktop activity during lock, and external Lua configured-binding launch
-(`SUPER+RETURN` real foot) with recovery continuation. Fresh evidence:
-`nested-court-1798357052` (seed 20261226, PASS) and repeat
-`nested-court-1798356760` (seed 20261225, PASS), 15 PNG screenshots + 37-line
-transcript under `lab/artifacts/nested-court-*/guest-out/`; default suite
-`test-1798356527` **324 passed/32 ignored/0 failed**; budget
-`budget-1798356642` PASS (authority 28,193/28,500, renderer 1,656/1,800,
-nested presenter 704/800, adapter 1,598/1,600, deployment 32,151/33,000,
-D98 deliberate deployment SLOC ceiling 32,000→33,000); feature release binary
-(not default) 30,083,448 B unstripped / 3,242,848 B stripped. Honest limits:
-the parent is a synthetic guest Hyprland + llvmpipe + virtio-gpu under QEMU
-TCG, input is synthetic guest uinput, not a physical/host desktop; inner lock
-is not parent-desktop security; no runtime resize, no physical GPU/scanout, no
-full Omarchy shell/IPC/Xwayland, no LLM. See `docs/contracts.md` §38, D97/D98
-and the `docs/evidence.md` record.
+continued typing, parent-close and Ctrl+Alt+Escape intentional close with no
+auto-respawn and explicit `restart-presenter` byte-exact restore, focused
+scoped shortcut inhibition/release-on-close, per-epoch input token fencing,
+inner lock fail-closed/input-isolation plus explicit parent desktop activity
+during lock, and external Lua configured-binding launch (`SUPER+RETURN` real
+foot) with recovery continuation. Fresh evidence:
+`nested-court-1798380786` (seed 20261225, PASS, guest wall 162 s) and repeat
+`nested-court-1798380363` (seed 20261226, PASS, 161 s), 17 PNG screenshots +
+49-line transcript under `lab/artifacts/nested-court-*/guest-out/`; default
+suite `test-1798380574` **328 passed/32 ignored/0 failed**; budget
+`budget-1798380722` PASS (authority 28,631/29,000, renderer 1,733/1,800,
+nested presenter 1,133/1,200, adapter 1,598/1,600, deployment 33,095/34,000,
+D99–D102 deliberate measured ceilings). Honest limits: the parent is a
+synthetic guest Hyprland + llvmpipe + virtio-gpu under QEMU TCG, input is
+synthetic guest uinput, not a physical/host desktop; inner lock is not
+parent-desktop security; no runtime resize, no physical GPU/scanout, no full
+Omarchy shell/IPC/Xwayland, no LLM; real seat hotplug/backpressure/SIGSTOP
+guest induction, full 100k and parents lacking shortcut-inhibit protocol (use
+honest no-global-inhibition fallback) remain unverified/documented. See
+`docs/contracts.md` §38, D97–D102 and the `docs/evidence.md` record.
 
 ## Lab usage
 
@@ -1899,7 +1943,7 @@ host. There is no Python anywhere.
 ./lab/run compat-gate [--self-test | --reference PATH --pikes PATH [--behavioral-evidence PATH]]  # fail-closed release compatibility gate (compat-requirements/3 predicates, compat-compare/4, compat-gate/2 + fresh paired-court provenance): required-row DIFF/UNKNOWN/missing/behavior-not-proven/provenance-invalid/version-below-floor, unclassified rows, or empty/incomplete/malformed observations/reports FAIL; --self-test is fixture-only harness contract
 ./lab/run compat-behavior  # executable behavioral court contracts for required behavioral rows; reports honest OPEN until real end-to-end probes execute (presence is never a pass)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
-./lab/run nested-court [--seed N] [--max-seconds N]  # replaceable nested 1280x720 parent-Wayland presenter court in pinned QEMU TCG guest: real Hyprland 0.57.2 parent + virtio-gpu/llvmpipe + guest uinput/evdev + guest seatd, real foot terminals + deterministic client, parent keyboard/pointer/shortcuts, six worker SIGKILLs across five scenarios with inner-session preservation vs outer-window recreation, inner lock isolation (not parent-desktop security), external Lua binding launch/recovery, screenshots/transcript artifacts (features nested-court,lab-hooks; 900 s bound)
+./lab/run nested-court [--seed N] [--max-seconds N]  # replaceable nested 1280x720 parent-Wayland presenter court in pinned QEMU TCG guest: real Hyprland 0.57.2 parent + virtio-gpu/llvmpipe + guest uinput/evdev + guest seatd, real foot terminals + deterministic client, parent keyboard/pointer/shortcuts, six worker SIGKILLs across five scenarios with inner-session preservation vs outer-window recreation, per-epoch input token fencing, intentional parent-close/Ctrl+Alt+Escape no-respawn + explicit `restart-presenter`, focused scoped shortcut inhibition/release-on-close, parent-presentation-confirmed evidence (never physical), inner lock isolation (not parent-desktop security), external Lua binding launch/recovery, log-redaction scan, screenshots/transcript artifacts (features nested-court,lab-hooks; 900 s bound)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default), WM-enabled or integrated new-path suite (release; receipts)

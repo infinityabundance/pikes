@@ -6597,6 +6597,8 @@ integration or model is implemented.
   fullscreen/mapping/removal/workspace/move/recovery paths can leave a stale
   obscured focus; or the policy is changed without updating the contract,
   tests, and reference comparison note.
+- **Superseded in part (D96/D102):** this D91 text remains historical; explicit
+  focus takeover is implemented by D96 and fullscreen map takeover by D102.
 
 ## D92 — Cached authoritative WM layout, clone-free content commits and redundant-sync elimination
 
@@ -6862,6 +6864,10 @@ integration or model is implemented.
   atomic layout-generation/rollback/recovery-preserving transition; input
   reaches a hidden window; or reference evidence/policy claims exceed what
   `compat-court-1798353205` proves.
+- **Superseded in part (D102):** the map-behind-fullscreen no-steal difference
+  recorded above is removed; D102 makes mapping a new presentable regular
+  window while fullscreen match the pinned Omarchy option-1 takeover
+  atomically. D96 remains historical for the explicit-focus takeover policy.
 
 ## D97 — Replaceable nested 1280×720 parent-Wayland presenter backend, parent input bridge and inner-vs-parent lock non-claims
 
@@ -6916,6 +6922,10 @@ integration or model is implemented.
   breaks fixed 1280×720/no-resize, loses inner connection/PID/content
   preservation across worker kill, presents the inner lock as parent-desktop
   security, or fails the bounded guest nested court/recovery invariants.
+- **Extended by D99–D102:** epoch-fenced nested input + redacted logs (D99/D100),
+  scoped shortcut inhibition/seat lifecycle (D100), intentional close/
+  backpressure + three evidence levels (D101), and fullscreen map takeover
+  (D102).
 
 ## D98 — Budget separation for the nested presenter backend and guest-only nested fixtures
 
@@ -6948,7 +6958,7 @@ integration or model is implemented.
   loader; without the feature it is not in the default footprint. Nested
   guest-court debug binary (`nested-court,lab-hooks`) is 49,176,680 B /
   10,082,248 B stripped and is not a production deployment artifact.
-- **Evidence:** `budget-1798356642` (`budget_verdict=PASS`), `footprint-1798356677`
+`budget-1798356642` (`budget_verdict=PASS`), `footprint-1798356677`
   (PASS), `architecture_budget` tests (fresh `test-1798356527` artifact),
   `shell-1798356907` (feature release binary sizes) and `shell-1798357209`
   (`readelf -d` NEEDED entries).
@@ -6956,3 +6966,199 @@ integration or model is implemented.
   or production deployment budgets, measured SLOC exceeds the new ceilings,
   the adapter ceiling is changed without separate evidence, or default
   deployment binaries exceed their unchanged footprint ceilings.
+
+## D99 — Epoch-fenced nested input ownership with single-use per-worker tokens
+
+- **Context:** Reviewer P0 found that the trusted executable allowlist alone did
+  not bind nested input delivery to the currently active replaceable worker
+  epoch: an old worker (same executable, same UID) keeping its `input.sock`
+  connection alive or resuming after SIGSTOP could send events after a
+  replacement epoch started. The fix must stay in the authority boundary,
+  preserve the existing trusted-executable allowlist, handshake-before-replace,
+  bounded/nonblocking handling, D34 held-state release and lock isolation, and
+  keep the architecture small.
+- **Decision:** While a nested presenter worker owns input, the authority
+  generates a fresh 128-bit random single-use token from `/dev/urandom` for
+  each worker epoch (`--input-token` passed only on that worker's spawn command
+  line alongside `--epoch`), stores `InputEpochToken { epoch, token, used }` in
+  authority state, and requires the nested worker's bounded hello handshake to
+  carry `epoch=` and `token=` (both together; 16..64 hex). Pending handshake
+  token validation happens before atomic replacement; a valid token is marked
+  used once, so it is single-use and non-reusable within/across epochs.
+  Every active input line re-verifies that the connection epoch equals the
+  current authority epoch and the current token epoch. On any worker
+  retirement/failure/epoch advance/intentional close, `fence_worker_input()`
+  immediately drops pending handshakes, invalidates the token, closes the
+  active connection (discarding read-buffer bytes), and releases all held
+  keys/buttons/modifiers through normal focused D34 routing without touching
+  lock state; stale/replayed token attempts increment
+  `input_source_token_rejected`, fences increment
+  `input_source_epoch_fenced`. Replacement spawns get a new epoch + token.
+  Status exposes only `input_source_token_epoch`, `input_source_epoch`,
+  counters and booleans — never the token. The trust boundary is explicit:
+  same-executable allowlist identity + current-epoch token capability, not a
+  same-uid sandbox (a compromised allowed executable or same-uid `/proc` cmdline
+  observer is inside the boundary).
+- **Evidence:** `src/session/input_source.rs`, `src/session/mod.rs`,
+  `src/main.rs`, `src/backend/nested_worker.rs`, `tests/input_source.rs
+  ::input_source_epoch_fencing_revokes_retired_worker_and_releases_held_state`
+  (lock fixture: wrong/replay/retired tokens rejected, held key/modifier/button
+  released on fence, old connection kept alive sends late/buffered events that
+  never reach the lock client, replacement epoch fresh 32-hex token attaches
+  and delivers, status exposes no raw input/token, lock remains locked and
+  active connections unchanged); `tests/presenter_nested.rs` close/restart
+  token epoch checks; guest nested court
+  `nested-court-1798379533` verifies token epoch matches worker epoch after every
+  kill and explicit restart, fenced token on parent/escape close and new token
+  after restart. **Gap/non-claim:** real SIGSTOP resumption of an old nested
+  worker process is not induced in the guest; the deterministic stale-connection
+  regression keeps the retired connection open and verifies rejection.
+- **Reverse if:** stale/retired token reconnect or late buffered line reaches
+  any client; held state survives fence; a retired connection stays accepted;
+  replacement cannot attach with its new token; token appears in status/logs;
+  or fencing changes lock state or bypasses existing allowlist/handshake policy.
+
+## D100 — Scoped shortcut inhibition, seat capability lifecycle and redacted input logging
+
+- **Context:** Reviewer P0 found parent compositor shortcuts (e.g. Super+Enter)
+  intercepted before focused nested Pikes, requested scoped shortcut
+  inhibition with honest parent-policy/unavailable handling and an escape,
+  requested seat capability add/remove lifecycle with held-state release, and
+  P0 required removing raw keyboard/modifier event logging from production
+  paths (including nested/court receipts/status).
+- **Decision:** In the nested worker, bind
+  `zwp_keyboard_shortcuts_inhibit_manager_v1` when the parent advertises it;
+  a pure `InhibitModel` permits requesting one scoped inhibitor only when the
+  manager exists, the nested surface has keyboard focus (enter matched to our
+  surface id) and the seat advertises a keyboard. Parent `active`/`inactive`
+  events are respected (inactive means shortcuts are not inhibited; no
+  global/unconditional request is ever made). The inhibitor is destroyed on
+  focus loss (including keyboard enter for another surface/leave), keyboard
+  capability loss, intentional close and shutdown; a replacement worker/new
+  window requests a fresh one when focused again. Parent close/focus loss and
+  local Ctrl+Alt+Escape provide escape without trapping the user. Seat
+  `wl_seat.capabilities` updates use a pure `seat_transition` model: add
+  creates keyboard/pointer, removal destroys (version>=3 release) and emits
+  releases for all held keys/buttons/modifiers through the input bridge/D34;
+  seat name/version lifecycle stays bounded. If the parent lacks the protocol
+  or denies activation, worker logs `shortcut_inhibit available=no` or
+  respects inactive and operates without inhibition; no fake evidence.
+  Logging redaction: removed raw parent keycode/modifier state logs from
+  nested worker, redacted nested-input fixture logging to action/count only,
+  removed raw pointer x/y and modifier bitmask status fields in favor of
+  `pointer_inside`/`modifiers_active`, and added source-scan + status/guest-log
+  regression checks; worker/authority production logs retain only aggregate
+  `input_summary` counts, dropped/released/rejected totals, inhibitor state
+  transitions and presentation summaries.
+- **Evidence:** `src/backend/nested_worker.rs` unit tests
+  (`seat_caps_parse_and_inhibitor_lifecycle`,
+  `seat_capability_add_remove_lifecycle_releases_and_recreates`,
+  `scoped_escape_combo_helpers_match_ctrl_alt_escape_only`),
+  `tests/presenter_nested.rs::nested_production_logs_and_fixture_output_never_include_raw_input_content`,
+  `tests/input_source.rs` status raw-content scan; fresh guest
+  `nested-court-1798379533`: `wayland-info` reports
+  `zwp_keyboard_shortcuts_inhibit_manager_v1` version 1 present, worker
+  `shortcut_inhibit available=yes`, focused `SUPER+G` delivered to nested
+  Pikes (inner adapter touch marker) while parent binding did not execute
+  (`parent_shortcut_executed=no`), parent shortcut worked after parent close
+  (`shortcut_inhibition_release ... parent_shortcut_works=yes`), worker log
+  redaction scan ok with aggregate summary only. **Gap/non-claim:** real
+  seat capability hotplug removal is not induced in the QEMU guest (pure
+  transition/unit lifecycle only); parents lacking the inhibition protocol
+  are recorded honestly as protocol=absent fallback.
+- **Reverse if:** focused nested Pikes misses a parent-bound shortcut or parent
+  shortcut executes while inhibitor active; inhibitor survives focus loss/
+  close/shutdown; global inhibition requested; held state leaks across seat
+  capability loss; raw keycode/keysym/modifier/coordinate input content appears
+  in logs, receipts or status.
+
+## D101 — Intentional presenter close, bounded parent backpressure and three presentation evidence levels
+
+- **Context:** Reviewer P0/P1 found (1) parent xdg_toplevel close was treated as
+  a worker failure and triggered a recovery/recreation cycle, (2) temporary
+  parent WouldBlock/backpressure must not be fatal, and (3) nested worker
+  submission after commit+flush is only worker-confirmed, not parent/physical.
+- **Decision:** Parent `xdg_toplevel.close` and local focused
+  Ctrl+Alt+Escape set a static presenter close reason (`parent_close` /
+  `escape`); the worker reports `Message::Error` with
+  `ERROR_CODE_PRESENTER_CLOSED` and exits cleanly. The authority retires/fences
+  the worker and enters `Degraded` with `last_failure=PresenterClosed`,
+  `presenter_closed=1`, no epoch advance, no failure accounting/restart, no
+  outer-window recreation, while preserving inner clients/connections/PIDs/
+  committed scene and retained frame. Only explicit private ctl
+  `restart-presenter` (when degraded by PresenterClosed) dispatches
+  `WorkerFence` to spawn a new epoch (and new input token); genuine parent
+  errors/epoch loss/timeout retain normal recovery. Parent `WouldBlock` on
+  flush remains pending and is retried via the parent event loop with bounded
+  2s flush/free-buffer deadlines; buffer release wait uses a bounded 1.2s
+  window (raised from 0.3s for TCG parent latency) and doesn't turn temporary
+  backpressure into a fatal error except on timeout. Published evidence uses
+  three distinct levels: `worker_confirmed` (local compose+submit ack),
+  `parent_presentation_confirmed` (only when the nested presenter actually
+  observes a parent `wl_surface.frame` callback or `wl_buffer.release` for
+  the submitted frame; reported in `PresentedStats` bit 3), and
+  `physical_presentation_confirmed` (always false/unavailable on software,
+  nested and synthetic guest paths). Status/inspect/capabilities/control-plane
+  vocabulary and receipt claims use the same levels; a frame without parent
+  confirmation stays worker_confirmed only; never physical.
+- **Evidence:** `src/backend/worker.rs` (close reason/take_parent_confirmation,
+  presenter_close lab-hook fault with Ready/Hello ordering),
+  `src/backend/nested_worker.rs` (`would_block_flush_is_pending_and_recovers_when_writable`
+  classify + real full-socketpair nonblocking recovery test; parent callback
+  and buffer release confirmation), `src/core/mod.rs` PresenterClosed no-spawn
+  degrade, `src/session/control.rs` restart-presenter,
+  `src/ipc.rs` stats flag bit; default tests
+  `tests/presenter_nested.rs::presenter_intentional_close_stops_recovery_and_restarts_only_explicitly`
+  (no auto-respawn for 350ms, epoch/restarts stable, retained authority
+  connections/commits, held key released, old connection late events dropped,
+  old token rejected, explicit restart new epoch/token restores committed
+  frame and input, worker_confirmed/parent=0/physical=0), all control_plane
+  tests updated to four confirmation names; guest `nested-court-1798379533`:
+  parent close + escape each no auto-respawn/recreation for 500ms with inner
+  preservation, explicit restart new outer window/byte-exact restore/typing
+  continued, and presentation evidence
+  `worker_confirmed=1 parent_presentation_confirmed=1 physical_presentation_confirmed=0
+  level=parent_presentation_confirmed`. **Gap/non-claim:** real parent
+  backpressure induction in the guest is not performed; unit/full-pipe
+  socketpair test covers classification and writable recovery, bounded
+  deadline remains fatal per policy.
+- **Reverse if:** parent close/escape triggers auto-respawn/recreation or loses
+  inner state; temporary WouldBlock becomes fatal before bounded deadline;
+  restart works outside intentional close or loses inner connections;
+  nested reports parent/physical confirmation without actual parent evidence;
+  or any path emits physical_presentation_confirmed.
+
+## D102 — Fullscreen map takeover matches pinned Omarchy option-1 configuration
+
+- **Context:** Reviewer P1 required mapping a new regular window while another
+  window is fullscreen to match the pinned Omarchy-configured behavior: new
+  window becomes focused and receives fullscreen takeover (old fullscreen
+  unfullscreened) atomically, removing the D91/D96 map-behind-fullscreen
+  no-steal difference.
+- **Decision:** `Wm::map_window_in` now calls
+  `take_over_fullscreen_for_map`: if the new window has a presentable tiled
+  rect on the workspace and existing fullscreen window(s) exist, clear
+  fullscreen on them and set fullscreen on the new window with `ws.focused`
+  set to it, in the same single layout-intent transition as mapping (one
+  `layout_version` bump; layout cache invalidated without extra bump).
+  Otherwise normal focus-visibility enforcement applies. Deterministic edge
+  rules: a zero/exhausted usable-area or non-presentable new window never
+  takes over; panels/layers are not regular windows; floating/fullscreen
+  toggles afterward keep existing invariants. Explicit-focus takeover (D96),
+  cycle/directional/API focus, rollback and worker recovery preserve
+  fullscreen/focus; normal map of a window without an existing fullscreen does
+  not change focus behavior beyond prior map-focus rules.
+- **Evidence:** `src/core/wm.rs`
+  `fullscreen_focus_takeover_transfers_fullscreen_atomically_and_preserves_invariant`
+  (atomic takeover + one layout-version bump) and
+  `fullscreen_map_takeover_is_single_transaction_and_skips_empty_area`
+  (zero-area no steal), `tests/wm.rs`
+  `wm_fullscreen_focus_takeover_transfers_fullscreen_and_survives_recovery`
+  (mapped C fullscreen+focused exact pixels/input, cycle/directional/API
+  takeover, rollback, worker recovery, swap/toggle), control-plane tests
+  unchanged green; pinned reference `compat-court-1798353205` previously
+  observed mapping C while fullscreen B makes C `fullscreen=2` focused.
+- **Reverse if:** mapped new window while fullscreen does not become
+  fullscreen+focused or leaves two fullscreen windows; map takeover exceeds one
+  layout-intent transaction; zero-area/non-presentable windows steal focus/
+  fullscreen; or recovery/rollback loses the takeover state.

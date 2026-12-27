@@ -289,7 +289,9 @@ hl.config({
   cursor = { invisible = true },
   debug = { enable_stdout_logs = true },
 })
+hl.bind("SUPER + G", hl.dsp.exec_cmd("/bin/busybox touch /tmp/parent-shortcut-leak"))
 LUA_EOF
+rm -f /tmp/parent-shortcut-leak /tmp/inner-shortcut-received
 export HYPRLAND_NO_CRASHREPORTER=1 HYPRLAND_NO_SD_NOTIFY=1 HYPRLAND_NO_SD_VARS=1 HYPRLAND_NO_RT=1
 export GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 export LIBGL_DRIVERS_PATH="$R/dri"

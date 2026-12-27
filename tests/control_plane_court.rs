@@ -278,7 +278,7 @@ fn wait_proof_contains(path: &Path, needle: &str, timeout: Duration) {
 
 /// Read the output only after explicit authority presentation evidence: the
 /// running worker acknowledged the current scene generation and inspect reports
-/// presented_worker_confirmed for that exact generation. No sleeps/stability
+/// worker_confirmed for that exact generation. No sleeps/stability
 /// sampling are used.
 fn read_presented_output(sess: &SessionProc, what: &str) -> Vec<u8> {
     wait_quiet(sess, what);
@@ -289,7 +289,7 @@ fn read_presented_output(sess: &SessionProc, what: &str) -> Vec<u8> {
             });
             u64_field(&scene, "scene_acked_generation") >= u64_field(&scene, "scene_generation")
                 && u64_field(&scene, "presentation_seq") > 0
-                && str_field(&scene, "confirmation_level") == "presented_worker_confirmed"
+                && str_field(&scene, "confirmation_level") == "worker_confirmed"
         },
         T,
         &format!("explicit presentation evidence for {what}"),
@@ -475,9 +475,9 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
     );
     assert!(
         str_field(&apply, "confirmation_level") == "accepted"
-            || str_field(&apply, "confirmation_level") == "presented_worker_confirmed"
+            || str_field(&apply, "confirmation_level") == "worker_confirmed"
     );
-    assert!(!bool_field(&apply, "scanout_kernel_confirmed"));
+    assert!(!bool_field(&apply, "physical_presentation_confirmed"));
     let scene_generation = u64_field(&apply, "scene_generation");
     wait_event(
         &sess,
@@ -915,7 +915,7 @@ fn control_plane_court_busy_desktop_conditional_layout_and_presentation_evidence
     );
     assert_eq!(
         str_field(&presented, "confirmation_level"),
-        "presented_worker_confirmed"
+        "worker_confirmed"
     );
     assert_eq!(u64_field(&presented, "layout_generation"), l0 + 1);
     wait_quiet(&sess, "busy court after apply");
@@ -1107,7 +1107,7 @@ fn control_plane_court_presentation_superseded_a_b_a_and_lock_before_presentatio
     assert_eq!(str_field(&presented, "outcome"), "presented");
     assert_eq!(
         str_field(&presented, "confirmation_level"),
-        "presented_worker_confirmed"
+        "worker_confirmed"
     );
     assert_eq!(u64_field(&presented, "layout_generation"), g_c);
     assert_eq!(str_field(&presented, "session_id"), session);

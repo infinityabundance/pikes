@@ -309,6 +309,8 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut test_presenter_failure_budget: Option<(u32, u64)> = None;
     let mut input_source_enabled = false;
     #[cfg(feature = "lab-hooks")]
+    let mut test_input_epoch_fence = false;
+    #[cfg(feature = "lab-hooks")]
     let mut test_session_exit_after_status: Option<u32> = None;
     #[cfg(feature = "lab-hooks")]
     let mut test_session_stall_status_after: Option<u32> = None;
@@ -425,6 +427,8 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
             }
             "--input-source" => input_source_enabled = true,
             #[cfg(feature = "lab-hooks")]
+            "--test-input-epoch-fence" => test_input_epoch_fence = true,
+            #[cfg(feature = "lab-hooks")]
             "--test-session-exit-after-status" => {
                 let raw = take_value(args, &mut i, "--test-session-exit-after-status")?;
                 let count = raw
@@ -493,6 +497,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
         config.worker_fault = worker_fault;
         config.output_fault = output_fault;
         config.test_quarantine_hold = test_quarantine_hold;
+        config.test_input_epoch_fence = test_input_epoch_fence;
         config.test_presenter_fail = test_presenter_fail;
         config.test_presenter_failure_budget = test_presenter_failure_budget;
         config.test_session_exit_after_status = test_session_exit_after_status;
@@ -584,6 +589,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     let mut arena_fd: Option<i32> = None;
     let mut presenter = "software".to_string();
     let mut input_socket: Option<PathBuf> = None;
+    let mut input_token: Option<String> = None;
     let mut output_size = OutputGeometry::new(OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("default output");
     #[allow(unused_mut)]
     let mut fault: Option<String> = None;
@@ -632,6 +638,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
             "--input-socket" => {
                 input_socket = Some(PathBuf::from(take_value(args, &mut i, "--input-socket")?))
             }
+            "--input-token" => input_token = Some(take_value(args, &mut i, "--input-token")?),
             "--output-size" => {
                 output_size = OutputGeometry::parse(&take_value(args, &mut i, "--output-size")?)?
             }
@@ -672,7 +679,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
         "software" => run_worker(options),
         "accelerated" => run_accelerated_worker(options),
         "guest" => run_guest_worker(options),
-        "nested" => run_nested_worker(options, input_socket),
+        "nested" => run_nested_worker(options, input_socket, input_token),
         other => Err(format!("unknown --presenter: {other}")),
     }
 }
@@ -702,14 +709,19 @@ fn run_guest_worker(_options: WorkerOptions) -> Result<(), String> {
 }
 
 #[cfg(feature = "nested-presenter")]
-fn run_nested_worker(options: WorkerOptions, input_socket: Option<PathBuf>) -> Result<(), String> {
-    pikes::backend::nested_worker::run_nested_worker(options, input_socket)
+fn run_nested_worker(
+    options: WorkerOptions,
+    input_socket: Option<PathBuf>,
+    input_token: Option<String>,
+) -> Result<(), String> {
+    pikes::backend::nested_worker::run_nested_worker(options, input_socket, input_token)
 }
 
 #[cfg(not(feature = "nested-presenter"))]
 fn run_nested_worker(
     _options: WorkerOptions,
     _input_socket: Option<PathBuf>,
+    _input_token: Option<String>,
 ) -> Result<(), String> {
     Err(
         "nested presenter requested but this binary was built without the nested-presenter feature"

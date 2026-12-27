@@ -228,6 +228,9 @@ pub enum FailureReason {
     Protocol,
     SpawnFailed,
     WorkerError,
+    /// Intentional presenter termination (for example parent window close or
+    /// nested escape): stop the worker lifetime without recovery/recreation.
+    PresenterClosed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1049,6 +1052,13 @@ impl SessionCore {
                     if !self.snapshot_referenced(snapshot) {
                         releasable.insert(snapshot);
                     }
+                }
+                if reason == FailureReason::PresenterClosed {
+                    self.phase = WorkerPhase::Degraded;
+                    for snapshot in releasable {
+                        effects.push(Effect::ReleaseSnapshot(snapshot));
+                    }
+                    return Ok(effects);
                 }
                 let new_epoch = match self.epoch.0.checked_add(1) {
                     Some(next) => WorkerEpoch(next),

@@ -317,13 +317,14 @@ fn dependency_and_protocol_freeze_budgets_hold() {
         levels,
         vec![
             "accepted",
-            "presented_worker_confirmed",
-            "scanout_kernel_confirmed"
+            "worker_confirmed",
+            "parent_presentation_confirmed",
+            "physical_presentation_confirmed"
         ]
     );
-    let kernel_available = pikes::core::control::KERNEL_SCANOUT_EVIDENCE_AVAILABLE;
-    if kernel_available {
-        panic!("software headless lab has no kernel scanout evidence");
+    let physical_available = pikes::core::control::PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE;
+    if physical_available {
+        panic!("software headless/nested lab has no physical presentation evidence");
     }
     assert_eq!(
         pikes::core::control_presentation::AUTHORIZATION_MODEL,
@@ -344,7 +345,7 @@ fn dependency_and_protocol_freeze_budgets_hold() {
     assert!(pikes::core::control_presentation::UNSUPPORTED.contains(&"delegated_agent_permissions"));
     assert!(pikes::core::control_presentation::UNSUPPORTED.contains(&"scoped_agent_permissions"));
     assert!(pikes::core::control_presentation::UNSUPPORTED
-        .contains(&"scanout_kernel_confirmed_software_headless"));
+        .contains(&"physical_presentation_confirmed_unavailable_software_nested_guest"));
 
     // Presentation/documentation extraction boundary: prose descriptions and
     // capabilities rendering live outside the typed authority validation
@@ -470,9 +471,10 @@ fn replaceable_nested_presenter_is_separate_and_bounded() {
             "main.rs must stay authority-neutral without parent Wayland token {token:?}"
         );
     }
-    let session_mod = fs::read_to_string(manifest.join("src/session/mod.rs")).expect("read mod");
+    let input_source =
+        fs::read_to_string(manifest.join("src/session/input_source.rs")).expect("read");
     assert!(
-        session_mod.contains("PresenterMode::Nested"),
+        input_source.contains("PresenterMode::Nested"),
         "session authority must carry only the neutral nested presenter mode"
     );
 }

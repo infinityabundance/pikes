@@ -246,7 +246,7 @@ fn seat_keyboard_pointer_and_synthetic_input_court() {
     assert_eq!((release.key, release.state), (KEY_A, 0));
     assert!(release.serial > key.serial, "serials increase");
     let status = sess.status();
-    assert_eq!(status["modifiers"], "1:2:0:0");
+    assert_eq!(status["modifiers_active"], "1");
     assert_eq!(status["keys_down"], "0");
     assert_eq!(status["synthetic_input_rejected"], "0");
     assert!(
@@ -274,10 +274,7 @@ fn seat_keyboard_pointer_and_synthetic_input_court() {
     assert_eq!((pointer_enter.x, pointer_enter.y), (10.0, 20.0));
     let status = sess.status();
     assert_ne!(status["pointer_focus"], "-");
-    assert_eq!(
-        (status["pointer_x"].as_str(), status["pointer_y"].as_str()),
-        ("10", "20")
-    );
+    assert_eq!(status["pointer_inside"], "1");
 
     ctl_ok(&sess, "synthetic-pointer-move 30 40");
     client
@@ -535,10 +532,7 @@ fn seat_focus_and_synthetic_input_survive_worker_replacement() {
     assert_eq!(between["active_connection_ids"], connection_ids);
     assert_eq!(between["keyboard_focus"], keyboard_focus);
     assert_eq!(between["pointer_focus"], pointer_focus);
-    assert_eq!(
-        (between["pointer_x"].as_str(), between["pointer_y"].as_str()),
-        ("40", "50")
-    );
+    assert_eq!(between["pointer_inside"], "1");
 
     // Release the worker barrier; restored output is frame A from the authority
     // snapshot (not the overwritten client backing).

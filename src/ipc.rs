@@ -43,6 +43,9 @@ pub const KIND_SCENE_ARENA: u16 = 8;
 pub const KIND_READY: u16 = 10;
 pub const KIND_PRESENTED: u16 = 11;
 pub const KIND_ERROR: u16 = 12;
+/// Reserved `Message::Error` code for an intentional presenter close (parent
+/// window close or nested escape), not a graphics/epoch failure.
+pub const ERROR_CODE_PRESENTER_CLOSED: u32 = 0x5043;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayerMeta {
@@ -77,6 +80,9 @@ pub struct PresentedStats {
     pub full_recompose: bool,
     pub damage_recompose: bool,
     pub skipped_compose: bool,
+    /// Parent compositor confirmed this submission (frame callback done or
+    /// buffer release) when a parent-Wayland presenter supplies that evidence.
+    pub parent_presentation_confirmed: bool,
 }
 
 impl PresentedStats {
@@ -91,6 +97,7 @@ impl PresentedStats {
             full_recompose: true,
             damage_recompose: false,
             skipped_compose: false,
+            parent_presentation_confirmed: false,
         }
     }
 
@@ -101,6 +108,7 @@ impl PresentedStats {
             full_recompose: false,
             damage_recompose: false,
             skipped_compose: true,
+            parent_presentation_confirmed: false,
         }
     }
 
@@ -111,6 +119,7 @@ impl PresentedStats {
             full_recompose: false,
             damage_recompose: true,
             skipped_compose: false,
+            parent_presentation_confirmed: false,
         }
     }
 
@@ -118,6 +127,7 @@ impl PresentedStats {
         u32::from(self.full_recompose)
             | (u32::from(self.damage_recompose) << 1)
             | (u32::from(self.skipped_compose) << 2)
+            | (u32::from(self.parent_presentation_confirmed) << 3)
     }
 }
 
@@ -869,7 +879,7 @@ pub fn decode_message(
             if reserved != 0 {
                 return Err(IpcError::Protocol("nonzero presented reserved"));
             }
-            if flags & !0b111 != 0 {
+            if flags & !0b1111 != 0 {
                 return Err(IpcError::Protocol("invalid presented flags"));
             }
             let stats = PresentedStats {
@@ -878,6 +888,7 @@ pub fn decode_message(
                 full_recompose: flags & 1 != 0,
                 damage_recompose: flags & 2 != 0,
                 skipped_compose: flags & 4 != 0,
+                parent_presentation_confirmed: flags & 8 != 0,
             };
             Message::Presented {
                 epoch,
@@ -1050,6 +1061,7 @@ mod tests {
             full_recompose: false,
             damage_recompose: true,
             skipped_compose: false,
+            parent_presentation_confirmed: true,
         };
         let msg = Message::Presented {
             epoch: 1,

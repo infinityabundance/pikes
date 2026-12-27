@@ -400,7 +400,7 @@ Observed facts:
 | Layer-shell stock shell | `PanelWindow` bar/dock/background/overlays/lock; real waybar subset court exists separately | **OPEN** for stock Omarchy shell; real waybar Pikes `layer-court` 2/2 is subset evidence only |
 | Config acceptance | `config/hypr/hyprland.lua` + 4,524-line Lua subset; reference guest minimal Lua config no configerrors | **PARTIAL** — real pinned Lua 5.5.1 external adapter loads the unmodified config (discovery `load_status=ok` 2 probes denied; trusted `trusted_load_status=ok` 4 bounded probes executed; 252 bind calls) and atomically installs 102 validated records (44 native/58 aliases); 150 binds/kinds explicitly skipped; configured table replaces defaults, unbound chords pass through; window rules/monitors/autostart/hyprctl/Quickshell/config semantics remain **OPEN** (`lua-adapter-court-1798353357`, `shell-1798353369`) |
 | Hyprland IPC semantic | `.socket`/`.socket2`, `hyprctl` commands and `omarchy-shell` IPC observed; agent has none of these endpoints | **OPEN** — Pikes native adapter is not Hyprland IPC |
-| Fullscreen/focus reference behavior | Pinned Hyprland 0.57.2 guest probe `compat-court-1798353205` (real foot A/B/C; default minimal config vs unmodified pinned Omarchy config loaded read-only, `omarchy_config_ready=1`/empty configerrors) | **REFERENCE OBSERVED / PIKES D96 IMPLEMENTED** — pinned Omarchy config sets `misc:on_focus_under_fullscreen = int: 1 set: true`: explicit focus A from fullscreen B makes A `fullscreen=2` at 0,0 active and B `fullscreen=0` tiled; mapping C behind fullscreen B makes C `fullscreen=2` focused; focusing A transfers fullscreen to A and unfullscreens C. Default minimal Hyprland config sets option int 2 (`set: false`) and only unfullscreens B without transferring fullscreen. Pikes implements option-1 takeover atomically (explicit/window/cycle/directional/API focus, rollback and worker recovery) and retains D91's map-behind-fullscreen no-steal rule, an explicit documented difference from pinned Hyprland+Omarchy; limited probe scope, no full shell/IPC/Xwayland/physical-GPU parity claim |
+| Fullscreen/focus reference behavior | Pinned Hyprland 0.57.2 guest probe `compat-court-1798353205` (real foot A/B/C; default minimal config vs unmodified pinned Omarchy config loaded read-only, `omarchy_config_ready=1`/empty configerrors) | **REFERENCE OBSERVED / PIKES D96 IMPLEMENTED** — pinned Omarchy config sets `misc:on_focus_under_fullscreen = int: 1 set: true`: explicit focus A from fullscreen B makes A `fullscreen=2` at 0,0 active and B `fullscreen=0` tiled; mapping C behind fullscreen B makes C `fullscreen=2` focused; focusing A transfers fullscreen to A and unfullscreens C. Default minimal Hyprland config sets option int 2 (`set: false`) and only unfullscreens B without transferring fullscreen. Pikes implements option-1 takeover atomically (explicit/window/cycle/directional/API focus, rollback and worker recovery) and D102 also matches the observed mapping-C-while-fullscreen takeover atomically (new regular window fullscreen+focused, prior fullscreen cleared, one layout-intent gen; zero/exhausted usable area never steals), removing the former map-behind no-steal difference; limited probe scope, no full shell/IPC/Xwayland/physical-GPU parity claim |
 
 Executable contract lines live in `lab/compat_behavior_court.sh`
 (`./lab/run compat-behavior`, currently `result=OPEN open=9 pass=0`). Presence
@@ -438,5 +438,15 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   one bounded reference observation, not full Omarchy shell/Quickshell/IPC/
   autostart/Xwayland runtime or a Hyprland parity claim; the compat gate
   remains FAIL honestly. Pikes D96 implements the pinned-Omarchy option-1
-  fullscreen takeover while intentionally retaining its map-behind-fullscreen
-  no-steal rule (a documented difference).
+  fullscreen takeover and D102 extends it to mapping a new regular window
+  while fullscreen (matching the observed C-fullscreen/focused result), so the
+  former map-behind no-steal difference is removed. D99–D102 nested fixes add
+  no compatibility claim beyond the bounded guest court: epoch-fenced nested
+  input (same-executable allowlist + current-epoch single-use token, not a
+  same-uid sandbox), aggregate-only input logs, intentional parent/escape close
+  with explicit restart and bounded backpressure, scoped
+  `zwp_keyboard_shortcuts_inhibit_manager_v1` behavior verified against the
+  pinned Hyprland 0.57.2 guest parent, and three non-interchangeable
+  presentation evidence levels (never physical on software/nested/synthetic
+  guest paths). Real seat hotplug, parent backpressure induction and
+  old-worker SIGSTOP resumption in guest remain explicit gaps.
