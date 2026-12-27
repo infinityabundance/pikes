@@ -176,6 +176,7 @@ pub const ACTIONS: &[ActionDef] = &[
 pub enum ConfirmationLevel {
     Accepted,
     WorkerConfirmed,
+    ParentAcknowledged,
     ParentPresentationConfirmed,
     PhysicalPresentationConfirmed,
 }
@@ -185,6 +186,7 @@ impl ConfirmationLevel {
         match self {
             Self::Accepted => "accepted",
             Self::WorkerConfirmed => "worker_confirmed",
+            Self::ParentAcknowledged => "parent_acknowledged",
             Self::ParentPresentationConfirmed => "parent_presentation_confirmed",
             Self::PhysicalPresentationConfirmed => "physical_presentation_confirmed",
         }
@@ -193,6 +195,7 @@ impl ConfirmationLevel {
     pub const ALL: &'static [ConfirmationLevel] = &[
         Self::Accepted,
         Self::WorkerConfirmed,
+        Self::ParentAcknowledged,
         Self::ParentPresentationConfirmed,
         Self::PhysicalPresentationConfirmed,
     ];
@@ -201,6 +204,11 @@ impl ConfirmationLevel {
 /// True only if this checkout has real hardware-backed physical presentation
 /// evidence feeding the control plane. Software/nested/guest paths have none.
 pub const PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE: bool = false;
+/// True only when a parent-side presentation feedback protocol (for example
+/// wp_presentation/presentation-time) is actually bound and reported. This
+/// checkout binds none, so parent frame callback/buffer release is only
+/// `parent_acknowledged`, never `parent_presentation_confirmed`.
+pub const PARENT_PRESENTATION_EVIDENCE_AVAILABLE: bool = false;
 
 /// Closed error codes. Adding a code is a schema change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -995,6 +1003,7 @@ pub const INSPECT_SCENE_SCHEMA: SchemaDef = SchemaDef {
         f("scene_generation", "u64"),
         f("scene_acked_generation", "u64"),
         f("confirmation_level", "label"),
+        f("parent_acknowledged", "bool"),
         f("parent_presentation_confirmed", "bool"),
         f("physical_presentation_confirmed", "bool"),
         f("locked", "bool"),
@@ -1044,6 +1053,7 @@ pub const INSPECT_RENDERER_SCHEMA: SchemaDef = SchemaDef {
         f("scene_acked_generation", "u64"),
         f("presenter_closed", "bool"),
         f("worker_confirmed", "bool"),
+        f("parent_acknowledged", "bool"),
         f("parent_presentation_confirmed", "bool"),
         f("physical_presentation_confirmed", "bool"),
     ],
@@ -1239,6 +1249,7 @@ pub const SURFACE_EXPLAIN_SCHEMA: SchemaDef = SchemaDef {
         f("stack_index", "u64"),
         f("present_verified", "bool"),
         f("worker_confirmed", "bool"),
+        f("parent_acknowledged", "bool"),
         f("parent_presentation_confirmed", "bool"),
         f("physical_presentation_confirmed", "bool"),
         f("confirmation_level", "label"),
@@ -1450,6 +1461,7 @@ pub const APPLY_SCHEMA: SchemaDef = SchemaDef {
         f("committed_layout_generation", "u64"),
         f("scene_generation", "u64"),
         f("confirmation_level", "label"),
+        f("parent_acknowledged", "bool"),
         f("parent_presentation_confirmed", "bool"),
         f("physical_presentation_confirmed", "bool"),
         f("presented_verified", "bool"),
@@ -1478,6 +1490,7 @@ pub const ROLLBACK_SCHEMA: SchemaDef = SchemaDef {
         f("committed_layout_generation", "u64"),
         f("scene_generation", "u64"),
         f("confirmation_level", "label"),
+        f("parent_acknowledged", "bool"),
         f("parent_presentation_confirmed", "bool"),
         f("physical_presentation_confirmed", "bool"),
         f("presented_verified", "bool"),
@@ -2903,12 +2916,13 @@ mod tests {
             vec![
                 "accepted",
                 "worker_confirmed",
+                "parent_acknowledged",
                 "parent_presentation_confirmed",
                 "physical_presentation_confirmed"
             ]
         );
         assert_eq!(
-            confirmations[2]
+            confirmations[3]
                 .field("available")
                 .and_then(JsonValue::as_bool),
             Some(false)

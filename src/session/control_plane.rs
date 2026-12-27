@@ -19,9 +19,9 @@ use crate::core::control::{
     INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, MAX_CAPABILITIES_BYTES,
     MAX_CONTROL_RESPONSE_BYTES, MAX_EVENTS_BYTES, MAX_EVENT_RECORDS, MAX_INSPECT_BYTES,
     MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED, MAX_TRANSACTION_HISTORY,
-    MAX_WINDOWS_REPORTED, PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA, ROLLBACK_SCHEMA,
-    SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA, WINDOW_ENTRY_SCHEMA,
-    WORKSPACE_ENTRY_SCHEMA,
+    MAX_WINDOWS_REPORTED, PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
+    PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA, ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA,
+    SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA, WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
 };
 use crate::core::control_presentation::render_capabilities;
 use crate::core::journal::{
@@ -396,21 +396,28 @@ impl SessionState {
         b.label("target", "scene");
         b.u64("scene_generation", self.core.scene_generation);
         b.u64("scene_acked_generation", self.core.scene_acked_generation);
+        let accepted = self.core.scene_generation > 0;
         let worker_confirmed = self.core.phase == WorkerPhase::Running
-            && self.core.scene_generation > 0
+            && accepted
             && self.core.scene_acked_generation >= self.core.scene_generation;
-        let parent_confirmed = worker_confirmed && self.worker_parent_confirmed;
+        let parent_acknowledged = worker_confirmed && self.worker_parent_acknowledged;
         b.label(
             "confirmation_level",
-            if parent_confirmed {
-                ConfirmationLevel::ParentPresentationConfirmed.label()
+            if parent_acknowledged {
+                ConfirmationLevel::ParentAcknowledged.label()
             } else if worker_confirmed {
                 ConfirmationLevel::WorkerConfirmed.label()
+            } else if accepted {
+                ConfirmationLevel::Accepted.label()
             } else {
                 "unavailable"
             },
         );
-        b.bool("parent_presentation_confirmed", parent_confirmed);
+        b.bool("parent_acknowledged", parent_acknowledged);
+        b.bool(
+            "parent_presentation_confirmed",
+            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
+        );
         b.bool(
             "physical_presentation_confirmed",
             PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
@@ -481,14 +488,18 @@ impl SessionState {
         b.u64("scene_generation", self.core.scene_generation);
         b.u64("scene_acked_generation", self.core.scene_acked_generation);
         let worker_confirmed = self.core.presented_seq > 0;
-        let parent_confirmed = worker_confirmed && self.worker_parent_confirmed;
+        let parent_acknowledged = worker_confirmed && self.worker_parent_acknowledged;
         b.bool(
             "presenter_closed",
             self.core.phase == WorkerPhase::Degraded
                 && self.core.last_failure == Some(FailureReason::PresenterClosed),
         );
         b.bool("worker_confirmed", worker_confirmed);
-        b.bool("parent_presentation_confirmed", parent_confirmed);
+        b.bool("parent_acknowledged", parent_acknowledged);
+        b.bool(
+            "parent_presentation_confirmed",
+            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
+        );
         b.bool(
             "physical_presentation_confirmed",
             PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
@@ -919,15 +930,16 @@ impl SessionState {
             codes.push("present_verified");
             codes.push("worker_confirmed");
         }
-        let parent_confirmed = present_verified && self.worker_parent_confirmed;
-        if parent_confirmed {
-            codes.push("parent_presentation_confirmed");
+        let parent_acknowledged = present_verified && self.worker_parent_acknowledged;
+        if parent_acknowledged {
+            codes.push("parent_acknowledged");
         }
         codes.push("focus_reason");
         let unavailable = [
             "client_pixel_content",
             "layer_opacity_occlusion",
             "worker_internal_frame_state",
+            "parent_presentation_confirmed",
             "physical_presentation_confirmed",
         ];
         let mut rect_json = None;
@@ -964,15 +976,19 @@ impl SessionState {
         b.u64("stack_index", u64::from(stack_index.unwrap_or(0)));
         b.bool("present_verified", present_verified);
         b.bool("worker_confirmed", present_verified);
-        b.bool("parent_presentation_confirmed", parent_confirmed);
+        b.bool("parent_acknowledged", parent_acknowledged);
+        b.bool(
+            "parent_presentation_confirmed",
+            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
+        );
         b.bool(
             "physical_presentation_confirmed",
             PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
         );
         b.label(
             "confirmation_level",
-            if parent_confirmed {
-                ConfirmationLevel::ParentPresentationConfirmed.label()
+            if parent_acknowledged {
+                ConfirmationLevel::ParentAcknowledged.label()
             } else if present_verified {
                 ConfirmationLevel::WorkerConfirmed.label()
             } else {
@@ -1760,7 +1776,11 @@ impl SessionState {
                 ConfirmationLevel::Accepted.label()
             },
         );
-        b.bool("parent_presentation_confirmed", false);
+        b.bool("parent_acknowledged", false);
+        b.bool(
+            "parent_presentation_confirmed",
+            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
+        );
         b.bool(
             "physical_presentation_confirmed",
             PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
@@ -1990,7 +2010,11 @@ impl SessionState {
                 ConfirmationLevel::Accepted.label()
             },
         );
-        b.bool("parent_presentation_confirmed", false);
+        b.bool("parent_acknowledged", false);
+        b.bool(
+            "parent_presentation_confirmed",
+            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
+        );
         b.bool(
             "physical_presentation_confirmed",
             PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,

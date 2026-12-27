@@ -655,23 +655,28 @@ impl SessionState {
         out.push_str(&format!("commits={}\n", self.core.commits));
         out.push_str(&format!("rejected_commits={}\n", self.rejected_commits));
         out.push_str(&format!("presented_seq={}\n", self.core.presented_seq));
+        let accepted = self.core.scene_generation > 0 || self.core.commits > 0;
         let worker_confirmed = self.core.presented_seq > 0;
-        let parent_confirmed = worker_confirmed && self.worker_parent_confirmed;
+        let parent_acknowledged = worker_confirmed && self.worker_parent_acknowledged;
+        out.push_str(&format!("presentation_accepted={}\n", u8::from(accepted)));
         out.push_str(&format!(
             "presentation_worker_confirmed={}\n",
             u8::from(worker_confirmed)
         ));
         out.push_str(&format!(
-            "presentation_parent_presentation_confirmed={}\n",
-            u8::from(parent_confirmed)
+            "presentation_parent_acknowledged={}\n",
+            u8::from(parent_acknowledged)
         ));
+        out.push_str("presentation_parent_presentation_confirmed=0\n");
         out.push_str("presentation_physical_presentation_confirmed=0\n");
         out.push_str(&format!(
             "presentation_confirmation_level={}\n",
-            if parent_confirmed {
-                "parent_presentation_confirmed"
+            if parent_acknowledged {
+                "parent_acknowledged"
             } else if worker_confirmed {
                 "worker_confirmed"
+            } else if accepted {
+                "accepted"
             } else {
                 "unavailable"
             }

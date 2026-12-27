@@ -30,8 +30,9 @@
 //!   respected (active/inactive), and no inhibitor is requested when the
 //!   parent lacks the protocol or denies it.
 //! - `wl_surface.frame` callbacks / `wl_buffer.release` supply optional
-//!   parent-compositor presentation confirmation for a submitted frame; absent
-//!   evidence stays worker-confirmed only and never claims physical scanout.
+//!   parent-side acknowledgement for a submitted frame (parent_acknowledged at
+//!   most); no wp_presentation feedback is bound, so parent presentation
+//!   confirmation is unavailable and physical scanout is never claimed.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -896,7 +897,7 @@ struct NestedPresenter {
     input_escaped: Arc<AtomicBool>,
     input_thread: Option<JoinHandle<()>>,
     presents: u64,
-    last_parent_confirmed: bool,
+    last_parent_acknowledged: bool,
     close_reason: Option<&'static str>,
     flush_blocked: bool,
 }
@@ -1030,7 +1031,7 @@ impl NestedPresenter {
             input_escaped,
             input_thread,
             presents: 0,
-            last_parent_confirmed: false,
+            last_parent_acknowledged: false,
             close_reason: None,
             flush_blocked: false,
         };
@@ -1168,18 +1169,18 @@ impl NestedPresenter {
         self.flush_until(Instant::now() + PARENT_FLUSH_WAIT)?;
         self.presents = self.presents.saturating_add(1);
         let confirm_deadline = Instant::now() + PARENT_CONFIRM_WAIT;
-        let mut confirmed = self.state.confirmed_seq >= frame_seq;
-        while !confirmed && Instant::now() < confirm_deadline {
+        let mut acknowledged = self.state.confirmed_seq >= frame_seq;
+        while !acknowledged && Instant::now() < confirm_deadline {
             self.pump_once(5)?;
-            confirmed = self.state.confirmed_seq >= frame_seq;
+            acknowledged = self.state.confirmed_seq >= frame_seq;
         }
-        self.last_parent_confirmed = confirmed;
+        self.last_parent_acknowledged = acknowledged;
         if self.presents <= 3 || self.presents.is_multiple_of(50) {
             worker_note(&format!(
-                "presented count={} buffer={index} released={} parent_confirmed={}",
+                "presented count={} buffer={index} released={} parent_acknowledged={}",
                 self.presents,
                 self.state.released,
-                if confirmed { "yes" } else { "no" }
+                if acknowledged { "yes" } else { "no" }
             ));
         }
         Ok(())
@@ -1214,8 +1215,8 @@ impl FramePresenter for NestedPresenter {
         self.close_reason
     }
 
-    fn take_parent_confirmation(&mut self) -> bool {
-        std::mem::take(&mut self.last_parent_confirmed)
+    fn take_parent_acknowledgement(&mut self) -> bool {
+        std::mem::take(&mut self.last_parent_acknowledged)
     }
 }
 

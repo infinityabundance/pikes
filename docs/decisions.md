@@ -7093,14 +7093,18 @@ integration or model is implemented.
   2s flush/free-buffer deadlines; buffer release wait uses a bounded 1.2s
   window (raised from 0.3s for TCG parent latency) and doesn't turn temporary
   backpressure into a fatal error except on timeout. Published evidence uses
+  Published evidence originally used
   three distinct levels: `worker_confirmed` (local compose+submit ack),
-  `parent_presentation_confirmed` (only when the nested presenter actually
-  observes a parent `wl_surface.frame` callback or `wl_buffer.release` for
-  the submitted frame; reported in `PresentedStats` bit 3), and
+  `parent_presentation_confirmed` (parent `wl_surface.frame` callback or
+  `wl_buffer.release`, reported in `PresentedStats` bit 3), and
   `physical_presentation_confirmed` (always false/unavailable on software,
-  nested and synthetic guest paths). Status/inspect/capabilities/control-plane
-  vocabulary and receipt claims use the same levels; a frame without parent
-  confirmation stays worker_confirmed only; never physical.
+  nested and synthetic guest paths). **D108 supersedes this naming:** the
+  callback/release signal is `parent_acknowledged` (parent-side progress, not
+  display proof), `parent_presentation_confirmed` requires actual parent
+  presentation feedback (unavailable/never emitted here), and `accepted` is
+  exposed as its own distinct level. Status/inspect/capabilities/control-plane
+  vocabulary and receipt claims use the D108 five-level vocabulary; a frame
+  without parent acknowledgement stays worker_confirmed only; never physical.
 - **Evidence:** `src/backend/worker.rs` (close reason/take_parent_confirmation,
   presenter_close lab-hook fault with Ready/Hello ordering),
   `src/backend/nested_worker.rs` (`would_block_flush_is_pending_and_recovers_when_writable`
@@ -7112,13 +7116,13 @@ integration or model is implemented.
   (no auto-respawn for 350ms, epoch/restarts stable, retained authority
   connections/commits, held key released, old connection late events dropped,
   old token rejected, explicit restart new epoch/token restores committed
-  frame and input, worker_confirmed/parent=0/physical=0), all control_plane
-  tests updated to four confirmation names; guest `nested-court-1798379533`:
-  parent close + escape each no auto-respawn/recreation for 500ms with inner
-  preservation, explicit restart new outer window/byte-exact restore/typing
-  continued, and presentation evidence
-  `worker_confirmed=1 parent_presentation_confirmed=1 physical_presentation_confirmed=0
-  level=parent_presentation_confirmed`. **Gap/non-claim:** real parent
+  frame and input, worker_confirmed/parent_acknowledged=0/physical=0), all
+  control_plane tests updated to the D108 five confirmation names; guest
+  `nested-court-1798379533` historical: parent close + escape each no
+  auto-respawn/recreation for 500ms with inner preservation, explicit restart
+  new outer window/byte-exact restore/typing continued; D108 renames that
+  historical callback/release evidence to `parent_acknowledged` and records
+  parent presentation confirmation unavailable. **Gap/non-claim:** real parent
   backpressure induction in the guest is not performed; unit/full-pipe
   socketpair test covers classification and writable recovery, bounded
   deadline remains fatal per policy.
@@ -7284,3 +7288,93 @@ integration or model is implemented.
   instead of native-endian u32s, stale on float/fullscreen/unmap, or config
   bypasses atomic adapter validation; or budgets silently exceed ceilings
   without measured documentation.
+
+## D106 — Reducer-level lock admission rejects ordinary scene/config changes
+
+- **Context:** Reviewer P0 found that an adapter config reload could call
+  `wm_try_apply` without a locked check and reach ordinary visible-scene
+  admission/presentation while a secure lock scene was engaging/locked/lost.
+- **Decision:** Lock security is enforced in the deterministic reducer, not
+  only at callers: `SessionCore::apply_wm_transaction` and ordinary
+  `Event::Commit` return `StateError::Locked` (journal code 7) whenever
+  `lock_active` is true (Engaging/Locked/Lost) or a coalesced lock/unlock
+  override scene is pending. Callers may map the error (adapter install returns
+  `err install token=<t> reason=locked`; ordinary commits complete callbacks
+  and release snapshots without presentation). No ordinary WM/style/config/
+  scene target can replace or override the secure blank/lock frame while the
+  lock is active; lock-scene/UnlockScene/RetainCommit paths remain the only
+  lock-state scene ops. Lock-state worker recovery restores only the lock
+  scene. Policy for adapter style reload under lock: reject the whole install
+  (bindings + config) explicitly with `reason=locked`; rejected/deferred
+  semantics clear after authenticated `unlock_and_destroy` and a fresh
+  install commits atomically.
+- **Acceptance:** `tests/session_lock.rs` config reload during Engaging,
+  Locked, Lost and recovering (`restore_pause`) rejects with reason=locked and
+  exact blank/lock pixels, no added ordinary layer, unchanged style/bindings;
+  after authenticated unlock the install commits with exact bordered pixels;
+  existing lock courts remain green; `tests/architecture_budget.rs` and
+  default suite pass.
+- **Reverse if:** any ordinary scene/commit path can present while lock state
+  or override scene is active, or lock rejection can leave partial bindings/
+  config or require a caller-only guard.
+
+## D107 — Atomic binding + WM config install acknowledgement
+
+- **Context:** Reviewer P1 found that adapter `ok install` acknowledged a new
+  binding table before the accompanying WM config had necessarily been accepted
+  by scene admission, risking new bindings with old layout under backpressure.
+- **Decision:** The authority parses and validates a complete install at
+  `end` (`hello 3`, bounded records/config; `BindingTable::check` preserves
+  rejection counters/last error), stages one ready install, and admits a
+  changed `WmConfig` through the existing `wm_try_apply` scene-transaction
+  admission before committing `BindingTable::install` and answering. Locked/
+  override state -> `err install token=T reason=locked`; pre-existing pending
+  WM target or deferrable `InFlightFull`/`PendingCallbacksFull` -> `err install
+  token=T reason=deferred` with the admission-attempt pending target rolled
+  back; other rejection -> `reason=state_rejected`/validation label. Only an
+  accepted scene transaction commits bindings+config together and returns
+  `ok install token=.. gen=.. records=.. native=.. aliases=.. defaults=0`;
+  binding-only installs (unchanged config) touch no scene. No extra
+  transaction framework or adapter protocol revision is added; the adapter's
+  generation-bound alias/token activation remains gated on matching committed
+  ack, and a rejected/deferred reply keeps its last-known-good alias map and
+  authority table/config.
+- **Acceptance:** regression with `recv_pause` saturation fills the 64
+  in-flight budget, install rejects `deferred` with generation/records/config
+  unchanged, drain, then retry commits `ok` with one native binding, style and
+  exact bordered pixels; lock tests cover `reason=locked`; existing
+  `tests/compat_lua_adapter.rs` and `lua-adapter-court` green.
+- **Reverse if:** bindings can be active with a different accepted WM config,
+  deferred/rejected install leaves mixed state or a pending config-only target,
+  or ack precedes scene admission.
+
+## D108 — Five precise presentation evidence levels
+
+- **Context:** Reviewer P1 found nested `parent_presentation_confirmed` was
+  emitted from a parent frame callback or buffer release, which proves
+  parent-side progress, not displayed presentation.
+- **Decision:** Rename that evidence to `parent_acknowledged` (worker stats
+  `PresentedStats.parent_acknowledged`, nested log
+  `parent_acknowledged=`, status `presentation_parent_acknowledged`, control
+  `parent_acknowledged`) and adopt five closed levels: `accepted`
+  (authoritative transaction committed), `worker_confirmed` (worker completed
+  submission), `parent_acknowledged` (parent frame callback/buffer release),
+  `parent_presentation_confirmed` (actual parent presentation feedback such as
+  wp_presentation/presentation-time; unavailable and never emitted because
+  this checkout binds none), `physical_presentation_confirmed`
+  (hardware-backed; unavailable/always false on software/nested/synthetic
+  paths). Capabilities mark parent presentation feedback unavailable; control
+  inspect/explain retain explicit false `parent_presentation_confirmed` and
+  `physical_presentation_confirmed`; nested-court byte-exact screenshots are
+  integration evidence, not physical/parent presentation confirmation.
+- **Acceptance:** capability/control tests assert five levels and distinct
+  availability; nested court verifies status `presentation_accepted=1`,
+  `presentation_worker_confirmed=1`, `presentation_parent_acknowledged=1`,
+  `presentation_parent_presentation_confirmed=0`,
+  `presentation_physical_presentation_confirmed=0`, level
+  `parent_acknowledged`; `tests/control_plane.rs`, `tests/presenter_nested.rs`,
+  `tests/architecture_budget.rs` updated; no code claims parent presentation
+  or physical confirmation.
+- **Reverse if:** a real parent presentation feedback protocol is bound and
+  propagated with actual feedback evidence, or hardware-backed scanout/fence
+  evidence feeds the authority (each requires separate evidence and tests).

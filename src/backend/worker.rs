@@ -329,9 +329,10 @@ pub(crate) trait FramePresenter {
     fn close_reason(&self) -> Option<&'static str> {
         None
     }
-    /// Consume parent-compositor presentation confirmation for the submitted
-    /// frame (false when no parent evidence exists).
-    fn take_parent_confirmation(&mut self) -> bool {
+    /// Consume parent-compositor acknowledgement (frame callback/buffer
+    /// release) for the submitted frame (false when absent). This is not
+    /// proof of parent display presentation.
+    fn take_parent_acknowledgement(&mut self) -> bool {
         false
     }
 }
@@ -526,7 +527,7 @@ impl Worker {
         worker_send(self.ipc.as_fd(), msg, fds, &mut self.send_buf)
     }
 
-    fn take_presented_frame_confirmation(&mut self, stats: &mut PresentedStats) {
+    fn take_presented_frame_acknowledgement(&mut self, stats: &mut PresentedStats) {
         if !self.presented_frame_pending {
             return;
         }
@@ -534,14 +535,14 @@ impl Worker {
         if self
             .presenter
             .as_mut()
-            .is_some_and(|presenter| presenter.take_parent_confirmation())
+            .is_some_and(|presenter| presenter.take_parent_acknowledgement())
         {
-            stats.parent_presentation_confirmed = true;
+            stats.parent_acknowledged = true;
         }
     }
 
     fn send_completion(&mut self, seq: u64, mut stats: PresentedStats) -> WorkerResult<()> {
-        self.take_presented_frame_confirmation(&mut stats);
+        self.take_presented_frame_acknowledgement(&mut stats);
         send_completion_message(
             self.ipc.as_fd(),
             &mut self.send_buf,
@@ -885,7 +886,7 @@ impl Worker {
         seq: u64,
         mut stats: PresentedStats,
     ) -> WorkerResult<Option<String>> {
-        self.take_presented_frame_confirmation(&mut stats);
+        self.take_presented_frame_acknowledgement(&mut stats);
         report_presentation_with_fault(
             self.ipc.as_fd(),
             &mut self.send_buf,

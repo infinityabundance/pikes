@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use rustix::net::sockopt::socket_peercred;
 
-use super::SessionState;
+use super::{SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
     parse_action_token, validate_alias, BindingAction, BindingRecord, BindingTable,
     MAX_ALIAS_BYTES, MAX_BINDINGS,
@@ -37,6 +37,12 @@ struct PendingInstall {
     records: Vec<BindingRecord>,
     config: Vec<(String, String)>,
     error: Option<&'static str>,
+}
+
+struct ReadyInstall {
+    token: u64,
+    records: Vec<BindingRecord>,
+    config: WmConfig,
 }
 
 fn parse_color(value: &str) -> Result<u32, &'static str> {
@@ -113,6 +119,7 @@ pub(super) struct AdapterBridge {
     connection: Option<AdapterConnection>,
     bindings: BindingTable,
     config: WmConfig,
+    ready: Option<ReadyInstall>,
     accepted: u64,
     disconnects: u64,
     installs_ok: u64,
@@ -135,6 +142,7 @@ impl AdapterBridge {
             connection: None,
             bindings: BindingTable::new(),
             config: WmConfig::default(),
+            ready: None,
             accepted: 0,
             disconnects: 0,
             installs_ok: 0,
@@ -185,8 +193,32 @@ impl AdapterBridge {
         !self.bindings.is_installed()
     }
 
-    pub(super) fn config(&self) -> WmConfig {
-        self.config
+    fn take_ready(&mut self) -> Option<ReadyInstall> {
+        self.ready.take()
+    }
+
+    fn reject_ready(&mut self, token: u64, reason: &str) {
+        self.finish_rejected(token, reason);
+    }
+
+    fn commit_ready(&mut self, ready: ReadyInstall) {
+        match self.bindings.install(ready.records) {
+            Ok(summary) => {
+                self.config = ready.config;
+                self.installs_ok = self.installs_ok.saturating_add(1);
+                let response = format!(
+                    "ok install token={} gen={} records={} native={} aliases={} defaults={}\n",
+                    ready.token,
+                    summary.generation,
+                    summary.records,
+                    summary.native,
+                    summary.aliases,
+                    u8::from(self.bindings_defaults_active())
+                );
+                self.respond(&response);
+            }
+            Err(err) => self.finish_rejected(ready.token, err.label()),
+        }
     }
 
     fn installs_ok(&self) -> u64 {
@@ -367,6 +399,7 @@ impl AdapterBridge {
                     .as_mut()
                     .and_then(|conn| conn.pending.take())
                     .is_some();
+                let busy = self.ready.is_some();
                 if let Some(conn) = self.connection.as_mut() {
                     conn.pending = Some(PendingInstall {
                         token,
@@ -375,6 +408,8 @@ impl AdapterBridge {
                         config: Vec::new(),
                         error: if nested {
                             Some("nested_install")
+                        } else if busy {
+                            Some("busy")
                         } else {
                             error
                         },
@@ -483,6 +518,10 @@ impl AdapterBridge {
                     self.finish_rejected(pending.token, "record_count_mismatch");
                     return;
                 }
+                if self.ready.is_some() {
+                    self.finish_rejected(pending.token, "busy");
+                    return;
+                }
                 let config = match parse_adapter_config(&pending.config) {
                     Ok(config) => config,
                     Err(reason) => {
@@ -490,23 +529,15 @@ impl AdapterBridge {
                         return;
                     }
                 };
-                match self.bindings.install(pending.records) {
-                    Ok(summary) => {
-                        self.config = config;
-                        self.installs_ok = self.installs_ok.saturating_add(1);
-                        let response = format!(
-                            "ok install token={} gen={} records={} native={} aliases={} defaults={}\n",
-                            pending.token,
-                            summary.generation,
-                            summary.records,
-                            summary.native,
-                            summary.aliases,
-                            u8::from(self.bindings_defaults_active())
-                        );
-                        self.respond(&response);
-                    }
-                    Err(err) => self.finish_rejected(pending.token, err.label()),
+                if let Err(err) = self.bindings.check(&pending.records) {
+                    self.finish_rejected(pending.token, err.label());
+                    return;
                 }
+                self.ready = Some(ReadyInstall {
+                    token: pending.token,
+                    records: pending.records,
+                    config,
+                });
             }
             _ => self.respond("err unknown_command\n"),
         }
@@ -590,31 +621,64 @@ impl SessionState {
         self.adapter.accept();
     }
 
+    /// Admit one parsed adapter install atomically: a changed WM config is
+    /// accepted through the same WM/scene transaction admission before the
+    /// binding table commits and is acknowledged. Locked/backpressured config
+    /// changes are rejected together with their bindings (last-known-good
+    /// table and style remain); bindings-only installs touch no scene.
+    fn admit_adapter_install(&mut self, ready: ReadyInstall) {
+        let config = ready.config;
+        if self.wm.config() != config {
+            if self.core.lock_active()
+                || self.lock_phase != SessionLockPhase::Unlocked
+                || self.core.override_scene_pending()
+            {
+                self.adapter.reject_ready(ready.token, "locked");
+                return;
+            }
+            if self.pending_target.is_some() {
+                self.adapter.reject_ready(ready.token, "deferred");
+                return;
+            }
+            let mut candidate = self.wm.clone();
+            candidate.set_config(config);
+            match self.wm_try_apply(candidate, false) {
+                Ok(()) => {}
+                Err(StateError::Locked) => {
+                    self.adapter.reject_ready(ready.token, "locked");
+                    return;
+                }
+                Err(err) if Self::wm_error_deferrable(&err) => {
+                    // wm_try_apply created this pending target from a fresh WM
+                    // clone (no commit/removal resources): drop it so no
+                    // config-only target survives without its bindings.
+                    self.pending_target = None;
+                    self.adapter.reject_ready(ready.token, "deferred");
+                    return;
+                }
+                Err(_) => {
+                    self.adapter.reject_ready(ready.token, "state_rejected");
+                    return;
+                }
+            }
+        }
+        self.adapter.commit_ready(ready);
+    }
+
     pub(super) fn adapter_service(&mut self) {
         let before_ok = self.adapter.installs_ok();
         let before_rejected = self.adapter.installs_rejected();
         let before_generation = self.adapter.bindings_generation();
         self.adapter.service();
+        if let Some(ready) = self.adapter.take_ready() {
+            self.admit_adapter_install(ready);
+        }
         let ok_delta = self.adapter.installs_ok().saturating_sub(before_ok);
         let rejected_delta = self
             .adapter
             .installs_rejected()
             .saturating_sub(before_rejected);
         if ok_delta > 0 {
-            let config = self.adapter.config();
-            if self.wm.config() != config {
-                let mut candidate = self
-                    .pending_target
-                    .as_ref()
-                    .map(|pending| pending.wm.clone())
-                    .unwrap_or_else(|| self.wm.clone());
-                candidate.set_config(config);
-                if let Some(pending) = self.pending_target.as_mut() {
-                    pending.wm = candidate;
-                } else if let Err(err) = self.wm_try_apply(candidate, false) {
-                    self.set_last_error(format!("wm config deferred: {err:?}"));
-                }
-            }
             self.record_journal(JournalEvent::BindingTable {
                 outcome: if before_generation == 0 {
                     BindingTableOutcome::Installed

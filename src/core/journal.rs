@@ -329,6 +329,7 @@ pub enum StateErrorCode {
     InvalidGeometry = 4,
     SequenceExhausted = 5,
     EpochExhausted = 6,
+    Locked = 7,
 }
 
 pub fn failure_code(reason: FailureReason) -> FailureCode {
@@ -350,6 +351,7 @@ pub fn state_error_code(err: &StateError) -> StateErrorCode {
         StateError::InvalidGeometry => StateErrorCode::InvalidGeometry,
         StateError::SequenceExhausted => StateErrorCode::SequenceExhausted,
         StateError::EpochExhausted => StateErrorCode::EpochExhausted,
+        StateError::Locked => StateErrorCode::Locked,
     }
 }
 

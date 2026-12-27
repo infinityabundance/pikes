@@ -21,8 +21,9 @@ use super::control::{
     MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_EVENTS_BYTES, MAX_EVENT_RECORDS,
     MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED,
     MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, OPERATIONS,
-    PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA, ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA,
-    SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA, WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
+    PARENT_PRESENTATION_EVIDENCE_AVAILABLE, PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA,
+    ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA,
+    WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
 };
 
 pub const UNSUPPORTED_ACTIONS: &[&str] = &[
@@ -127,7 +128,7 @@ pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
     ),
     (
         "presentation",
-        "accepted_worker_parent_and_physical_confirmation_levels_are_distinct",
+        "accepted_worker_parent_acknowledged_parent_presentation_and_physical_levels_are_distinct",
     ),
     (
         "window_identity",
@@ -229,15 +230,22 @@ const CONFIRMATION_INFOS: &[ConfirmationInfo] = &[
         note: "Worker scene-ack covering committed scene generation with unchanged layout, session and intent; layout/security changes record presentation_superseded; local composition+submission only, never parent or physical.",
     },
     ConfirmationInfo {
-        name: "parent_presentation_confirmed",
+        name: "parent_acknowledged",
         source: "parent_compositor_frame_callback_or_buffer_release",
         available: cfg!(feature = "nested-presenter"),
         evidence: if cfg!(feature = "nested-presenter") {
-            "worker_reported_parent_compositor_confirmation_for_submission"
+            "worker_reported_parent_compositor_acknowledgement_for_submission"
         } else {
             "not_available_without_nested_presenter_feature"
         },
-        note: "Reported only when the replaceable parent-Wayland presenter receives a parent frame callback or wl_buffer release for the submitted frame; unavailable when absent; never physical.",
+        note: "Parent-side progress (frame callback or wl_buffer release) for the submitted frame; absent evidence stays worker_confirmed; never proof of display or physical scanout.",
+    },
+    ConfirmationInfo {
+        name: "parent_presentation_confirmed",
+        source: "parent_compositor_presentation_feedback_protocol",
+        available: PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
+        evidence: "not_available_parent_presentation_feedback_protocol_not_bound",
+        note: "Requires actual parent presentation feedback (for example wp_presentation/presentation-time) where the parent supports it; this checkout binds none, so never emitted.",
     },
     ConfirmationInfo {
         name: "physical_presentation_confirmed",
@@ -360,63 +368,7 @@ pub fn render_capabilities() -> String {
     let limits_json = limits.finish().unwrap_or_else(|_| "{}".to_string());
     let mut generation = SchemaBuilder::new(&CAPABILITY_GENERATION_SCHEMA);
     for &(key, value) in GENERATION_SEMANTICS {
-        match key {
-            "counter" => {
-                generation.label("counter", value);
-            }
-            "layout_counter" => {
-                generation.label("layout_counter", value);
-            }
-            "presentation_counter" => {
-                generation.label("presentation_counter", value);
-            }
-            "property" => {
-                generation.label("property", value);
-            }
-            "session_counter" => {
-                generation.label("session_counter", value);
-            }
-            "inspect" => {
-                generation.label("inspect", value);
-            }
-            "layout_advances_on" => {
-                generation.label("layout_advances_on", value);
-            }
-            "layout_excluded" => {
-                generation.label("layout_excluded", value);
-            }
-            "precondition" => {
-                generation.label("precondition", value);
-            }
-            "session_precondition" => {
-                generation.label("session_precondition", value);
-            }
-            "validate_check" => {
-                generation.label("validate_check", value);
-            }
-            "stale_error" => {
-                generation.label("stale_error", value);
-            }
-            "stale_session_error" => {
-                generation.label("stale_session_error", value);
-            }
-            "validate_prediction" => {
-                generation.label("validate_prediction", value);
-            }
-            "presentation" => {
-                generation.label("presentation", value);
-            }
-            "window_identity" => {
-                generation.label("window_identity", value);
-            }
-            "presentation_binding" => {
-                generation.label("presentation_binding", value);
-            }
-            "presentation_outcomes" => {
-                generation.label("presentation_outcomes", value);
-            }
-            _ => {}
-        }
+        generation.label(key, value);
     }
     let generation_json = generation.finish().unwrap_or_else(|_| "{}".to_string());
     let mut authorization = SchemaBuilder::new(&CAPABILITY_AUTHORIZATION_SCHEMA);

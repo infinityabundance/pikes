@@ -1378,6 +1378,128 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
 }
 
 #[cfg(feature = "lab-hooks")]
+#[test]
+fn adapter_config_install_rejected_deferred_under_backpressure_then_commits_atomically() {
+    let mut sess = SessionProc::launch_wm(10000, 3000, Some("recv_pause"));
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    let color = [0x10, 0x20, 0x30, 0xFF];
+    for _ in 0..64 {
+        a.begin_solid(color, 320, 240).expect("backpressure commit");
+    }
+    let full = sess.wait_status(
+        |s| s.get("in_flight").is_some_and(|v| v == "64"),
+        T,
+        "in-flight budget full",
+    );
+    assert_eq!(full["pending_callbacks"], "64");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "recv_pause marker missing");
+    let lines = [
+        "cfg general.layout dwindle",
+        "cfg general.gaps_in 5",
+        "cfg general.gaps_out 10",
+        "cfg general.border_size 2",
+        "cfg general.col.active_border.colors.1 rgba(33ccffee)",
+        "cfg general.col.inactive_border rgba(595959aa)",
+        "rec 64 28 native focus_next",
+    ];
+    assert_eq!(
+        install_records(&mut client, 1, &lines),
+        "err install token=1 reason=deferred\n"
+    );
+    let st = sess.status();
+    assert_eq!(st["bindings_installed"], "0");
+    assert_eq!(st["bindings_generation"], "0");
+    assert_eq!(st["bindings_records"], "0");
+    assert_eq!(st["adapter_installs_ok"], "0");
+    assert_eq!(st["adapter_installs_rejected"], "1");
+    assert_eq!(st["wm_gaps_in"], "0");
+    assert_eq!(st["wm_border_size"], "0");
+    assert_eq!(st["wm_tx_pending"], "0");
+    assert_eq!(st["in_flight"], "64");
+
+    sess.release_fault();
+    let drained = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "backpressure drained",
+    );
+    assert_eq!(drained["bindings_installed"], "0");
+    assert_eq!(drained["wm_gaps_in"], "0");
+    assert_eq!(drained["wm_border_size"], "0");
+    let layout = parse_wm_layout(&drained).expect("drained layout");
+    assert_eq!(layout.len(), 1);
+    assert_eq!(
+        (layout[0].x, layout[0].y, layout[0].tile_w, layout[0].tile_h),
+        (0, 0, 320, 240)
+    );
+    let unbordered = expected_solid_scene_with_borders(&[(
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color,
+        },
+        None,
+    )]);
+    sess.wait_output_raw(1, &unbordered, T, "drained unbordered frame");
+
+    assert_eq!(
+        install_records(&mut client, 2, &lines),
+        "ok install token=2 gen=1 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    let applied = sess.wait_status(
+        |s| {
+            s.get("wm_gaps_in").is_some_and(|v| v == "5")
+                && s.get("bindings_installed").is_some_and(|v| v == "1")
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    l.len() == 1
+                        && l[0].x == 12
+                        && l[0].y == 12
+                        && l[0].tile_w == 296
+                        && l[0].tile_h == 216
+                })
+        },
+        T,
+        "atomic config and binding commit after drain",
+    );
+    assert_eq!(applied["wm_gaps_out"], "10");
+    assert_eq!(applied["wm_border_size"], "2");
+    assert_eq!(applied["bindings_generation"], "1");
+    assert_eq!(applied["bindings_records"], "1");
+    assert_eq!(applied["bindings_native"], "1");
+    assert_eq!(applied["bindings_aliases"], "0");
+    assert_eq!(applied["adapter_installs_ok"], "1");
+    assert_eq!(applied["adapter_installs_rejected"], "1");
+    let bordered = expected_solid_scene_with_borders(&[(
+        SolidLayer {
+            x: 12,
+            y: 12,
+            tile_w: 296,
+            tile_h: 216,
+            src_w: 320,
+            src_h: 240,
+            color,
+        },
+        Some((2, 0x33ccff)),
+    )]);
+    sess.wait_output_raw(1, &bordered, T, "post-drain bordered pixels");
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(feature = "lab-hooks")]

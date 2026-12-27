@@ -234,37 +234,38 @@ impl BindingTable {
         }
     }
 
+    /// Validate records without mutating an installed table; failures count
+    /// toward the rejection diagnostics and retain the previous last error.
+    pub fn check(&mut self, records: &[BindingRecord]) -> Result<(), BindError> {
+        Self::validate_all(records).inspect_err(|err| {
+            self.rejected = self.rejected.saturating_add(1);
+            self.last_error = Some(err.label());
+        })
+    }
+
     /// Validate and atomically install a complete configured record set.
     /// On any validation failure the previous records and counters remain.
     pub fn install(&mut self, records: Vec<BindingRecord>) -> Result<InstallSummary, BindError> {
-        match Self::validate_all(&records) {
-            Ok(()) => {
-                let mut records = records;
-                records.sort_unstable_by_key(|r| packed_key(r.keycode, r.modifiers));
-                let native = records
-                    .iter()
-                    .filter(|r| matches!(r.action, BindingAction::Native(_)))
-                    .count();
-                let aliases = records.len() - native;
-                self.records = records;
-                self.installed = true;
-                self.generation = self.generation.saturating_add(1);
-                self.native = native;
-                self.aliases = aliases;
-                self.last_error = None;
-                Ok(InstallSummary {
-                    generation: self.generation,
-                    records: self.records.len(),
-                    native,
-                    aliases,
-                })
-            }
-            Err(err) => {
-                self.rejected = self.rejected.saturating_add(1);
-                self.last_error = Some(err.label());
-                Err(err)
-            }
-        }
+        self.check(&records)?;
+        let mut records = records;
+        records.sort_unstable_by_key(|r| packed_key(r.keycode, r.modifiers));
+        let native = records
+            .iter()
+            .filter(|r| matches!(r.action, BindingAction::Native(_)))
+            .count();
+        let aliases = records.len() - native;
+        self.records = records;
+        self.installed = true;
+        self.generation = self.generation.saturating_add(1);
+        self.native = native;
+        self.aliases = aliases;
+        self.last_error = None;
+        Ok(InstallSummary {
+            generation: self.generation,
+            records: self.records.len(),
+            native,
+            aliases,
+        })
     }
 
     fn validate_all(records: &[BindingRecord]) -> Result<(), BindError> {

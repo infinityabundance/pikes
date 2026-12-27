@@ -81,9 +81,10 @@ pub struct PresentedStats {
     pub full_recompose: bool,
     pub damage_recompose: bool,
     pub skipped_compose: bool,
-    /// Parent compositor confirmed this submission (frame callback done or
+    /// Parent compositor acknowledged this submission (frame callback done or
     /// buffer release) when a parent-Wayland presenter supplies that evidence.
-    pub parent_presentation_confirmed: bool,
+    /// This is parent-side progress, not proof of parent display/presentation.
+    pub parent_acknowledged: bool,
 }
 
 impl PresentedStats {
@@ -98,7 +99,7 @@ impl PresentedStats {
             full_recompose: true,
             damage_recompose: false,
             skipped_compose: false,
-            parent_presentation_confirmed: false,
+            parent_acknowledged: false,
         }
     }
 
@@ -109,7 +110,7 @@ impl PresentedStats {
             full_recompose: false,
             damage_recompose: false,
             skipped_compose: true,
-            parent_presentation_confirmed: false,
+            parent_acknowledged: false,
         }
     }
 
@@ -120,7 +121,7 @@ impl PresentedStats {
             full_recompose: false,
             damage_recompose: true,
             skipped_compose: false,
-            parent_presentation_confirmed: false,
+            parent_acknowledged: false,
         }
     }
 
@@ -128,7 +129,7 @@ impl PresentedStats {
         u32::from(self.full_recompose)
             | (u32::from(self.damage_recompose) << 1)
             | (u32::from(self.skipped_compose) << 2)
-            | (u32::from(self.parent_presentation_confirmed) << 3)
+            | (u32::from(self.parent_acknowledged) << 3)
     }
 }
 
@@ -911,7 +912,7 @@ pub fn decode_message(
                 full_recompose: flags & 1 != 0,
                 damage_recompose: flags & 2 != 0,
                 skipped_compose: flags & 4 != 0,
-                parent_presentation_confirmed: flags & 8 != 0,
+                parent_acknowledged: flags & 8 != 0,
             };
             Message::Presented {
                 epoch,
@@ -1085,7 +1086,7 @@ mod tests {
             full_recompose: false,
             damage_recompose: true,
             skipped_compose: false,
-            parent_presentation_confirmed: true,
+            parent_acknowledged: true,
         };
         let msg = Message::Presented {
             epoch: 1,

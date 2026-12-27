@@ -7772,7 +7772,8 @@ no network in execution containers, no Python.
 - **Logging redaction (D100):** nested worker logs contain only aggregate
   `input_summary key_events=... modifier_events=... motion_events=...
   button_events=... axis_events=... released=... dropped=... inhibitor_*`
-  and `presented count/buffer/released/parent_confirmed` outcomes; raw parent
+  and `presented count/buffer/released/parent_acknowledged` outcomes (D108
+  rename; historical D100 log used `parent_confirmed`); raw parent
   keycode/modifier logs removed; nested-input fixture emits only
   `key/tap/btn/rel/wheel commands=N`; status exposes `pointer_inside` and
   `modifiers_active` booleans instead of coordinates/modifier bitmask; status
@@ -7815,14 +7816,19 @@ no network in execution containers, no Python.
   lifecycle only — explicit gap).
 - **Presentation evidence levels (D101):** `status`/inspect/capabilities use
   four distinct levels (`accepted`, `worker_confirmed`,
-  `parent_presentation_confirmed`, `physical_presentation_confirmed`). Nested
+  `parent_presentation_confirmed`, `physical_presentation_confirmed`;
+  D108 later renamed callback/release evidence to `parent_acknowledged` and
+  marked parent presentation feedback unavailable). Nested
   worker only sets parent confirmation when a parent `wl_surface.frame`
   callback or `wl_buffer.release` is actually observed for a submitted frame;
   skipped completions neither consume nor claim parent confirmation. Default
   software tests assert `worker_confirmed` with parent=0/physical=0; guest
   nested court receipt records `presentation_evidence worker_confirmed=1
   parent_presentation_confirmed=1 physical_presentation_confirmed=0
-  level=parent_presentation_confirmed parent_confirmation_source=wl_surface_frame_callback_or_wl_buffer_release`.
+  level=parent_presentation_confirmed parent_confirmation_source=wl_surface_frame_callback_or_wl_buffer_release`
+  (historical D99 keys; D108 renames to
+  `accepted=1 worker_confirmed=1 parent_acknowledged=1
+  parent_presentation_confirmed=0 physical=0 level=parent_acknowledged`).
   Physical presentation is unavailable and always false on software/nested/
   synthetic guest paths.
 - **Fullscreen map takeover (D102):** New presentable regular window mapped
@@ -7993,3 +7999,126 @@ no network in execution containers, no Python.
   animation/rules/monitors, no Omarchy shell/Hyprland IPC/Xwayland/PAM/seat/
   logind/physical GPU; reference differential limited to 320×240 N=1..5
   pinned Omarchy config probe.
+
+## D106–D108 reducer lock admission, atomic adapter install ack and precise presentation evidence levels (fresh bounded lab)
+
+- **Implemented/root-cause fixes:** (D106) `SessionCore::apply_wm_transaction`
+  and ordinary `Event::Commit` reject with `StateError::Locked` (journal state
+  error code 7) whenever `lock_active` (Engaging/Locked/Lost) or a coalesced
+  lock/unlock override scene is pending; no ordinary WM/style/config/scene
+  target or presentation effect can replace the secure blank/lock scene, and
+  lock-state worker recovery restores only the lock scene. Adapter config
+  reload under lock rejects the whole binding+config install with
+  `err install token=<t> reason=locked` and retains last-known-good.
+  (D107) Adapter `end` validates all records/config (`BindingTable::check` +
+  closed config parse), stages exactly one ready install, and the authority
+  admits a changed `WmConfig` through the existing `wm_try_apply` WM/scene
+  transaction before committing `BindingTable::install` and responding `ok
+  install ...`; locked/override -> `reason=locked`, pre-existing pending WM
+  target or deferrable `InFlightFull`/`PendingCallbacksFull` ->
+  `reason=deferred` with the admission-attempt pending target rolled back,
+  other rejection -> `reason=state_rejected`/validation label. Binding-only
+  installs (unchanged config) touch no scene; no mixed new-bindings/old-layout
+  or old-bindings/new-layout state exists; last-known-good aliases/table/config
+  remain on rejection and retry commits together. (D108) Five closed levels:
+  `accepted` (authority committed), `worker_confirmed` (worker submitted),
+  `parent_acknowledged` (parent frame callback/buffer release; worker
+  `PresentedStats.parent_acknowledged`, nested log `parent_acknowledged=`,
+  status/control `parent_acknowledged`), `parent_presentation_confirmed`
+  (actual parent presentation feedback protocol; unavailable/never emitted
+  because none is bound; `PARENT_PRESENTATION_EVIDENCE_AVAILABLE=false`), and
+  `physical_presentation_confirmed` (unavailable/always false). Status adds
+  `presentation_accepted`/`presentation_parent_acknowledged` and keeps
+  `presentation_parent_presentation_confirmed=0`/
+  `presentation_physical_presentation_confirmed=0`; control inspect/explain/
+  apply/rollback and capabilities expose the five levels with accurate
+  availability; nested byte-exact screenshots are integration evidence only.
+- **Lock-state config reload matrix (`tests/session_lock.rs`, exact pixels):**
+  Engaging (before lock ack/commit): install rejected `reason=locked`, output
+  exact opaque secure blank, lock_content_layers=0, config/bindings unchanged,
+  no pending WM target. Locked (lock surface committed, `locked` sent): install
+  rejected `reason=locked`, output exact LOCK_COL, hidden ordinary commit
+  retained but output stays LOCK_COL, config/bindings unchanged. Lost (owner
+  disconnect with retained content): rejected `reason=locked`, output exact
+  LOCK_COL after ordinary hidden commit. Recovering (`restore_pause` on killed
+  worker while locked): rejected `reason=locked` while paused/recovering with
+  output exact restored LOCK_COL and lock_verified=0, second rejection after
+  recovery, then authenticated `unlock_and_destroy` restores ordinary frame
+  and the same style install returns `ok install token=.. gen=1 records=1
+  native=1 aliases=0 defaults=0` with exact bordered 12,12 296×216
+  `33ccff` pixels. Existing lock-court `lock-court-1798389676` 4/4 PASS
+  (duplicate completion, unlock-transition kill, saturation 80 submitted/64
+  accepted/16 rejected, monitors forbidden=0).
+- **Backpressure install matrix (`tests/compat_lua_adapter.rs`, `recv_pause`):**
+  64 rapid window commits fill `in_flight=64`/`pending_callbacks=64`; style+binding install returns `err install token=1
+  reason=deferred`, `bindings_installed=0`, `bindings_generation=0`,
+  `bindings_records=0`, `adapter_installs_ok=0`, `rejected=1`, gaps/border 0,
+  `wm_tx_pending=0`, in_flight still 64. Release fault -> drain to in_flight=0/
+  pending_callbacks=0 with layout still 0,0 320×240 and exact unbordered
+  pixels, binding/config legacy state unchanged; retry same install returns
+  `ok install token=2 gen=1 records=1 native=1 aliases=0 defaults=0`, style
+  applied (x=12,y=12,296×216, gaps 5/10, border 2) and exact bordered
+  `33ccff` pixels. Existing `tests/compat_lua_adapter.rs` 16 default cases
+  and `lua-adapter-court-1798389681` 1/1 PASS (102 records=44 native+58
+  aliases, 150 skips, pinned 5/10/2 33ccff/595959).
+- **Presentation evidence tests:** default `test-1798389497` 335 passed / 0
+  failed / 32 ignored; `architecture_budget`/`control_plane` assert five
+  names `accepted`, `worker_confirmed`, `parent_acknowledged`,
+  `parent_presentation_confirmed`, `physical_presentation_confirmed` and
+  parent-ack availability only with `nested-presenter`,
+  parent-presentation evidence unavailable
+  (`not_available_parent_presentation_feedback_protocol_not_bound`), physical unavailable; paused
+  worker inspect scene now reports `accepted` (not `unavailable`) until
+  worker ack; `presenter_nested` asserts `presentation_accepted=1`,
+  worker_confirmed=1, parent_acknowledged=0, parent_presentation_confirmed=0,
+  physical=0 without parent feature. Guest `nested-court-1798390237` PASS
+  (seed 20261225, guest wall 161 s, 17 screenshots, 54 transcript lines)
+  records `presentation_evidence accepted=1 worker_confirmed=1
+  parent_acknowledged=1 parent_presentation_confirmed=0
+  physical_presentation_confirmed=0 level=parent_acknowledged
+  acknowledgement_source=wl_surface_frame_callback_or_wl_buffer_release
+  parent_presentation_feedback=unavailable` and preserves outer-vs-inner
+  byte-exact pixels; synthetic guest Hyprland 0.57.2 + llvmpipe + virtio-gpu
+  under QEMU TCG only.
+- **Fresh validation/artifacts:** doctor (`doctor-1798389377`); fmt-fix/fmt
+  (`fmt-fix-1798389494`, `fmt-1798389496`); clippy (`clippy-1798389395`),
+  seam (`seam-1798389781` 15/15), gl-seam (`gl-seam-1798389796` 6/6),
+  nested-feature clippy (`shell-1798390236`);
+  faults (`faults-1798389674` 101/101 copy + 101/101 arena); courts PASS
+  app (`app-court-1798389700` 2/2), wm (`wm-court-1798389701` 2/2), layer
+  (`layer-court-1798389702` 2/2), lock (`lock-court-1798389676` 4/4),
+  fallback (`fallback-court-1798389702` 7/7), omarchy
+  (`omarchy-court-1798389701` 1/1), session-fallback
+  (`session-fallback-court-1798389703` 13/13), control-plane
+  (`control-plane-court-1798389687` 4/4), lua-adapter
+  (`lua-adapter-court-1798389681` 1/1), native-commands
+  (`native-commands-court-1798389686` 1/1); integrated suite
+  (`faults-extended-1798389831`) PASS 100,000/100,000 in 391.6 s (full
+  integrated suite ran instead of requested 1,000 smoke; 7 courts incl.
+  lock 15,000 + loss/takeover 10,000; forbidden_frames_total=0); TCG
+  `drm-session-court-1798389830 --count 2` PASS (synthetic guest
+  VKMS/writeback only); budget `budget-1798389729` PASS, footprint
+  `footprint-1798389730` PASS, perf-court `perf-court-1798389783` PASS,
+  bench `bench-1798389784` 17/17 PASS.
+- **Budgets (fresh):** authority **29,215/29,250 SLOC** in 37 files (35
+  headroom, unchanged ceiling; `session/mod.rs` raw 6,473/6,600; focused
+  control.rs 2,563/2,650, control_presentation.rs 416/475,
+  control_plane.rs 1,962/1,980, control_cli.rs 790/820); renderer
+  1,787/1,800; nested presenter 1,133/1,200; adapter Rust 1,599/1,600
+  (bin 790 + protocol 809); shim 753/800; deployment 33,734/34,000;
+  ready RSS 4,796/6,144 KiB, baseline 4,604 KiB, idle 0/0; footprint
+  authority 29,177,496 B unstripped / **3,024,976 B** stripped, adapter
+  2,074,800/615,176 B, combined stripped **3,640,152/4,194,304 B**, deps
+  64 normal/70 all/125 lock, hook strings absent; perf-court separate PASS
+  (worst pooled frame p50 delta ~222 µs, worst-trial p99 ~510 µs, 0 errors,
+  min ~2,676 frames/s / ~24.3k control req/s). No ceiling was raised and
+  no code was moved out to game counters; duplicated capabilities generation
+  rendering was consolidated (-48 SLOC in control_presentation.rs).
+- **Remaining unverified / NOT RUN:** legacy headless 100k suite NOT RUN
+  (recovery/epoch/fencing state machines unchanged; `faults` 101/101 and
+  integrated 100,000/100,000 pass); no physical presentation confirmation,
+  no parent presentation feedback (no protocol bound), nested-court
+  screenshots not physical/parent presentation evidence; synthetic guest
+  Hyprland/llvmpipe/virtio-gpu under QEMU TCG only; no full Omarchy shell/
+  Hyprland IPC/Xwayland/PAM/seat/logind/physical GPU; no LLM/model/provider;
+  release compat gate not rerun (separate command; honest FAIL/OPEN).

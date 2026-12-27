@@ -182,9 +182,11 @@ fn presenter_intentional_close_stops_recovery_and_restarts_only_explicitly() {
     );
     assert_eq!(st["presenter_closed"], "0");
     assert_eq!(st["presentation_confirmation_level"], "worker_confirmed");
+    assert_eq!(st["presentation_parent_acknowledged"], "0");
     assert_eq!(st["presentation_parent_presentation_confirmed"], "0");
     assert_eq!(st["presentation_physical_presentation_confirmed"], "0");
     assert_eq!(st["presentation_worker_confirmed"], "1");
+    assert_eq!(st["presentation_accepted"], "1");
     assert!(
         sess.ctl("restart-presenter").starts_with("err"),
         "restart-presenter must be rejected outside intentional close"
@@ -221,6 +223,8 @@ fn presenter_intentional_close_stops_recovery_and_restarts_only_explicitly() {
     assert_eq!(st["active_connection_ids"], active_before);
     assert_eq!(st["accepted_connections"], accepted_before);
     assert_eq!(st["presentation_confirmation_level"], "worker_confirmed");
+    assert_eq!(st["presentation_parent_acknowledged"], "0");
+    assert_eq!(st["presentation_parent_presentation_confirmed"], "0");
     assert_eq!(st["presentation_physical_presentation_confirmed"], "0");
     assert_eq!(st["presented_seq"], presented_before);
     let epoch_closed: u64 = st["epoch"].parse().expect("closed epoch");

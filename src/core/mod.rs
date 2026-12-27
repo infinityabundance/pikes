@@ -250,6 +250,7 @@ pub enum StateError {
     InvalidGeometry,
     SequenceExhausted,
     EpochExhausted,
+    Locked,
 }
 
 /// Validated inputs to the deterministic reducer.
@@ -677,6 +678,9 @@ impl SessionCore {
                 self.active.remove(&connection);
             }
             Event::Commit { layer } => {
+                if self.lock_active || self.pending_override_scene.is_some() {
+                    return Err(StateError::Locked);
+                }
                 layer.validate()?;
                 if !self.scene.contains_key(&layer.surface)
                     && self.regular_scene_len() >= MAX_LAYERS
@@ -1117,6 +1121,9 @@ impl SessionCore {
         visible: Vec<Layer>,
         callback_pending: bool,
     ) -> Result<Vec<Effect>, StateError> {
+        if self.lock_active || self.pending_override_scene.is_some() {
+            return Err(StateError::Locked);
+        }
         let mut effects = Vec::new();
         if visible.len() > MAX_LAYERS || remove.len() > MAX_LAYERS {
             return Err(StateError::LayerLimit);

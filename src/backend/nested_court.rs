@@ -413,6 +413,10 @@ impl Court {
                 && closed
                     .get("presentation_parent_presentation_confirmed")
                     .map(String::as_str)
+                    == Some("0")
+                && closed
+                    .get("presentation_parent_acknowledged")
+                    .map(String::as_str)
                     == Some("0"),
             format!("{what}: presenter close overclaimed presentation evidence: {closed:?}"),
         )?;
@@ -2389,22 +2393,28 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
         court.verify_outer_matches_inner("after-abc", &abc_frame)?;
         let evidence = court.wait_status(
             Duration::from_secs(15),
-            "parent presentation confirmation evidence",
+            "parent acknowledgement evidence",
             |s| {
-                s.get("presentation_worker_confirmed").map(String::as_str) == Some("1")
-                    && s.get("presentation_parent_presentation_confirmed")
+                s.get("presentation_accepted").map(String::as_str) == Some("1")
+                    && s.get("presentation_worker_confirmed").map(String::as_str) == Some("1")
+                    && s.get("presentation_parent_acknowledged")
                         .map(String::as_str)
                         == Some("1")
+                    && s.get("presentation_parent_presentation_confirmed")
+                        .map(String::as_str)
+                        == Some("0")
                     && s.get("presentation_physical_presentation_confirmed")
                         .map(String::as_str)
                         == Some("0")
                     && s.get("presentation_confirmation_level").map(String::as_str)
-                        == Some("parent_presentation_confirmed")
+                        == Some("parent_acknowledged")
             },
         )?;
         court.record(&format!(
-            "presentation_evidence worker_confirmed={:?} parent_presentation_confirmed={:?} physical_presentation_confirmed={:?} level={:?} parent_confirmation_source=wl_surface_frame_callback_or_wl_buffer_release",
+            "presentation_evidence accepted={:?} worker_confirmed={:?} parent_acknowledged={:?} parent_presentation_confirmed={:?} physical_presentation_confirmed={:?} level={:?} acknowledgement_source=wl_surface_frame_callback_or_wl_buffer_release parent_presentation_feedback=unavailable",
+            evidence.get("presentation_accepted"),
             evidence.get("presentation_worker_confirmed"),
+            evidence.get("presentation_parent_acknowledged"),
             evidence.get("presentation_parent_presentation_confirmed"),
             evidence.get("presentation_physical_presentation_confirmed"),
             evidence.get("presentation_confirmation_level")

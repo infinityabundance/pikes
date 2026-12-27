@@ -318,6 +318,7 @@ fn dependency_and_protocol_freeze_budgets_hold() {
         vec![
             "accepted",
             "worker_confirmed",
+            "parent_acknowledged",
             "parent_presentation_confirmed",
             "physical_presentation_confirmed"
         ]

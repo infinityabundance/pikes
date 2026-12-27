@@ -63,7 +63,7 @@ move/workspace transaction), `layout.swap_window`, `focus.window`,
 authority-state/layout/presentation generations, bounded rollback history,
 session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
-`accepted`/`worker_confirmed`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
+`accepted`/`worker_confirmed`/`parent_acknowledged`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
 confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference and repeated statistical
@@ -346,10 +346,13 @@ This is not a daily-driver compositor yet.
   `capabilities` also exposes the local same-UID private-socket CLI trust
   boundary (no delegated/scoped agent permissions implemented/advertised),
   frozen six operations and `confirmation_levels` (`accepted`,
-  `worker_confirmed` available; `parent_presentation_confirmed` available only
-  with the non-default nested-presenter feature from actual parent frame
-  callbacks/wl_buffer releases; `physical_presentation_confirmed` unavailable/
-  never emitted on software headless, nested or synthetic guest paths);
+  `worker_confirmed` available; `parent_acknowledged` available only with the
+  non-default nested-presenter feature from actual parent frame callbacks/
+  wl_buffer releases (parent-side progress, not display proof);
+  `parent_presentation_confirmed` unavailable/never emitted because no parent
+  presentation feedback protocol is bound; `physical_presentation_confirmed`
+  unavailable/never emitted on software headless, nested or synthetic guest
+  paths);
   `apply` accepts the eight closed action forms (`move`, `swap --direction`,
   `focus`, `focus-direction --direction`, `workspace N`, `float`,
   `fullscreen`, `close`, or canonical action JSON) with explicit targets and
@@ -1733,7 +1736,7 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   protocol present, focused `SUPER+G` reaches nested Pikes without executing
   parent binding, inhibitor released on close, parent close/escape no
   auto-respawn + explicit restart byte-exact restore, presentation
-  `worker_confirmed=1 parent_presentation_confirmed=1 physical=0`, worker log
+  `worker_confirmed=1 parent_acknowledged=1 parent_presentation_confirmed=0 physical=0`, worker log
   redaction ok. Full 100k and real seat hotplug/backpressure/SIGSTOP
   induction NOT RUN (gaps documented); compat-court guest NOT RUN (no compat
   script change; pinned `compat-court-1798353205` reference remains).
@@ -1806,6 +1809,55 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   compat release gate NOT RUN (recovery/epoch state machines unchanged;
   bounded smoke and courts pass; gate remains honest FAIL/OPEN); real
   Omarchy shell/IPC/Xwayland/physical GPU NOT RUN.
+
+## D106–D108 lock admission, atomic adapter install ack and precise presentation evidence (fresh bounded lab)
+
+- **Implemented:** reducer-level ordinary scene/config lock admission
+  (`StateError::Locked` for `WmTransaction`/`Commit` while `lock_active` or an
+  override scene is pending) rejects adapter style+bindings reloads whole with
+  `err install token=<t> reason=locked` across Engaging/Locked/Lost/recovering,
+  retaining last-known-good style/bindings and preserve-only secure lock
+  pixels; atomic staged binding+config admission through the existing WM/scene
+  transaction before `ok install` (`reason=deferred` with rolled-back pending
+  target under in-flight full/pending backpressure, no mixed new-bindings/
+  old-layout state, retry commits together); five precise presentation levels
+  `accepted`, `worker_confirmed`, `parent_acknowledged` (parent callback/buffer
+  release; progress only), `parent_presentation_confirmed` (unavailable/never
+  emitted: no parent presentation feedback protocol bound) and
+  `physical_presentation_confirmed` (always false/unavailable on
+  software/nested/synthetic; nested byte-exact screenshots are integration
+  evidence only). Nested log/status/control rename to `parent_acknowledged`.
+  No budgets raised: consolidation offset additions.
+- **Fresh validation (see `docs/evidence.md` and `docs/architecture-budget.md`):**
+  doctor `doctor-1798389377` PASS; fmt-fix/fmt PASS (`fmt-fix-1798389494`,
+  `fmt-1798389496`); clippy `clippy-1798389395`, seam `seam-1798389781` 15/15,
+  gl-seam `gl-seam-1798389796` 6/6, nested feature clippy `shell-1798390236`
+  PASS; default suite `test-1798389497` **335 passed / 0 failed / 32 ignored**;
+  faults `faults-1798389674` **101/101 copy + 101/101 arena**; courts PASS:
+  app `app-court-1798389700`, wm `wm-court-1798389701`, layer
+  `layer-court-1798389702`, lock `lock-court-1798389676` 4/4, fallback
+  `fallback-court-1798389702` 7/7, omarchy `omarchy-court-1798389701` 1/1,
+  session-fallback `session-fallback-court-1798389703` 13/13, control-plane
+  `control-plane-court-1798389687` 4/4, lua-adapter
+  `lua-adapter-court-1798389681` 1/1, native-commands
+  `native-commands-court-1798389686` 1/1; budget `budget-1798389729` PASS
+  (authority **29,215/29,250** in 37 files, 35 headroom; renderer
+  1,787/1,800; nested presenter 1,133/1,200; adapter 1,599/1,600; shim
+  753/800; deployment 33,734/34,000; ready RSS 4,796/6,144 KiB; idle 0/0),
+  footprint `footprint-1798389730` PASS (authority 29,177,496 / 3,024,976 B
+  stripped; adapter 2,074,800 / 615,176 B; combined 3,640,152/4,194,304 B;
+  baseline RSS 4,604 KiB; deps 64/70/125), perf-court `perf-court-1798389783`
+  PASS, bench `bench-1798389784` 17/17; integrated suite
+  `faults-extended-1798389831` **100,000/100,000** PASS (accidentally full,
+  not just 1,000 smoke); nested-court `nested-court-1798390237` PASS (seed
+  20261225, guest wall 161 s, 17 screenshots, 54 transcript lines; evidence
+  accepted=1 worker_confirmed=1 parent_acknowledged=1
+  parent_presentation_confirmed=0 physical=0 level=parent_acknowledged); TCG
+  `drm-session-court-1798389830` `--count 2` PASS. Honest limits: synthetic
+  guest Hyprland 0.57.2 + llvmpipe + virtio-gpu under QEMU TCG only; no
+  physical presentation/parent presentation feedback/parent-desktop security;
+  no full Omarchy shell/IPC/Xwayland; no LLM/model/provider; legacy headless
+  100k suite NOT RUN (recovery/epoch state machines unchanged).
 
 ## External real-Lua compatibility adapter vertical slice status (D82–D95)
 

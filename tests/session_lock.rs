@@ -6,14 +6,16 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write as _};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    expected_output, expected_solid_scene, parse_layer_layout, parse_usable_area, parse_wm_layout,
-    FixtureClient, FixtureLayer, LayerFixtureClient, LockFixtureClient, SessionProc, SolidLayer,
-    WmFixtureClient,
+    expected_output, expected_solid_scene, expected_solid_scene_with_borders, parse_layer_layout,
+    parse_usable_area, parse_wm_layout, FixtureClient, FixtureLayer, LayerFixtureClient,
+    LockFixtureClient, SessionProc, SolidLayer, WmFixtureClient,
 };
 use rustix::process::Signal;
 
@@ -1677,5 +1679,334 @@ fn session_lock_quarantine_bound_refuses_spawn_and_lock_then_recovers() {
         "ordinary restored after quarantine unlock",
     );
     let _ = fs::remove_file(&hold);
+    sess.quit();
+}
+
+struct AdapterWire {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl AdapterWire {
+    fn connect(sess: &SessionProc) -> Self {
+        let stream = UnixStream::connect(sess.runtime_dir.join("adapter.sock"))
+            .expect("connect adapter.sock");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("adapter read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("adapter write timeout");
+        let clone = stream.try_clone().expect("clone adapter socket");
+        Self {
+            stream,
+            reader: BufReader::new(clone),
+        }
+    }
+
+    fn send(&mut self, text: &str) {
+        self.stream
+            .write_all(text.as_bytes())
+            .expect("write adapter line");
+    }
+
+    fn recv(&mut self) -> String {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).expect("read adapter line");
+        line
+    }
+
+    fn hello(&mut self) {
+        self.send("hello 3\n");
+        assert_eq!(self.recv(), "ok hello\n");
+    }
+}
+
+fn adapter_install(wire: &mut AdapterWire, token: u64, lines: &[&str]) -> String {
+    let count = lines.iter().filter(|line| line.starts_with("rec ")).count();
+    let mut text = format!("install {token} {count}\n");
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(&format!("end {token}\n"));
+    wire.send(&text);
+    wire.recv()
+}
+
+const STYLE_INSTALL: [&str; 7] = [
+    "cfg general.layout dwindle",
+    "cfg general.gaps_in 5",
+    "cfg general.gaps_out 10",
+    "cfg general.border_size 2",
+    "cfg general.col.active_border.colors.1 rgba(33ccffee)",
+    "cfg general.col.inactive_border rgba(595959aa)",
+    "rec 64 28 native focus_next",
+];
+
+fn lock_recovering_status(s: &BTreeMap<String, String>) -> bool {
+    s.get("phase").is_some_and(|v| v == "recovering")
+        && s.get("lock_phase").is_some_and(|v| v == "locked")
+        && s.get("restoring").is_some_and(|v| v == "1")
+        && s.get("lock_outputs_secure_verified")
+            .is_some_and(|v| v == "0")
+}
+
+#[test]
+fn session_lock_rejects_adapter_config_reload_while_engaging_and_locked() {
+    let mut sess = SessionProc::launch_wm(5000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut win = WmFixtureClient::connect(&sess.socket_path, false).expect("wm client");
+    win.commit_solid(WIN_A, 320, 240, T).expect("win frame");
+    sess.wait_output_raw(1, &full_scene(WIN_A), T, "ordinary prelock");
+    sess.wait_status(
+        |s| parse_wm_layout(s).is_ok_and(|l| l.len() == 1 && l[0].tile_w == 320),
+        T,
+        "prelock layout",
+    );
+    let mut adapter = AdapterWire::connect(&sess);
+    adapter.hello();
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
+    lock.request_lock().expect("request lock");
+    lock.get_lock_surface().expect("lock surface");
+    let configure = lock.wait_lock_configure(T).expect("configure");
+    sess.wait_output_raw(1, &full_scene(SECURE_BLANK), T, "engaging blank");
+    let st = sess.status();
+    assert_eq!(st["lock_phase"], "engaging");
+    assert_eq!(st["locked"], "1");
+    assert_eq!(st["lock_content_layers"], "0");
+
+    assert_eq!(
+        adapter_install(&mut adapter, 1, &STYLE_INSTALL),
+        "err install token=1 reason=locked\n"
+    );
+    let st = sess.status();
+    assert_eq!(st["lock_phase"], "engaging");
+    assert_eq!(st["wm_gaps_in"], "0");
+    assert_eq!(st["wm_border_size"], "0");
+    assert_eq!(st["bindings_installed"], "0");
+    assert_eq!(st["bindings_generation"], "0");
+    assert_eq!(st["adapter_installs_rejected"], "1");
+    assert_eq!(st["adapter_installs_ok"], "0");
+    assert_eq!(st["wm_tx_pending"], "0");
+    let (_, pixels) = sess.read_output().expect("engaging output");
+    assert_eq!(pixels, full_scene(SECURE_BLANK));
+    assert_eq!(st["lock_surfaces"], "1");
+
+    lock.ack_configure(configure.serial).expect("ack");
+    lock.commit_lock_solid(LOCK_COL, 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "locked frame");
+    assert_eq!(
+        adapter_install(&mut adapter, 2, &STYLE_INSTALL),
+        "err install token=2 reason=locked\n"
+    );
+    let st = sess.status();
+    assert_eq!(st["lock_phase"], "locked");
+    assert_eq!(st["lock_content_layers"], "1");
+    assert_eq!(st["wm_gaps_in"], "0");
+    assert_eq!(st["bindings_installed"], "0");
+    assert_eq!(st["adapter_installs_rejected"], "2");
+    let (_, pixels) = sess.read_output().expect("locked output");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+
+    win.commit_solid(WIN_B, 320, 240, T)
+        .expect("hidden ordinary commit while locked");
+    wait_quiet(&sess, "hidden commit quiet");
+    let (_, pixels) = sess.read_output().expect("locked output after commit");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+    assert_eq!(sess.status()["wm_gaps_in"], "0");
+
+    lock.unlock_and_destroy().expect("unlock");
+    wait_lock_phase(&sess, "unlocked", "unlocked");
+    sess.wait_output_raw(1, &full_scene(WIN_B), T, "restored hidden frame");
+    assert_eq!(
+        adapter_install(&mut adapter, 3, &STYLE_INSTALL),
+        "ok install token=3 gen=1 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    let st = sess.wait_status(
+        |s| {
+            s.get("wm_gaps_in").is_some_and(|v| v == "5")
+                && s.get("bindings_installed").is_some_and(|v| v == "1")
+        },
+        T,
+        "post-unlock style and bindings",
+    );
+    assert_eq!(st["wm_gaps_out"], "10");
+    assert_eq!(st["wm_border_size"], "2");
+    assert_eq!(st["bindings_generation"], "1");
+    assert_eq!(st["adapter_installs_ok"], "1");
+    assert_eq!(st["adapter_installs_rejected"], "2");
+    assert_eq!(st["wm_tx_pending"], "0");
+    let expected = expected_solid_scene_with_borders(&[(
+        SolidLayer {
+            x: 12,
+            y: 12,
+            tile_w: 296,
+            tile_h: 216,
+            src_w: 320,
+            src_h: 240,
+            color: WIN_B,
+        },
+        Some((2, 0x33ccff)),
+    )]);
+    sess.wait_output_raw(1, &expected, T, "post-unlock configured pixels");
+    sess.quit();
+}
+
+#[test]
+fn session_lock_lost_owner_rejects_adapter_config_reload_and_keeps_lock_frame() {
+    let mut sess = SessionProc::launch_wm(5000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut win = WmFixtureClient::connect(&sess.socket_path, false).expect("wm client");
+    win.commit_solid(WIN_A, 320, 240, T).expect("win frame");
+    sess.wait_output_raw(1, &full_scene(WIN_A), T, "ordinary prelock");
+    let mut adapter = AdapterWire::connect(&sess);
+    adapter.hello();
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
+    let _ = lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "locked frame");
+    drop(lock);
+    let st = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_retain_on_loss").is_some_and(|v| v == "1")
+        },
+        T,
+        "lost lock retained",
+    );
+    assert_eq!(st["lock_content_layers"], "1");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "retained lock frame");
+
+    assert_eq!(
+        adapter_install(&mut adapter, 1, &STYLE_INSTALL),
+        "err install token=1 reason=locked\n"
+    );
+    let st = sess.status();
+    assert_eq!(st["lock_phase"], "lost");
+    assert_eq!(st["wm_gaps_in"], "0");
+    assert_eq!(st["wm_border_size"], "0");
+    assert_eq!(st["bindings_installed"], "0");
+    assert_eq!(st["bindings_generation"], "0");
+    assert_eq!(st["adapter_installs_rejected"], "1");
+    assert_eq!(st["wm_tx_pending"], "0");
+    let (_, pixels) = sess.read_output().expect("lost output");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+
+    win.commit_solid(WIN_B, 320, 240, T)
+        .expect("hidden commit in lost lock");
+    wait_quiet(&sess, "lost hidden commit quiet");
+    let st = sess.status();
+    assert_eq!(st["wm_gaps_in"], "0");
+    assert_eq!(st["bindings_installed"], "0");
+    let (_, pixels) = sess.read_output().expect("lost output after commit");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+    sess.quit();
+}
+
+#[test]
+fn session_lock_recovering_worker_rejects_adapter_config_reload_until_unlock() {
+    let mut sess = SessionProc::launch_wm(10000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut win = WmFixtureClient::connect(&sess.socket_path, false).expect("wm client");
+    win.commit_solid(WIN_A, 320, 240, T).expect("win frame");
+    sess.wait_output_raw(1, &full_scene(WIN_A), T, "ordinary prelock");
+    let mut adapter = AdapterWire::connect(&sess);
+    adapter.hello();
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
+    let _ = lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked");
+    sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "locked frame");
+    wait_quiet(&sess, "pre-kill locked quiet");
+
+    let epoch = sess.epoch();
+    sess.arm_fault("restore_pause");
+    sess.kill_worker(Signal::KILL);
+    let marker = sess.wait_fault_marker(T);
+    let recovering = sess.wait_status(lock_recovering_status, T, "locked recovering worker");
+    assert_eq!(recovering["locked"], "1");
+    assert_eq!(recovering["lock_content_layers"], "1");
+    sess.wait_output_raw(
+        epoch + 1,
+        &full_scene(LOCK_COL),
+        T,
+        "paused recovering lock frame",
+    );
+
+    assert_eq!(
+        adapter_install(&mut adapter, 1, &STYLE_INSTALL),
+        "err install token=1 reason=locked\n"
+    );
+    let st = sess.status();
+    assert_eq!(st["lock_phase"], "locked");
+    assert_eq!(st["wm_gaps_in"], "0");
+    assert_eq!(st["wm_border_size"], "0");
+    assert_eq!(st["bindings_installed"], "0");
+    assert_eq!(st["adapter_installs_rejected"], "1");
+    assert_eq!(st["wm_tx_pending"], "0");
+    let (_, pixels) = sess.read_output().expect("recovering output");
+    assert_eq!(pixels, full_scene(LOCK_COL));
+
+    let mut release = marker.as_os_str().to_os_string();
+    release.push(".release");
+    fs::write(PathBuf::from(release), b"go\n").expect("release restore_pause");
+    sess.wait_epoch_running(epoch + 1, T);
+    sess.wait_output_raw(epoch + 1, &full_scene(LOCK_COL), T, "recovered lock frame");
+    wait_quiet(&sess, "post-recovery locked quiet");
+    assert_eq!(
+        adapter_install(&mut adapter, 2, &STYLE_INSTALL),
+        "err install token=2 reason=locked\n"
+    );
+    assert_eq!(sess.status()["wm_gaps_in"], "0");
+
+    lock.unlock_and_destroy().expect("unlock");
+    wait_lock_phase(&sess, "unlocked", "unlocked");
+    sess.wait_output_raw(
+        epoch + 1,
+        &full_scene(WIN_A),
+        T,
+        "ordinary restored after recovering unlock",
+    );
+    assert_eq!(
+        adapter_install(&mut adapter, 3, &STYLE_INSTALL),
+        "ok install token=3 gen=1 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    let st = sess.wait_status(
+        |s| {
+            s.get("wm_gaps_in").is_some_and(|v| v == "5")
+                && s.get("bindings_installed").is_some_and(|v| v == "1")
+        },
+        T,
+        "post-recovering-unlock style and bindings",
+    );
+    assert_eq!(st["wm_border_size"], "2");
+    assert_eq!(st["bindings_generation"], "1");
+    assert_eq!(st["adapter_installs_ok"], "1");
+    assert_eq!(st["adapter_installs_rejected"], "2");
+    let expected = expected_solid_scene_with_borders(&[(
+        SolidLayer {
+            x: 12,
+            y: 12,
+            tile_w: 296,
+            tile_h: 216,
+            src_w: 320,
+            src_h: 240,
+            color: WIN_A,
+        },
+        Some((2, 0x33ccff)),
+    )]);
+    sess.wait_output_raw(
+        epoch + 1,
+        &expected,
+        T,
+        "post-recovering-unlock configured pixels",
+    );
     sess.quit();
 }

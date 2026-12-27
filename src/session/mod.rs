@@ -1144,9 +1144,9 @@ pub struct SessionState {
     worker_last_reused_layers: u32,
     worker_last_composed_pixels: u32,
     /// Latest current-epoch worker completion carried parent-compositor
-    /// presentation confirmation evidence (true only when the parent supplied
-    /// a frame callback/buffer release for that submission).
-    worker_parent_confirmed: bool,
+    /// acknowledgement evidence (true only when the parent supplied a frame
+    /// callback/buffer release for that submission; never presentation proof).
+    worker_parent_acknowledged: bool,
 }
 
 impl SessionState {
@@ -1245,8 +1245,8 @@ impl SessionState {
     fn record_worker_stats(&mut self, stats: PresentedStats) {
         self.worker_last_reused_layers = stats.reused_layers;
         self.worker_last_composed_pixels = stats.composed_pixels;
-        if !stats.skipped_compose || stats.parent_presentation_confirmed {
-            self.worker_parent_confirmed = stats.parent_presentation_confirmed;
+        if !stats.skipped_compose || stats.parent_acknowledged {
+            self.worker_parent_acknowledged = stats.parent_acknowledged;
         }
         self.worker_reused_layers = self
             .worker_reused_layers
@@ -2476,7 +2476,7 @@ impl SessionState {
         drop(child_fd);
         drop(child_output);
         drop(child_arena);
-        self.worker_parent_confirmed = false;
+        self.worker_parent_acknowledged = false;
         self.worker.worker_pid = Some(child.id());
         self.worker.child = Some(child);
         self.worker.ipc = Some(parent_fd);
@@ -2646,7 +2646,7 @@ impl SessionState {
         // Revoke nested worker input ownership immediately on retirement,
         // before dropping worker IPC or scheduling any replacement.
         self.fence_worker_input();
-        self.worker_parent_confirmed = false;
+        self.worker_parent_acknowledged = false;
         // The current epoch can no longer apply pending layer operations.
         // Older epochs remain quarantined via `retired` until reaped.
         self.clear_worker_outbound();
@@ -5696,7 +5696,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         worker_composed_pixels: 0,
         worker_last_reused_layers: 0,
         worker_last_composed_pixels: 0,
-        worker_parent_confirmed: false,
+        worker_parent_acknowledged: false,
     };
 
     let loop_result: Result<(), String> = (|| {
@@ -6194,7 +6194,7 @@ mod tests {
             worker_composed_pixels: 0,
             worker_last_reused_layers: 0,
             worker_last_composed_pixels: 0,
-            worker_parent_confirmed: false,
+            worker_parent_acknowledged: false,
         };
         (state, display, runtime_dir)
     }

@@ -432,6 +432,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         vec![
             "accepted",
             "worker_confirmed",
+            "parent_acknowledged",
             "parent_presentation_confirmed",
             "physical_presentation_confirmed"
         ]
@@ -445,6 +446,11 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert!(!bool_field(&confirmations[3], "available"));
     assert_eq!(
         str_field(&confirmations[3], "evidence"),
+        "not_available_parent_presentation_feedback_protocol_not_bound"
+    );
+    assert!(!bool_field(&confirmations[4], "available"));
+    assert_eq!(
+        str_field(&confirmations[4], "evidence"),
         "not_available_software_nested_guest_paths"
     );
 
@@ -1761,10 +1767,9 @@ fn control_plane_confirmation_levels_paused_worker_and_no_scanout_claim() {
     let scene_before = sess.control_cmd(&ControlCommand::Inspect {
         target: InspectTarget::Scene,
     });
-    assert_eq!(
-        str_field(&scene_before, "confirmation_level"),
-        "unavailable"
-    );
+    assert_eq!(str_field(&scene_before, "confirmation_level"), "accepted");
+    assert!(!bool_field(&scene_before, "parent_acknowledged"));
+    assert!(!bool_field(&scene_before, "parent_presentation_confirmed"));
     assert!(!bool_field(
         &scene_before,
         "physical_presentation_confirmed"
@@ -2303,10 +2308,9 @@ fn control_plane_presentation_confirmation_a_b_a_supersession() {
     let scene_before = sess.control_cmd(&ControlCommand::Inspect {
         target: InspectTarget::Scene,
     });
-    assert_eq!(
-        str_field(&scene_before, "confirmation_level"),
-        "unavailable"
-    );
+    assert_eq!(str_field(&scene_before, "confirmation_level"), "accepted");
+    assert!(!bool_field(&scene_before, "parent_acknowledged"));
+    assert!(!bool_field(&scene_before, "parent_presentation_confirmed"));
     assert_eq!(u64_field(&scene_before, "scene_generation"), scene_a2);
     for event in array_field(&events_since(&sess, seq), "events") {
         let kind = event.field("kind").and_then(JsonValue::as_str);

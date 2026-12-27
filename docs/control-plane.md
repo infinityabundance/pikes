@@ -14,7 +14,7 @@ transport or arbitrary command execution** anywhere in the control plane.
 | **Observe** | Read bounded authority-owned state and counters without side effects | **IMPLEMENTED (read-only):** private `ctl.sock` commands `status`, `diagnose`, `journal`, `omarchy-state` plus the canonical control protocol `control {"op":"capabilities"\|"inspect"\|"events"}` and the `pikes capabilities`/`inspect`/`events` CLI. Every inspect snapshot is atomically stamped with one `authority_session_id`, `authority_state_generation`, `layout_generation` and `presentation_seq`; windows carry a stable authority-assigned `window_id`. |
 | **Diagnose** | Produce bounded structured fault/recovery records from existing counters/journal; external export fixture off the presentation path | **IMPLEMENTED (read-only):** `ctl diagnose` / `pikes diagnose --runtime-dir DIR` returns the fixed canonical 76-field closed schema (`src/core/diagnose.rs`, D59/D62); `pikes diagnose --schema` emits the machine-readable schema; `lab/journal_export.sh` is a schema-consuming offline lab fixture. |
 | **Validate** | Authority checks a closed typed action, preconditions and optional expected session/layout generation against current state without mutating | **IMPLEMENTED (dry-run):** `control {"op":"validate",...}` / `pikes validate` returns predicted workspace/order/focus/visibility/configure/layout delta + predicted layout/authority/scene generations (`presentation_independent=true`), or explicit validation errors (`stale_session`/`stale_layout_generation`/`unknown_window` when applicable). Pure WM simulation; no side effects. |
-| **Apply + Verify** | Session-and-layout-generation-checked atomic apply of an explicit window/workspace target through the shared native command reducer and WM transaction path, bounded outcome record, separate accepted / worker-confirmed / parent-presentation-confirmed / physical-presentation-confirmed milestones | **IMPLEMENTED (closed action set):** `control {"op":"apply",...}` / `pikes apply` supports the eight closed actions below (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`, `window.close`) with explicit `window_id`/`target_workspace` where applicable, requiring `--wm`, unlocked session, exact `expected_session_id`, exact `expected_layout_generation` and no pending WM target/backpressure. Control-plane actions validate/apply through the same pure `WmCommand` reducer used by physical bindings and the Lua adapter. Responses/events distinguish `accepted` from `worker_confirmed` (exact worker scene-ack watermark >= transaction scene generation with unchanged layout intent), `parent_presentation_confirmed` (only when the nested parent-Wayland presenter actually received a parent frame callback/buffer release; available only with the non-default `nested-presenter` feature) and `physical_presentation_confirmed` (never emitted/claimed on software, nested or synthetic guest paths). `window.close` returns `status:"close_requested"` and is irreversible. |
+| **Apply + Verify** | Session-and-layout-generation-checked atomic apply of an explicit window/workspace target through the shared native command reducer and WM transaction path, bounded outcome record, separate accepted / worker-confirmed / parent-acknowledged / parent-presentation-confirmed / physical-presentation-confirmed milestones | **IMPLEMENTED (closed action set):** `control {"op":"apply",...}` / `pikes apply` supports the eight closed actions below (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`, `window.close`) with explicit `window_id`/`target_workspace` where applicable, requiring `--wm`, unlocked session, exact `expected_session_id`, exact `expected_layout_generation` and no pending WM target/backpressure. Control-plane actions validate/apply through the same pure `WmCommand` reducer used by physical bindings and the Lua adapter. Responses/events distinguish `accepted` from `worker_confirmed` (exact worker scene-ack watermark >= transaction scene generation with unchanged layout intent), `parent_acknowledged` (only when the nested parent-Wayland presenter actually received a parent frame callback/buffer release; available only with the non-default `nested-presenter` feature; parent-side progress, not display proof), `parent_presentation_confirmed` (only actual parent presentation feedback protocol evidence; unavailable and never emitted because this checkout binds none) and `physical_presentation_confirmed` (never emitted/claimed on software, nested or synthetic guest paths). `window.close` returns `status:"close_requested"` and is irreversible. |
 | **Rollback** | Session-and-layout-generation-checked atomic inverse of a bounded reversible transaction | **IMPLEMENTED (bounded history):** `control {"op":"rollback",...}` / `pikes rollback TXN` requires the current `expected_session_id` and `expected_layout_generation`, and reverts a committed reversible transaction (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`) when target windows are still live/non-reused, current layout intent (WM/layer) matches the after-state, and the session is unlocked. `window.close` transactions and rollback records are irreversible and rejected with `irreversible_transaction` (no fake undo). History is bounded (16 records), NOT portable across authority sessions, and rollback itself is recorded as a transaction/event. |
 | **Propose** | Optional external diagnostic process/model reads bounded redacted evidence and returns a typed proposal | **NOT IMPLEMENTED — open gate.** No diagnostic/model process, proposal schema, LLM/model runtime or provider integration exists. |
 
@@ -117,8 +117,10 @@ closed `presentation_outcomes=presented_or_presentation_superseded`),
 `confirmation_levels` (`accepted`/`worker_confirmed` available;
 `worker_confirmed` requires worker scene-ack at or beyond the
 committed scene generation with unchanged committed layout generation/session/
-layout intent; `parent_presentation_confirmed` available only when built with
+layout intent; `parent_acknowledged` available only when built with
 `nested-presenter`, evidence is actual parent frame callback/wl_buffer release;
+`parent_presentation_confirmed` unavailable with
+`evidence=not_available_parent_presentation_feedback_protocol_not_bound`;
 `physical_presentation_confirmed` unavailable on software/nested/synthetic
 guest paths with `evidence=not_available_software_nested_guest_paths`), every response schema
 descriptor and explicit `unsupported` capabilities (including
@@ -187,10 +189,12 @@ same `authority_session_id`, `authority_state_generation`,
   `*_verified` flags (`hidden_workspace`, `locked_override`, `not_mapped`,
   `tile_rect`, `stacking_order`, `focus_reason`, `configure_state`,
   `buffer_transport`, `present_verified`, `hidden_reason`) using the same
-  confirmation vocabulary (`worker_confirmed`,
-  `physical_presentation_confirmed=false`, `confirmation_level`) and an explicit
-  `unavailable` list (`client_pixel_content`, `layer_opacity_occlusion`,
-  `worker_internal_frame_state`, `physical_presentation_confirmed`). Reasons are
+  confirmation vocabulary (`worker_confirmed`, `parent_acknowledged`,
+  `parent_presentation_confirmed=false`, `physical_presentation_confirmed=false`,
+  `confirmation_level`) and an explicit `unavailable` list
+  (`client_pixel_content`, `layer_opacity_occlusion`,
+  `worker_internal_frame_state`, `parent_presentation_confirmed`,
+  `physical_presentation_confirmed`). Reasons are
   never fabricated: unavailable evidence is reported as unavailable,
   `present_verified`/`worker_confirmed` are true only when the
   current scene generation has been acknowledged by the running worker, and
@@ -246,11 +250,15 @@ structurally equals an earlier one (A→B→A advances the monotonic generation)
 Content-only commits that advance scene generation before the ack do not lose
 this milestone; worker kill/restart with unchanged layout generation preserves
 pending eligibility and a replacement worker's covering ack can promote it.
-No event ever emits `physical_presentation_confirmed` on software headless, nested or synthetic guest paths;
-a transaction's `applied` milestone never implies presentation. The three
-levels are defined in `capabilities.confirmation_levels`: `accepted`
-(authority atomic apply), `worker_confirmed` (exact worker scene
-ack), and `physical_presentation_confirmed` (future real kernel DRM scanout/fence
+No event ever emits `parent_presentation_confirmed` or
+`physical_presentation_confirmed` on software headless, nested or synthetic
+guest paths; a transaction's `applied` milestone never implies presentation.
+The five levels are defined in `capabilities.confirmation_levels`: `accepted`
+(authority atomic apply), `worker_confirmed` (exact worker scene ack),
+`parent_acknowledged` (parent frame callback/buffer release; not display
+proof), `parent_presentation_confirmed` (actual parent presentation feedback
+protocol; unavailable/never emitted in this checkout), and
+`physical_presentation_confirmed` (future real kernel DRM scanout/fence
 completion evidence only; not available in this checkout).
 `resync_required` is true when `since` predates still-retained history (records
 were dropped); `missed` reports gap + records omitted by the read bound;
@@ -462,14 +470,15 @@ worker kill/recovery, in `tests/control_plane.rs`,
 
 ### Confirmation levels (honest evidence vocabulary)
 
-Four closed levels are defined in `capabilities.confirmation_levels` and used
+Five closed levels are defined in `capabilities.confirmation_levels` and used
 consistently by responses, events, inspect scene and surface `--explain`:
 
 | Level | Evidence required | Availability in this checkout |
 |---|---|---|
-| `accepted` | Authority validated and atomically applied the closed action in its WM transaction path; no presentation claim. | Available. Apply/rollback responses, applied/rolled_back events. |
+| `accepted` | Authority validated and atomically applied the closed action in its WM transaction path (or committed a scene transaction); no presentation claim. | Available. Apply/rollback responses, applied/rolled_back events, paused-worker inspect scene, status `presentation_accepted`. |
 | `worker_confirmed` | Worker scene-ack watermark `scene_acked_generation >= transaction scene_generation` while the committed `layout_generation` and session id are unchanged, the transaction is still committed and unlocked, and layout intent still equals the transaction after-state; otherwise `control_transaction_presentation_superseded` (`outcome=presentation_superseded`) expires it. | Available on the software headless worker (`control_transaction_presented` with `outcome=presented`, inspect scene/surface explain). |
-| `parent_presentation_confirmed` | The replaceable parent-Wayland nested presenter actually received a parent `wl_surface.frame` callback or `wl_buffer.release` for the submitted frame and reported it with the worker completion; never inferred from commit/flush and never physical. | Available only in builds with `nested-presenter` (`available:true`, evidence `worker_reported_parent_compositor_confirmation_for_submission`); nested court receipt verifies status `parent_presentation_confirmed=1`; absent when no parent evidence arrives (stays `worker_confirmed`). |
+| `parent_acknowledged` | The replaceable parent-Wayland nested presenter actually received a parent `wl_surface.frame` callback or `wl_buffer.release` for the submitted frame and reported it with the worker completion; parent-side progress only, never inferred from commit/flush and never display/physical proof. | Available only in builds with `nested-presenter` (`available:true`, evidence `worker_reported_parent_compositor_acknowledgement_for_submission`); nested court receipt verifies status `presentation_parent_acknowledged=1` and level `parent_acknowledged`; absent when no parent evidence arrives (stays `worker_confirmed`). |
+| `parent_presentation_confirmed` | Actual parent presentation feedback (for example wp_presentation/presentation-time) where the parent supports it. | **NOT AVAILABLE** (`available:false`, evidence `not_available_parent_presentation_feedback_protocol_not_bound`, `PARENT_PRESENTATION_EVIDENCE_AVAILABLE=false`); this checkout binds no parent feedback protocol, so never emitted. |
 | `physical_presentation_confirmed` | Real hardware-backed physical presentation/kernel scanout or fence completion evidence from a worker. | **NOT AVAILABLE** on software headless, nested and synthetic guest paths (`available:false`, `evidence=not_available_software_nested_guest_paths`, `PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE=false`); never emitted or claimed. A future hardware-backed worker would need to feed real kernel fence/scanout completion evidence into the authority before this level can be emitted; the QEMU TCG guest nested/drm courts are not physical presentation sources. |
 
 A response/event must never claim a stronger level than the evidence held. An

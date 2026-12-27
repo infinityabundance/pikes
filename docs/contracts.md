@@ -576,11 +576,16 @@ invariants are specified in §25 (not present at M0).
   Status never exposes the token, keycodes, keysyms, raw modifier masks or
   pointer coordinates; nested input ownership is fenced per worker epoch.
   Presentation status keys: `presenter_closed` (intentional close without
-  recovery), `presentation_worker_confirmed`,
-  `presentation_parent_presentation_confirmed`,
+  recovery), `presentation_accepted` (authoritative scene transaction
+  committed), `presentation_worker_confirmed` (worker completed submission),
+  `presentation_parent_acknowledged` (parent frame callback or buffer release
+  received), `presentation_parent_presentation_confirmed=0` (unavailable:
+  no parent presentation-feedback protocol is bound),
   `presentation_physical_presentation_confirmed=0` (unavailable on software,
   nested and synthetic guest paths) and `presentation_confirmation_level`
-  (`unavailable|worker_confirmed|parent_presentation_confirmed`).
+  (`unavailable|accepted|worker_confirmed|parent_acknowledged`; the stronger
+  `parent_presentation_confirmed`/`physical_presentation_confirmed` are never
+  emitted in this checkout).
 
 ## 7. Headless output contract (`src/output.rs`)
 
@@ -2268,9 +2273,16 @@ full 100k campaign).
     Config is accepted only inside an adapter install transaction as `cfg
     key value` lines (closed keys, printable ASCII, ≤16 entries) and is
     validated atomically with the binding table: any bad key/value rejects
-    the whole transaction and retains the last-known-good bindings/config;
-    an accepted install applies binding table and config in one WM
-    transition (new layout generation, scene/configure/pixels). Status and
+    the whole transaction and retains the last-known-good bindings/config.
+    The authority stages the parsed binding+config transaction and admits a
+    changed config through the same WM/scene transaction admission before
+    committing the binding table and acknowledging `ok install` (D107):
+    locked/override admission rejects the whole install with
+    `reason=locked`; a full in-flight/pending or pre-existing pending WM
+    target rejects the whole install with `reason=deferred` and rolls back the
+    admission attempt; only an accepted scene transaction commits bindings
+    and style together (new layout generation, scene/configure/pixels). A
+    binding-only install (unchanged config) touches no scene. Status and
     `inspect policies` report `wm_layout_policy=dwindle`, `wm_gaps_in`,
     `wm_gaps_out`, `wm_border_size`, `wm_col_active_border`,
     `wm_col_inactive_border`. Worker kill/replacement restores identical
@@ -3170,6 +3182,22 @@ full 100k campaign).
     workspace, focus, layer/panel stacking and exclusive zones/usable area
     remain retained for unlock. A second `lock` request on the same or another
     connection receives `finished` and cannot steal/replace the lock.
+  - **Lock-state admission of ordinary scene/config changes (D106):** the
+    deterministic reducer (`src/core/mod.rs`) rejects ordinary
+    `WmTransaction` and `Commit` events with `StateError::Locked` whenever
+    `lock_active` is true (Engaging/Locked/Lost) or a coalesced lock/unlock
+    override scene is pending. This is the root admission check, independent
+    of callers. An adapter install that changes WM gaps/borders/config is
+    therefore rejected whole with `err install token=<t> reason=locked`
+    during Engaging, Locked, Lost and lock-state worker recovery, and retains
+    the last-known-good binding table and style; no ordinary scene,
+    presentation effect or configure update is emitted while the secure
+    blank/lock scene is active. Worker recovery restores only the lock scene;
+    after an authenticated `unlock_and_destroy` the same install is accepted
+    atomically and the ordinary scene/config behavior resumes. Regressions:
+    `tests/session_lock.rs` config reload during Engaging, Locked, Lost and
+    recovering (`restore_pause`) with exact blank/lock/bordered pixels and
+    no added ordinary layer.
   - **Unlocked (valid unlock):** only the owning `ext_session_lock_v1`
     object/connection's `unlock_and_destroy` while `Locked` is valid. It
     atomically applies `UnlockScene` (removes every lock key from the retained
@@ -4766,10 +4794,12 @@ no nested/physical session evidence.
   mutation, and no arbitrary command execution or parallel agent/IPC
   framework exists. Mutations (`apply`, `rollback`) are bound to BOTH the
   authority session id and the **layout generation** (D69); confirmation levels
-  are explicitly `accepted`, `worker_confirmed`, `parent_presentation_confirmed`
-  (actual parent frame callback/buffer release; nested-presenter builds only)
-  and `physical_presentation_confirmed` (unavailable on software headless,
-  nested and synthetic guest paths). D88
+  are explicitly `accepted`, `worker_confirmed`, `parent_acknowledged`
+  (parent frame callback or buffer release; nested-presenter builds only;
+  parent-side progress, not display proof), `parent_presentation_confirmed`
+  (actual parent presentation feedback protocol; unavailable/never emitted
+  because none is bound in this checkout) and `physical_presentation_confirmed`
+  (unavailable on software headless, nested and synthetic guest paths). D88
   implements eight closed actions over the shared typed native command reducer:
   reversible `layout.move_window`, `layout.swap_window`, `focus.window`,
   `focus.direction`, `workspace.switch`, `window.toggle_float`,
@@ -4875,7 +4905,11 @@ no nested/physical session evidence.
   `confirmation_levels` (`accepted`/`worker_confirmed` available;
   `worker_confirmed` evidence is worker scene-ack at or beyond the
   committed scene generation with unchanged committed layout generation,
-  session id and layout intent; `physical_presentation_confirmed` unavailable with
+  session id and layout intent; `parent_acknowledged` available only with
+  `nested-presenter` from a parent frame callback/buffer release;
+  `parent_presentation_confirmed` unavailable (`evidence=
+  not_available_parent_presentation_feedback_protocol_not_bound`);
+  `physical_presentation_confirmed` unavailable with
   `evidence=not_available_software_nested_guest_paths`); machine-readable schema
   descriptors for every canonical response record; and explicit unsupported
   capabilities (incl. `delegated_agent_permissions`,
@@ -4890,8 +4924,10 @@ no nested/physical session evidence.
   presence/generation, bounded JSON-escaped untrusted app_id/title metadata);
   `scene` (visible layers bottom→top with stack index, optional `window_id` for
   window layers, kind, rects, content generation, opaque snapshot id,
-  scene/acked generations, `confirmation_level` (`worker_confirmed`
-  or `unavailable`), `physical_presentation_confirmed` (false on software headless),
+  scene/acked generations, `confirmation_level` (`accepted`,
+  `worker_confirmed`, `parent_acknowledged` or `unavailable`),
+  `parent_acknowledged`, `parent_presentation_confirmed` (false/never emitted),
+  `physical_presentation_confirmed` (false on software headless),
   visible/retained/hidden counts, locked, truncation); `renderer`
   (presentation mode, worker presenter/phase/epoch/output epoch, spawns/
   refusals/restarts/consecutive failures/retired/cap, presenter transitions/
@@ -4918,9 +4954,10 @@ no nested/physical session evidence.
   `decision_codes` + evidence `*_verified` flags for `hidden_workspace`,
   `locked_override`, `not_mapped`, `tile_rect`, `stacking_order`,
   `focus_reason`, `configure_state`, `buffer_transport`, `present_verified`,
-  `hidden_reason`, `worker_confirmed`, `physical_presentation_confirmed=false`,
+  `hidden_reason`, `worker_confirmed`, `parent_acknowledged`,
+  `parent_presentation_confirmed=false`, `physical_presentation_confirmed=false`,
   `confirmation_level`) plus explicit `unavailable` evidence names (incl.
-  `physical_presentation_confirmed`) — reasons are never fabricated). Redaction:
+  `parent_presentation_confirmed`/`physical_presentation_confirmed`) — reasons are never fabricated). Redaction:
   metadata is bounded/control-stripped/
   JSON-escaped and never journaled; no pixels, clipboard, keys/keycodes,
   credentials, env, paths or raw worker error text; raw PIDs are not exposed.
@@ -5900,14 +5937,24 @@ no nested/physical session evidence.
   `general.border_size` ≤20, `general.col.active_border` /
   `general.col.active_border.colors.1` and `general.col.inactive_border`
   `rgb(...)`/`rgba(...)` 6 hex digits, printable ASCII values ≤256 bytes),
-  then `end <token>`; a full
-  install binding table and config is staged and validated atomically at `end`, with exactly one
+  then `end <token>`; a full install binding table and config is parsed and
+  validated atomically at `end` (`BindingTable::check` plus closed config
+  parse), then staged as the one pending ready install. The authority admits
+  a changed WM config through the same WM/scene transaction admission before
+  committing the binding table and responding (D107): exactly one
   token-echoing `ok install token=.. gen=.. records=.. native=.. aliases=..
   defaults=0` (or status `defaults=1` only before/without an installed table)
-  or `err install token=.. reason=..` response per attempt; a successful
-  configured install records journal `binding_table` (`installed|replaced`,
-  generation, records, defaults_active) and a rejected one records `rejected`
-  while retaining the previous table. Status reports `bindings_mode=default|
+  only when scene and bindings commit together, otherwise `err install
+  token=.. reason=..` (`locked`, `deferred`, `state_rejected`, or a closed
+  validation reason) with neither bindings nor config changed. A binding-only
+  install (unchanged config) touches no scene. Pending installs are bounded
+  to one; a change is rejected `deferred` while another WM target is pending
+  or the scene admission is in-flight full, and `locked` while lock state or
+  an override scene is active; the admission attempt's pending target is
+  rolled back so no config-only target survives. A successful configured
+  install records journal `binding_table` (`installed|replaced`, generation,
+  records, defaults_active) and a rejected one records `rejected` while
+  retaining the previous table. Status reports `bindings_mode=default|
   configured`, `bindings_defaults_active=0|1`, `bindings_generation`,
   `bindings_records`, `wm_layout_policy`, `wm_gaps_in`, `wm_gaps_out`,
   `wm_border_size`, `wm_col_active_border`, `wm_col_inactive_border` and
@@ -6111,7 +6158,7 @@ current-epoch token (not a same-uid sandbox; a compromised allowed
 executable or same-uid `/proc/<pid>/cmdline` observer is inside the boundary).
 **D100 log redaction:** nested worker and nested-input production logs emit
 only aggregate counts/outcomes (`input_summary key_events=...`, dropped/
-released/forwarded/rejected totals, `presented count=... parent_confirmed=`,
+released/forwarded/rejected totals, `presented count=... parent_acknowledged=`,
 inhibitor state); no keycodes, keysyms, modifier masks, pointer coordinates,
 raw key sequences or input content are logged; status likewise exposes only
 aggregate counts/booleans. No synthetic `ctl` key/pointer hooks are used on
@@ -6136,19 +6183,29 @@ closed). When the parent lacks the protocol the worker logs
 still covered by unit tests and the guest receipt records presence/absence
 honestly.
 
-**Presentation evidence levels (D101).** Evidence uses a four-level vocabulary
-with three explicit presentation levels: `accepted` (authority atomic commit),
+**Presentation evidence levels (D108).** Evidence uses five distinct,
+precisely scoped levels: `accepted` (authority scene transaction committed),
 `worker_confirmed` (worker local composition + submission completed and
-acknowledged via scene-ack), `parent_presentation_confirmed`
-(only when the replaceable parent-Wayland presenter actually receives a parent
-`wl_surface.frame` callback or `wl_buffer.release` for the submitted frame;
-reported via `PresentedStats.parent_presentation_confirmed`, never inferred
-from a commit/flush), and `physical_presentation_confirmed` (hardware-backed
-presentation/scanout; unavailable and always false on software headless,
-nested and synthetic guest paths). Status/inspect/capabilities expose the
-same four-level vocabulary and `presentation_confirmation_level`; a missing parent
-confirmation remains `worker_confirmed`, never promoted. Byte-exact screenshots
-and surface `--explain` evidence remain distinct from these levels.
+acknowledged via scene-ack), `parent_acknowledged` (parent-side progress:
+a parent `wl_surface.frame` callback or `wl_buffer.release` for the submitted
+frame, reported via `PresentedStats.parent_acknowledged`; never inferred from
+a commit/flush and not proof of display), `parent_presentation_confirmed`
+(actual parent presentation feedback such as wp_presentation/presentation-time;
+this checkout binds no such protocol, so it is unavailable and never emitted),
+and `physical_presentation_confirmed` (hardware-backed presentation/scanout;
+unavailable and always false on software headless, nested and synthetic guest
+paths). Status reports `presentation_accepted`, `presentation_worker_confirmed`,
+`presentation_parent_acknowledged`,
+`presentation_parent_presentation_confirmed=0`,
+`presentation_physical_presentation_confirmed=0` and
+`presentation_confirmation_level` (`unavailable|accepted|worker_confirmed|
+parent_acknowledged`). Control inspect/explain expose `parent_acknowledged`,
+`parent_presentation_confirmed=false`, `physical_presentation_confirmed=false`
+and the same levels; a missing parent acknowledgement remains
+`worker_confirmed` (or `accepted` before worker ack), never promoted.
+Byte-exact nested-court screenshots are integration evidence, not physical or
+parent presentation confirmation; surface `--explain` evidence remains
+distinct from these levels.
 
 **Worker replacement: inner session vs outer presentation window.** The
 authority preserves the inner session across worker failure/replacement:
@@ -6190,11 +6247,12 @@ pixel comparison against the inner headless output). The scenario sequence:
 2. Map real unmodified `foot` terminal A, type `abc` through parent
    uinput→Hyprland→nested worker→authority→foot, verify the fixture proof and
    byte-exact outer-vs-inner pixels (`mismatches=0`), and verify presentation
-   evidence: status reports `presentation_worker_confirmed=1`,
-   `presentation_parent_presentation_confirmed=1`,
+   evidence: status reports `presentation_accepted=1`,
+   `presentation_worker_confirmed=1`, `presentation_parent_acknowledged=1`,
+   `presentation_parent_presentation_confirmed=0`,
    `presentation_physical_presentation_confirmed=0` and level
-   `parent_presentation_confirmed` from an actual parent frame callback/buffer
-   release. Map real unmodified
+   `parent_acknowledged` from an actual parent frame callback/buffer release
+   (parent presentation feedback protocol unavailable). Map real unmodified
    `foot` terminal B (second client, typed `abc`) and the deterministic
    `pikes seat-client` fixture (pointer/keyboard oracle); move the real parent
    pointer into its tile and click, verify pointer enter and button
