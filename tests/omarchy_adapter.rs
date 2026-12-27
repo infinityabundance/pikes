@@ -77,7 +77,7 @@ fn adapter_translates_authority_state_and_typed_commands() {
     let initial = adapter_state(&sess);
     assert!(initial.contains("\"wm\":true"));
     assert!(initial.contains("\"workspace\":1"));
-    assert!(initial.contains("\"workspaceCount\":3"));
+    assert!(initial.contains("\"workspaceCount\":10"));
     assert!(initial.contains("\"focus\":null"));
     assert!(initial.contains("\"background\":\"#1a1b26\""));
     assert!(initial.contains("\"foreground\":\"#a9b1d6\""));
@@ -204,7 +204,7 @@ fn adapter_translates_authority_state_and_typed_commands() {
     );
     assert!(state.contains("\"focus\":null"));
 
-    let (ok, _, stderr) = run_adapter(&sess.runtime_dir, &["--workspace", "4"]);
+    let (ok, _, stderr) = run_adapter(&sess.runtime_dir, &["--workspace", "11"]);
     assert!(!ok, "out-of-range workspace must fail");
     assert!(
         stderr.contains("out of range"),

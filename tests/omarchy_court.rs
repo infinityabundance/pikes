@@ -102,16 +102,16 @@ fn panel_band(pixels: &[u8]) -> &[u8] {
 }
 
 fn panel_theme_ok(pixels: &[u8], theme: &ThemeExpect, active_workspace: u32) -> bool {
-    if !region_all(pixels, 84, 92, 0, 24, theme.bg) {
+    if !region_all(pixels, 160, 164, 0, 24, theme.bg) {
         return false;
     }
-    if !region_all(pixels, 92, 288, 0, 4, theme.bg) {
+    if !region_all(pixels, 164, 292, 0, 4, theme.bg) {
         return false;
     }
-    for index in 0..3usize {
-        let accent = count_color(pixels, index * 28, (index + 1) * 28, 0, 24, theme.accent);
+    for index in 0..10usize {
+        let accent = count_color(pixels, index * 16, (index + 1) * 16, 0, 24, theme.accent);
         if index as u32 + 1 == active_workspace {
-            if accent < 400 {
+            if accent < 200 {
                 return false;
             }
         } else if accent != 0 {
@@ -123,18 +123,18 @@ fn panel_theme_ok(pixels: &[u8], theme: &ThemeExpect, active_workspace: u32) -> 
 
 fn assert_panel_theme(pixels: &[u8], theme: &ThemeExpect, active_workspace: u32, what: &str) {
     assert!(
-        region_all(pixels, 84, 92, 0, 24, theme.bg),
+        region_all(pixels, 160, 164, 0, 24, theme.bg),
         "{what}: panel background gap must be exact theme background"
     );
     assert!(
-        region_all(pixels, 92, 288, 0, 4, theme.bg),
+        region_all(pixels, 164, 292, 0, 4, theme.bg),
         "{what}: panel top background strip must be exact theme background"
     );
-    for index in 0..3usize {
-        let accent = count_color(pixels, index * 28, (index + 1) * 28, 0, 24, theme.accent);
+    for index in 0..10usize {
+        let accent = count_color(pixels, index * 16, (index + 1) * 16, 0, 24, theme.accent);
         if index as u32 + 1 == active_workspace {
             assert!(
-                accent >= 400,
+                accent >= 200,
                 "{what}: active workspace {} block accent pixels={accent}",
                 index + 1
             );
@@ -1698,7 +1698,7 @@ fn real_quickshell_omarchy_slice_desktop_recovery_and_lock() {
          panel_exclusive_zone=24\n\
          panel_namespace_len={namespace_len}\n\
          usable_area=0,24,320,216\n\
-         workspace_count=3\n\
+         workspace_count=10\n\
          panel_theme_band_exact=true\n\
          panel_active_workspace_accent_exact=true\n\
          panel_status_chip_foreground_exact=true\n\

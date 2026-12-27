@@ -1,0 +1,576 @@
+//! Session authority WM glue: scene ordering, configure/input sync, atomic
+//! WM/layer transaction application and the single shared native command
+//! dispatch path (physical bindings, control plane, Omarchy adapter).
+
+use super::*;
+use crate::core::wm::CommandOutcome;
+
+impl SessionState {
+    pub(super) fn usable_area_for(&self, layers: &LayerRegistry) -> TileRect {
+        match layers.usable_area(OUTPUT_WIDTH, OUTPUT_HEIGHT) {
+            Ok(rect) => TileRect::new(rect.x, rect.y, rect.width, rect.height),
+            Err(_) => TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+        }
+    }
+
+    pub(super) fn wm_output_rect() -> TileRect {
+        TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    }
+
+    fn wm_rect_for_in(&self, wm: &Wm, layers: &LayerRegistry, key: SurfaceKey) -> Option<TileRect> {
+        let area = self.usable_area_for(layers);
+        wm.rect_for(key, Self::wm_output_rect(), area)
+    }
+
+    fn wm_layer_for_in(
+        &self,
+        wm: &Wm,
+        layers: &LayerRegistry,
+        key: SurfaceKey,
+        base: Layer,
+    ) -> Option<Layer> {
+        let tile = self.wm_rect_for_in(wm, layers, key)?;
+        if tile.is_empty() {
+            return None;
+        }
+        let mut layer = base;
+        layer.x = tile.x;
+        layer.y = tile.y;
+        layer.tile_width = tile.width;
+        layer.tile_height = tile.height;
+        Some(layer)
+    }
+
+    pub(super) fn layer_layer_for_in(
+        &self,
+        layers: &LayerRegistry,
+        key: SurfaceKey,
+        base: Layer,
+    ) -> Option<Layer> {
+        let surface = layers.get(key)?;
+        if !surface.mapped {
+            return None;
+        }
+        let rect = compute_geometry(&surface.state, OUTPUT_WIDTH, OUTPUT_HEIGHT).ok()?;
+        if rect.is_empty() {
+            return None;
+        }
+        let mut layer = base;
+        layer.x = rect.x;
+        layer.y = rect.y;
+        layer.tile_width = rect.width;
+        layer.tile_height = rect.height;
+        Some(layer)
+    }
+
+    /// Complete ordered visible scene (bottom to top) for a tentative WM and
+    /// layer registry: background < bottom < regular windows < top < overlay.
+    /// Within a layer surfaces keep stable authority insertion order; WM
+    /// windows keep deterministic regular-layer stacking order; unmanaged
+    /// regular windows keep ascending `SurfaceKey` order. `commit` optionally
+    /// supplies a layer that is not yet in `core.scene` (a just-snapshotted
+    /// commit).
+    pub(super) fn visible_layers_for(
+        &self,
+        wm: &Wm,
+        layers: &LayerRegistry,
+        commit: Option<Layer>,
+        removals: &BTreeSet<SurfaceKey>,
+    ) -> Vec<Layer> {
+        let mut out = Vec::new();
+        let push_layer_surface = |key: SurfaceKey, out: &mut Vec<Layer>| {
+            let base = match commit {
+                Some(layer) if layer.surface == key => layer,
+                _ => match self.core.scene.get(&key) {
+                    Some(layer) => *layer,
+                    None => return,
+                },
+            };
+            if let Some(layer) = self.layer_layer_for_in(layers, key, base) {
+                out.push(layer);
+            }
+        };
+        for kind in [LayerKind::Background, LayerKind::Bottom] {
+            for key in layers.mapped_in_layer(kind) {
+                push_layer_surface(key, &mut out);
+            }
+        }
+        if self.config.wm_enabled {
+            for key in wm.visible_windows() {
+                let base = match commit {
+                    Some(layer) if layer.surface == key => layer,
+                    _ => match self.core.scene.get(&key) {
+                        Some(layer) => *layer,
+                        None => continue,
+                    },
+                };
+                if let Some(layer) = self.wm_layer_for_in(wm, layers, key, base) {
+                    out.push(layer);
+                }
+            }
+        } else {
+            let lock_active = self.core.lock_active();
+            let mut keys: Vec<SurfaceKey> = self
+                .core
+                .scene
+                .keys()
+                .filter(|key| {
+                    // While locked, `core.visible` holds only the lock overlay;
+                    // the retained ordinary visible set is reconstructed from
+                    // the hidden ordinary scene entries (all non-layer mapped
+                    // toplevels in unmanaged mode).
+                    (if lock_active {
+                        !self.core.is_lock_scene_key(**key)
+                    } else {
+                        self.core.visible.contains(*key)
+                    }) && !layers.contains(**key)
+                        && !removals.contains(*key)
+                })
+                .copied()
+                .collect();
+            if let Some(layer) = commit {
+                if !layers.contains(layer.surface)
+                    && !removals.contains(&layer.surface)
+                    && !keys.contains(&layer.surface)
+                    && !self.core.is_lock_scene_key(layer.surface)
+                {
+                    keys.push(layer.surface);
+                }
+            }
+            keys.sort();
+            for key in keys {
+                if let Some(layer) = commit.filter(|l| l.surface == key) {
+                    out.push(layer);
+                } else if let Some(layer) = self.core.scene.get(&key) {
+                    out.push(*layer);
+                }
+            }
+        }
+        for kind in [LayerKind::Top, LayerKind::Overlay] {
+            for key in layers.mapped_in_layer(kind) {
+                push_layer_surface(key, &mut out);
+            }
+        }
+        out
+    }
+
+    pub(super) fn wm_visible_layers_for(&self, wm: &Wm, commit: Option<Layer>) -> Vec<Layer> {
+        self.visible_layers_for(wm, &self.layer_stack, commit, &BTreeSet::new())
+    }
+
+    pub(super) fn wm_note_scene_journal(
+        &mut self,
+        outcome: WmSceneOutcome,
+        before_generation: u64,
+        before_coalesced: u64,
+    ) {
+        let generation = self.core.scene_generation;
+        if generation != before_generation {
+            self.record_journal(JournalEvent::WmSceneTransaction {
+                outcome,
+                generation,
+            });
+        }
+        if self.core.scene_coalesced > before_coalesced {
+            self.record_journal(JournalEvent::WmSceneTransaction {
+                outcome: WmSceneOutcome::Coalesced,
+                generation,
+            });
+        }
+    }
+
+    pub(super) fn wm_error_deferrable(err: &StateError) -> bool {
+        matches!(
+            err,
+            StateError::InFlightFull | StateError::PendingCallbacksFull
+        )
+    }
+
+    fn layer_input_surfaces_for(&self, layers: &LayerRegistry) -> Vec<LayerInputSurface> {
+        let mut out = Vec::new();
+        for kind in [
+            LayerKind::Background,
+            LayerKind::Bottom,
+            LayerKind::Top,
+            LayerKind::Overlay,
+        ] {
+            for key in layers.mapped_in_layer(kind) {
+                let Some(surface) = layers.get(key) else {
+                    continue;
+                };
+                let Ok(rect) = compute_geometry(&surface.state, OUTPUT_WIDTH, OUTPUT_HEIGHT) else {
+                    continue;
+                };
+                if rect.is_empty() {
+                    continue;
+                }
+                out.push(LayerInputSurface {
+                    surface: key,
+                    rect: InputRect::new(rect.x, rect.y, rect.width, rect.height),
+                    layer: kind,
+                    keyboard: surface.state.keyboard_interactivity,
+                    order: surface.order,
+                });
+            }
+        }
+        out
+    }
+
+    pub(super) fn sync_layer_input(&mut self) {
+        let inputs = self.layer_input_surfaces_for(&self.layer_stack);
+        let delta = self.input.sync_layer_surfaces(inputs);
+        self.apply_input_delta(delta);
+    }
+
+    /// Apply one complete scene/WM target transaction. Admission covers the
+    /// whole target; an accepted target replaces accepted WM/layer state and
+    /// advances input/configures together, a deferrable failure keeps the one
+    /// bounded pending target, and a non-deferrable rejection releases any
+    /// pending layer commit resources and changes nothing.
+    pub(super) fn apply_scene_target(
+        &mut self,
+        target: PendingTarget,
+        superseded: bool,
+        what: &'static str,
+        count_tx: bool,
+    ) -> Result<(), StateError> {
+        let commit_layer = target.commit.as_ref().map(|commit| commit.layer);
+        let layout_intent_changed = !crate::core::control::wm_layout_equal(&self.wm, &target.wm)
+            || crate::core::layer::layout_intent_changed(&self.layer_stack, &target.layers);
+        let visible =
+            self.visible_layers_for(&target.wm, &target.layers, commit_layer, &target.removals);
+        let removals: Vec<SurfaceKey> = target.removals.iter().copied().collect();
+        let callback_pending = commit_layer.is_some();
+        let before_generation = self.core.scene_generation;
+        let before_coalesced = self.core.scene_coalesced;
+        let result = self.core.reduce(Event::WmTransaction {
+            commit: commit_layer,
+            remove: removals,
+            visible,
+            callback_pending,
+        });
+        match result {
+            Ok(effects) => {
+                self.wm = target.wm;
+                self.layer_stack = target.layers;
+                self.pending_target = None;
+                if count_tx {
+                    self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
+                }
+                if let Some(commit) = target.commit {
+                    if !commit.callbacks.is_empty() {
+                        if let Some(seq) = effects.iter().find_map(|effect| match effect {
+                            Effect::Committed { seq } => Some(*seq),
+                            _ => None,
+                        }) {
+                            self.callbacks
+                                .insert(seq, (commit.connection, commit.callbacks));
+                        } else {
+                            self.complete_callbacks_now(commit.callbacks);
+                        }
+                    }
+                }
+                // Every accepted WM/layer/scene target is an authoritative
+                // state transition, even when only WM focus/workspace or layer
+                // metadata changed without a derived scene-generation change.
+                // Only intent-relevant changes advance layout_generation;
+                // content-only scene/layer commits do not.
+                self.bump_state_generation();
+                if layout_intent_changed {
+                    self.bump_layout_generation();
+                }
+                if self.core.scene_generation != before_generation
+                    || self.core.scene_coalesced > before_coalesced
+                {
+                    self.wm_note_scene_journal(
+                        WmSceneOutcome::Accepted,
+                        before_generation,
+                        before_coalesced,
+                    );
+                }
+                self.apply_effects(effects, 0);
+                self.wm_sync_input();
+                self.wm_sync_configures();
+                Ok(())
+            }
+            Err(err) if Self::wm_error_deferrable(&err) => {
+                self.pending_target = Some(target);
+                if count_tx {
+                    self.wm_tx_deferred = self.wm_tx_deferred.saturating_add(1);
+                    if superseded {
+                        self.wm_tx_coalesced = self.wm_tx_coalesced.saturating_add(1);
+                    }
+                }
+                let outcome = if superseded {
+                    WmSceneOutcome::Coalesced
+                } else {
+                    WmSceneOutcome::Deferred
+                };
+                self.record_journal(JournalEvent::WmSceneTransaction {
+                    outcome,
+                    generation: self.core.scene_generation,
+                });
+                Err(err)
+            }
+            Err(err) => {
+                if let Some(commit) = target.commit {
+                    if !commit.callbacks.is_empty() {
+                        self.complete_callbacks_now(commit.callbacks);
+                    }
+                    self.release_snapshot(commit.layer.snapshot);
+                }
+                self.set_last_error(format!("{what} rejected: {err:?}"));
+                Err(err)
+            }
+        }
+    }
+
+    /// Attempt one complete WM scene transaction for `candidate`. On success
+    /// the candidate becomes the accepted WM state and input routing/configures
+    /// advance only after the core accepted the resulting scene generation. On
+    /// admission rejection the candidate is retained as the single bounded
+    /// coalesced pending target; accepted WM state, input routing and configures
+    /// are untouched until a later retry succeeds.
+    pub(super) fn wm_try_apply(
+        &mut self,
+        mut candidate: Wm,
+        superseded_pending: bool,
+    ) -> Result<(), StateError> {
+        candidate.copy_consumed_from(&self.wm);
+        let target = match self.pending_target.clone() {
+            Some(mut pending) => {
+                pending.wm = candidate;
+                pending
+            }
+            None => PendingTarget {
+                wm: candidate,
+                layers: self.layer_stack.clone(),
+                removals: BTreeSet::new(),
+                commit: None,
+            },
+        };
+        self.apply_scene_target(target, superseded_pending, "wm transaction", true)
+    }
+
+    /// Retry the single coalesced pending scene target after budget frees.
+    pub(super) fn wm_retry_pending(&mut self) -> bool {
+        if self.wm_retry_active {
+            return false;
+        }
+        let Some(target) = self.pending_target.clone() else {
+            return false;
+        };
+        self.wm_retry_active = true;
+        let result = self.apply_scene_target(target, false, "pending scene", true);
+        self.wm_retry_active = false;
+        match result {
+            Ok(()) => true,
+            Err(err) => {
+                self.set_last_error(format!("pending scene deferred: {err:?}"));
+                false
+            }
+        }
+    }
+
+    pub(super) fn wm_sync_input(&mut self) {
+        if self.config.wm_enabled {
+            let area = self.usable_area_for(&self.layer_stack);
+            let output = Self::wm_output_rect();
+            let mut visible = Vec::new();
+            for key in self.wm.visible_windows() {
+                if let Some(rect) = self.wm.rect_for(key, output, area) {
+                    if !rect.is_empty() {
+                        visible
+                            .push((key, InputRect::new(rect.x, rect.y, rect.width, rect.height)));
+                    }
+                }
+            }
+            let delta = self.input.sync_wm_toplevels(&visible, self.wm.focused());
+            self.apply_input_delta(delta);
+        }
+        self.sync_layer_input();
+    }
+
+    pub(super) fn wm_sync_configures(&mut self) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        let focus = self.wm.focused();
+        let area = self.usable_area_for(&self.layer_stack);
+        let output = Self::wm_output_rect();
+        let mut desired = Vec::new();
+        for key in self.wm.visible_windows() {
+            if let Some(rect) = self.wm.rect_for(key, output, area) {
+                if !rect.is_empty() {
+                    desired.push((
+                        key,
+                        rect.width,
+                        rect.height,
+                        focus == Some(key),
+                        self.wm.is_fullscreen(key),
+                    ));
+                }
+            }
+        }
+        for (key, width, height, active, fullscreen) in desired {
+            let Some(surface) = self.surfaces.get(&key) else {
+                continue;
+            };
+            let id = surface.id();
+            let Some(record) = self.xdg_records.get_mut(&id) else {
+                continue;
+            };
+            if record.configured_size == Some((width, height))
+                && record.configured_active == active
+                && record.configured_fullscreen == fullscreen
+            {
+                continue;
+            }
+            let mut states = Vec::with_capacity(2);
+            if fullscreen {
+                states.push(XDG_TOPLEVEL_STATE_FULLSCREEN);
+            }
+            if active {
+                states.push(XDG_TOPLEVEL_STATE_ACTIVATED);
+            }
+            record
+                .toplevel
+                .configure(width as i32, height as i32, states);
+            record.serial = record.serial.wrapping_add(1);
+            if record.serial == 0 {
+                record.serial = 1;
+            }
+            record.xdg_surface.configure(record.serial);
+            record.configured_size = Some((width, height));
+            record.configured_active = active;
+            record.configured_fullscreen = fullscreen;
+        }
+    }
+
+    /// Remove a tracked WM window atomically: the retained scene retirement and
+    /// the remaining workspace's final visible set are one transaction. Input
+    /// routing and configures advance only when the core accepts it; otherwise
+    /// the whole removal stays in the single coalesced pending target.
+    pub(super) fn wm_drop_window(&mut self, key: SurfaceKey) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            let mut candidate = self.wm.clone();
+            let changed = candidate.remove_window(key);
+            self.wm = candidate;
+            if changed {
+                self.bump_layout_generation();
+            }
+            if self.core.scene.contains_key(&key) {
+                if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
+                    self.bump_state_generation();
+                    self.apply_effects(effects, 0);
+                }
+            }
+            self.wm_sync_input();
+            return;
+        }
+        let had_pending = self.pending_target.is_some();
+        let mut candidate = self
+            .pending_target
+            .as_ref()
+            .map(|pending| pending.wm.clone())
+            .unwrap_or_else(|| self.wm.clone());
+        candidate.copy_consumed_from(&self.wm);
+        candidate.remove_window(key);
+        let mut target = match self.pending_target.clone() {
+            Some(mut pending) => {
+                pending.wm = candidate;
+                pending
+            }
+            None => PendingTarget {
+                wm: candidate,
+                layers: self.layer_stack.clone(),
+                removals: BTreeSet::new(),
+                commit: None,
+            },
+        };
+        if target.removals.len() < MAX_LAYERS {
+            target.removals.insert(key);
+        }
+        if let Err(err) = self.apply_scene_target(target, had_pending, "wm removal", true) {
+            if Self::wm_error_deferrable(&err) {
+                self.set_last_error(format!("wm removal deferred: {err:?}"));
+            } else {
+                self.set_last_error(format!("wm removal rejected: {err:?}"));
+            }
+        }
+    }
+
+    /// Dispatch `xdg_toplevel.close` to a mapped window. The client remains
+    /// authoritative over destruction/unmap; the window stays tracked until
+    /// that event arrives.
+    pub(super) fn wm_send_close(&mut self, key: SurfaceKey) -> bool {
+        let Some(surface) = self.surfaces.get(&key) else {
+            return false;
+        };
+        let id = surface.id();
+        let Some(record) = self.xdg_records.get(&id) else {
+            return false;
+        };
+        record.toplevel.close();
+        true
+    }
+
+    /// Shared native command dispatch for physical shortcuts and configured
+    /// Lua adapter native actions. Implicit targets resolve at dispatch time.
+    pub(super) fn wm_handle_command(&mut self, command: WmCommand) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        if self.core.lock_active() {
+            return;
+        }
+        self.wm_commands = self.wm_commands.saturating_add(1);
+        let had_pending = self.pending_target.is_some();
+        let mut candidate = self
+            .pending_target
+            .as_ref()
+            .map(|pending| pending.wm.clone())
+            .unwrap_or_else(|| self.wm.clone());
+        let output = Self::wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
+        match candidate.apply_command_in(command, output, area) {
+            CommandOutcome::Close(key) => {
+                if self.wm_send_close(key) {
+                    self.bump_state_generation();
+                }
+            }
+            CommandOutcome::Unchanged => {
+                if had_pending {
+                    if let Err(err) = self.wm_try_apply(candidate, had_pending) {
+                        self.set_last_error(format!("wm transaction deferred: {err:?}"));
+                    }
+                }
+            }
+            CommandOutcome::Changed => {
+                if let Err(err) = self.wm_try_apply(candidate, had_pending) {
+                    self.set_last_error(format!("wm transaction deferred: {err:?}"));
+                }
+            }
+        }
+    }
+
+    /// Client-requested `xdg_toplevel.set_fullscreen`/`unset_fullscreen` mapped
+    /// onto the shared toggle-fullscreen command when state differs.
+    pub(super) fn wm_client_set_fullscreen(&mut self, key: SurfaceKey, fullscreen: bool) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        let current = self
+            .pending_target
+            .as_ref()
+            .map(|pending| pending.wm.is_fullscreen(key))
+            .unwrap_or_else(|| self.wm.is_fullscreen(key));
+        if current == fullscreen {
+            return;
+        }
+        self.wm_handle_command(WmCommand::ToggleFullscreen(Some(key)));
+    }
+}

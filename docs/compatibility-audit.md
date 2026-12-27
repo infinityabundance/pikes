@@ -302,27 +302,29 @@ execution; `./lab/run shell -- sh /pikes/lab/lua_audit.sh`, artifact
   `monitor.focused`, `layer.opened`, `layer.closed`. The adapter records
   registrations only: autostart/start callbacks are never executed and are
   never replayed on renderer restart.
-- **Declaration-only vs callback/exec classification of the 252 binds:**
-  **15 native** (Omarchy default chords translated to the authority's closed
-  native action enum: `ALT+TAB`/`ALT+SHIFT+TAB` focus, `SUPER+LEFT/RIGHT`
-  focus, `SUPER+SHIFT+LEFT/RIGHT` swap, `SUPER+code:10..12` workspace 1..3,
-  `SUPER+SHIFT+code:10..12` move window to workspace 1..3,
-  `SUPER+SHIFT+ALT+code:10..12` silent move), **96 exec** (external command
+- **Declaration-only vs callback/exec classification of the 252 binds (D88,
+  fresh `shell-1798338083`):** **44 native** (Omarchy default chords mapped
+  onto the shared authority `WmCommand` vocabulary: `ALT+TAB`/
+  `ALT+SHIFT+TAB` focus prev/next, `SUPER+LEFT/RIGHT/UP/DOWN` directional
+  focus, `SUPER+SHIFT+LEFT/RIGHT/UP/DOWN` directional swap, `SUPER+Q`/`SUPER+W`
+  close, `SUPER+F` fullscreen, `SUPER+T` float, `SUPER+code:10..19` workspace
+  1..10, `SUPER+SHIFT+code:10..19` move window to 1..10,
+  `SUPER+SHIFT+ALT+code:10..19` silent move), **96 exec** (external command
   strings / dispatch exec_cmd; 58 of those survive key/option validation as
   adapter aliases, including `SUPER+RETURN` → `omarchy-launch-terminal`), and
-  **141 unsupported** explicitly skipped: `global:51`, `dispatch:36`,
-  `workspace_slot_out_of_range:21` (workspace slots 4..10 exceed the
-  authority's fixed 3 workspaces), `callback_expression:8`,
-  `callback_lua:7`, `window_move:5`, `focus_workspace:5`, `window_swap:2`,
-  `window_move_workspace:2`, `focus_monitor:2`, `focus_args:2`. Additional
-  option/key filtering in the adapter leaves **73 installed records = 15
-  native + 58 aliases** and **179 skipped** with explicit reasons
-  (`option_unsupported:27`, `keys_unsupported:11`, plus the classes above),
-  zero duplicate-chord shadows on the unmodified config.
+  **112 unsupported** explicitly skipped: `global:51`, `dispatch:31`,
+  `callback_expression:8`, `callback_lua:7`, `window_move:5`,
+  `focus_workspace:5`, `window_move_workspace:2`, `focus_monitor:2`,
+  `window_fullscreen:1`. Additional option/key filtering in the adapter
+  leaves **102 installed records = 44 native + 58 aliases** and **150
+  skipped** with explicit reasons (`option_unsupported:27`,
+  `keys_unsupported:11`, plus the classes above), zero duplicate-chord
+  shadows on the unmodified config. Workspace slots 1..10 are now native; no
+  `workspace_slot_out_of_range` skips remain.
 - **Unsupported/live gaps still open:** arbitrary Lua function callbacks
   (closures with runtime state), special/group/layout/monitor/shell dispatch
   constructors, mouse/device/locked/repeating bind options, workspaces beyond
-  3, window rules/monitors/layers/animations/curves/gestures/env effects
+  10, window rules/monitors/layers/animations/curves/gestures/env effects
   (recorded by the shim, not applied by the authority), autostart/timer
   callbacks, `hyprctl`/`.socket*`/`omarchy-shell` IPC, Quickshell, arbitrary
   user Lua modules that need host APIs beyond the bounded shim, and
@@ -378,7 +380,7 @@ Observed facts:
 | Focus grab | `PopupCard.qml:89`, `DockWindow.qml:395` → `hyprland_focus_grab_manager_v1` | **OPEN** — requires unmodified shell dock/popup focus probe |
 | Night light | `nightlight/Service.qml:51,60` + `hyprctl hyprsunset`; `hyprsunset` missing in image | **OPEN** — requires renderer/backend color transform probe |
 | Layer-shell stock shell | `PanelWindow` bar/dock/background/overlays/lock; real waybar subset court exists separately | **OPEN** for stock Omarchy shell; real waybar Pikes `layer-court` 2/2 is subset evidence only |
-| Config acceptance | `config/hypr/hyprland.lua` + 4,524-line Lua subset; reference guest minimal Lua config no configerrors | **PARTIAL** — real pinned Lua 5.5.1 external adapter loads the unmodified config (`load_status=ok`, 252 bind calls) and atomically installs 73 validated records (15 native/58 aliases); 179 binds/kinds explicitly skipped; window rules/monitors/autostart/hyprctl/Quickshell/config semantics remain **OPEN** (`lua-adapter-court-1798325968`, `shell-1798325806`) |
+| Config acceptance | `config/hypr/hyprland.lua` + 4,524-line Lua subset; reference guest minimal Lua config no configerrors | **PARTIAL** — real pinned Lua 5.5.1 external adapter loads the unmodified config (`load_status=ok`, 252 bind calls) and atomically installs 102 validated records (44 native/58 aliases); 150 binds/kinds explicitly skipped; window rules/monitors/autostart/hyprctl/Quickshell/config semantics remain **OPEN** (`lua-adapter-court-1798337970`, `shell-1798338083`) |
 | Hyprland IPC semantic | `.socket`/`.socket2`, `hyprctl` commands and `omarchy-shell` IPC observed; agent has none of these endpoints | **OPEN** — Pikes native adapter is not Hyprland IPC |
 
 Executable contract lines live in `lab/compat_behavior_court.sh`

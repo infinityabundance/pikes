@@ -64,6 +64,21 @@ check_sloc_file src/control_cli.rs "$SOURCE_CONTROL_CLI_SLOC_BUDGET"
 SESSION_RAW=$(wc -l < src/session/mod.rs | tr -d ' ')
 check_le source_session_mod_raw_lines "$SESSION_RAW" "$SOURCE_SESSION_MOD_MAX_RAW_LINES_BUDGET"
 
+# --- Renderer/worker production source size (separate from authority) -------
+RENDERER_SLOC=$(awk '
+    FNR == 1 { skip = 0 }
+    /^[ \t]*#\[cfg\(test\)\]/ { skip = 1; next }
+    skip { next }
+    {
+        t = $0
+        sub(/^[ \t]+/, "", t)
+        if (t == "" || t ~ /^\/\// || t ~ /^\/\*/) next
+        n++
+    }
+    END { print n + 0 }
+' src/backend/software.rs src/backend/worker.rs)
+check_le renderer_sloc "$RENDERER_SLOC" "$RENDERER_SLOC_BUDGET"
+
 # --- External real-Lua compatibility adapter (separate from authority) -------
 find src/compat_adapter src/bin -name '*.rs' | sort > /tmp/budget-adapter-files.txt
 awk '
@@ -122,6 +137,9 @@ ADAPTER_STRIPPED=$(stat -c %s /tmp/pikes-adapter-stripped)
 check_le adapter_binary_unstripped_bytes "$ADAPTER_UNSTRIPPED" "$ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
 check_le adapter_binary_stripped_bytes "$ADAPTER_STRIPPED" "$ADAPTER_BINARY_STRIPPED_BYTES_BUDGET"
 printf 'budget_adapter_binary=unstripped_%s stripped_%s\n' "$ADAPTER_UNSTRIPPED" "$ADAPTER_STRIPPED"
+DEPLOYMENT_STRIPPED=$((STRIPPED + ADAPTER_STRIPPED))
+check_le deployment_stripped_bytes "$DEPLOYMENT_STRIPPED" "$DEPLOYMENT_STRIPPED_BYTES_BUDGET"
+printf 'budget_deployment_binary=stripped_%s\n' "$DEPLOYMENT_STRIPPED"
 
 # --- Authority ready RSS and idle CPU/context switches ----------------------
 rm -rf /tmp/budget-run /tmp/budget-session.log

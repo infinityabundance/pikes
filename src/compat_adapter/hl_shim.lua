@@ -27,6 +27,10 @@ local MAX_LINES = 3072
 local MAX_FIELD = 512
 local MAX_BINDS = 1024
 local MAX_CONFIG_KEYS = 1024
+local MAX_WORKSPACE_SLOTS = 10
+local function workspace_slot(n)
+  return n and n >= 1 and n <= MAX_WORKSPACE_SLOTS
+end
 
 local lines = {}
 local counts = {}
@@ -179,7 +183,7 @@ local function classify_dispatch(dispatcher)
         local slot = expr:match("^o%.workspaces%.focus%(%s*(%d+)%s*%)$")
         if slot then
           local n = tonumber(slot)
-          if n and n >= 1 and n <= 3 then
+          if workspace_slot(n) then
             return "native", "switch_workspace:" .. tostring(n - 1)
           end
           return "unsupported", "workspace_slot_out_of_range:" .. tostring(n)
@@ -187,7 +191,7 @@ local function classify_dispatch(dispatcher)
         local moved = expr:match("^o%.workspaces%.move_window%(%s*(%d+)%s*[,%)]")
         if moved then
           local n = tonumber(moved)
-          if n and n >= 1 and n <= 3 then
+          if workspace_slot(n) then
             return "native", "move_focused_to_workspace:" .. tostring(n - 1)
           end
           return "unsupported", "workspace_slot_out_of_range:" .. tostring(n)
@@ -209,16 +213,15 @@ local function classify_dispatch(dispatcher)
     end
     return "unsupported", "exec_cmd_non_string"
   end
+  local directions = { l = "left", r = "right", u = "up", d = "down" }
   if kind == "focus" and type(arg) == "table" then
-    if arg.direction == "l" then
-      return "native", "focus_prev"
-    elseif arg.direction == "r" then
-      return "native", "focus_next"
+    if directions[arg.direction] then
+      return "native", "focus_" .. directions[arg.direction]
     elseif arg.workspace ~= nil then
       local ws = tostring(arg.workspace)
       if ws:match("^%d+$") then
         local n = tonumber(ws)
-        if n and n >= 1 and n <= 3 then
+        if workspace_slot(n) then
           return "native", "switch_workspace:" .. tostring(n - 1)
         end
       end
@@ -231,10 +234,8 @@ local function classify_dispatch(dispatcher)
     return "unsupported", "focus_args"
   end
   if kind == "window.swap" and type(arg) == "table" then
-    if arg.direction == "l" then
-      return "native", "swap_prev"
-    elseif arg.direction == "r" then
-      return "native", "swap_next"
+    if directions[arg.direction] then
+      return "native", "swap_" .. directions[arg.direction]
     end
     return "unsupported", "window_swap:" .. tostring(arg.direction)
   end
@@ -243,7 +244,7 @@ local function classify_dispatch(dispatcher)
       local ws = tostring(arg.workspace)
       if ws:match("^%d+$") then
         local n = tonumber(ws)
-        if n and n >= 1 and n <= 3 then
+        if workspace_slot(n) then
           return "native", "move_focused_to_workspace:" .. tostring(n - 1)
         end
       end
@@ -256,6 +257,26 @@ local function classify_dispatch(dispatcher)
       return "native", "focus_prev"
     end
     return "native", "focus_next"
+  end
+  if kind == "window.close" then
+    if type(arg) == "table" and arg.window ~= nil then
+      return "unsupported", "close_window"
+    end
+    return "native", "close"
+  end
+  if kind == "window.float" then
+    if type(arg) == "table" and arg.action ~= nil and arg.action ~= "toggle" then
+      return "unsupported", "window_float:" .. tostring(arg.action)
+    end
+    return "native", "float"
+  end
+  if kind == "window.fullscreen" then
+    local mode = type(arg) == "table" and arg.mode or nil
+    local action = type(arg) == "table" and arg.action or nil
+    if (mode ~= nil and mode ~= "fullscreen") or (action ~= nil and action ~= "toggle") then
+      return "unsupported", "window_fullscreen:" .. tostring(mode or action)
+    end
+    return "native", "fullscreen"
   end
   if kind == "global" then
     return "unsupported", "global:" .. tostring(arg)

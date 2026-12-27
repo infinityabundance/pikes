@@ -14,8 +14,8 @@ transport or arbitrary command execution** anywhere in the control plane.
 | **Observe** | Read bounded authority-owned state and counters without side effects | **IMPLEMENTED (read-only):** private `ctl.sock` commands `status`, `diagnose`, `journal`, `omarchy-state` plus the canonical control protocol `control {"op":"capabilities"\|"inspect"\|"events"}` and the `pikes capabilities`/`inspect`/`events` CLI. Every inspect snapshot is atomically stamped with one `authority_session_id`, `authority_state_generation`, `layout_generation` and `presentation_seq`; windows carry a stable authority-assigned `window_id`. |
 | **Diagnose** | Produce bounded structured fault/recovery records from existing counters/journal; external export fixture off the presentation path | **IMPLEMENTED (read-only):** `ctl diagnose` / `pikes diagnose --runtime-dir DIR` returns the fixed canonical 76-field closed schema (`src/core/diagnose.rs`, D59/D62); `pikes diagnose --schema` emits the machine-readable schema; `lab/journal_export.sh` is a schema-consuming offline lab fixture. |
 | **Validate** | Authority checks a closed typed action, preconditions and optional expected session/layout generation against current state without mutating | **IMPLEMENTED (dry-run):** `control {"op":"validate",...}` / `pikes validate` returns predicted workspace/order/focus/visibility/configure/layout delta + predicted layout/authority/scene generations (`presentation_independent=true`), or explicit validation errors (`stale_session`/`stale_layout_generation`/`unknown_window` when applicable). Pure WM simulation; no side effects. |
-| **Apply + Verify** | Session-and-layout-generation-checked atomic apply of an explicit window target through the existing WM transaction path, bounded outcome record, separate accepted / presented-worker-confirmed / kernel-scanout-confirmed milestones | **IMPLEMENTED (one reversible vertical-slice action):** `control {"op":"apply",...}` / `pikes apply` supports `layout.move_window` only with explicit stable `window_id` + `target_workspace`, requiring `--wm`, unlocked session, exact `expected_session_id` matching the current authority session and exact `expected_layout_generation`, no pending WM target/backpressure. Responses/events distinguish `accepted` from `presented_worker_confirmed` (exact worker scene-ack watermark >= transaction scene generation with unchanged layout intent); `scanout_kernel_confirmed` is never emitted/claimed on the software headless path. |
-| **Rollback** | Session-and-layout-generation-checked atomic inverse of a bounded reversible transaction | **IMPLEMENTED (slice history):** `control {"op":"rollback",...}` / `pikes rollback TXN` requires the current `expected_session_id` and `expected_layout_generation`, and reverts a committed `layout.move_window` transaction when the same live non-reused window id is mapped, the current layout intent (WM/layer) matches the after-state (not content/presentation), and the session is unlocked; rollback history is bounded (16 records), is NOT portable across authority sessions, and rollback itself is recorded as a transaction/event. |
+| **Apply + Verify** | Session-and-layout-generation-checked atomic apply of an explicit window/workspace target through the shared native command reducer and WM transaction path, bounded outcome record, separate accepted / presented-worker-confirmed / kernel-scanout-confirmed milestones | **IMPLEMENTED (closed action set):** `control {"op":"apply",...}` / `pikes apply` supports the eight closed actions below (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`, `window.close`) with explicit `window_id`/`target_workspace` where applicable, requiring `--wm`, unlocked session, exact `expected_session_id`, exact `expected_layout_generation` and no pending WM target/backpressure. Control-plane actions validate/apply through the same pure `WmCommand` reducer used by physical bindings and the Lua adapter. Responses/events distinguish `accepted` from `presented_worker_confirmed` (exact worker scene-ack watermark >= transaction scene generation with unchanged layout intent); `scanout_kernel_confirmed` is never emitted/claimed on the software headless path. `window.close` returns `status:"close_requested"` and is irreversible. |
+| **Rollback** | Session-and-layout-generation-checked atomic inverse of a bounded reversible transaction | **IMPLEMENTED (bounded history):** `control {"op":"rollback",...}` / `pikes rollback TXN` requires the current `expected_session_id` and `expected_layout_generation`, and reverts a committed reversible transaction (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`) when target windows are still live/non-reused, current layout intent (WM/layer) matches the after-state, and the session is unlocked. `window.close` transactions and rollback records are irreversible and rejected with `irreversible_transaction` (no fake undo). History is bounded (16 records), NOT portable across authority sessions, and rollback itself is recorded as a transaction/event. |
 | **Propose** | Optional external diagnostic process/model reads bounded redacted evidence and returns a typed proposal | **NOT IMPLEMENTED — open gate.** No diagnostic/model process, proposal schema, LLM/model runtime or provider integration exists. |
 
 All stages are **model-optional**: deterministic recovery, lock/unlock,
@@ -33,12 +33,14 @@ delegated/scoped agent permissions unsupported). The six operations are frozen
 One versioned, typed protocol is shared by the authority, the CLI and external
 local adapters:
 
-- **Protocol:** `pikes-control`, `protocol_version = 2`, one bounded JSON
+- **Protocol:** `pikes-control`, `protocol_version = 3` (D88 added the closed
+action set/shared WM vocabulary fields; version 2 was the single
+`layout.move_window` slice), one bounded JSON
   request/response object per newline-delimited `ctl.sock` command
   (`control <json>`). Requests are limited to 400 bytes JSON (within the
   existing 512-byte control line bound); responses are capped at 32 KiB
   globally (`MAX_CONTROL_RESPONSE_BYTES`) with per-operation bounds
-  (capabilities ≤24 KiB, inspect ≤32 KiB, events ≤32 KiB, validate/apply/
+  (capabilities ≤28 KiB, inspect ≤32 KiB, events ≤32 KiB, validate/apply/
   rollback ≤16 KiB).
 - **Canonical definitions:** `src/core/control.rs` is the single source of
   truth for operation names/permissions, the closed action enum, error codes,
@@ -60,7 +62,7 @@ local adapters:
   `unsupported_action`, `invalid_target`, `stale_session`,
   `stale_layout_generation`, `unknown_window`, `window_gone`, `unauthorized`, ...) without state change or panic.
 - **Response envelope:** `{"ok":true|false,"protocol":"pikes-control",
-  "protocol_version":2,"op":"...",...}`; success responses include
+  "protocol_version":3,"op":"...",...}`; success responses include
   `authority_session_id`, `authority_state_generation`, `layout_generation` and
   `presentation_seq` (capabilities is static/self-describing). Errors include a
   closed `error` code plus `expected_layout_generation`/`current_layout_generation`
@@ -80,7 +82,10 @@ pikes capabilities [--runtime-dir DIR] [--json]
 pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> \
     --runtime-dir DIR [--explain] [--json]
 pikes events --runtime-dir DIR [--since N] [--json]
-pikes validate (move WINDOW_ID --workspace N | layout.move_window WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) \
+pikes validate (move WINDOW_ID --workspace N | swap WINDOW_ID --direction D |
+    focus WINDOW_ID | focus-direction WINDOW_ID --direction D |
+    workspace N | float WINDOW_ID | fullscreen WINDOW_ID | close WINDOW_ID |
+    layout.move_window WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) \
     [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]
 pikes apply (same action forms) --session ID --if-layout-gen G --runtime-dir DIR [--json]
 pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]
@@ -127,11 +132,15 @@ All targets are read atomically in one authority dispatch and stamped with the
 same `authority_session_id`, `authority_state_generation`,
 `layout_generation` and `presentation_seq`:
 
-- `workspace`/`workspaces`: 3 workspaces, active workspace, focus, usable
-  area, ordered tiled windows with opaque key (`connection:surface`), stable
-  authority-assigned `window_id`, index, tile rect, source/configured geometry,
-  configured-active/focused/visible
-  flags, scene presence/generation, bounded app_id/title metadata. Metadata is
+- `workspace`/`workspaces`: 10 workspaces, active workspace, focus, usable
+  area, ordered windows with opaque key (`connection:surface`), stable
+  authority-assigned `window_id`, index, tile/float/fullscreen rect,
+  source/configured geometry, configured-active/focused/floating/fullscreen/
+  visible flags, scene presence/generation, bounded app_id/title metadata.
+  Floating windows use deterministic bounded 2/3 usable-area rects and
+  fullscreen uses the full output rect; both are excluded from column tiling
+  and stack above tiled windows within the regular layer (tiled < floating <
+  fullscreen < layer top/overlay). Metadata is
   explicitly `untrusted_desktop_metadata`: bounded, control-stripped,
   JSON-escaped and never journaled.
 - `scene`: visible layers bottom→top with stack index, surface, optional
@@ -281,38 +290,64 @@ never confirm during lock or after unlock. Renderer restart/recovery does not
 bump layout generation, so a pending transaction remains eligible and a new
 epoch's ack covering its scene generation promotes it normally.
 
-### `validate` and `apply` (closed action slice)
+### Shared typed native command vocabulary and closed action set (D88)
 
-The initial vertical slice implements exactly one reversible action with an
-explicit, stable window target (no implicit focus-dependent target):
+One closed native command reducer (`src/core/wm.rs::WmCommand` +
+`Wm::apply_command_in`) serves physical bindings, configured native Lua
+tokens, the control plane and the future Hyprland IPC path. Commands are
+`FocusPrev`/`FocusNext`/`FocusDirection(Left|Right|Up|Down)`/`FocusWindow`,
+`SwapPrev`/`SwapNext`/`SwapDirection`,
+`SwitchWorkspace(0..10)`/`MoveToWorkspace`, `Close`, `ToggleFloat`,
+`ToggleFullscreen`. Semantics are shared; permissions are not:
+physical/Lua shortcuts may resolve an implicit focused/current target at
+dispatch time, while control-plane actions require explicit stable targets
+plus exact session and layout-generation preconditions.
 
-```json
-{"action":"layout.move_window","window_id":5,"target_workspace":2}
-```
+The control plane exposes eight closed actions (`src/core/control.rs::ACTIONS`),
+all requiring `--wm`, unlocked session, exact `expected_session_id`, exact
+`expected_layout_generation`, and valid admission:
 
-Schema: `action` label (closed enum) + required `window_id` (monotonic opaque
-`u64` decimal, never 0/reused) + required `target_workspace` integer `1..=3`.
-Window ids are assigned by the authority on first map, stable for the window's
-lifetime including unmap/remap while protocol objects live, and NEVER reused
-within an authority session even after destroy/disconnect (monotonic counter
-plus retired id removal; protects against Wayland object-id reuse). Unknown,
-retired, destroyed or other-session targets fail `unknown_window` (rollback
-targets fail `window_gone`). CLI example:
-`pikes validate move 5 --workspace 2 --if-layout-gen 4812 --session <ID>`.
+| Action | Target fields | Reversible | Semantics |
+|---|---|---|---|
+| `layout.move_window` | `window_id`, `target_workspace` `1..=10` | yes | append explicit window to target workspace tail; deterministic source/target focus rules |
+| `layout.swap_window` | `window_id`, `direction` | yes | swap explicit window with directional neighbor in stable order |
+| `focus.window` | `window_id` | yes | focus explicit tracked window (switches to its workspace if hidden) |
+| `focus.direction` | `window_id`, `direction` | yes | explicit window must currently be focused; focus nearest directional neighbor on its workspace |
+| `workspace.switch` | `target_workspace` `1..=10` | yes | switch active workspace, restoring remembered focus |
+| `window.toggle_float` | `window_id` | yes | toggle deterministic 2/3 usable-area centered/cascaded floating rect; excluded from tiling; stacks above tiled |
+| `window.toggle_fullscreen` | `window_id` | yes | toggle full-output rect (covers exclusive zones; layer top/overlay still above); restore prior state/order |
+| `window.close` | `window_id` | **no** | send `xdg_toplevel.close`; client may ignore; window stays tracked until actual unmap/destroy; `status:"close_requested"` |
+
+Example canonical action:
+`{"action":"layout.move_window","window_id":5,"target_workspace":10}`.
+Schema: `action` label (closed enum) + `window_id` (monotonic opaque `u64`
+decimal, never 0/reused) and/or `direction` (`left|right|up|down`) or
+`target_workspace` integer `1..=10`. Window ids are assigned by the authority
+on first map, stable for the window's lifetime including unmap/remap while
+protocol objects live, and NEVER reused within an authority session even
+after destroy/disconnect (monotonic counter plus retired id removal; protects
+against Wayland object-id reuse). Unknown, retired, destroyed or other-session
+targets fail `unknown_window` (rollback targets fail `window_gone`). CLI
+examples: `pikes validate move 5 --workspace 10 --if-layout-gen 4812 --session <ID>`
+or `pikes apply focus-direction 5 --direction left --session <ID> --if-layout-gen G`.
 Unknown actions (including the explicit `unsupported_actions` list) return
 `unsupported_action` with `supported_actions`; malformed/out-of-range fields
-return `invalid_action`/`invalid_target`.
+return `invalid_action`/`invalid_target`. Close transactions are irreversible;
+rollback of a close transaction fails `irreversible_transaction` and never
+fakes a reopen.
 
-`validate` performs pure WM simulation on a clone of authoritative WM state:
-it checks `--wm` enabled, unlocked session, no pending WM target, optional
-`expected_session_id` match (`stale_session` as a validation error when
-supplied and mismatched), optional `expected_layout_generation` match
-(`stale_layout_generation`), explicit target window exists and is mapped
-(`unknown_window`), target workspace differs from the window's source
-workspace (`same_workspace`), and current WM admission availability. It
-returns `valid`, `would_apply`, `presentation_independent:true`,
-`current_layout_generation`, optional `expected_layout_generation`, optional
-echoed `expected_session_id`, `predicted_layout_generation`=current+1,
+`validate` performs pure WM simulation on a clone of authoritative WM state
+through the shared command reducer: it checks `--wm` enabled, unlocked
+session, no pending WM target, optional `expected_session_id` match
+(`stale_session` as a validation error when supplied and mismatched), optional
+`expected_layout_generation` match (`stale_layout_generation`), explicit
+target window exists and is mapped (`unknown_window`), action-specific
+preconditions (`same_workspace`, `not_focused`, `no_target`, `no_change`),
+and current WM admission availability. It returns `valid`, `would_apply`,
+`presentation_independent:true`, `current_layout_generation`, optional
+`expected_layout_generation`, optional echoed `expected_session_id`,
+`predicted_layout_generation` (current+1 only when the WM layout intent
+changes; unchanged for `window.close`),
 `predicted_authority_state_generation` (exact state-generation bumps from the
 accepted WM target plus predicted input-routing change via side-effect-free
 `InputState::wm_sync_would_change`), `predicted_scene_generation`, echoed
@@ -328,60 +363,72 @@ are checked in order: `--wm` enabled (`wm_disabled`), unlocked (`locked`), no
 pending WM target (`busy`), exact session (`stale_session`, no state change/
 layout advance), exact layout generation (`stale_layout_generation`, no
 change), valid action simulation (`unknown_window`, `same_workspace`,
-`invalid_target`), and admission availability (`deferred` under in-flight
-backpressure — rejected without partial state; no accepted-pending limbo
-transaction). On success the candidate WM state is applied through the
-existing D42 atomic WM scene transaction path (single scene target/generation
-and configure/input advance), producing `txn`, `status:"committed"`, `action`,
+`not_focused`, `no_target`, `no_change`, `invalid_target`), and admission
+availability (`deferred` under in-flight backpressure — rejected without
+partial state; no accepted-pending limbo transaction). Reversible actions
+apply the candidate WM state through the existing D42 atomic WM scene
+transaction path (single scene target/generation and configure/input
+advance), producing `txn`, `status:"committed"`, `action`,
 `committed_authority_state_generation`, `committed_layout_generation`,
 `scene_generation`, `confirmation_level` (`accepted`, or
 `presented_worker_confirmed` only if exact worker ack evidence is already
 present), `scanout_kernel_confirmed:false`, `presented_verified`,
-`reversible:true` and bounded history counts. Deterministic order/focus rules:
-the explicit target window is removed from its source workspace order; if it
-was the source workspace's focused window, source focus falls back to the
-window now at the same index (last remaining, or none), otherwise source focus
-is preserved; it is appended to the target workspace's order and remembered as
-that workspace's focus when the target had no focus or the moved window was the
-current focused window, otherwise the target's remembered focus is preserved;
-`current_workspace` is unchanged. A rejected `apply` records a bounded
-`control_transaction` rejected event and never mutates WM/scene/input/configure
-state or advances generation. A hidden-only move that produces no visible
-scene generation change is `accepted` but has no `presented_worker_confirmed`
-milestone (no new frame to confirm).
+`reversible:true` and bounded history counts. `window.close` sends only the
+`xdg_toplevel.close` request: no WM state, layout generation, scene generation
+or configure changes occur; the response is `status:"close_requested"`,
+`reversible:false`, and the client remains authoritative over destruction
+then the layout updates on actual unmap/destroy. Deterministic order/focus
+rules: the explicit target window is removed from its source workspace order;
+if it was the source workspace's focused window, source focus falls back to
+the window now at the same index (last remaining, or none), otherwise source
+focus is preserved; it is appended to the target workspace's order and
+remembered as that workspace's focus when the target had no focus or the moved
+window was the current focused window, otherwise the target's remembered focus
+is preserved; `current_workspace` is unchanged. Floating/fullscreen toggles
+preserve stable order and restore the previous geometry state on toggle back;
+configure updates include `xdg_toplevel` state `fullscreen` (2) while
+fullscreen and `activated` (4) for focus, and client-requested
+`set_fullscreen`/`unset_fullscreen` map onto the same reducer when state
+differs. A rejected `apply` records a bounded `control_transaction` rejected
+event and never mutates WM/scene/input/configure state or advances generation.
+A hidden-only change that produces no visible scene generation change is
+`accepted` but has no `presented_worker_confirmed` milestone (no new frame to
+confirm).
 
 ### `rollback` semantics and reversibility limits
 
 Rollback is addressed by transaction id (`txn`, numeric) and requires explicit
 `expected_session_id` and `expected_layout_generation`. The authority stores
 bounded before/after pure WM snapshots, after layer-layout state plus explicit
-stable `window_id`, moved-window key and workspace metadata for at most
-`MAX_TRANSACTION_HISTORY = 16` transactions (oldest
-pruned, `history_dropped` reported). Transaction history is memory-only and
-bound to one authority session: after a fresh authority restart the session id
-changes and rollback/apply preconditions carrying the old session id fail
-`stale_session`, while old transaction ids are not found. Preconditions, in
-order: `--wm` enabled, unlocked, no pending WM target, exact expected session
-(`stale_session`), exact expected layout generation (`stale_layout_generation`),
-transaction exists (`transaction_not_found`), not already rolled back
-(`already_rolled_back`),
-reversible (`irreversible_transaction` — rollback transactions themselves are
-irreversible/no redo), moved window id still resolves to the same live mapped
-window (`window_gone`; destroyed/reused id rejected), and current layout intent
-(WM structure plus layer layout intent) equal to the transaction's after-state
-(`transaction_superseded`, ignoring live consumed-key tracking and all
-content/presentation changes). When valid,
-the inverse is applied atomically through the same WM transaction path
-(restoring source/target workspace order and remembered focus, so layout,
+target `window_id`/window metadata for at most `MAX_TRANSACTION_HISTORY = 16`
+transactions (oldest pruned, `history_dropped` reported). Transaction history
+is memory-only and bound to one authority session: after a fresh authority
+restart the session id changes and rollback/apply preconditions carrying the
+old session id fail `stale_session`, while old transaction ids are not found.
+Preconditions, in order: `--wm` enabled, unlocked, no pending WM target, exact
+expected session (`stale_session`), exact expected layout generation
+(`stale_layout_generation`), transaction exists (`transaction_not_found`),
+not already rolled back (`already_rolled_back`), transaction reversible
+(`irreversible_transaction` — `window.close` transactions and rollback
+records themselves are irreversible/no fake undo), targeted window id still
+resolves to the same live mapped window (`window_gone`; destroyed/reused id
+rejected), and current layout intent (WM structure plus layer layout intent)
+equal to the transaction's after-state (`transaction_superseded`, ignoring live
+consumed-key tracking and all content/presentation changes). When valid, the
+inverse is applied atomically through the same shared WM command/transaction
+path (restoring workspace/order/focus/floating/fullscreen state, so layout,
 visibility, configures and output pixels return to the original scene),
 creating a new rollback transaction record with `confirmation_level`
 (`accepted` unless exact ack evidence is already present; never
 `scanout_kernel_confirmed`), marking the original rolled back with
 `rolled_back_by`, and recording `control_rollback` + presented-verified events.
 Rejections are explicit, recorded as `control_rollback` rejected events and
-never partially change state. Rollback correctness is verified by
-byte-exact output-pixel oracles, including after worker kill/recovery, in
-`tests/control_plane.rs` and `./lab/run control-plane-court`.
+never partially change state. Reversibility is documented per action in
+`ACTIONS`/capabilities: move/swap/focus/workspace/float/fullscreen are
+reversible; close is irreversible. Rollback correctness is verified by
+byte-exact output-pixel oracles across all reversible actions, including after
+worker kill/recovery, in `tests/control_plane.rs`,
+`tests/native_commands_court.rs` and the control-plane/native-commands courts.
 
 ### Permissions / authorization boundary
 
@@ -444,7 +491,7 @@ cleared) → optional `rollback` (session + layout generation/precondition check
 `authority_session_id`, `authority_state_generation`, `layout_generation`,
 `presentation_seq`; events include per-record `session_id`, `layout_generation`,
 `presentation_seq` and optional `acked_scene_generation`.
-Response/record bounds: request 400 B, response 32 KiB, capabilities 24 KiB,
+Response/record bounds: request 400 B, response 32 KiB, capabilities 28 KiB,
 inspect 32 KiB, events 32 KiB/64 records, mutation 16 KiB, history 16
 transactions, scene layers 32 reported, windows 16 reported.
 
@@ -495,8 +542,13 @@ compromised same-UID process.
 
 ## Non-claims / remaining open gates
 
-Only **one reversible layout action** (`layout.move_window`) is
-implemented through the frozen six-operation protocol. There is **no** general
+The frozen six-operation protocol implements the eight closed actions above
+through the shared native command reducer: reversible move/swap/focus/
+workspace/float/fullscreen plus irreversible `window.close`. This is still a
+**minimal** WM semantics surface: column tiling, ten workspaces, deterministic
+floating/fullscreen geometry and directional focus only — no gaps/config
+rules/monitors/visual effects/popups/CSD, no full Hyprland config/Lua
+semantics/IPC, and no Omarchy shell integration. There is **no** general
 configuration transaction system, presenter/policy mutation action, delegated/
 scoped agent permission model, agent proposal engine, LLM/inference/model
 runtime or provider integration, no network transport, no durable/system-

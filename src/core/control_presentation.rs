@@ -36,7 +36,7 @@ pub const UNSUPPORTED_ACTIONS: &[&str] = &[
 
 pub const PERMISSIONS: &[&str] = &[
     "read:same_uid_private_runtime_dir_0700_ctl_socket",
-    "mutate:same_uid_private_socket_plus_expected_session_id_wm_enabled_unlocked_expected_layout_generation",
+    "mutate:same_uid_private_socket_plus_expected_session_id_wm_enabled_unlocked_expected_layout_generation_explicit_target",
     "local_same_uid_private_socket_cli_trust_only",
     "no_delegated_or_scoped_agent_permissions",
     "no_network_transport",
@@ -52,12 +52,13 @@ pub const AUTHORIZATION_AGENT_IDENTITY: &str = "not_supported_local_same_uid_onl
 pub const AUTHORIZATION_NOTE: &str = "Only same-UID local processes with access to the private runtime directory and ctl.sock are trusted; no delegated, scoped, per-agent or role-based permission model is implemented or advertised.";
 
 pub const CONSTRAINTS: &[&str] = &[
-    "layout_actions_require_wm_enabled_explicit_window_id_and_target_workspace",
+    "actions_require_wm_enabled_and_explicit_window_or_workspace_target",
     "mutations_require_unlocked_session",
     "mutations_require_expected_session_id_and_exact_expected_layout_generation",
     "validate_accepts_optional_expected_session_id_and_layout_generation_without_mutation",
     "layout_generation_excludes_content_presentation_and_renderer_restart",
     "presented_confirmation_requires_unchanged_committed_layout_generation_and_session",
+    "close_is_irreversible_request_only_and_never_mutates_wm_state",
     "apply_rejects_busy_or_deferred_admission_without_state_change",
     "rollback_requires_committed_reversible_transaction_not_superseded",
     "rollback_requires_live_non_reused_window_and_same_layout_intent",
@@ -122,7 +123,7 @@ pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
     ),
     (
         "validate_prediction",
-        "predicted_layout_generation_is_current_plus_one_independent_of_presentation",
+        "predicted_layout_generation_is_exact_layout_intent_delta_and_independent_of_presentation",
     ),
     (
         "presentation",
@@ -169,10 +170,40 @@ const OPERATION_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
 ];
 
-const ACTION_DESCRIPTIONS: &[(&str, &str)] = &[(
-    "layout.move_window",
-    "move one explicit stable window id to another workspace (deterministic tail order/focus)",
-)];
+const ACTION_DESCRIPTIONS: &[(&str, &str)] = &[
+    (
+        "layout.move_window",
+        "move one explicit stable window id to another workspace 1..=10 (deterministic tail order/focus)",
+    ),
+    (
+        "layout.swap_window",
+        "swap one explicit stable window id with its directional neighbor in stable order",
+    ),
+    (
+        "focus.window",
+        "focus one explicit stable window id (switching to its workspace when hidden)",
+    ),
+    (
+        "focus.direction",
+        "move focus directionally from the explicitly identified currently focused window",
+    ),
+    (
+        "workspace.switch",
+        "switch the active workspace to explicit target 1..=10, restoring remembered focus",
+    ),
+    (
+        "window.toggle_float",
+        "toggle one explicit stable window id between tiled and floating geometry",
+    ),
+    (
+        "window.toggle_fullscreen",
+        "toggle one explicit stable window id between tiled/floating and full-output fullscreen",
+    ),
+    (
+        "window.close",
+        "send xdg_toplevel.close to one explicit stable window id (irreversible request; not a rollbackable removal)",
+    ),
+];
 
 struct ConfirmationInfo {
     name: &'static str,

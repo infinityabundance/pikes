@@ -1180,6 +1180,7 @@ struct ClientState {
     configured: bool,
     configure_count: u32,
     toplevel_configures: Vec<ToplevelConfigureRecord>,
+    toplevel_closes: u32,
     released: u64,
     released_buffers: Vec<usize>,
     callbacks_done: Vec<u64>,
@@ -1394,17 +1395,20 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Configure {
-            width,
-            height,
-            states,
-        } = event
-        {
-            state.toplevel_configures.push(ToplevelConfigureRecord {
+        match event {
+            xdg_toplevel::Event::Configure {
                 width,
                 height,
                 states,
-            });
+            } => state.toplevel_configures.push(ToplevelConfigureRecord {
+                width,
+                height,
+                states,
+            }),
+            xdg_toplevel::Event::Close => {
+                state.toplevel_closes = state.toplevel_closes.saturating_add(1);
+            }
+            _ => {}
         }
     }
 }
@@ -2291,6 +2295,31 @@ impl WmFixtureClient {
 
     pub fn configure_count(&self) -> u32 {
         self.state.configure_count
+    }
+
+    pub fn close_count(&self) -> u32 {
+        self.state.toplevel_closes
+    }
+
+    pub fn wait_close(&mut self, timeout: Duration) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.toplevel_closes > 0,
+            timeout,
+            "xdg_toplevel close",
+        )
+    }
+
+    pub fn set_fullscreen_request(&mut self) {
+        self._toplevel.set_fullscreen(None);
+        let _ = self.conn.flush();
+    }
+
+    pub fn unset_fullscreen_request(&mut self) {
+        self._toplevel.unset_fullscreen();
+        let _ = self.conn.flush();
     }
 
     pub fn released_count(&self) -> u64 {

@@ -52,10 +52,14 @@ Observe/Diagnose/Propose/Validate/Apply capability contract is in
 Diagnose (`status`, `journal`, `omarchy-state`, canonical 76-field `diagnose`
 + `--schema` and the schema-consuming external journal export lab fixture) and
 the P1 canonical six-operation local control protocol vertical slice
-(`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback` with one
-reversible `layout.move_window` action on an explicit stable `window_id`,
-separate authority-state/layout/presentation generations, bounded rollback
-history, session-and-layout-generation-bound mutations, explicit local
+(`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`, D88
+protocol v3 with eight closed shared-vocabulary actions over the same
+`WmCommand` reducer as bindings/Lua: reversible `layout.move_window`,
+`layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`
+(1..=10), `window.toggle_float`, `window.toggle_fullscreen` and irreversible
+`window.close`; explicit stable targets, separate
+authority-state/layout/presentation generations, bounded rollback history,
+session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
 `accepted`/`presented_worker_confirmed`/`scanout_kernel_confirmed`
 confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). Permanent architecture regression budgets
@@ -146,11 +150,16 @@ one terminal only: **no broad application compatibility, GPU/DRM/EGL, physical
 seat/input (session lock only as the bounded M1.4 subset), Omarchy/Quickshell
 shell compatibility or diagnostic/model process**. The working tree also adds **M1.2 minimal authority-owned keyboard
 tiling, focus and workspace management** (`./lab/run wm-court`,
-`tests/wm_court.rs`, opt-in `--wm` session flag, D41): three fixed workspaces,
-deterministic gapless non-overlapping column tiling, authority-owned `Alt+h/l`
-focus, `Alt+Shift+h/l` swap, `Alt+1/2/3` workspace-switch and
-`Alt+Shift+1/2/3` move-to-workspace shortcuts consumed before client dispatch,
-xdg_toplevel tile-size/`activated` configures with xdg-shell configure/ack
+`./lab/run native-commands-court`, `tests/wm_court.rs`, `tests/wm.rs`,
+opt-in `--wm` session flag, D41/D88): ten workspaces, deterministic gapless
+non-overlapping column tiling, deterministic bounded floating/fullscreen
+geometry/stacking, directional focus/swap, close request and a shared typed
+`WmCommand` reducer, authority-owned `Alt+h/l` focus, `Alt+Shift+h/l` swap,
+`Alt+arrows` directional focus/swap, `Alt+1..9/0` workspace-switch,
+`Alt+Shift+1..9/0` move-to-workspace, `Alt+q` close, `Alt+f` float and
+`Alt+Return` fullscreen shortcuts consumed before client dispatch,
+xdg_toplevel tile/float/fullscreen geometry and `activated`/`fullscreen`
+configures with xdg-shell configure/ack
 enforcement, destination tile clipping metadata (IPC v4 with atomic
 `Scene`/`SceneArena` transactions, explicit authority stacking order,
 unchanged-layer import reuse and damage-limited recomposition; D45), atomic all-or-nothing layout/visibility/
@@ -164,10 +173,11 @@ transaction saturation and worker recovery) with normative xdg-shell remap
 configure/ack, and worker layers are stored/composed in authority order
 (verified against the tests-only scalar oracle) rather than sorted by surface
 id. This is **minimal keyboard tiling/focus/workspaces
-only and opt-in**: no floating layout, gaps setting, user keybinding config,
-full WM config, seat/login (and no session lock beyond the bounded M1.4
-subset), physical GPU/input, multi-output or broad
-WM/Hyprland/Quickshell compatibility. The working tree also adds **M1.3
+only and opt-in**: deterministic minimal float/fullscreen/ten-workspace
+semantics shared by bindings/Lua/control-plane, no configurable floating
+rules/gaps setting, no full WM config, no seat/login (and no session lock
+beyond the bounded M1.4 subset), no physical GPU/input, no multi-output or
+broad WM/Hyprland/Quickshell compatibility. The working tree also adds **M1.3
 minimal real layer-shell panel, exclusive zones, explicit stacking, Omarchy
 theme colors and worker-crash survival** (`./lab/run layer-court`, D46): the
 production authority advertises `zwlr_layer_shell_v1` v4 (minimal panel
@@ -258,15 +268,16 @@ This is not a daily-driver compositor yet.
   `src/compat_adapter/{protocol.rs,hl_shim.lua}`, `src/core/bindings.rs`,
   `src/session/adapter_ipc.rs`, `tests/lua_adapter_court.rs`,
   `tests/compat_lua_adapter.rs`, `./lab/run lua-adapter-court`, `lab/lua_audit.sh`,
-  `docs/contracts.md` §37, D82–D87): the pinned system Lua 5.5.1 runs in a
+  `docs/contracts.md` §37, D82–D88): the pinned system Lua 5.5.1 runs in a
   separate adapter process/binary (never linked into the authority) over the
   unmodified pinned Omarchy `config/hypr/hyprland.lua` via a bounded recording
-  `hl.*` shim. Measured audit (`shell-1798325806`): config loads `status=ok`,
-  618 shim lines, 252 `hl.bind` calls; 30 static `hl.*` names/39 tokens; 23
+  `hl.*` shim. Measured audit (`shell-1798338083`): config loads `status=ok`,
+  618 records, 252 `hl.bind` calls; 30 static `hl.*` names/39 tokens; 23
   `hl.on` registrations recorded (never executed/autostart never replayed);
   load-time `io.popen`/`os.execute` side effects denied. Adapter validation
-  installs **73 records = 15 native + 58 aliases**, explicitly skipping 179
-  unsupported binds. `SUPER+RETURN` from Omarchy's own config dispatches
+  installs **102 records = 44 native + 58 aliases**, explicitly skipping 150
+  unsupported binds; D88 native tokens include directional focus/swap, close,
+  float, fullscreen and workspace slots 1..10. `SUPER+RETURN` from Omarchy's own config dispatches
   `omarchy-launch-terminal` asynchronously and opens a real unmodified foot
   terminal (typing verified); configured workspace/focus/swap/move shortcuts
   execute directly in Rust with zero adapter/Lua round trips; renderer idle+
@@ -274,11 +285,11 @@ This is not a daily-driver compositor yet.
   replay; lock isolates bindings; adapter kill keeps existing windows/native
   bindings and drops alias events bounded (<500 ms) with explicit counters;
   adapter restart/reload reinstall atomically and malformed/hostile configs
-  keep last-known-good (`lua-adapter-court-1798334335`, PASS 1/1). Complete
+  keep last-known-good (`lua-adapter-court-1798337970`, PASS 1/1). Complete
   buffered adapter IPC lines are scheduled across bounded zero-timeout poll
   iterations (no lost responses after the kernel socket drains), the binding
   table supports a 1,024-record hard ceiling with sorted packed-key binary
-  search (release 100k lookups: mean 64.4 ns / p99 60 ns), aliases are
+  search (release 100k lookups: mean 70.5 ns / p99 70 ns), aliases are
   generation-bound/non-reused with token-echoed acknowledgements and
   fail-closed dispatch uncertainty, and malformed/incomplete install
   transactions reject the whole transaction while retaining last-known-good
@@ -315,15 +326,21 @@ This is not a daily-driver compositor yet.
   frozen six operations and `confirmation_levels` (`accepted`,
   `presented_worker_confirmed` available; `scanout_kernel_confirmed`
   unavailable/never emitted on software headless);
-  `apply move WINDOW_ID --workspace N --if-layout-gen G --session ID` is a
-  session-and-layout-generation-checked atomic D42 WM transaction
-  (`stale_session`/`stale_layout_generation`/`unknown_window`/`locked`/
-  `wm_disabled`/`busy`/`deferred` reject with no state change);
-  `rollback TXN --if-layout-gen G --session ID` applies the atomic inverse
-  when the transaction is reversible, current layout intent equals its
-  after-state (not content/presentation), the explicit window id is alive/
-  non-reused and the session unlocked, with a bounded 16-record history that
-  is not portable across authority sessions and explicit errors. Journal/events
+  `apply` accepts the eight closed action forms (`move`, `swap --direction`,
+  `focus`, `focus-direction --direction`, `workspace N`, `float`,
+  `fullscreen`, `close`, or canonical action JSON) with explicit targets and
+  session/layout-generation preconditions (`stale_session`/
+  `stale_layout_generation`/`unknown_window`/`not_focused`/`no_target`/
+  `no_change`/`locked`/`wm_disabled`/`busy`/`deferred` reject with no state
+  change); reversible actions execute through the shared `WmCommand` reducer
+  and D42 atomic WM transaction path; `window.close` sends only
+  `xdg_toplevel.close` (`status:"close_requested"`, `reversible:false`, layout
+  updates on actual unmap/destroy). `rollback TXN --if-layout-gen G --session ID`
+  applies the atomic inverse when the transaction is reversible (close and
+  rollback records rejected `irreversible_transaction`), current layout intent
+  equals its after-state (not content/presentation), the explicit window id is
+  alive/non-reused and the session unlocked, with a bounded 16-record history
+  that is not portable across authority sessions and explicit errors. Journal/events
   include `session_id`/`layout_generation`/`presentation_seq`/
   `confirmation_level`, distinguish applied/rolled_back (`accepted`) from
   worker scene-ack `presented_worker_confirmed` milestones (ack watermark >=
@@ -510,10 +527,14 @@ This is not a daily-driver compositor yet.
 - **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
   `tests/wm.rs`, `tests/wm_court.rs`, opt-in `--wm`, `docs/contracts.md` §21,
   D41): pure renderer-free `src/core/wm.rs` (`#![deny(unsafe_code)]`) owns
-  three workspaces and up to 16 windows with stable per-workspace order and
-  remembered focus. Tiling is deterministic and gapless: a single window fills
-  `320×240`; N≥2 windows split into equal columns `base=W/N` at `x=base*i`
-  with the last window absorbing the remainder (no floating, gaps or overlap).
+  ten workspaces and up to 16 windows with stable per-workspace order and
+  remembered focus, deterministic bounded floating/fullscreen state, a closed
+  shared `WmCommand` reducer and close requests. Tiling is deterministic and
+  gapless: a single window fills `320×240`; N≥2 tiled windows split into equal
+  columns `base=W/N` at `x=base*i` with the last window absorbing the remainder;
+  floating windows use a bounded centered 2/3 usable-area rect cascaded 16 px,
+  fullscreen uses the full output, stacking is tiled < floating < fullscreen
+  (layer top/overlay still above); no gaps/settings.
   The authority sends tile-size + `activated` xdg_toplevel configures on the
   existing serial/ack path, tags layers with destination tile metadata so the
   software/GL worker clips `min(source,tile)` without snapshot copies, and
@@ -529,10 +550,12 @@ This is not a daily-driver compositor yet.
   enforces initial configure ack before buffer commit (`unconfigured_buffer`),
   monotonic serial ack consumption (`invalid_serial` for zero/never-sent/
   duplicate/stale), multiple pending configures and destroy-before-ack cleanup.
-  Bound shortcuts (`Alt+h/l`, `Alt+Shift+h/l`, `Alt+1/2/3`,
-  `Alt+Shift+1/2/3`) are consumed on the authority input path before client
-  dispatch; unbound keys keep the M1 physical/focus-gated semantics.
-  `./lab/run test` includes 12 focused `wm` tests (including the D44
+  Bound shortcuts (`Alt+h/l`, `Alt+Shift+h/l`, `Alt+arrows`,
+  `Alt+Shift+arrows`, `Alt+1..9/0`, `Alt+Shift+1..9/0`, `Alt+q`, `Alt+f`,
+  `Alt+Return`) are consumed on the authority input path before client
+  dispatch; configured Lua native tokens share the same reducer; unbound keys
+  keep the M1 physical/focus-gated semantics. `./lab/run test` includes 13
+  focused `wm` tests (including the D44
   consumed-key pending-candidate regression and D45 unmap/remap-under-
   saturation/recovery plus reuse/damage counters) and 10 `app_protocol` tests
   (199 passed + 11 ignored total; M1.3 adds 5 `layer_shell` tests and 2 ignored
@@ -833,7 +856,7 @@ This is not a daily-driver compositor yet.
   theme/panel`), `--once`/`--watch`/`--workspace`/`--focus`, optional bounded
   event log off by default. The real Quickshell process runs a minimal
   `ShellRoot`/`PanelWindow` slice (namespace `pikes-omarchy-slice`, top, 24 px
-  exclusive zone, usable `(0,24,320,216)`) rendering three workspace blocks,
+  exclusive zone, usable `(0,24,320,216)`) rendering ten workspace blocks,
   focus/lock label and status chip in exact theme colors, parsing adapter
   stdout and switching workspace from QML `MouseArea` -> `execDetached`
   adapter. The 1/1 court runs real Quickshell + adapter + two real unmodified
@@ -1068,15 +1091,17 @@ This is not a daily-driver compositor yet.
   seatd/logind/libseat/VT switching, production seat management and DRM-master
   mediation remain unimplemented.
 - **No broad window management**: M1.2 `--wm` is an opt-in minimal keyboard
-  tiling/focus/workspace layer (fixed 3 workspaces, equal columns, fixed Alt
-  defaults). The external real-Lua adapter can install a validated subset of
-  Omarchy keybinding records (15 native actions + 58 opaque external-command
-  aliases from the pinned config) atomically into the authority; there is no
-  general Hyprland config parser, full bind syntax/mousebinds/options, floating
-  layout, gaps setting, tags/special workspaces, multi-output/hotplug, full
-  layer-shell/popups/IME, window rules, focus/urgency stacks or
-  Hyprland/Quickshell compatibility. WM regular tiles remain non-overlapping;
-  explicit overlapping layer stacking is now exercised by M1.3 real waybar +
+  tiling/focus/workspace layer (10 workspaces, equal columns, deterministic
+  bounded per-window float/fullscreen/directional focus/close, fixed Alt
+  defaults extended to 1..9/0). The external real-Lua adapter can install a
+  validated subset of Omarchy keybinding records (44 native actions + 58
+  opaque external-command aliases from the pinned config) atomically into the
+  authority; there is no general Hyprland config parser, full bind syntax/
+  mousebinds/options, configurable floating layout rules, gaps setting,
+  tags/special workspaces, multi-output/hotplug, full layer-shell/popups/IME,
+  window rules, focus/urgency stacks or Hyprland/Quickshell compatibility. WM
+  regular tiles remain non-overlapping; explicit overlapping layer stacking is
+  now exercised by M1.3 real waybar +
   deterministic layer clients and verified against the independent scalar
   oracle. The default session mode remains unmanaged stacked toplevels.
 - No session-lock beyond the bounded M1.4 fail-closed subset (no PAM/
@@ -1089,8 +1114,8 @@ This is not a daily-driver compositor yet.
   execution**: M1.5 provides only the bounded native adapter subset
   (`omarchy-state`/workspace/focus) and the Pikes-authored minimal QML slice in
   real Quickshell 0.3.2 (`./lab/run omarchy-court`); D82–D84 add only the
-  external real-Lua 5.5.1 keybinding/config-load vertical slice (73 validated
-  records, 179 explicit skips; no window-rule/monitor/animation/gesture/
+  external real-Lua 5.5.1 keybinding/config-load vertical slice (102 validated
+  records, 150 explicit skips; no window-rule/monitor/animation/gesture/
   autostart/callback semantics, no `hyprctl`/IPC/Quickshell translation); the P0 session supervisor
   is a separate contract-only path (fresh-auth startup fallback only, reauth
   after session start, non-destructive probes, proven process retirement)
@@ -1113,8 +1138,8 @@ This is not a daily-driver compositor yet.
   `diagnose`/`--schema`, schema-consuming external lab export fixture) and the
   P1 six-operation local control protocol vertical slice
   (`capabilities`/`inspect`/`events`/`validate`/`apply`/`rollback`) with
-  exactly one reversible layout action (`layout.move_window` with explicit
-  `window_id`) and a bounded in-memory transaction/rollback history. The bounded journal remains
+  eight closed shared-vocabulary actions (seven reversible + irreversible
+  close) and a bounded in-memory transaction/rollback history. The bounded journal remains
   in-memory observational metadata only (no durable incident history, no real
   system-journal integration, no TSDB, no network/LLM integration); additional
   actions, config/presenter/policy mutations, agent proposal engine and
@@ -1541,8 +1566,9 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
 ## P1 native control-plane vertical slice status (D63/D66/D69/D76)
 
 - **Implemented scope:** one canonical versioned typed local protocol
-  (`pikes-control` v2 in `src/core/control.rs`, handler in
-  `src/session/control_plane.rs`) exposes six operations over the existing
+  (`pikes-control` v3 in `src/core/control.rs`, handler in
+  `src/session/control_plane.rs`, D88 shared command vocabulary; v2 was the
+  single-action slice) exposes six operations over the existing
   private same-uid `ctl.sock`: `capabilities`, `inspect`, `events`, `validate`,
   `apply`, `rollback`, with identical canonical JSON from CLI `--json` and
   authority/API (`pikes capabilities|inspect|events|validate|apply|rollback`,
@@ -1563,21 +1589,31 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   expires pending; renderer restart with unchanged layout generation preserves
   pending eligibility). `validate` is a pure dry-run with predicted delta + layout/state
   generations (`presentation_independent=true`); `apply move WINDOW_ID
-  --workspace N --if-layout-gen G --session ID` runs session-and-layout-
-  generation-checked atomic D42 WM transactions with explicit
-  `stale_session`/`stale_layout_generation`/`unknown_window`/`locked`/
-  `wm_disabled`/`busy`/`deferred` rejections; `rollback TXN --if-layout-gen G
-  --session ID` restores source/target order, focus, layout, visibility and
-  byte-exact output pixels when the transaction is reversible, current layout
-  intent (not content/presentation) equals its after-state, the explicit
-  window id is alive/non-reused and the session unlocked (bounded 16-record
-  history; explicit errors otherwise). Busy-desktop regression tests cover
-  high-rate visible content updates, video-like animation, hidden-window
-  animation, destroyed targets, layout/focus/workspace changes, lock/unlock,
-  authority restart and renderer restart. No LLM/inference/network/arbitrary
-  commands; production code (no lab-hooks); only this one reversible layout
-  action slice is implemented — general config transactions, proposal engine
-  and model integration remain open.
+  `apply` accepts the eight closed action forms with explicit targets and
+  session-and-layout-generation-checked atomic D42 WM transactions
+  (`stale_session`/`stale_layout_generation`/`unknown_window`/`not_focused`/
+  `no_target`/`no_change`/`locked`/`wm_disabled`/`busy`/`deferred` rejections);
+  reversible actions share the `WmCommand` reducer; `window.close` returns
+  `status:"close_requested"`/`reversible:false` and is irreversible.
+  `rollback TXN --if-layout-gen G --session ID` restores workspace/order/focus/
+  floating/fullscreen state, layout, visibility and byte-exact output pixels
+  when the transaction is reversible, current layout intent (not content/
+  presentation) equals its after-state, the explicit window id is alive/
+  non-reused and the session unlocked (bounded 16-record history; explicit
+  errors otherwise; close rollback `irreversible_transaction`). Busy-desktop
+  regression tests cover high-rate visible content updates, video-like
+  animation, hidden-window animation, destroyed targets, layout/focus/workspace
+  changes, lock/unlock, authority restart and renderer restart. No LLM/
+  inference/network/arbitrary commands; production code (no lab-hooks); this is
+  a minimal WM action set — general config transactions, proposal engine and
+  model integration remain open. D88 fresh validation: default test 301/32
+  ignored (`test-1798338344`), control-plane court 4/4, native-commands court
+  PASS (`native-commands-court-1798337974`), lua-adapter court 1/1
+  (`lua-adapter-court-1798337970`), budget PASS (`budget-1798337988`:
+  authority 27,408/28,500 SLOC, renderer 1,637/1,800, adapter 1,559/1,600,
+  shim 648/800, deployment 30,604/32,000 SLOC / 3,555,304/4,194,304 B
+  stripped), faults-extended integrated smoke 1000/1000, DRM TCG guest court
+  PASS (`drm-session-court-1798338058`).
 - **Fresh validation (bounded lab, this tree, artifacts `lab/artifacts/`):**
   doctor PASS (`doctor-1798320848`); fmt-fix/fmt/clippy PASS
   (`fmt-fix-1798320894`, `fmt-1798321085`, `clippy-1798321086`) and feature
@@ -1612,19 +1648,20 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
 
 - **Strategy:** real pinned Lua 5.5.1 in the external adapter (no Lua subset
   reimplementation, no Lua linked in authority); required `hl.*` API subset
-  measured empirically (`shell-1798325806`) and recorded in
+  measured empirically (`shell-1798338083`) and recorded in
   `docs/compatibility-audit.md` §5.1 and `docs/contracts.md` §37.
 - **Command:** `./lab/run lua-adapter-court` (`tests/lua_adapter_court.rs`,
-  feature `lock-fixture,lab-hooks`, `lua-adapter-court-1798334335`) **PASS 1/1**:
+  feature `lock-fixture,lab-hooks`, `lua-adapter-court-1798337970`) **PASS 1/1**:
   unmodified pinned config byte-identical copy + real Lua 5.5.1 load (252
-  bind calls) → atomic 73 records (15 native/58 aliases, 179 explicit skips);
+  bind calls) → atomic 102 records (44 native/58 aliases, 150 explicit skips);
   Omarchy `SUPER+RETURN` → real foot window + typing; native configured
   shortcuts direct in Rust with zero adapter dispatches; worker idle/active
   kills preserve windows/bindings/config with no autostart/terminal replay;
   lock isolation; adapter kill/restart; valid reload; malformed/loop/oversized
   config last-known-good. Audit command:
-  `./lab/run shell -- sh /pikes/lab/lua_audit.sh` → `shell-1798325806`.
-  D85/D86 hardening: scheduled buffered IPC (≤16 complete lines per bounded
+  `./lab/run shell -- sh /pikes/lab/lua_audit.sh` → `shell-1798338083`.
+  D88 adds shared native directional/close/float/fullscreen/workspace-1..10
+  tokens. D85/D86 hardening: scheduled buffered IPC (≤16 complete lines per bounded
   iteration, zero-timeout continuation while a complete buffered line remains),
   1,024-binding hard ceiling with sorted packed-key binary lookup, fragmented
   installs at 127/128/129/251/1024 bindings, whole-transaction rejection with
@@ -1967,7 +2004,7 @@ docs/
   compatibility.md       # audited Omarchy v4.6.3 integration matrix
   compatibility-profile.md # Laboratory vs Target compatibility contracts, architecture ownership boundary, acceptance matrix, evidence mapping, open gates
   positioning.md         # positioning statement, Arcan prior art, layer ownership, AI/control-plane boundaries
-  control-plane.md       # native typed Observe/Diagnose/Validate/Apply+Verify/rollback contract (P1 six-op slice + one reversible layout action implemented; Propose/model/general config transactions open)
+  control-plane.md       # native typed Observe/Diagnose/Validate/Apply+Verify/rollback contract (P1 six-op slice + eight closed shared-vocabulary actions, seven reversible + irreversible close; Propose/model/general config transactions open)
   smithay-seam.md        # source audit: DRM/exporter/seat seam for accelerated worker
   accelerated-recovery.md # cited research: DMA-BUF/sync/DRM/seat/GPU-reset recovery seam
   m2-hardware-plan.md    # BLOCKED bounded M2(b)/(c)/Hardware court stages, evidence matrix, authorization

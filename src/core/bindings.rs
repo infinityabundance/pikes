@@ -16,7 +16,7 @@
 //! and an invalid installation leaves the previous table intact.
 #![deny(unsafe_code)]
 
-use super::wm::{WmCommand, MOD_ALT, MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT};
+use super::wm::{Direction, WmCommand, MOD_ALT, MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT};
 
 /// XKB `Mod4` (Super/Logo) modifier bit as delivered in depressed modifiers.
 pub const MOD_SUPER: u32 = 1 << 6;
@@ -115,22 +115,49 @@ pub fn validate_alias(alias: &str) -> Result<(), BindError> {
     Ok(())
 }
 
-/// Parse an authority-side action token into the closed action enum.
-/// Native tokens: `focus_prev`, `focus_next`, `swap_prev`, `swap_next`,
-/// `workspace:<0-based N>`, `move_workspace:<0-based N>`.
+/// Parse an authority-side action token into the closed shared command enum.
+/// Native tokens: `focus_prev`, `focus_next`, `focus_left|right|up|down`,
+/// `swap_prev`, `swap_next`, `swap_left|right|up|down`, `close`, `float`,
+/// `fullscreen`, `workspace:<0-based N>`, `move_workspace:<0-based N>`.
 pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
     let command = match token {
         "focus_prev" => WmCommand::FocusPrev,
         "focus_next" => WmCommand::FocusNext,
+        "focus_left" => WmCommand::FocusDirection(Direction::Left),
+        "focus_right" => WmCommand::FocusDirection(Direction::Right),
+        "focus_up" => WmCommand::FocusDirection(Direction::Up),
+        "focus_down" => WmCommand::FocusDirection(Direction::Down),
+        "swap_left" => WmCommand::SwapDirection {
+            window: None,
+            direction: Direction::Left,
+        },
+        "swap_right" => WmCommand::SwapDirection {
+            window: None,
+            direction: Direction::Right,
+        },
+        "swap_up" => WmCommand::SwapDirection {
+            window: None,
+            direction: Direction::Up,
+        },
+        "swap_down" => WmCommand::SwapDirection {
+            window: None,
+            direction: Direction::Down,
+        },
         "swap_prev" => WmCommand::SwapPrev,
         "swap_next" => WmCommand::SwapNext,
+        "close" => WmCommand::Close(None),
+        "float" => WmCommand::ToggleFloat(None),
+        "fullscreen" => WmCommand::ToggleFullscreen(None),
         other => {
             if let Some(raw) = other.strip_prefix("workspace:") {
                 let n = parse_workspace(raw)?;
                 WmCommand::SwitchWorkspace(n)
             } else if let Some(raw) = other.strip_prefix("move_workspace:") {
                 let n = parse_workspace(raw)?;
-                WmCommand::MoveFocusedToWorkspace(n)
+                WmCommand::MoveToWorkspace {
+                    window: None,
+                    target: n,
+                }
             } else {
                 return Err(BindError::InvalidAction);
             }
@@ -153,13 +180,12 @@ fn parse_workspace(raw: &str) -> Result<usize, BindError> {
 
 fn validate_native_command(command: WmCommand) -> Result<(), BindError> {
     match command {
-        WmCommand::SwitchWorkspace(n) | WmCommand::MoveFocusedToWorkspace(n) => {
-            if n >= WORKSPACE_COUNT {
-                return Err(BindError::InvalidWorkspace);
-            }
+        WmCommand::SwitchWorkspace(n) | WmCommand::MoveToWorkspace { target: n, .. }
+            if n >= WORKSPACE_COUNT =>
+        {
+            return Err(BindError::InvalidWorkspace);
         }
-        WmCommand::FocusPrev | WmCommand::FocusNext | WmCommand::SwapPrev | WmCommand::SwapNext => {
-        }
+        _ => {}
     }
     Ok(())
 }
@@ -458,10 +484,42 @@ mod tests {
         );
         assert_eq!(
             parse_action_token("move_workspace:2"),
-            Ok(BindingAction::Native(WmCommand::MoveFocusedToWorkspace(2)))
+            Ok(BindingAction::Native(WmCommand::MoveToWorkspace {
+                window: None,
+                target: 2
+            }))
         );
         assert_eq!(
-            parse_action_token("workspace:3"),
+            parse_action_token("focus_left"),
+            Ok(BindingAction::Native(WmCommand::FocusDirection(
+                Direction::Left
+            )))
+        );
+        assert_eq!(
+            parse_action_token("swap_down"),
+            Ok(BindingAction::Native(WmCommand::SwapDirection {
+                window: None,
+                direction: Direction::Down
+            }))
+        );
+        assert_eq!(
+            parse_action_token("close"),
+            Ok(BindingAction::Native(WmCommand::Close(None)))
+        );
+        assert_eq!(
+            parse_action_token("float"),
+            Ok(BindingAction::Native(WmCommand::ToggleFloat(None)))
+        );
+        assert_eq!(
+            parse_action_token("fullscreen"),
+            Ok(BindingAction::Native(WmCommand::ToggleFullscreen(None)))
+        );
+        assert_eq!(
+            parse_action_token("workspace:9"),
+            Ok(BindingAction::Native(WmCommand::SwitchWorkspace(9)))
+        );
+        assert_eq!(
+            parse_action_token("workspace:10"),
             Err(BindError::InvalidWorkspace)
         );
         assert_eq!(

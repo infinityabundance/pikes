@@ -3664,7 +3664,7 @@ fn wm_capture_keys(model: &mut WmTestModel, status: &BTreeMap<String, String>) {
 }
 
 fn wm_layout_error(model: &WmTestModel, st: &BTreeMap<String, String>) -> Option<String> {
-    if field(st, "wm_enabled") != "1" || field(st, "workspace_count") != "3" {
+    if field(st, "wm_enabled") != "1" || field(st, "workspace_count") != "10" {
         return Some(format!("wm_enabled/workspace_count unexpected: {st:?}"));
     }
     let Ok(layout) = parse_wm_layout(st) else {
@@ -3812,7 +3812,11 @@ fn assert_wm_quiet(
     assert_eq!(field(st, "phase"), "running", "{what}: phase");
     assert_eq!(field(st, "restoring"), "0", "{what}: restoring");
     assert_eq!(field(st, "wm_enabled"), "1", "{what}: wm_enabled");
-    assert_eq!(field(st, "workspace_count"), "3", "{what}: workspace_count");
+    assert_eq!(
+        field(st, "workspace_count"),
+        "10",
+        "{what}: workspace_count"
+    );
     assert_eq!(field(st, "wm_tx_pending"), "0", "{what}: wm_tx_pending");
     assert_eq!(field(st, "scene_pending"), "0", "{what}: scene_pending");
     assert_eq!(
@@ -10158,7 +10162,7 @@ fn int_check_adapter_state(
         state.contains(&format!("\"workspace\":{}", ws_zero + 1)),
         "{what}: workspace: {state}"
     );
-    assert!(state.contains("\"workspaceCount\":3"));
+    assert!(state.contains("\"workspaceCount\":10"));
     let windows_on_ws = if ws_zero == 0 { 2 } else { 0 };
     assert!(
         state.contains(&format!(

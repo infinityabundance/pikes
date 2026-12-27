@@ -138,7 +138,7 @@ fn wm_tiling_configures_focus_workspaces_and_exact_oracle() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
     assert_eq!(sess.status()["wm_enabled"], "1");
-    assert_eq!(sess.status()["workspace_count"], "3");
+    assert_eq!(sess.status()["workspace_count"], "10");
     assert_eq!(sess.status()["workspace"], "1");
 
     let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
@@ -3040,4 +3040,247 @@ fn wm_single_window_update_reuses_layers_and_limits_damage_recomposition() {
         assert_eq!(st["snapshots"], "2");
         sess.quit();
     }
+}
+
+#[test]
+fn wm_physical_commands_float_fullscreen_direction_close_and_recovery() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let key_left: u32 = 105;
+    let key_right: u32 = 106;
+    let key_return: u32 = 28;
+    let key_f: u32 = 33;
+    let key_q: u32 = 16;
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let expected_ab = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+    ]);
+    wait_output(&sess, &expected_ab, "A+B tiled");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].visible && l[1].visible && l[1].focused,
+        "initial tiled layout",
+    );
+    let a_key = layout[0].key();
+    let b_key = layout[1].key();
+    assert_eq!(sess.status()["wm_focus"], b_key);
+
+    // Directional focus shortcuts: Left focuses A, Right focuses B.
+    shortcut(&sess, MOD_ALT, key_left);
+    wait_layout(
+        &sess,
+        |l| l.iter().any(|e| e.key() == a_key && e.focused),
+        "focus left A",
+    );
+    shortcut(&sess, MOD_ALT, key_right);
+    wait_layout(
+        &sess,
+        |l| l.iter().any(|e| e.key() == b_key && e.focused),
+        "focus right B",
+    );
+
+    // Alt+F toggles floating on focused B: B is 2/3 rect above tiled A.
+    shortcut(&sess, MOD_ALT, key_f);
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().any(|e| {
+                    e.key() == a_key
+                        && e.x == 0
+                        && e.y == 0
+                        && e.tile_w == 320
+                        && e.tile_h == 240
+                        && !e.focused
+                })
+                && l.iter().any(|e| {
+                    e.key() == b_key
+                        && e.x == 53
+                        && e.y == 40
+                        && e.tile_w == 213
+                        && e.tile_h == 160
+                        && e.focused
+                })
+        },
+        "B floating over full tiled A",
+    );
+    let expected_float_b = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 53,
+            y: 40,
+            tile_w: 213,
+            tile_h: 160,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+    ]);
+    a.wait_toplevel_configure(320, 240, false, T)
+        .expect("A full inactive configure");
+    b.wait_toplevel_configure(213, 160, true, T)
+        .expect("B floating active configure");
+    wait_output(&sess, &expected_float_b, "floating B over A");
+    assert_eq!(layout.len(), 2);
+
+    // Pointer hit-testing follows visible stacking: floating B above tiled A.
+    ctl_ok(&sess, "synthetic-pointer-move 100 100");
+    wait_quiet(&sess, "pointer inside floating B");
+    assert_eq!(sess.status()["pointer_focus"], b_key);
+    b.wait_pointer_enter_count(1, T)
+        .expect("B pointer enter inside floating rect");
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    wait_quiet(&sess, "pointer outside floating rect");
+    assert_eq!(sess.status()["pointer_focus"], a_key);
+    a.wait_pointer_enter_count(1, T)
+        .expect("A pointer enter outside floating rect");
+
+    // Worker kill/recovery preserves floating geometry, stacking and focus.
+    let epoch_before = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "recovery while floating",
+    );
+    let recovered_epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    sess.wait_output_raw(recovered_epoch, &expected_float_b, T, "floating restored");
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .any(|e| e.key() == b_key && e.x == 53 && e.y == 40 && e.tile_w == 213)
+                && l.iter().any(|e| e.key() == a_key && e.tile_w == 320)
+        },
+        "floating layout after recovery",
+    );
+
+    // Alt+Return toggles fullscreen on B: full output, above regular layer.
+    shortcut(&sess, MOD_ALT, key_return);
+    wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().any(|e| {
+                    e.key() == b_key && e.x == 0 && e.y == 0 && e.tile_w == 320 && e.tile_h == 240
+                })
+                && l.iter()
+                    .any(|e| e.key() == a_key && e.tile_w == 320 && !e.focused)
+        },
+        "B fullscreen",
+    );
+    a.wait_toplevel_configure(320, 240, false, T)
+        .expect("A inactive configure under fullscreen");
+    b.wait_toplevel_configure(320, 240, true, T)
+        .expect("B fullscreen active configure");
+    let expected_b_full = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_B,
+    }]);
+    wait_output(&sess, &expected_b_full, "fullscreen B covers output");
+    // Fullscreen B covers the pointer too, stacking above regular windows.
+    assert_eq!(sess.status()["pointer_focus"], b_key);
+
+    // Leaving fullscreen restores the remembered floating state, then tiled.
+    shortcut(&sess, MOD_ALT, key_return);
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter()
+                .any(|e| e.key() == b_key && e.x == 53 && e.tile_w == 213)
+                && l.iter().any(|e| e.key() == a_key && e.tile_w == 320)
+        },
+        "B returns to floating",
+    );
+    wait_output(&sess, &expected_float_b, "floating B restored");
+    shortcut(&sess, MOD_ALT, key_f);
+    wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter()
+                    .any(|e| e.key() == a_key && e.tile_w == 160 && !e.focused)
+                && l.iter()
+                    .any(|e| e.key() == b_key && e.tile_w == 160 && e.focused)
+        },
+        "B tiled again",
+    );
+    wait_output(&sess, &expected_ab, "A+B tiled again");
+
+    // Alt+Q sends xdg_toplevel.close without mutating state while B ignores it.
+    shortcut(&sess, MOD_ALT, key_q);
+    b.wait_close(T).expect("B receives close request");
+    assert_eq!(b.close_count(), 1);
+    let status = wait_quiet(&sess, "quiet after ignored close");
+    assert_eq!(status["wm_windows"], "2");
+    wait_output(&sess, &expected_ab, "ignored close keeps scene");
+
+    // Close A; A honors the request by destroying its toplevel.
+    shortcut(&sess, MOD_ALT, key_left);
+    wait_layout(
+        &sess,
+        |l| l.iter().any(|e| e.key() == a_key && e.focused),
+        "focus A for close",
+    );
+    shortcut(&sess, MOD_ALT, key_q);
+    a.wait_close(T).expect("A receives close request");
+    assert_eq!(a.close_count(), 1);
+    a.destroy_surface().expect("destroy A toplevel");
+    let expected_b_full_tiled = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_B,
+    }]);
+    wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].key() == b_key && l[0].tile_w == 320 && l[0].focused,
+        "B fills output after A close/destroy",
+    );
+    wait_output(&sess, &expected_b_full_tiled, "B full after A destroy");
+    sess.quit();
 }

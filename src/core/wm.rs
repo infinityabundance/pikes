@@ -2,44 +2,59 @@
 //!
 //! Owned by the session authority and independent of protocol objects, file
 //! descriptors, renderer handles, clocks or unsafe code. It tracks a fixed
-//! number of workspaces, stable window order per workspace, focus, and a
-//! deterministic non-overlapping column tiling policy for the current workspace
-//! (plus hidden workspaces, whose layout is still computed for when they are
-//! shown again).
+//! number of workspaces, stable window order per workspace, focus, floating
+//! and fullscreen flags, and deterministic tiling/floating/fullscreen geometry
+//! for the current workspace (plus hidden workspaces, whose layout is still
+//! computed for when they are shown again).
 //!
 //! Policy (documented in `docs/contracts.md` §21):
-//! - Three workspaces, indexed `0..3` (reported 1-based in status).
+//! - Ten workspaces, indexed `0..10` (reported 1-based in status).
 //! - A mapped xdg_toplevel is appended to the current workspace's stable order
 //!   and becomes that workspace's focused window.
 //! - Visible windows are exactly the current workspace's windows. Other
 //!   workspaces' windows stay tracked (order/focus/last committed contents are
 //!   retained by the session/core) but are not presented or interactive.
-//! - Layout for N >= 1 windows uses non-overlapping full-height columns in
-//!   stable order. `base = output_width / N`; the first N-1 windows get width
-//!   `base`, the last window gets `output_width - base * (N-1)` (so it absorbs
-//!   the integer remainder). x positions are `base * index`. A single window
-//!   therefore fills the output. If the output is narrower than N, `base` is 0
-//!   and the earlier columns have zero width (empty tiles, not presented).
-//!   There are no gaps, floating windows, or gaps configuration.
+//! - Tiled layout for N >= 1 windows uses non-overlapping full-height columns
+//!   in stable order. `base = output_width / N`; the first N-1 windows get
+//!   width `base`, the last window gets `output_width - base * (N-1)`. x
+//!   positions are `base * index` inside the usable area. Floating windows are
+//!   excluded from column tiling; each floating window uses a deterministic
+//!   rect of `2/3` of the usable area width/height centered in the usable area
+//!   and offset by `16 px * floating_index` (clamped inside the usable area).
+//!   A fullscreen window uses the full output rect (ignoring exclusive zones)
+//!   and is excluded from tiling. Stacking order within the regular layer is
+//!   tiled (stable order) < floating (stable order) < fullscreen (stable
+//!   order); layer-shell top/overlay surfaces still stack above regular
+//!   windows. There are no gaps.
 //! - Focus fallback on removal is deterministic: the window now at
 //!   `min(old_index, new_len - 1)` becomes focused, else the workspace has no
 //!   focus.
+//! - Directional focus picks the nearest other visible window on the current
+//!   workspace whose doubled rect-center lies strictly in the requested
+//!   direction, ordered by primary axis gap, orthogonal gap and stable order
+//!   index; ties resolve to the earlier stable order. No candidate leaves focus
+//!   unchanged (no wrap; no focus is also unchanged).
 //! - Keyboard shortcuts are matched purely from authority-owned input keycodes
 //!   and the depressed XKB modifier mask. Only Alt (`Mod1`, bit 3 / value 8)
 //!   shortcuts are bound; Control suppresses them. `Alt+h`/`Alt+l` focus the
 //!   previous/next tile, `Alt+Shift+h`/`Alt+Shift+l` swap with it,
-//!   `Alt+1/2/3` switch workspace, and `Alt+Shift+1/2/3` move the focused
-//!   window to that workspace. Bound presses and their matching releases are
-//!   consumed by the authority and never forwarded to clients.
+//!   `Alt+Left/Right/Up/Down` focus directionally and with Shift swap
+//!   directionally, `Alt+1..9/0` switch workspace 1..9/10,
+//!   `Alt+Shift+1..9/0` move the focused window to that workspace, `Alt+q`
+//!   closes, `Alt+f` toggles floating and `Alt+Return` toggles fullscreen.
+//!   Bound presses and their matching releases are consumed by the authority
+//!   and never forwarded to clients.
 #![deny(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::input::MAX_KEYS_DOWN;
-use super::{SurfaceKey, MAX_LAYERS};
+use super::{SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 
-/// Fixed workspace count for the minimal M1.2 WM.
-pub const WORKSPACE_COUNT: usize = 3;
+/// Fixed workspace count for the minimal M1.2 WM (ten workspaces).
+pub const WORKSPACE_COUNT: usize = 10;
+/// Deterministic floating-window cascade offset per floating index (pixels).
+pub const FLOATING_CASCADE: i32 = 16;
 
 /// XKB modifier masks as delivered by `wl_keyboard.modifiers` depressed state.
 pub const MOD_SHIFT: u32 = 1 << 0;
@@ -50,8 +65,16 @@ pub const MOD_ALT: u32 = 1 << 3;
 pub const KEY_1: u32 = 2;
 pub const KEY_2: u32 = 3;
 pub const KEY_3: u32 = 4;
+pub const KEY_0: u32 = 11;
+pub const KEY_Q: u32 = 16;
+pub const KEY_RETURN: u32 = 28;
+pub const KEY_F: u32 = 33;
 pub const KEY_H: u32 = 35;
 pub const KEY_L: u32 = 38;
+pub const KEY_UP: u32 = 103;
+pub const KEY_LEFT: u32 = 105;
+pub const KEY_RIGHT: u32 = 106;
+pub const KEY_DOWN: u32 = 108;
 
 /// Half-open integer tile rectangle in output coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,15 +159,111 @@ pub fn layout_workspace_in_area(
     out
 }
 
-/// Keyboard-driven window-management commands bound by the authority.
+/// Deterministic bounded floating rectangle for floating index `index`:
+/// `2/3` of the usable area, centered and cascaded by `FLOATING_CASCADE`
+/// pixels, clamped so the rectangle stays inside the usable area.
+pub fn floating_rect(area: TileRect, index: usize) -> TileRect {
+    if area.width == 0 || area.height == 0 {
+        return TileRect::default();
+    }
+    let fw = (area.width.saturating_mul(2) / 3).max(1).min(area.width);
+    let fh = (area.height.saturating_mul(2) / 3).max(1).min(area.height);
+    let max_x = i64::from(area.x) + i64::from(area.width - fw);
+    let max_y = i64::from(area.y) + i64::from(area.height - fh);
+    let base_x = i64::from(area.x) + i64::from(area.width - fw) / 2;
+    let base_y = i64::from(area.y) + i64::from(area.height - fh) / 2;
+    let index_i64 = i64::try_from(index).unwrap_or(i64::MAX / 2);
+    let offset = i64::from(FLOATING_CASCADE).saturating_mul(index_i64);
+    let x = (base_x.saturating_add(offset))
+        .min(max_x)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let y = (base_y.saturating_add(offset))
+        .min(max_y)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    TileRect::new(x, y, fw, fh)
+}
+
+/// Directional focus/move axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            _ => None,
+        }
+    }
+
+    pub const ALL: &'static [Direction] = &[Self::Left, Self::Right, Self::Up, Self::Down];
+}
+
+/// Closed shared native command vocabulary. Physical bindings use `None`/focused
+/// targets resolved at dispatch time; explicit-target dispatch maps an
+/// authority window id to a surface and uses the `Some(surface)` forms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WmCommand {
     FocusPrev,
     FocusNext,
+    FocusDirection(Direction),
+    FocusWindow(SurfaceKey),
     SwapPrev,
     SwapNext,
+    SwapDirection {
+        window: Option<SurfaceKey>,
+        direction: Direction,
+    },
     SwitchWorkspace(usize),
-    MoveFocusedToWorkspace(usize),
+    MoveToWorkspace {
+        window: Option<SurfaceKey>,
+        target: usize,
+    },
+    Close(Option<SurfaceKey>),
+    ToggleFloat(Option<SurfaceKey>),
+    ToggleFullscreen(Option<SurfaceKey>),
+}
+
+/// Outcome of applying one shared native command to pure WM state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+    /// State unchanged (no-op, invalid target or missing focus).
+    Unchanged,
+    /// Layout/workspace/focus/floating/fullscreen state changed.
+    Changed,
+    /// Close request target resolved; no WM state mutation (the authority
+    /// dispatches `xdg_toplevel.close`; removal is observed on destroy/unmap).
+    Close(SurfaceKey),
+}
+
+impl CommandOutcome {
+    pub fn changed(self) -> bool {
+        matches!(self, Self::Changed)
+    }
+}
+
+fn outcome(changed: bool) -> CommandOutcome {
+    if changed {
+        CommandOutcome::Changed
+    } else {
+        CommandOutcome::Unchanged
+    }
 }
 
 /// Match an authority-owned input keycode plus depressed modifier mask against
@@ -154,19 +273,60 @@ pub fn match_keybinding(keycode: u32, depressed: u32) -> Option<WmCommand> {
         return None;
     }
     let shift = depressed & MOD_SHIFT != 0;
+    let direction = match keycode {
+        KEY_LEFT => Some(Direction::Left),
+        KEY_RIGHT => Some(Direction::Right),
+        KEY_UP => Some(Direction::Up),
+        KEY_DOWN => Some(Direction::Down),
+        _ => None,
+    };
+    if let Some(direction) = direction {
+        return Some(if shift {
+            WmCommand::SwapDirection {
+                window: None,
+                direction,
+            }
+        } else {
+            WmCommand::FocusDirection(direction)
+        });
+    }
+    if let Some(target) = digit_workspace(keycode) {
+        return Some(if shift {
+            WmCommand::MoveToWorkspace {
+                window: None,
+                target,
+            }
+        } else {
+            WmCommand::SwitchWorkspace(target)
+        });
+    }
     match (keycode, shift) {
         (KEY_H, false) => Some(WmCommand::FocusPrev),
         (KEY_L, false) => Some(WmCommand::FocusNext),
         (KEY_H, true) => Some(WmCommand::SwapPrev),
         (KEY_L, true) => Some(WmCommand::SwapNext),
-        (KEY_1, false) => Some(WmCommand::SwitchWorkspace(0)),
-        (KEY_2, false) => Some(WmCommand::SwitchWorkspace(1)),
-        (KEY_3, false) => Some(WmCommand::SwitchWorkspace(2)),
-        (KEY_1, true) => Some(WmCommand::MoveFocusedToWorkspace(0)),
-        (KEY_2, true) => Some(WmCommand::MoveFocusedToWorkspace(1)),
-        (KEY_3, true) => Some(WmCommand::MoveFocusedToWorkspace(2)),
+        (KEY_Q, false) => Some(WmCommand::Close(None)),
+        (KEY_F, false) => Some(WmCommand::ToggleFloat(None)),
+        (KEY_RETURN, false) => Some(WmCommand::ToggleFullscreen(None)),
         _ => None,
     }
+}
+
+/// Map the top-row digit keycodes `1..9` (2..10) and `0` (11) to 0-based
+/// workspace indices 0..9.
+fn digit_workspace(keycode: u32) -> Option<usize> {
+    match keycode {
+        KEY_1..=10 => Some((keycode - KEY_1) as usize),
+        KEY_0 => Some(WORKSPACE_COUNT - 1),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowMeta {
+    workspace: usize,
+    floating: bool,
+    fullscreen: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -182,8 +342,8 @@ struct Workspace {
 pub struct Wm {
     current: usize,
     workspaces: Vec<Workspace>,
-    /// Membership map: window -> workspace index.
-    windows: BTreeMap<SurfaceKey, usize>,
+    /// Window membership and per-window layout state.
+    windows: BTreeMap<SurfaceKey, WindowMeta>,
     /// Keys whose press was consumed as a WM shortcut and whose release must
     /// also be consumed instead of leaking to the focused client.
     consumed_keys: BTreeSet<u32>,
@@ -222,7 +382,17 @@ impl Wm {
     }
 
     pub fn workspace_of(&self, surface: SurfaceKey) -> Option<usize> {
-        self.windows.get(&surface).copied()
+        self.windows.get(&surface).map(|meta| meta.workspace)
+    }
+
+    pub fn is_floating(&self, surface: SurfaceKey) -> bool {
+        self.windows.get(&surface).is_some_and(|meta| meta.floating)
+    }
+
+    pub fn is_fullscreen(&self, surface: SurfaceKey) -> bool {
+        self.windows
+            .get(&surface)
+            .is_some_and(|meta| meta.fullscreen)
     }
 
     /// Stable order of windows on one workspace, bottom to top.
@@ -233,9 +403,30 @@ impl Wm {
             .unwrap_or(&[])
     }
 
-    /// Windows on the current workspace in stable order (all visible).
+    /// Windows on the current workspace in regular-layer stacking order:
+    /// tiled (stable order) < floating (stable order) < fullscreen (stable
+    /// order). With no floating/fullscreen windows this equals workspace order.
     pub fn visible_windows(&self) -> Vec<SurfaceKey> {
-        self.workspace_windows(self.current).to_vec()
+        let order = self.workspace_windows(self.current);
+        let mut out = Vec::with_capacity(order.len());
+        for rank in 0..3u8 {
+            for key in order {
+                let Some(meta) = self.windows.get(key) else {
+                    continue;
+                };
+                let window_rank = if meta.fullscreen {
+                    2
+                } else if meta.floating {
+                    1
+                } else {
+                    0
+                };
+                if window_rank == rank {
+                    out.push(*key);
+                }
+            }
+        }
+        out
     }
 
     /// Focused window of the current workspace, if any.
@@ -252,6 +443,22 @@ impl Wm {
         ws.order.contains(&focused).then_some(focused)
     }
 
+    /// Resolve a layout rectangle for `surface` given the full output rect and
+    /// the usable area (exclusive zones excluded). Fullscreen uses the full
+    /// output rect; floating uses its deterministic centered/cascaded rect;
+    /// tiled windows share the usable area columns.
+    pub fn rect_for(
+        &self,
+        surface: SurfaceKey,
+        output: TileRect,
+        area: TileRect,
+    ) -> Option<TileRect> {
+        let meta = self.windows.get(&surface)?;
+        self.layout_in_output(meta.workspace, output, area)
+            .into_iter()
+            .find_map(|(key, rect)| (key == surface).then_some(rect))
+    }
+
     /// Tile rectangle of any tracked window in its workspace's layout.
     pub fn tile_for(
         &self,
@@ -259,37 +466,104 @@ impl Wm {
         output_width: u32,
         output_height: u32,
     ) -> Option<TileRect> {
-        self.tile_for_area(surface, TileRect::new(0, 0, output_width, output_height))
+        let rect = TileRect::new(0, 0, output_width, output_height);
+        self.rect_for(surface, rect, rect)
     }
 
-    /// Tile rectangle of a tracked window inside an explicit usable area.
+    /// Rectangle of a tracked window inside an explicit usable area (with the
+    /// usable area doubling as the full output for legacy/fullscreen calls).
     pub fn tile_for_area(&self, surface: SurfaceKey, area: TileRect) -> Option<TileRect> {
-        let workspace = *self.windows.get(&surface)?;
-        let order = &self.workspaces.get(workspace)?.order;
-        layout_workspace_in_area(order, area)
-            .into_iter()
-            .find_map(|(key, rect)| (key == surface).then_some(rect))
+        self.rect_for(surface, area, area)
     }
 
-    /// Current layout of one workspace.
+    /// Current layout of one workspace (tiled/floating/fullscreen rectangles).
     pub fn layout(
         &self,
         workspace: usize,
         output_width: u32,
         output_height: u32,
     ) -> Vec<(SurfaceKey, TileRect)> {
-        self.layout_in_area(workspace, TileRect::new(0, 0, output_width, output_height))
+        let rect = TileRect::new(0, 0, output_width, output_height);
+        self.layout_in_output(workspace, rect, rect)
     }
 
     /// Current layout of one workspace inside an explicit usable area.
     pub fn layout_in_area(&self, workspace: usize, area: TileRect) -> Vec<(SurfaceKey, TileRect)> {
-        let entries = self.workspace_windows(workspace);
-        layout_workspace_in_area(entries, area)
+        self.layout_in_output(workspace, area, area)
+    }
+
+    /// Current layout of one workspace with an explicit full output rect and
+    /// usable area. Returns entries in stable workspace order.
+    pub fn layout_in_output(
+        &self,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> Vec<(SurfaceKey, TileRect)> {
+        let order = self.workspace_windows(workspace);
+        let tiled: Vec<SurfaceKey> = order
+            .iter()
+            .copied()
+            .filter(|key| {
+                self.windows
+                    .get(key)
+                    .is_some_and(|meta| !meta.floating && !meta.fullscreen)
+            })
+            .collect();
+        let tiled_layout = layout_workspace_in_area(&tiled, area);
+        let mut out = Vec::with_capacity(order.len());
+        let mut tiled_index = 0usize;
+        let mut floating_index = 0usize;
+        for key in order {
+            let Some(meta) = self.windows.get(key) else {
+                continue;
+            };
+            let rect = if meta.fullscreen {
+                output
+            } else if meta.floating {
+                let rect = floating_rect(area, floating_index);
+                floating_index += 1;
+                rect
+            } else {
+                let rect = tiled_layout
+                    .get(tiled_index)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_default();
+                tiled_index += 1;
+                rect
+            };
+            out.push((*key, rect));
+        }
+        out
     }
 
     /// Whether a window is part of the current workspace's presented scene.
     pub fn is_visible(&self, surface: SurfaceKey) -> bool {
-        self.windows.get(&surface).copied() == Some(self.current)
+        self.windows
+            .get(&surface)
+            .is_some_and(|meta| meta.workspace == self.current)
+    }
+
+    /// Structural layout equality (workspace orders/focus/current workspace and
+    /// floating/fullscreen flags). Live consumed-key tracking is ignored.
+    pub fn layout_equal(&self, other: &Wm) -> bool {
+        if self.current != other.current || self.windows.len() != other.windows.len() {
+            return false;
+        }
+        for workspace in 0..WORKSPACE_COUNT {
+            if self.workspace_windows(workspace) != other.workspace_windows(workspace)
+                || self.focused_in(workspace) != other.focused_in(workspace)
+            {
+                return false;
+            }
+        }
+        self.windows.iter().all(|(key, meta)| {
+            other.windows.get(key).is_some_and(|other_meta| {
+                other_meta.workspace == meta.workspace
+                    && other_meta.floating == meta.floating
+                    && other_meta.fullscreen == meta.fullscreen
+            })
+        })
     }
 
     fn ensure_workspace_focus(&mut self, workspace: usize) {
@@ -315,7 +589,14 @@ impl Wm {
         };
         ws.order.push(surface);
         ws.focused = Some(surface);
-        self.windows.insert(surface, workspace);
+        self.windows.insert(
+            surface,
+            WindowMeta {
+                workspace,
+                floating: false,
+                fullscreen: false,
+            },
+        );
         true
     }
 
@@ -323,9 +604,10 @@ impl Wm {
     /// falls back deterministically to the window now at the same index, or the
     /// last remaining window, or none.
     pub fn remove_window(&mut self, surface: SurfaceKey) -> bool {
-        let Some(workspace) = self.windows.remove(&surface) else {
+        let Some(meta) = self.windows.remove(&surface) else {
             return false;
         };
+        let workspace = meta.workspace;
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return true;
         };
@@ -427,6 +709,158 @@ impl Wm {
         true
     }
 
+    /// Nearest other visible window on `surface`'s workspace whose doubled
+    /// rect center lies strictly in `direction`; bounded deterministic
+    /// tie-break by primary gap, orthogonal gap and stable order index.
+    fn directional_neighbor(
+        &self,
+        surface: SurfaceKey,
+        direction: Direction,
+        output: TileRect,
+        area: TileRect,
+    ) -> Option<SurfaceKey> {
+        let workspace = self.workspace_of(surface)?;
+        let layout = self.layout_in_output(workspace, output, area);
+        let source = layout
+            .iter()
+            .find_map(|(key, rect)| (*key == surface).then_some(*rect))?;
+        let src_cx = i64::from(source.x) * 2 + i64::from(source.width);
+        let src_cy = i64::from(source.y) * 2 + i64::from(source.height);
+        let mut best: Option<(SurfaceKey, i64, i64, usize)> = None;
+        for (index, (key, rect)) in layout.iter().enumerate() {
+            if *key == surface || rect.is_empty() {
+                continue;
+            }
+            let cx = i64::from(rect.x) * 2 + i64::from(rect.width);
+            let cy = i64::from(rect.y) * 2 + i64::from(rect.height);
+            let (primary, secondary) = match direction {
+                Direction::Left => (src_cx - cx, (src_cy - cy).abs()),
+                Direction::Right => (cx - src_cx, (src_cy - cy).abs()),
+                Direction::Up => (src_cy - cy, (src_cx - cx).abs()),
+                Direction::Down => (cy - src_cy, (src_cx - cx).abs()),
+            };
+            if primary <= 0 {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, bp, bs, bi)) => (primary, secondary, index) < (bp, bs, bi),
+            };
+            if better {
+                best = Some((*key, primary, secondary, index));
+            }
+        }
+        best.map(|(key, ..)| key)
+    }
+
+    /// Directional focus across the current workspace. No candidate leaves
+    /// focus unchanged (no wrap).
+    pub fn focus_direction(
+        &mut self,
+        direction: Direction,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        let Some(source) = self.focused() else {
+            return false;
+        };
+        let Some(target) = self.directional_neighbor(source, direction, output, area) else {
+            return false;
+        };
+        let Some(ws) = self.workspaces.get_mut(self.current) else {
+            return false;
+        };
+        if ws.focused == Some(target) {
+            return false;
+        }
+        ws.focused = Some(target);
+        true
+    }
+
+    /// Swap an explicit or focused window with its directional neighbor in
+    /// stable order; focus stays with the same surface.
+    pub fn swap_direction(
+        &mut self,
+        window: Option<SurfaceKey>,
+        direction: Direction,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
+            return false;
+        };
+        let Some(neighbor) = self.directional_neighbor(surface, direction, output, area) else {
+            return false;
+        };
+        let Some(workspace) = self.workspace_of(surface) else {
+            return false;
+        };
+        if self.workspace_of(neighbor) != Some(workspace) {
+            return false;
+        }
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        let Some(a) = ws.order.iter().position(|s| *s == surface) else {
+            return false;
+        };
+        let Some(b) = ws.order.iter().position(|s| *s == neighbor) else {
+            return false;
+        };
+        if a == b {
+            return false;
+        }
+        ws.order.swap(a, b);
+        true
+    }
+
+    /// Focus an explicit tracked window; switches to its workspace when hidden.
+    pub fn focus_window(&mut self, surface: SurfaceKey) -> bool {
+        let Some(meta) = self.windows.get(&surface).copied() else {
+            return false;
+        };
+        let mut changed = false;
+        if meta.workspace != self.current {
+            self.current = meta.workspace;
+            changed = true;
+        }
+        let Some(ws) = self.workspaces.get_mut(self.current) else {
+            return false;
+        };
+        if !ws.order.contains(&surface) {
+            return false;
+        }
+        if ws.focused != Some(surface) {
+            ws.focused = Some(surface);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Toggle floating state of an explicit or focused window.
+    pub fn toggle_floating(&mut self, window: Option<SurfaceKey>) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        meta.floating = !meta.floating;
+        true
+    }
+
+    /// Toggle fullscreen state of an explicit or focused window.
+    pub fn toggle_fullscreen(&mut self, window: Option<SurfaceKey>) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        meta.fullscreen = !meta.fullscreen;
+        true
+    }
+
     /// Move one explicitly targeted window to `target`, appended at the top of
     /// that workspace's order. Moving to the source workspace is a no-op.
     /// Source focus falls back deterministically when the moved window was the
@@ -438,9 +872,10 @@ impl Wm {
         if target >= WORKSPACE_COUNT {
             return false;
         }
-        let Some(source) = self.windows.get(&surface).copied() else {
+        let Some(meta) = self.windows.get(&surface).copied() else {
             return false;
         };
+        let source = meta.workspace;
         if source == target {
             return false;
         }
@@ -482,7 +917,9 @@ impl Wm {
                 dst.focused = existing;
             }
         }
-        self.windows.insert(surface, target);
+        if let Some(meta) = self.windows.get_mut(&surface) {
+            meta.workspace = target;
+        }
         true
     }
 
@@ -499,16 +936,51 @@ impl Wm {
         self.move_window_to_workspace(surface, target)
     }
 
-    /// Apply a matched keyboard command to the pure state. Returns true when
-    /// state changed.
-    pub fn apply_command(&mut self, command: WmCommand) -> bool {
+    /// Resolve an optional explicit target or the focused window.
+    pub fn resolve_target(&self, window: Option<SurfaceKey>) -> Option<SurfaceKey> {
+        let surface = window.or_else(|| self.focused())?;
+        self.contains(surface).then_some(surface)
+    }
+
+    /// Apply a matched keyboard command to the pure state using the fixed
+    /// headless output geometry.
+    pub fn apply_command(&mut self, command: WmCommand) -> CommandOutcome {
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.apply_command_in(command, output, output)
+    }
+
+    /// Apply one shared native command against explicit output/usable geometry.
+    pub fn apply_command_in(
+        &mut self,
+        command: WmCommand,
+        output: TileRect,
+        area: TileRect,
+    ) -> CommandOutcome {
         match command {
-            WmCommand::FocusPrev => self.focus_prev(),
-            WmCommand::FocusNext => self.focus_next(),
-            WmCommand::SwapPrev => self.swap_prev(),
-            WmCommand::SwapNext => self.swap_next(),
-            WmCommand::SwitchWorkspace(ws) => self.switch_workspace(ws),
-            WmCommand::MoveFocusedToWorkspace(ws) => self.move_focused_to_workspace(ws),
+            WmCommand::FocusPrev => outcome(self.focus_prev()),
+            WmCommand::FocusNext => outcome(self.focus_next()),
+            WmCommand::FocusDirection(direction) => {
+                outcome(self.focus_direction(direction, output, area))
+            }
+            WmCommand::FocusWindow(surface) => outcome(self.focus_window(surface)),
+            WmCommand::SwapPrev => outcome(self.swap_prev()),
+            WmCommand::SwapNext => outcome(self.swap_next()),
+            WmCommand::SwapDirection { window, direction } => {
+                outcome(self.swap_direction(window, direction, output, area))
+            }
+            WmCommand::SwitchWorkspace(workspace) => outcome(self.switch_workspace(workspace)),
+            WmCommand::MoveToWorkspace { window, target } => {
+                let Some(surface) = self.resolve_target(window) else {
+                    return CommandOutcome::Unchanged;
+                };
+                outcome(self.move_window_to_workspace(surface, target))
+            }
+            WmCommand::Close(target) => match self.resolve_target(target) {
+                Some(surface) => CommandOutcome::Close(surface),
+                None => CommandOutcome::Unchanged,
+            },
+            WmCommand::ToggleFloat(target) => outcome(self.toggle_floating(target)),
+            WmCommand::ToggleFullscreen(target) => outcome(self.toggle_fullscreen(target)),
         }
     }
 
@@ -540,7 +1012,7 @@ impl Wm {
     /// Restore focus to a still-tracked window on its workspace when the
     /// workspace is current (used after lock unlock restoration).
     pub fn focus_surface(&mut self, surface: SurfaceKey) -> bool {
-        let Some(workspace) = self.windows.get(&surface).copied() else {
+        let Some(workspace) = self.workspace_of(surface) else {
             return false;
         };
         if workspace != self.current {
@@ -702,6 +1174,7 @@ mod tests {
     #[test]
     fn workspaces_hide_and_restore_order_and_focus_memory() {
         let mut wm = Wm::new();
+        assert_eq!(WORKSPACE_COUNT, 10);
         wm.map_window(key(1), 320, 240);
         wm.map_window(key(2), 320, 240);
         assert_eq!(wm.current_workspace(), 0);
@@ -733,6 +1206,14 @@ mod tests {
         assert!(!wm.switch_workspace(0));
         assert!(!wm.switch_workspace(WORKSPACE_COUNT));
         assert_eq!(wm.current_workspace(), 0);
+        // Highest workspace (10) is reachable and retained.
+        assert!(wm.switch_workspace(9));
+        assert!(wm.map_window(key(9), 320, 240));
+        assert!(wm.switch_workspace(0));
+        assert_eq!(wm.workspace_of(key(9)), Some(9));
+        assert!(wm.switch_workspace(9));
+        assert_eq!(wm.focused(), Some(key(9)));
+        assert!(!wm.switch_workspace(WORKSPACE_COUNT));
     }
 
     #[test]
@@ -796,6 +1277,40 @@ mod tests {
             Some(WmCommand::SwapNext)
         );
         assert_eq!(
+            match_keybinding(KEY_LEFT, MOD_ALT),
+            Some(WmCommand::FocusDirection(Direction::Left))
+        );
+        assert_eq!(
+            match_keybinding(KEY_RIGHT, MOD_ALT | MOD_SHIFT),
+            Some(WmCommand::SwapDirection {
+                window: None,
+                direction: Direction::Right
+            })
+        );
+        assert_eq!(
+            match_keybinding(KEY_UP, MOD_ALT),
+            Some(WmCommand::FocusDirection(Direction::Up))
+        );
+        assert_eq!(
+            match_keybinding(KEY_DOWN, MOD_ALT | MOD_SHIFT),
+            Some(WmCommand::SwapDirection {
+                window: None,
+                direction: Direction::Down
+            })
+        );
+        assert_eq!(
+            match_keybinding(KEY_Q, MOD_ALT),
+            Some(WmCommand::Close(None))
+        );
+        assert_eq!(
+            match_keybinding(KEY_F, MOD_ALT),
+            Some(WmCommand::ToggleFloat(None))
+        );
+        assert_eq!(
+            match_keybinding(KEY_RETURN, MOD_ALT),
+            Some(WmCommand::ToggleFullscreen(None))
+        );
+        assert_eq!(
             match_keybinding(KEY_1, MOD_ALT),
             Some(WmCommand::SwitchWorkspace(0))
         );
@@ -809,11 +1324,39 @@ mod tests {
         );
         assert_eq!(
             match_keybinding(KEY_1, MOD_ALT | MOD_SHIFT),
-            Some(WmCommand::MoveFocusedToWorkspace(0))
+            Some(WmCommand::MoveToWorkspace {
+                window: None,
+                target: 0
+            })
         );
         assert_eq!(
             match_keybinding(KEY_3, MOD_ALT | MOD_SHIFT),
-            Some(WmCommand::MoveFocusedToWorkspace(2))
+            Some(WmCommand::MoveToWorkspace {
+                window: None,
+                target: 2
+            })
+        );
+        assert_eq!(
+            match_keybinding(9, MOD_ALT),
+            Some(WmCommand::SwitchWorkspace(7))
+        );
+        assert_eq!(
+            match_keybinding(10, MOD_ALT | MOD_SHIFT),
+            Some(WmCommand::MoveToWorkspace {
+                window: None,
+                target: 8
+            })
+        );
+        assert_eq!(
+            match_keybinding(KEY_0, MOD_ALT),
+            Some(WmCommand::SwitchWorkspace(9))
+        );
+        assert_eq!(
+            match_keybinding(KEY_0, MOD_ALT | MOD_SHIFT),
+            Some(WmCommand::MoveToWorkspace {
+                window: None,
+                target: 9
+            })
         );
         // Unmodified, Control-suppressed, or unknown keys are forwarded.
         assert_eq!(match_keybinding(KEY_H, 0), None);
@@ -831,19 +1374,19 @@ mod tests {
         let mut wm = Wm::new();
         wm.map_window(key(1), 320, 240);
         wm.map_window(key(2), 320, 240);
-        assert!(wm.apply_command(WmCommand::FocusPrev));
+        assert!(wm.apply_command(WmCommand::FocusPrev).changed());
         assert_eq!(wm.focused(), Some(key(1)));
         // With two windows prev/next always wrap to the other window.
-        assert!(wm.apply_command(WmCommand::FocusPrev));
+        assert!(wm.apply_command(WmCommand::FocusPrev).changed());
         assert_eq!(wm.focused(), Some(key(2)));
-        assert!(wm.apply_command(WmCommand::FocusNext));
+        assert!(wm.apply_command(WmCommand::FocusNext).changed());
         assert_eq!(wm.focused(), Some(key(1)));
         let mut single = Wm::new();
         single.map_window(key(1), 320, 240);
-        assert!(!single.apply_command(WmCommand::FocusNext));
-        assert!(!single.apply_command(WmCommand::FocusPrev));
-        assert!(wm.apply_command(WmCommand::SwitchWorkspace(2)));
-        assert!(wm.apply_command(WmCommand::SwitchWorkspace(0)));
+        assert!(!single.apply_command(WmCommand::FocusNext).changed());
+        assert!(!single.apply_command(WmCommand::FocusPrev).changed());
+        assert!(wm.apply_command(WmCommand::SwitchWorkspace(2)).changed());
+        assert!(wm.apply_command(WmCommand::SwitchWorkspace(0)).changed());
         assert_eq!(wm.focused(), Some(key(1)));
 
         // Consumed key tracking is bounded and release-clears.
@@ -859,6 +1402,194 @@ mod tests {
     }
 
     #[test]
+    fn floating_fullscreen_geometry_stacking_and_toggle_restore() {
+        let mut wm = Wm::new();
+        wm.map_window(key(1), 320, 240);
+        wm.map_window(key(2), 320, 240);
+        // Two tiled columns.
+        assert_eq!(
+            wm.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 160, 240))
+        );
+        assert_eq!(
+            wm.tile_for(key(2), 320, 240),
+            Some(TileRect::new(160, 0, 160, 240))
+        );
+        // Floating window 2 leaves window 1 filling the output; floating rect
+        // is 2/3 of the usable area centered (213x160 at 53,40).
+        assert!(wm.toggle_floating(Some(key(2))));
+        assert_eq!(wm.visible_windows(), vec![key(1), key(2)]);
+        assert_eq!(
+            wm.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 320, 240))
+        );
+        assert_eq!(
+            wm.tile_for(key(2), 320, 240),
+            Some(TileRect::new(53, 40, 213, 160))
+        );
+        // A second floating window cascades by 16 px and stacks above the first.
+        let mut third = Wm::new();
+        third.map_window(key(1), 320, 240);
+        third.map_window(key(2), 320, 240);
+        third.map_window(key(3), 320, 240);
+        assert!(third.toggle_floating(Some(key(2))));
+        assert!(third.toggle_floating(Some(key(3))));
+        assert_eq!(third.visible_windows(), vec![key(1), key(2), key(3)]);
+        assert_eq!(
+            third.tile_for(key(2), 320, 240),
+            Some(TileRect::new(53, 40, 213, 160))
+        );
+        assert_eq!(
+            third.tile_for(key(3), 320, 240),
+            Some(TileRect::new(69, 56, 213, 160))
+        );
+        assert_eq!(
+            third.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 320, 240))
+        );
+        // Fullscreen uses the full output and stacks above floating windows.
+        assert!(third.toggle_fullscreen(Some(key(1))));
+        assert_eq!(third.visible_windows(), vec![key(2), key(3), key(1)]);
+        assert_eq!(
+            third.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 320, 240))
+        );
+        // Explicit usable area: fullscreen still covers full output.
+        let output = TileRect::new(0, 0, 320, 240);
+        let area = TileRect::new(0, 24, 320, 216);
+        assert_eq!(
+            third.rect_for(key(1), output, area),
+            Some(TileRect::new(0, 0, 320, 240))
+        );
+        // Toggle back restores deterministic tiling excluding floating windows.
+        assert!(third.toggle_fullscreen(Some(key(1))));
+        assert!(third.toggle_floating(Some(key(2))));
+        assert_eq!(third.visible_windows(), vec![key(1), key(2), key(3)]);
+        assert_eq!(
+            third.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 160, 240))
+        );
+        assert_eq!(
+            third.tile_for(key(2), 320, 240),
+            Some(TileRect::new(160, 0, 160, 240))
+        );
+        assert_eq!(
+            third.tile_for(key(3), 320, 240),
+            Some(TileRect::new(53, 40, 213, 160))
+        );
+        // Toggling unknown/absent targets is a no-op.
+        assert!(!third.toggle_floating(Some(key(999))));
+        assert!(!third.toggle_fullscreen(Some(key(999))));
+        let mut empty = Wm::new();
+        assert!(!empty.toggle_floating(None));
+        assert!(!empty.toggle_fullscreen(None));
+        // Flags survive workspace moves and are removed with the window.
+        assert!(third.move_window_to_workspace(key(3), 4));
+        assert!(third.is_floating(key(3)));
+        assert!(!third.is_floating(key(1)));
+        assert!(third.remove_window(key(3)));
+        assert!(!third.is_floating(key(3)));
+        assert_eq!(third.workspace_of(key(3)), None);
+    }
+
+    #[test]
+    fn directional_focus_and_swap_use_deterministic_geometry() {
+        let mut wm = Wm::new();
+        wm.map_window(key(1), 320, 240);
+        wm.map_window(key(2), 320, 240);
+        wm.map_window(key(3), 320, 240);
+        assert_eq!(wm.focused(), Some(key(3)));
+        // Three columns: centers at 1/6, 3/6, 5/6 of the output width.
+        assert!(wm.focus_direction(
+            Direction::Left,
+            TileRect::new(0, 0, 320, 240),
+            TileRect::new(0, 0, 320, 240)
+        ));
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(wm.focus_direction(
+            Direction::Left,
+            TileRect::new(0, 0, 320, 240),
+            TileRect::new(0, 0, 320, 240)
+        ));
+        assert_eq!(wm.focused(), Some(key(1)));
+        // No window left of the leftmost: no wrap, unchanged.
+        assert!(!wm.focus_direction(
+            Direction::Left,
+            TileRect::new(0, 0, 320, 240),
+            TileRect::new(0, 0, 320, 240)
+        ));
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert!(wm.focus_direction(
+            Direction::Right,
+            TileRect::new(0, 0, 320, 240),
+            TileRect::new(0, 0, 320, 240)
+        ));
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(wm.focus_direction(
+            Direction::Right,
+            TileRect::new(0, 0, 320, 240),
+            TileRect::new(0, 0, 320, 240)
+        ));
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert!(!wm.focus_direction(
+            Direction::Up,
+            TileRect::new(0, 0, 320, 240),
+            TileRect::new(0, 0, 320, 240)
+        ));
+        assert_eq!(wm.focused(), Some(key(3)));
+
+        // Floating windows cascade down/right, enabling up/down directional
+        // focus and directional swap.
+        let mut floats = Wm::new();
+        floats.map_window(key(1), 320, 240);
+        floats.map_window(key(2), 320, 240);
+        assert!(floats.toggle_floating(Some(key(1))));
+        assert!(floats.toggle_floating(Some(key(2))));
+        // key(2) is floating index 1: (69,56) center right/below key(1) (53,40).
+        assert_eq!(floats.focused(), Some(key(2)));
+        let output = TileRect::new(0, 0, 320, 240);
+        assert!(floats.focus_direction(Direction::Left, output, output));
+        assert_eq!(floats.focused(), Some(key(1)));
+        assert!(floats.focus_direction(Direction::Right, output, output));
+        assert_eq!(floats.focused(), Some(key(2)));
+        assert!(floats.focus_direction(Direction::Up, output, output));
+        assert_eq!(floats.focused(), Some(key(1)));
+        assert!(floats.focus_direction(Direction::Down, output, output));
+        assert_eq!(floats.focused(), Some(key(2)));
+
+        // Explicit-target swap moves an unfocused window with its neighbor.
+        let mut swap = Wm::new();
+        swap.map_window(key(1), 320, 240);
+        swap.map_window(key(2), 320, 240);
+        assert!(swap.swap_direction(Some(key(1)), Direction::Right, output, output));
+        assert_eq!(swap.workspace_windows(0), &[key(2), key(1)]);
+        // No directional neighbor: unchanged.
+        assert!(!swap.swap_direction(Some(key(1)), Direction::Right, output, output));
+        // FocusWindow switches workspace and focuses the target.
+        let mut focus = Wm::new();
+        focus.map_window(key(1), 320, 240);
+        assert!(focus.move_window_to_workspace(key(1), 7));
+        assert!(focus.focus_window(key(1)));
+        assert_eq!(focus.current_workspace(), 7);
+        assert_eq!(focus.focused(), Some(key(1)));
+        assert!(!focus.focus_window(key(999)));
+        // Close resolves focused or explicit targets without mutating state.
+        assert_eq!(
+            focus.apply_command(WmCommand::Close(None)),
+            CommandOutcome::Close(key(1))
+        );
+        assert_eq!(
+            focus.apply_command(WmCommand::Close(Some(key(1)))),
+            CommandOutcome::Close(key(1))
+        );
+        assert_eq!(
+            focus.apply_command(WmCommand::Close(Some(key(999)))),
+            CommandOutcome::Unchanged
+        );
+        assert_eq!(focus.window_count(), 1);
+    }
+
+    #[test]
     fn coalesced_candidate_inherits_live_consumed_keys() {
         let mut live = Wm::new();
         live.map_window(key(1), 320, 240);
@@ -866,7 +1597,7 @@ mod tests {
         // A candidate snapshot carries the key that was held when it was made.
         assert!(live.consume_key(KEY_H));
         let mut candidate = live.clone();
-        assert!(candidate.apply_command(WmCommand::SwapPrev));
+        assert!(candidate.apply_command(WmCommand::SwapPrev).changed());
         // That key is released; a different bound key is now held.
         assert!(live.release_consumed(KEY_H));
         assert!(live.consume_key(KEY_L));

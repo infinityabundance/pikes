@@ -898,10 +898,17 @@ mod tests {
 v=1
 wm=1
 workspace=1
-workspace_count=3
+workspace_count=10
 workspace_entry=1,1,1
 workspace_entry=2,0,0
 workspace_entry=3,0,0
+workspace_entry=4,0,0
+workspace_entry=5,0,0
+workspace_entry=6,0,0
+workspace_entry=7,0,0
+workspace_entry=8,0,0
+workspace_entry=9,0,0
+workspace_entry=10,0,0
 focus_key=2:7
 focus_app_hex=666f6f74
 focus_title_hex=70696b65732d7431
@@ -925,7 +932,7 @@ end
         let snap = parse_state_response(SAMPLE).expect("valid sample");
         assert!(snap.wm);
         assert_eq!(snap.workspace, 1);
-        assert_eq!(snap.workspace_count, 3);
+        assert_eq!(snap.workspace_count, 10);
         assert_eq!(snap.focus.as_deref(), Some("2:7"));
         assert_eq!(snap.focus_app, "foot");
         assert_eq!(snap.focus_title, "pikes-t1");

@@ -101,6 +101,17 @@ fn production_source_size_budgets_hold() {
         total += sloc;
         per_file.insert(rel, sloc);
     }
+    let renderer_sloc = production_sloc(
+        &fs::read_to_string(manifest.join("src/backend/software.rs")).expect("read software"),
+    ) + production_sloc(
+        &fs::read_to_string(manifest.join("src/backend/worker.rs")).expect("read worker"),
+    );
+    let renderer_budget = budget(&map, "RENDERER_SLOC_BUDGET");
+    println!("architecture_budget: renderer_sloc={renderer_sloc} budget={renderer_budget}");
+    assert!(
+        renderer_sloc <= renderer_budget,
+        "renderer/worker SLOC {renderer_sloc} exceeds budget {renderer_budget}"
+    );
     let mut ranked: Vec<(&String, &usize)> = per_file.iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     println!(
@@ -185,6 +196,26 @@ fn external_lua_adapter_is_separate_and_bounded() {
         adapter_sloc <= adapter_budget,
         "external adapter Rust SLOC {adapter_sloc} exceeds budget {adapter_budget}"
     );
+    let mut files = Vec::new();
+    collect_production_rust(&manifest.join("src"), &mut files);
+    let trusted_sloc: usize = files
+        .iter()
+        .map(|file| production_sloc(&fs::read_to_string(file).expect("read production source")))
+        .sum();
+    let renderer_sloc = production_sloc(
+        &fs::read_to_string(manifest.join("src/backend/software.rs")).expect("read software"),
+    ) + production_sloc(
+        &fs::read_to_string(manifest.join("src/backend/worker.rs")).expect("read worker"),
+    );
+    let deployment_sloc = trusted_sloc + renderer_sloc + adapter_sloc;
+    let deployment_budget = budget(&map, "DEPLOYMENT_SLOC_BUDGET");
+    println!(
+        "architecture_budget: deployment_sloc={deployment_sloc} (authority={trusted_sloc} renderer={renderer_sloc} adapter={adapter_sloc}) budget={deployment_budget}"
+    );
+    assert!(
+        deployment_sloc <= deployment_budget,
+        "complete deployment SLOC {deployment_sloc} exceeds budget {deployment_budget}"
+    );
     let shim_lines = shim.lines().count();
     let shim_budget = budget(&map, "ADAPTER_LUA_SHIM_LINES_BUDGET");
     println!("architecture_budget: adapter_lua_shim_lines={shim_lines} budget={shim_budget}");
@@ -253,9 +284,16 @@ fn dependency_and_protocol_freeze_budgets_hold() {
         ],
         "control-plane operations are frozen at six"
     );
-    assert_eq!(pikes::core::control::ACTIONS.len(), 1);
+    assert_eq!(pikes::core::control::ACTIONS.len(), 8);
     assert_eq!(pikes::core::control::ACTIONS[0].name, "layout.move_window");
     assert!(pikes::core::control::ACTIONS[0].requires_window_id);
+    assert_eq!(pikes::core::control::ACTIONS[0].target_workspace_max, 10);
+    let close = pikes::core::control::ACTIONS
+        .iter()
+        .find(|action| action.name == "window.close")
+        .expect("window.close action");
+    assert!(!close.reversible);
+    assert!(pikes::core::control::ACTIONS[0].reversible);
     for op in pikes::core::control::OPERATIONS {
         assert_eq!(
             op.requires_expected_session,

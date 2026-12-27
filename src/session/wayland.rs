@@ -1265,6 +1265,7 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                         configured: false,
                         configured_size: None,
                         configured_active: false,
+                        configured_fullscreen: false,
                         title: String::new(),
                         app_id: String::new(),
                     },
@@ -1355,6 +1356,18 @@ impl Dispatch<XdgToplevel, XdgToplevelData, SessionState> for SessionState {
             wayland_protocols::xdg::shell::server::xdg_toplevel::Request::SetAppId { app_id } => {
                 if let Some(record) = state.xdg_records.get_mut(&data.wl_surface.id()) {
                     record.app_id = bounded_label(&app_id, MAX_APP_ID_BYTES);
+                }
+            }
+            wayland_protocols::xdg::shell::server::xdg_toplevel::Request::SetFullscreen {
+                ..
+            } => {
+                if let Some(key) = state.surface_keys.get(&data.wl_surface.id()).copied() {
+                    state.wm_client_set_fullscreen(key, true);
+                }
+            }
+            wayland_protocols::xdg::shell::server::xdg_toplevel::Request::UnsetFullscreen => {
+                if let Some(key) = state.surface_keys.get(&data.wl_surface.id()).copied() {
+                    state.wm_client_set_fullscreen(key, false);
                 }
             }
             wayland_protocols::xdg::shell::server::xdg_toplevel::Request::Destroy => {

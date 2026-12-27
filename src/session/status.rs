@@ -33,7 +33,9 @@ impl SessionState {
         for workspace in 0..WORKSPACE_COUNT {
             let order = self.wm.workspace_windows(workspace);
             let area = self.usable_area_for(&self.layer_stack);
-            let layout = self.wm.layout_in_area(workspace, area);
+            let layout = self
+                .wm
+                .layout_in_output(workspace, Self::wm_output_rect(), area);
             for (index, key) in order.iter().enumerate() {
                 let tile = layout.get(index).map(|(_, tile)| *tile).unwrap_or_default();
                 let scene = self.core.scene.get(key);
@@ -159,7 +161,9 @@ impl SessionState {
         let mut truncated = false;
         for workspace in 0..WORKSPACE_COUNT {
             let order = self.wm.workspace_windows(workspace);
-            let layout = self.wm.layout_in_area(workspace, area);
+            let layout = self
+                .wm
+                .layout_in_output(workspace, Self::wm_output_rect(), area);
             for (index, key) in order.iter().enumerate() {
                 total += 1;
                 if emitted >= MAX_LAYERS {

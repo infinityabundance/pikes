@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "lab-hooks")]
-use common::{LockFixtureClient, SessionProc};
+use common::{parse_wm_layout, LockFixtureClient, SessionProc, WmFixtureClient};
 #[cfg(feature = "lab-hooks")]
 use protocol::HELLO_LINE;
 use protocol::{
@@ -620,7 +620,7 @@ fn authority_rejects_malformed_install_transactions_and_keeps_last_known_good() 
     );
     expect(
         &mut client,
-        "install 33 1\nrec 64 39 native workspace:3\nend 33\n",
+        "install 33 1\nrec 64 39 native workspace:10\nend 33\n",
         "err install token=33 reason=invalid_workspace\n",
     );
     expect(
@@ -811,7 +811,7 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
     assert_eq!(bad_key, "err install token=3 reason=invalid_keycode\n");
     let bad_alias = install_records(&mut client, 4, &["rec 64 28 alias bad/alias"]);
     assert_eq!(bad_alias, "err install token=4 reason=invalid_alias\n");
-    let bad_workspace = install_records(&mut client, 5, &["rec 64 3 native workspace:3"]);
+    let bad_workspace = install_records(&mut client, 5, &["rec 64 3 native workspace:10"]);
     assert_eq!(
         bad_workspace,
         "err install token=5 reason=invalid_workspace\n"
@@ -920,6 +920,136 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
     assert!(press.contains("consumed"));
     assert_eq!(client.recv(), "dispatch c9-1\n");
     assert_eq!(sess.status()["adapter_dispatch_queued"], "2");
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_dispatches_shared_native_command_vocabulary_tokens() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid([0x10, 0x20, 0x30, 0xFF], 320, 240, T)
+        .expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid([0x40, 0x50, 0x60, 0xFF], 320, 240, T)
+        .expect("b commit");
+    let status = sess.wait_status(
+        |s| s.get("wm_windows") == Some(&"2".to_string()),
+        T,
+        "two windows mapped",
+    );
+    let layout = parse_wm_layout(&status).expect("wm layout");
+    let a_key = layout[0].key();
+    let b_key = layout[1].key();
+    assert_eq!(status["wm_focus"], b_key);
+
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut client,
+        1,
+        &[
+            "rec 64 105 native focus_left",
+            "rec 64 33 native float",
+            "rec 64 28 native fullscreen",
+            "rec 64 16 native close",
+            "rec 64 3 native workspace:9",
+        ],
+    );
+    assert!(
+        ok.starts_with("ok install token=1 gen=1 records=5 native=5 aliases=0"),
+        "install shared vocabulary: {ok}"
+    );
+
+    // Native directional focus resolves implicit focus at dispatch time.
+    let (press, release) = shortcut(&sess, MOD_SUPER, 105);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    let status = sess.wait_status(
+        |s| s.get("wm_focus") == Some(&a_key),
+        T,
+        "configured focus_left",
+    );
+    let layout = parse_wm_layout(&status).unwrap();
+    assert_eq!(layout.len(), 2);
+
+    // Toggle float, fullscreen, back to floating, back to tiled.
+    let (press, _) = shortcut(&sess, MOD_SUPER, 33);
+    assert!(press.contains("consumed"));
+    let status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter()
+                    .any(|e| e.key() == a_key && e.x == 53 && e.y == 40 && e.tile_w == 213)
+                    && l.iter().any(|e| e.key() == b_key && e.tile_w == 320)
+            })
+        },
+        T,
+        "configured float",
+    );
+    let _ = status;
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.key() == a_key && e.x == 0 && e.y == 0 && e.tile_w == 320 && e.tile_h == 240
+                })
+            })
+        },
+        T,
+        "configured fullscreen",
+    );
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter()
+                    .any(|e| e.key() == a_key && e.x == 53 && e.tile_w == 213)
+            })
+        },
+        T,
+        "configured fullscreen toggle back to floating",
+    );
+    let (press, _) = shortcut(&sess, MOD_SUPER, 33);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2
+                    && l.iter().any(|e| e.key() == a_key && e.tile_w == 160)
+                    && l.iter().any(|e| e.key() == b_key && e.tile_w == 160)
+            })
+        },
+        T,
+        "configured float toggle back to tiled",
+    );
+
+    // Lua native workspace slot 9 targets workspace 10; default Alt+1 returns.
+    let (press, _) = shortcut(&sess, MOD_SUPER, 3);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"10".to_string()),
+        T,
+        "configured workspace 10",
+    );
+    let (press, _) = shortcut(&sess, MOD_ALT, 2);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "default fallback workspace 1",
+    );
+
+    // Configured close requests xdg_toplevel.close on the focused window.
+    let (press, _) = shortcut(&sess, MOD_SUPER, 16);
+    assert!(press.contains("consumed"));
+    a.wait_close(T).expect("configured close delivered");
+    assert_eq!(a.close_count(), 1);
+    assert_eq!(sess.status()["wm_windows"], "2");
+    assert_eq!(sess.status()["adapter_dispatch_queued"], "0");
 }
 
 #[cfg(feature = "lab-hooks")]

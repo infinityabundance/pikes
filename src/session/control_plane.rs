@@ -264,7 +264,9 @@ impl SessionState {
         let mut truncated = false;
         for workspace in 0..WORKSPACE_COUNT {
             let order = self.wm.workspace_windows(workspace);
-            let layout = self.wm.layout_in_area(workspace, area);
+            let layout = self
+                .wm
+                .layout_in_output(workspace, Self::wm_output_rect(), area);
             let visible_count = if workspace == current {
                 layout.iter().filter(|(_, tile)| !tile.is_empty()).count()
             } else {
@@ -315,6 +317,8 @@ impl SessionState {
                 w.u64("configured_height", u64::from(cfg_h));
                 w.bool("configured_active", cfg_active);
                 w.bool("focused", focused);
+                w.bool("floating", self.wm.is_floating(*key));
+                w.bool("fullscreen", self.wm.is_fullscreen(*key));
                 w.bool("visible", visible);
                 w.bool("scene_present", scene.is_some());
                 w.u64("scene_generation", scene_generation);
@@ -699,7 +703,7 @@ impl SessionState {
             .as_ref()
             .and_then(|order| order.iter().position(|entry| *entry == key));
         let tile = if workspace.is_some() {
-            self.wm.tile_for_area(key, area)
+            self.wm.rect_for(key, Self::wm_output_rect(), area)
         } else {
             None
         };
@@ -745,6 +749,8 @@ impl SessionState {
             b.u64("src_width", u64::from(src_w));
             b.u64("src_height", u64::from(src_h));
             b.bool("focused", focused);
+            b.bool("floating", self.wm.is_floating(key));
+            b.bool("fullscreen", self.wm.is_fullscreen(key));
             b.bool("visible", visible);
             b.bool("scene_present", scene.is_some());
             b.u64("scene_generation", layer_generation);
@@ -1080,6 +1086,7 @@ impl SessionState {
 
     fn control_delta_json(&self, simulation: &ActionSimulation) -> Result<String, String> {
         let area = self.usable_area_for(&self.layer_stack);
+        let output = Self::wm_output_rect();
         let focus_before = simulation.before.focused();
         let focus_after = simulation.after.focused();
         let before_focus = focus_before.map(surface_key_label);
@@ -1100,7 +1107,7 @@ impl SessionState {
                 .collect();
             let before_refs: Vec<&str> = order_before.iter().map(String::as_str).collect();
             let after_refs: Vec<&str> = order_after.iter().map(String::as_str).collect();
-            let layout_after = simulation.after.layout_in_area(workspace, area);
+            let layout_after = simulation.after.layout_in_output(workspace, output, area);
             let ws_visible = workspace == simulation.after.current_workspace();
             let mut layout_items = Vec::new();
             for (index, key) in order_after_keys.iter().enumerate() {
@@ -1125,6 +1132,8 @@ impl SessionState {
                 w.u64("width", u64::from(tile.width));
                 w.u64("height", u64::from(tile.height));
                 w.bool("focused", focused);
+                w.bool("floating", simulation.after.is_floating(*key));
+                w.bool("fullscreen", simulation.after.is_fullscreen(*key));
                 w.bool("visible", visible);
                 w.u64("configured_width", u64::from(cfg_w));
                 w.u64("configured_height", u64::from(cfg_h));
@@ -1166,12 +1175,14 @@ impl SessionState {
         );
         b.null_label("focus_before", before_focus.as_deref());
         b.null_label("focus_after", after_focus.as_deref());
-        b.label("moved_window", &surface_key_label(simulation.moved_window));
-        b.u64("moved_window_id", simulation.window_id);
-        b.u64("from_workspace", simulation.from_workspace as u64 + 1);
-        b.u64("to_workspace", simulation.to_workspace as u64 + 1);
-        b.u64("from_index", simulation.from_index as u64);
-        b.u64("to_index", simulation.to_index as u64);
+        if let Some(moved) = simulation.moved_window {
+            b.label("moved_window", &surface_key_label(moved));
+            b.u64("moved_window_id", simulation.window_id);
+            b.u64("from_workspace", simulation.from_workspace as u64 + 1);
+            b.u64("to_workspace", simulation.to_workspace as u64 + 1);
+            b.u64("from_index", simulation.from_index as u64);
+            b.u64("to_index", simulation.to_index as u64);
+        }
         b.array_labels("visible_windows_after", &visible_refs);
         b.array_objects("workspaces", &workspace_items);
         b.finish()
@@ -1203,12 +1214,21 @@ impl SessionState {
                 errors.push(ControlErrorCode::StaleLayoutGeneration.code());
             }
         }
-        let simulation = simulate_action(action, &self.wm, &|id| self.resolve_window_id(id));
+        let output = Self::wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
+        let simulation = simulate_action(
+            action,
+            &self.wm,
+            &|id| self.resolve_window_id(id),
+            output,
+            area,
+        );
         if let Err(code) = &simulation {
             errors.push(code.code());
         }
         let mut scene_changed = false;
         let mut input_bump = 0u64;
+        let mut layout_bump = false;
         if let Ok(simulation) = &simulation {
             let empty = BTreeSet::new();
             let before_layers =
@@ -1216,10 +1236,10 @@ impl SessionState {
             let after_layers =
                 self.visible_layers_for(&simulation.after, &self.layer_stack, None, &empty);
             scene_changed = before_layers != after_layers;
-            let area = self.usable_area_for(&self.layer_stack);
+            layout_bump = !simulation.before.layout_equal(&simulation.after);
             let mut visible_input = Vec::new();
             for key in simulation.after.visible_windows() {
-                if let Some(tile) = simulation.after.tile_for_area(key, area) {
+                if let Some(tile) = simulation.after.rect_for(key, output, area) {
                     if !tile.is_empty() {
                         visible_input
                             .push((key, InputRect::new(tile.x, tile.y, tile.width, tile.height)));
@@ -1246,7 +1266,10 @@ impl SessionState {
                 .saturating_add(1)
                 .saturating_add(input_bump)
         });
-        let predicted_layout_generation = valid.then(|| self.layout_generation.saturating_add(1));
+        let predicted_layout_generation = valid.then(|| {
+            self.layout_generation
+                .saturating_add(u64::from(layout_bump))
+        });
         let predicted_scene_generation = valid.then(|| {
             self.core
                 .scene_generation
@@ -1553,13 +1576,23 @@ impl SessionState {
                 expected_layout_generation,
             );
         }
-        let simulation = match simulate_action(action, &self.wm, &|id| self.resolve_window_id(id)) {
+        let output = Self::wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
+        let simulation = match simulate_action(
+            action,
+            &self.wm,
+            &|id| self.resolve_window_id(id),
+            output,
+            area,
+        ) {
             Ok(simulation) => simulation,
             Err(code) => {
                 return self.control_reject_apply(action, code, expected_layout_generation)
             }
         };
-        if self.control_scene_changed(&simulation.after)
+        let is_close = simulation.close_target.is_some();
+        if !is_close
+            && self.control_scene_changed(&simulation.after)
             && self.core.phase == WorkerPhase::Running
             && self.core.in_flight_len() >= MAX_IN_FLIGHT
         {
@@ -1571,33 +1604,44 @@ impl SessionState {
         }
         let before_wm = simulation.before.clone();
         let before_scene_generation = self.core.scene_generation;
-        let mut candidate = simulation.after.clone();
-        candidate.copy_consumed_from(&self.wm);
-        let target = PendingTarget {
-            wm: candidate,
-            layers: self.layer_stack.clone(),
-            removals: BTreeSet::new(),
-            commit: None,
-        };
-        match self.apply_scene_target(target, false, "control apply", true) {
-            Ok(()) => {}
-            Err(err) if Self::wm_error_deferrable(&err) => {
-                // We rejected a pre-existing pending target above, so this
-                // pending target was created by this attempt only.
-                self.pending_target = None;
-                return self.control_reject_apply(
-                    action,
-                    ControlErrorCode::Deferred,
-                    expected_layout_generation,
-                );
-            }
-            Err(_) => {
-                self.pending_target = None;
+        if let Some(target_window) = simulation.close_target {
+            if !self.wm_send_close(target_window) {
                 return self.control_reject_apply(
                     action,
                     ControlErrorCode::StateRejected,
                     expected_layout_generation,
                 );
+            }
+            self.bump_state_generation();
+        } else {
+            let mut candidate = simulation.after.clone();
+            candidate.copy_consumed_from(&self.wm);
+            let target = PendingTarget {
+                wm: candidate,
+                layers: self.layer_stack.clone(),
+                removals: BTreeSet::new(),
+                commit: None,
+            };
+            match self.apply_scene_target(target, false, "control apply", true) {
+                Ok(()) => {}
+                Err(err) if Self::wm_error_deferrable(&err) => {
+                    // We rejected a pre-existing pending target above, so this
+                    // pending target was created by this attempt only.
+                    self.pending_target = None;
+                    return self.control_reject_apply(
+                        action,
+                        ControlErrorCode::Deferred,
+                        expected_layout_generation,
+                    );
+                }
+                Err(_) => {
+                    self.pending_target = None;
+                    return self.control_reject_apply(
+                        action,
+                        ControlErrorCode::StateRejected,
+                        expected_layout_generation,
+                    );
+                }
             }
         }
         let committed_generation = self.state_generation;
@@ -1610,14 +1654,12 @@ impl SessionState {
             id: txn,
             action: action.code(),
             status: ControlTransactionStatus::Committed,
-            reversible: true,
+            reversible: simulation.reversible,
             before_wm,
             after_wm: self.wm.clone(),
             after_layers: self.layer_stack.clone(),
             window_id: simulation.window_id,
-            moved_window: Some(simulation.moved_window),
-            source_workspace: simulation.from_workspace,
-            target_workspace: simulation.to_workspace,
+            target_window: simulation.close_target.or(simulation.target_window),
             layout_generation: committed_layout_generation,
             session_id: self.authority_session_id.clone(),
             presented_verified: false,
@@ -1632,17 +1674,25 @@ impl SessionState {
             txn,
             generation: committed_generation,
         });
-        let presented_verified = self.control_mark_or_queue_presentation(
-            txn,
-            action.code(),
-            scene_generation,
-            committed_layout_generation,
-            scene_changed,
-        );
+        let presented_verified = !is_close
+            && self.control_mark_or_queue_presentation(
+                txn,
+                action.code(),
+                scene_generation,
+                committed_layout_generation,
+                scene_changed,
+            );
         let mut b = SchemaBuilder::new(&APPLY_SCHEMA);
         self.control_common(&mut b, "apply");
         b.u64("txn", txn);
-        b.label("status", "committed");
+        b.label(
+            "status",
+            if is_close {
+                "close_requested"
+            } else {
+                "committed"
+            },
+        );
         b.raw("action", "object", &action.render_json());
         b.u64("committed_authority_state_generation", committed_generation);
         b.u64("committed_layout_generation", committed_layout_generation);
@@ -1660,7 +1710,7 @@ impl SessionState {
             KERNEL_SCANOUT_EVIDENCE_AVAILABLE,
         );
         b.bool("presented_verified", presented_verified);
-        b.bool("reversible", true);
+        b.bool("reversible", simulation.reversible);
         b.u64("history_capacity", MAX_TRANSACTION_HISTORY as u64);
         b.u64("history_stored", self.control_transactions.len() as u64);
         b.u64("history_dropped", self.control_history_dropped);
@@ -1758,22 +1808,22 @@ impl SessionState {
                 expected_layout_generation,
             );
         }
-        let Some(window) = record.moved_window else {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::IrreversibleTransaction,
-                expected_layout_generation,
-            );
-        };
-        if record.window_id == 0
-            || self.resolve_window_id(record.window_id) != Some(window)
-            || !self.wm.contains(window)
-        {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::WindowGone,
-                expected_layout_generation,
-            );
+        if record.window_id != 0 {
+            let Some(window) = record.target_window else {
+                return self.control_reject_rollback(
+                    target_txn,
+                    ControlErrorCode::IrreversibleTransaction,
+                    expected_layout_generation,
+                );
+            };
+            if self.resolve_window_id(record.window_id) != Some(window) || !self.wm.contains(window)
+            {
+                return self.control_reject_rollback(
+                    target_txn,
+                    ControlErrorCode::WindowGone,
+                    expected_layout_generation,
+                );
+            }
         }
         if !wm_layout_equal(&self.wm, &record.after_wm)
             || crate::core::layer::layout_intent_changed(&self.layer_stack, &record.after_layers)
@@ -1846,9 +1896,7 @@ impl SessionState {
             after_wm: self.wm.clone(),
             after_layers: self.layer_stack.clone(),
             window_id: record.window_id,
-            moved_window: Some(window),
-            source_workspace: record.source_workspace,
-            target_workspace: record.target_workspace,
+            target_window: record.target_window,
             layout_generation: committed_layout_generation,
             session_id: self.authority_session_id.clone(),
             presented_verified: false,

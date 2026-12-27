@@ -14,6 +14,7 @@ use pikes::core::control::{
     MAX_CONTROL_REQUEST_BYTES,
 };
 use pikes::core::control_presentation::render_capabilities;
+use pikes::core::wm::Direction;
 use pikes::ctl;
 
 pub struct CliOutput {
@@ -29,6 +30,7 @@ struct Flags {
     if_layout_gen: Option<u64>,
     session: Option<String>,
     workspace: Option<u64>,
+    direction: Option<Direction>,
     action_json: Option<String>,
     positionals: Vec<String>,
 }
@@ -69,6 +71,7 @@ fn parse_flags(
         if_layout_gen: None,
         session: None,
         workspace: None,
+        direction: None,
         action_json: None,
         positionals: Vec::new(),
     };
@@ -98,6 +101,12 @@ fn parse_flags(
                 let value = take_value(args, &mut i, flag)?;
                 flags.workspace = Some(parse_u64_arg(flag, &value)?);
             }
+            "--direction" if allow_to_workspace => {
+                let value = take_value(args, &mut i, "--direction")?;
+                flags.direction = Some(Direction::from_label(&value).ok_or_else(|| {
+                    "invalid --direction: expected left|right|up|down".to_string()
+                })?);
+            }
             "--action-json" if allow_action_json => {
                 flags.action_json = Some(take_value(args, &mut i, "--action-json")?);
             }
@@ -120,7 +129,8 @@ fn parse_action_spec(flags: &Flags) -> Result<ControlAction, String> {
     }
     let Some(first) = flags.positionals.first() else {
         return Err(
-            "action required (move WINDOW_ID --workspace N or --action-json JSON)".to_string(),
+            "action required (move WINDOW_ID --workspace N, ACTION_JSON or --action-json JSON)"
+                .to_string(),
         );
     };
     if first.starts_with('{') {
@@ -129,24 +139,70 @@ fn parse_action_spec(flags: &Flags) -> Result<ControlAction, String> {
         }
         return parse_action_json(first).map_err(|code| code.code().to_string());
     }
+    let window_id = || -> Result<u64, String> {
+        if flags.positionals.len() != 2 {
+            return Err("action requires a stable WINDOW_ID positional".to_string());
+        }
+        parse_u64_arg("WINDOW_ID", &flags.positionals[1])
+    };
+    let direction = || -> Result<Direction, String> {
+        flags
+            .direction
+            .ok_or_else(|| "--direction left|right|up|down required".to_string())
+    };
     match first.as_str() {
-        "move" | "layout.move_window" => {
-            if flags.positionals.len() != 2 {
-                return Err("move requires a stable WINDOW_ID positional".to_string());
-            }
-            let window_id = parse_u64_arg("WINDOW_ID", &flags.positionals[1])?;
-            let target = flags
+        "move" | "layout.move_window" => Ok(ControlAction::MoveWindow {
+            window_id: window_id()?,
+            target_workspace: flags
                 .workspace
-                .ok_or_else(|| "--workspace N required for move".to_string())?;
-            Ok(ControlAction::MoveWindow {
-                window_id,
+                .ok_or_else(|| "--workspace N required for move".to_string())?,
+        }),
+        "swap" | "layout.swap_window" => Ok(ControlAction::SwapWindow {
+            window_id: window_id()?,
+            direction: direction()?,
+        }),
+        "focus" | "focus.window" => Ok(ControlAction::FocusWindow {
+            window_id: window_id()?,
+        }),
+        "focus-direction" | "focus.direction" => Ok(ControlAction::FocusDirection {
+            window_id: window_id()?,
+            direction: direction()?,
+        }),
+        "workspace" | "workspace.switch" => {
+            let target = match flags.workspace {
+                Some(target) => target,
+                None => {
+                    let value = flags
+                        .positionals
+                        .get(1)
+                        .ok_or_else(|| "workspace N required".to_string())?;
+                    parse_u64_arg("N", value)?
+                }
+            };
+            Ok(ControlAction::SwitchWorkspace {
                 target_workspace: target,
             })
         }
-        other => Err(format!(
-            "{}: {other} (supported: layout.move_window)",
-            ControlErrorCode::UnsupportedAction.code()
-        )),
+        "float" | "window.toggle_float" => Ok(ControlAction::ToggleFloat {
+            window_id: window_id()?,
+        }),
+        "fullscreen" | "window.toggle_fullscreen" => Ok(ControlAction::ToggleFullscreen {
+            window_id: window_id()?,
+        }),
+        "close" | "window.close" => Ok(ControlAction::CloseWindow {
+            window_id: window_id()?,
+        }),
+        other => {
+            let supported = pikes::core::control::ACTIONS
+                .iter()
+                .map(|action| action.name)
+                .collect::<Vec<_>>()
+                .join(",");
+            Err(format!(
+                "{}: {other} (supported: {supported})",
+                ControlErrorCode::UnsupportedAction.code()
+            ))
+        }
     }
 }
 

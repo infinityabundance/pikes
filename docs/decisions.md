@@ -6352,3 +6352,126 @@ integration or model is implemented.
   **13/13 PASS**; safety invariants unchanged.
 - **Reverse if:** the assertion is weakened again to accept labels inconsistent
   with the observed receipt, or any fail-closed check is removed.
+
+## D88 — Shared typed native command vocabulary and essential native WM operations
+
+- **Context:** the M1.2 WM had three workspaces, column tiling, fixed defaults
+  and configured Lua bindings, but command/dispatch/transaction/validation
+  machinery was partially duplicated across physical bindings, the Lua adapter
+  and the one-action control plane. The reviewer required one shared typed
+  native command vocabulary (`Focus`, `Move`/`Swap`, `Close`, `Float`,
+  `Fullscreen`, `Workspace`) with one authoritative reducer serving bindings,
+  the Lua adapter, the control plane/AI API and future Hyprland IPC, sharing
+  semantics but not permissions, plus essential close, float, fullscreen,
+  directional focus, ten workspaces and reversible-vs-irreversible control
+  transactions.
+- **Decision:** `src/core/wm.rs` owns the closed `WmCommand` enum and pure
+  `Wm::apply_command_in` reducer (`Changed`/`Unchanged`/`Close(surface)`),
+  `Direction`, `CommandOutcome`, deterministic `floating_rect`, directional
+  neighbor selection and 10-workspace state (`WORKSPACE_COUNT=10`) with
+  per-window `floating`/`fullscreen` flags. `src/session/wm.rs` (consolidated
+  WM scene/input/configure/dispatch glue removed from `session/mod.rs`) is the
+  single dispatch path for physical shortcuts and configured Lua native tokens
+  (implicit focused/current target resolved at dispatch time). The control
+  plane (`src/core/control.rs`, protocol_version 3) exposes eight closed
+  actions mapped onto the same reducer with explicit targets and exact
+  session+layout-generation preconditions: reversible `layout.move_window`,
+  `layout.swap_window`, `focus.window`, `focus.direction` (explicit window
+  must be focused), `workspace.switch`, `window.toggle_float`,
+  `window.toggle_fullscreen`, plus irreversible `window.close`
+  (`status:"close_requested"`, `reversible:false`, rollback fails
+  `irreversible_transaction`). Locks remain enforced in every dispatch path;
+  worker replacement preserves new states/target window identity/connections.
+  Semantics are shared, permissions are not: physical/Lua shortcuts may
+  resolve implicit targets, control-plane/AI mutations require explicit
+  targets and preconditions. The Lua shim/adapter classifies directional
+  focus/swap, close, float, fullscreen and workspace slots 1..10 as native
+  wire tokens; the external adapter remains a separate binary outside the
+  authority and its `ADAPTER_*` budget (measured 1,559/1,600 Rust SLOC, shim
+  648/800 lines). Close sends `xdg_toplevel.close` only; the client owns
+  destruction and layout updates on actual unmap/destroy. Fullscreen uses the
+  full output rect (ignoring exclusive zones; layer top/overlay still above
+  regular windows), stacking tiled < floating < fullscreen, and
+  `xdg_toplevel.configure` now carries fullscreen state 2 and activated state
+  4; client `set_fullscreen`/`unset_fullscreen` map onto the same toggle when
+  state differs. Floating uses a bounded deterministic centered 2/3
+  usable-area rect cascaded 16 px per floating index and restores stable order
+  on toggle back. Default physical shortcuts extend to `Alt+1..9/0` switch and
+  `Alt+Shift+1..9/0` move-to-workspace, plus `Alt+arrows`, `Alt+q`, `Alt+f`,
+  `Alt+Return`, all mapping to the shared reducer.
+- **Evidence (fresh bounded lab, software headless):** default `test-1798338344`
+  **301 passed / 0 failed / 32 ignored** including 13 `tests/wm.rs` tests
+  (incl. floating/fullscreen pointer hit-testing stacking) and
+  updated `tests/control_plane.rs`/`compat_lua_adapter.rs`/omarchy/lua courts;
+  `native-commands-court-1798337974` PASS (real foot + deterministic oracle:
+  ten workspaces, implicit-target shortcuts, float 53,40,213x160, fullscreen
+  0,0,320x240, directional focus, client set/unset fullscreen, validate/stale/
+  session/locked rejects, close honored+ignored irreversible, worker kill/
+  recovery preserving state/pixels/connection identities, FD 12/18, RSS
+  7,272-8,968 KiB); `control-plane-court-1798337969` 4/4 PASS;
+  `lua-adapter-court-1798337970` 1/1 PASS (102 records = 44 native/58 aliases,
+  150 explicit skips, native shortcuts incl. workspace/focus/swap/move/float/
+  fullscreen/close with zero adapter dispatches); `wm-court-1798337943` 2/2,
+  `omarchy-court-1798337967` 1/1, `lock-court-1798337945` 4/4,
+  `faults-1798337941` 101/101 copy + 101/101 arena,
+  `faults-extended-1798338040` integrated smoke **1000/1000** (wall 13,234 ms,
+  `forbidden_frames_total=0`), `drm-session-court-1798338058` PASS (TCG guest,
+  count 2, exact 640x480 oracle); full 100,000-recovery campaign NOT RUN
+  (recovery/epoch/fencing/worker-IPC state machines unchanged).
+- **Reverse if:** command semantics diverge between bindings/Lua/control-plane;
+  control-plane actions accept implicit targets or missing session/layout
+  generation; close performs a fake undo or is rollback-eligible; workspace
+  count/paths regress to 3; floating/fullscreen break stacking, hit-testing,
+  configure state or restore order; or code is moved outside the trusted
+  boundary merely to game counters.
+
+## D89 — Evidence-based budget adjustment with separate component/deployment budgets
+
+- **Context:** D88 necessarily adds essential compositor semantics (shared
+  reducer, ten workspaces, float/fullscreen, directional focus, close) and
+  consolidates duplicated authority WM glue; the prior authority SLOC ceiling
+  was 26,500 and the previous single-action adapter/control budgets were sized
+  for different surfaces. The reviewer required consolidation first, no
+  counter-gaming, and deliberate documented evidence-based adjustment with
+  separate budgets for trusted authority, renderer/worker, adapter/shim and
+  complete deployment.
+- **Decision:** consolidate authority WM glue/helpers from `session/mod.rs`
+  into `session/wm.rs` (`session/mod.rs` raw 6,997→6,499; new `session/wm.rs`
+  576 raw lines) and keep the shared reducer in `core/wm.rs` (825 SLOC); no
+  production code was moved out of the trusted boundary to game counters.
+  `SOURCE_TOTAL_SLOC_BUDGET` is deliberately raised 26,500→28,500 (measured
+  27,408, 1,092 headroom) and focused ceilings follow measured values plus
+  small headroom (`control.rs` 2,514/2,650, `control_presentation.rs`
+  453/475, `control_plane.rs` 1,881/1,980, `control_cli.rs` 781/820),
+  `session/mod.rs` raw budget reduced 7,000→6,600 to lock in consolidation
+  (measured 6,499). New separate budgets: `RENDERER_SLOC_BUDGET=1800`
+  (measured `software.rs`+`worker.rs` 1,637), `DEPLOYMENT_SLOC_BUDGET=32000`
+  (measured authority 27,408 + renderer 1,637 + adapter 1,559 = 30,604), and
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET=4194304` (measured authority 2,958,848 +
+  adapter 596,456 = 3,555,304 B). Existing adapter budgets remain separate
+  (Rust 1,559/1,600, shim 648/800, adapter binary 1,967,240/2,500,000 B
+  unstripped and 596,456/1,048,576 B stripped). Both `tests/architecture_budget.rs`
+  and `lab/budget.sh` + `./lab/run footprint` enforce the separate and combined
+  budgets.
+- **Evidence:** fresh `budget-1798337988` **PASS** (authority SLOC 27,408/28,500
+  in 37 files; top `session/mod.rs` 5,241 SLOC/6,499 raw, `control.rs` 2,514,
+  `control_plane.rs` 1,881, `wayland.rs` 1,853; renderer 1,637/1,800; adapter
+  1,559/1,600, shim 648/800; dependency counts 64/70/125 unchanged; authority
+  binary 28,787,192 B unstripped/2,958,848 B stripped; adapter 1,967,240/
+  596,456 B; deployment stripped 3,555,304/4,194,304 B; ready RSS 4,584/6,144
+  KiB; idle 0 ns/0 switches; arena minflt 0/5,200 slots; interference 616/
+  0 errors, frame p50/p99 122.2/257.1→182.0/240.9 µs allowed 51,285.3 µs,
+  input p99 28.6→55.2 µs; perf court PASS); `footprint-1798338025` PASS
+  (baseline RSS 4,664 KiB, hook strings absent, `budget_verdict=yes`);
+  `perf-court-1798338025` PASS (worst pooled frame p50 delta 206.3 µs/worst
+  trial 219.3 µs; frame p99 delta 402.6/431.7 µs; frame p99 537.4/588.3 µs;
+  input p99 464.1/503.0 µs; control p99 630.7/688.4 µs; zero errors; min
+  2,767.7 frames/s and 25,175.5 control req/s); `bench-1798338027` 16/16 PASS
+  (lookup mean 70.5 ns, median 50 ns, p99 70 ns; idle budget PASS; arena/
+  allocation PASS). Budgets remain lab regression gates, not hardware or
+  real-time guarantees.
+- **Reverse if:** a budget is raised again without a measured semantic need or
+  consolidation attempt; renderer/adapter counts are folded into the trusted
+  authority count; code is moved to `src/backend`/`src/compat_adapter`/
+  `src/bin` purely to avoid the authority counter; or combined deployment
+  artifacts exceed the separate/combined ceilings.

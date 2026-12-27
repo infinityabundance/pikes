@@ -188,6 +188,9 @@ pub struct InputState {
     /// Mapped xdg_toplevel geometry. The `BTreeMap` key order matches the
     /// unmanaged software compositor's bottom-to-top layer order.
     toplevels: BTreeMap<SurfaceKey, InputRect>,
+    /// Explicit bottom-to-top toplevel stacking order for pointer hit-testing:
+    /// ascending `SurfaceKey` in unmanaged mode, WM stacking order in `--wm`.
+    toplevel_order: Vec<SurfaceKey>,
     /// Mapping order, least recent first; the last live entry is focused.
     focus_order: Vec<SurfaceKey>,
     /// Regular (toplevel) keyboard focus before layer-shell override rules.
@@ -230,6 +233,7 @@ impl InputState {
             modifiers: Modifiers::default(),
             buttons_down: BTreeSet::new(),
             toplevels: BTreeMap::new(),
+            toplevel_order: Vec::new(),
             focus_order: Vec::new(),
             toplevel_keyboard_focus: None,
             layer_surfaces: Vec::new(),
@@ -482,12 +486,12 @@ impl InputState {
         if let Some(surface) = self.hit_test_layers(x, y, true) {
             return Some(surface);
         }
-        if let Some(surface) = self
-            .toplevels
-            .iter()
-            .rev()
-            .find_map(|(surface, rect)| rect.contains(x, y).then_some(*surface))
-        {
+        if let Some(surface) = self.toplevel_order.iter().rev().find_map(|surface| {
+            self.toplevels
+                .get(surface)
+                .is_some_and(|rect| rect.contains(x, y))
+                .then_some(*surface)
+        }) {
             return Some(surface);
         }
         self.hit_test_layers(x, y, false)
@@ -527,6 +531,7 @@ impl InputState {
                 return Err(InputError::ToplevelLimit);
             }
             self.toplevels.insert(surface, rect);
+            self.toplevel_order = self.toplevels.keys().copied().collect();
             self.focus_order.push(surface);
         } else {
             self.toplevels.insert(surface, rect);
@@ -560,6 +565,7 @@ impl InputState {
             if self.toplevels.remove(&surface).is_some() {
                 changed = true;
             }
+            self.toplevel_order.retain(|s| *s != surface);
             self.focus_order.retain(|s| *s != surface);
         }
         if !changed {
@@ -644,11 +650,12 @@ impl InputState {
             None
         } else if let Some(surface) = self.hit_test_layers(x, y, true) {
             Some(surface)
-        } else if let Some(surface) = new_toplevels
-            .iter()
-            .rev()
-            .find_map(|(surface, rect)| rect.contains(x, y).then_some(*surface))
-        {
+        } else if let Some(surface) = visible.iter().rev().find_map(|(surface, rect)| {
+            (rect.width != 0
+                && rect.height != 0
+                && new_toplevels.get(surface).is_some_and(|r| r.contains(x, y)))
+            .then_some(*surface)
+        }) {
             Some(surface)
         } else {
             self.hit_test_layers(x, y, false)
@@ -686,12 +693,14 @@ impl InputState {
         let old_pointer_rect =
             old_pointer.and_then(|surface| self.toplevels.get(&surface).copied());
         self.toplevels.clear();
+        self.toplevel_order.clear();
         self.focus_order.clear();
         for (surface, rect) in visible {
             if rect.width == 0 || rect.height == 0 {
                 continue;
             }
             self.toplevels.insert(*surface, *rect);
+            self.toplevel_order.push(*surface);
             self.focus_order.push(*surface);
         }
         let new_focus = keyboard_focus.filter(|surface| self.toplevels.contains_key(surface));

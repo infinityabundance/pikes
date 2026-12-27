@@ -79,6 +79,54 @@ fn move_action(window_id: u64, target_workspace: u64) -> ControlAction {
     }
 }
 
+fn apply_action(
+    sess: &SessionProc,
+    action: ControlAction,
+    layout_generation: u64,
+    session_id: &str,
+) -> JsonValue {
+    sess.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_layout_generation: layout_generation,
+        expected_session_id: session_id.to_string(),
+    })
+}
+
+fn validate_action(
+    sess: &SessionProc,
+    action: ControlAction,
+    layout_generation: u64,
+    session_id: &str,
+) -> JsonValue {
+    sess.control_cmd(&ControlCommand::Validate {
+        action,
+        expected_layout_generation: Some(layout_generation),
+        expected_session_id: Some(session_id.to_string()),
+    })
+}
+
+fn rollback_action(
+    sess: &SessionProc,
+    txn: u64,
+    layout_generation: u64,
+    session_id: &str,
+) -> JsonValue {
+    sess.control_cmd(&ControlCommand::Rollback {
+        txn,
+        expected_layout_generation: layout_generation,
+        expected_session_id: session_id.to_string(),
+    })
+}
+
+fn expected_scene_fields(sess: &SessionProc) -> u64 {
+    u64_field(
+        &sess.control_cmd(&ControlCommand::Inspect {
+            target: InspectTarget::Scene,
+        }),
+        "scene_generation",
+    )
+}
+
 fn wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
     let status = sess.wait_status(
         |s| {
@@ -270,9 +318,9 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     // --- Capabilities: canonical self-description shared by CLI and API ---
     let caps = sess.control_cmd(&ControlCommand::Capabilities);
     let caps_response = sess.control(&ControlCommand::Capabilities.render_request_json());
-    assert!(caps_response.len() <= 24 * 1024);
+    assert!(caps_response.len() <= 28 * 1024);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&caps, "protocol_version"), 2);
+    assert_eq!(u64_field(&caps, "protocol_version"), 3);
     let ops: Vec<&str> = array_field(&caps, "operations")
         .iter()
         .filter_map(|op| op.field("name").and_then(JsonValue::as_str))
@@ -289,7 +337,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         ]
     );
     let actions = array_field(&caps, "actions");
-    assert_eq!(actions.len(), 1);
+    assert_eq!(actions.len(), pikes::core::control::ACTIONS.len());
     assert_eq!(str_field(&actions[0], "name"), "layout.move_window");
     assert!(bool_field(&actions[0], "reversible"));
     assert!(bool_field(&actions[0], "requires_window_id"));
@@ -473,7 +521,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
 
     let workspace0 = inspect_workspace(&sess);
     assert_eq!(u64_field(&workspace0, "workspace"), 1);
-    assert_eq!(u64_field(&workspace0, "workspace_count"), 3);
+    assert_eq!(u64_field(&workspace0, "workspace_count"), 10);
     assert_eq!(
         str_field(&workspace0, "metadata_policy"),
         "untrusted_desktop_metadata"
@@ -566,7 +614,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert!(bool_field(&policies0, "wm_enabled"));
     assert!(!bool_field(&policies0, "locked"));
     assert_eq!(str_field(&policies0, "lock_phase"), "unlocked");
-    assert_eq!(u64_field(&policies0, "workspace_count"), 3);
+    assert_eq!(u64_field(&policies0, "workspace_count"), 10);
     assert_eq!(u64_field(&policies0, "fallback_threshold"), 3);
     assert_eq!(str_field(&recovery0, "fault_last_class"), "none");
     assert_eq!(u64_field(&recovery0, "worker_epoch"), 1);
@@ -1151,7 +1199,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         ("{\"op\":\"inspect\",\"target\":\"surface\",\"surface\":\"x\"}", "invalid_target"),
         ("{\"op\":\"events\",\"since\":\"nope\"}", "invalid_request"),
         ("{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_layout_generation\":0}", "unsupported_action"),
-        ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":4}}", "invalid_target"),
+        ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":11}}", "invalid_target"),
         ("{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":1}}", "ok"),
         ("{\"op\":\"rollback\",\"txn\":9999,\"expected_layout_generation\":0}", "invalid_request"),
         ("{\"op\":\"apply\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":2},\"expected_layout_generation\":0}", "invalid_request"),
@@ -1182,7 +1230,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         .any(|item| item.as_str() == Some("layout.move_window")));
     // Request over the canonical request bound is rejected as invalid_request.
     let oversized_request = format!(
-        "{{\"protocol_version\":2,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
+        "{{\"protocol_version\":3,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
         "x".repeat(420)
     );
     let oversized_response = sess.control(&oversized_request);
@@ -2640,5 +2688,454 @@ fn control_plane_pending_presentation_survives_renderer_restart() {
         "presented_worker_confirmed"
     );
     assert!(!bool_field(&scene, "kernel_scanout_confirmed"));
+    sess.quit();
+}
+
+#[test]
+fn control_plane_shared_commands_ten_workspaces_float_fullscreen_focus_close() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    wait_quiet(&sess, "shared commands initial quiet");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.set_app_id("pikes.alpha");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.set_app_id("pikes.beta");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let expected_ab = expected_ab();
+    sess.wait_output_raw(1, &expected_ab, T, "A+B tiled");
+    wait_quiet(&sess, "shared commands two-window quiet");
+    let ws = inspect_workspace(&sess);
+    assert_eq!(u64_field(&ws, "workspace"), 1);
+    assert_eq!(u64_field(&ws, "workspace_count"), 10);
+    let windows = array_field(&ws, "windows");
+    assert_eq!(windows.len(), 2);
+    let key_a = str_field(&windows[0], "key").to_string();
+    let key_b = str_field(&windows[1], "key").to_string();
+    let id_a = u64_field(&windows[0], "window_id");
+    let id_b = u64_field(&windows[1], "window_id");
+    for window in windows {
+        assert!(!bool_field(window, "floating"));
+        assert!(!bool_field(window, "fullscreen"));
+    }
+    let session = str_field(&ws, "authority_session_id").to_string();
+    let mut l = layout_gen(&ws);
+    let expected_b_full = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: COL_B,
+    }]);
+
+    // --- Move explicit window to workspace 10 with validate/apply/rollback ---
+    let move_b = ControlAction::MoveWindow {
+        window_id: id_b,
+        target_workspace: 10,
+    };
+    let validate = validate_action(&sess, move_b, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "validate workspace 10: {validate:?}"
+    );
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l + 1);
+    let delta = validate.field("delta").expect("move delta");
+    assert_eq!(u64_field(delta, "to_workspace"), 10);
+    assert_eq!(str_field(delta, "moved_window"), key_b);
+    let apply = apply_action(&sess, move_b, l, &session);
+    assert!(bool_field(&apply, "ok"), "apply workspace 10: {apply:?}");
+    let txn_move = u64_field(&apply, "txn");
+    assert_eq!(str_field(&apply, "status"), "committed");
+    assert_eq!(u64_field(&apply, "committed_layout_generation"), l + 1);
+    l += 1;
+    wait_quiet(&sess, "quiet after move to workspace 10");
+    sess.wait_output_raw(1, &expected_single_a(), T, "A alone after move to ws10");
+
+    // --- Workspace switch to 10 with B restored, then rollback ---
+    let switch_10 = ControlAction::SwitchWorkspace {
+        target_workspace: 10,
+    };
+    let validate = validate_action(&sess, switch_10, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "validate switch 10: {validate:?}"
+    );
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l + 1);
+    let apply = apply_action(&sess, switch_10, l, &session);
+    assert!(bool_field(&apply, "ok"), "apply switch 10: {apply:?}");
+    let txn_switch = u64_field(&apply, "txn");
+    l += 1;
+    wait_quiet(&sess, "quiet after workspace switch 10");
+    let ws10 = inspect_workspace(&sess);
+    assert_eq!(u64_field(&ws10, "workspace"), 10);
+    assert_eq!(str_field(&ws10, "focus"), key_b);
+    assert!(bool_field(window_by_key(&ws10, &key_b), "visible"));
+    assert!(!bool_field(window_by_key(&ws10, &key_a), "visible"));
+    sess.wait_output_raw(1, &expected_b_full, T, "B shows on workspace 10");
+    let rb = rollback_action(&sess, txn_switch, l, &session);
+    assert!(bool_field(&rb, "ok"), "rollback switch 10: {rb:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after switch rollback");
+    let ws_back = inspect_workspace(&sess);
+    assert_eq!(u64_field(&ws_back, "workspace"), 1);
+    assert_eq!(str_field(&ws_back, "focus"), key_a);
+    sess.wait_output_raw(1, &expected_single_a(), T, "A after switch rollback");
+    let rb = rollback_action(&sess, txn_move, l, &session);
+    assert!(bool_field(&rb, "ok"), "rollback move ws10: {rb:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after move rollback");
+    sess.wait_output_raw(1, &expected_ab, T, "A+B after move rollback");
+
+    // --- Toggle floating A: deterministic rect, stacking, configure, rollback ---
+    let float_a = ControlAction::ToggleFloat { window_id: id_a };
+    let validate = validate_action(&sess, float_a, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "validate float A: {validate:?}"
+    );
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l + 1);
+    let apply = apply_action(&sess, float_a, l, &session);
+    assert!(bool_field(&apply, "ok"), "apply float A: {apply:?}");
+    assert!(bool_field(&apply, "reversible"));
+    let txn_float = u64_field(&apply, "txn");
+    l += 1;
+    wait_quiet(&sess, "quiet after float A");
+    let expected_float_a = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+        SolidLayer {
+            x: 53,
+            y: 40,
+            tile_w: 213,
+            tile_h: 160,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+    ]);
+    sess.wait_output_raw(1, &expected_float_a, T, "floating A over tiled B");
+    a.wait_toplevel_configure(213, 160, false, T)
+        .expect("floating A configure");
+    b.wait_toplevel_configure(320, 240, true, T)
+        .expect("tiled B full configure");
+    let ws_float = inspect_workspace(&sess);
+    let fa = window_by_key(&ws_float, &key_a);
+    assert!(bool_field(fa, "floating"));
+    assert!(!bool_field(fa, "fullscreen"));
+    assert_eq!(u64_field(fa, "x"), 53);
+    assert_eq!(u64_field(fa, "y"), 40);
+    assert_eq!(u64_field(fa, "width"), 213);
+    assert_eq!(u64_field(fa, "height"), 160);
+    let fb = window_by_key(&ws_float, &key_b);
+    assert_eq!(u64_field(fb, "width"), 320);
+    let rb = rollback_action(&sess, txn_float, l, &session);
+    assert!(bool_field(&rb, "ok"), "rollback float A: {rb:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after float rollback");
+    sess.wait_output_raw(1, &expected_ab, T, "A+B after float rollback");
+    let ws_restored = inspect_workspace(&sess);
+    assert!(!bool_field(window_by_key(&ws_restored, &key_a), "floating"));
+    assert_eq!(u64_field(window_by_key(&ws_restored, &key_a), "width"), 160);
+
+    // --- Toggle fullscreen B, worker recovery preserves geometry/focus/pixels ---
+    let full_b = ControlAction::ToggleFullscreen { window_id: id_b };
+    let validate = validate_action(&sess, full_b, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "validate fullscreen B: {validate:?}"
+    );
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l + 1);
+    let apply = apply_action(&sess, full_b, l, &session);
+    assert!(bool_field(&apply, "ok"), "apply fullscreen B: {apply:?}");
+    let txn_full = u64_field(&apply, "txn");
+    l += 1;
+    wait_quiet(&sess, "quiet after fullscreen B");
+    sess.wait_output_raw(1, &expected_b_full, T, "fullscreen B covers output");
+    b.wait_toplevel_configure(320, 240, true, T)
+        .expect("fullscreen B configure");
+    a.wait_toplevel_configure(320, 240, false, T)
+        .expect("tiled A full-output configure");
+    let ws_full = inspect_workspace(&sess);
+    assert!(bool_field(window_by_key(&ws_full, &key_b), "fullscreen"));
+    assert_eq!(u64_field(window_by_key(&ws_full, &key_b), "width"), 320);
+    assert_eq!(u64_field(window_by_key(&ws_full, &key_b), "height"), 240);
+    let epoch_before = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker recovery with fullscreen",
+    );
+    let recovered_epoch: u64 = recovered["epoch"].parse().expect("epoch");
+    sess.wait_output_raw(
+        recovered_epoch,
+        &expected_b_full,
+        T,
+        "recovered fullscreen B",
+    );
+    wait_quiet(&sess, "quiet after fullscreen recovery");
+    let ws_recovered = inspect_workspace(&sess);
+    assert_eq!(layout_gen(&ws_recovered), l);
+    assert!(bool_field(
+        window_by_key(&ws_recovered, &key_b),
+        "fullscreen"
+    ));
+    assert_eq!(str_field(&ws_recovered, "focus"), key_b);
+    let rb = rollback_action(&sess, txn_full, l, &session);
+    assert!(bool_field(&rb, "ok"), "rollback fullscreen B: {rb:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after fullscreen rollback");
+    sess.wait_output_raw(1, &expected_ab, T, "A+B after fullscreen rollback");
+    assert!(!bool_field(
+        window_by_key(&inspect_workspace(&sess), &key_b),
+        "fullscreen"
+    ));
+
+    // --- Directional focus from explicit focused window; stale source rejects ---
+    let focus_left = ControlAction::FocusDirection {
+        window_id: id_b,
+        direction: pikes::core::wm::Direction::Left,
+    };
+    let validate = validate_action(&sess, focus_left, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "validate focus left: {validate:?}"
+    );
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l + 1);
+    let apply = apply_action(&sess, focus_left, l, &session);
+    assert!(bool_field(&apply, "ok"), "apply focus left: {apply:?}");
+    let txn_focus = u64_field(&apply, "txn");
+    l += 1;
+    a.wait_toplevel_configure(160, 240, true, T)
+        .expect("focused A configure");
+    b.wait_toplevel_configure(160, 240, false, T)
+        .expect("unfocused B configure");
+    let wrong_source = validate_action(&sess, focus_left, l, &session);
+    assert!(!bool_field(&wrong_source, "valid"));
+    assert!(array_field(&wrong_source, "validation_errors")
+        .iter()
+        .any(|code| code.as_str() == Some("not_focused")));
+    let wrong_apply = apply_action(&sess, focus_left, l, &session);
+    assert!(!bool_field(&wrong_apply, "ok"));
+    assert_eq!(str_field(&wrong_apply, "error"), "not_focused");
+    let rb = rollback_action(&sess, txn_focus, l, &session);
+    assert!(bool_field(&rb, "ok"), "rollback focus: {rb:?}");
+    l += 1;
+    b.wait_toplevel_configure(160, 240, true, T)
+        .expect("restored focused B configure");
+    a.wait_toplevel_configure(160, 240, false, T)
+        .expect("restored unfocused A configure");
+
+    // --- Directional swap of explicit window and rollback ---
+    let swap_left = ControlAction::SwapWindow {
+        window_id: id_b,
+        direction: pikes::core::wm::Direction::Left,
+    };
+    let validate = validate_action(&sess, swap_left, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "validate swap: {validate:?}"
+    );
+    let apply = apply_action(&sess, swap_left, l, &session);
+    assert!(bool_field(&apply, "ok"), "apply swap: {apply:?}");
+    let txn_swap = u64_field(&apply, "txn");
+    l += 1;
+    wait_quiet(&sess, "quiet after swap");
+    let expected_ba = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+    ]);
+    sess.wait_output_raw(1, &expected_ba, T, "swapped B left");
+    let ws_swap = inspect_workspace(&sess);
+    let ws1 = array_field(&ws_swap, "workspaces")
+        .iter()
+        .find(|entry| u64_field(entry, "id") == 1)
+        .expect("workspace 1");
+    let order: Vec<&str> = array_field(ws1, "order")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(order, vec![key_b.as_str(), key_a.as_str()]);
+    let rb = rollback_action(&sess, txn_swap, l, &session);
+    assert!(bool_field(&rb, "ok"), "rollback swap: {rb:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after swap rollback");
+    sess.wait_output_raw(1, &expected_ab, T, "A+B after swap rollback");
+
+    // --- Focus explicit window on another workspace and rollback ---
+    let move_a = ControlAction::MoveWindow {
+        window_id: id_a,
+        target_workspace: 10,
+    };
+    let apply = apply_action(&sess, move_a, l, &session);
+    assert!(bool_field(&apply, "ok"), "move A to ws10: {apply:?}");
+    let txn_move_a = u64_field(&apply, "txn");
+    l += 1;
+    wait_quiet(&sess, "quiet after moving A hidden");
+    let focus_a = ControlAction::FocusWindow { window_id: id_a };
+    let validate = validate_action(&sess, focus_a, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "validate focus window: {validate:?}"
+    );
+    let apply = apply_action(&sess, focus_a, l, &session);
+    assert!(bool_field(&apply, "ok"), "apply focus window: {apply:?}");
+    let txn_focus_window = u64_field(&apply, "txn");
+    l += 1;
+    wait_quiet(&sess, "quiet after focus hidden window");
+    sess.wait_output_raw(1, &expected_single_a(), T, "focus switches to ws10 A");
+    let ws_focus = inspect_workspace(&sess);
+    assert_eq!(u64_field(&ws_focus, "workspace"), 10);
+    assert_eq!(str_field(&ws_focus, "focus"), key_a);
+    let rb = rollback_action(&sess, txn_focus_window, l, &session);
+    assert!(bool_field(&rb, "ok"), "rollback focus window: {rb:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after focus window rollback");
+    let ws_after_focus = inspect_workspace(&sess);
+    assert_eq!(u64_field(&ws_after_focus, "workspace"), 1);
+    assert_eq!(str_field(&ws_after_focus, "focus"), key_b);
+    sess.wait_output_raw(1, &expected_b_full, T, "B visible after focus rollback");
+    let rb = rollback_action(&sess, txn_move_a, l, &session);
+    assert!(bool_field(&rb, "ok"), "rollback move A: {rb:?}");
+    l += 1;
+    wait_quiet(&sess, "quiet after move A rollback");
+    sess.wait_output_raw(1, &expected_ab, T, "A+B after move A rollback");
+
+    // --- Close: accepted request only, irreversible rollback, honest state ---
+    let scene_before = expected_scene_fields(&sess);
+    let close_b = ControlAction::CloseWindow { window_id: id_b };
+    let validate = validate_action(&sess, close_b, l, &session);
+    assert!(
+        bool_field(&validate, "valid"),
+        "validate close: {validate:?}"
+    );
+    assert_eq!(u64_field(&validate, "predicted_layout_generation"), l);
+    assert_eq!(
+        u64_field(&validate, "predicted_scene_generation"),
+        scene_before
+    );
+    let apply = apply_action(&sess, close_b, l, &session);
+    assert!(bool_field(&apply, "ok"), "apply close: {apply:?}");
+    assert_eq!(str_field(&apply, "status"), "close_requested");
+    assert!(!bool_field(&apply, "reversible"));
+    assert_eq!(u64_field(&apply, "committed_layout_generation"), l);
+    assert_eq!(u64_field(&apply, "scene_generation"), scene_before);
+    let txn_close = u64_field(&apply, "txn");
+    b.wait_close(T).expect("B receives xdg_toplevel.close");
+    assert_eq!(b.close_count(), 1);
+    let ws_closed = inspect_workspace(&sess);
+    assert_eq!(u64_field(&ws_closed, "workspace_count"), 10);
+    assert_eq!(array_field(&ws_closed, "windows").len(), 2);
+    sess.wait_output_raw(1, &expected_ab, T, "ignored close leaves scene unchanged");
+    let rb = rollback_action(&sess, txn_close, l, &session);
+    assert!(!bool_field(&rb, "ok"));
+    assert_eq!(str_field(&rb, "error"), "irreversible_transaction");
+    wait_quiet(&sess, "quiet after rejected close rollback");
+
+    // Client honoring close: A is closed then destroys/unmaps; layout updates.
+    let close_a = ControlAction::CloseWindow { window_id: id_a };
+    let apply = apply_action(&sess, close_a, l, &session);
+    assert!(bool_field(&apply, "ok"), "apply close A: {apply:?}");
+    a.wait_close(T).expect("A receives xdg_toplevel.close");
+    a.destroy_surface().expect("A destroys toplevel");
+    wait_quiet(&sess, "quiet after A destroy");
+    sess.wait_output_raw(1, &expected_b_full, T, "B fills output after A gone");
+    let deadline = Instant::now() + T;
+    loop {
+        let ws_removed = inspect_workspace(&sess);
+        if array_field(&ws_removed, "windows").len() == 1 {
+            assert_eq!(
+                u64_field(&array_field(&ws_removed, "windows")[0], "window_id"),
+                id_b
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "A was not removed after destroy");
+        thread::sleep(Duration::from_millis(2));
+    }
+    l = layout_gen(&inspect_workspace(&sess));
+    let gone = apply_action(&sess, move_a, l, &session);
+    assert!(!bool_field(&gone, "ok"));
+    assert_eq!(str_field(&gone, "error"), "unknown_window");
+
+    // --- Locked session rejects new commands on validate/apply/rollback ---
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
+        },
+        T,
+        "locked verified",
+    );
+    let locked_ws = inspect_workspace(&sess);
+    let l_locked = layout_gen(&locked_ws);
+    let locked_session = str_field(&locked_ws, "authority_session_id").to_string();
+    let locked_float = ControlAction::ToggleFloat { window_id: id_b };
+    let locked_validate = validate_action(&sess, locked_float, l_locked, &locked_session);
+    assert!(!bool_field(&locked_validate, "valid"));
+    assert!(array_field(&locked_validate, "validation_errors")
+        .iter()
+        .any(|code| code.as_str() == Some("locked")));
+    let locked_apply = apply_action(&sess, locked_float, l_locked, &locked_session);
+    assert!(!bool_field(&locked_apply, "ok"));
+    assert_eq!(str_field(&locked_apply, "error"), "locked");
+    let locked_rollback = rollback_action(&sess, txn_move, l_locked, &locked_session);
+    assert!(!bool_field(&locked_rollback, "ok"));
+    assert_eq!(str_field(&locked_rollback, "error"), "locked");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+        },
+        T,
+        "unlocked",
+    );
+    wait_quiet(&sess, "quiet after unlock");
+    let after_unlock = inspect_workspace(&sess);
+    assert_eq!(array_field(&after_unlock, "windows").len(), 1);
+    assert!(!bool_field(
+        window_by_key(&after_unlock, &key_b),
+        "floating"
+    ));
     sess.quit();
 }

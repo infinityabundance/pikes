@@ -18,11 +18,18 @@ ShellRoot {
     version: 1,
     wm: false,
     workspace: 1,
-    workspaceCount: 3,
+    workspaceCount: 10,
     workspaces: [
       { id: 1, active: true, windows: 0 },
       { id: 2, active: false, windows: 0 },
-      { id: 3, active: false, windows: 0 }
+      { id: 3, active: false, windows: 0 },
+      { id: 4, active: false, windows: 0 },
+      { id: 5, active: false, windows: 0 },
+      { id: 6, active: false, windows: 0 },
+      { id: 7, active: false, windows: 0 },
+      { id: 8, active: false, windows: 0 },
+      { id: 9, active: false, windows: 0 },
+      { id: 10, active: false, windows: 0 }
     ],
     focus: null,
     windows: [],
@@ -48,7 +55,7 @@ ShellRoot {
   readonly property var workspaceSlots: {
     var entries = state && state.workspaces ? state.workspaces : []
     var out = []
-    for (var i = 0; i < 3; i++) {
+    for (var i = 0; i < 10; i++) {
       out.push(entries[i] ? entries[i] : { id: i + 1, active: i === 0, windows: 0 })
     }
     return out
@@ -126,23 +133,23 @@ ShellRoot {
       WlrLayershell.layer: WlrLayer.Top
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
-      // Three fixed workspace blocks (28x24 each): active = accent fill,
+      // Ten fixed workspace blocks (16x24 each): active = accent fill,
       // inactive = background with a 2px foreground underline.
       Repeater {
         model: root.workspaceSlots
         delegate: Item {
           required property var modelData
           required property int index
-          x: index * 28
+          x: index * 16
           y: 0
-          width: 28
+          width: 16
           height: 24
           Rectangle {
             anchors.fill: parent
             color: modelData.active ? root.accent : root.bg
           }
           Rectangle {
-            x: 4; y: 22; width: 20; height: 2
+            x: 2; y: 22; width: 12; height: 2
             color: root.fg
             visible: !modelData.active
           }
@@ -151,7 +158,7 @@ ShellRoot {
             text: String(modelData.id)
             color: modelData.active ? root.bg : root.fg
             font.family: "DejaVu Sans Mono"
-            font.pixelSize: 11
+            font.pixelSize: 9
           }
           MouseArea {
             anchors.fill: parent
@@ -162,7 +169,7 @@ ShellRoot {
 
       // Focused window app/title (or truthful lock state) in theme foreground.
       Text {
-        x: 92; y: 0; width: 196; height: 24
+        x: 164; y: 0; width: 128; height: 24
         text: root.focusLabel
         color: root.fg
         elide: Text.ElideRight

@@ -14,13 +14,13 @@
 
 use std::fmt::Write as _;
 
-use super::wm::Wm;
+use super::wm::{Direction, TileRect, Wm, WmCommand, WORKSPACE_COUNT};
 use super::SurfaceKey;
 
 /// Canonical protocol identifier.
 pub const CONTROL_PROTOCOL: &str = "pikes-control";
 /// Version of the request/response protocol and action schema.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 2;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 3;
 /// Hard bound on one control request JSON line (fits the existing 512-byte
 /// control line buffer with the `control ` prefix and newline).
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
@@ -28,7 +28,7 @@ pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
 pub const MAX_CONTROL_RESPONSE_BYTES: usize = 32 * 1024;
 /// Bound for the self-describing capabilities response (schema descriptors,
 /// authorization/confirmation vocabulary and documentation tables).
-pub const MAX_CAPABILITIES_BYTES: usize = 24 * 1024;
+pub const MAX_CAPABILITIES_BYTES: usize = 28 * 1024;
 /// Bound for any bounded inspect snapshot.
 pub const MAX_INSPECT_BYTES: usize = 32 * 1024;
 /// Bound for the bounded event history response.
@@ -133,19 +133,42 @@ pub struct ActionDef {
     pub reverse_action: &'static str,
 }
 
-pub const ACTIONS: &[ActionDef] = &[ActionDef {
-    name: "layout.move_window",
-    permission: "authorize_mutate",
-    reversible: true,
-    target_workspace_min: 1,
-    target_workspace_max: 3,
-    requires_window_id: true,
-    requires_expected_layout_generation: true,
-    requires_expected_session: true,
-    requires_wm: true,
-    requires_unlocked: true,
-    reverse_action: "rollback",
-}];
+const fn action_def(
+    name: &'static str,
+    reversible: bool,
+    target_workspace: bool,
+    requires_window_id: bool,
+    reverse_action: &'static str,
+) -> ActionDef {
+    ActionDef {
+        name,
+        permission: "authorize_mutate",
+        reversible,
+        target_workspace_min: if target_workspace { 1 } else { 0 },
+        target_workspace_max: if target_workspace {
+            WORKSPACE_COUNT as u64
+        } else {
+            0
+        },
+        requires_window_id,
+        requires_expected_layout_generation: true,
+        requires_expected_session: true,
+        requires_wm: true,
+        requires_unlocked: true,
+        reverse_action,
+    }
+}
+
+pub const ACTIONS: &[ActionDef] = &[
+    action_def("layout.move_window", true, true, true, "rollback"),
+    action_def("layout.swap_window", true, false, true, "rollback"),
+    action_def("focus.window", true, false, true, "rollback"),
+    action_def("focus.direction", true, false, true, "rollback"),
+    action_def("workspace.switch", true, true, false, "rollback"),
+    action_def("window.toggle_float", true, false, true, "rollback"),
+    action_def("window.toggle_fullscreen", true, false, true, "rollback"),
+    action_def("window.close", false, false, true, "none_irreversible"),
+];
 
 /// Closed confirmation vocabulary. A producer must never claim a stronger
 /// level than the evidence it actually holds.
@@ -195,6 +218,9 @@ pub enum ControlErrorCode {
     StaleSession,
     UnknownWindow,
     SameWorkspace,
+    NotFocused,
+    NoTarget,
+    NoChange,
     TransactionNotFound,
     AlreadyRolledBack,
     IrreversibleTransaction,
@@ -222,6 +248,9 @@ impl ControlErrorCode {
             Self::StaleSession => "stale_session",
             Self::UnknownWindow => "unknown_window",
             Self::SameWorkspace => "same_workspace",
+            Self::NotFocused => "not_focused",
+            Self::NoTarget => "no_target",
+            Self::NoChange => "no_change",
             Self::TransactionNotFound => "transaction_not_found",
             Self::AlreadyRolledBack => "already_rolled_back",
             Self::IrreversibleTransaction => "irreversible_transaction",
@@ -248,6 +277,9 @@ impl ControlErrorCode {
         Self::StaleSession,
         Self::UnknownWindow,
         Self::SameWorkspace,
+        Self::NotFocused,
+        Self::NoTarget,
+        Self::NoChange,
         Self::TransactionNotFound,
         Self::AlreadyRolledBack,
         Self::IrreversibleTransaction,
@@ -265,6 +297,13 @@ impl ControlErrorCode {
 pub enum ControlActionCode {
     MoveWindow = 1,
     Rollback = 2,
+    SwapWindow = 3,
+    FocusWindow = 4,
+    FocusDirection = 5,
+    SwitchWorkspace = 6,
+    ToggleFloat = 7,
+    ToggleFullscreen = 8,
+    CloseWindow = 9,
 }
 
 impl ControlActionCode {
@@ -272,6 +311,13 @@ impl ControlActionCode {
         match self {
             Self::MoveWindow => "layout.move_window",
             Self::Rollback => "rollback",
+            Self::SwapWindow => "layout.swap_window",
+            Self::FocusWindow => "focus.window",
+            Self::FocusDirection => "focus.direction",
+            Self::SwitchWorkspace => "workspace.switch",
+            Self::ToggleFloat => "window.toggle_float",
+            Self::ToggleFullscreen => "window.toggle_fullscreen",
+            Self::CloseWindow => "window.close",
         }
     }
 
@@ -279,6 +325,13 @@ impl ControlActionCode {
         match code {
             1 => Some(Self::MoveWindow),
             2 => Some(Self::Rollback),
+            3 => Some(Self::SwapWindow),
+            4 => Some(Self::FocusWindow),
+            5 => Some(Self::FocusDirection),
+            6 => Some(Self::SwitchWorkspace),
+            7 => Some(Self::ToggleFloat),
+            8 => Some(Self::ToggleFullscreen),
+            9 => Some(Self::CloseWindow),
             _ => None,
         }
     }
@@ -369,12 +422,36 @@ impl ControlRollbackOutcome {
 // Closed typed actions and typed commands.
 // ---------------------------------------------------------------------------
 
-/// Closed action enum. Only variants documented here can be parsed or applied.
+/// Closed action enum mapped onto the shared native command vocabulary.
+/// Only variants documented here can be parsed or applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlAction {
     MoveWindow {
         window_id: u64,
         target_workspace: u64,
+    },
+    SwapWindow {
+        window_id: u64,
+        direction: Direction,
+    },
+    FocusWindow {
+        window_id: u64,
+    },
+    FocusDirection {
+        window_id: u64,
+        direction: Direction,
+    },
+    SwitchWorkspace {
+        target_workspace: u64,
+    },
+    ToggleFloat {
+        window_id: u64,
+    },
+    ToggleFullscreen {
+        window_id: u64,
+    },
+    CloseWindow {
+        window_id: u64,
     },
 }
 
@@ -382,18 +459,39 @@ impl ControlAction {
     pub fn kind_label(self) -> &'static str {
         match self {
             Self::MoveWindow { .. } => "layout.move_window",
+            Self::SwapWindow { .. } => "layout.swap_window",
+            Self::FocusWindow { .. } => "focus.window",
+            Self::FocusDirection { .. } => "focus.direction",
+            Self::SwitchWorkspace { .. } => "workspace.switch",
+            Self::ToggleFloat { .. } => "window.toggle_float",
+            Self::ToggleFullscreen { .. } => "window.toggle_fullscreen",
+            Self::CloseWindow { .. } => "window.close",
         }
     }
 
     pub fn code(self) -> ControlActionCode {
         match self {
             Self::MoveWindow { .. } => ControlActionCode::MoveWindow,
+            Self::SwapWindow { .. } => ControlActionCode::SwapWindow,
+            Self::FocusWindow { .. } => ControlActionCode::FocusWindow,
+            Self::FocusDirection { .. } => ControlActionCode::FocusDirection,
+            Self::SwitchWorkspace { .. } => ControlActionCode::SwitchWorkspace,
+            Self::ToggleFloat { .. } => ControlActionCode::ToggleFloat,
+            Self::ToggleFullscreen { .. } => ControlActionCode::ToggleFullscreen,
+            Self::CloseWindow { .. } => ControlActionCode::CloseWindow,
         }
     }
 
     pub fn window_id(self) -> u64 {
         match self {
-            Self::MoveWindow { window_id, .. } => window_id,
+            Self::MoveWindow { window_id, .. }
+            | Self::SwapWindow { window_id, .. }
+            | Self::FocusWindow { window_id }
+            | Self::FocusDirection { window_id, .. }
+            | Self::ToggleFloat { window_id }
+            | Self::ToggleFullscreen { window_id }
+            | Self::CloseWindow { window_id } => window_id,
+            Self::SwitchWorkspace { .. } => 0,
         }
     }
 
@@ -401,18 +499,42 @@ impl ControlAction {
         match self {
             Self::MoveWindow {
                 target_workspace, ..
-            } => Some(target_workspace),
+            }
+            | Self::SwitchWorkspace { target_workspace } => Some(target_workspace),
+            _ => None,
         }
     }
 
-    /// Render the canonical action object
-    /// (`{"action":...,"window_id":N,"target_workspace":M}`).
+    pub fn direction(self) -> Option<Direction> {
+        match self {
+            Self::SwapWindow { direction, .. } | Self::FocusDirection { direction, .. } => {
+                Some(direction)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn reversible(self) -> bool {
+        ACTIONS
+            .iter()
+            .find(|def| def.name == self.kind_label())
+            .is_some_and(|def| def.reversible)
+    }
+
+    /// Render the canonical action object with only the fields the closed
+    /// action consumes.
     pub fn render_json(self) -> String {
         let mut b = SchemaBuilder::new(&ACTION_SCHEMA);
         let _ = b.label("action", self.kind_label());
-        let _ = b.u64("window_id", self.window_id());
+        let id = self.window_id();
+        if id != 0 {
+            let _ = b.u64("window_id", id);
+        }
         if let Some(target) = self.target_workspace() {
             let _ = b.u64("target_workspace", target);
+        }
+        if let Some(direction) = self.direction() {
+            let _ = b.label("direction", direction.label());
         }
         b.finish().unwrap_or_else(|_| "{}".to_string())
     }
@@ -792,6 +914,8 @@ pub const WINDOW_ENTRY_SCHEMA: SchemaDef = SchemaDef {
         f("configured_height", "u64"),
         f("configured_active", "bool"),
         f("focused", "bool"),
+        f("floating", "bool"),
+        f("fullscreen", "bool"),
         f("visible", "bool"),
         f("scene_present", "bool"),
         f("scene_generation", "u64"),
@@ -1123,6 +1247,8 @@ pub const INSPECT_SURFACE_SCHEMA: SchemaDef = SchemaDef {
         fo("src_width", "u64"),
         fo("src_height", "u64"),
         fo("focused", "bool"),
+        fo("floating", "bool"),
+        fo("fullscreen", "bool"),
         fo("visible", "bool"),
         fo("scene_present", "bool"),
         fo("scene_generation", "u64"),
@@ -1195,8 +1321,9 @@ pub const ACTION_SCHEMA: SchemaDef = SchemaDef {
     name: "action",
     fields: &[
         f("action", "label"),
-        f("window_id", "u64"),
-        f("target_workspace", "u64"),
+        fo("window_id", "u64"),
+        fo("target_workspace", "u64"),
+        fo("direction", "label"),
     ],
 };
 
@@ -1211,6 +1338,8 @@ pub const DELTA_WINDOW_SCHEMA: SchemaDef = SchemaDef {
         f("width", "u64"),
         f("height", "u64"),
         f("focused", "bool"),
+        f("floating", "bool"),
+        f("fullscreen", "bool"),
         f("visible", "bool"),
         f("configured_width", "u64"),
         f("configured_height", "u64"),
@@ -1237,12 +1366,12 @@ pub const DELTA_SCHEMA: SchemaDef = SchemaDef {
         f("current_workspace_after", "u64"),
         f("focus_before", "null_label"),
         f("focus_after", "null_label"),
-        f("moved_window", "label"),
-        f("moved_window_id", "u64"),
-        f("from_workspace", "u64"),
-        f("to_workspace", "u64"),
-        f("from_index", "u64"),
-        f("to_index", "u64"),
+        fo("moved_window", "label"),
+        fo("moved_window_id", "u64"),
+        fo("from_workspace", "u64"),
+        fo("to_workspace", "u64"),
+        fo("from_index", "u64"),
+        fo("to_index", "u64"),
         f("visible_windows_after", "array"),
         f("workspaces", "array"),
     ],
@@ -2018,6 +2147,7 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
     let mut action_name: Option<&str> = None;
     let mut window_id: Option<u64> = None;
     let mut target: Option<u64> = None;
+    let mut direction_raw: Option<&str> = None;
     for (key, val) in entries {
         match key.as_str() {
             "action" => {
@@ -2029,6 +2159,9 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
             "target_workspace" => {
                 target = Some(val.as_u64().ok_or(ControlErrorCode::InvalidTarget)?);
             }
+            "direction" => {
+                direction_raw = Some(val.as_str().ok_or(ControlErrorCode::InvalidTarget)?);
+            }
             _ => return Err(ControlErrorCode::InvalidAction),
         }
     }
@@ -2038,17 +2171,84 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
     if !ACTIONS.iter().any(|def| def.name == action_name) {
         return Err(ControlErrorCode::UnsupportedAction);
     }
+    let direction = match direction_raw {
+        Some(raw) => Some(Direction::from_label(raw).ok_or(ControlErrorCode::InvalidTarget)?),
+        None => None,
+    };
+    let id = || -> Result<u64, ControlErrorCode> {
+        let id = window_id.ok_or(ControlErrorCode::InvalidAction)?;
+        if id == 0 {
+            return Err(ControlErrorCode::InvalidTarget);
+        }
+        Ok(id)
+    };
+    let workspace = || -> Result<u64, ControlErrorCode> {
+        let target = target.ok_or(ControlErrorCode::InvalidAction)?;
+        if target == 0 || target > WORKSPACE_COUNT as u64 {
+            return Err(ControlErrorCode::InvalidTarget);
+        }
+        Ok(target)
+    };
+    let dir = || direction.ok_or(ControlErrorCode::InvalidAction);
     match action_name {
         "layout.move_window" => {
-            let window_id = window_id.ok_or(ControlErrorCode::InvalidAction)?;
-            let target = target.ok_or(ControlErrorCode::InvalidAction)?;
-            if window_id == 0 || !(1..=3).contains(&target) {
-                return Err(ControlErrorCode::InvalidTarget);
+            if direction.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
             }
             Ok(ControlAction::MoveWindow {
-                window_id,
-                target_workspace: target,
+                window_id: id()?,
+                target_workspace: workspace()?,
             })
+        }
+        "layout.swap_window" => {
+            if target.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            Ok(ControlAction::SwapWindow {
+                window_id: id()?,
+                direction: dir()?,
+            })
+        }
+        "focus.window" => {
+            if target.is_some() || direction.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            Ok(ControlAction::FocusWindow { window_id: id()? })
+        }
+        "focus.direction" => {
+            if target.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            Ok(ControlAction::FocusDirection {
+                window_id: id()?,
+                direction: dir()?,
+            })
+        }
+        "workspace.switch" => {
+            if window_id.is_some() || direction.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            Ok(ControlAction::SwitchWorkspace {
+                target_workspace: workspace()?,
+            })
+        }
+        "window.toggle_float" => {
+            if target.is_some() || direction.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            Ok(ControlAction::ToggleFloat { window_id: id()? })
+        }
+        "window.toggle_fullscreen" => {
+            if target.is_some() || direction.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            Ok(ControlAction::ToggleFullscreen { window_id: id()? })
+        }
+        "window.close" => {
+            if target.is_some() || direction.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            Ok(ControlAction::CloseWindow { window_id: id()? })
         }
         _ => Err(ControlErrorCode::UnsupportedAction),
     }
@@ -2357,31 +2557,82 @@ pub struct ActionSimulation {
     pub before: Wm,
     pub after: Wm,
     pub window_id: u64,
-    pub moved_window: SurfaceKey,
+    pub target_window: Option<SurfaceKey>,
+    pub close_target: Option<SurfaceKey>,
+    pub moved_window: Option<SurfaceKey>,
     pub from_workspace: usize,
     pub to_workspace: usize,
     pub from_index: usize,
     pub to_index: usize,
+    pub reversible: bool,
 }
 
-/// Apply a closed action to a cloned WM state without touching authority state.
-/// `resolve_window` maps an authority-assigned stable window id to its live
-/// protocol surface key; unknown/retired ids fail `unknown_window`.
+fn action_workspace(target_workspace: u64) -> Result<usize, ControlErrorCode> {
+    if target_workspace == 0 || target_workspace > WORKSPACE_COUNT as u64 {
+        return Err(ControlErrorCode::InvalidTarget);
+    }
+    Ok((target_workspace - 1) as usize)
+}
+
+fn simulate_command(
+    before: &Wm,
+    command: WmCommand,
+    output: TileRect,
+    area: TileRect,
+) -> (Wm, Option<SurfaceKey>) {
+    let mut after = before.clone();
+    let outcome = after.apply_command_in(command, output, area);
+    let close = match outcome {
+        super::wm::CommandOutcome::Close(surface) => Some(surface),
+        _ => None,
+    };
+    (after, close)
+}
+
+/// Apply a closed action through the shared typed command reducer on a cloned
+/// WM state without touching authority state. `resolve_window` maps an
+/// authority-assigned stable window id to its live protocol surface key;
+/// unknown/retired ids fail `unknown_window`. Explicit targets and explicit
+/// preconditions (focused source for directional focus, current workspace for
+/// workspace switch) are enforced here; physical dispatch resolves implicit
+/// focus at dispatch time instead.
 pub fn simulate_action(
     action: ControlAction,
     wm: &Wm,
     resolve_window: &dyn Fn(u64) -> Option<SurfaceKey>,
+    output: TileRect,
+    area: TileRect,
 ) -> Result<ActionSimulation, ControlErrorCode> {
+    let reversible = action.reversible();
+    let window_id = action.window_id();
+    let target_window = if window_id == 0 {
+        None
+    } else {
+        let surface = resolve_window(window_id).ok_or(ControlErrorCode::UnknownWindow)?;
+        if !wm.contains(surface) {
+            return Err(ControlErrorCode::UnknownWindow);
+        }
+        Some(surface)
+    };
+    let mut simulation = ActionSimulation {
+        before: wm.clone(),
+        after: wm.clone(),
+        window_id,
+        target_window,
+        close_target: None,
+        moved_window: None,
+        from_workspace: 0,
+        to_workspace: 0,
+        from_index: 0,
+        to_index: 0,
+        reversible,
+    };
     match action {
         ControlAction::MoveWindow {
-            window_id,
-            target_workspace,
+            target_workspace, ..
         } => {
-            if !(1..=3).contains(&target_workspace) {
-                return Err(ControlErrorCode::InvalidTarget);
-            }
-            let target = (target_workspace - 1) as usize;
-            let moved = resolve_window(window_id).ok_or(ControlErrorCode::UnknownWindow)?;
+            let target = action_workspace(target_workspace)?;
+            let moved = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
             let from_workspace = wm
                 .workspace_of(moved)
                 .ok_or(ControlErrorCode::UnknownWindow)?;
@@ -2394,42 +2645,104 @@ pub fn simulate_action(
                 .position(|key| *key == moved)
                 .ok_or(ControlErrorCode::UnknownWindow)?;
             let to_index = wm.workspace_windows(target).len();
-            let before = wm.clone();
-            let mut after = wm.clone();
-            if !after.move_window_to_workspace(moved, target) {
-                return Err(ControlErrorCode::UnknownWindow);
-            }
+            let (after, _) = simulate_command(
+                wm,
+                WmCommand::MoveToWorkspace {
+                    window: Some(moved),
+                    target,
+                },
+                output,
+                area,
+            );
             if after.workspace_of(moved) != Some(target) {
                 return Err(ControlErrorCode::UnknownWindow);
             }
-            Ok(ActionSimulation {
-                before,
-                after,
-                window_id,
-                moved_window: moved,
-                from_workspace,
-                to_workspace: target,
-                from_index,
-                to_index,
-            })
+            simulation.after = after;
+            simulation.moved_window = Some(moved);
+            simulation.from_workspace = from_workspace;
+            simulation.to_workspace = target;
+            simulation.from_index = from_index;
+            simulation.to_index = to_index;
+        }
+        ControlAction::SwapWindow { direction, .. } => {
+            let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
+            let (after, _) = simulate_command(
+                wm,
+                WmCommand::SwapDirection {
+                    window: Some(target),
+                    direction,
+                },
+                output,
+                area,
+            );
+            if after.layout_equal(wm) {
+                return Err(ControlErrorCode::NoTarget);
+            }
+            simulation.after = after;
+        }
+        ControlAction::FocusWindow { .. } => {
+            let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
+            let (after, _) = simulate_command(wm, WmCommand::FocusWindow(target), output, area);
+            if after.layout_equal(wm) {
+                return Err(ControlErrorCode::NoChange);
+            }
+            simulation.after = after;
+        }
+        ControlAction::FocusDirection { direction, .. } => {
+            let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
+            if wm.focused() != Some(target) {
+                return Err(ControlErrorCode::NotFocused);
+            }
+            let (after, _) =
+                simulate_command(wm, WmCommand::FocusDirection(direction), output, area);
+            if after.layout_equal(wm) {
+                return Err(ControlErrorCode::NoTarget);
+            }
+            simulation.after = after;
+        }
+        ControlAction::SwitchWorkspace { target_workspace } => {
+            let target = action_workspace(target_workspace)?;
+            let (after, _) = simulate_command(wm, WmCommand::SwitchWorkspace(target), output, area);
+            if after.layout_equal(wm) {
+                return Err(ControlErrorCode::SameWorkspace);
+            }
+            simulation.after = after;
+        }
+        ControlAction::ToggleFloat { .. } => {
+            let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
+            let (after, _) =
+                simulate_command(wm, WmCommand::ToggleFloat(Some(target)), output, area);
+            if after.layout_equal(wm) {
+                return Err(ControlErrorCode::StateRejected);
+            }
+            simulation.after = after;
+        }
+        ControlAction::ToggleFullscreen { .. } => {
+            let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
+            let (after, _) =
+                simulate_command(wm, WmCommand::ToggleFullscreen(Some(target)), output, area);
+            if after.layout_equal(wm) {
+                return Err(ControlErrorCode::StateRejected);
+            }
+            simulation.after = after;
+        }
+        ControlAction::CloseWindow { .. } => {
+            let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
+            let (after, close) = simulate_command(wm, WmCommand::Close(Some(target)), output, area);
+            if close != Some(target) {
+                return Err(ControlErrorCode::UnknownWindow);
+            }
+            simulation.after = after;
+            simulation.close_target = close;
         }
     }
+    Ok(simulation)
 }
 
 /// Structural WM layout equality used for rollback supersession checks. Live
 /// consumed-shortcut key tracking is intentionally ignored.
 pub fn wm_layout_equal(a: &Wm, b: &Wm) -> bool {
-    if a.current_workspace() != b.current_workspace() || a.window_count() != b.window_count() {
-        return false;
-    }
-    for workspace in 0..super::wm::WORKSPACE_COUNT {
-        if a.workspace_windows(workspace) != b.workspace_windows(workspace)
-            || a.focused_in(workspace) != b.focused_in(workspace)
-        {
-            return false;
-        }
-    }
-    true
+    a.layout_equal(b)
 }
 
 #[cfg(test)]
@@ -2470,11 +2783,32 @@ mod tests {
             .field("actions")
             .and_then(JsonValue::as_array)
             .unwrap();
-        assert_eq!(actions.len(), 1);
+        assert_eq!(actions.len(), ACTIONS.len());
         assert_eq!(
             actions[0].field("name").and_then(JsonValue::as_str),
             Some("layout.move_window")
         );
+        let action_names: Vec<&str> = actions
+            .iter()
+            .filter_map(|action| action.field("name").and_then(JsonValue::as_str))
+            .collect();
+        assert_eq!(
+            action_names,
+            vec![
+                "layout.move_window",
+                "layout.swap_window",
+                "focus.window",
+                "focus.direction",
+                "workspace.switch",
+                "window.toggle_float",
+                "window.toggle_fullscreen",
+                "window.close"
+            ]
+        );
+        assert!(!actions[7]
+            .field("reversible")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true));
         assert_eq!(
             actions[0].field("reversible").and_then(JsonValue::as_bool),
             Some(true)
@@ -2615,7 +2949,7 @@ mod tests {
             parse_request_json(unsupported).unwrap_err().code,
             ControlErrorCode::UnsupportedAction
         );
-        let bad_target = r#"{"op":"validate","action":{"action":"layout.move_window","window_id":9,"target_workspace":4}}"#;
+        let bad_target = r#"{"op":"validate","action":{"action":"layout.move_window","window_id":9,"target_workspace":11}}"#;
         assert_eq!(
             parse_request_json(bad_target).unwrap_err().code,
             ControlErrorCode::InvalidTarget
@@ -2681,6 +3015,7 @@ mod tests {
             2 => Some(b),
             _ => None,
         };
+        let geom = TileRect::new(0, 0, 320, 240);
         let sim = simulate_action(
             ControlAction::MoveWindow {
                 window_id: 2,
@@ -2688,11 +3023,13 @@ mod tests {
             },
             &wm,
             &ids,
+            geom,
+            geom,
         )
         .expect("valid move");
         assert!(wm_layout_equal(&wm, &original));
         assert_eq!(sim.window_id, 2);
-        assert_eq!(sim.moved_window, b);
+        assert_eq!(sim.moved_window, Some(b));
         assert_eq!(sim.from_workspace, 0);
         assert_eq!(sim.to_workspace, 1);
         assert_eq!(sim.from_index, 1);
@@ -2707,9 +3044,11 @@ mod tests {
             },
             &wm,
             &ids,
+            geom,
+            geom,
         )
         .expect("valid non-focused move");
-        assert_eq!(sim_a.moved_window, a);
+        assert_eq!(sim_a.moved_window, Some(a));
         assert_eq!(sim_a.after.focused(), Some(b));
         assert_eq!(
             simulate_action(
@@ -2718,7 +3057,9 @@ mod tests {
                     target_workspace: 1
                 },
                 &wm,
-                &ids
+                &ids,
+                geom,
+                geom
             )
             .unwrap_err(),
             ControlErrorCode::SameWorkspace
@@ -2731,7 +3072,9 @@ mod tests {
                     target_workspace: 2
                 },
                 &empty,
-                &ids
+                &ids,
+                geom,
+                geom
             )
             .unwrap_err(),
             ControlErrorCode::UnknownWindow
@@ -2752,12 +3095,12 @@ mod tests {
         .is_err());
         assert!(validate_response_envelope(r#"{"ok":true,"protocol":"pikes-control"}"#).is_err());
         let huge = format!(
-            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":2,\"x\":\"{}\"}}",
+            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":3,\"x\":\"{}\"}}",
             "a".repeat(MAX_CONTROL_RESPONSE_BYTES)
         );
         assert!(validate_response_envelope(&huge).is_err());
         assert!(validate_response_envelope(
-            r#"{"ok":true,"protocol":"pikes-control","protocol_version":2,"extra":[1,2,3]}"#
+            r#"{"ok":true,"protocol":"pikes-control","protocol_version":3,"extra":[1,2,3]}"#
         )
         .is_ok());
     }
@@ -2775,12 +3118,8 @@ mod tests {
         bad.u64("window_id", 9);
         bad.label("target_workspace", "2");
         assert!(bad.finish().is_err());
-        let mut incomplete = SchemaBuilder::new(&ACTION_SCHEMA);
-        incomplete.label("action", "layout.move_window");
-        assert!(
-            incomplete.finish().is_err(),
-            "window id and target required"
-        );
+        let incomplete = SchemaBuilder::new(&ACTION_SCHEMA);
+        assert!(incomplete.finish().is_err(), "action label is required");
         let mut order = SchemaBuilder::new(&ACTION_SCHEMA);
         order.u64("target_workspace", 2);
         order.label("action", "layout.move_window");

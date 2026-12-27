@@ -363,7 +363,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
     let (cli_ok, _, caps) = cli_json(&["capabilities"], &sess.runtime_dir);
     assert!(cli_ok);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&caps, "protocol_version"), 2);
+    assert_eq!(u64_field(&caps, "protocol_version"), 3);
     let ctl_path = sess.runtime_dir.join("ctl.sock");
     let mut partials = Vec::new();
     for _ in 0..6 {
@@ -814,7 +814,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     }
     for request in [
         "{\"op\":\"events\",\"since\":1,\"extra\":true}",
-        "{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":9}}",
+        "{\"op\":\"validate\",\"action\":{\"action\":\"layout.move_window\",\"window_id\":1,\"target_workspace\":11}}",
         "{\"op\":\"inspect\",\"target\":\"surface\",\"surface\":\"bad\"}",
         "{\"op\":\"apply\",\"action\":{\"action\":\"config.set\"},\"expected_layout_generation\":0}",
         "malformed",

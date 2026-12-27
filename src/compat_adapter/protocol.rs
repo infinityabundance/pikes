@@ -29,8 +29,19 @@ pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 pub enum NativeAction {
     FocusPrev,
     FocusNext,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
     SwapPrev,
     SwapNext,
+    SwapLeft,
+    SwapRight,
+    SwapUp,
+    SwapDown,
+    Close,
+    ToggleFloat,
+    ToggleFullscreen,
     SwitchWorkspace(usize),
     MoveFocusedToWorkspace(usize),
 }
@@ -41,8 +52,19 @@ impl NativeAction {
         match payload {
             "focus_prev" => Some(Self::FocusPrev),
             "focus_next" => Some(Self::FocusNext),
+            "focus_left" => Some(Self::FocusLeft),
+            "focus_right" => Some(Self::FocusRight),
+            "focus_up" => Some(Self::FocusUp),
+            "focus_down" => Some(Self::FocusDown),
             "swap_prev" => Some(Self::SwapPrev),
             "swap_next" => Some(Self::SwapNext),
+            "swap_left" => Some(Self::SwapLeft),
+            "swap_right" => Some(Self::SwapRight),
+            "swap_up" => Some(Self::SwapUp),
+            "swap_down" => Some(Self::SwapDown),
+            "close" => Some(Self::Close),
+            "float" => Some(Self::ToggleFloat),
+            "fullscreen" => Some(Self::ToggleFullscreen),
             other => {
                 if let Some(raw) = other.strip_prefix("switch_workspace:") {
                     let n = parse_slot(raw)?;
@@ -62,8 +84,19 @@ impl NativeAction {
         match self {
             Self::FocusPrev => "focus_prev".to_string(),
             Self::FocusNext => "focus_next".to_string(),
+            Self::FocusLeft => "focus_left".to_string(),
+            Self::FocusRight => "focus_right".to_string(),
+            Self::FocusUp => "focus_up".to_string(),
+            Self::FocusDown => "focus_down".to_string(),
             Self::SwapPrev => "swap_prev".to_string(),
             Self::SwapNext => "swap_next".to_string(),
+            Self::SwapLeft => "swap_left".to_string(),
+            Self::SwapRight => "swap_right".to_string(),
+            Self::SwapUp => "swap_up".to_string(),
+            Self::SwapDown => "swap_down".to_string(),
+            Self::Close => "close".to_string(),
+            Self::ToggleFloat => "float".to_string(),
+            Self::ToggleFullscreen => "fullscreen".to_string(),
             Self::SwitchWorkspace(n) => format!("workspace:{n}"),
             Self::MoveFocusedToWorkspace(n) => format!("move_workspace:{n}"),
         }
@@ -75,7 +108,7 @@ fn parse_slot(raw: &str) -> Option<usize> {
         return None;
     }
     let value: usize = raw.parse().ok()?;
-    (value < 3).then_some(value)
+    (value < 10).then_some(value)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
