@@ -16,8 +16,6 @@
 //! and an invalid installation leaves the previous table intact.
 #![deny(unsafe_code)]
 
-use std::collections::BTreeSet;
-
 use super::wm::{WmCommand, MOD_ALT, MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT};
 
 /// XKB `Mod4` (Super/Logo) modifier bit as delivered in depressed modifiers.
@@ -26,7 +24,7 @@ pub const MOD_SUPER: u32 = 1 << 6;
 pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 
 /// Bounded number of installed configured binding records.
-pub const MAX_BINDINGS: usize = 128;
+pub const MAX_BINDINGS: usize = 1024;
 /// Bounded opaque adapter dispatch alias length (ASCII token).
 pub const MAX_ALIAS_BYTES: usize = 64;
 
@@ -80,11 +78,17 @@ pub struct InstallSummary {
     pub aliases: usize,
 }
 
-/// Whether a Linux input keycode is present in the authority's static keymap.
-/// Includes US letters/digits/punctuation, modifiers, Escape/Tab/Return/
-/// BackSpace/Space/Caps Lock and the four arrow keys added for the WM subset.
+/// Whether a Linux input keycode is accepted by configured binding validation.
+/// The range covers the static typing keymap plus the remaining standard
+/// input codes up to 127 so a bounded 1024-chord table is representable; the
+/// XKB keymap sent to clients remains the smaller typing subset.
 pub fn supported_keycode(keycode: u32) -> bool {
-    matches!(keycode, 1..=54 | 56..=58 | 103 | 105 | 106 | 108)
+    (1..=127).contains(&keycode)
+}
+
+/// Precomputed lookup key for a validated chord (modifier mask and keycode).
+fn packed_key(keycode: u32, modifiers: u32) -> u32 {
+    ((modifiers & MOD_ALLOWED_MASK) << 8) | keycode
 }
 
 /// Validate a modifier mask and a keycode for a binding chord.
@@ -198,6 +202,8 @@ impl BindingTable {
     pub fn install(&mut self, records: Vec<BindingRecord>) -> Result<InstallSummary, BindError> {
         match Self::validate_all(&records) {
             Ok(()) => {
+                let mut records = records;
+                records.sort_unstable_by_key(|r| packed_key(r.keycode, r.modifiers));
                 let native = records
                     .iter()
                     .filter(|r| matches!(r.action, BindingAction::Native(_)))
@@ -228,16 +234,18 @@ impl BindingTable {
         if records.len() > MAX_BINDINGS {
             return Err(BindError::TooManyBindings);
         }
-        let mut chords = BTreeSet::new();
+        let mut keys = Vec::with_capacity(records.len());
         for record in records {
             validate_chord(record.keycode, record.modifiers)?;
-            if !chords.insert((record.modifiers, record.keycode)) {
-                return Err(BindError::DuplicateChord);
-            }
+            keys.push(packed_key(record.keycode, record.modifiers));
             match &record.action {
                 BindingAction::Native(command) => validate_native_command(*command)?,
                 BindingAction::DispatchAlias(alias) => validate_alias(alias)?,
             }
+        }
+        keys.sort_unstable();
+        if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(BindError::DuplicateChord);
         }
         Ok(())
     }
@@ -245,14 +253,14 @@ impl BindingTable {
     /// Match an exact configured chord; extra modifier bits outside the
     /// supported mask (e.g. CapsLock/NumLock) are ignored.
     pub fn match_action(&self, keycode: u32, depressed: u32) -> Option<BindingAction> {
-        if !self.installed {
+        if !self.installed || !supported_keycode(keycode) {
             return None;
         }
-        let mask = depressed & MOD_ALLOWED_MASK;
+        let key = packed_key(keycode, depressed);
         self.records
-            .iter()
-            .find(|record| record.keycode == keycode && record.modifiers == mask)
-            .map(|record| record.action.clone())
+            .binary_search_by_key(&key, |record| packed_key(record.keycode, record.modifiers))
+            .ok()
+            .map(|index| self.records[index].action.clone())
     }
 
     pub fn is_installed(&self) -> bool {
@@ -474,11 +482,71 @@ mod tests {
 
     #[test]
     fn keycode_support_matches_static_keymap_subset() {
-        for key in [1, 2, 28, 30, 42, 54, 56, 57, 58, 103, 105, 106, 108] {
+        for key in [1, 2, 28, 30, 42, 54, 56, 57, 58, 103, 105, 106, 108, 127] {
             assert!(supported_keycode(key), "keycode {key} should be supported");
         }
-        for key in [0, 55, 59, 60, 104, 107, 255, 1000] {
+        for key in [0, 128, 255, 1000] {
             assert!(!supported_keycode(key), "keycode {key} should be rejected");
         }
+    }
+
+    #[test]
+    fn full_1024_binding_table_lookup_is_sorted_and_exact() {
+        let masks = [
+            MOD_SHIFT,
+            MOD_CONTROL,
+            MOD_ALT,
+            MOD_SUPER,
+            MOD_SHIFT | MOD_CONTROL,
+            MOD_SHIFT | MOD_ALT,
+            MOD_SHIFT | MOD_SUPER,
+            MOD_CONTROL | MOD_ALT,
+            MOD_CONTROL | MOD_SUPER,
+            MOD_ALT | MOD_SUPER,
+            MOD_SHIFT | MOD_CONTROL | MOD_ALT,
+            MOD_SHIFT | MOD_CONTROL | MOD_SUPER,
+            MOD_SHIFT | MOD_ALT | MOD_SUPER,
+            MOD_CONTROL | MOD_ALT | MOD_SUPER,
+            MOD_ALLOWED_MASK,
+        ];
+        let mut records = Vec::with_capacity(MAX_BINDINGS);
+        'outer: for modifiers in masks {
+            for keycode in 1..=127u32 {
+                if records.len() == MAX_BINDINGS {
+                    break 'outer;
+                }
+                let action = if records.len() % 7 == 0 {
+                    BindingAction::DispatchAlias(format!("alias-{}", records.len()))
+                } else {
+                    BindingAction::Native(WmCommand::FocusNext)
+                };
+                records.push(BindingRecord {
+                    keycode,
+                    modifiers,
+                    action,
+                });
+            }
+        }
+        assert_eq!(records.len(), MAX_BINDINGS);
+        let mut table = BindingTable::new();
+        let summary = table
+            .install(records.clone())
+            .expect("1024 binding install");
+        assert_eq!(summary.records, MAX_BINDINGS);
+        for record in &records {
+            assert_eq!(
+                table.match_action(record.keycode, record.modifiers | (1 << 7)),
+                Some(record.action.clone())
+            );
+        }
+        assert_eq!(table.match_action(128, MOD_SUPER), None);
+        let over: Vec<BindingRecord> = (0..=MAX_BINDINGS)
+            .map(|i| BindingRecord {
+                keycode: (i % 127) as u32 + 1,
+                modifiers: (i / 127) as u32 + MOD_SHIFT,
+                action: BindingAction::Native(WmCommand::FocusNext),
+            })
+            .collect();
+        assert_eq!(table.install(over), Err(BindError::TooManyBindings));
     }
 }

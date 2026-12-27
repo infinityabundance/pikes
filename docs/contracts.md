@@ -5352,6 +5352,14 @@ no nested/physical session evidence.
   returns permissive dispatch/keybind objects for unmodified config, and
   converts an oversized/errored run into explicit `status=error`/`overflow`.
   Adapter protocol pin rejects any script output not from `Lua 5.5`.
+  **Installed-binding ceiling:** `MAX_BINDINGS = 1024` in both the adapter
+  protocol and authority table. The 512-byte adapter IPC line cap still holds
+  every valid line: the largest valid record line is an alias record with a
+  64-byte alias (`rec <mods> <keycode> alias <64B>`), bounded by 84 bytes
+  including newline; a full 1024-alias transaction is bounded (≲86 KiB wire,
+  measured generated 1024-record fixture 28,204 B). Header/end lines are
+  smaller. Oversized raw lines (>512 B without newline) close the connection
+  and never commit a partial table.
 - **External adapter architecture:**
   - CLI: `pikes-compat-lua --runtime-dir DIR --config PATH [--home DIR]
     [--omarchy-path PATH] [--lua PATH] [--log PATH] [--work-dir DIR]
@@ -5364,64 +5372,111 @@ no nested/physical session evidence.
     30 s clamp) and killed on expiry; stdout/stderr are discarded.
   - Validation/translation: chord parser requires at least one known modifier
     (`SHIFT`/`CTRL`/`ALT`/`SUPER`) and a key token in the authority's static
-    keymap (`code:N` maps XKB keycode N to evdev N−8; letters/digits/basic
-    punctuation/Return/Escape/Tab/BackSpace/Space/arrows). Actions are the
-    closed enum `focus_prev`, `focus_next`, `swap_prev`, `swap_next`,
-    `workspace:0..2`, `move_workspace:0..2` or an opaque adapter alias token
-    `[A-Za-z0-9_.-]{1,64}`. External commands are bounded (≤1024 bytes, no
+    keymap (`code:N` maps XKB keycode N to evdev N−8; accepted keycodes are
+    1..=127, which covers the static typing keymap and makes a 1024-chord table
+    representable; letters/digits/basic punctuation/Return/Escape/Tab/BackSpace/
+    Space/arrows). Actions are the closed enum `focus_prev`, `focus_next`,
+    `swap_prev`, `swap_next`, `workspace:0..2`, `move_workspace:0..2` or an
+    opaque adapter alias token `[A-Za-z0-9_.-]{1,64}`. Alias tokens are
+    generation-bound and never reused: the adapter creates one process nonce
+    (bounded `/dev/urandom` bytes, time+pid fallback), reserves a never-reused
+    monotonic transaction token per install attempt, and emits aliases as
+    `c<nonce>-<token>-<index>`. External commands are bounded (≤1024 bytes, no
     control chars) and stay only in the adapter's alias map. Records are capped
-    at 128; duplicate chords within one Lua load resolve last-wins in the
-    adapter and are counted; structural errors (oversized/error/overflow/
-    >128 bindings/invalid shim line) fail the whole config and retain the
-    last-known-good adapter alias map + authority table.
+    at 1024 (hard ceiling); duplicate chords within one Lua load resolve
+    last-wins in the adapter and are counted (duplicate chords in one authority
+    transaction are rejected, see below); structural errors
+    (oversized/error/overflow/>1024 bindings/invalid shim line) fail the whole
+    config and retain the last-known-good adapter alias map + authority table.
   - Control/reload: stdin lines `reload` (re-evaluate config, validate,
     atomically install; on any Lua/adapter/authority error log explicit
-    `reload_error` and keep old aliases/bindings), `status`, `quit`. Aliases
-    swap only after the authority acknowledges `ok install`. A reload with a
-    syntactically valid config that attempts `os.execute`/`io.popen` still
-    installs its declarative binds while the side-effect markers stay absent.
+    `reload_error` and keep old aliases/bindings), `status`, `quit`. Each
+    transaction is acknowledged with an echoed token: authority replies
+    `ok install token=<t> gen=<g> records=<r> native=<n> aliases=<a>` or
+    `err install token=<t> reason=<label>`; the adapter swaps its alias map
+    only after a matching token/generation/count acknowledgement. A reload
+    with a syntactically valid config that attempts `os.execute`/`io.popen`
+    still installs its declarative binds while the side-effect markers stay
+    absent.
+  - **Alias/transaction uncertainty policy (fail closed):** the adapter marks
+    installation uncertain as soon as a transaction is sent and keeps it
+    uncertain across lost acknowledgements, timeouts, mismatched/stale tokens,
+    malformed/inconsistent acknowledgements and a prior ambiguous transaction.
+    While uncertain every external alias dispatch is dropped with explicit
+    `event dispatch_dropped reason=uncertain_generation alias=...`; it is never
+    mapped to an old or new command. Native authority bindings are unaffected
+    (they execute in Rust). A matching rejection response clears uncertainty
+    and keeps the previously acknowledged alias map only when no earlier
+    transaction was ambiguous (the authority kept its previous table); an
+    error for a later transaction after an ambiguous prior transaction stays
+    uncertain. A matching success commits the new generation/map; late,
+    mismatched or duplicate acknowledgements are ignored and counted
+    (`install_response_stale`, `install_response_duplicate`, bounded counters).
+    One pending alias view is retained (bounded ≤1024 aliases) so a delayed
+    matching acknowledgement can resolve safely; old aliases can never resolve
+    to a reloaded command because nonce+token+index aliases are never reused.
   - External dispatch: authority sends `dispatch <alias>` asynchronously on
-    the same bounded socket; adapter looks up the alias, reaps finished
-    children, enforces ≤16 live children, and spawns `sh -c <command>` with
-    stdin/stdout/stderr null and `process_group(0)`. A dead/absent adapter or
-    full bounded write buffer causes the authority to drop and count the
-    event (no blocking, no retry storm); existing windows and native bindings
-    continue. Renderer/worker replacement never restarts the adapter and never
-    replays autostart or external commands.
-- **Authority native binding table (`src/core/bindings.rs`, D83):** pure,
-  no-unsafe, `#![deny(unsafe_code)]` table with ≤128 `BindingRecord { keycode,
+    the same bounded socket; adapter looks up the alias only when installation
+    status is certain (unknown/uncertain aliases are dropped with explicit
+    `event dispatch_dropped reason=...`), reaps finished children, enforces ≤16
+    live children, and spawns `sh -c <command>` with stdin/stdout/stderr null
+    and `process_group(0)`. A dead/absent adapter or full bounded write buffer
+    causes the authority to drop and count the event (no blocking, no retry
+    storm); existing windows and native bindings continue. Renderer/worker
+    replacement never restarts the adapter and never replays autostart or
+    external commands.
+- **Authority native binding table (`src/core/bindings.rs`, D83/D85):** pure,
+  no-unsafe, `#![deny(unsafe_code)]` table with ≤1024 `BindingRecord { keycode,
   modifiers, action }`; modifiers restricted to `SHIFT|CONTROL|ALT|SUPER`
-  (nonzero), keycodes validated against the static keymap; workspace native
-  actions <3; alias tokens validated. Hardcoded `Alt+h/l/1..3` shortcuts remain
-  the fallback for chords not overridden; an installed configured chord shadows
-  the default for the same chord. Duplicate chords inside one installation are
-  rejected; invalid installs increment rejection counters and leave the
-  previous records/generation intact. `match_action` ignores unsupported
-  modifier bits (e.g. CapsLock/NumLock), masks to the allowed mask. Native
-  configured actions run directly in `SessionState::adapter_match_and_dispatch`
-  before default matching (no Lua/IPC round trip, no adapter dependency) and
-  preserve D34 physical input/consumed-key state, D42 WM transaction/layout
-  generation semantics and the existing fixed shortcuts for tests/courts.
-  Lock isolation: configured bindings and alias dispatch are only matched on
-  the `--wm` unlocked input path and additionally guard `core.lock_active()`;
-  while locked keys route to the lock surface unchanged and no binding is
-  consumed/dispatched.
-- **Authority private adapter IPC (`src/session/adapter_ipc.rs`):** binds
-  `<runtime>/adapter.sock` mode 0600 inside the 0700 runtime dir, checks peer
-  `uid == getuid`, accepts one active nonblocking connection (replacing a stale
-  one is bounded/reported), 512-byte line cap, 8 KiB bounded write buffer, at
-  most 16 lines serviced per poll iteration. Protocol: `hello 1` → `ok hello`;
-  `install <token> <count>` then `<count>` `rec <mods> <keycode> native
-  <token>|alias <alias>` lines then `end <token>`; a full install is staged and
-  validated atomically at `end`, with exactly one `ok install
-  gen=.. records=.. native=.. aliases=..` or `err <label>` response per
-  attempt; malformed headers/records/errors/invalid alias/token/count/duplicate
-  reject the whole install and keep last-known-good. `dispatch <alias>` events
-  queue into the bounded buffer; missing connection/full buffer increments
-  `adapter_dispatch_dropped`; no input path ever reads from or waits on the
-  adapter. Status reports `adapter_*` and `bindings_*` counters/generation/last
-  error for courts without changing the frozen six-operation control plane or
-  diagnose schema.
+  (nonzero), keycodes validated against the 1..=127 input keycode range;
+  workspace native actions <3; alias tokens validated. Installed records are
+  sorted at install by a precomputed packed chord key
+  `((modifiers & mask) << 8) | keycode`; lookup is a binary search over the
+  sorted array (no linear scan, no allocation per lookup beyond the bounded
+  ≤64-byte alias clone for alias actions). Hardcoded `Alt+h/l/1..3` shortcuts
+  remain the fallback for chords not overridden; an installed configured chord
+  shadows the default for the same chord. Duplicate chords inside one
+  installation are rejected; invalid installs increment rejection counters
+  and leave the previous records/generation intact. `match_action` rejects
+  unsupported keycodes, ignores unsupported modifier bits (e.g. CapsLock/
+  NumLock), masks to the allowed mask. Native configured actions run directly
+  in `SessionState::adapter_match_and_dispatch` before default matching (no
+  Lua/IPC round trip, no adapter dependency) and preserve D34 physical input/
+  consumed-key state, D42 WM transaction/layout generation semantics and the
+  existing fixed shortcuts for tests/courts. Lock isolation: configured
+  bindings and alias dispatch are only matched on the `--wm` unlocked input
+  path and additionally guard `core.lock_active()`; while locked keys route to
+  the lock surface unchanged and no binding is consumed/dispatched.
+- **Authority private adapter IPC (`src/session/adapter_ipc.rs`, D85/D86):**
+  binds `<runtime>/adapter.sock` mode 0600 inside the 0700 runtime dir, checks
+  peer `uid == getuid`, accepts one active nonblocking connection (replacing a
+  stale one is bounded/reported), 512-byte line cap, 8 KiB bounded write
+  buffer, at most 16 complete lines serviced per event-loop iteration. Each
+  loop iteration performs one bounded nonblocking service pass; if complete
+  lines remain buffered after the 16-line batch (e.g. after the kernel socket
+  was already drained), `has_pending_lines()` makes `next_timeout` return zero
+  so the next poll iteration services the next bounded batch without waiting
+  for new socket readiness; incomplete lines wait normally for more data. No
+  busy spin (zero-timeout only while a complete buffered line exists), no
+  blocking, and other events are dispatched between batches. Protocol:
+  `hello 1` → `ok hello`; `install <token> <count>` then `<count>` `rec <mods>
+  <keycode> native <token>|alias <alias>` lines then `end <token>`; a full
+  install is staged and validated atomically at `end`, with exactly one
+  token-echoing `ok install token=.. gen=.. records=.. native=.. aliases=..`
+  or `err install token=.. reason=..` response per attempt. Malformed,
+  incomplete or inconsistent transactions reject the ENTIRE transaction and
+  retain the last-known-good table: bad header/unknown token, nested install
+  (truncated previous), unexpected line in the middle, missing end/disconnect
+  or extra out-of-transaction end, token mismatch, short/over record count,
+  invalid record/action/modifier/keycode/alias/workspace, duplicate chord,
+  oversize count (>1024) and oversized raw line/connection drop. Individual
+  unsupported Lua declarations are skipped/reported by the adapter before
+  installation; they are never malformed authority transactions. `dispatch
+  <alias>` events queue into the bounded buffer; missing connection/full
+  buffer increments `adapter_dispatch_dropped`; no input path ever reads from
+  or waits on the adapter. Status reports `adapter_*` and `bindings_*`
+  counters/generation/last error for courts without changing the frozen
+  six-operation control plane or diagnose schema.
 - **Trust boundary vs native typed Pikes AI API:** user Omarchy/Hyprland Lua is
   a separate trusted-config path owned by the external adapter and may dispatch
   configured external commands when a binding fires; its arbitrary external
@@ -5449,11 +5504,24 @@ no nested/physical session evidence.
   RSS/FD bounded checks. Default-suite `tests/compat_lua_adapter.rs` covers
   protocol parsing/translation/bounds/response strictness, authority socket
   validation/last-known-good/conflict/bounds/action dispatch/drop/restart and
-  lock/input binding isolation without real Lua; `core::bindings` unit tests
-  cover chord/action/install/conflict/bounds. Budgets are split (D84): trusted
-  authority SLOC ≤26,500 and `session/mod.rs` raw ≤7,000 remain; adapter Rust
-  SLOC/shim lines and adapter binary sizes are measured separately
-  (`ADAPTER_*` in `lab/budgets.env`).
+  lock/input binding isolation without real Lua; it also covers **fragmented
+  installs at 127/128/129/251/1024 bindings** split across reads/service calls
+  with all lines processed and no timeout, the 1024-binding input dispatch
+  latency sample, a **malformed/truncated/mismatched/duplicate/nested/unknown/
+  invalid-record transaction matrix** retaining last-known-good, a pure
+  generation-bound alias/ack state-machine matrix (lost/delayed/mismatched/
+  duplicate/inconsistent/prior-ambiguous) and a deterministic real-adapter
+  process regression with a fake authority socket and shim-output fixture
+  (lost ack, mismatched/delayed old ack, fail-closed dispatch drop, recovered
+  matching ack, old-alias unknown after reload, duplicate ack ignored,
+  rejected reload retaining the previous map). `core::bindings` unit tests
+  cover chord/action/install/conflict/bounds and a full 1024-entry sorted
+  lookup; `tests/bench.rs` measures 1024-binding lookup latency (100,000
+  samples). Budgets are split (D84/D85): trusted authority SLOC ≤26,500 and
+  `session/mod.rs` raw ≤7,000 remain; adapter Rust SLOC/shim lines and adapter
+  binary sizes are measured separately (`ADAPTER_*` in `lab/budgets.env`; the
+  adapter budget was deliberately raised 1,400→1,600 for the generation-bound
+  alias transaction state machine, measured 1,526 SLOC in `budget`).
 - **Honest open gaps / non-claims:** no full Omarchy config compatibility;
   window rules/monitors/layers/animations/curves/gestures/env effects,
   timers/events, arbitrary Lua callbacks, `hyprctl`/`.socket*`/

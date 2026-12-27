@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 pub const ADAPTER_PROTOCOL_VERSION: u32 = 1;
 pub const HELLO_LINE: &str = "hello 1\n";
-pub const MAX_BINDINGS: usize = 128;
+pub const MAX_BINDINGS: usize = 1024;
 pub const MAX_ALIAS_BYTES: usize = 64;
 pub const MAX_COMMAND_BYTES: usize = 1024;
 pub const MAX_DESCRIPTION_BYTES: usize = 256;
@@ -124,10 +124,214 @@ pub struct Translation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstallResponse {
+    pub token: u64,
     pub generation: u64,
     pub records: usize,
     pub native: usize,
     pub aliases: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchLookup {
+    Ready(String),
+    Dropped(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckOutcome {
+    Committed { generation: u64 },
+    Rejected,
+    RejectedUncertain,
+    Duplicate,
+    Stale,
+    Inconsistent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingAliases {
+    token: u64,
+    records: usize,
+    native: usize,
+    aliases: BTreeMap<String, String>,
+}
+
+/// Adapter-side alias mapping and installation transaction state. Alias tokens
+/// are bound to a process nonce and a never-reused monotonic transaction token
+/// so a stale alias can never resolve to a command from another generation.
+/// External dispatch is fail-closed while any installation status is uncertain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AliasBook {
+    nonce: u64,
+    next_token: u64,
+    generation: u64,
+    aliases: BTreeMap<String, String>,
+    pending: Option<PendingAliases>,
+    uncertain: bool,
+    prior_ambiguous: bool,
+    last_committed_token: u64,
+    dropped_uncertain: u64,
+    dropped_unknown: u64,
+    duplicate_acks: u64,
+    stale_acks: u64,
+}
+
+impl AliasBook {
+    pub fn new(nonce: u64) -> Self {
+        Self {
+            nonce,
+            next_token: 1,
+            generation: 0,
+            aliases: BTreeMap::new(),
+            pending: None,
+            uncertain: false,
+            prior_ambiguous: false,
+            last_committed_token: 0,
+            dropped_uncertain: 0,
+            dropped_unknown: 0,
+            duplicate_acks: 0,
+            stale_acks: 0,
+        }
+    }
+
+    /// Reserve a never-reused transaction token for one install attempt.
+    pub fn begin_attempt(&mut self) -> u64 {
+        let token = self.next_token;
+        self.next_token = self.next_token.saturating_add(1).max(1);
+        token
+    }
+
+    pub fn alias_prefix(&self, token: u64) -> String {
+        format!("c{:x}-{:x}", self.nonce, token)
+    }
+
+    /// Mark a transaction as sent; any previously confirmed mapping remains
+    /// stored for diagnostics but dispatch is uncertain until the matching ack.
+    pub fn mark_sent(
+        &mut self,
+        token: u64,
+        records: usize,
+        native: usize,
+        aliases: &[(String, String)],
+    ) {
+        if self.pending.is_some() {
+            self.prior_ambiguous = true;
+        }
+        self.pending = Some(PendingAliases {
+            token,
+            records,
+            native,
+            aliases: aliases.iter().cloned().collect(),
+        });
+        self.uncertain = true;
+    }
+
+    pub fn lookup(&mut self, alias: &str) -> DispatchLookup {
+        if self.uncertain || self.pending.is_some() {
+            self.dropped_uncertain = self.dropped_uncertain.saturating_add(1);
+            return DispatchLookup::Dropped("uncertain_generation");
+        }
+        match self.aliases.get(alias) {
+            Some(command) => DispatchLookup::Ready(command.clone()),
+            None => {
+                self.dropped_unknown = self.dropped_unknown.saturating_add(1);
+                DispatchLookup::Dropped("unknown_alias")
+            }
+        }
+    }
+
+    pub fn timeout(&mut self, token: u64) {
+        if self.pending.as_ref().is_some_and(|p| p.token == token) {
+            self.uncertain = true;
+        }
+    }
+
+    pub fn resolve_ok(
+        &mut self,
+        token: u64,
+        generation: u64,
+        records: usize,
+        native: usize,
+        aliases: usize,
+    ) -> AckOutcome {
+        let Some(pending) = self.pending.as_ref() else {
+            return self.note_stale_or_duplicate(token);
+        };
+        if pending.token != token {
+            return self.note_stale_or_duplicate(token);
+        }
+        if pending.records != records
+            || pending.native != native
+            || pending.aliases.len() != aliases
+            || generation <= self.generation
+        {
+            return AckOutcome::Inconsistent;
+        }
+        let pending = self.pending.take().expect("pending checked");
+        self.aliases = pending.aliases;
+        self.generation = generation;
+        self.last_committed_token = token;
+        self.uncertain = false;
+        self.prior_ambiguous = false;
+        AckOutcome::Committed { generation }
+    }
+
+    pub fn resolve_err(&mut self, token: u64) -> AckOutcome {
+        let Some(pending) = self.pending.as_ref() else {
+            return self.note_stale_or_duplicate(token);
+        };
+        if pending.token != token {
+            return self.note_stale_or_duplicate(token);
+        }
+        self.pending = None;
+        if self.prior_ambiguous {
+            AckOutcome::RejectedUncertain
+        } else {
+            self.uncertain = false;
+            AckOutcome::Rejected
+        }
+    }
+
+    fn note_stale_or_duplicate(&mut self, token: u64) -> AckOutcome {
+        if token != 0 && token == self.last_committed_token {
+            self.duplicate_acks = self.duplicate_acks.saturating_add(1);
+            AckOutcome::Duplicate
+        } else {
+            self.stale_acks = self.stale_acks.saturating_add(1);
+            AckOutcome::Stale
+        }
+    }
+
+    pub fn is_uncertain(&self) -> bool {
+        self.uncertain || self.pending.is_some()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn alias_count(&self) -> usize {
+        self.aliases.len()
+    }
+
+    pub fn next_token(&self) -> u64 {
+        self.next_token
+    }
+
+    pub fn dropped_uncertain(&self) -> u64 {
+        self.dropped_uncertain
+    }
+
+    pub fn dropped_unknown(&self) -> u64 {
+        self.dropped_unknown
+    }
+
+    pub fn duplicate_acks(&self) -> u64 {
+        self.duplicate_acks
+    }
+
+    pub fn stale_acks(&self) -> u64 {
+        self.stale_acks
+    }
 }
 
 fn unescape(value: &str, max_bytes: usize) -> Result<String, String> {
@@ -265,7 +469,7 @@ fn truncate(value: &str, max: usize) -> String {
 }
 
 fn supported_keycode(keycode: u32) -> bool {
-    matches!(keycode, 1..=54 | 56..=58 | 103 | 105 | 106 | 108)
+    (1..=127).contains(&keycode)
 }
 
 fn parse_modifier(token: &str) -> Option<u32> {
@@ -417,7 +621,10 @@ enum CandidateAction {
 /// records. Unsupported constructs are counted and skipped explicitly;
 /// structural/validation failures reject the entire configuration so the
 /// adapter retains its last-known-good installation.
-pub fn translate(report: &ShimReport) -> Result<Translation, String> {
+pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation, String> {
+    if alias_prefix.is_empty() || alias_prefix.len() > MAX_ALIAS_BYTES - 5 {
+        return Err("invalid_alias".to_string());
+    }
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut index: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
@@ -497,7 +704,7 @@ pub fn translate(report: &ShimReport) -> Result<Translation, String> {
                 WireAction::Native(native)
             }
             CandidateAction::Exec(command) => {
-                let alias = format!("c{}", bindings.len());
+                let alias = format!("{alias_prefix}-{}", bindings.len());
                 if !validate_alias(&alias) {
                     return Err("invalid_alias".to_string());
                 }
@@ -566,6 +773,7 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
     let rest = trimmed
         .strip_prefix("ok install ")
         .ok_or_else(|| format!("unexpected install response: {}", truncate(trimmed, 128)))?;
+    let mut token = None;
     let mut generation = None;
     let mut records = None;
     let mut native = None;
@@ -574,21 +782,63 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
         let Some((key, value)) = field.split_once('=') else {
             return Err("malformed install response field".to_string());
         };
-        let parsed: usize = value
+        let parsed: u64 = value
             .parse()
             .map_err(|_| "malformed install response number".to_string())?;
         match key {
-            "gen" => generation = Some(parsed as u64),
-            "records" => records = Some(parsed),
-            "native" => native = Some(parsed),
-            "aliases" => aliases = Some(parsed),
+            "token" => token = Some(parsed),
+            "gen" => generation = Some(parsed),
+            "records" => records = Some(parsed as usize),
+            "native" => native = Some(parsed as usize),
+            "aliases" => aliases = Some(parsed as usize),
             _ => return Err("unknown install response field".to_string()),
         }
     }
     Ok(InstallResponse {
+        token: token.ok_or_else(|| "missing install token".to_string())?,
         generation: generation.ok_or_else(|| "missing install generation".to_string())?,
         records: records.ok_or_else(|| "missing install records".to_string())?,
         native: native.ok_or_else(|| "missing install native".to_string())?,
         aliases: aliases.ok_or_else(|| "missing install aliases".to_string())?,
     })
+}
+
+/// Parse a matched transaction error response `err install token=T reason=R`.
+pub fn parse_install_error(line: &str) -> Result<(u64, String), String> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("err install ")
+        .ok_or_else(|| "not an install error response".to_string())?;
+    let mut token = None;
+    let mut reason = None;
+    for field in rest.split_whitespace() {
+        let Some((key, value)) = field.split_once('=') else {
+            return Err("malformed install error field".to_string());
+        };
+        match key {
+            "token" => {
+                token = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "malformed install error token".to_string())?,
+                )
+            }
+            "reason" => {
+                if value.is_empty()
+                    || value.len() > 64
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Err("malformed install error reason".to_string());
+                }
+                reason = Some(value.to_string());
+            }
+            _ => return Err("unknown install error field".to_string()),
+        }
+    }
+    Ok((
+        token.ok_or_else(|| "missing install error token".to_string())?,
+        reason.ok_or_else(|| "missing install error reason".to_string())?,
+    ))
 }

@@ -11,11 +11,21 @@ mod common;
 mod protocol;
 
 #[cfg(feature = "lab-hooks")]
+use std::fs::{self, DirBuilder};
+#[cfg(feature = "lab-hooks")]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(feature = "lab-hooks")]
 use std::net::Shutdown;
 #[cfg(feature = "lab-hooks")]
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(feature = "lab-hooks")]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(feature = "lab-hooks")]
+use std::process::{Child, Command, Stdio};
+#[cfg(feature = "lab-hooks")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "lab-hooks")]
+use std::thread;
 #[cfg(feature = "lab-hooks")]
 use std::time::{Duration, Instant};
 
@@ -24,8 +34,9 @@ use common::{LockFixtureClient, SessionProc};
 #[cfg(feature = "lab-hooks")]
 use protocol::HELLO_LINE;
 use protocol::{
-    encode_install, parse_chord, parse_hello_response, parse_install_response, parse_shim_output,
-    translate, NativeAction, WireAction, MAX_BINDINGS, MAX_SHIM_OUTPUT_BYTES,
+    encode_install, parse_chord, parse_hello_response, parse_install_error, parse_install_response,
+    parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, NativeAction, RawBind,
+    ShimReport, WireAction, MAX_BINDINGS, MAX_SHIM_OUTPUT_BYTES,
 };
 
 #[cfg(feature = "lab-hooks")]
@@ -106,7 +117,7 @@ fn shim_output_translates_supported_subset_and_counts_explicit_gaps() {
     ]);
     let report = parse_shim_output(&text).expect("parse shim");
     assert_eq!(report.bind_calls, 8);
-    let translation = translate(&report).expect("translate");
+    let translation = translate(&report, "t1").expect("translate");
     assert_eq!(translation.raw_binds, 8);
     assert_eq!(translation.bindings.len(), 2);
     assert_eq!(translation.native_count, 1);
@@ -128,16 +139,21 @@ fn shim_output_translates_supported_subset_and_counts_explicit_gaps() {
     // derived from the final record index and holds only the last command.
     assert_eq!(
         translation.bindings[1].action,
-        WireAction::Alias("c1".to_string())
+        WireAction::Alias("t1-1".to_string())
     );
     assert_eq!(
         translation.aliases,
-        vec![("c1".to_string(), "second-command".to_string())]
+        vec![("t1-1".to_string(), "second-command".to_string())]
     );
     let wire = encode_install(7, &translation);
     assert_eq!(
         wire,
-        "install 7 2\nrec 64 105 native focus_prev\nrec 64 28 alias c1\nend 7\n"
+        "install 7 2\nrec 64 105 native focus_prev\nrec 64 28 alias t1-1\nend 7\n"
+    );
+    assert_eq!(translate(&report, ""), Err("invalid_alias".to_string()));
+    assert_eq!(
+        translate(&report, &"a".repeat(60)),
+        Err("invalid_alias".to_string())
     );
 }
 
@@ -169,44 +185,523 @@ fn shim_parser_fails_closed_on_error_overflow_version_and_bounds() {
 
 #[test]
 fn translation_rejects_more_than_max_bindings() {
-    let mut binds = Vec::new();
-    let modifiers = ["SUPER", "SUPER + SHIFT", "SUPER + ALT", "SUPER + CTRL"];
-    let mut count = 0usize;
-    let keys: Vec<u32> = (9..=62).chain([64, 65, 66]).collect();
-    for modifier in &modifiers {
-        for key in &keys {
-            if count > MAX_BINDINGS {
-                break;
+    let modifiers = [
+        "SUPER",
+        "SUPER + SHIFT",
+        "SUPER + ALT",
+        "SUPER + CTRL",
+        "SUPER + SHIFT + ALT",
+        "SUPER + SHIFT + CTRL",
+        "SUPER + ALT + CTRL",
+        "SHIFT + ALT + CTRL",
+        "SUPER + SHIFT + ALT + CTRL",
+    ];
+    let mut raw_binds = Vec::new();
+    'outer: for modifier in &modifiers {
+        for key in 1..=127u32 {
+            if raw_binds.len() > MAX_BINDINGS {
+                break 'outer;
             }
-            binds.push(format!(
-                "bind\t{} + code:{}\tN{count}\tnative\tfocus_next\tdescription",
-                modifier, key
-            ));
-            count += 1;
+            raw_binds.push(RawBind {
+                keys: format!("{} + code:{}", modifier, key + 8),
+                description: format!("N{}", raw_binds.len()),
+                class: "native".to_string(),
+                payload: "focus_next".to_string(),
+                options: "description".to_string(),
+            });
         }
     }
-    assert_eq!(count, MAX_BINDINGS + 1);
-    let text = shim_text(&binds.iter().map(String::as_str).collect::<Vec<_>>());
-    let report = parse_shim_output(&text).expect("parse shim");
-    assert_eq!(translate(&report), Err("too_many_bindings".to_string()));
+    assert_eq!(raw_binds.len(), MAX_BINDINGS + 1);
+    let report = ShimReport {
+        lua_version: "Lua 5.5.1".to_string(),
+        config: "/tmp/hyprland.lua".to_string(),
+        raw_binds,
+        bind_calls: MAX_BINDINGS + 1,
+        records: MAX_BINDINGS + 1,
+        counts: std::collections::BTreeMap::new(),
+    };
+    assert_eq!(
+        translate(&report, "c1-1"),
+        Err("too_many_bindings".to_string())
+    );
 }
 
 #[test]
 fn install_response_parser_is_strict() {
     assert_eq!(parse_hello_response("ok hello\n"), Ok(()));
     assert!(parse_hello_response("ok hello extra").is_err());
-    let ok = parse_install_response("ok install gen=3 records=73 native=15 aliases=58\n")
+    let ok = parse_install_response("ok install token=7 gen=3 records=73 native=15 aliases=58\n")
         .expect("parse ok");
+    assert_eq!(ok.token, 7);
     assert_eq!(ok.generation, 3);
     assert_eq!(ok.records, 73);
     assert_eq!(ok.native, 15);
     assert_eq!(ok.aliases, 58);
     assert_eq!(
-        parse_install_response("err duplicate_chord\n"),
-        Err("duplicate_chord".to_string())
+        parse_install_error("err install token=7 reason=duplicate_chord\n"),
+        Ok((7, "duplicate_chord".to_string()))
     );
-    assert!(parse_install_response("ok install gen=1 records=1\n").is_err());
+    assert!(parse_install_error("err install token=bad reason=x\n").is_err());
+    assert!(parse_install_response("err install token=7 reason=x\n").is_err());
+    assert!(parse_install_response("ok install gen=1 records=1 native=0 aliases=1\n").is_err());
     assert!(parse_install_response("garbage").is_err());
+}
+
+#[test]
+fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
+    let report = parse_shim_output(&shim_text(&[
+        "bind\tSUPER + RETURN\tOne\texec\tcmd-one\tdescription",
+        "bind\tSUPER + SPACE\tTwo\texec\tcmd-two\tdescription",
+    ]))
+    .expect("parse shim");
+    let mut book = AliasBook::new(0xabc);
+    let token1 = book.begin_attempt();
+    let prefix1 = book.alias_prefix(token1);
+    let tx1 = translate(&report, &prefix1).expect("tx1");
+    let (alias1, _) = tx1.aliases[0].clone();
+    assert!(alias1.starts_with("cabc-1-"), "alias={alias1}");
+    book.mark_sent(token1, tx1.bindings.len(), tx1.native_count, &tx1.aliases);
+    // While the transaction is unacknowledged, external dispatch is disabled
+    // with an explicit reason rather than resolving to any command.
+    assert_eq!(
+        book.lookup(&alias1),
+        DispatchLookup::Dropped("uncertain_generation")
+    );
+    assert_eq!(book.dropped_uncertain(), 1);
+    assert_eq!(
+        book.resolve_ok(
+            token1,
+            1,
+            tx1.bindings.len(),
+            tx1.native_count,
+            tx1.aliases.len()
+        ),
+        AckOutcome::Committed { generation: 1 }
+    );
+    assert!(!book.is_uncertain());
+    assert_eq!(
+        book.lookup(&alias1),
+        DispatchLookup::Ready("cmd-one".to_string())
+    );
+
+    // New generation: aliases differ, old alias never maps to the new command.
+    let token2 = book.begin_attempt();
+    assert!(token2 > token1);
+    let tx2 = translate(&report, &book.alias_prefix(token2)).expect("tx2");
+    let (alias2, _) = tx2.aliases[0].clone();
+    assert_ne!(alias1, alias2);
+    book.mark_sent(token2, tx2.bindings.len(), tx2.native_count, &tx2.aliases);
+    // Lost acknowledgement: dispatch stays fail-closed even for a known alias.
+    book.timeout(token2);
+    assert_eq!(
+        book.lookup(&alias1),
+        DispatchLookup::Dropped("uncertain_generation")
+    );
+    assert_eq!(
+        book.lookup(&alias2),
+        DispatchLookup::Dropped("uncertain_generation")
+    );
+    // Delayed ack from the old generation and mismatched tokens are ignored.
+    assert_eq!(
+        book.resolve_ok(
+            token1,
+            1,
+            tx1.bindings.len(),
+            tx1.native_count,
+            tx1.aliases.len()
+        ),
+        AckOutcome::Duplicate
+    );
+    assert_eq!(book.resolve_err(token2 + 10), AckOutcome::Stale);
+    assert_eq!(book.stale_acks(), 1);
+    assert_eq!(book.duplicate_acks(), 1);
+    assert!(book.is_uncertain());
+    // Matching ack resolves the uncertainty and installs the new map only.
+    assert_eq!(
+        book.resolve_ok(
+            token2,
+            2,
+            tx2.bindings.len(),
+            tx2.native_count,
+            tx2.aliases.len()
+        ),
+        AckOutcome::Committed { generation: 2 }
+    );
+    assert_eq!(
+        book.lookup(&alias1),
+        DispatchLookup::Dropped("unknown_alias")
+    );
+    assert_eq!(
+        book.lookup(&alias2),
+        DispatchLookup::Ready("cmd-one".to_string())
+    );
+    // Duplicate ack of the committed generation is ignored without state change.
+    assert_eq!(
+        book.resolve_ok(
+            token2,
+            2,
+            tx2.bindings.len(),
+            tx2.native_count,
+            tx2.aliases.len()
+        ),
+        AckOutcome::Duplicate
+    );
+    assert!(!book.is_uncertain());
+
+    // Ambiguous prior generation: an error for a newer transaction must not
+    // clear fail-closed uncertainty (the authority may hold the older table).
+    let token3 = book.begin_attempt();
+    let tx3 = translate(&report, &book.alias_prefix(token3)).expect("tx3");
+    book.mark_sent(token3, tx3.bindings.len(), tx3.native_count, &tx3.aliases);
+    book.timeout(token3);
+    let token4 = book.begin_attempt();
+    let tx4 = translate(&report, &book.alias_prefix(token4)).expect("tx4");
+    book.mark_sent(token4, tx4.bindings.len(), tx4.native_count, &tx4.aliases);
+    assert_eq!(book.resolve_err(token4), AckOutcome::RejectedUncertain);
+    assert!(book.is_uncertain());
+    assert_eq!(
+        book.lookup(&alias2),
+        DispatchLookup::Dropped("uncertain_generation")
+    );
+    // A later matching success recovers consistently.
+    let token5 = book.begin_attempt();
+    let tx5 = translate(&report, &book.alias_prefix(token5)).expect("tx5");
+    book.mark_sent(token5, tx5.bindings.len(), tx5.native_count, &tx5.aliases);
+    assert_eq!(
+        book.resolve_ok(
+            token5,
+            5,
+            tx5.bindings.len(),
+            tx5.native_count,
+            tx5.aliases.len()
+        ),
+        AckOutcome::Committed { generation: 5 }
+    );
+    assert!(!book.is_uncertain());
+    // Different process nonce never collides with an earlier generation.
+    let other = AliasBook::new(0xdef);
+    let other_prefix = other.alias_prefix(token1);
+    assert_ne!(book.alias_prefix(token1), other_prefix);
+    // Inconsistent ack counts do not swap the map.
+    let token6 = book.begin_attempt();
+    let tx6 = translate(&report, &book.alias_prefix(token6)).expect("tx6");
+    book.mark_sent(token6, tx6.bindings.len(), tx6.native_count, &tx6.aliases);
+    assert_eq!(
+        book.resolve_ok(
+            token6,
+            6,
+            tx6.bindings.len() + 1,
+            tx6.native_count,
+            tx6.aliases.len()
+        ),
+        AckOutcome::Inconsistent
+    );
+    assert!(book.is_uncertain());
+}
+
+#[cfg(feature = "lab-hooks")]
+const CHORD_MASKS: [u32; 15] = [1, 4, 5, 8, 9, 12, 13, 64, 65, 68, 69, 72, 73, 76, 77];
+
+#[cfg(feature = "lab-hooks")]
+fn unique_chord(index: usize) -> (u32, u32) {
+    (CHORD_MASKS[index / 127], (index % 127) as u32 + 1)
+}
+
+#[cfg(feature = "lab-hooks")]
+fn bulk_binding_lines(count: usize, alias_index: Option<usize>) -> Vec<String> {
+    let mut lines = Vec::with_capacity(count);
+    for index in 0..count {
+        let (mask, keycode) = unique_chord(index);
+        if Some(index) == alias_index {
+            lines.push(format!("rec {mask} {keycode} alias bulk-{count}"));
+        } else {
+            lines.push(format!("rec {mask} {keycode} native focus_next"));
+        }
+    }
+    lines
+}
+
+#[cfg(feature = "lab-hooks")]
+fn send_fragmented(client: &mut AdapterClient, text: &str) {
+    let bytes = text.as_bytes();
+    let pattern = [7usize, 29, 131, 3, 257];
+    let mut offset = 0usize;
+    let mut step = 0usize;
+    while offset < bytes.len() {
+        let size = pattern[step % pattern.len()].min(bytes.len() - offset);
+        client
+            .stream
+            .write_all(&bytes[offset..offset + size])
+            .expect("fragmented write");
+        offset += size;
+        step += 1;
+        if step.is_multiple_of(3) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_fragmented_installs_complete_at_127_128_129_251_and_1024_bindings() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let alias_index =
+        (CHORD_MASKS.iter().position(|m| *m == MOD_SUPER).unwrap() * 127) + (28usize - 1);
+    let counts = [127usize, 128, 129, 251, 1024];
+    for (step, count) in counts.into_iter().enumerate() {
+        let token = 100 + step as u64;
+        let generation = step as u64 + 1;
+        let alias_at = (count == 1024).then_some(alias_index);
+        let lines = bulk_binding_lines(count, alias_at);
+        let mut text = format!("install {token} {count}\n");
+        for line in &lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str(&format!("end {token}\n"));
+        assert!(
+            lines.iter().all(|line| line.len() < 512),
+            "record line exceeds line cap"
+        );
+        let started = Instant::now();
+        send_fragmented(&mut client, &text);
+        let response = client.recv();
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        let native = count - usize::from(alias_at.is_some());
+        let aliases = usize::from(alias_at.is_some());
+        assert_eq!(
+            response,
+            format!(
+                "ok install token={token} gen={generation} records={count} native={native} aliases={aliases}\n"
+            ),
+            "count={count} responses"
+        );
+        let status = sess.wait_status(
+            |s| {
+                s.get("bindings_records") == Some(&count.to_string())
+                    && s.get("bindings_generation") == Some(&generation.to_string())
+            },
+            T,
+            "fragmented install applied",
+        );
+        assert_eq!(status["adapter_installs_ok"], (step + 1).to_string());
+        println!(
+            "compat_lua_adapter: fragmented_install count={count} bytes={} elapsed_us={elapsed_us}",
+            text.len()
+        );
+    }
+    // 1024-binding table: exact lookup of the alias chord and a native chord.
+    let queued = sess.status()["adapter_dispatch_queued"].clone();
+    let (press, release) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    assert_eq!(client.recv(), "dispatch bulk-1024\n");
+    let queued_after_alias = sess.wait_status(
+        |s| s.get("adapter_dispatch_queued") != Some(&queued),
+        T,
+        "1024-binding alias dispatch queued",
+    )["adapter_dispatch_queued"]
+        .clone();
+    let (press, release) = shortcut(&sess, MOD_SUPER, 30);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    let after = sess.status();
+    assert_eq!(after["adapter_dispatch_queued"], queued_after_alias);
+    let mut lookup_us = Vec::new();
+    for _ in 0..30 {
+        synth_modifiers(&sess, MOD_SUPER);
+        let started = Instant::now();
+        let press = sess.ctl("synthetic-key 31 pressed");
+        let elapsed = started.elapsed().as_micros() as u64;
+        let release = sess.ctl("synthetic-key 31 released");
+        synth_modifiers(&sess, 0);
+        assert!(press.contains("consumed") && release.contains("consumed"));
+        lookup_us.push(elapsed);
+    }
+    lookup_us.sort_unstable();
+    let median = lookup_us[lookup_us.len() / 2];
+    let max = *lookup_us.last().unwrap();
+    println!(
+        "compat_lua_adapter: input_dispatch_1024_bindings samples={} median_us={} max_us={}",
+        lookup_us.len(),
+        median,
+        max
+    );
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_rejects_malformed_install_transactions_and_keeps_last_known_good() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let good = install_records(
+        &mut client,
+        1,
+        &["rec 64 28 alias c-good-1", "rec 64 3 native workspace:1"],
+    );
+    assert!(good.starts_with("ok install token=1 gen=1 records=2"));
+    let assert_good = |sess: &SessionProc| {
+        let status = sess.status();
+        assert_eq!(status["bindings_generation"], "1");
+        assert_eq!(status["bindings_records"], "2");
+        assert_eq!(status["bindings_aliases"], "1");
+        assert_eq!(status["bindings_native"], "1");
+    };
+    let expect = |client: &mut AdapterClient, text: &str, response: &str| {
+        client.send(text);
+        assert_eq!(client.recv(), response, "request={text:?}");
+    };
+    expect(
+        &mut client,
+        "install 20 1\nrec 64 30 native focus_next\ninstall 21 0\nend 21\n",
+        "err install token=21 reason=nested_install\n",
+    );
+    assert_good(&sess);
+    expect(
+        &mut client,
+        "end 20\n",
+        "err install token=20 reason=no_install\n",
+    );
+    expect(
+        &mut client,
+        "install 22 1\nrec 64 31 native focus_next\nbogus\nend 22\n",
+        "err install token=22 reason=unexpected_line\n",
+    );
+    assert_good(&sess);
+    expect(
+        &mut client,
+        "install 23 0\nend 24\n",
+        "err install token=23 reason=install_token_mismatch\n",
+    );
+    expect(
+        &mut client,
+        "install 25 0\nend nope\n",
+        "err install token=25 reason=invalid_install_end\n",
+    );
+    expect(
+        &mut client,
+        "install 26 2\nrec 64 32 native focus_next\nend 26\n",
+        "err install token=26 reason=record_count_mismatch\n",
+    );
+    expect(
+        &mut client,
+        "install 27 1\nrec 64 33 native focus_next\nrec 64 34 native focus_next\nend 27\n",
+        "err install token=27 reason=record_count_mismatch\n",
+    );
+    expect(
+        &mut client,
+        "install 28 1\nrec 64 35 native\nend 28\n",
+        "err install token=28 reason=invalid_record\n",
+    );
+    expect(
+        &mut client,
+        "install 29 1\nrec 64 36 bogus focus_next\nend 29\n",
+        "err install token=29 reason=invalid_action\n",
+    );
+    expect(
+        &mut client,
+        "install 30 1\nrec 2 37 native focus_next\nend 30\n",
+        "err install token=30 reason=invalid_modifiers\n",
+    );
+    expect(
+        &mut client,
+        "install 31 1\nrec 64 128 native focus_next\nend 31\n",
+        "err install token=31 reason=invalid_keycode\n",
+    );
+    expect(
+        &mut client,
+        "install 32 1\nrec 64 38 alias bad/alias\nend 32\n",
+        "err install token=32 reason=invalid_alias\n",
+    );
+    expect(
+        &mut client,
+        "install 33 1\nrec 64 39 native workspace:3\nend 33\n",
+        "err install token=33 reason=invalid_workspace\n",
+    );
+    expect(
+        &mut client,
+        "install 34 1025\nend 34\n",
+        "err install token=34 reason=too_many_bindings\n",
+    );
+    expect(
+        &mut client,
+        "install 35 2\nrec 64 40 native focus_next\nrec 64 40 native focus_prev\nend 35\n",
+        "err install token=35 reason=duplicate_chord\n",
+    );
+    expect(
+        &mut client,
+        "install 36 abc\nend 36\n",
+        "err install token=36 reason=invalid_install_header\n",
+    );
+    expect(
+        &mut client,
+        "install abc 0\nend 0\n",
+        "err install token=0 reason=invalid_install_header\n",
+    );
+    expect(
+        &mut client,
+        "install 37 1\nend 37\n",
+        "err install token=37 reason=record_count_mismatch\n",
+    );
+    expect(
+        &mut client,
+        "end 37\n",
+        "err install token=37 reason=no_install\n",
+    );
+    expect(
+        &mut client,
+        "install 38 2\nrec 64 40 native focus_next\nrec 64 40 native focus_prev\nend 38\n",
+        "err install token=38 reason=duplicate_chord\n",
+    );
+    expect(
+        &mut client,
+        "rec 64 41 native focus_next\n",
+        "err install token=0 reason=no_install\n",
+    );
+    expect(
+        &mut client,
+        "end 42\n",
+        "err install token=42 reason=no_install\n",
+    );
+    expect(&mut client, "bogus\n", "err unknown_command\n");
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_records"], "2");
+    assert_eq!(status["bindings_aliases"], "1");
+    assert_eq!(status["bindings_native"], "1");
+    // Last-known-good still dispatches after all rejected transactions.
+    let (press, release) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    assert_eq!(client.recv(), "dispatch c-good-1\n");
+    // Truncated transaction followed by connection close keeps last-good.
+    client.send("install 50 1\nrec 64 43 native focus_next\n");
+    client.stream.shutdown(Shutdown::Both).expect("shutdown");
+    let status = sess.wait_status(
+        |s| s.get("adapter_connected") == Some(&"0".to_string()),
+        T,
+        "truncated connection closed",
+    );
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_records"], "2");
+    // Oversized line drops the connection without installing anything.
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let _ = client.stream.write_all(&vec![b'x'; 600]);
+    let _ = client.stream.write_all(b"\n");
+    let status = sess.wait_status(
+        |s| s.get("adapter_connected") == Some(&"0".to_string()),
+        T,
+        "oversized line closed connection",
+    );
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_records"], "2");
+    assert_eq!(status["bindings_aliases"], "1");
 }
 
 #[cfg(feature = "lab-hooks")]
@@ -293,7 +788,7 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
         &["rec 64 28 alias c0", "rec 64 3 native workspace:1"],
     );
     assert!(
-        ok.starts_with("ok install gen=1 records=2 native=1 aliases=1"),
+        ok.starts_with("ok install token=1 gen=1 records=2 native=1 aliases=1"),
         "unexpected install: {ok}"
     );
     let status = sess.status();
@@ -311,28 +806,37 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
         2,
         &["rec 64 30 native focus_next", "rec 64 30 native focus_prev"],
     );
-    assert_eq!(dup, "err duplicate_chord\n");
+    assert_eq!(dup, "err install token=2 reason=duplicate_chord\n");
     let bad_key = install_records(&mut client, 3, &["rec 64 9999 native focus_next"]);
-    assert_eq!(bad_key, "err invalid_keycode\n");
+    assert_eq!(bad_key, "err install token=3 reason=invalid_keycode\n");
     let bad_alias = install_records(&mut client, 4, &["rec 64 28 alias bad/alias"]);
-    assert_eq!(bad_alias, "err invalid_alias\n");
+    assert_eq!(bad_alias, "err install token=4 reason=invalid_alias\n");
     let bad_workspace = install_records(&mut client, 5, &["rec 64 3 native workspace:3"]);
-    assert_eq!(bad_workspace, "err invalid_workspace\n");
+    assert_eq!(
+        bad_workspace,
+        "err install token=5 reason=invalid_workspace\n"
+    );
     let bad_token = {
         client.send("install 6 0\nend 7\n");
         client.recv()
     };
-    assert_eq!(bad_token, "err install_token_mismatch\n");
+    assert_eq!(
+        bad_token,
+        "err install token=6 reason=install_token_mismatch\n"
+    );
     let count_mismatch = {
         client.send("install 7 1\nend 7\n");
         client.recv()
     };
-    assert_eq!(count_mismatch, "err record_count_mismatch\n");
+    assert_eq!(
+        count_mismatch,
+        "err install token=7 reason=record_count_mismatch\n"
+    );
     let over_bound = {
-        client.send("install 8 129\nend 8\n");
+        client.send("install 8 1025\nend 8\n");
         client.recv()
     };
-    assert_eq!(over_bound, "err too_many_bindings\n");
+    assert_eq!(over_bound, "err install token=8 reason=too_many_bindings\n");
     let status = sess.status();
     assert_eq!(status["bindings_generation"], "1");
     assert_eq!(status["bindings_records"], "2");
@@ -406,16 +910,338 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
     let mut client = AdapterClient::connect(&sess);
     client.send(HELLO_LINE);
     assert_eq!(client.recv(), "ok hello\n");
-    let ok = install_records(&mut client, 9, &["rec 64 28 alias c0"]);
-    assert!(ok.starts_with("ok install gen=2 records=1 native=0 aliases=1"));
+    let ok = install_records(&mut client, 9, &["rec 64 28 alias c9-1"]);
+    assert!(ok.starts_with("ok install token=9 gen=2 records=1 native=0 aliases=1"));
     let status = sess.status();
     assert_eq!(status["adapter_connected"], "1");
     assert_eq!(status["bindings_generation"], "2");
     assert_eq!(status["bindings_records"], "1");
     let (press, _) = shortcut(&sess, MOD_SUPER, 28);
     assert!(press.contains("consumed"));
-    assert_eq!(client.recv(), "dispatch c0\n");
+    assert_eq!(client.recv(), "dispatch c9-1\n");
     assert_eq!(sess.status()["adapter_dispatch_queued"], "2");
+}
+
+#[cfg(feature = "lab-hooks")]
+static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "lab-hooks")]
+fn wait_file_contains(path: &std::path::Path, needle: &str, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for {what}; log={text:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(feature = "lab-hooks")]
+fn test_socket_read_line(reader: &mut BufReader<UnixStream>) -> String {
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("socket read: {e}"))
+        .expect("read adapter line");
+    line
+}
+
+#[cfg(feature = "lab-hooks")]
+fn wait_install_request(reader: &mut BufReader<UnixStream>, token: u64) -> String {
+    let header = test_socket_read_line(reader);
+    let fields: Vec<&str> = header.split_whitespace().collect();
+    assert_eq!(
+        fields.first().copied(),
+        Some("install"),
+        "header={header:?}"
+    );
+    assert_eq!(fields.get(1).and_then(|v| v.parse().ok()), Some(token));
+    let count: usize = fields[2].parse().expect("install count");
+    let mut alias = String::new();
+    for _ in 0..count {
+        let line = test_socket_read_line(reader);
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.get(3).copied() == Some("alias") {
+            alias = parts[4].to_string();
+        }
+    }
+    assert_eq!(test_socket_read_line(reader).trim(), format!("end {token}"));
+    assert!(!alias.is_empty(), "adapter install had no alias");
+    alias
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn real_adapter_fails_closed_on_lost_delayed_and_mismatched_install_acks() {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!(
+        "pikes-adapter-ack-{}-{}",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .expect("temp dir");
+    let socket_path = dir.join("adapter.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind fake authority");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let config_path = dir.join("hyprland.lua");
+    let proof_path = dir.join("proof.txt");
+    let proof = proof_path.to_string_lossy().replace('\'', "'\\''");
+    let cmd_a = format!("echo A >> '{proof}'");
+    let cmd_b = format!("echo B >> '{proof}'");
+    let cmd_c = format!("echo C >> '{proof}'");
+    fs::write(&config_path, &cmd_a).expect("config A");
+    let fake_lua = dir.join("fake-lua.sh");
+    let fake_lua_text = "#!/bin/sh\n\
+cfg=$(cat \"$2\")\n\
+printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\tok\\nrecords\\t2\\nbind_calls\\t2\\nbind\\tSUPER + RETURN\\tRun\\texec\\t%s\\tdescription\\nbind\\tSUPER + LEFT\\tFocus\\tnative\\tfocus_prev\\tdescription\\n' \"$2\" \"$cfg\" > \"$3\"\n";
+    fs::write(&fake_lua, fake_lua_text).expect("fake lua");
+    fs::set_permissions(&fake_lua, fs::Permissions::from_mode(0o755)).expect("fake lua chmod");
+    let log_path = dir.join("adapter.log");
+    let work_dir = dir.join("work");
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"))
+        .arg("--runtime-dir")
+        .arg(&dir)
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--home")
+        .arg(&dir)
+        .arg("--lua")
+        .arg(&fake_lua)
+        .arg("--log")
+        .arg(&log_path)
+        .arg("--work-dir")
+        .arg(&work_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn adapter");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Err(e) => panic!("accept adapter: {e}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("write timeout");
+    let mut writer = stream.try_clone().expect("clone socket");
+    let mut reader = BufReader::new(stream);
+    assert_eq!(test_socket_read_line(&mut reader), "hello 1\n");
+    writer.write_all(b"ok hello\n").expect("hello ack");
+    let alias1 = wait_install_request(&mut reader, 1);
+    // Lost ack: dispatch must fail closed with an explicit reason and never
+    // execute the old command.
+    writer
+        .write_all(format!("dispatch {alias1}\n").as_bytes())
+        .expect("dispatch uncertain");
+    wait_file_contains(
+        &log_path,
+        "event dispatch_dropped reason=uncertain_generation",
+        "uncertain dispatch drop",
+    );
+    assert!(!proof_path.exists(), "lost-ack dispatch must not execute");
+    // Mismatched token ack is ignored while uncertainty remains.
+    writer
+        .write_all(b"ok install token=999 gen=1 records=2 native=1 aliases=1\n")
+        .expect("mismatched ack");
+    wait_file_contains(
+        &log_path,
+        "event install_response_stale token=999 expected=1",
+        "mismatched ack ignored",
+    );
+    writer
+        .write_all(format!("dispatch {alias1}\n").as_bytes())
+        .expect("dispatch uncertain 2");
+    thread::sleep(Duration::from_millis(50));
+    assert!(!proof_path.exists(), "mismatched ack must not install");
+    // Matching ack commits generation 1; external dispatch now works.
+    writer
+        .write_all(b"ok install token=1 gen=1 records=2 native=1 aliases=1\n")
+        .expect("matching ack");
+    wait_file_contains(
+        &log_path,
+        "event install_ok reload=0 gen=1 records=2 native=1 aliases=1 skipped=0 duplicate_shadows=0 token=1",
+        "initial ack commit",
+    );
+    writer
+        .write_all(format!("dispatch {alias1}\n").as_bytes())
+        .expect("dispatch A");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(&proof_path)
+        .unwrap_or_default()
+        .contains('A')
+    {
+        assert!(Instant::now() < deadline, "command A did not run");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Reload: new generation aliases differ and are withheld ack (lost ack).
+    fs::write(&config_path, &cmd_b).expect("config B");
+    let mut stdin = child.stdin.take().expect("adapter stdin");
+    stdin.write_all(b"reload\n").expect("reload command");
+    stdin.flush().expect("flush reload");
+    let alias2 = wait_install_request(&mut reader, 2);
+    assert_ne!(alias1, alias2, "aliases must never be reused");
+    // Old and new aliases both fail closed while generation 2 is uncertain.
+    writer
+        .write_all(format!("dispatch {alias1}\ndispatch {alias2}\n").as_bytes())
+        .expect("dispatch during lost reload ack");
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        fs::read_to_string(&proof_path)
+            .unwrap_or_default()
+            .matches('B')
+            .count(),
+        0,
+        "uncertain reload must not execute B"
+    );
+    assert_eq!(
+        fs::read_to_string(&proof_path)
+            .unwrap_or_default()
+            .matches('A')
+            .count(),
+        1,
+        "old alias must not re-execute during uncertainty"
+    );
+    // Delayed ack from the old generation is ignored; still fail closed.
+    writer
+        .write_all(b"ok install token=1 gen=1 records=2 native=1 aliases=1\n")
+        .expect("delayed old ack");
+    wait_file_contains(
+        &log_path,
+        "event install_response_duplicate token=1",
+        "delayed old ack ignored",
+    );
+    writer
+        .write_all(format!("dispatch {alias1}\n").as_bytes())
+        .expect("dispatch old while uncertain");
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        fs::read_to_string(&proof_path)
+            .unwrap_or_default()
+            .matches('A')
+            .count(),
+        1,
+        "old alias still disabled while uncertain"
+    );
+    // Matching generation-2 ack commits; old alias is unknown, new alias runs B.
+    writer
+        .write_all(b"ok install token=2 gen=2 records=2 native=1 aliases=1\n")
+        .expect("gen2 ack");
+    wait_file_contains(
+        &log_path,
+        "event install_ok reload=1 gen=2 records=2 native=1 aliases=1 skipped=0 duplicate_shadows=0 token=2",
+        "gen2 commit",
+    );
+    writer
+        .write_all(format!("dispatch {alias1}\ndispatch {alias2}\n").as_bytes())
+        .expect("dispatch old and new after gen2");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = fs::read_to_string(&proof_path).unwrap_or_default();
+        if text.matches('B').count() >= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "command B did not run: {text}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    wait_file_contains(
+        &log_path,
+        "event dispatch_dropped reason=unknown_alias",
+        "old alias unknown after reload",
+    );
+    assert_eq!(
+        fs::read_to_string(&proof_path)
+            .unwrap_or_default()
+            .matches('A')
+            .count(),
+        1,
+        "old alias must never resolve to a reloaded command"
+    );
+    // Interrupted/rejected third reload: matching error retains gen-2 map.
+    fs::write(&config_path, &cmd_c).expect("config C");
+    stdin.write_all(b"reload\n").expect("reload 3");
+    stdin.flush().expect("flush reload 3");
+    let alias3 = wait_install_request(&mut reader, 3);
+    assert_ne!(alias2, alias3);
+    writer
+        .write_all(b"err install token=3 reason=invalid_alias\n")
+        .expect("reject third reload");
+    wait_file_contains(
+        &log_path,
+        "event install_rejected token=3 reason=invalid_alias uncertain=0",
+        "third reload rejected",
+    );
+    wait_file_contains(
+        &log_path,
+        "event reload_error reason=invalid_alias",
+        "third reload error",
+    );
+    writer
+        .write_all(format!("dispatch {alias2}\n").as_bytes())
+        .expect("dispatch gen2 after rejection");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&proof_path)
+        .unwrap_or_default()
+        .matches('B')
+        .count()
+        < 2
+    {
+        assert!(
+            Instant::now() < deadline,
+            "retained gen2 alias did not run B"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        fs::read_to_string(&proof_path)
+            .unwrap_or_default()
+            .matches('C')
+            .count(),
+        0
+    );
+    // Duplicate ack of committed gen 2 is ignored and does not disturb state.
+    writer
+        .write_all(b"ok install token=2 gen=2 records=2 native=1 aliases=1\n")
+        .expect("duplicate ack");
+    wait_file_contains(
+        &log_path,
+        "event install_response_duplicate token=2",
+        "duplicate committed ack ignored",
+    );
+    stdin.write_all(b"quit\n").expect("quit adapter");
+    stdin.flush().expect("flush quit");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("adapter did not exit on quit");
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "lab-hooks")]
@@ -429,9 +1255,9 @@ fn locked_session_blocks_configured_bindings_and_alias_dispatch() {
     let ok = install_records(
         &mut client,
         1,
-        &["rec 64 28 alias c0", "rec 64 3 native workspace:1"],
+        &["rec 64 28 alias c1-1", "rec 64 3 native workspace:1"],
     );
-    assert!(ok.starts_with("ok install gen=1"));
+    assert!(ok.starts_with("ok install token=1 gen=1"));
 
     let mut lock =
         LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture connect");
@@ -477,7 +1303,7 @@ fn locked_session_blocks_configured_bindings_and_alias_dispatch() {
     );
     let (press, _) = shortcut(&sess, MOD_SUPER, 28);
     assert!(press.contains("consumed"));
-    assert_eq!(client.recv(), "dispatch c0\n");
+    assert_eq!(client.recv(), "dispatch c1-1\n");
     let status = sess.wait_status(
         |s| s.get("adapter_dispatch_queued") == Some(&"1".to_string()),
         T,

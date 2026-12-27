@@ -9,6 +9,7 @@
 //! is dropped and counted while native bindings and the last-known-good
 //! binding table remain active.
 
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
@@ -113,6 +114,13 @@ impl AdapterBridge {
         self.connection
             .as_ref()
             .is_some_and(|conn| conn.write_offset < conn.write_buf.len())
+    }
+
+    /// Whether a complete line remains buffered after the per-iteration batch.
+    pub(super) fn has_pending_lines(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|conn| conn.read_buf[..conn.read_len].contains(&b'\n'))
     }
 
     pub(super) fn match_action(&self, keycode: u32, depressed: u32) -> Option<BindingAction> {
@@ -241,9 +249,9 @@ impl AdapterBridge {
         }
     }
 
-    fn finish_rejected(&mut self, reason: &str) {
+    fn finish_rejected(&mut self, token: u64, reason: &str) {
         self.installs_rejected = self.installs_rejected.saturating_add(1);
-        let response = format!("err {reason}\n");
+        let response = format!("err install token={token} reason={reason}\n");
         self.respond(&response);
     }
 
@@ -252,7 +260,22 @@ impl AdapterBridge {
             return;
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
-        match parts.first().copied() {
+        let pending_open = self
+            .connection
+            .as_ref()
+            .is_some_and(|conn| conn.pending.is_some());
+        let command = parts.first().copied();
+        if pending_open && !matches!(command, Some("rec" | "end" | "install")) {
+            if let Some(pending) = self
+                .connection
+                .as_mut()
+                .and_then(|conn| conn.pending.as_mut())
+            {
+                pending.error = Some("unexpected_line");
+            }
+            return;
+        }
+        match command {
             Some("hello") => {
                 if parts.len() == 2 && parts[1] == "1" {
                     self.respond("ok hello\n");
@@ -261,23 +284,29 @@ impl AdapterBridge {
                 }
             }
             Some("install") => {
-                let parsed = match (parts.len(), parts.get(1), parts.get(2)) {
-                    (3, Some(token), Some(count)) => {
-                        token.parse::<u64>().ok().zip(count.parse::<usize>().ok())
-                    }
-                    _ => None,
+                let token = parts.get(1).and_then(|t| t.parse::<u64>().ok());
+                let count = parts.get(2).and_then(|c| c.parse::<usize>().ok());
+                let (token, expected, error) = match (parts.len(), token, count) {
+                    (3, Some(token), Some(count)) if count <= MAX_BINDINGS => (token, count, None),
+                    (3, Some(token), Some(_)) => (token, 0, Some("too_many_bindings")),
+                    (3, Some(token), None) => (token, 0, Some("invalid_install_header")),
+                    _ => (0, 0, Some("invalid_install_header")),
                 };
-                let (token, expected, error) = match parsed {
-                    Some((token, count)) if count <= MAX_BINDINGS => (token, count, None),
-                    Some((token, _)) => (token, 0, Some("too_many_bindings")),
-                    None => (0, 0, Some("invalid_install_header")),
-                };
+                let nested = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.pending.take())
+                    .is_some();
                 if let Some(conn) = self.connection.as_mut() {
                     conn.pending = Some(PendingInstall {
                         token,
                         expected,
                         records: Vec::with_capacity(expected.min(MAX_BINDINGS)),
-                        error,
+                        error: if nested {
+                            Some("nested_install")
+                        } else {
+                            error
+                        },
                     });
                 }
             }
@@ -287,7 +316,7 @@ impl AdapterBridge {
                     .as_mut()
                     .and_then(|conn| conn.pending.as_mut())
                 else {
-                    self.respond("err no_install\n");
+                    self.finish_rejected(0, "no_install");
                     return;
                 };
                 if pending.error.is_some() {
@@ -340,39 +369,39 @@ impl AdapterBridge {
                     .as_mut()
                     .and_then(|conn| conn.pending.take());
                 let Some(pending) = pending else {
-                    self.finish_rejected("no_install");
+                    self.finish_rejected(token.unwrap_or(0), "no_install");
                     return;
                 };
                 if let Some(reason) = pending.error {
-                    self.finish_rejected(reason);
+                    self.finish_rejected(pending.token, reason);
                     return;
                 }
-                let Some(token) = token else {
-                    self.finish_rejected("invalid_install_end");
+                let Some(end_token) = token else {
+                    self.finish_rejected(pending.token, "invalid_install_end");
                     return;
                 };
-                if pending.token != token {
-                    self.finish_rejected("install_token_mismatch");
+                if pending.token != end_token {
+                    self.finish_rejected(pending.token, "install_token_mismatch");
                     return;
                 }
                 if pending.records.len() != pending.expected {
-                    self.finish_rejected("record_count_mismatch");
+                    self.finish_rejected(pending.token, "record_count_mismatch");
                     return;
                 }
                 match self.bindings.install(pending.records) {
                     Ok(summary) => {
                         self.installs_ok = self.installs_ok.saturating_add(1);
                         let response = format!(
-                            "ok install gen={} records={} native={} aliases={}\n",
-                            summary.generation, summary.records, summary.native, summary.aliases
+                            "ok install token={} gen={} records={} native={} aliases={}\n",
+                            pending.token,
+                            summary.generation,
+                            summary.records,
+                            summary.native,
+                            summary.aliases
                         );
                         self.respond(&response);
                     }
-                    Err(err) => {
-                        self.installs_rejected = self.installs_rejected.saturating_add(1);
-                        let response = format!("err {}\n", err.label());
-                        self.respond(&response);
-                    }
+                    Err(err) => self.finish_rejected(pending.token, err.label()),
                 }
             }
             _ => self.respond("err unknown_command\n"),
@@ -381,61 +410,38 @@ impl AdapterBridge {
 
     pub(super) fn status_text(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!(
-            "adapter_socket={}\n",
-            if self.listener.is_some() {
-                "present"
-            } else {
-                "missing"
-            }
-        ));
-        out.push_str(&format!(
-            "adapter_connected={}\n",
+        let socket = if self.listener.is_some() {
+            "present"
+        } else {
+            "missing"
+        };
+        let _ = writeln!(out, "adapter_socket={socket}");
+        let _ = writeln!(
+            out,
+            "adapter_connected={}",
             u8::from(self.connection.is_some())
-        ));
-        out.push_str(&format!("adapter_accepted={}\n", self.accepted));
-        out.push_str(&format!("adapter_disconnects={}\n", self.disconnects));
-        out.push_str(&format!("adapter_installs_ok={}\n", self.installs_ok));
-        out.push_str(&format!(
-            "adapter_installs_rejected={}\n",
-            self.installs_rejected
-        ));
-        out.push_str(&format!(
-            "adapter_dispatch_queued={}\n",
-            self.dispatch_queued
-        ));
-        out.push_str(&format!(
-            "adapter_dispatch_dropped={}\n",
-            self.dispatch_dropped
-        ));
-        out.push_str(&format!(
-            "bindings_installed={}\n",
+        );
+        let _ = writeln!(out, "adapter_accepted={}", self.accepted);
+        let _ = writeln!(out, "adapter_disconnects={}", self.disconnects);
+        let _ = writeln!(out, "adapter_installs_ok={}", self.installs_ok);
+        let _ = writeln!(out, "adapter_installs_rejected={}", self.installs_rejected);
+        let _ = writeln!(out, "adapter_dispatch_queued={}", self.dispatch_queued);
+        let _ = writeln!(out, "adapter_dispatch_dropped={}", self.dispatch_dropped);
+        let _ = writeln!(
+            out,
+            "bindings_installed={}",
             u8::from(self.bindings.is_installed())
-        ));
-        out.push_str(&format!(
-            "bindings_records={}\n",
-            self.bindings.record_count()
-        ));
-        out.push_str(&format!(
-            "bindings_native={}\n",
-            self.bindings.native_count()
-        ));
-        out.push_str(&format!(
-            "bindings_aliases={}\n",
-            self.bindings.alias_count()
-        ));
-        out.push_str(&format!(
-            "bindings_generation={}\n",
-            self.bindings.generation()
-        ));
-        out.push_str(&format!(
-            "bindings_rejected={}\n",
-            self.bindings.rejected_count()
-        ));
-        out.push_str(&format!(
-            "bindings_last_error={}\n",
+        );
+        let _ = writeln!(out, "bindings_records={}", self.bindings.record_count());
+        let _ = writeln!(out, "bindings_native={}", self.bindings.native_count());
+        let _ = writeln!(out, "bindings_aliases={}", self.bindings.alias_count());
+        let _ = writeln!(out, "bindings_generation={}", self.bindings.generation());
+        let _ = writeln!(out, "bindings_rejected={}", self.bindings.rejected_count());
+        let _ = writeln!(
+            out,
+            "bindings_last_error={}",
             self.bindings.last_error().unwrap_or("-")
-        ));
+        );
         out
     }
 

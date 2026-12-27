@@ -6244,3 +6244,111 @@ integration or model is implemented.
 - **Reverse if:** adapter code is counted as zero or merged into trusted SLOC,
   adapter binary/RSS is omitted from deployment footprint, a Lua crate is
   added to Cargo.lock, or the separate budgets are relaxed without measurement.
+
+## D85 — Scheduled buffered adapter IPC, 1,024-binding ceiling and sorted fast lookup
+
+- **Context:** review P0 found that `adapter_ipc.rs` read at most 512 bytes but
+  serviced at most 16 lines per poll callback; complete lines remaining in the
+  read buffer after the kernel socket was drained could wait forever for a
+  readiness notification that never came. The prior 128-binding ceiling/linear
+  scan was also too small for a 1,024-record hard bound and did not measure
+  input lookup cost.
+- **Decision:** the event loop performs exactly one bounded nonblocking adapter
+  service pass per iteration (≤16 complete lines, 512-byte line cap, 8 KiB
+  write buffer); `has_pending_lines()` makes `next_timeout` return zero only
+  while a complete buffered line remains, so the next poll iteration (yielding
+  to other events) services the next bounded batch without waiting for new
+  socket readiness. Incomplete lines wait normally; no busy spin or blocking.
+  `MAX_BINDINGS = 1024` in adapter protocol and authority table. The line cap
+  still holds every valid line (max valid alias record ≤84 B incl. newline;
+  generated 1024-record install 28,204 B). Keycodes accepted are 1..=127 (the
+  static typing keymap plus standard input codes; the client XKB keymap stays
+  the smaller typing subset). Authority records are sorted at install by the
+  precomputed packed chord key `((modifiers & mask) << 8) | keycode` and
+  lookup is binary search, no linear scan; only a bounded ≤64-byte alias clone
+  allocates. Duplicate chords in one authority transaction stay rejected;
+  duplicate chords in one Lua load resolve last-wins in the adapter and are
+  counted.
+- **Measurements (fresh artifacts):** `shell-1798334318` fragmented install
+  fixtures at 127/128/129/251/1024 bindings completed without timeout
+  (28,204 B 1024 fixture, all lines processed; input dispatch with 1024
+  bindings median ~15 µs / max ~24–34 µs over 30 samples);
+  `bench-1798334509` 100,000 release lookups over 1024 records: mean 64.4 ns,
+  median 40 ns, p99 60 ns, max 1,903 ns; `test-1798334393` default suite
+  **296 passed / 31 ignored**; `lua-adapter-court-1798334335` PASS (73/15/58,
+  179 skips preserved).
+- **Budget:** authority SLOC stayed within the unchanged 26,500 ceiling by
+  consolidating the verbose status formatter (`26,447→26,461 / 26,500`, 39
+  headroom): `adapter_ipc.rs` raw 472→478 / SLOC 434→438,
+  `core/bindings.rs` raw 484→552 / SLOC 221→227, `session/mod.rs` raw
+  6,993→6,997 / SLOC 5,689→5,693. The separate adapter budget was raised
+  deliberately `1,400→1,600` for the D86 generation-bound alias transaction
+  state machine, measured **1,526 SLOC** (`pikes-compat-lua` 758 + `protocol`
+  768) vs 1,159 before; see D86/D84. No code moved out of the trusted count to
+  game it.
+- **Reverse if:** buffered complete lines can wait on a future readiness event;
+  lookup becomes linear again; the 1,024 ceiling or line caps are exceeded; or
+  invalid/unsupported declarations become silent partial installs.
+
+## D86 — Generation-bound aliases, token-correlated acknowledgements and whole-transaction rejection
+
+- **Context:** review P0 found `protocol.rs` derived aliases from reusable
+  positional indexes (`c0`, `c1`) and swapped the alias map after any install
+  response, so lost/delayed/mismatched acknowledgements or interrupted reloads
+  could leave adapter and authority disagreeing about a command. Malformed
+  multi-line install transactions also needed explicit whole-transaction
+  rejection distinct from per-declaration skips.
+- **Decision:** aliases are `c<nonce>-<token>-<index>` where `nonce` is a
+  process nonce (bounded `/dev/urandom`, time+pid fallback) and `token` is a
+  never-reused monotonic transaction token reserved per attempt. Authority
+  install/error replies echo the transaction token (`ok install token=..
+  gen=.. records=.. native=.. aliases=..` / `err install token=..
+  reason=..`). The adapter's bounded `AliasBook` swaps its alias map only on a
+  matching token/count/generation acknowledgement; while an install is
+  uncertain (sent/awaiting ack, lost ack/timeout, mismatched/malformed/
+  duplicate/stale response, or a prior ambiguous transaction) every external
+  dispatch is dropped with explicit `dispatch_dropped reason=uncertain_generation`
+  and never mapped to a command; native bindings remain unaffected. A clean
+  matching rejection retains the previously acknowledged map only when no
+  prior transaction was ambiguous; a subsequent matching success restores
+  consistency. Duplicate/stale responses are ignored and counted; one pending
+  alias view is bounded. Authority transactions are staged and validated
+  atomically at `end`; malformed/incomplete/inconsistent transactions (bad
+  header/token, nested install/truncated previous, unexpected line, missing
+  or extra end, token/count mismatch, invalid record/action/modifier/keycode/
+  alias/workspace, duplicate chord, >1024 records, oversize line/connection
+  drop) reject the entire transaction and keep last-known-good; unsupported
+  individual Lua declarations remain explicit adapter skips.
+- **Decision matrix / deterministic regressions:** `tests/compat_lua_adapter.rs`
+  covers pure `AliasBook` lost/delayed/mismatched/duplicate/inconsistent/
+  prior-ambiguous cases, alias non-reuse/process-nonce separation, and a real
+  adapter process against a fake authority socket (lost ack → fail-closed
+  dispatch, mismatched ack ignored, matching ack commits, reload withheld ack
+  → old/new alias drops, delayed old ack duplicate ignored, gen-2 ack commits,
+  old alias unknown / new alias executes, rejected third reload retains gen-2
+  map, duplicate ack ignored). It also covers the authority transaction
+  rejection matrix retaining last-known-good. `test-1798334393` green
+  (including `authority_rejects_malformed_install_transactions_and_keeps_last_known_good`,
+  `real_adapter_fails_closed_on_lost_delayed_and_mismatched_install_acks`,
+  `authority_fragmented_installs_complete_at_127_128_129_251_and_1024_bindings`),
+  `lua-adapter-court-1798334335` PASS.
+- **Reverse if:** any alias can be reused across transactions/processes; an
+  uncertain or old alias can execute a reloaded command; acknowledgement
+  tokens are not echoed/checked; a malformed transaction ever partially
+  installs; or external dispatch can block the authority/event loop.
+
+## D87 — Fallback court lock-label assertion matches current receipt semantics
+
+- **Context:** reviewer P0 found `tests/session_fallback_court.rs`
+  `assert_reauth_fail_closed(expect_between_polls)` accepted `last_lock_state`
+  as `unlocked | unknown` even though the test observes `unlocked` before the
+  authority locks and dies between supervisor polls; the receipt preserves the
+  last observed diagnostic label, and allowing `unknown` was stale/looser than
+  the actual semantics.
+- **Decision:** assert the exact observed receipt label `unlocked` while
+  retaining all fail-closed outcome/auth-reason/no-restart/no-fallback/proof
+  assertions: cached unlocked state is never trusted and the decision still
+  fails closed on the session-start latch. Fresh `session-fallback-court-1798334458`
+  **13/13 PASS**; safety invariants unchanged.
+- **Reverse if:** the assertion is weakened again to accept labels inconsistent
+  with the observed receipt, or any fail-closed check is removed.

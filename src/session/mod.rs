@@ -5498,6 +5498,9 @@ impl SessionState {
         if self.admission_phase == AdmissionPhase::PreAdmission {
             consider(now + admission::ADMISSION_POLL_INTERVAL);
         }
+        if self.adapter.has_pending_lines() {
+            consider(now);
+        }
         best.map(|b| b.saturating_duration_since(now))
     }
 
@@ -6348,7 +6351,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                         state.handle_control(Instant::now());
                     }
                     PollTarget::AdapterAccept => state.adapter_accept(),
-                    PollTarget::AdapterConn => state.adapter_service(),
+                    PollTarget::AdapterConn => {}
                     PollTarget::InputSourceAccept => {
                         state.handle_input_source_accept(Instant::now());
                     }
@@ -6373,6 +6376,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             state.drain_worker_outbound();
             state.service_control(Instant::now());
             state.service_input_source(Instant::now());
+            state.adapter_service();
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
             }

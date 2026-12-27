@@ -4267,6 +4267,80 @@ fn workload14_wm_static_multi_window_idle() {
 }
 
 #[test]
+fn configured_binding_lookup_with_1024_records_is_bounded() {
+    use pikes::core::bindings::{
+        BindingAction, BindingRecord, BindingTable, MAX_BINDINGS, MOD_ALLOWED_MASK,
+    };
+    use pikes::core::wm::WmCommand;
+    let masks = [1u32, 4, 5, 8, 9, 12, 13, 64, 65, 68, 69, 72, 73, 76, 77];
+    let mut records = Vec::with_capacity(MAX_BINDINGS);
+    let mut probes = Vec::with_capacity(MAX_BINDINGS);
+    'outer: for mask in masks {
+        for keycode in 1..=127u32 {
+            if records.len() == MAX_BINDINGS {
+                break 'outer;
+            }
+            records.push(BindingRecord {
+                keycode,
+                modifiers: mask,
+                action: if records.len() % 5 == 0 {
+                    BindingAction::DispatchAlias(format!("c0-1-{}", records.len()))
+                } else {
+                    BindingAction::Native(WmCommand::FocusNext)
+                },
+            });
+            probes.push((keycode, mask));
+        }
+    }
+    assert_eq!(records.len(), MAX_BINDINGS);
+    let mut table = BindingTable::new();
+    table
+        .install(records.clone())
+        .expect("install 1024 binding records");
+    for record in &records {
+        assert_eq!(
+            table.match_action(record.keycode, record.modifiers | (1 << 7)),
+            Some(record.action.clone())
+        );
+    }
+    let missing = (0..100_000u64).map(|i| {
+        let (keycode, mask) = probes[(i as usize) % probes.len()];
+        (keycode, mask)
+    });
+    let mut samples_ns = Vec::with_capacity(100_001);
+    let start = Instant::now();
+    let mut present_count = 0usize;
+    for (keycode, mask) in missing {
+        let t0 = Instant::now();
+        if table.match_action(keycode, mask).is_some() {
+            present_count += 1;
+        }
+        samples_ns.push(t0.elapsed().as_nanos() as u64);
+    }
+    let elapsed_ns = start.elapsed().as_nanos() as u64;
+    assert_eq!(present_count, 100_000);
+    assert_eq!(table.match_action(128, MOD_ALLOWED_MASK), None);
+
+    samples_ns.sort_unstable();
+    let median_ns = samples_ns[samples_ns.len() / 2];
+    let p99_ns = samples_ns[(samples_ns.len() * 99) / 100];
+    let max_ns = *samples_ns.last().unwrap();
+    println!(
+        "bench: configured_binding_lookup profile={} records=1024 lookups=100000 elapsed_ns={} mean_ns={:.1} median_ns={} p99_ns={} max_ns={} bounded=PASS",
+        profile_name(),
+        elapsed_ns,
+        elapsed_ns as f64 / samples_ns.len() as f64,
+        median_ns,
+        p99_ns,
+        max_ns
+    );
+    assert!(
+        median_ns < 10_000 && p99_ns < 100_000,
+        "1024-binding lookup regressed: median={median_ns}ns p99={p99_ns}ns"
+    );
+}
+
+#[test]
 fn control_plane_interference_bound() {
     // Conservative lab regression gate: sustained concurrent control-plane
     // reads (inspect/events/validate) must not stall frame presentation or

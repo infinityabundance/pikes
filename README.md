@@ -258,7 +258,7 @@ This is not a daily-driver compositor yet.
   `src/compat_adapter/{protocol.rs,hl_shim.lua}`, `src/core/bindings.rs`,
   `src/session/adapter_ipc.rs`, `tests/lua_adapter_court.rs`,
   `tests/compat_lua_adapter.rs`, `./lab/run lua-adapter-court`, `lab/lua_audit.sh`,
-  `docs/contracts.md` §37, D82–D84): the pinned system Lua 5.5.1 runs in a
+  `docs/contracts.md` §37, D82–D87): the pinned system Lua 5.5.1 runs in a
   separate adapter process/binary (never linked into the authority) over the
   unmodified pinned Omarchy `config/hypr/hyprland.lua` via a bounded recording
   `hl.*` shim. Measured audit (`shell-1798325806`): config loads `status=ok`,
@@ -274,9 +274,18 @@ This is not a daily-driver compositor yet.
   replay; lock isolates bindings; adapter kill keeps existing windows/native
   bindings and drops alias events bounded (<500 ms) with explicit counters;
   adapter restart/reload reinstall atomically and malformed/hostile configs
-  keep last-known-good (`lua-adapter-court-1798325968`, PASS 1/1). External
-  commands live only in the adapter; authority stores opaque alias tokens and
-  never interprets Lua/shell; agents use the native typed API, not Lua.
+  keep last-known-good (`lua-adapter-court-1798334335`, PASS 1/1). Complete
+  buffered adapter IPC lines are scheduled across bounded zero-timeout poll
+  iterations (no lost responses after the kernel socket drains), the binding
+  table supports a 1,024-record hard ceiling with sorted packed-key binary
+  search (release 100k lookups: mean 64.4 ns / p99 60 ns), aliases are
+  generation-bound/non-reused with token-echoed acknowledgements and
+  fail-closed dispatch uncertainty, and malformed/incomplete install
+  transactions reject the whole transaction while retaining last-known-good
+  (fragmented 127/128/129/251/1024 installs and lost/delayed/mismatched/duplicate
+  ack regressions in `test-1798334393`). External commands live only in the
+  adapter; authority stores opaque alias tokens and never interprets Lua/shell;
+  agents use the native typed API, not Lua.
 - **Canonical six-operation control protocol + reversible layout transaction
   vertical slice** (`src/core/control.rs`, `src/session/control_plane.rs`,
   `src/control_cli.rs`, `pikes capabilities|inspect|events|validate|apply|
@@ -335,25 +344,26 @@ This is not a daily-driver compositor yet.
 - **Permanent architecture budgets and presentation extraction** (`lab/budgets.env`,
   `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs`,
   `tests/perf_court.rs`, `docs/architecture-budget.md`,
-  `./lab/run budget`/`footprint`/`perf-court`, D67/D71/D73/D84):
-  executable regression gates for trusted production SLOC (26,447 SLOC/36
+  `./lab/run budget`/`footprint`/`perf-court`, D67/D71/D73/D84/D85/D86):
+  executable regression gates for trusted production SLOC (26,461 SLOC/36
   files; total ≤26,500, per-module ≤6,000, focused control budgets; external
-  real-Lua adapter measured separately: 1,159/1,400 Rust SLOC + 627/800 shim
-  lines + 1,845,608/580,856 B binary), authority ready RSS (4,708 KiB fresh vs
-  6,144 KiB budget; baseline 4,752 KiB), 400 ms idle CPU/context switches
+  real-Lua adapter measured separately: 1,526/1,600 Rust SLOC + 627/800 shim
+  lines + 1,958,472/594,104 B binary; adapter budget raised deliberately
+  1,400→1,600 for generation-bound alias transaction state), authority ready RSS (3,772 KiB fresh vs
+  6,144 KiB budget; baseline 3,904 KiB), 400 ms idle CPU/context switches
   (observed 0/0), steady-state arena allocations/copying (minflt 0, one slot
   per frame, zero retiring slots, exact snapshot volume), dependency count
-  (64 normal/70 all/125 lock packages), authority binary size (28,385,072 B
-  unstripped / 2,895,904 B stripped vs 30,000,000/3,145,728 B budgets), release control-plane interference outer safety ceilings (2
+  (64 normal/70 all/125 lock packages), authority binary size (28,308,232 B
+  unstripped / 2,887,576 B stripped vs 30,000,000/3,145,728 B budgets), release control-plane interference outer safety ceilings (2
   sustained readers; concurrent frame p99 within conservative 5×+50 ms bound;
   synthetic-key dispatch within 250 ms) and D73 tightened statistical targets
   (5 patterns × 5 interleaved paired trials: frame p50 delta ≤1 ms, p99 delta
   ≤2 ms, concurrent frame p99 ≤5 ms, input p99 ≤2 ms, control p99 ≤2 ms with
   0 errors, ≥1,000 frames/s and ≥5,000 control requests/s; observed worst
-  fresh frame p99 ~0.63 ms / input p99 ~0.48 ms / control p99 ~0.64 ms, zero
-  errors; fairness investigation found no material starvation and left D35
+  fresh frame p99 ~0.57 ms / input p99 ~0.53 ms / control p99 ~0.63 ms, zero
+  errors; 1024-binding release lookup mean 64.4 ns / p99 60 ns; fairness investigation found no material starvation and left D35
   budgets unchanged). Trusted authority artifact footprint is distinguished
-  from complete deployment footprint (split authority+worker RSS ~8.2 MiB idle)
+  from complete deployment footprint (split authority+worker RSS ~7.1 MiB idle)
   in `docs/architecture-budget.md`. Prose/schema descriptions and capabilities
   rendering live in presentation-only `src/core/control_presentation.rs`;
   typed validation and canonical JSON stay in the authority. These are lab
@@ -1605,7 +1615,7 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   measured empirically (`shell-1798325806`) and recorded in
   `docs/compatibility-audit.md` §5.1 and `docs/contracts.md` §37.
 - **Command:** `./lab/run lua-adapter-court` (`tests/lua_adapter_court.rs`,
-  feature `lock-fixture,lab-hooks`, `lua-adapter-court-1798325968`) **PASS 1/1**:
+  feature `lock-fixture,lab-hooks`, `lua-adapter-court-1798334335`) **PASS 1/1**:
   unmodified pinned config byte-identical copy + real Lua 5.5.1 load (252
   bind calls) → atomic 73 records (15 native/58 aliases, 179 explicit skips);
   Omarchy `SUPER+RETURN` → real foot window + typing; native configured
@@ -1614,11 +1624,27 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   lock isolation; adapter kill/restart; valid reload; malformed/loop/oversized
   config last-known-good. Audit command:
   `./lab/run shell -- sh /pikes/lab/lua_audit.sh` → `shell-1798325806`.
-- **Default suite:** `tests/compat_lua_adapter.rs` 7 tests + `core::bindings`
-  unit tests + `architecture_budget` 3 tests; fresh default suite **290
-  passed + 0 failed + 31 ignored** (`test-1798325858`). Budget/footprint:
-  `budget-1798325983` PASS, `footprint-1798326014` PASS (authority + adapter
-  footprints separate; deps unchanged).
+  D85/D86 hardening: scheduled buffered IPC (≤16 complete lines per bounded
+  iteration, zero-timeout continuation while a complete buffered line remains),
+  1,024-binding hard ceiling with sorted packed-key binary lookup, fragmented
+  installs at 127/128/129/251/1024 bindings, whole-transaction rejection with
+  last-known-good, generation-bound `c<nonce>-<token>-<index>` aliases and
+  token-echoed acks with fail-closed dispatch while installation status is
+  uncertain (pure `AliasBook` matrix + deterministic real-adapter lost/delayed/
+  mismatched/duplicate-ack process regression). Fallback-court assertion D87
+  asserts the observed `unlocked` diagnostic label without weakening
+  fail-closed checks (`session-fallback-court-1798334458` 13/13 PASS).
+- **Default suite:** `tests/compat_lua_adapter.rs` 11 tests + `core::bindings`
+  unit tests + `architecture_budget` 3 tests + `tests/bench.rs` 1024-binding
+  lookup measurement; fresh default suite **296 passed + 0 failed + 31
+  ignored** (`test-1798334393`), fixed `faults` **101/101 copy + 101/101 arena**
+  (`faults-1798334443`), all courts green, integrated smoke **1000/1000**
+  (`faults-extended-1798334548`). Budget/footprint: `budget-1798334522` PASS
+  (authority **26,461/26,500 SLOC**, `session/mod.rs` 6,997/7,000 raw; adapter
+  **1,526/1,600 SLOC**, budget deliberately raised 1,400→1,600; authority
+  binary 28,308,232 B / 2,887,576 B stripped, adapter 1,958,472 B / 594,104 B;
+  ready RSS 3,772 KiB), `footprint-1798334545` PASS (hook strings absent;
+  baseline RSS 3,904 KiB; deps unchanged 64/70/125).
 - **Honest open gates / non-claims:** bounded config-load/keybinding slice
   only — no full Omarchy config semantics (window rules, monitors, layers,
   animations, curves, gestures, env effects, timers, arbitrary Lua callbacks,
@@ -1922,7 +1948,7 @@ tests/
   control_plane.rs       # default-suite canonical control protocol: capabilities/CLI parity, inspect all targets + surface --explain, validate purity/prediction, stale/apply/events/rollback lifecycle, recovery, byte-exact restore, locked/no-wm/hostile/bounds/fairness, A→B→A presentation supersession, lock-before-presentation, pending confirmation across renderer restart
   control_plane_court.rs # ignored P1 court: real foot reversible slice + deterministic fixtures, worker recovery, byte-exact rollback pixels, supersession/window-gone, hostile/bounded requests, stalled readers, A→B→A and lock-before-presentation presentation supersession (run via ./lab/run control-plane-court)
   diagnose.rs            # default-suite canonical `diagnose` schema/alignment, session id/state generation, committed-vs-verified lock evidence, recovery counters, stalled-ctl responsiveness and schema-driven export-fixture tests
-  session_fallback_court.rs # ignored P0 contract court (11 scenarios): fresh-auth startup fallback/env ownership, reauth after lock/session start, missed probe preservation, retirement proof, fallback failure, authorized hung termination, spawn-failed taxonomy, unique per-launch runtime namespace (run via ./lab/run session-fallback-court)
+  session_fallback_court.rs # ignored P0 contract court (13 scenarios): fresh-auth startup fallback/env ownership, reauth after lock/session start, missed probe preservation, retirement proof, fallback failure, authorized hung termination, spawn-failed taxonomy, unique per-launch runtime namespace, early-exit proof and retention (run via ./lab/run session-fallback-court)
   faults.rs              # seeded 100+ recovery court + FD/RSS trends
   faults_extended.rs     # ignored 100,000-recovery headless, WM-enabled and integrated new-path suites (suites, shards, duration cap, receipts)
   accelerated_gl.rs      # feature-gated software-GL pixel oracle, recovery court, control timing

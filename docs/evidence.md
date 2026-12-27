@@ -6803,3 +6803,181 @@ storage are now implemented).
   terminal-list environment substitution and fixture shell; external command
   side effects are trusted-config/adapter-owned and not transactional; no
   new AI/model operation and agents use the native typed API, not Lua.
+
+## Record: scheduled adapter IPC, 1024-binding lookup, generation-bound aliases/token acks, transaction rejection and fallback assertion fix (D85–D87, working tree on e08b651)
+
+- **Code state:** working tree on `e08b651` changes
+  `src/session/adapter_ipc.rs` (bounded per-iteration service, complete-line
+  backlog hook, whole-transaction rejection/nested/unexpected-line handling,
+  token-echoing `ok install token=.. gen=..` / `err install token=.. reason=..`,
+  compact status formatter), `src/core/bindings.rs` (MAX_BINDINGS=1024,
+  keycodes 1..=127, sorted packed-key binary search, duplicate/validation
+  cleanup), `src/session/mod.rs` (2-line bounded adapter-service scheduling:
+  zero-timeout while complete buffered lines remain, one service pass per
+  iteration, no busy spin/blocking), `src/compat_adapter/protocol.rs`
+  (1024 ceiling, AliasBook generation/ack state machine, strict token-echo
+  response/error parsers, generation-bound alias prefixes),
+  `src/bin/pikes-compat-lua.rs` (process nonce, never-reused attempt token,
+  token-correlated reply handling, fail-closed uncertain-dispatch logging,
+  late/duplicate/stale ack handling), `tests/compat_lua_adapter.rs` (fragmented
+  127/128/129/251/1024 installs, transaction rejection matrix, pure alias/ack
+  matrix, deterministic real-adapter fake-authority lost/delayed/mismatched/
+  duplicate-ack process regression, 1024-binding input-dispatch sample),
+  `tests/session_fallback_court.rs` (exact observed `unlocked` label assertion),
+  `tests/bench.rs` (1024-binding lookup benchmark), `lab/budgets.env` (adapter
+  budget 1,600 with measured justification), docs. `hl_shim.lua` unchanged;
+  no new crate/dependency (deps 64 normal/70 all/125 lock); no Lua linkage in
+  authority; six-op control plane/diagnose schema unchanged; no new model/AI
+  operation. All commands ran only inside the bounded offline unprivileged
+  Docker lab through `./lab/run ...`.
+- **IPC buffering/scheduling design:** `service()` reads up to 512 bytes and
+  services at most 16 complete lines per event-loop iteration. When complete
+  lines remain in the read buffer after that batch (including after the
+  kernel socket has been drained), `has_pending_lines()` makes `next_timeout`
+  return zero and the loop runs one bounded service pass per iteration (the
+  previous per-poll readiness-only callback could strand buffered lines).
+  Incomplete lines wait normally for more socket data; zero timeout occurs
+  only while a complete buffered line exists; no busy spin or blocking.
+  Line caps: 512-byte line (max valid alias record ≤84 B incl. newline;
+  generated 1024-record fixture 28,204 B), 8 KiB write buffer, ≤1024 records.
+- **Capacity / lookup implementation and measurements:** `MAX_BINDINGS=1024`
+  in adapter protocol and authority table; accepted keycodes 1..=127 (static
+  typing keymap plus standard input codes up to 127; client XKB keymap remains
+  the smaller typing subset). Authority records are sorted at install by
+  `((modifiers & mask) << 8) | keycode`; lookup is binary search (native path
+  no allocation; alias path bounded ≤64-byte clone). Duplicate chords in one
+  authority transaction remain rejected (whole transaction); adapter Lua-load
+  duplicate chords remain last-wins and counted. Fragmented install matrix
+  (`shell-1798334318`, chunks 7/29/131/3/257 bytes with deliberate 1 ms sleeps):
+
+  | Bindings | Wire bytes | Elapsed (incl. chunk sleeps) | Result |
+  |---|---|---|---|
+  | 127 | 3,472 | 14.8 ms | `ok install token=.. gen=1 records=127`; status applied |
+  | 128 | 3,498 | 14.8 ms | `ok install token=.. gen=2 records=128`; status applied |
+  | 129 | 3,524 | 14.8 ms | `ok install token=.. gen=3 records=129`; status applied |
+  | 251 | 6,836 | 28.3 ms | `ok install token=.. gen=4 records=251`; status applied |
+  | 1,024 | 28,204 | 115.8 ms | `ok install token=.. gen=5 records=1024 native=1023 aliases=1`; alias chord dispatched, native chord consumed with no adapter dispatch, all lines processed |
+
+  Release lookup microbench (`bench-1798334509`, 100,000 samples over 1024
+  records): mean **64.4 ns**, median **40 ns**, p99 **60 ns**, max **1,903 ns**
+  (diagnostic bounded assertion median <10 µs, p99 <100 µs); end-to-end lab
+  synthetic-key ctl dispatch with 1024 installed bindings
+  (`shell-1798334318`, 30 samples): median **15 µs**, max **24 µs**.
+- **Alias non-reuse / token-ack / fail-closed matrix (D86):** aliases are
+  `c<process-nonce>-<never-reused-attempt-token>-<index>`. Pure `AliasBook`
+  test (`test-1798334393`): unacknowledged/lost-ack dispatch → explicit
+  `uncertain_generation` drop; mismatched token → stale ignored; delayed old
+  ack → duplicate ignored; matching ack commits generation/counts; old alias
+  after reload → `unknown_alias`, never new command; consistent matching
+  rejection with no prior ambiguity keeps old map; error for a later
+  transaction after an earlier ambiguity stays uncertain; later matching
+  success recovers; inconsistent response counts do not swap; different
+  process nonces never collide. Deterministic real `pikes-compat-lua` process
+  regression with a fake authority socket and shim-output fixture
+  (`real_adapter_fails_closed_on_lost_delayed_and_mismatched_install_acks` in
+  `test-1798334393`):
+
+  | Case | Observed policy |
+  |---|---|
+  | Initial install token 1 ack withheld | `dispatch alias1` logged `dispatch_dropped reason=uncertain_generation`; command A not executed |
+  | Mismatched ack token 999 | `install_response_stale token=999 expected=1`; still uncertain; dispatch dropped |
+  | Matching ack token 1 gen 1 counts 2/1/1 | `install_ok reload=0 gen=1 ... token=1`; command A executed once |
+  | Reload B token 2 ack withheld (aliases differ) | old and new aliases both dropped uncertain; B not run; A not re-run |
+  | Delayed old ack token 1 while awaiting token 2 | `install_response_duplicate token=1`; still uncertain; old alias does not execute |
+  | Matching ack token 2 gen 2 | `install_ok reload=1 gen=2 ... token=2`; old alias → `unknown_alias` drop; new alias executes B; A remains once |
+  | Third reload token 3 rejected `err install token=3 reason=invalid_alias` | `install_rejected token=3 reason=invalid_alias uncertain=0`; gen-2 map retained (B executes again), C never runs |
+  | Duplicate ack token 2 after commit | `install_response_duplicate token=2`; state unchanged |
+
+- **Whole-transaction rejection vs unsupported declarations (D86):**
+  `authority_rejects_malformed_install_transactions_and_keeps_last_known_good`
+  (`test-1798334393`) covers nested install/missing end, unexpected line in
+  middle, token mismatch, invalid end token, short/extra record count,
+  invalid record/action/modifier/keycode/alias/workspace, count 1025, duplicate
+  chord, invalid header, extra end, out-of-transaction rec/end, unknown command,
+  truncated connection close and oversized line/connection drop: every case
+  returns one token-echoing error and leaves generation 1 records 2
+  (1 native/1 alias) intact; last-known-good alias still dispatches and
+  existing/native paths continue. Unsupported individual Lua declarations
+  remain explicit adapter skips (73 records/179 skips unchanged).
+- **Fallback court state-label assertion fix (D87):**
+  `assert_reauth_fail_closed(expect_between_polls=true)` in
+  `tests/session_fallback_court.rs` previously accepted `last_lock_state` as
+  `unlocked | unknown` although the test waits for observed `unlocked` before
+  locking and killing the authority between polls. It now asserts the exact
+  observed receipt label `unlocked` while keeping all fail-closed
+  outcome/auth-reason/no-restart/no-fallback/proof assertions (cached unlocked
+  state is never trusted). Fresh `session-fallback-court-1798334458` **13/13
+  PASS**; safety semantics unchanged.
+- **Budget / footprint / complete deployment (fresh):** authority remained
+  within the unchanged 26,500 ceiling at **26,461/26,500 SLOC** (36 files;
+  +14 net vs 26,447 after consolidating verbose status formatting;
+  `adapter_ipc.rs` raw 472→478 / SLOC 434→438, `core/bindings.rs` raw 484→552 /
+  SLOC 221→227, `session/mod.rs` raw 6,993→6,997 / SLOC 5,689→5,693, budget
+  7,000 raw); adapter budget deliberately raised 1,400→1,600 for D86's alias
+  transaction state machine, measured **1,526/1,600 SLOC** (`pikes-compat-lua`
+  758, `protocol.rs` 768) vs 1,159 baseline; shim 627/800. `budget-1798334522`
+  PASS: authority binary 28,308,232 B unstripped / 2,887,576 B stripped (vs
+  D84 28,385,072/2,895,904), adapter binary 1,958,472 B / 594,104 B stripped
+  (vs D84 1,845,608/580,856, no Lua linkage), deps 64/70/125, ready RSS 3,772
+  KiB, idle 0 ns/0 switches, arena minflt 0 / 5,200 slots / 0 retiring /
+  384,000,000 snapshot bytes, interference 618 ok/0 err with frame p50/p99
+  138.3/273.4 → 175.6/231.6 µs (allowed 51,367.2 µs) and input p99 24.2→50.8 µs
+  (limit 250,000 µs), perf court PASS (`budget-1798334522`). `footprint-1798334545`
+  PASS: baseline RSS 3,904 KiB, all checked hook strings ABSENT, hook flags
+  rejected, prod ctl hook `err unknown command`, diagnose/schema/export yes,
+  supervisor fail-closed exit 3/auth_required/unknown, `budget_verdict=yes`.
+  Perf court `perf-court-1798334492` PASS: worst pooled frame p50 delta 208.4 µs
+  / worst-trial 215.7 µs, frame p99 delta 407.4/424.9 µs, frame p99
+  521.7/568.2 µs, input p99 508.0/525.3 µs, control p99 599.6/628.0 µs, 0
+  errors, min 2,926.3 frames/s and 25,876.1 control req/s. Bench
+  `bench-1798334509` **16/16** PASS (4.27 s; idle budget PASS; new lookup line).
+  Complete deployment footprint: authority stripped 2,887,576 B + external
+  adapter stripped 594,104 B + system `/usr/sbin/lua` + user config home;
+  split idle authority+worker RSS ~3,872+3,224 KiB (`bench-1798334509`
+  workload5), adapter court busy 2,368 KiB/5 FDs
+  (`lua-adapter-court-1798334335`). Trusted and deployment footprints are
+  reported separately, not conflated.
+- **Commands actually run (fresh artifacts; all inside bounded offline lab):**
+
+  | Command | Result | Fresh artifact / notes |
+  |---|---|---|
+  | `./lab/run doctor` | **PASS** | `doctor-1798334714`; 4 GiB/0 swap/2 CPU/256 PID, isolation, image/rustc/Omarchy/Lua pins |
+  | `./lab/run fmt-fix` / `./lab/run fmt` | **PASS** | `fmt-fix-1798334392`, `fmt-1798334701` |
+  | `./lab/run clippy` (default) | **PASS** | `clippy-1798334702` |
+  | `./lab/run shell -- cargo clippy --locked --offline --features lock-fixture,lab-hooks,accelerated-gl --all-targets -- -D warnings` | **PASS** | `shell-1798334708` |
+  | `./lab/run test` | **PASS** | **296 passed / 0 failed / 31 ignored** (`test-1798334393`; lib 125, bench 16, compat_lua_adapter 11, authority_boundary 14, architecture_budget 3, etc.) |
+  | `./lab/run faults` | **PASS** | copy **101/101** + arena **101/101** (`faults-1798334443`; fd 15→15, RSS delta 68/4 KiB) |
+  | `./lab/run app-court` / `wm-court` / `layer-court` / `lock-court` | **PASS** | 2/2, 2/2, 2/2, 4/4 (`app-court-1798334449`, `wm-court-1798334450`, `layer-court-1798334451`, `lock-court-1798334451`) |
+  | `./lab/run control-plane-court` / `omarchy-court` / `session-fallback-court` / `fallback-court` | **PASS** | 4/4, 1/1, **13/13**, 7/7 (`control-plane-court-1798334456`, `omarchy-court-1798334457`, `session-fallback-court-1798334458`, `fallback-court-1798334467`) |
+  | `./lab/run lua-adapter-court` | **PASS** | 1/1, 3.43 s `lua-adapter-court-1798334335`: real Lua 5.5.1 pinned config 73/15/58, 179 skips, foot/typing, native zero-dispatch, worker kills/reloads/adapter restart/gen 5 restore; authority FDs 12/22/22, RSS 6,100–8,556 KiB; adapter2 RSS 2,368 KiB/5 FDs |
+  | `./lab/run perf-court` | **PASS** | `perf-court-1798334492` (numbers above) |
+  | `./lab/run bench` | **PASS** | **16/16** `bench-1798334509`; includes `configured_binding_lookup ... mean_ns=64.4 median_ns=40 p99_ns=60` |
+  | `./lab/run budget` | **PASS** | `budget-1798334522` (SLOC/binary/RSS/idle/arena/interference/perf above) |
+  | `./lab/run footprint` | **PASS** | `footprint-1798334545` (numbers above; hook strings absent) |
+  | `./lab/run faults-extended --suite integrated --shard 0 --shards 100 --debug --timeout 1200 --max-seconds 180` | **PASS** | bounded smoke **1000/1000**, 7 courts, wall 11,997 ms, `forbidden_frames_total=0` (`faults-extended-1798334548`) |
+  | `./lab/run drm-session-court --count 2 --max-seconds 60` | **PASS (TCG guest)** | `drm-session-court-1798334567`: 2 recoveries, 5 verified frames, exact 640×480 XRGB8888 oracle, boundaries idle/submit, disconnect-during-paused-recovery, fd growth 0, RSS 4,704→6,408 KiB; labeled synthetic QEMU TCG VKMS/virtio-gpu, not physical/R2/R3 |
+  | full 100,000-recovery headless/WM/integrated campaigns | **NOT RUN** | recovery/epoch/fencing/worker-IPC state machines unchanged; event-loop adapter service scheduling changed (bounded IPC only), covered by 1000/1000 integrated smoke + 101×2 faults + in-process 1024-bound tests + all courts + short guest court; full campaign remains a separate gate |
+  | compat-court / compat-gate | **NOT RUN this change** | latest remain `compat-court-1798324429` / `compat-gate-1798324464`; release gate remains honestly FAIL (53 required, 13 match, 40 failed); no compatibility row newly claimed |
+
+- **What this proves:** buffered complete adapter lines are no longer stranded
+  after a kernel socket drain; a 1024-binding table is bounded, installable
+  over fragmented 512-byte reads and binary-searched with measured sub-100 ns
+  release lookup; malformed/incomplete/inconsistent transactions reject whole
+  and retain last-known-good; aliases are generation-bound/non-reused; token
+  correlation and fail-closed uncertainty ensure lost/delayed/mismatched/
+  duplicate acknowledgements never execute a wrong command (native bindings
+  unaffected); the fallback court's observed diagnostic state label assertion
+  matches receipt semantics without weakening fail-closed safety; trusted
+  authority budget unchanged, adapter budget deliberately adjusted with
+  measured justification.
+- **Honest non-claims / remaining open gates:** no full Omarchy/Lua config
+  semantics (window rules/monitors/layers/animations/curves/gestures/env/
+  timers/arbitrary callbacks/autostart/hyprctl/IPC/Quickshell/PAM/Xwayland/
+  portals/clipboard/IME); no Lua 5.4 claim; no physical GPU/DRM/KMS/input/
+  seat/login; no LLM/model/diagnostic process or network path; the 1,024
+  ceiling/line caps are bounded fixed limits, not an unbounded binding store;
+  external command side effects remain trusted-config/adapter-owned and not
+  transactional; alias uncertainty drops external dispatches until a matching
+  acknowledgement/reload resolves them (native actions continue); lab and
+  guest court results are synthetic/software and not production hardware/
+  real-time/SLO evidence.

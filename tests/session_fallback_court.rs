@@ -460,13 +460,16 @@ fn assert_reauth_fail_closed(
         Some("0")
     );
     if expect_between_polls {
+        // The test observed unlocked before acquiring the lock between polls;
+        // the receipt must still show that last observed diagnostic label
+        // while the decision fails closed on the session-start latch.
         let lock_state = receipt
             .get("last_lock_state")
             .map(String::as_str)
             .unwrap_or("-");
-        assert!(
-            matches!(lock_state, "unlocked" | "unknown"),
-            "lock acquisition should have happened between supervisor polls, last_lock_state={lock_state}"
+        assert_eq!(
+            lock_state, "unlocked",
+            "last observed lock label should remain unlocked (cached unlocked state is never trusted)"
         );
     }
     assert!(!run.dir("authority-2").exists(), "no automatic restart");
