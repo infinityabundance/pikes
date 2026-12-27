@@ -21,16 +21,18 @@ use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_lay
 };
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{
-    wl_buffer, wl_data_device, wl_data_device_manager, wl_data_source, wl_keyboard, wl_output,
-    wl_pointer, wl_seat, wl_surface, wl_touch,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_source,
+    wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat, wl_subcompositor, wl_subsurface,
+    wl_surface, wl_touch,
 };
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    get_role, give_role, with_states, CompositorClientState, CompositorHandler, CompositorState,
-    SurfaceAttributes,
+    get_parent, get_role, give_role, with_states, BufferAssignment, CompositorClientState,
+    CompositorHandler, CompositorState, RegionUserData, SubsurfaceUserData, SurfaceAttributes,
+    SurfaceUserData,
 };
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::shm::{ShmHandler, ShmState};
@@ -41,20 +43,32 @@ use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v
 use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::{
     self, ExtSessionLockV1,
 };
+use wayland_protocols::xdg::decoration::zv1::server::zxdg_decoration_manager_v1::{
+    self, ZxdgDecorationManagerV1,
+};
+use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::{
+    self, ZxdgToplevelDecorationV1,
+};
+use wayland_protocols::xdg::shell::server::xdg_popup::{self, XdgPopup};
 use wayland_protocols::xdg::shell::server::xdg_positioner::{self, XdgPositioner};
 use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{
-    bounded_label, LayerSurfaceRecord, LockRequestDecision, PikesClientData, SessionState,
-    XdgSurfaceRecord, MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
+    bounded_label, DecorationRecord, LayerSurfaceRecord, LockRequestDecision, PikesClientData,
+    SessionState, XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
 };
 use crate::core::input::{InputDelta, InputRect, InputResult, InputState, Modifiers};
 use crate::core::journal::{JournalEvent, SeatEventKind};
 use crate::core::layer::{
     Anchor, KeyboardInteractivity, LayerKind, LayerState, Margins, MAX_EXCLUSIVE_ZONE,
     MAX_LAYER_SURFACES, MAX_MARGIN, MAX_NAMESPACE_LEN,
+};
+use crate::core::surface::WindowGeometry;
+use crate::core::surface::{
+    valid_adjustment, valid_anchor, valid_gravity, Positioner, ADJUST_NONE, ANCHOR_NONE,
+    GRAVITY_NONE,
 };
 use crate::core::wm::match_keybinding;
 use crate::core::{ConnectionId, Layer, SurfaceKey, MAX_SURFACE_DIM};
@@ -76,6 +90,11 @@ pub(super) const DATA_DEVICE_MANAGER_VERSION: u32 = 3;
 /// and `on_demand` keyboard interactivity (since 4). Version 5
 /// (`set_exclusive_edge`) is intentionally not advertised.
 pub(super) const LAYER_SHELL_VERSION: u32 = 4;
+/// Advertised `zxdg_decoration_manager_v1` version. Pikes negotiates
+/// client-side decorations only; its gaps/borders are compositor spacing, not
+/// server-side titlebars.
+pub(super) const DECORATION_VERSION: u32 = 1;
+pub(super) const DECORATION_MODE_CLIENT_SIDE: u32 = 1;
 
 /// Synthetic single-seat identifier, not backed by a physical device.
 const SEAT_NAME: &str = "pikes-seat0";
@@ -399,6 +418,10 @@ pub(super) fn create_layer_shell_global(dh: &DisplayHandle) {
     let _ = dh.create_global::<SessionState, ZwlrLayerShellV1, ()>(LAYER_SHELL_VERSION, ());
 }
 
+pub(super) fn create_decoration_global(dh: &DisplayHandle) {
+    let _ = dh.create_global::<SessionState, ZxdgDecorationManagerV1, ()>(DECORATION_VERSION, ());
+}
+
 impl CompositorHandler for SessionState {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -427,6 +450,18 @@ impl CompositorHandler for SessionState {
         };
         self.surface_keys.insert(surface.id(), key);
         self.surfaces.insert(key, surface.clone());
+    }
+
+    fn new_subsurface(&mut self, surface: &wl_surface::WlSurface, parent: &wl_surface::WlSurface) {
+        let (Some(child_key), Some(parent_key)) = (
+            self.surface_keys.get(&surface.id()).copied(),
+            self.surface_keys.get(&parent.id()).copied(),
+        ) else {
+            return;
+        };
+        if let Err(err) = self.hierarchy_register_subsurface(child_key, parent_key) {
+            self.set_last_error(format!("subsurface registration rejected: {err}"));
+        }
     }
 
     fn commit(&mut self, surface: &wl_surface::WlSurface) {
@@ -701,6 +736,18 @@ impl SessionState {
         surface.is_alive().then_some(surface)
     }
 
+    pub(super) fn note_user_serial(&mut self, serial: u32) {
+        if serial == 0 {
+            return;
+        }
+        if !self.user_serials.contains(&serial) {
+            self.user_serials.push_back(serial);
+            while self.user_serials.len() > 32 {
+                self.user_serials.pop_front();
+            }
+        }
+    }
+
     fn keys_array(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.input.keys_down().len() * 4);
         for key in self.input.keys_down() {
@@ -822,6 +869,7 @@ impl SessionState {
             if let Some(surface) = self.live_surface(new) {
                 for keyboard in targets {
                     let serial = self.input.next_serial();
+                    self.note_user_serial(serial);
                     let keys = self.keys_array();
                     keyboard.enter(serial, &surface, keys);
                     self.send_keyboard_modifiers(&keyboard);
@@ -858,6 +906,7 @@ impl SessionState {
                 if let Some((x, y)) = self.input.pointer_local(new) {
                     for (id, pointer) in &targets {
                         let serial = self.input.next_serial();
+                        self.note_user_serial(serial);
                         pointer.enter(serial, &surface, f64::from(x), f64::from(y));
                         if let Some(record) =
                             self.pointers.iter_mut().find(|record| &record.id == id)
@@ -964,6 +1013,15 @@ impl SessionState {
         keycode: u32,
         pressed: bool,
     ) -> Result<InputResult, String> {
+        if pressed
+            && keycode == 1
+            && !self.input.lock_active()
+            && self.hierarchy.topmost_grabbing_popup().is_some()
+        {
+            self.dismiss_grabbing_popups();
+            self.bump_state_generation();
+            return Ok(InputResult::Consumed);
+        }
         if self.config.wm_enabled && !self.input.lock_active() {
             let result = if pressed {
                 self.input.press_key(keycode)
@@ -999,6 +1057,7 @@ impl SessionState {
                 let targets = self.keyboard_targets(focus.connection);
                 for keyboard in targets {
                     let serial = self.input.next_serial();
+                    self.note_user_serial(serial);
                     let state = if pressed {
                         wl_keyboard::KeyState::Pressed
                     } else {
@@ -1022,6 +1081,7 @@ impl SessionState {
                 let targets = self.keyboard_targets(focus.connection);
                 for keyboard in targets {
                     let serial = self.input.next_serial();
+                    self.note_user_serial(serial);
                     let state = if pressed {
                         wl_keyboard::KeyState::Pressed
                     } else {
@@ -1064,6 +1124,7 @@ impl SessionState {
             .move_pointer(x, y)
             .map_err(|err| err.to_string())?;
         self.apply_input_delta(delta);
+        self.sync_hierarchy_pointer_input();
         Ok(())
     }
 
@@ -1072,7 +1133,25 @@ impl SessionState {
         button: u32,
         pressed: bool,
     ) -> Result<InputResult, String> {
-        if pressed {
+        if pressed && !self.input.lock_active() {
+            let mut dismissed = false;
+            while let Some(grab_key) = self.hierarchy.topmost_grabbing_popup() {
+                let (px, py) = self.input.pointer_position();
+                let inside = self.core.scene.get(&grab_key).is_some_and(|layer| {
+                    let rect =
+                        InputRect::new(layer.x, layer.y, layer.tile_width, layer.tile_height);
+                    rect.contains(px, py)
+                });
+                if inside {
+                    break;
+                }
+                self.dismiss_popup(grab_key);
+                dismissed = true;
+            }
+            if dismissed {
+                self.bump_state_generation();
+                return Ok(InputResult::Consumed);
+            }
             let delta = self.input.click_focus();
             self.apply_input_delta(delta);
         }
@@ -1089,6 +1168,7 @@ impl SessionState {
                 let targets = self.pointer_targets(focus.connection);
                 for (_, pointer) in targets {
                     let serial = self.input.next_serial();
+                    self.note_user_serial(serial);
                     let state = if pressed {
                         wl_pointer::ButtonState::Pressed
                     } else {
@@ -1156,7 +1236,8 @@ fn keymap_memfd() -> std::io::Result<(File, u32)> {
 }
 
 /*
- * Minimal xdg-shell v1/v2 subset.
+ * Minimal xdg-shell v3 subset: toplevels, popups, positioners and window
+ * geometry. Subsurfaces and decoration negotiation are implemented below.
  */
 
 pub struct XdgWmBaseData;
@@ -1168,6 +1249,16 @@ pub struct XdgSurfaceData {
 
 pub struct XdgToplevelData {
     pub wl_surface: wl_surface::WlSurface,
+}
+
+pub struct XdgPopupData {
+    pub wl_surface: wl_surface::WlSurface,
+}
+
+pub struct DecorationManagerData;
+
+pub struct ToplevelDecorationData {
+    pub wl_surface: Option<wl_surface::WlSurface>,
 }
 
 impl GlobalDispatch<XdgWmBase, (), SessionState> for SessionState {
@@ -1185,7 +1276,7 @@ impl GlobalDispatch<XdgWmBase, (), SessionState> for SessionState {
 
 impl Dispatch<XdgWmBase, XdgWmBaseData, SessionState> for SessionState {
     fn request(
-        _state: &mut SessionState,
+        state: &mut SessionState,
         _client: &Client,
         wm_base: &XdgWmBase,
         request: xdg_wm_base::Request,
@@ -1196,16 +1287,29 @@ impl Dispatch<XdgWmBase, XdgWmBaseData, SessionState> for SessionState {
         match request {
             xdg_wm_base::Request::Destroy => {}
             xdg_wm_base::Request::CreatePositioner { id } => {
-                data_init.init(id, ());
+                let positioner = data_init.init(id, ());
+                state
+                    .positioners
+                    .insert(positioner.id(), Positioner::default());
             }
             xdg_wm_base::Request::GetXdgSurface { id, surface } => {
-                data_init.init(
+                if get_role(&surface).is_some()
+                    || state
+                        .xdg_surface_map
+                        .values()
+                        .any(|surface_id| *surface_id == surface.id())
+                {
+                    wm_base.post_error(xdg_wm_base::Error::Role, "surface already has a role");
+                    return;
+                }
+                let xdg_surface = data_init.init(
                     id,
                     XdgSurfaceData {
-                        wl_surface: surface,
+                        wl_surface: surface.clone(),
                         wm_base: wm_base.clone(),
                     },
                 );
+                state.xdg_surface_map.insert(xdg_surface.id(), surface.id());
             }
             xdg_wm_base::Request::Pong { serial: _ } => {}
             _ => {}
@@ -1215,14 +1319,102 @@ impl Dispatch<XdgWmBase, XdgWmBaseData, SessionState> for SessionState {
 
 impl Dispatch<XdgPositioner, (), SessionState> for SessionState {
     fn request(
-        _state: &mut SessionState,
+        state: &mut SessionState,
         _client: &Client,
-        _positioner: &XdgPositioner,
-        _request: xdg_positioner::Request,
+        positioner: &XdgPositioner,
+        request: xdg_positioner::Request,
         _data: &(),
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, SessionState>,
     ) {
+        if matches!(request, xdg_positioner::Request::Destroy) {
+            state.positioners.remove(&positioner.id());
+            return;
+        }
+        let Some(record) = state.positioners.get_mut(&positioner.id()) else {
+            return;
+        };
+        match request {
+            xdg_positioner::Request::SetSize { width, height } => {
+                if width <= 0 || height <= 0 {
+                    positioner.post_error(
+                        xdg_positioner::Error::InvalidInput,
+                        "positioner size must be positive",
+                    );
+                    return;
+                }
+                record.width = width;
+                record.height = height;
+            }
+            xdg_positioner::Request::SetAnchorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if width < 0 || height < 0 {
+                    positioner.post_error(
+                        xdg_positioner::Error::InvalidInput,
+                        "anchor rect size must be nonnegative",
+                    );
+                    return;
+                }
+                record.anchor_x = x;
+                record.anchor_y = y;
+                record.anchor_width = width;
+                record.anchor_height = height;
+            }
+            xdg_positioner::Request::SetAnchor { anchor } => match anchor {
+                WEnum::Value(value) if valid_anchor(value as u32) => record.anchor = value as u32,
+                _ => {
+                    positioner.post_error(xdg_positioner::Error::InvalidInput, "invalid anchor");
+                    record.anchor = ANCHOR_NONE;
+                }
+            },
+            xdg_positioner::Request::SetGravity { gravity } => match gravity {
+                WEnum::Value(value) if valid_gravity(value as u32) => record.gravity = value as u32,
+                _ => {
+                    positioner.post_error(xdg_positioner::Error::InvalidInput, "invalid gravity");
+                    record.gravity = GRAVITY_NONE;
+                }
+            },
+            xdg_positioner::Request::SetConstraintAdjustment {
+                constraint_adjustment,
+            } => match constraint_adjustment {
+                WEnum::Value(value) if valid_adjustment(value.bits()) => {
+                    record.adjustment = value.bits()
+                }
+                _ => {
+                    positioner.post_error(
+                        xdg_positioner::Error::InvalidInput,
+                        "invalid constraint adjustment",
+                    );
+                    record.adjustment = ADJUST_NONE;
+                }
+            },
+            xdg_positioner::Request::SetOffset { x, y } => {
+                record.offset_x = x;
+                record.offset_y = y;
+            }
+            xdg_positioner::Request::SetReactive => record.reactive = true,
+            xdg_positioner::Request::SetParentSize {
+                parent_width,
+                parent_height,
+            } => record.parent_size = Some((parent_width, parent_height)),
+            xdg_positioner::Request::SetParentConfigure { serial } => {
+                record.parent_configure = Some(serial)
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &XdgPositioner,
+        _data: &(),
+    ) {
+        state.positioners.remove(&resource.id());
     }
 }
 
@@ -1236,17 +1428,22 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
         _dh: &DisplayHandle,
         data_init: &mut DataInit<'_, SessionState>,
     ) {
+        let surface_id = data.wl_surface.id();
         match request {
             xdg_surface::Request::Destroy => {
-                if state.xdg_records.remove(&data.wl_surface.id()).is_some() {
+                if state.xdg_records.remove(&surface_id).is_some() {
                     xdg_surface.post_error(
                         xdg_surface::Error::DefunctRoleObject,
-                        "xdg_surface destroyed before its toplevel role",
+                        "xdg_surface destroyed before its role",
                     );
                 }
+                state.xdg_surface_map.remove(&xdg_surface.id());
+                state.on_xdg_surface_gone(&surface_id);
             }
             xdg_surface::Request::GetToplevel { id } => {
-                if give_role(&data.wl_surface, "xdg_toplevel").is_err() {
+                if state.xdg_records.contains_key(&surface_id)
+                    || give_role(&data.wl_surface, "xdg_toplevel").is_err()
+                {
                     data.wm_base
                         .post_error(xdg_wm_base::Error::Role, "surface already has a role");
                     return;
@@ -1257,11 +1454,21 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                         wl_surface: data.wl_surface.clone(),
                     },
                 );
+                let Some(key) = state.surface_keys.get(&surface_id).copied() else {
+                    return;
+                };
+                state.hierarchy_register_toplevel(key);
+                state.toplevel_map.insert(toplevel.id(), surface_id.clone());
                 state.xdg_records.insert(
-                    data.wl_surface.id(),
+                    surface_id,
                     XdgSurfaceRecord {
                         xdg_surface: xdg_surface.clone(),
-                        toplevel,
+                        wm_base: data.wm_base.clone(),
+                        role_kind: XdgRoleKind::Toplevel,
+                        toplevel: Some(toplevel),
+                        popup: None,
+                        pending_geometry: None,
+                        committed_geometry: None,
                         initial_configure_sent: false,
                         serial: 0,
                         acked_serial: None,
@@ -1276,22 +1483,118 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                     },
                 );
             }
-            xdg_surface::Request::GetPopup { .. } => {
-                // Popups are outside the M0 slice; reject explicitly rather
-                // than pretending to configure an unsupported surface.
-                data.wm_base.post_error(
-                    xdg_wm_base::Error::InvalidSurfaceState,
-                    "popups unsupported in M0",
+            xdg_surface::Request::GetPopup {
+                id,
+                parent,
+                positioner,
+            } => {
+                if state.xdg_records.contains_key(&surface_id)
+                    || give_role(&data.wl_surface, "xdg_popup").is_err()
+                {
+                    data.wm_base
+                        .post_error(xdg_wm_base::Error::Role, "surface already has a role");
+                    return;
+                }
+                let Some(parent) = parent else {
+                    data.wm_base.post_error(
+                        xdg_wm_base::Error::InvalidPopupParent,
+                        "popup parent surface required",
+                    );
+                    return;
+                };
+                let Some(parent_surface_id) = state.xdg_surface_map.get(&parent.id()).cloned()
+                else {
+                    data.wm_base.post_error(
+                        xdg_wm_base::Error::InvalidPopupParent,
+                        "popup parent is not a live xdg_surface",
+                    );
+                    return;
+                };
+                let Some(parent_key) = state.surface_keys.get(&parent_surface_id).copied() else {
+                    data.wm_base.post_error(
+                        xdg_wm_base::Error::InvalidPopupParent,
+                        "popup parent has no surface",
+                    );
+                    return;
+                };
+                let Some(positioner_state) = state.positioners.get(&positioner.id()).cloned()
+                else {
+                    data.wm_base
+                        .post_error(xdg_wm_base::Error::InvalidPositioner, "invalid positioner");
+                    return;
+                };
+                if !positioner_state.complete() {
+                    data.wm_base.post_error(
+                        xdg_wm_base::Error::InvalidPositioner,
+                        "incomplete positioner",
+                    );
+                    return;
+                }
+                let Some(key) = state.surface_keys.get(&surface_id).copied() else {
+                    return;
+                };
+                if let Err(reason) =
+                    state.hierarchy_register_popup(key, parent_key, positioner_state)
+                {
+                    let error = if reason.contains("parent") {
+                        xdg_wm_base::Error::InvalidPopupParent
+                    } else {
+                        xdg_wm_base::Error::InvalidSurfaceState
+                    };
+                    data.wm_base.post_error(error, reason);
+                    return;
+                }
+                let popup = data_init.init(
+                    id,
+                    XdgPopupData {
+                        wl_surface: data.wl_surface.clone(),
+                    },
                 );
+                state.xdg_records.insert(
+                    surface_id,
+                    XdgSurfaceRecord {
+                        xdg_surface: xdg_surface.clone(),
+                        wm_base: data.wm_base.clone(),
+                        role_kind: XdgRoleKind::Popup,
+                        toplevel: None,
+                        popup: Some(popup),
+                        pending_geometry: None,
+                        committed_geometry: None,
+                        initial_configure_sent: false,
+                        serial: 0,
+                        acked_serial: None,
+                        configured: false,
+                        configured_size: None,
+                        configured_active: false,
+                        configured_fullscreen: false,
+                        configured_tiled: false,
+                        wm_base_version: data.wm_base.version(),
+                        title: String::new(),
+                        app_id: String::new(),
+                    },
+                );
+                state.bump_state_generation();
             }
-            xdg_surface::Request::SetWindowGeometry { width, height, .. } => {
-                if state.xdg_records.contains_key(&data.wl_surface.id()) {
+            xdg_surface::Request::SetWindowGeometry {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(record) = state.xdg_records.get_mut(&surface_id) {
                     if width <= 0 || height <= 0 {
                         xdg_surface.post_error(
                             xdg_surface::Error::InvalidSize,
                             "window geometry width/height must be positive",
                         );
+                        return;
                     }
+                    record.pending_geometry = Some(WindowGeometry {
+                        x,
+                        y,
+                        width: width as u32,
+                        height: height as u32,
+                    });
                 } else {
                     xdg_surface.post_error(
                         xdg_surface::Error::NotConstructed,
@@ -1300,24 +1603,23 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                 }
             }
             xdg_surface::Request::AckConfigure { serial } => {
-                let Some(record) = state.xdg_records.get_mut(&data.wl_surface.id()) else {
+                let Some(record) = state.xdg_records.get_mut(&surface_id) else {
                     xdg_surface.post_error(
                         xdg_surface::Error::NotConstructed,
                         "xdg_surface must have a role",
                     );
                     return;
                 };
-                // Serial numbers are nonzero and strictly increasing per surface.
-                // A valid ack references a configure that was sent and has not
-                // been consumed by an earlier ack (an ack consumes the referenced
-                // serial and every earlier configure serial). Unknown, zero,
-                // duplicate or stale serials raise invalid_serial.
                 let valid = serial != 0
                     && serial <= record.serial
                     && record.acked_serial.is_none_or(|acked| serial > acked);
                 if valid {
                     record.acked_serial = Some(serial);
                     record.configured = true;
+                    let is_popup = record.role_kind == XdgRoleKind::Popup;
+                    if is_popup {
+                        state.handle_popup_ack_configure(&surface_id, serial);
+                    }
                 } else {
                     xdg_surface.post_error(
                         xdg_surface::Error::InvalidSerial,
@@ -1332,10 +1634,13 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
     fn destroyed(
         state: &mut SessionState,
         _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        _resource: &XdgSurface,
+        resource: &XdgSurface,
         data: &XdgSurfaceData,
     ) {
-        state.xdg_records.remove(&data.wl_surface.id());
+        let surface_id = data.wl_surface.id();
+        state.xdg_surface_map.remove(&resource.id());
+        state.xdg_records.remove(&surface_id);
+        state.on_xdg_surface_gone(&surface_id);
     }
 }
 
@@ -1376,13 +1681,133 @@ impl Dispatch<XdgToplevel, XdgToplevelData, SessionState> for SessionState {
                 }
             }
             wayland_protocols::xdg::shell::server::xdg_toplevel::Request::Destroy => {
-                state.xdg_records.remove(&data.wl_surface.id());
-                if let Some(key) = state.surface_keys.get(&data.wl_surface.id()).copied() {
+                let surface_id = data.wl_surface.id();
+                state.xdg_records.remove(&surface_id);
+                state.toplevel_map.remove(&_toplevel.id());
+                if let Some(decoration) = state.decoration_records.remove(&surface_id) {
+                    decoration.decoration.post_error(
+                        zxdg_toplevel_decoration_v1::Error::Orphaned,
+                        "xdg_toplevel destroyed before its decoration",
+                    );
+                }
+                if let Some(key) = state.surface_keys.get(&surface_id).copied() {
                     state.on_xdg_toplevel_destroy(key);
+                }
+                state.on_xdg_surface_gone(&surface_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &XdgToplevel,
+        data: &XdgToplevelData,
+    ) {
+        state.toplevel_map.remove(&resource.id());
+        let surface_id = data.wl_surface.id();
+        if state.xdg_records.remove(&surface_id).is_some() {
+            if let Some(key) = state.surface_keys.get(&surface_id).copied() {
+                state.on_xdg_toplevel_destroy(key);
+            }
+            state.on_xdg_surface_gone(&surface_id);
+        }
+    }
+}
+
+impl Dispatch<XdgPopup, XdgPopupData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        popup_resource: &XdgPopup,
+        request: xdg_popup::Request,
+        data: &XdgPopupData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        let surface_id = data.wl_surface.id();
+        let Some(key) = state.surface_keys.get(&surface_id).copied() else {
+            return;
+        };
+        let Some(wm_base) = state
+            .xdg_records
+            .get(&surface_id)
+            .map(|record| record.wm_base.clone())
+        else {
+            return;
+        };
+        match request {
+            xdg_popup::Request::Destroy => {
+                if !state.popup_is_topmost(key) {
+                    wm_base.post_error(
+                        xdg_wm_base::Error::NotTheTopmostPopup,
+                        "popup destroyed out of order",
+                    );
+                    return;
+                }
+                let _ = state.destroy_popup_cleanup(key);
+                state.xdg_records.remove(&surface_id);
+            }
+            xdg_popup::Request::Grab { seat: _, serial } => {
+                if let Err((code, message)) = state.handle_popup_grab(key, serial) {
+                    popup_resource.post_error(code, message);
+                }
+            }
+            xdg_popup::Request::Reposition { positioner, token } => {
+                if popup_resource.version() < 3 {
+                    return;
+                }
+                let Some(positioner_state) = state.positioners.get(&positioner.id()).cloned()
+                else {
+                    wm_base.post_error(xdg_wm_base::Error::InvalidPositioner, "invalid positioner");
+                    return;
+                };
+                if !positioner_state.complete() {
+                    wm_base.post_error(
+                        xdg_wm_base::Error::InvalidPositioner,
+                        "incomplete positioner",
+                    );
+                    return;
+                }
+                if let Err((error, message)) =
+                    state.handle_popup_reposition(key, positioner_state, token)
+                {
+                    wm_base.post_error(error, message);
                 }
             }
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _resource: &XdgPopup,
+        data: &XdgPopupData,
+    ) {
+        let surface_id = data.wl_surface.id();
+        if let Some(record) = state.xdg_records.get_mut(&surface_id) {
+            record.popup = None;
+        }
+    }
+}
+
+impl std::fmt::Debug for XdgPopupData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("XdgPopupData")
+    }
+}
+
+impl std::fmt::Debug for DecorationManagerData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DecorationManagerData")
+    }
+}
+
+impl std::fmt::Debug for ToplevelDecorationData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToplevelDecorationData")
     }
 }
 
@@ -1401,6 +1826,185 @@ impl std::fmt::Debug for XdgSurfaceData {
 impl std::fmt::Debug for XdgToplevelData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("XdgToplevelData")
+    }
+}
+
+impl GlobalDispatch<ZxdgDecorationManagerV1, (), SessionState> for SessionState {
+    fn bind(
+        _state: &mut SessionState,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZxdgDecorationManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        data_init.init(resource, DecorationManagerData);
+    }
+}
+
+impl SessionState {
+    fn send_decoration_mode(&mut self, surface_id: &ObjectId, mode: u32) {
+        let Some(record) = self.decoration_records.get_mut(surface_id) else {
+            return;
+        };
+        if record.last_sent_mode == Some(mode) {
+            return;
+        }
+        record.last_sent_mode = Some(mode);
+        let decoration = record.decoration.clone();
+        decoration.configure(if mode == 2 {
+            zxdg_toplevel_decoration_v1::Mode::ServerSide
+        } else {
+            zxdg_toplevel_decoration_v1::Mode::ClientSide
+        });
+    }
+
+    pub(super) fn bump_xdg_configure_serial(&mut self, surface_id: &ObjectId) {
+        let Some(record) = self.xdg_records.get_mut(surface_id) else {
+            return;
+        };
+        record.serial = record.serial.wrapping_add(1);
+        if record.serial == 0 {
+            record.serial = 1;
+        }
+        record.xdg_surface.configure(record.serial);
+    }
+}
+
+impl Dispatch<ZxdgDecorationManagerV1, DecorationManagerData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        _manager: &ZxdgDecorationManagerV1,
+        request: zxdg_decoration_manager_v1::Request,
+        _data: &DecorationManagerData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            zxdg_decoration_manager_v1::Request::Destroy => {}
+            zxdg_decoration_manager_v1::Request::GetToplevelDecoration { id, toplevel } => {
+                let wl_surface = toplevel
+                    .data::<XdgToplevelData>()
+                    .map(|data| data.wl_surface.clone());
+                let decoration = data_init.init(
+                    id,
+                    ToplevelDecorationData {
+                        wl_surface: wl_surface.clone(),
+                    },
+                );
+                let Some(surface) = wl_surface else {
+                    return;
+                };
+                let surface_id = surface.id();
+                if state.decoration_records.contains_key(&surface_id) {
+                    decoration.post_error(
+                        zxdg_toplevel_decoration_v1::Error::AlreadyConstructed,
+                        "toplevel already has a decoration",
+                    );
+                    return;
+                }
+                let has_buffer = with_states(&surface, |states| {
+                    let mut cache = states.cached_state.get::<SurfaceAttributes>();
+                    matches!(cache.pending().buffer, Some(BufferAssignment::NewBuffer(_)))
+                        || matches!(cache.current().buffer, Some(BufferAssignment::NewBuffer(_)))
+                });
+                let mapped = state
+                    .surface_keys
+                    .get(&surface_id)
+                    .is_some_and(|key| state.core.scene.contains_key(key));
+                if has_buffer || mapped {
+                    decoration.post_error(
+                        zxdg_toplevel_decoration_v1::Error::UnconfiguredBuffer,
+                        "toplevel already has a buffer",
+                    );
+                    return;
+                }
+                state.decoration_records.insert(
+                    surface_id.clone(),
+                    DecorationRecord {
+                        decoration,
+                        last_sent_mode: None,
+                        requested_mode: None,
+                    },
+                );
+                state.send_decoration_mode(&surface_id, DECORATION_MODE_CLIENT_SIDE);
+                state.bump_state_generation();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZxdgToplevelDecorationV1, ToplevelDecorationData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        decoration: &ZxdgToplevelDecorationV1,
+        request: zxdg_toplevel_decoration_v1::Request,
+        data: &ToplevelDecorationData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        let Some(surface_id) = data.wl_surface.as_ref().map(|surface| surface.id()) else {
+            return;
+        };
+        match request {
+            zxdg_toplevel_decoration_v1::Request::Destroy => {
+                state.decoration_records.remove(&surface_id);
+            }
+            zxdg_toplevel_decoration_v1::Request::SetMode { mode } => {
+                let mode_value = match mode {
+                    WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => 1u32,
+                    WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => 2u32,
+                    WEnum::Value(_) | WEnum::Unknown(_) => {
+                        decoration.post_error(
+                            zxdg_toplevel_decoration_v1::Error::InvalidMode,
+                            "invalid decoration mode",
+                        );
+                        return;
+                    }
+                };
+                if let Some(record) = state.decoration_records.get_mut(&surface_id) {
+                    record.requested_mode = Some(mode_value);
+                }
+                // Pikes never draws server-side titlebars: the effective mode
+                // remains client_side; respond to the request deterministically.
+                state.send_decoration_mode(&surface_id, DECORATION_MODE_CLIENT_SIDE);
+                if state
+                    .xdg_records
+                    .get(&surface_id)
+                    .is_some_and(|record| record.initial_configure_sent)
+                {
+                    state.bump_xdg_configure_serial(&surface_id);
+                }
+            }
+            zxdg_toplevel_decoration_v1::Request::UnsetMode => {
+                if let Some(record) = state.decoration_records.get_mut(&surface_id) {
+                    record.requested_mode = None;
+                }
+                state.send_decoration_mode(&surface_id, DECORATION_MODE_CLIENT_SIDE);
+                if state
+                    .xdg_records
+                    .get(&surface_id)
+                    .is_some_and(|record| record.initial_configure_sent)
+                {
+                    state.bump_xdg_configure_serial(&surface_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _resource: &ZxdgToplevelDecorationV1,
+        data: &ToplevelDecorationData,
+    ) {
+        if let Some(surface_id) = data.wl_surface.as_ref().map(|surface| surface.id()) {
+            state.decoration_records.remove(&surface_id);
+        }
     }
 }
 
@@ -2017,6 +2621,153 @@ impl Dispatch<ExtSessionLockSurfaceV1, SessionLockSurfaceData, SessionState> for
     }
 }
 
-smithay::delegate_compositor!(SessionState);
+impl SessionState {
+    fn subsurface_reorder(
+        &mut self,
+        subsurface: &wl_subsurface::WlSubsurface,
+        data: &SubsurfaceUserData,
+        sibling: &wl_surface::WlSurface,
+        above: bool,
+    ) {
+        let Some(child_key) = self.surface_keys.get(&data.surface().id()).copied() else {
+            return;
+        };
+        let Some(parent_surface) = get_parent(data.surface()) else {
+            return;
+        };
+        let Some(parent_key) = self.surface_keys.get(&parent_surface.id()).copied() else {
+            return;
+        };
+        let Some(sibling_key) = self.surface_keys.get(&sibling.id()).copied() else {
+            subsurface.post_error(
+                wl_subsurface::Error::BadSurface,
+                "provided surface is not a sibling or parent",
+            );
+            return;
+        };
+        if let Err(reason) =
+            self.hierarchy
+                .reorder_subsurface(child_key, sibling_key, parent_key, above)
+        {
+            subsurface.post_error(wl_subsurface::Error::BadSurface, reason);
+        }
+    }
+}
+
+impl Dispatch<wl_subcompositor::WlSubcompositor, (), SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        client: &Client,
+        subcompositor: &wl_subcompositor::WlSubcompositor,
+        request: wl_subcompositor::Request,
+        data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        if let wl_subcompositor::Request::GetSubsurface {
+            surface, parent, ..
+        } = &request
+        {
+            if surface.id() == parent.id() {
+                subcompositor.post_error(
+                    wl_subcompositor::Error::BadParent,
+                    "subsurface parent equals child",
+                );
+                return;
+            }
+            let mut ancestor = Some(parent.clone());
+            while let Some(current) = ancestor {
+                if current.id() == surface.id() {
+                    subcompositor.post_error(
+                        wl_subcompositor::Error::BadParent,
+                        "subsurface parent is a descendant",
+                    );
+                    return;
+                }
+                ancestor = get_parent(&current);
+            }
+            if let Some(parent_key) = state.surface_keys.get(&parent.id()).copied() {
+                let limit_hit = match state.hierarchy.nodes.get(&parent_key) {
+                    Some(node) => {
+                        node.sub_children.len() >= crate::session::surface::MAX_HIERARCHY_CHILDREN
+                            || state.hierarchy.nodes.len()
+                                >= crate::session::surface::MAX_HIERARCHY_NODES
+                    }
+                    None => {
+                        state.hierarchy.nodes.len() + state.hierarchy.pending_len()
+                            >= crate::session::surface::MAX_HIERARCHY_NODES
+                    }
+                };
+                if limit_hit {
+                    subcompositor.post_error(
+                        wl_subcompositor::Error::BadSurface,
+                        "subsurface hierarchy limit reached",
+                    );
+                    return;
+                }
+            }
+        }
+        <CompositorState as Dispatch<wl_subcompositor::WlSubcompositor, (), SessionState>>::request(
+            state,
+            client,
+            subcompositor,
+            request,
+            data,
+            dh,
+            data_init,
+        );
+    }
+}
+
+impl Dispatch<wl_subsurface::WlSubsurface, SubsurfaceUserData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        client: &Client,
+        subsurface: &wl_subsurface::WlSubsurface,
+        request: wl_subsurface::Request,
+        data: &SubsurfaceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            wl_subsurface::Request::PlaceAbove { sibling } => {
+                state.subsurface_reorder(subsurface, data, &sibling, true);
+            }
+            wl_subsurface::Request::PlaceBelow { sibling } => {
+                state.subsurface_reorder(subsurface, data, &sibling, false);
+            }
+            other => {
+                <CompositorState as Dispatch<
+                    wl_subsurface::WlSubsurface,
+                    SubsurfaceUserData,
+                    SessionState,
+                >>::request(state, client, subsurface, other, data, dh, data_init);
+            }
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &wl_subsurface::WlSubsurface,
+        data: &SubsurfaceUserData,
+    ) {
+        <CompositorState as Dispatch<
+            wl_subsurface::WlSubsurface,
+            SubsurfaceUserData,
+            SessionState,
+        >>::destroyed(state, client_id, resource, data);
+        if let Some(key) = state.surface_keys.get(&data.surface().id()).copied() {
+            state.on_subsurface_gone(key);
+        }
+    }
+}
+
+smithay::reexports::wayland_server::delegate_global_dispatch!(SessionState: [wl_compositor::WlCompositor: ()] => CompositorState);
+smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_compositor::WlCompositor: ()] => CompositorState);
+smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_surface::WlSurface: SurfaceUserData] => CompositorState);
+smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_region::WlRegion: RegionUserData] => CompositorState);
+smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_callback::WlCallback: ()] => CompositorState);
+smithay::reexports::wayland_server::delegate_global_dispatch!(SessionState: [wl_subcompositor::WlSubcompositor: ()] => CompositorState);
 smithay::delegate_shm!(SessionState);
 smithay::delegate_output!(SessionState);

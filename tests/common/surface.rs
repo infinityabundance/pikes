@@ -1,0 +1,1392 @@
+//! Real Wayland SHM client fixture for the surface hierarchy (xdg popups,
+//! wl_subsurfaces, xdg window geometry and xdg-decoration negotiation). It
+//! never auto-acknowledges configures so tests control the configure/ack/buffer
+//! ordering explicitly, and it tracks pointer/keyboard events for input tests.
+#![allow(dead_code)]
+
+use super::make_memfd;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
+
+pub fn pattern_pixels(tag: u8, width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let b = tag.wrapping_add((x & 0x3f) as u8);
+            let g = tag.wrapping_add((y & 0x3f) as u8);
+            let r = tag.wrapping_add((((x / 16) + (y / 16)) & 0x3f) as u8);
+            out.extend_from_slice(&[b, g, r, 0xFF]);
+        }
+    }
+    out
+}
+
+/// One solid or patterned layer for the independent clipped/scrolled scene
+/// oracle. `(x, y, tile_w, tile_h)` is the destination window rectangle,
+/// `(src_x, src_y)` the buffer pixel mapped to its origin.
+pub struct OracleLayer {
+    pub x: i32,
+    pub y: i32,
+    pub tile_w: u32,
+    pub tile_h: u32,
+    pub src_x: i32,
+    pub src_y: i32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub clip: Option<(i32, i32, u32, u32)>,
+    pub pixels: Vec<u8>,
+}
+
+impl OracleLayer {
+    pub fn solid(x: i32, y: i32, width: u32, height: u32, color: [u8; 4]) -> Self {
+        Self {
+            x,
+            y,
+            tile_w: width,
+            tile_h: height,
+            src_x: 0,
+            src_y: 0,
+            src_w: width,
+            src_h: height,
+            clip: None,
+            pixels: super::solid_pixels(color, width, height),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn window(
+        x: i32,
+        y: i32,
+        tile_w: u32,
+        tile_h: u32,
+        src_x: i32,
+        src_y: i32,
+        src_w: u32,
+        src_h: u32,
+        pixels: Vec<u8>,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            tile_w,
+            tile_h,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            clip: None,
+            pixels,
+        }
+    }
+
+    pub fn clipped(mut self, x: i32, y: i32, width: u32, height: u32) -> Self {
+        self.clip = Some((x, y, width, height));
+        self
+    }
+}
+
+/// Independent prediction of the output for an ordered bottom-to-top layer list
+/// with window geometry source offsets and parent clipping.
+pub fn expected_scene(layers: &[OracleLayer]) -> Vec<u8> {
+    expected_scene_sized(layers, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+}
+
+pub fn expected_scene_sized(layers: &[OracleLayer], out_w: u32, out_h: u32) -> Vec<u8> {
+    let mut out = crate::common::expected_empty_output_sized(out_w, out_h);
+    for layer in layers {
+        let start_x = i64::from(layer.x) - i64::from(layer.src_x);
+        let start_y = i64::from(layer.y) - i64::from(layer.src_y);
+        let mut x0 = i64::from(layer.x).max(start_x).max(0);
+        let mut y0 = i64::from(layer.y).max(start_y).max(0);
+        let mut x1 =
+            (i64::from(layer.x) + i64::from(layer.tile_w)).min(start_x + i64::from(layer.src_w));
+        let mut y1 =
+            (i64::from(layer.y) + i64::from(layer.tile_h)).min(start_y + i64::from(layer.src_h));
+        x1 = x1.min(i64::from(out_w));
+        y1 = y1.min(i64::from(out_h));
+        if let Some((cx, cy, cw, ch)) = layer.clip {
+            x0 = x0.max(i64::from(cx));
+            y0 = y0.max(i64::from(cy));
+            x1 = x1.min(i64::from(cx) + i64::from(cw));
+            y1 = y1.min(i64::from(cy) + i64::from(ch));
+        }
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        for oy in y0..y1 {
+            for ox in x0..x1 {
+                let sx = (ox - start_x) as usize;
+                let sy = (oy - start_y) as usize;
+                let si = (sy * layer.src_w as usize + sx) * 4;
+                let di = ((oy as usize) * out_w as usize + ox as usize) * 4;
+                if si + 4 <= layer.pixels.len() {
+                    out[di..di + 4].copy_from_slice(&layer.pixels[si..si + 4]);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct PositionerSpec {
+    pub width: i32,
+    pub height: i32,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub anchor_w: i32,
+    pub anchor_h: i32,
+    pub anchor: u32,
+    pub gravity: u32,
+    pub adjustment: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub reactive: bool,
+}
+
+impl Default for PositionerSpec {
+    fn default() -> Self {
+        Self {
+            width: 40,
+            height: 30,
+            anchor_x: 0,
+            anchor_y: 0,
+            anchor_w: 10,
+            anchor_h: 10,
+            anchor: 8,  // bottom_right
+            gravity: 8, // bottom_right
+            adjustment: 0,
+            offset_x: 0,
+            offset_y: 0,
+            reactive: false,
+        }
+    }
+}
+
+fn client_anchor(value: u32) -> xdg_positioner::Anchor {
+    match value {
+        1 => xdg_positioner::Anchor::Top,
+        2 => xdg_positioner::Anchor::Bottom,
+        3 => xdg_positioner::Anchor::Left,
+        4 => xdg_positioner::Anchor::Right,
+        5 => xdg_positioner::Anchor::TopLeft,
+        6 => xdg_positioner::Anchor::BottomLeft,
+        7 => xdg_positioner::Anchor::TopRight,
+        8 => xdg_positioner::Anchor::BottomRight,
+        _ => xdg_positioner::Anchor::None,
+    }
+}
+
+fn client_gravity(value: u32) -> xdg_positioner::Gravity {
+    match value {
+        1 => xdg_positioner::Gravity::Top,
+        2 => xdg_positioner::Gravity::Bottom,
+        3 => xdg_positioner::Gravity::Left,
+        4 => xdg_positioner::Gravity::Right,
+        5 => xdg_positioner::Gravity::TopLeft,
+        6 => xdg_positioner::Gravity::BottomLeft,
+        7 => xdg_positioner::Gravity::TopRight,
+        8 => xdg_positioner::Gravity::BottomRight,
+        _ => xdg_positioner::Gravity::None,
+    }
+}
+
+fn client_adjustment(bits: u32) -> xdg_positioner::ConstraintAdjustment {
+    let mut out = xdg_positioner::ConstraintAdjustment::empty();
+    if bits & 1 != 0 {
+        out |= xdg_positioner::ConstraintAdjustment::SlideX;
+    }
+    if bits & 2 != 0 {
+        out |= xdg_positioner::ConstraintAdjustment::SlideY;
+    }
+    if bits & 4 != 0 {
+        out |= xdg_positioner::ConstraintAdjustment::FlipX;
+    }
+    if bits & 8 != 0 {
+        out |= xdg_positioner::ConstraintAdjustment::FlipY;
+    }
+    if bits & 16 != 0 {
+        out |= xdg_positioner::ConstraintAdjustment::ResizeX;
+    }
+    if bits & 32 != 0 {
+        out |= xdg_positioner::ConstraintAdjustment::ResizeY;
+    }
+    out
+}
+
+#[derive(Default)]
+pub struct SurfaceState {
+    pub configure_serials: BTreeMap<usize, Vec<u32>>,
+    pub toplevel_configures: BTreeMap<usize, Vec<(i32, i32, Vec<u32>)>>,
+    pub popup_configures: BTreeMap<usize, Vec<(i32, i32, i32, i32)>>,
+    pub popup_done: BTreeMap<usize, u32>,
+    pub repositioned: BTreeMap<usize, Vec<u32>>,
+    pub decoration_configures: BTreeMap<usize, Vec<u32>>,
+    pub pointer_enters: Vec<(u32, f64, f64)>,
+    pub pointer_leaves: Vec<u32>,
+    pub pointer_motions: Vec<(f64, f64)>,
+    pub pointer_buttons: Vec<(u32, u32, bool)>,
+    pub keyboard_enters: Vec<u32>,
+    pub keyboard_leaves: Vec<u32>,
+    pub released: u64,
+    pub callbacks_done: Vec<u64>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for SurfaceState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, usize> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _data: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            state.released += 1;
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, u64> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        _event: wl_callback::Event,
+        data: &u64,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.callbacks_done.push(*data);
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for SurfaceState {
+    fn event(
+        _state: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, usize> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        data: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state
+                .configure_serials
+                .entry(*data)
+                .or_default()
+                .push(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, usize> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        data: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            let states = states
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_ne_bytes(*chunk))
+                .collect::<Vec<_>>();
+            state
+                .toplevel_configures
+                .entry(*data)
+                .or_default()
+                .push((width, height, states));
+        }
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, usize> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        data: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => state
+                .popup_configures
+                .entry(*data)
+                .or_default()
+                .push((x, y, width, height)),
+            xdg_popup::Event::PopupDone => {
+                *state.popup_done.entry(*data).or_default() += 1;
+            }
+            xdg_popup::Event::Repositioned { token } => {
+                state.repositioned.entry(*data).or_default().push(token);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, usize> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        data: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+            let value = match mode {
+                WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => 1,
+                WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => 2,
+                _ => 0,
+            };
+            state
+                .decoration_configures
+                .entry(*data)
+                .or_default()
+                .push(value);
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => state
+                .pointer_enters
+                .push((surface.id().protocol_id(), surface_x, surface_y)),
+            wl_pointer::Event::Leave { surface, .. } => {
+                state.pointer_leaves.push(surface.id().protocol_id());
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => state.pointer_motions.push((surface_x, surface_y)),
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state: button_state,
+                ..
+            } => state.pointer_buttons.push((
+                serial,
+                button,
+                matches!(button_state, WEnum::Value(wl_pointer::ButtonState::Pressed)),
+            )),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                state.keyboard_enters.push(surface.id().protocol_id());
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                state.keyboard_leaves.push(surface.id().protocol_id());
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(SurfaceState: ignore wl_compositor::WlCompositor);
+delegate_noop!(SurfaceState: ignore wl_surface::WlSurface);
+delegate_noop!(SurfaceState: ignore wl_shm::WlShm);
+delegate_noop!(SurfaceState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(SurfaceState: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(SurfaceState: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(SurfaceState: ignore wl_seat::WlSeat);
+delegate_noop!(SurfaceState: ignore xdg_positioner::XdgPositioner);
+delegate_noop!(SurfaceState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+
+struct ClientSurface {
+    surface: wl_surface::WlSurface,
+    xdg_surface: Option<xdg_surface::XdgSurface>,
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
+    popup: Option<xdg_popup::XdgPopup>,
+    subsurface: Option<wl_subsurface::WlSubsurface>,
+    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+}
+
+pub struct SurfaceClient {
+    conn: Connection,
+    event_queue: EventQueue<SurfaceState>,
+    state: SurfaceState,
+    qh: QueueHandle<SurfaceState>,
+    compositor: wl_compositor::WlCompositor,
+    subcompositor: wl_subcompositor::WlSubcompositor,
+    wm_base: xdg_wm_base::XdgWmBase,
+    decoration_manager: zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    shm: wl_shm::WlShm,
+    file: File,
+    pool: wl_shm_pool::WlShmPool,
+    pool_size: usize,
+    next_offset: usize,
+    next_buffer_label: usize,
+    buffers: Vec<wl_buffer::WlBuffer>,
+    surfaces: BTreeMap<usize, ClientSurface>,
+    seat: Option<wl_seat::WlSeat>,
+    _pointer: Option<wl_pointer::WlPointer>,
+    _keyboard: Option<wl_keyboard::WlKeyboard>,
+}
+
+impl SurfaceClient {
+    pub fn connect(socket_path: &Path, with_seat: bool) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, event_queue) =
+            registry_queue_init::<SurfaceState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 4..=4, ())
+            .map_err(|e| format!("bind compositor: {e:?}"))?;
+        let subcompositor: wl_subcompositor::WlSubcompositor = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind subcompositor: {e:?}"))?;
+        let decoration_manager: zxdg_decoration_manager_v1::ZxdgDecorationManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind decoration manager: {e:?}"))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=3, ())
+            .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind shm: {e:?}"))?;
+        let (seat, pointer, keyboard) = if with_seat {
+            let seat: wl_seat::WlSeat = globals
+                .bind(&qh, 5..=5, ())
+                .map_err(|e| format!("bind wl_seat: {e:?}"))?;
+            let keyboard = seat.get_keyboard(&qh, ());
+            let pointer = seat.get_pointer(&qh, ());
+            (Some(seat), Some(pointer), Some(keyboard))
+        } else {
+            (None, None, None)
+        };
+        let pool_size = 1024 * 1024;
+        let file = make_memfd("pikes-surface-client-shm", pool_size as u64);
+        let pool = shm.create_pool(file.as_fd(), pool_size as i32, &qh, ());
+        Ok(Self {
+            conn,
+            event_queue,
+            state: SurfaceState::default(),
+            qh,
+            compositor,
+            subcompositor,
+            wm_base,
+            decoration_manager,
+            shm,
+            file,
+            pool,
+            pool_size,
+            next_offset: 0,
+            next_buffer_label: 1,
+            buffers: Vec::new(),
+            surfaces: BTreeMap::new(),
+            seat,
+            _pointer: pointer,
+            _keyboard: keyboard,
+        })
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn protocol_error(&self) -> Option<(u32, String)> {
+        self.conn.protocol_error().map(|e| (e.code, e.message))
+    }
+
+    pub fn pump(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if self.conn.protocol_error().is_some() {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 5) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            if matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0) {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+
+    pub fn wait_until<F: FnMut(&SurfaceState) -> bool>(
+        &mut self,
+        mut pred: F,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if let Some((code, message)) = self.protocol_error() {
+                return Err(format!(
+                    "timeout waiting for {what}: protocol error {code} {message}"
+                ));
+            }
+            if pred(&self.state) {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("timeout waiting for {what}"));
+            }
+            let ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 5) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            if matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0) {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+
+    fn grow_pool(&mut self, end: usize) -> Result<(), String> {
+        if end <= self.pool_size {
+            return Ok(());
+        }
+        let new_size = end.div_ceil(1024 * 1024) * 1024 * 1024;
+        rustix::fs::ftruncate(&self.file, new_size as u64)
+            .map_err(|e| format!("grow pool: {e}"))?;
+        self.pool.resize(new_size as i32);
+        self.pool_size = new_size;
+        Ok(())
+    }
+
+    pub fn create_buffer(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<wl_buffer::WlBuffer, String> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "buffer overflow".to_string())?;
+        if len == 0 || pixels.len() != len || width > 4096 || height > 4096 {
+            return Err(format!("invalid buffer {}x{}", width, height));
+        }
+        let offset = self.next_offset.div_ceil(64) * 64;
+        self.grow_pool(offset + len)?;
+        self.file
+            .write_all_at(pixels, offset as u64)
+            .map_err(|e| format!("write buffer: {e}"))?;
+        self.next_offset = offset + len;
+        let label = self.next_buffer_label;
+        self.next_buffer_label += 1;
+        let buffer = self.pool.create_buffer(
+            offset as i32,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Xrgb8888,
+            &self.qh,
+            label,
+        );
+        self.buffers.push(buffer.clone());
+        Ok(buffer)
+    }
+
+    pub fn solid_buffer(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<wl_buffer::WlBuffer, String> {
+        let pixels = super::solid_pixels(color, width, height);
+        self.create_buffer(&pixels, width, height)
+    }
+
+    pub fn pattern_buffer(
+        &mut self,
+        tag: u8,
+        width: u32,
+        height: u32,
+    ) -> Result<wl_buffer::WlBuffer, String> {
+        let pixels = pattern_pixels(tag, width, height);
+        self.create_buffer(&pixels, width, height)
+    }
+
+    fn surface_mut(&mut self, label: usize) -> Result<&mut ClientSurface, String> {
+        self.surfaces
+            .get_mut(&label)
+            .ok_or_else(|| format!("unknown surface label {label}"))
+    }
+
+    pub fn create_toplevel(&mut self, label: usize, app_id: &str) -> Result<(), String> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg_surface = self.wm_base.get_xdg_surface(&surface, &self.qh, label);
+        let toplevel = xdg_surface.get_toplevel(&self.qh, label);
+        toplevel.set_title(format!("pikes-surface-{label}"));
+        toplevel.set_app_id(app_id.to_string());
+        self.surfaces.insert(
+            label,
+            ClientSurface {
+                surface,
+                xdg_surface: Some(xdg_surface),
+                toplevel: Some(toplevel),
+                popup: None,
+                subsurface: None,
+                decoration: None,
+            },
+        );
+        self.flush()
+    }
+
+    pub fn create_plain_surface(&mut self, label: usize) -> Result<(), String> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        self.surfaces.insert(
+            label,
+            ClientSurface {
+                surface,
+                xdg_surface: None,
+                toplevel: None,
+                popup: None,
+                subsurface: None,
+                decoration: None,
+            },
+        );
+        self.flush()
+    }
+
+    pub fn assign_subsurface(&mut self, label: usize, parent: usize) -> Result<(), String> {
+        let parent_surface = self
+            .surfaces
+            .get(&parent)
+            .ok_or_else(|| format!("unknown parent surface {parent}"))?
+            .surface
+            .clone();
+        let surface = self
+            .surfaces
+            .get(&label)
+            .ok_or_else(|| format!("unknown surface {label}"))?
+            .surface
+            .clone();
+        let sub = self
+            .subcompositor
+            .get_subsurface(&surface, &parent_surface, &self.qh, ());
+        self.surface_mut(label)?.subsurface = Some(sub);
+        self.flush()
+    }
+
+    pub fn request_xdg_surface(&mut self, label: usize) -> Result<(), String> {
+        let surface = self
+            .surfaces
+            .get(&label)
+            .ok_or_else(|| format!("unknown surface {label}"))?
+            .surface
+            .clone();
+        let xdg = self.wm_base.get_xdg_surface(&surface, &self.qh, label);
+        self.surface_mut(label)?.xdg_surface = Some(xdg);
+        self.flush()
+    }
+
+    pub fn wait_protocol_error(&mut self, timeout: Duration) -> Option<(u32, String)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let _ = self.pump(Duration::from_millis(5));
+            if let Some(err) = self.protocol_error() {
+                return Some(err);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
+    pub fn create_subsurface(&mut self, label: usize, parent: usize) -> Result<(), String> {
+        let parent_surface = self
+            .surfaces
+            .get(&parent)
+            .ok_or_else(|| format!("unknown parent surface {parent}"))?
+            .surface
+            .clone();
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let sub = self
+            .subcompositor
+            .get_subsurface(&surface, &parent_surface, &self.qh, ());
+        self.surfaces.insert(
+            label,
+            ClientSurface {
+                surface,
+                xdg_surface: None,
+                toplevel: None,
+                popup: None,
+                subsurface: Some(sub),
+                decoration: None,
+            },
+        );
+        self.flush()
+    }
+
+    pub fn create_decoration(&mut self, label: usize) -> Result<(), String> {
+        let toplevel = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.toplevel.clone())
+            .ok_or_else(|| format!("toplevel {label} missing"))?;
+        let decoration = self
+            .decoration_manager
+            .get_toplevel_decoration(&toplevel, &self.qh, label);
+        self.surface_mut(label)?.decoration = Some(decoration);
+        self.flush()
+    }
+
+    pub fn set_decoration_mode(&mut self, label: usize, client_side: bool) -> Result<(), String> {
+        let decoration = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.decoration.clone())
+            .ok_or_else(|| format!("decoration {label} missing"))?;
+        decoration.set_mode(if client_side {
+            zxdg_toplevel_decoration_v1::Mode::ClientSide
+        } else {
+            zxdg_toplevel_decoration_v1::Mode::ServerSide
+        });
+        self.flush()
+    }
+
+    pub fn unset_decoration_mode(&mut self, label: usize) -> Result<(), String> {
+        let decoration = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.decoration.clone())
+            .ok_or_else(|| format!("decoration {label} missing"))?;
+        decoration.unset_mode();
+        self.flush()
+    }
+
+    pub fn create_positioner(&self, spec: &PositionerSpec) -> xdg_positioner::XdgPositioner {
+        let positioner = self.wm_base.create_positioner(&self.qh, ());
+        positioner.set_size(spec.width, spec.height);
+        positioner.set_anchor_rect(spec.anchor_x, spec.anchor_y, spec.anchor_w, spec.anchor_h);
+        positioner.set_anchor(client_anchor(spec.anchor));
+        positioner.set_gravity(client_gravity(spec.gravity));
+        if spec.adjustment != 0 {
+            positioner.set_constraint_adjustment(client_adjustment(spec.adjustment));
+        }
+        if spec.offset_x != 0 || spec.offset_y != 0 {
+            positioner.set_offset(spec.offset_x, spec.offset_y);
+        }
+        if spec.reactive {
+            positioner.set_reactive();
+        }
+        let _ = self.flush();
+        positioner
+    }
+
+    pub fn create_popup(
+        &mut self,
+        label: usize,
+        parent: usize,
+        positioner: &xdg_positioner::XdgPositioner,
+    ) -> Result<(), String> {
+        let parent_xdg = self
+            .surfaces
+            .get(&parent)
+            .and_then(|entry| entry.xdg_surface.clone())
+            .ok_or_else(|| format!("parent xdg_surface {parent} missing"))?;
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg_surface = self.wm_base.get_xdg_surface(&surface, &self.qh, label);
+        let popup = xdg_surface.get_popup(Some(&parent_xdg), positioner, &self.qh, label);
+        self.surfaces.insert(
+            label,
+            ClientSurface {
+                surface,
+                xdg_surface: Some(xdg_surface),
+                toplevel: None,
+                popup: Some(popup),
+                subsurface: None,
+                decoration: None,
+            },
+        );
+        self.flush()
+    }
+
+    pub fn popup_reposition(
+        &mut self,
+        label: usize,
+        positioner: &xdg_positioner::XdgPositioner,
+        token: u32,
+    ) -> Result<(), String> {
+        let popup = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.popup.clone())
+            .ok_or_else(|| format!("popup {label} missing"))?;
+        popup.reposition(positioner, token);
+        self.flush()
+    }
+
+    pub fn popup_grab(&mut self, label: usize, serial: u32) -> Result<(), String> {
+        let popup = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.popup.clone())
+            .ok_or_else(|| format!("popup {label} missing"))?;
+        let seat = self
+            .seat
+            .clone()
+            .ok_or_else(|| "client has no seat".to_string())?;
+        popup.grab(&seat, serial);
+        self.flush()
+    }
+
+    pub fn destroy_popup(&mut self, label: usize) -> Result<(), String> {
+        if let Some(entry) = self.surfaces.remove(&label) {
+            if let Some(popup) = entry.popup {
+                popup.destroy();
+            }
+            if let Some(xdg) = entry.xdg_surface {
+                xdg.destroy();
+            }
+            entry.surface.destroy();
+        }
+        self.flush()
+    }
+
+    pub fn destroy_subsurface(&mut self, label: usize) -> Result<(), String> {
+        if let Some(entry) = self.surfaces.remove(&label) {
+            if let Some(sub) = entry.subsurface {
+                sub.destroy();
+            }
+            entry.surface.destroy();
+        }
+        self.flush()
+    }
+
+    pub fn destroy_toplevel_object(&mut self, label: usize) -> Result<(), String> {
+        if let Some(entry) = self.surfaces.get_mut(&label) {
+            if let Some(toplevel) = entry.toplevel.take() {
+                toplevel.destroy();
+            }
+        }
+        self.flush()
+    }
+
+    pub fn destroy_surface_group(&mut self, label: usize) -> Result<(), String> {
+        if let Some(entry) = self.surfaces.remove(&label) {
+            if let Some(decoration) = entry.decoration {
+                decoration.destroy();
+            }
+            if let Some(popup) = entry.popup {
+                popup.destroy();
+            }
+            if let Some(toplevel) = entry.toplevel {
+                toplevel.destroy();
+            }
+            if let Some(sub) = entry.subsurface {
+                sub.destroy();
+            }
+            if let Some(xdg) = entry.xdg_surface {
+                xdg.destroy();
+            }
+            entry.surface.destroy();
+        }
+        self.flush()
+    }
+
+    pub fn set_window_geometry(
+        &mut self,
+        label: usize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), String> {
+        let xdg = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.xdg_surface.clone())
+            .ok_or_else(|| format!("xdg_surface {label} missing"))?;
+        xdg.set_window_geometry(x, y, width, height);
+        self.flush()
+    }
+
+    pub fn toplevel_set_fullscreen(&mut self, label: usize) -> Result<(), String> {
+        let toplevel = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.toplevel.clone())
+            .ok_or_else(|| format!("toplevel {label} missing"))?;
+        toplevel.set_fullscreen(None);
+        self.flush()
+    }
+
+    pub fn subsurface_set_position(&mut self, label: usize, x: i32, y: i32) -> Result<(), String> {
+        let sub = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.subsurface.clone())
+            .ok_or_else(|| format!("subsurface {label} missing"))?;
+        sub.set_position(x, y);
+        self.flush()
+    }
+
+    pub fn subsurface_place_above(&mut self, label: usize, sibling: usize) -> Result<(), String> {
+        let sibling_surface = self
+            .surfaces
+            .get(&sibling)
+            .ok_or_else(|| format!("sibling {sibling} missing"))?
+            .surface
+            .clone();
+        let sub = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.subsurface.clone())
+            .ok_or_else(|| format!("subsurface {label} missing"))?;
+        sub.place_above(&sibling_surface);
+        self.flush()
+    }
+
+    pub fn subsurface_place_below(&mut self, label: usize, sibling: usize) -> Result<(), String> {
+        let sibling_surface = self
+            .surfaces
+            .get(&sibling)
+            .ok_or_else(|| format!("sibling {sibling} missing"))?
+            .surface
+            .clone();
+        let sub = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.subsurface.clone())
+            .ok_or_else(|| format!("subsurface {label} missing"))?;
+        sub.place_below(&sibling_surface);
+        self.flush()
+    }
+
+    pub fn subsurface_set_sync(&mut self, label: usize, sync: bool) -> Result<(), String> {
+        let sub = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.subsurface.clone())
+            .ok_or_else(|| format!("subsurface {label} missing"))?;
+        if sync {
+            sub.set_sync();
+        } else {
+            sub.set_desync();
+        }
+        self.flush()
+    }
+
+    pub fn surface_id(&self, label: usize) -> Result<u32, String> {
+        Ok(self
+            .surfaces
+            .get(&label)
+            .ok_or_else(|| format!("surface {label} missing"))?
+            .surface
+            .id()
+            .protocol_id())
+    }
+
+    fn commit_surface(
+        &mut self,
+        label: usize,
+        attach: Option<Option<&wl_buffer::WlBuffer>>,
+        damage: Option<(u32, u32)>,
+        callback: Option<u64>,
+    ) -> Result<(), String> {
+        let surface = self
+            .surfaces
+            .get(&label)
+            .ok_or_else(|| format!("surface {label} missing"))?
+            .surface
+            .clone();
+        match attach {
+            Some(Some(buffer)) => surface.attach(Some(buffer), 0, 0),
+            Some(None) => surface.attach(None, 0, 0),
+            None => {}
+        }
+        if let Some((width, height)) = damage {
+            surface.damage(0, 0, width as i32, height as i32);
+        }
+        if let Some(seq) = callback {
+            let _ = surface.frame(&self.qh, seq);
+        }
+        surface.commit();
+        self.flush()
+    }
+
+    /// Commit without attaching a buffer (initial configure / state-only).
+    pub fn commit_empty(&mut self, label: usize) -> Result<(), String> {
+        self.commit_surface(label, None, None, None)
+    }
+
+    /// Attach a null buffer (unmap).
+    pub fn commit_null(&mut self, label: usize) -> Result<(), String> {
+        self.commit_surface(label, Some(None), None, None)
+    }
+
+    pub fn commit_solid(
+        &mut self,
+        label: usize,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let buffer = self.solid_buffer(color, width, height)?;
+        self.commit_surface(label, Some(Some(&buffer)), Some((width, height)), None)
+    }
+
+    pub fn commit_pattern(
+        &mut self,
+        label: usize,
+        tag: u8,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let buffer = self.pattern_buffer(tag, width, height)?;
+        self.commit_surface(label, Some(Some(&buffer)), Some((width, height)), None)
+    }
+
+    pub fn commit_solid_callback(
+        &mut self,
+        label: usize,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        seq: u64,
+    ) -> Result<(), String> {
+        let buffer = self.solid_buffer(color, width, height)?;
+        self.commit_surface(label, Some(Some(&buffer)), Some((width, height)), Some(seq))
+    }
+
+    pub fn wait_configure(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .configure_serials
+                    .get(&label)
+                    .is_some_and(|list| list.len() >= count)
+            },
+            timeout,
+            &format!("xdg_surface {label} configure {count}"),
+        )
+    }
+
+    pub fn configure_serials(&self, label: usize) -> Vec<u32> {
+        self.state
+            .configure_serials
+            .get(&label)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn last_configure_serial(&self, label: usize) -> Option<u32> {
+        self.state
+            .configure_serials
+            .get(&label)
+            .and_then(|list| list.last().copied())
+    }
+
+    pub fn ack_configure(&mut self, label: usize, serial: u32) -> Result<(), String> {
+        let xdg = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.xdg_surface.clone())
+            .ok_or_else(|| format!("xdg_surface {label} missing"))?;
+        xdg.ack_configure(serial);
+        self.flush()
+    }
+
+    pub fn ack_latest_configure(&mut self, label: usize) -> Result<u32, String> {
+        let serial = self
+            .last_configure_serial(label)
+            .ok_or_else(|| format!("no configure for {label}"))?;
+        self.ack_configure(label, serial)?;
+        Ok(serial)
+    }
+
+    pub fn toplevel_configures(&self, label: usize) -> Vec<(i32, i32, Vec<u32>)> {
+        self.state
+            .toplevel_configures
+            .get(&label)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn wait_toplevel_configures(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .toplevel_configures
+                    .get(&label)
+                    .is_some_and(|list| list.len() >= count)
+            },
+            timeout,
+            &format!("toplevel {label} configure {count}"),
+        )
+    }
+
+    pub fn popup_configures(&self, label: usize) -> Vec<(i32, i32, i32, i32)> {
+        self.state
+            .popup_configures
+            .get(&label)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn wait_popup_configure(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .popup_configures
+                    .get(&label)
+                    .is_some_and(|list| list.len() >= count)
+            },
+            timeout,
+            &format!("popup {label} configure {count}"),
+        )
+    }
+
+    pub fn popup_done_count(&self, label: usize) -> u32 {
+        self.state.popup_done.get(&label).copied().unwrap_or(0)
+    }
+
+    pub fn wait_popup_done(
+        &mut self,
+        label: usize,
+        count: u32,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| state.popup_done.get(&label).copied().unwrap_or(0) >= count,
+            timeout,
+            &format!("popup {label} popup_done {count}"),
+        )
+    }
+
+    pub fn wait_repositioned(
+        &mut self,
+        label: usize,
+        token: u32,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .repositioned
+                    .get(&label)
+                    .is_some_and(|tokens| tokens.contains(&token))
+            },
+            timeout,
+            &format!("popup {label} repositioned {token}"),
+        )
+    }
+
+    pub fn decoration_configures(&self, label: usize) -> Vec<u32> {
+        self.state
+            .decoration_configures
+            .get(&label)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn wait_decoration_configure(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .decoration_configures
+                    .get(&label)
+                    .is_some_and(|list| list.len() >= count)
+            },
+            timeout,
+            &format!("decoration {label} configure {count}"),
+        )
+    }
+
+    pub fn pointer_enters(&self) -> &[(u32, f64, f64)] {
+        &self.state.pointer_enters
+    }
+
+    pub fn pointer_leaves(&self) -> &[u32] {
+        &self.state.pointer_leaves
+    }
+
+    pub fn pointer_motions(&self) -> &[(f64, f64)] {
+        &self.state.pointer_motions
+    }
+
+    pub fn pointer_buttons(&self) -> &[(u32, u32, bool)] {
+        &self.state.pointer_buttons
+    }
+
+    pub fn keyboard_enters(&self) -> &[u32] {
+        &self.state.keyboard_enters
+    }
+
+    pub fn keyboard_leaves(&self) -> &[u32] {
+        &self.state.keyboard_leaves
+    }
+
+    pub fn released(&self) -> u64 {
+        self.state.released
+    }
+
+    pub fn callbacks_done(&self) -> &[u64] {
+        &self.state.callbacks_done
+    }
+
+    pub fn wait_released(&mut self, count: u64, timeout: Duration) -> Result<(), String> {
+        self.wait_until(
+            |state| state.released >= count,
+            timeout,
+            &format!("buffer release {count}"),
+        )
+    }
+
+    pub fn wait_callback(&mut self, seq: u64, timeout: Duration) -> Result<(), String> {
+        self.wait_until(
+            |state| state.callbacks_done.contains(&seq),
+            timeout,
+            &format!("frame callback {seq}"),
+        )
+    }
+}

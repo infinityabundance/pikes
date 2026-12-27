@@ -18,17 +18,17 @@ use rustix::net::{
 
 use crate::arena::{ARENA_PAGE, MAX_ARENA_BYTES};
 use crate::core::{
-    BorderStyle, PixelFormat, SnapshotId, SurfaceKey, MAX_FDS_PER_MESSAGE, MAX_LAYERS,
+    BorderStyle, ClipRect, PixelFormat, SnapshotId, SurfaceKey, MAX_FDS_PER_MESSAGE, MAX_LAYERS,
     MAX_MESSAGE_BYTES, MAX_SURFACE_DIM,
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 5;
+pub const IPC_VERSION: u16 = 6;
 pub const IPC_HEADER_LEN: usize = 64;
-const LAYER_RECORD_LEN: usize = 72;
-const ARENA_LAYER_RECORD_LEN: usize = 88;
-const PRESENT_PAYLOAD_LEN: usize = 48;
-const PRESENT_ARENA_PAYLOAD_LEN: usize = 64;
+const LAYER_RECORD_LEN: usize = 96;
+const ARENA_LAYER_RECORD_LEN: usize = 112;
+const PRESENT_PAYLOAD_LEN: usize = 72;
+const PRESENT_ARENA_PAYLOAD_LEN: usize = 88;
 const PRESENTED_PAYLOAD_LEN: usize = 16;
 const MAX_ERROR_TEXT: usize = 512;
 
@@ -68,6 +68,11 @@ pub struct LayerMeta {
     /// `Present` uses it to place/keep the layer at the authority's position.
     pub stack: u32,
     pub border: BorderStyle,
+    /// Source origin inside the buffer mapped to the window-rectangle origin.
+    pub src_x: i32,
+    pub src_y: i32,
+    /// Optional destination clip (zero width/height = unclipped).
+    pub clip: ClipRect,
 }
 
 /// Presentation-path work counters reported with `Presented`. They are
@@ -363,6 +368,12 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     if meta.border.width > 64 {
         return Err(IpcError::Protocol("invalid border width"));
     }
+    if meta.src_x.unsigned_abs() > MAX_SURFACE_DIM
+        || meta.src_y.unsigned_abs() > MAX_SURFACE_DIM
+        || !meta.clip.validate()
+    {
+        return Err(IpcError::Protocol("invalid layer source/clip"));
+    }
     Ok(())
 }
 
@@ -403,6 +414,12 @@ fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_u32(out, meta.stack);
     put_u32(out, meta.border.width);
     put_u32(out, meta.border.rgb);
+    put_i32(out, meta.src_x);
+    put_i32(out, meta.src_y);
+    put_i32(out, meta.clip.x);
+    put_i32(out, meta.clip.y);
+    put_u32(out, meta.clip.width);
+    put_u32(out, meta.clip.height);
 }
 
 fn decode_border(cur: &mut Cursor<'_>) -> Result<BorderStyle, IpcError> {
@@ -426,6 +443,14 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
     let format_raw = cur.u32()?;
     let stack = cur.u32()?;
     let border = decode_border(cur)?;
+    let src_x = cur.i32()?;
+    let src_y = cur.i32()?;
+    let clip = ClipRect {
+        x: cur.i32()?,
+        y: cur.i32()?,
+        width: cur.u32()?,
+        height: cur.u32()?,
+    };
     let format =
         PixelFormat::from_wl(format_raw).ok_or(IpcError::Protocol("unsupported pixel format"))?;
     let meta = LayerMeta {
@@ -444,6 +469,9 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
         format,
         stack,
         border,
+        src_x,
+        src_y,
+        clip,
     };
     validate_layer_meta(&meta)?;
     Ok(meta)
@@ -489,6 +517,12 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.border.width);
             put_u32(out, layer.border.rgb);
             put_u64(out, layer.snapshot.0);
+            put_i32(out, layer.src_x);
+            put_i32(out, layer.src_y);
+            put_i32(out, layer.clip.x);
+            put_i32(out, layer.clip.y);
+            put_u32(out, layer.clip.width);
+            put_u32(out, layer.clip.height);
             (
                 KIND_PRESENT,
                 *epoch,
@@ -561,6 +595,12 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.border.width);
             put_u32(out, layer.border.rgb);
             put_u64(out, layer.snapshot.0);
+            put_i32(out, layer.src_x);
+            put_i32(out, layer.src_y);
+            put_i32(out, layer.clip.x);
+            put_i32(out, layer.clip.y);
+            put_u32(out, layer.clip.width);
+            put_u32(out, layer.clip.height);
             put_u64(out, *offset);
             put_u64(out, *len);
             (
@@ -719,6 +759,14 @@ pub fn decode_message(
             let stack = payload.u32()?;
             let border = decode_border(&mut payload)?;
             let snapshot = payload.u64()?;
+            let src_x = payload.i32()?;
+            let src_y = payload.i32()?;
+            let clip = ClipRect {
+                x: payload.i32()?,
+                y: payload.i32()?,
+                width: payload.u32()?,
+                height: payload.u32()?,
+            };
             let format = PixelFormat::from_wl(format_raw)
                 .ok_or(IpcError::Protocol("unsupported pixel format"))?;
             let layer = LayerMeta {
@@ -737,6 +785,9 @@ pub fn decode_message(
                 format,
                 stack,
                 border,
+                src_x,
+                src_y,
+                clip,
             };
             validate_layer_meta(&layer)?;
             Message::Present { epoch, seq, layer }
@@ -836,6 +887,14 @@ pub fn decode_message(
             let stack = payload.u32()?;
             let border = decode_border(&mut payload)?;
             let snapshot = payload.u64()?;
+            let src_x = payload.i32()?;
+            let src_y = payload.i32()?;
+            let clip = ClipRect {
+                x: payload.i32()?,
+                y: payload.i32()?,
+                width: payload.u32()?,
+                height: payload.u32()?,
+            };
             let offset = payload.u64()?;
             let len = payload.u64()?;
             let format = PixelFormat::from_wl(format_raw)
@@ -856,6 +915,9 @@ pub fn decode_message(
                 format,
                 stack,
                 border,
+                src_x,
+                src_y,
+                clip,
             };
             validate_arena_slice(&layer, offset, len)?;
             Message::PresentArena {
@@ -1075,6 +1137,9 @@ mod tests {
             format: PixelFormat::Xrgb8888,
             stack: 0,
             border: BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: ClipRect::NONE,
         }
     }
 

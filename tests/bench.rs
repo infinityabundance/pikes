@@ -269,6 +269,9 @@ fn layer_meta() -> LayerMeta {
         format: PixelFormat::Xrgb8888,
         stack: 0,
         border: pikes::core::BorderStyle::default(),
+        src_x: 0,
+        src_y: 0,
+        clip: pikes::core::ClipRect::NONE,
     }
 }
 
@@ -2343,6 +2346,9 @@ fn primitive_layer(n: u64) -> Layer {
         tile_height: FIXTURE_HEIGHT,
         format: PixelFormat::Xrgb8888,
         border: pikes::core::BorderStyle::default(),
+        src_x: 0,
+        src_y: 0,
+        clip: pikes::core::ClipRect::NONE,
     }
 }
 

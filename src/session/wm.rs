@@ -40,7 +40,7 @@ impl SessionState {
         wm.rect_for(key, self.wm_output_rect(), area)
     }
 
-    fn wm_layer_for_in(
+    pub(super) fn wm_layer_for_in(
         &self,
         wm: &Wm,
         layers: &LayerRegistry,
@@ -107,88 +107,14 @@ impl SessionState {
         &self,
         wm: &Wm,
         layers: &LayerRegistry,
-        commit: Option<Layer>,
+        commits: &[Layer],
         removals: &BTreeSet<SurfaceKey>,
     ) -> Vec<Layer> {
-        let mut out = Vec::new();
-        let push_layer_surface = |key: SurfaceKey, out: &mut Vec<Layer>| {
-            let base = match commit {
-                Some(layer) if layer.surface == key => layer,
-                _ => match self.core.scene.get(&key) {
-                    Some(layer) => *layer,
-                    None => return,
-                },
-            };
-            if let Some(layer) = self.layer_layer_for_in(layers, key, base) {
-                out.push(layer);
-            }
-        };
-        for kind in [LayerKind::Background, LayerKind::Bottom] {
-            for key in layers.mapped_in_layer(kind) {
-                push_layer_surface(key, &mut out);
-            }
-        }
-        if self.config.wm_enabled {
-            for key in wm.visible_windows() {
-                let base = match commit {
-                    Some(layer) if layer.surface == key => layer,
-                    _ => match self.core.scene.get(&key) {
-                        Some(layer) => *layer,
-                        None => continue,
-                    },
-                };
-                if let Some(layer) = self.wm_layer_for_in(wm, layers, key, base) {
-                    out.push(layer);
-                }
-            }
-        } else {
-            let lock_active = self.core.lock_active();
-            let mut keys: Vec<SurfaceKey> = self
-                .core
-                .scene
-                .keys()
-                .filter(|key| {
-                    // While locked, `core.visible` holds only the lock overlay;
-                    // the retained ordinary visible set is reconstructed from
-                    // the hidden ordinary scene entries (all non-layer mapped
-                    // toplevels in unmanaged mode).
-                    (if lock_active {
-                        !self.core.is_lock_scene_key(**key)
-                    } else {
-                        self.core.visible.contains(*key)
-                    }) && !layers.contains(**key)
-                        && !removals.contains(*key)
-                })
-                .copied()
-                .collect();
-            if let Some(layer) = commit {
-                if !layers.contains(layer.surface)
-                    && !removals.contains(&layer.surface)
-                    && !keys.contains(&layer.surface)
-                    && !self.core.is_lock_scene_key(layer.surface)
-                {
-                    keys.push(layer.surface);
-                }
-            }
-            keys.sort();
-            for key in keys {
-                if let Some(layer) = commit.filter(|l| l.surface == key) {
-                    out.push(layer);
-                } else if let Some(layer) = self.core.scene.get(&key) {
-                    out.push(*layer);
-                }
-            }
-        }
-        for kind in [LayerKind::Top, LayerKind::Overlay] {
-            for key in layers.mapped_in_layer(kind) {
-                push_layer_surface(key, &mut out);
-            }
-        }
-        out
+        self.build_visible_layers_with(wm, layers, &self.hierarchy, commits, removals)
     }
 
-    pub(super) fn wm_visible_layers_for(&self, wm: &Wm, commit: Option<Layer>) -> Vec<Layer> {
-        self.visible_layers_for(wm, &self.layer_stack, commit, &BTreeSet::new())
+    pub(super) fn wm_visible_layers_for(&self, wm: &Wm, commits: &[Layer]) -> Vec<Layer> {
+        self.visible_layers_for(wm, &self.layer_stack, commits, &BTreeSet::new())
     }
 
     pub(super) fn wm_note_scene_journal(
@@ -272,17 +198,21 @@ impl SessionState {
         let output = self.wm_output_rect();
         let area = self.usable_area_for(&target.layers);
         target.wm.enforce_focus_visibility(output, area);
-        let commit_layer = target.commit.as_ref().map(|commit| commit.layer);
+        let commits: Vec<Layer> = target
+            .commit
+            .as_ref()
+            .map(|commit| vec![commit.layer])
+            .unwrap_or_default();
         let layout_intent_changed = !crate::core::control::wm_layout_equal(&self.wm, &target.wm)
             || crate::core::layer::layout_intent_changed(&self.layer_stack, &target.layers);
         let visible =
-            self.visible_layers_for(&target.wm, &target.layers, commit_layer, &target.removals);
+            self.visible_layers_for(&target.wm, &target.layers, &commits, &target.removals);
         let removals: Vec<SurfaceKey> = target.removals.iter().copied().collect();
-        let callback_pending = commit_layer.is_some();
+        let callback_pending = !commits.is_empty();
         let before_generation = self.core.scene_generation;
         let before_coalesced = self.core.scene_coalesced;
         let result = self.core.reduce(Event::WmTransaction {
-            commit: commit_layer,
+            commits: commits.clone(),
             remove: removals,
             visible,
             callback_pending,
@@ -329,6 +259,9 @@ impl SessionState {
                 self.apply_effects(effects, 0);
                 self.wm_sync_input();
                 self.wm_sync_configures();
+                self.enforce_popup_grab_focus();
+                self.sync_hierarchy_pointer_input();
+                self.reconstrain_reactive_popups();
                 Ok(())
             }
             Err(err) if Self::wm_error_deferrable(&err) => {
@@ -461,6 +394,9 @@ impl SessionState {
             let Some(record) = self.xdg_records.get_mut(&id) else {
                 continue;
             };
+            let Some(toplevel) = record.toplevel.clone() else {
+                continue;
+            };
             if record.configured_size == Some((width, height))
                 && record.configured_active == active
                 && record.configured_fullscreen == fullscreen
@@ -490,9 +426,7 @@ impl SessionState {
             if active {
                 push_state(XDG_TOPLEVEL_STATE_ACTIVATED);
             }
-            record
-                .toplevel
-                .configure(width as i32, height as i32, states);
+            toplevel.configure(width as i32, height as i32, states);
             record.serial = record.serial.wrapping_add(1);
             if record.serial == 0 {
                 record.serial = 1;
@@ -577,7 +511,10 @@ impl SessionState {
         let Some(record) = self.xdg_records.get(&id) else {
             return false;
         };
-        record.toplevel.close();
+        let Some(toplevel) = record.toplevel.clone() else {
+            return false;
+        };
+        toplevel.close();
         true
     }
 
@@ -616,6 +553,24 @@ impl SessionState {
                 if let Err(err) = self.wm_try_apply(candidate, had_pending) {
                     self.set_last_error(format!("wm transaction deferred: {err:?}"));
                 }
+            }
+        }
+        self.enforce_popup_grab_focus();
+    }
+
+    /// Dismiss an active popup grab when its root toplevel is no longer visible
+    /// or focused in the WM (workspace switch, focus change, hidden parent).
+    pub(super) fn enforce_popup_grab_focus(&mut self) {
+        if !self.config.wm_enabled {
+            return;
+        }
+        if let Some(popup) = self.hierarchy.topmost_grabbing_popup() {
+            let root = self.hierarchy.root_of(popup);
+            let focused = root
+                .is_some_and(|root| self.wm.is_visible(root) && self.wm.focused() == Some(root));
+            if !focused {
+                self.dismiss_grabbing_popups();
+                self.bump_state_generation();
             }
         }
     }
@@ -742,11 +697,11 @@ impl SessionState {
             }
         }
         let visible = wm_ref.is_visible(key) && tile.is_some_and(|tile| !tile.is_empty());
-        let desired = self.wm_visible_layers_for(wm_ref, Some(layer));
+        let desired = self.wm_visible_layers_for(wm_ref, &[layer]);
         let before_generation = self.core.scene_generation;
         let before_coalesced = self.core.scene_coalesced;
         let result = self.core.reduce(Event::WmTransaction {
-            commit: Some(layer),
+            commits: vec![layer],
             remove: Vec::new(),
             visible: desired,
             callback_pending: visible,

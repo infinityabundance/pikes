@@ -15,6 +15,7 @@ pub mod layer;
 pub mod lock;
 pub mod presenter;
 pub mod session_supervisor;
+pub mod surface;
 pub mod theme;
 pub mod wm;
 
@@ -100,7 +101,7 @@ pub struct OutputResizePlan {
 }
 
 /// Hard limits. All arithmetic touching client input is checked against these.
-pub const MAX_LAYERS: usize = 16;
+pub const MAX_LAYERS: usize = 32;
 pub const MAX_SURFACE_DIM: u32 = 4096;
 pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 /// Aggregate budget over all live authority snapshots, checked before copying
@@ -113,7 +114,7 @@ pub const MAX_ARENA_BYTES: usize = MAX_AGGREGATE_SNAPSHOT_BYTES as usize;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_IN_FLIGHT: usize = 64;
 pub const MAX_PENDING_CALLBACKS: usize = 128;
-pub const MAX_FDS_PER_MESSAGE: usize = 17;
+pub const MAX_FDS_PER_MESSAGE: usize = 33;
 
 /// Number of replacement worker attempts allowed after the initial worker
 /// fails before the authority enters `Degraded`.
@@ -174,7 +175,43 @@ pub struct BorderStyle {
     pub rgb: u32,
 }
 
+/// Optional destination-space clip rectangle. A zero width or height means
+/// unclipped (only the output bounds apply in the renderer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ClipRect {
+    pub const NONE: Self = Self {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+
+    pub fn is_none(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub fn validate(self) -> bool {
+        if self.is_none() {
+            return true;
+        }
+        self.width <= MAX_SURFACE_DIM
+            && self.height <= MAX_SURFACE_DIM
+            && self.x.unsigned_abs() <= MAX_SURFACE_DIM * 4
+            && self.y.unsigned_abs() <= MAX_SURFACE_DIM * 4
+    }
+}
+
 /// One composited layer described entirely by metadata and resource ids.
+/// `(x, y, tile_width, tile_height)` is the logical window rectangle (and
+/// border box); `(src_x, src_y)` is the source pixel in the buffer mapped to
+/// the window-rectangle origin (window geometry offsets / negative cuts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layer {
     pub surface: SurfaceKey,
@@ -185,13 +222,14 @@ pub struct Layer {
     pub x: i32,
     pub y: i32,
     /// Destination tile clip size at `(x, y)` for the minimal WM. For the
-    /// unmanaged mode this equals `(width, height)`. The drawn region is the
-    /// intersection of the source `(width, height)` and `(tile_width,
-    /// tile_height)` at the layer origin, clipped to the output.
+    /// unmanaged mode this equals the window geometry or `(width, height)`.
     pub tile_width: u32,
     pub tile_height: u32,
     pub format: PixelFormat,
     pub border: BorderStyle,
+    pub src_x: i32,
+    pub src_y: i32,
+    pub clip: ClipRect,
 }
 
 impl Layer {
@@ -207,6 +245,9 @@ impl Layer {
             || self.tile_width > MAX_SURFACE_DIM
             || self.tile_height > MAX_SURFACE_DIM
             || self.border.width > 64
+            || self.src_x.unsigned_abs() > MAX_SURFACE_DIM
+            || self.src_y.unsigned_abs() > MAX_SURFACE_DIM
+            || !self.clip.validate()
         {
             return Err(StateError::InvalidGeometry);
         }
@@ -268,17 +309,17 @@ pub enum Event {
     RemoveSurface {
         surface: SurfaceKey,
     },
-    /// WM-mode atomic scene transaction. `visible` is the complete ordered
-    /// target visible layer set for the current workspace; `commit` optionally
-    /// inserts/updates one retained scene layer and `remove` retires a bounded
-    /// set of retained scene entries. All changes apply together or not at all: the
-    /// reducer validates and admits the whole target first, advances
-    /// `scene_generation` once, and emits a single `SendScene` effect in
-    /// Running (or one coalesced deferred scene during restoration). When
-    /// `callback_pending` is true `commit` is visible and its frame callback
-    /// completes with the presentation of this transaction.
+    /// Atomic scene transaction. `visible` is the complete ordered target
+    /// visible layer set; `commits` inserts/updates one or more retained scene
+    /// layers atomically (for example a synchronized surface tree) and `remove`
+    /// retires a bounded set of retained entries. All changes apply together or
+    /// not at all: the reducer validates and admits the whole target first,
+    /// advances `scene_generation` once, and emits a single `SendScene` effect
+    /// in Running (or one coalesced deferred scene during restoration). When
+    /// `callback_pending` is true the first commit is visible and its frame
+    /// callbacks complete with the presentation of this transaction.
     WmTransaction {
-        commit: Option<Layer>,
+        commits: Vec<Layer>,
         remove: Vec<SurfaceKey>,
         visible: Vec<Layer>,
         callback_pending: bool,
@@ -593,11 +634,17 @@ impl SessionCore {
     /// Explicit stacking index (bottom = 0) of a visible surface, if present.
     pub fn visible_stack_index(&self, surface: SurfaceKey) -> Option<u32> {
         if !self.visible_order.is_empty() {
-            return self
-                .visible_order
-                .iter()
-                .position(|key| *key == surface)
-                .and_then(|index| u32::try_from(index).ok());
+            let mut index = 0u32;
+            for key in &self.visible_order {
+                if !self.visible.contains(key) {
+                    continue;
+                }
+                if *key == surface {
+                    return Some(index);
+                }
+                index = index.saturating_add(1);
+            }
+            return None;
         }
         let mut index = 0u32;
         for key in self.scene.keys() {
@@ -699,6 +746,12 @@ impl SessionCore {
                 let seq = self.alloc_seq()?;
                 let old = self.scene.insert(layer.surface, layer);
                 self.visible.insert(layer.surface);
+                if !self.visible_order.is_empty() && !self.visible_order.contains(&layer.surface) {
+                    let at = self
+                        .visible_order
+                        .partition_point(|key| *key < layer.surface);
+                    self.visible_order.insert(at, layer.surface);
+                }
                 self.commits += 1;
                 self.uncompleted.insert(seq);
                 effects.push(Effect::Committed { seq });
@@ -727,6 +780,7 @@ impl SessionCore {
             }
             Event::RemoveSurface { surface } => {
                 let was_visible = self.visible.remove(&surface);
+                self.visible_order.retain(|key| *key != surface);
                 self.restore_synth.remove(&surface);
                 if let Some(old) = self.scene.remove(&surface) {
                     if was_visible {
@@ -745,13 +799,13 @@ impl SessionCore {
                 }
             }
             Event::WmTransaction {
-                commit,
+                commits,
                 remove,
                 visible,
                 callback_pending,
             } => {
                 let effects =
-                    self.apply_wm_transaction(commit, remove, visible, callback_pending)?;
+                    self.apply_wm_transaction(commits, remove, visible, callback_pending)?;
                 return Ok(effects);
             }
             Event::LockScene {
@@ -1116,7 +1170,7 @@ impl SessionCore {
     /// callback sequence.
     fn apply_wm_transaction(
         &mut self,
-        commit: Option<Layer>,
+        commits: Vec<Layer>,
         remove: Vec<SurfaceKey>,
         visible: Vec<Layer>,
         callback_pending: bool,
@@ -1125,7 +1179,7 @@ impl SessionCore {
             return Err(StateError::Locked);
         }
         let mut effects = Vec::new();
-        if visible.len() > MAX_LAYERS || remove.len() > MAX_LAYERS {
+        if visible.len() > MAX_LAYERS || remove.len() > MAX_LAYERS || commits.len() > MAX_LAYERS {
             return Err(StateError::LayerLimit);
         }
         let mut remove_set = BTreeSet::new();
@@ -1134,13 +1188,15 @@ impl SessionCore {
                 return Err(StateError::InvalidGeometry);
             }
         }
-        if let Some(commit_layer) = commit {
-            if remove_set.contains(&commit_layer.surface) {
+        let mut commit_map = BTreeMap::new();
+        for layer in &commits {
+            layer.validate()?;
+            if remove_set.contains(&layer.surface)
+                || self.lock_keys.contains(&layer.surface)
+                || commit_map.insert(layer.surface, *layer).is_some()
+            {
                 return Err(StateError::InvalidGeometry);
             }
-        }
-        if let Some(layer) = commit {
-            layer.validate()?;
         }
         let mut desired_keys = BTreeSet::new();
         for layer in &visible {
@@ -1150,7 +1206,7 @@ impl SessionCore {
             }
         }
         if callback_pending {
-            let Some(commit_layer) = commit else {
+            let Some(commit_layer) = commits.first() else {
                 return Err(StateError::InvalidGeometry);
             };
             if !desired_keys.contains(&commit_layer.surface) {
@@ -1161,10 +1217,13 @@ impl SessionCore {
             .iter()
             .filter(|surface| self.scene.contains_key(surface) && !self.lock_keys.contains(surface))
             .count();
-        let commit_new = commit.as_ref().is_some_and(|c| {
-            !self.scene.contains_key(&c.surface) && !self.lock_keys.contains(&c.surface)
-        });
-        let new_len = self.regular_scene_len() - remove_present + usize::from(commit_new);
+        let commit_new = commits
+            .iter()
+            .filter(|c| {
+                !self.scene.contains_key(&c.surface) && !self.lock_keys.contains(&c.surface)
+            })
+            .count();
+        let new_len = self.regular_scene_len() - remove_present + commit_new;
         if new_len > MAX_LAYERS {
             return Err(StateError::LayerLimit);
         }
@@ -1172,9 +1231,9 @@ impl SessionCore {
             if remove_set.contains(&layer.surface) {
                 return Err(StateError::InvalidGeometry);
             }
-            let reference = match commit {
-                Some(commit_layer) if commit_layer.surface == layer.surface => commit_layer,
-                _ => match self.scene.get(&layer.surface) {
+            let reference = match commit_map.get(&layer.surface) {
+                Some(commit_layer) => *commit_layer,
+                None => match self.scene.get(&layer.surface) {
                     Some(existing) if !remove_set.contains(&layer.surface) => *existing,
                     _ => return Err(StateError::InvalidGeometry),
                 },
@@ -1236,8 +1295,8 @@ impl SessionCore {
             self.restore_synth.remove(&surface);
             self.restore_removes.retain(|s| *s != surface);
         }
-        if let Some(layer) = commit {
-            let old = self.scene.insert(layer.surface, layer);
+        for layer in &commits {
+            let old = self.scene.insert(layer.surface, *layer);
             self.commits = self.commits.saturating_add(1);
             self.restore_synth.remove(&layer.surface);
             if let Some(old) = old {
@@ -1760,6 +1819,9 @@ mod tests {
             tile_height: 16,
             format: PixelFormat::Xrgb8888,
             border: BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: ClipRect::NONE,
         }
     }
 
@@ -2195,7 +2257,7 @@ mod tests {
         callback_pending: bool,
     ) -> Result<Vec<Effect>, StateError> {
         core.reduce(Event::WmTransaction {
-            commit,
+            commits: commit.into_iter().collect(),
             remove,
             visible,
             callback_pending,
@@ -2532,6 +2594,9 @@ mod tests {
                                     PixelFormat::Argb8888
                                 },
                                 border: BorderStyle::default(),
+                                src_x: 0,
+                                src_y: 0,
+                                clip: ClipRect::NONE,
                             },
                         }
                     }

@@ -33,6 +33,8 @@ use wayland_protocols::xdg::shell::client::{
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+pub mod surface;
+
 pub const FIXTURE_WIDTH: u32 = 160;
 pub const FIXTURE_HEIGHT: u32 = 120;
 pub const FIXTURE_STRIDE: u32 = FIXTURE_WIDTH * 4;

@@ -489,6 +489,9 @@ fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.tile_height == b.tile_height
         && a.format == b.format
         && a.border == b.border
+        && a.src_x == b.src_x
+        && a.src_y == b.src_y
+        && a.clip == b.clip
 }
 
 fn rect_area(rect: Rect, width: u32, height: u32) -> u32 {
@@ -1485,6 +1488,9 @@ mod tests {
             format: crate::core::PixelFormat::Xrgb8888,
             stack,
             border: crate::core::BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: crate::core::ClipRect::NONE,
         }
     }
 

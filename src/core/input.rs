@@ -210,6 +210,13 @@ pub struct InputState {
     /// Lock surfaces in stable authority order (first receives keyboard focus,
     /// last is topmost for pointer hit-testing within the output).
     lock_surfaces: Vec<LockInputSurface>,
+    /// Explicit bottom-to-top pointer hit regions for a non-trivial surface
+    /// hierarchy (toplevel window geometry, popups and subsurfaces). Empty
+    /// preserves the legacy toplevel/layer hit-test path.
+    hierarchy_surfaces: Vec<(SurfaceKey, InputRect)>,
+    /// Active popup-grab pointer target: all pointer input is captured by this
+    /// surface regardless of the hit position until the grab ends.
+    grab_focus: Option<(SurfaceKey, InputRect)>,
     /// Regular toplevel focus saved at lock activation and restored on unlock
     /// when that toplevel still exists.
     pre_lock_toplevel_focus: Option<SurfaceKey>,
@@ -244,6 +251,8 @@ impl InputState {
             layer_focus: None,
             lock_active: false,
             lock_surfaces: Vec::new(),
+            hierarchy_surfaces: Vec::new(),
+            grab_focus: None,
             pre_lock_toplevel_focus: None,
         }
     }
@@ -305,6 +314,7 @@ impl InputState {
         if active {
             self.pre_lock_toplevel_focus = self.toplevel_keyboard_focus;
             self.lock_active = true;
+            self.grab_focus = None;
         } else {
             self.lock_active = false;
             self.lock_surfaces.clear();
@@ -335,9 +345,16 @@ impl InputState {
     }
 
     fn surface_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
-        self.toplevels
-            .get(&surface)
-            .copied()
+        if let Some((key, rect)) = self.grab_focus {
+            if key == surface {
+                return Some(rect);
+            }
+        }
+        self.hierarchy_surfaces
+            .iter()
+            .find(|(key, _)| *key == surface)
+            .map(|(_, rect)| *rect)
+            .or_else(|| self.toplevels.get(&surface).copied())
             .or_else(|| {
                 self.layer_surfaces
                     .iter()
@@ -402,19 +419,29 @@ impl InputState {
     /// Surface-local pointer coordinates for a focused surface.
     pub fn pointer_local(&self, surface: SurfaceKey) -> Option<(i32, i32)> {
         let rect = self
-            .toplevels
-            .get(&surface)
+            .grab_focus
+            .filter(|(key, _)| *key == surface)
+            .map(|(_, rect)| rect)
+            .or_else(|| {
+                self.hierarchy_surfaces
+                    .iter()
+                    .find(|(key, _)| *key == surface)
+                    .map(|(_, rect)| *rect)
+            })
+            .or_else(|| self.toplevels.get(&surface).copied())
             .or_else(|| {
                 self.layer_surfaces
                     .iter()
                     .find(|layer| layer.surface == surface)
                     .map(|layer| &layer.rect)
+                    .copied()
             })
             .or_else(|| {
                 self.lock_surfaces
                     .iter()
                     .find(|lock| lock.surface == surface)
                     .map(|lock| &lock.rect)
+                    .copied()
             })?;
         Some((
             self.pointer_x.saturating_sub(rect.x),
@@ -493,8 +520,19 @@ impl InputState {
                 .rev()
                 .find_map(|lock| lock.rect.contains(x, y).then_some(lock.surface));
         }
+        if self.grab_focus.is_some() {
+            return self.grab_focus.map(|(key, _)| key);
+        }
         if let Some(surface) = self.hit_test_layers(x, y, true) {
             return Some(surface);
+        }
+        if !self.hierarchy_surfaces.is_empty() {
+            return self
+                .hierarchy_surfaces
+                .iter()
+                .rev()
+                .find_map(|(key, rect)| rect.contains(x, y).then_some(*key))
+                .or_else(|| self.hit_test_layers(x, y, false));
         }
         if let Some(surface) = self.toplevel_order.iter().rev().find_map(|surface| {
             self.toplevels
@@ -519,6 +557,38 @@ impl InputState {
             delta.pointer_enter = new_focus;
         } else if pointer_moved && old_focus.is_some() {
             delta.pointer_motion = true;
+        }
+        delta
+    }
+
+    /// Replace the explicit hierarchy pointer hit regions and optional active
+    /// popup-grab target. Recomputes pointer focus and emits leave/enter/motion
+    /// deltas without changing keyboard focus.
+    pub fn sync_hierarchy_surfaces(
+        &mut self,
+        regions: Vec<(SurfaceKey, InputRect)>,
+        grab: Option<(SurfaceKey, InputRect)>,
+    ) -> InputDelta {
+        let old_keyboard = self.keyboard_focus;
+        let old_pointer = self.pointer_focus;
+        let old_rect = old_pointer.and_then(|surface| self.surface_rect(surface));
+        self.hierarchy_surfaces = regions
+            .into_iter()
+            .filter(|(_, rect)| rect.width != 0 && rect.height != 0)
+            .collect();
+        self.grab_focus = grab;
+        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        self.pointer_focus = new_pointer;
+        let mut delta = InputDelta::default();
+        self.update_keyboard_focus(&mut delta);
+        let _ = old_keyboard;
+        if old_pointer != new_pointer {
+            delta.pointer_leave = old_pointer;
+            delta.pointer_enter = new_pointer;
+        } else if let Some(focus) = new_pointer {
+            if old_rect != self.surface_rect(focus) {
+                delta.pointer_motion = true;
+            }
         }
         delta
     }

@@ -496,11 +496,19 @@ This is not a daily-driver compositor yet.
   on a headless `HEADLESS-1` output (default 320×240; startup
   `--output-size WxH` is validated by D93): `wl_compositor`,
   `wl_surface`, `wl_shm` (ARGB8888/XRGB8888), `wl_output`, a minimal direct
-  `xdg-shell` toplevel subset (`xdg_wm_base` v2 global, v1 clients supported; popups explicitly rejected), the M1
+  `xdg-shell` subset (`xdg_wm_base` v3 global: toplevels, v2/v1 compatible
+  configures, popups/positioners with grabs/reposition/nested chains, xdg
+  window geometry) plus minimal client-side-only `zxdg_decoration_manager_v1`
+  negotiation and implemented `wl_subcompositor`/`wl_subsurface` (sync/desync,
+  position, sibling stacking, parent-window clipping, role/cycle/limit errors)
+  through one authority-owned surface hierarchy with IPC v6 scene
+  `src_x/src_y`+clip metadata and deterministic worker recovery (D109–D112;
+  contract §39), the M1
   synthetic headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no
   physical devices; contract in `docs/contracts.md` §17), and the M1.1 minimal
-  `wl_data_device_manager` v3 object graph (no clipboard/DnD transfer) plus
-  toplevel-only scene role handling (`docs/contracts.md` §20). Output establishment
+  `wl_data_device_manager` v3 object graph (no clipboard/DnD transfer).
+  Clipboard transfer remains a separate open follow-up; there are no server-side
+  titlebars/toolkits and layer-shell popups remain unsupported. Output establishment
   is guarded per epoch: a worker is spawned only after that epoch's output
   generation is successfully created, initialized and published; rotation
   failures are deterministic and reportable.
@@ -550,8 +558,9 @@ This is not a daily-driver compositor yet.
   multi-window WM benchmark tests and D51 presenter/fallback tests);
   `app-court` 2/2, FD 12/12,
   RSS delta ≤4 KiB. One terminal only — no broad app compatibility, no
-  clipboard transfer, no popups/subsurface composition/CSD, no GPU/seat (and
-  only the bounded M1.4 lock subset).
+  clipboard transfer and no full toolkit/GTK/Qt suite, no GPU/seat (and only
+  the bounded M1.4 lock subset); minimal popups/subsurfaces/window geometry/
+  client-side decoration are covered separately by the D109–D112 tests/court.
 - **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
   `tests/wm.rs`, `tests/wm_court.rs`, opt-in `--wm`, `docs/contracts.md` §21,
   D41): pure renderer-free `src/core/wm.rs` (`#![deny(unsafe_code)]`) owns
@@ -1125,8 +1134,10 @@ This is not a daily-driver compositor yet.
   fences, direct scanout, presentation-time, fractional scale or multi-output.
 - No **physical** seat, keyboard/pointer input, hotplug, touch/tablet,
   relative-pointer, grabs, key repeat timers, full XKB layout/compose database,
-  cursor rendering, clipboard/primary selection/DnD data transfer, popups,
-  subsurface/CSD composition or full layer-shell. M1.1 advertises only a
+  cursor rendering, clipboard/primary selection/DnD data transfer, server-side
+  decoration/titlebars/toolkit, layer-shell popups or full layer-shell;
+  minimal xdg popups/subsurfaces/window geometry/client-side decoration are
+  implemented and tested by D109–D111. M1.1 advertises only a
   minimal `wl_data_device_manager` v3 object graph and a static basic-US
   keymap subset; M1.3 adds only the minimal layer-shell panel subset, three-
   color theme/root background and static waybar adapter. Only unmodified
@@ -1754,9 +1765,10 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   `33ccff`/`595959`; defaults zero); solid focus border rings + gap background
   composed deterministically in software/GL/nested (IPC v5 layer border
   metadata, status/control `inspect policies` fields, fullscreen suppresses
-  border/gaps, layers/lock none); `xdg_wm_base` v2 sends native-endian `u32`
-  tiled-edge states `5 6 7 8` for tiled non-fullscreen v2 clients (omitted for
-  v1), `2` fullscreen, `4` activated, dedup/clear on float/fullscreen/unmap/
+  border/gaps, layers/lock none); `xdg_wm_base` v3 global (later D109–D112)
+  sends native-endian `u32` tiled-edge states `5 6 7 8` for tiled
+  non-fullscreen v2 clients (omitted for v1), `2` fullscreen, `4` activated,
+  dedup/clear on float/fullscreen/unmap/
   remap. Honest limits: minimal dwindle/gaps/borders only, no force_split/
   smart_split/split_bias/preserve_split=false/manual resize/layoutmsg/master/
   scrolling/pseudotile, no decoration/gradient/per-side gaps/animation/rules/

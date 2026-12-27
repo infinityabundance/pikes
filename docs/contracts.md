@@ -41,16 +41,19 @@ runtime accelerated behavior is implemented.
 
 - Global `wl_compositor` v5 (from `CompositorState::new`), `wl_shm` with only
   the mandatory `ARGB8888`/`XRGB8888` formats advertised, `wl_output`
-  `HEADLESS-1` at 320×240 scale 1, `xdg_wm_base` version 1, the M1 synthetic
-  `wl_seat` v5 (keyboard + pointer only; contract in §17), and a minimal
-  `wl_data_device_manager` v3 global (`wl_data_source`/`wl_data_device` object
-  graph only) so real Wayland terminals initialize. Selection/DnD data transfer
-  and offers are **not** implemented; `set_selection`/`start_drag` are accepted
-  without emitting offers/copying data (non-claim in §20). `wl_subcompositor`
-  v1 comes from `CompositorState::new` (presence only).
+  `HEADLESS-1` at 320×240 scale 1, `xdg_wm_base` version 3 (toplevels,
+  popups, positioners, window geometry; §39), `zxdg_decoration_manager_v1`
+  version 1 (client-side only; §39), implemented `wl_subcompositor` v1 /
+  `wl_subsurface` v1 (D109; §39), the M1 synthetic `wl_seat` v5 (keyboard +
+  pointer only; contract in §17), and a minimal `wl_data_device_manager` v3
+  global (`wl_data_source`/`wl_data_device` object graph only) so real Wayland
+  terminals initialize. Selection/DnD data transfer and offers are **not**
+  implemented (clipboard transfer remains a separate follow-up);
+  `set_selection`/`start_drag` are accepted without emitting offers/copying
+  data (non-claim in §20).
 - `wl_compositor`/`wl_shm`/`wl_output` semantics come from Smithay; see
   `docs/upstreams.md` for the inspected commit/buffer/SIGBUS paths.
-- **Minimal xdg-shell toplevel subset (D105; `xdg_wm_base` v2 global):**
+- **Minimal xdg-shell subset (D105/D109/D110/D111; `xdg_wm_base` v3 global):**
   - On the first `wl_surface.commit` for an xdg toplevel, the authority sends
     `xdg_toplevel.configure(0, 0, [])` and `xdg_surface.configure(serial)`
     with a monotonically increasing nonzero serial. In the opt-in `--wm` mode,
@@ -65,13 +68,16 @@ runtime accelerated behavior is implemented.
   - `xdg_surface.ack_configure(serial)` is accepted; only a matching current
     serial is recorded as acked. The authority does not change behavior on
     missing/mismatched acks in M0.
-  - `xdg_surface.get_popup` is rejected with `xdg_wm_base` error
-    `invalid_surface_state` ("popups unsupported in M0"). No popup success is
-    ever reported.
+  - `xdg_surface.get_popup` / `xdg_positioner` / `xdg_popup` v2-v3 subset,
+    `xdg_surface.set_window_geometry`, and `zxdg_decoration_manager_v1`
+    client-side negotiation are supported through the single authority surface
+    hierarchy in §39; invalid parents/positioners/geometry/grab serials post the
+    normative protocol errors only (never terminate clients for valid popups).
   - `xdg_toplevel` title/app_id/move/resize/state requests are accepted and
-    ignored. Destroying an `xdg_surface` while its toplevel role record still
-    exists posts the `xdg_surface` `defunct_role_object` error on that
-    xdg_surface (a tested client destroys the toplevel first).
+    ignored (fullscreen/tiled handling in §21). Destroying an `xdg_surface`
+    while its toplevel role record still exists posts the `xdg_surface`
+    `defunct_role_object` error on that xdg_surface (a tested client destroys
+    the toplevel first).
   - **Unmap vs destroy lifecycle (D45):** attaching a null buffer
     (`BufferAssignment::Removed`) to a mapped `xdg_toplevel` **unmaps** it:
     presentation/WM-layout removal (remaining windows re-tile deterministically,
@@ -93,9 +99,10 @@ runtime accelerated behavior is implemented.
     destroy, `wl_surface` destroy or client disconnect) retires the protocol
     identity, xdg records and generations and releases all associated scene/WM/
     snapshot resources as before; `xdg_toplevel` destroy unmaps the role
-    immediately. Roleless/cursor/subsurface surfaces still release buffers and
-    complete callbacks immediately (no scene layer) and are never destroyed by a
-    null-buffer commit alone. In `--wm` mode unmap/remap travels through the
+    immediately. Roleless and cursor surfaces still release buffers and
+    complete callbacks immediately (no scene layer) and are never destroyed by
+    a null-buffer commit alone; `wl_subsurface` surfaces follow the hierarchy
+    commit/staging contract in §39. In `--wm` mode unmap/remap travels through the
     same atomic D42 `WmTransaction` deferral/coalescing path: a deferred unmap
     holds one bounded pending target (accepted WM state/input/configures stay
     untouched until admission), converges to intended==presented==input-routing,
@@ -104,11 +111,12 @@ runtime accelerated behavior is implemented.
 - **Commit path:** at `CompositorHandler::commit`, the authority takes the
   committed buffer assignment and frame callbacks from the surface's current
   state:
-  - Only surfaces holding an active `xdg_toplevel` role enter the committed
-    scene. A buffer commit on any other role (roleless surface, cursor surface
-    from `wl_pointer.set_cursor`, or subsurface) releases the client buffer and
-    completes its callbacks immediately without copying a snapshot or creating a
-    scene layer. Synchronized subsurface composition is not implemented.
+  - Surfaces holding an active `xdg_toplevel`, `xdg_popup` or `wl_subsurface`
+    role in the authority hierarchy enter the flattened committed scene (§39);
+    a buffer commit on a roleless surface or cursor surface releases the client
+    buffer and completes its callbacks immediately without copying a snapshot
+    or creating a scene layer. Synchronized/desynchronized subsurface commits
+    use the parent transaction as specified in §39 (atomic parent+children).
   - A new SHM buffer is validated (`ARGB8888`/`XRGB8888`, positive
     dimensions, each ≤ 4096, `row = width*4` checked, stride ≥ row, offset and
     stride*height checked and inside the mapped pool, snapshot ≤ 8 MiB) and
@@ -158,16 +166,14 @@ runtime accelerated behavior is implemented.
     `duplicates_ignored`); stale-epoch completions are rejected
     (`stale_rejected`) and never retire current resources.
 - **No advertised unsupported features:** no `wl_touch` capability (or
-  `wl_touch` semantics), no popups, no subsurfaces (beyond Smithay's
-  `wl_subcompositor` global existing; synchronized subsurface semantics are not
-  implemented/tested), no damage semantics beyond consuming the attribute, no
-  presentation-time, no session-lock beyond the §25 subset, no DMA-BUF. The `wl_subcompositor` global
-  currently comes from `CompositorState::new`; presence is enough for a real
-  terminal to create its unused overlay subsurface, but synchronized subsurface
-  composition/positioning is outside the tested contract. `wl_data_device_manager`
-  advertises only the object graph: no clipboard/primary selection transfer or
-  drag-and-drop is implemented. Seat/input is the synthetic headless subset in
-  §17 only; the real terminal court is §20.
+  `wl_touch` semantics), no layer-shell popups, no damage semantics beyond
+  consuming the attribute, no presentation-time, no session-lock beyond the §25
+  subset, no DMA-BUF, no server-side decorations/titlebars (client-side
+  negotiation only; §39). `wl_data_device_manager` advertises only the object
+  graph: no clipboard/primary selection transfer or drag-and-drop is
+  implemented. Seat/input is the synthetic headless subset in §17 only; the
+  real terminal court is §20. Clipboard transfer remains an explicitly open
+  follow-up; surface hierarchy limits and protocol-error contracts are §39.
 
 ## 3. Snapshot resource lifetime
 
@@ -348,7 +354,7 @@ invariants are specified in §25 (not present at M0).
 ## 5. Authority ↔ worker IPC contract (`src/ipc.rs`)
 
 - Transport: `SOCK_SEQPACKET` Unix socketpair, one per worker epoch.
-- Framing: 64-byte little-endian header + bounded payload ≤ 64 KiB; max 17
+- Framing: 64-byte little-endian header + bounded payload ≤ 64 KiB; max 33
   descriptors per message. Fields include magic, version, kind, payload
   length, epoch, seq, and typed fields. Decoding rejects bad magic/version,
   declared lengths over the cap, mismatched payload lengths, reserved/nonzero
@@ -366,12 +372,13 @@ invariants are specified in §25 (not present at M0).
 - Message kinds (M0; IPC version 3 added atomic scene transactions; D45 bumps
   to version 4 with explicit stacking metadata, snapshot identity and
   presentation stats; D103–D105 bumps to version 5 with per-layer border
-  width/RGB):
+  width/RGB; D109 bumps to version **6** with per-layer window-geometry source
+  origin `src_x/src_y` and destination clip `ClipRect` for popups/subsurfaces):
   - authority → worker: `Hello { epoch, seq, layers }` (+ one sealed fd per
     layer), `Present { epoch, seq, layer }` (+ exactly one snapshot fd),
     `HelloArena { epoch, seq, layers }` (zero fds; each layer carries
     `(offset, len)`), `PresentArena { epoch, seq, layer, offset, len }` (zero
-    fds), `Scene { epoch, seq, layers }` (+ one sealed fd per layer, ≤16),
+    fds), `Scene { epoch, seq, layers }` (+ one sealed fd per layer, ≤32),
     `SceneArena { epoch, seq, layers }` (zero fds; arena slices),
     `Remove { epoch, seq, surface, generation }`, `Shutdown { epoch }`.
   - worker → authority: `Ready { epoch }`, `Presented { epoch, seq, frame_seq,
@@ -380,7 +387,7 @@ invariants are specified in §25 (not present at M0).
     encode/decode; malformed fields are rejected before state use.
 - **Atomic scene messages, explicit order and arena bounds (D45):**
   `Scene`/`SceneArena` replace the worker's complete visible layer map
-  atomically (`MAX_LAYERS = 16`, payload ≤ 64 KiB; `Scene` carries exactly one
+  atomically (`MAX_LAYERS = 32`, payload ≤ 64 KiB; `Scene` carries exactly one
   descriptor per layer, `SceneArena` zero). **Layer order contract:** IPC
   `Scene`/`SceneArena`/`Hello`/`HelloArena` layer vectors are the authority's
   explicit stacking order, lowest (bottom) to highest (top). Each `LayerMeta`
@@ -396,12 +403,19 @@ invariants are specified in §25 (not present at M0).
   bounds and occlusion/hit-test semantics; `Hello` restoration preserves the
   same explicit order. Any validation/import failure fails the epoch without
   publishing a partial/mixed frame.
-  **Wire sizes (IPC version 5; old version-4 frames rejected):**
-  `LAYER_RECORD_LEN = 72` (`surface` connection+id, `snapshot` id, generation,
-  width/height, tile_width/tile_height, x/y, format, stack, border width + RGB),
-  `ARENA_LAYER_RECORD_LEN = 88` (+ offset/len), `PRESENT_PAYLOAD_LEN = 48`,
-  `PRESENT_ARENA_PAYLOAD_LEN = 64`, `PRESENTED_PAYLOAD_LEN = 16` (composed
-  pixels, reused layers, full/damage/skipped flags, zero reserved).
+  **Wire sizes (IPC version 6; old version-5 frames rejected):**
+  `LAYER_RECORD_LEN = 96` (`surface` connection+id, `snapshot` id, generation,
+  width/height, tile_width/tile_height, x/y, format, stack, border width + RGB,
+  `src_x/src_y`, clip x/y/width/height),
+  `ARENA_LAYER_RECORD_LEN = 112` (+ offset/len), `PRESENT_PAYLOAD_LEN = 72`,
+  `PRESENT_ARENA_PAYLOAD_LEN = 88`, `PRESENTED_PAYLOAD_LEN = 16` (composed
+  pixels, reused layers, full/damage/skipped flags, zero reserved). Layer
+  validation bounds `|src_x|/|src_y| <= MAX_SURFACE_DIM`, clip width/height ≤
+  `MAX_SURFACE_DIM` and `|clip.x|/|clip.y| <= 4*MAX_SURFACE_DIM`; the flattened
+  authority order is rendered identically by software, GL and nested workers
+  (source offset maps buffer pixel `(src_x,src_y)` to the tile origin; visible
+  content is `tile ∩ source ∩ clip ∩ output`; solid borders remain around the
+  logical window rectangle).
   **Snapshot reuse and damage recomposition (D45):** worker layer identity is
   `(surface, snapshot id, generation, geometry/tile/format)` ignoring `stack`,
   which is tracked by the ordered vector. On `Scene`/`SceneArena`/`Hello` an
@@ -706,10 +720,10 @@ invariants are specified in §25 (not present at M0).
 | Surface dimension | ≤ 4096 per axis | snapshot validation + `Layer::validate` |
 | Snapshot bytes (per snapshot) | ≤ 8 MiB (checked before allocation/copy) | snapshot validation |
 | Aggregate live snapshot bytes | ≤ 64 MiB default, configurable `--snapshot-budget-bytes` (checked before allocation/copy, conservative no-release-credit) | commit preflight in authority |
-| Layers (scene surfaces) | ≤ 16 | core reduce |
+| Layers (scene surfaces) | ≤ 32 | core reduce |
 | In-flight commits (Running) | ≤ 64 | core reduce; rejection allowed under backpressure |
 | Pending callbacks | ≤ 128 | core reduce |
-| IPC payload | ≤ 64 KiB; ≤ 17 fds; header 64 bytes | ipc encode/decode |
+| IPC payload | ≤ 64 KiB; ≤ 33 fds; header 64 bytes | ipc encode/decode |
 | Reusable IPC buffers | one send + one receive buffer per process (plus one retired-drain receive buffer on the authority), each bounded ≤ 64 KiB | authority/worker IPC loops |
 | Authority outbound worker queue | FIFO, ≤ `MAX_OUTBOUND_WORKER_MESSAGES = 256` messages, owned descriptors held until sent or epoch cleanup; arena `sent_epochs`/shadow effects pinned at enqueue; transmission counters only on actual send; capacity exhaustion rejects with an error; never treated as backpressure failure | session `enqueue_worker_message` / `drain_worker_outbound` |
 | Historical reader-epoch metadata | Current epoch plus live retired and queued-message epochs only; pruned lazily when `reader_epochs_dirty`; `reader_epoch_entries` counts retained entries | session `live_reader_epochs` / `prune_reader_epochs` |
@@ -724,7 +738,7 @@ invariants are specified in §25 (not present at M0).
 | Worker send/recv would-block deadline | 2 s | worker IPC helpers |
 | Worker queue/ring 4 MiB / 256 msgs | **NOT IMPLEMENTED as a shared-memory ring**; authority→worker backpressure is now a bounded 256-message owned-descriptor FIFO, while worker receive/SHM copy stays bounded indirectly by the counters above and the unchanged stall deadline | — |
 | Synthetic seat keyboard/pointer objects | ≤ 16 keyboard + pointer objects per connection (combined per kind); excess returns a `wl_seat` protocol error | `src/session/wayland.rs` seat dispatch |
-| Synthetic input state | ≤ 32 keys down, ≤ 16 pointer buttons down, keycode ≤ `0x3ff`, button ≤ `0xffff`, pointer coordinates within `[-4096, 4096]`, axis value finite and `|value| ≤ 4096`, mapped input toplevels ≤ 16 (matches `MAX_LAYERS`) | `src/core/input.rs` |
+| Synthetic input state | ≤ 32 keys down, ≤ 16 pointer buttons down, keycode ≤ `0x3ff`, button ≤ `0xffff`, pointer coordinates within `[-4096, 4096]`, axis value finite and `|value| ≤ 4096`, mapped input toplevels ≤ 32 (matches `MAX_LAYERS`) | `src/core/input.rs` |
 | Synthetic injection arguments | control line bounded to 512 bytes (`ctl.sock` handler); malformed/out-of-range commands rejected and counted | `src/session/mod.rs` control + §17 |
 | Control-plane execution bounds | ≤ 8 pending connections, ≤ 512-byte line, ≤ 32 KiB response; per iteration ≤ 4 accepts, ≤ 4 serviced connections (round-robin), ≤ 4 read calls/connection, ≤ 16 KiB response writes, ≤ 2 deadline reaps; connection deadline 1000 ms idle / 5000 ms lifetime | `src/session/mod.rs` `handle_control` / `service_control` / `reap_expired_control` |
 
@@ -1661,7 +1675,7 @@ full 100k campaign).
   synthetic and bounded: keys `≤ 0x3ff`, buttons `≤ 0xffff`, pointer
   coordinates `[-4096,4096]`, axis value finite with `|v| ≤ 4096`, at most 32
   keys and 16 buttons down, at most 16 keyboard and 16 pointer objects per
-  connection, and mapped input toplevels capped at 16. Commands are applied
+  connection, and mapped input toplevels capped at 32. Commands are applied
   synchronously in the authority loop; responses report `applied` (physical
   state changed and the focused client receives the protocol event),
   `no-focus` (physical state changed, but no matching focus so no protocol
@@ -2070,9 +2084,11 @@ full 100k campaign).
   synthetic keyboard input injected only through existing private `ctl.sock`
   hooks. There is no physical input/devices, no login/seat/lock integration, no
   Omarchy shell/Quickshell compatibility, no broad application compatibility
-  claim, no clipboard/primary selection transfer, no popups/subsurfaces/CSD,
-  no tiling/workspaces/layer-shell, and the terminal is the only real app
-  tested. (M1.2 later adds an opt-in `--wm` minimal tiling/focus/workspace
+  claim, no clipboard/primary selection transfer, and the M1.1 court fixture
+  itself does not exercise popups/subsurfaces/CSD (foot runs with
+  `csd.preferred=none`; authority-wide minimal popup/subsurface/decoration
+  support is §39), no tiling/workspaces/layer-shell, and the terminal is the
+  only real app tested. (M1.2 later adds an opt-in `--wm` minimal tiling/focus/workspace
   mode in §21; the M1.1 court itself runs the default unmanaged mode.) Timings
   are bounded debug-lab observations, not performance claims.
 - **Image and pins (explicit network phase `./lab/run image`):** image
@@ -2110,18 +2126,19 @@ full 100k campaign).
 - **Protocol surface and minimal gaps fixed:** the court exercises the real
   globals `wl_compositor` v5 (foot requires ≥4), `wl_shm`, `wl_output` v4,
   `wl_seat` v5 + `wl_keyboard` v5 + `wl_pointer` v5, `wl_subcompositor` v1
-  (presence only), `xdg_wm_base` v1/xdg_surface/xdg_toplevel (initial
-  configure on first commit, ack, title/app_id accepted/ignored, popups still
-  rejected), `wl_data_device_manager` v3 minimal object graph, and the expanded
+  (present; minimal implementation per §39, foot CSD disabled in this court),
+  `xdg_wm_base` (now v3; xdg_surface/xdg_toplevel initial configure on first
+  commit, ack, title/app_id accepted/ignored; this fixture does not exercise
+  popups), `wl_data_device_manager` v3 minimal object graph, and the expanded
   basic-US static keymap. Minimal production fixes: (1) `wl_data_device_manager`
   v3 with `wl_data_source`/`wl_data_device` object lifecycle so foot initializes
   (no offers, selection transfer or drag-and-drop are implemented); (2) expanded
   static keymap (letters/digits/basic punctuation/Escape/Tab/Return/BackSpace/
   Space/Caps/Shift/Control/Alt + modifier map; no system XKB database/compose/
-  dead keys/multi-layout); (3) only mapped `xdg_toplevel` surfaces enter the
-  committed scene; roleless/cursor/subsurface buffer commits release the
-  buffer and complete callbacks immediately without presenting top-level
-  layers. Frame callbacks and buffer release remain authority/worker completion
+  dead keys/multi-layout); (3) mapped hierarchy roles (`xdg_toplevel`,
+  `xdg_popup`, `wl_subsurface`) enter the committed scene per §39; roleless/
+  cursor buffer commits release the buffer and complete callbacks immediately
+  without presenting top-level layers. Frame callbacks and buffer release remain authority/worker completion
   driven; no new ctl commands.
 - **Synthetic input (existing hooks only):** `synthetic-key KEYCODE pressed|
   released` and `synthetic-modifiers DEPRESSED LATCHED LOCKED GROUP` only. The
@@ -2215,13 +2232,14 @@ full 100k campaign).
   deterministic SHM test clients. There is **no arbitrary gaps/workspace/user
   config protocol, no full WM/compositor config protocol, no
   layer-shell/panel management, no seat/login integration (and no session lock
-  beyond §25), no physical GPU/input, no popups/subsurfaces/CSD, and no broad
-  Hyprland/Quickshell compatibility claim**. Floating, fullscreen, directional
+  beyond §25), no physical GPU/input, and the WM court fixture itself does not
+  exercise popups/subsurfaces/CSD (authority-wide minimal hierarchy is §39);
+  no broad Hyprland/Quickshell compatibility claim**. Floating, fullscreen, directional
   focus and ten-workspace support are minimal deterministic semantics, not a
   production window manager or full Hyprland emulation.
 - **Pure WM state (`src/core/wm.rs`, `#![deny(unsafe_code)]`, renderer-free):**
   - `WORKSPACE_COUNT = 10` (`workspace` status is 1-based), total tracked
-    windows bounded by `MAX_LAYERS = 16` across all workspaces. Each workspace
+    windows bounded by `MAX_LAYERS = 32` across all workspaces. Each workspace
     has a stable bottom-to-top window order, remembered focused window and
     per-window `floating`/`fullscreen` flags; hidden windows remain tracked
     with their order/focus/layout membership. All mutations flow through the
@@ -2475,8 +2493,10 @@ full 100k campaign).
   `xdg_surface`/`xdg_toplevel` destruction before ack cleans the record
   without error or panic; (5) `ack_configure`/`set_window_geometry` without a
   role raise `xdg_surface.not_constructed` (code 1), and non-positive
-  geometry raises `xdg_surface.invalid_size` (code 5). Popups/subsurfaces
-  remain unsupported. Clients that commit a buffer of a different size are
+  geometry raises `xdg_surface.invalid_size` (code 5). Popups, subsurfaces,
+  window geometry and minimal client-side decoration negotiation are specified
+  in §39 (valid requests never terminate clients; see §39 limits/deviations).
+  Clients that commit a buffer of a different size are
   composited deterministically at the tile origin clipped to `min(source,
   tile)` (source larger than tile is top-left cropped; smaller leaves the rest
   of the tile background/transparent per format), and output bounds clip as
@@ -2632,7 +2652,7 @@ full 100k campaign).
   watermark enforcement; `src/core/mod.rs` unit tests cover all-or-nothing
   transaction admission/generation, restoration coalescing, hidden retention
   and explicit WM stacking order across scene updates/`Hello`;
-  `src/ipc.rs` covers `Scene`/`SceneArena` round-trips, v5 record/payload
+  `src/ipc.rs` covers `Scene`/`SceneArena` round-trips, v6 record/payload
   sizes, `stack`/border validation and `Presented` stats.
   `./lab/run wm-court` runs `tests/wm_court.rs` (2 ignored tests, bounded
   `PIKES_WM_COURT_TIMEOUT=300`, artifacts under `lab/artifacts/wm-court-*`):
@@ -2910,7 +2930,7 @@ full 100k campaign).
   layer, mapped surfaces keep stable **authority insertion order** assigned
   at `get_layer_surface` (never surface protocol ids; opposite-id insertion
   is verified against the independent scalar oracle). The ordered layer
-  vector is integrated into the existing explicit authority order / IPC v5
+  the ordered layer vector is integrated into the existing explicit authority order / IPC v6
   `LayerMeta.stack` bottom→top order and worker/GL/guest composition, so the
   existing full/damage recomposition and unchanged-layer reuse rules apply.
   Layer surfaces are not WM windows: they are excluded from `wm_layout`,
@@ -3927,8 +3947,10 @@ no nested/physical session evidence.
 - **Honest limits:** only the closed adapter subset and this Pikes-authored
   minimal QML slice are supported; no general Hyprland IPC/Quickshell.Hyprland
   emulation, no Omarchy shell plugin/IPC/`applyTheme`/lock-plugin/PAM flows, no
-  theme assets/fonts/icons or live theme switching, no Wayland titlebar/
-  decoration/popups/subsurfaces/IME, no multi-output or fractional scaling, no
+  theme assets/fonts/icons or live theme switching, no Wayland SSD titlebar/
+  decoration toolkit or layer-shell popups/subsurfaces/IME (minimal xdg
+  popup/subsurface/client-side-decoration support is §39), no multi-output or
+  fractional scaling, no
   physical GPU/input/seatd/logind/VT, no production lock authentication UI; the
   Qt package version warning above is a pinned-image observation, not resolved
   by rebuilding.
@@ -6309,8 +6331,9 @@ pixel comparison against the inner headless output). The scenario sequence:
 with llvmpipe and virtio-gpu (QEMU TCG), not a physical GPU/KMS/scanout or a
 host desktop; input is synthetic guest uinput/evdev, not a physical keyboard /
 pointer/seat/logind session; the inner lock covers only the inner Pikes
-content and does not secure the parent desktop; no runtime resize, window
-decoration/scaling/clipboard/IME/Xwayland/full Omarchy shell/Quickshell/IPC,
+content and does not secure the parent desktop; no runtime resize, server-side
+window decoration/toolkit or scaling/clipboard/IME/Xwayland/full Omarchy shell/
+Quickshell/IPC,
 no model/LLM inference, and no claim that the outer parent window survives
 worker failure or preserves its parent client identity; intentional close
 stops the presenter without auto-recovery until explicit restart, and
@@ -6326,3 +6349,168 @@ regression tests instead). Full 100k-recovery suites are not claimed to cover
 the nested feature; bounded default/Fault courts, six worker SIGKILLs across
 five scenario boundaries plus two intentional closes/explicit restarts per
 guest run are the nested evidence.
+
+## 39. Minimal authority surface hierarchy: popups, subsurfaces, window geometry and client-side decoration (D109–D112)
+
+- **Single authority-owned hierarchy (D109):** `src/session/surface.rs` owns one
+  parent-child tree over regular xdg toplevels, xdg popups and wl_subsurfaces.
+  Each node has a role, optional parent, ordered subsurface children, effective
+  `WindowGeometry`, mapped flag, buffer size and creation order. Pure
+  geometry/constraint math lives in `src/core/surface.rs`
+  (`#![deny(unsafe_code)]`). Bounds: `MAX_HIERARCHY_NODES=64`,
+  `MAX_HIERARCHY_DEPTH=4`, `MAX_HIERARCHY_CHILDREN=8`. Valid role objects are
+  bounded; exceeding limits posts the normative `bad_surface`/`invalid_surface_state`
+  error only to the offending client. A subsurface created before its parent
+  wl_surface has a hierarchy role is held as a bounded pending edge, adopted
+  when the parent acquires a role, and dropped on surface destruction. The
+  renderer has no hierarchy: the authority emits one ordered flattened `Layer`
+  list, and software/GL/nested workers compose identical pixels from IPC v6
+  metadata (`src_x/src_y`, `clip`, border, tile); hidden/lock/recovering
+  scenes retain the complete hierarchy so worker replacement restores exact
+  pixels, stacking, clipping and geometry without client reconnection.
+- **Flattening and stacking order:** background < bottom layer surfaces <
+  regular toplevel roots in unmanaged ascending-`SurfaceKey` or WM visible
+  order, each immediately followed by its subsurface tree in child stacking
+  order < all mapped xdg popups associated with placed roots in creation order
+  (parent before nested child, later sibling above earlier; a popup and its
+  subsurface tree follow its own node) < top < overlay layer surfaces. Popups
+  are never WM windows; `lock_active`/lock scenes override all ordinary
+  toplevels, subsurfaces and popups. Rebuilding the visible scene uses the
+  existing atomic `WmTransaction`/layout-generation/epoch machinery, never a
+  second state engine.
+- **xdg popups (wm_base v3):** `xdg_positioner` accepts `set_size` (positive;
+  else `invalid_input`), `set_anchor_rect` (non-negative), `set_anchor`/
+  `set_gravity` (closed enums), `set_constraint_adjustment` (known 6-bit mask),
+  `set_offset`, `set_reactive`, `set_parent_size`/
+  `set_parent_configure` (stored; no dynamic parent-size reflow). `get_popup`
+  requires a live xdg parent with toplevel/popup role and a complete positioner
+  (positive size and anchor rect) else `invalid_positioner`/
+  `invalid_popup_parent`; null parent is rejected. Anchor rect coordinates are
+  clamped inside the parent window geometry so the derived anchor point lies on
+  the parent. Placement is relative to the parent window geometry inside the
+  usable area (output minus layer exclusive zones): anchor point → gravity
+  (Wayland semantics: left gravity places the popup left of the anchor point)
+  + offset, then deterministic constraint precedence flip X/Y → slide X/Y →
+  resize X/Y; resize clips from the constrained side. The initial popup commit
+  must be bufferless; the authority sends `xdg_popup.configure(x,y,w,h)` then
+  `xdg_surface.configure(serial)` (serial-per-surface). A buffer commit before
+  initial configure/ack or before the popup's configure ack raises
+  `xdg_surface.unconfigured_buffer` (code 3); a popup created before its parent
+  maps defers its initial configure (no protocol error) until the parent
+  maps. Popups live only after a buffer commit and are stacked by creation
+  order; `destroy` on a non-topmost popup raises
+  `xdg_wm_base.not_the_topmost_popup` (code 2). `popup_done` is sent for
+  compositor dismissal (outside click, Escape, workspace/focus loss, parent
+  unmap/destroy, lock), descendants before ancestors; client destroy/unmap
+  removes the subtree without `popup_done`. `reposition` (v3) validates the
+  positioner, emits `repositioned(token)` then a new popup+surface configure;
+  the new position applies only after ack. Reactive popups are reconstrained
+  after accepted WM/layout scene changes (new configure; applied on ack).
+  `grab` validates a non-zero serial recorded from a recent user input event
+  (keyboard/pointer button/enter; bounded ring of 32) and requires the popup
+  unmapped/not dismissed, parent mapped and, for nested popups, parent popup
+  grabbing; otherwise `invalid_grab` (code 0). An active grab captures pointer
+  enter/motion/button/axis through the topmost mapped grabbing popup (local
+  coordinates may fall outside the popup rect); keyboard focus stays on the
+  toplevel. Outside pointer press dismisses grabbing popups from the top while
+  the pointer is outside each popup rect (the dismissing press is consumed),
+  Escape dismisses all grabbing popups (consumed), and input is restored to
+  the underlying surface. **Deviations/limits:** `set_parent_size`/
+  `set_parent_configure` are validated but not used for future-state constraints;
+  reactive reconstrain is triggered by accepted layout/scene changes (not a
+  continuous monitor scan); outside-click dismissal consumes the click; no
+  pointer warp/barrier; layer-shell popups remain rejected. Positioner/geometry
+  choices are minimal deterministic semantics, not a full desktop menu framework.
+- **wl_subcompositor / wl_subsurface:** `wl_subcompositor.get_subsurface`
+  accepts only a wl_surface without another role (Smithay role guard; xdg
+  surfaces cannot have the subsurface role and a subsurface cannot receive an
+  xdg role), rejects child==parent/ancestor cycles with `bad_parent` (code 1)
+  and hierarchy limits with `bad_surface` (code 0). Subsurfaces start
+  synchronized; a sync child commit is cached by the Smithay transaction and
+  applied atomically with its parent commit (including parent bufferless
+  commits); `set_desync` commits apply immediately. `set_position` is
+  double-buffered via Smithay cached state (parent-commit timing while sync;
+  next child commit when desync). Subsurfaces always compose above their
+  parent in child order; new children stack top-most; `place_above`/
+  `place_below` validate sibling/parent references (`bad_surface`) and reorder
+  siblings, applied by the next hierarchy scene commit (parent bufferless
+  commit included). A sibling reference is required for relative reorder;
+  reference==parent clamps to the bottom of the children stack (parent remains
+  bottom). Nested subsurface trees are supported up to depth 4. Positioning is
+  relative to the parent surface's buffer origin (window geometry offsets move
+  the parent window origin; child coordinates stay in parent buffer space).
+  Children are clipped to the parent's window rectangle intersected with the
+  output (deliberate deterministic contract; core Wayland permits unclipped
+  subsurfaces) and pointer hit-testing follows the flattened topmost order;
+  subsurfaces never receive keyboard focus. Null-buffer commit hides the child
+  while preserving its node; destroying wl_subsurface/wl_surface immediately
+  removes it and its descendants; parent unmap/destroy retires the subtree.
+  Subsurfaces under layer-shell/lock/roleless parents are outside the
+  composited hierarchy: synchronized child commits are released/completed
+  deterministically without presentation. **Deviation:** no layer-shell
+  subsurface composition.
+- **xdg window geometry (D110):** `xdg_surface.set_window_geometry(x,y,w,h)`
+  requires a role (`not_constructed`), positive width/height (`invalid_size`
+  code 5), and is double-buffered: it takes effect on the next root commit
+  (buffer or geometry-only). The effective rectangle is independently stored
+  from buffer size and clamped to the combined bounding rectangle of the
+  surface and its subsurface tree (subsurface bounds include applied child
+  positions); an empty clamped effective rectangle raises
+  `xdg_surface.invalid_size` on commit. Unset geometry means the base surface
+  buffer bounds (deliberate simpler contract than dynamic subsurface union).
+  For unmanaged toplevels the logical window rectangle is the geometry size at
+  the origin with `src_x/src_y = geometry.x/y`, cropping client shadows outside
+  the window; in `--wm` the tile position is unchanged and explicit geometry
+  bounds the visible window inside the tile (`min(geometry, tile)` at the tile
+  origin, border around the visible window), so client-side shadows/overhang
+  are excluded from content and pointer hit-testing. Popup configure rects use
+  window-geometry coordinates and popup content maps `(src_x,src_y)` to the
+  configured window origin; subsurface parent buffer origin is derived from the
+  parent window origin minus `src_x/src_y`. Pointer hit regions use the window
+  rectangle (not the shadow buffer), and geometry changes update scene layers,
+  WM/input placement and hit-testing atomically. Geometry-only bufferless
+  commits are supported; invalid geometry rejection never panics or kills other
+  clients.
+- **Minimal xdg-decoration (D111):** `zxdg_decoration_manager_v1` v1 +
+  `zxdg_toplevel_decoration_v1` v1 are advertised. `get_toplevel_decoration`
+  requires an xdg_toplevel without a committed buffer/mapped scene entry
+  (else `unconfigured_buffer`), rejects duplicates (`already_constructed`), and
+  emits `configure(client_side)` immediately. The effective mode is always
+  `client_side`: `set_mode(server_side)` is accepted without termination and
+  answered by the same `client_side` effective mode (no decoration configure
+  duplicate when unchanged; an `xdg_surface.configure` is emitted after the
+  initial configure per spec response rule); `unset_mode` has the same
+  semantics; invalid modes raise `invalid_mode`; a decoration configure is sent
+  only when the mode changes. Pikes never claims server-side decoration and
+  draws no titlebar/widget/toolkit: its gaps/border rings are compositor spacing
+  around window geometry, not SSD. Destroying xdg_toplevel before its
+  decoration raises `orphaned`; destroying the decoration keeps client-side
+  content.
+- **Lock, hidden workspaces and recovery:** beginning a session lock dismisses
+  all popups with `popup_done`, suppresses ordinary toplevels/subsurfaces via
+  the lock scene override, clears popup grab pointer focus and isolates input;
+  popup commits attempted during lock are dismissed without presentation.
+  Unlock restores the surviving hierarchy (popups were dismissed; subsurfaces
+  reappear, geometry and stacking preserved). Hidden workspaces retain all
+  hierarchy nodes/snapshots/scene layers without presentation; hidden popup
+  commits complete callbacks and update retained state; returning restores
+  exact pixels. Grabbing popups are dismissed on workspace switch/focus loss.
+  Worker failure/replacement restores the complete flattened hierarchy from
+  the authority scene with unchanged accepted connection identity and exact
+  oracle pixels. All rejection paths release snapshots/buffers and complete
+  or retain frame callbacks according to visible/hidden commit rules; bound
+  queues/nodes/pre-role pending edges prevent leaks.
+- **Tests and budget:** default `tests/surface_hierarchy.rs` (12 tests: popup
+  anchor/gravity/offset/flip/slide/resize matrix, configure/ack errors,
+  recreate/reposition/ack, nested chain/stacking/parent-destroy popup_done,
+  pointer grab/outside click/Escape/parent unmap, independent clipped/scrolled
+  oracle pixel checks, subsurface sync/desync/position/stacking/clipping/destroy,
+  window geometry offsets/hit-testing/clamping/invalid errors, decoration
+  negotiation, worker-kill recovery, WM hidden-workspace retention + grab
+  dismissal, lock dismissal/suppression/restore, protocol/limit errors); ignored
+  bounded court `tests/surface_hierarchy_court.rs` via
+  `./lab/run surface-hierarchy-court` (repeated worker SIGKILL recovery cycles,
+  exact oracle pixels, unchanged connections/PIDs, FD/RSS bounds, artifact).
+  D112 is the single deliberate measured authority/deployment budget revision
+  for this essential interoperability work; clipboard transfer remains a
+  separate follow-up and is not faked.

@@ -159,13 +159,38 @@ impl Rect {
     }
 }
 
+fn meta_clip(meta: &LayerMeta) -> Option<Rect> {
+    (!meta.clip.is_none()).then(|| {
+        Rect::from_xywh(
+            i64::from(meta.clip.x),
+            i64::from(meta.clip.y),
+            i64::from(meta.clip.width),
+            i64::from(meta.clip.height),
+        )
+    })
+}
+
+/// Destination pixels covered by valid source pixels, clipped to the tile and
+/// optional clip rectangle. `src_x/src_y` is the buffer source at the tile
+/// origin (window geometry coordinates relative to the buffer).
 fn content_rect(meta: &LayerMeta) -> Rect {
-    Rect::from_xywh(
-        meta.x as i64,
-        meta.y as i64,
-        meta.width.min(meta.tile_width) as i64,
-        meta.height.min(meta.tile_height) as i64,
-    )
+    let tile = Rect::from_xywh(
+        i64::from(meta.x),
+        i64::from(meta.y),
+        i64::from(meta.tile_width),
+        i64::from(meta.tile_height),
+    );
+    let source = Rect::from_xywh(
+        i64::from(meta.x) - i64::from(meta.src_x),
+        i64::from(meta.y) - i64::from(meta.src_y),
+        i64::from(meta.width),
+        i64::from(meta.height),
+    );
+    let rect = tile.intersect(source);
+    match meta_clip(meta) {
+        Some(clip) => rect.intersect(clip),
+        None => rect,
+    }
 }
 
 /// Effective drawn layer rectangle: content plus solid border ring, bounded
@@ -175,12 +200,16 @@ pub fn layer_rect(meta: &LayerMeta) -> Rect {
     if bw == 0 {
         return content_rect(meta);
     }
-    Rect::from_xywh(
+    let rect = Rect::from_xywh(
         i64::from(meta.x) - bw,
         i64::from(meta.y) - bw,
         i64::from(meta.tile_width) + 2 * bw,
         i64::from(meta.tile_height) + 2 * bw,
-    )
+    );
+    match meta_clip(meta) {
+        Some(clip) => rect.intersect(clip),
+        None => rect,
+    }
 }
 
 /// Rectangle of a valid opaque XRGB layer, or `None` for ARGB and malformed
@@ -193,9 +222,13 @@ pub fn opaque_layer_rect(layer: &LayerView<'_>) -> Option<Rect> {
     if expected == 0 || layer.pixels.len() != expected {
         return None;
     }
-    if layer.meta.border.width > 0
-        && (layer.meta.width < layer.meta.tile_width || layer.meta.height < layer.meta.tile_height)
-    {
+    let drawn_ok = i64::from(layer.meta.width) - i64::from(layer.meta.src_x)
+        >= i64::from(layer.meta.tile_width)
+        && i64::from(layer.meta.height) - i64::from(layer.meta.src_y)
+            >= i64::from(layer.meta.tile_height)
+        && layer.meta.src_x >= 0
+        && layer.meta.src_y >= 0;
+    if (layer.meta.border.width > 0 || !layer.meta.clip.is_none()) && !drawn_ok {
         return None;
     }
     let rect = layer_rect(&layer.meta);
@@ -217,6 +250,7 @@ fn composite_border_in_region(
     if bw == 0 || meta.tile_width == 0 || meta.tile_height == 0 {
         return;
     }
+    let clip = meta_clip(meta);
     let rgb = meta.border.rgb;
     let color = [
         (rgb & 0xFF) as u8,
@@ -234,7 +268,7 @@ fn composite_border_in_region(
         (x0 - bw, y0, x0, y1),
         (x1, y0, x1 + bw, y1),
     ] {
-        let band = Rect {
+        let mut band = Rect {
             x0: bx0,
             y0: by0,
             x1: bx1,
@@ -242,6 +276,9 @@ fn composite_border_in_region(
         }
         .clip_to(width, height)
         .intersect(region);
+        if let Some(clip) = clip {
+            band = band.intersect(clip);
+        }
         if !band.is_empty() {
             fill_background_rect(out, width, band, color);
         }
@@ -451,8 +488,8 @@ fn composite_layer_in_region(
         return;
     }
     composite_border_in_region(out, width, height, &layer.meta, region);
-    let start_x = layer.meta.x as i64;
-    let start_y = layer.meta.y as i64;
+    let start_x = i64::from(layer.meta.x) - i64::from(layer.meta.src_x);
+    let start_y = i64::from(layer.meta.y) - i64::from(layer.meta.src_y);
     let output = Rect::from_xywh(0, 0, width as i64, height as i64);
     let clip = content_rect(&layer.meta)
         .intersect(output)
@@ -527,85 +564,14 @@ pub fn compose_views_into_with_background(
     layers: &[LayerView<'_>],
     background: [u8; 4],
 ) -> bool {
-    let out_len = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
-    if out.len() != out_len {
-        return false;
-    }
-    let out_w = width as i64;
-    let out_h = height as i64;
-    let output = Rect::from_xywh(0, 0, out_w, out_h);
-    fill_background_rect(out, width, output, background);
-
-    for layer in layers {
-        let lw = layer.meta.width as i64;
-        let lh = layer.meta.height as i64;
-        let expected = (lw as usize)
-            .checked_mul(lh as usize)
-            .and_then(|p| p.checked_mul(4))
-            .unwrap_or(0);
-        if expected == 0 || layer.pixels.len() != expected {
-            continue;
-        }
-        composite_border_in_region(out, width, height, &layer.meta, output);
-        let start_x = layer.meta.x as i64;
-        let start_y = layer.meta.y as i64;
-        let drawn_w = lw.min(layer.meta.tile_width as i64);
-        let drawn_h = lh.min(layer.meta.tile_height as i64);
-        let clip_x0 = start_x.max(0);
-        let clip_y0 = start_y.max(0);
-        let clip_x1 = (start_x + drawn_w).min(out_w);
-        let clip_y1 = (start_y + drawn_h).min(out_h);
-        if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
-            continue;
-        }
-        match layer.meta.format {
-            PixelFormat::Xrgb8888 => {
-                let sx0 = (clip_x0 - start_x) as usize;
-                let row_bytes = (clip_x1 - clip_x0) as usize * 4;
-                for oy in clip_y0..clip_y1 {
-                    let sy = (oy - start_y) as usize;
-                    let src = (sy * (lw as usize) + sx0) * 4;
-                    let dst = ((oy as usize) * (width as usize) + clip_x0 as usize) * 4;
-                    copy_xrgb_row_masked(
-                        &mut out[dst..dst + row_bytes],
-                        &layer.pixels[src..src + row_bytes],
-                    );
-                }
-            }
-            PixelFormat::Argb8888 => {
-                for oy in clip_y0..clip_y1 {
-                    let sy = (oy - start_y) as usize;
-                    for ox in clip_x0..clip_x1 {
-                        let sx = (ox - start_x) as usize;
-                        let src = (sy * (lw as usize) + sx) * 4;
-                        let dst = ((oy as usize) * (width as usize) + ox as usize) * 4;
-                        let s = &layer.pixels[src..src + 4];
-                        let a = s[3] as u32;
-                        if a == 0 {
-                            continue;
-                        }
-                        if a == 255 {
-                            out[dst] = s[0];
-                            out[dst + 1] = s[1];
-                            out[dst + 2] = s[2];
-                            out[dst + 3] = 0xFF;
-                        } else {
-                            let inv = 255 - a;
-                            for c in 0..3 {
-                                let blended =
-                                    (s[c] as u32) + ((out[dst + c] as u32 * inv + 127) / 255);
-                                out[dst + c] = blended.min(255) as u8;
-                            }
-                            out[dst + 3] = 0xFF;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    true
+    compose_damage_into_with_background(
+        out,
+        width,
+        height,
+        layers,
+        Rect::from_xywh(0, 0, i64::from(width), i64::from(height)),
+        background,
+    )
 }
 
 #[cfg(test)]
@@ -613,7 +579,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::core::{ConnectionId, SurfaceKey};
+    use crate::core::{ClipRect, ConnectionId, SurfaceKey};
     use crate::ipc::LayerMeta;
 
     fn meta(x: i32, y: i32, w: u32, h: u32, format: PixelFormat) -> LayerMeta {
@@ -633,6 +599,9 @@ pub(crate) mod tests {
             format,
             stack: 0,
             border: crate::core::BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: ClipRect::NONE,
         }
     }
 
@@ -764,6 +733,9 @@ pub(crate) mod tests {
             format,
             stack: 0,
             border: crate::core::BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: ClipRect::NONE,
         }
     }
 
@@ -1081,15 +1053,43 @@ pub(crate) mod tests {
             if expected == 0 || layer.pixels.len() != expected {
                 continue;
             }
-            let lx0 = layer.meta.x as i64;
-            let ly0 = layer.meta.y as i64;
-            let lx1 = lx0 + layer.meta.width as i64;
-            let ly1 = ly0 + layer.meta.height as i64;
-            if x < lx0 || x >= lx1 || y < ly0 || y >= ly1 {
+            let clip = meta_clip(&layer.meta);
+            if clip.is_some_and(|clip| !clip.contains(Rect::from_xywh(x, y, 1, 1))) {
                 continue;
             }
-            let sx = (x - lx0) as usize;
-            let sy = (y - ly0) as usize;
+            let bw = i64::from(layer.meta.border.width);
+            if bw > 0 {
+                let tx0 = i64::from(layer.meta.x);
+                let ty0 = i64::from(layer.meta.y);
+                let tx1 = tx0 + i64::from(layer.meta.tile_width);
+                let ty1 = ty0 + i64::from(layer.meta.tile_height);
+                let outer = x >= tx0 - bw && x < tx1 + bw && y >= ty0 - bw && y < ty1 + bw;
+                let inner = x >= tx0 && x < tx1 && y >= ty0 && y < ty1;
+                if outer && !inner {
+                    let rgb = layer.meta.border.rgb;
+                    dst = [
+                        (rgb & 0xFF) as u8,
+                        ((rgb >> 8) & 0xFF) as u8,
+                        ((rgb >> 16) & 0xFF) as u8,
+                        0xFF,
+                    ];
+                    continue;
+                }
+            }
+            let start_x = i64::from(layer.meta.x) - i64::from(layer.meta.src_x);
+            let start_y = i64::from(layer.meta.y) - i64::from(layer.meta.src_y);
+            let content = Rect::from_xywh(
+                i64::from(layer.meta.x),
+                i64::from(layer.meta.y),
+                i64::from(layer.meta.tile_width),
+                i64::from(layer.meta.tile_height),
+            )
+            .intersect(Rect::from_xywh(start_x, start_y, lw as i64, lh as i64));
+            if !content.contains(Rect::from_xywh(x, y, 1, 1)) {
+                continue;
+            }
+            let sx = (x - start_x) as usize;
+            let sy = (y - start_y) as usize;
             let idx = (sy * lw + sx) * 4;
             let s = [
                 layer.pixels[idx],
@@ -1581,5 +1581,56 @@ pub(crate) mod tests {
             &views,
             Rect::from_xywh(0, 0, 1, 1)
         ));
+    }
+
+    #[test]
+    fn scalar_oracle_matches_clipped_and_scrolled_layers() {
+        const W: u32 = 32;
+        const H: u32 = 24;
+        let mut upper = meta_id(1, 10, 8, 40, 30, PixelFormat::Xrgb8888);
+        upper.tile_width = 20;
+        upper.tile_height = 16;
+        upper.src_x = 6;
+        upper.src_y = 4;
+        upper.border = crate::core::BorderStyle {
+            width: 2,
+            rgb: 0x00cc_8844,
+        };
+        upper.clip = ClipRect {
+            x: 12,
+            y: 10,
+            width: 14,
+            height: 10,
+        };
+        let mut lower = meta_id(2, 2, 1, 17, 9, PixelFormat::Argb8888);
+        lower.src_x = -2;
+        lower.src_y = 3;
+        let layers = vec![
+            LayerPixels {
+                meta: lower,
+                pixels: solid_pixels(&lower, 9),
+            },
+            LayerPixels {
+                meta: upper,
+                pixels: solid_pixels(&upper, 33),
+            },
+        ];
+        let views: Vec<LayerView<'_>> = layers
+            .iter()
+            .map(|layer| LayerView {
+                meta: layer.meta,
+                pixels: &layer.pixels,
+            })
+            .collect();
+        let expected = scalar_render(W, H, &layers);
+        assert_eq!(compose_views(W, H, &views), expected);
+        let mut composer = FrameComposer::new();
+        assert!(composer.full(W, H, &views));
+        assert_eq!(composer.buffer, expected);
+        let mut scalar = expected.clone();
+        let damage = Rect::from_xywh(0, 0, W as i64, H as i64);
+        assert!(composer.damage(W, H, &views, damage));
+        scalar_damage(&mut scalar, W, H, &layers, damage);
+        assert_eq!(composer.buffer, scalar);
     }
 }

@@ -8122,3 +8122,145 @@ no network in execution containers, no Python.
   Hyprland/llvmpipe/virtio-gpu under QEMU TCG only; no full Omarchy shell/
   Hyprland IPC/Xwayland/PAM/seat/logind/physical GPU; no LLM/model/provider;
   release compat gate not rerun (separate command; honest FAIL/OPEN).
+
+## D109–D112 minimal surface hierarchy: xdg popups, wl_subsurfaces, window geometry and client-side decoration (fresh bounded lab)
+
+- **Implementation/root-cause fixes:** valid `xdg_surface.get_popup` no longer
+  terminates clients; one authority-owned `SurfaceHierarchy`
+  (`src/session/surface.rs`, pure geometry/constraint math in
+  `src/core/surface.rs` `#![deny(unsafe_code)]`) covers toplevels, xdg popups
+  and wl_subsurfaces with shared parent/child order, relative placement,
+  clipping, pointer regions, lifetime retirement, configure/grab/dismissal
+  and deterministic flattening through the existing `WmTransaction` and
+  IPC v6 (`src_x/src_y` + `ClipRect`); limits nodes=64/depth=4/children=8.
+  `xdg_wm_base` advertises v3; `wl_subcompositor`/`wl_subsurface` and
+  `zxdg_decoration_manager_v1` client-side-only negotiation are implemented.
+  Software/GL/nested workers share the same `LayerMeta` clip/src semantics;
+  software composition removed its duplicated full-compose loop and the
+  independent scalar oracle covers clipped/scrolled layers; lock dismisses
+  popups/suppresses subsurfaces; hidden workspaces retain the hierarchy;
+  worker-kill recovery restores pixels/stacking/connections; clipboard object
+  graph remains intact and transfer is still separate/not faked.
+- **Popup/positioner matrix (`tests/surface_hierarchy.rs`):** anchor/gravity/
+  offset matrix and constraint clamping (flip/slide/resize deterministic),
+  configure/ack with `unconfigured_buffer` before ack, invalid positioner/
+  geometry protocol errors isolating only offenders, popup grab pointer
+  capture + outside-click/Escape/parent-unmap dismissal with `popup_done`,
+  nested popup stacking/parent-destroy retirement, v3 reposition event/ack,
+  reactive reconstrain on accepted layout change, topmost-destroy check,
+  serial-validated grab, bounded hierarchy counts. Deviations documented in
+  `docs/contracts.md` §39 (outside-click dismissal consumes the click;
+  effective window geometry clamps to surface+subsurface bounds; unset
+  geometry = base buffer bounds; no dynamic parent-size reflow; no layer-shell
+  popups).
+- **Subsurface matrix:** synchronized/desynchronized commit semantics (sync
+  children applied atomically with parent commit), double-buffered position,
+  sibling `place_above`/`place_below` order, stacking above parent, clipping to
+  parent window/output, pointer hit-testing without keyboard focus, role/
+  cycle/limit errors, destroy/parent retirement, deferred pre-role parent
+  adoption, hidden release under layer-shell/lock/roleless parents.
+- **Window geometry matrix:** offset/shadow patterned buffer oracle,
+  geometry-vs-buffer source cropping, pointer enter/leave hit-testing inside
+  vs outside geometry (shadows not interactive), partial clamp, geometry-only
+  commit, invalid/empty geometry `invalid_size`, WM placement/configure bounds,
+  popup/subsurface relation to parent geometry, worker recovery.
+- **Decoration matrix:** `zxdg_decoration_manager_v1` v1 + toplevel decoration
+  always answers `client_side` (no SSD/titlebar/toolkit claim; Pikes gaps and
+  borders are compositor spacing), configure only on mode change, accepts
+  `server_side` request without terminating and responds with xdg configure,
+  invalid mode/duplicate/pre-buffer/orphaned errors, clean destroy.
+- **Recovery/lock/scalar oracle:** default recovery kills worker with active
+  popup/subsurface hierarchy and asserts exact restored pixels/stacking and
+  unchanged accepted connection identity; lock dismisses grabbing popups,
+  suppresses subsurfaces, isolates input and restores on unlock; hidden
+  workspace retention/dismissal; dedicated ignored court
+  `./lab/run surface-hierarchy-court` (`surface-hierarchy-court-1798394098`)
+  PASS: seed default, real Wayland SHM client, cycles=8,
+  worker_kill_recoveries=8, epoch=9, fd 17/17, RSS max 7,808 KiB, output
+  hashes first=a77215d608baad55 last=bac01ce6af5b545d, artifact
+  `lab/artifacts/surface-hierarchy-court-1798394098/surface-hierarchy-recovery.txt`.
+  Software scalar oracle covers clipped/scrolled layers; GL/nested parity
+  court passes below.
+- **Fresh validation commands/results (bounded lab, offline, unprivileged):**
+  - `./lab/run doctor` PASS (`doctor-1798394052`).
+  - `./lab/run fmt-fix` (`fmt-fix-1798394661`), `./lab/run fmt`
+    (`fmt-1798394812`), `./lab/run clippy` (`clippy-1798394814`) PASS;
+    feature clippy `./lab/run shell -- cargo clippy --locked --offline
+    --all-targets --features nested-presenter,nested-court,lab-hooks -- -D
+    warnings` PASS (`shell-1798394821`).
+  - `./lab/run test` PASS (`test-1798394766`): **351 passed / 0 failed / 33
+    ignored** (39 targets; new `tests/surface_hierarchy.rs` 12/12, new
+    `src/core/surface.rs` 3 unit tests, new ignored court target 1 ignored;
+    existing `app_protocol` 10/10, `integration` 22/22, `wm` 21/21,
+    `control_plane` 11/11, `architecture_budget` 4/4, `authority_boundary`
+    15/15, `bench` 17/17).
+  - `./lab/run faults` PASS (`faults-1798394092`): **101/101 copy + 101/101
+    arena**; trend FD stable 15/15, RSS delta 4 KiB copy / 68 KiB arena.
+  - Courts PASS: app-court 2/2 (`app-court-1798394103`), wm-court 2/2
+    (`wm-court-1798394108`), layer-court 2/2 (`layer-court-1798394112`),
+    lock-court 4/4 (`lock-court-1798394116`), fallback-court 7/7
+    (`fallback-court-1798394121`), omarchy-court 1/1
+    (`omarchy-court-1798394129`), session-fallback-court 13/13
+    (`session-fallback-court-1798394134`), control-plane-court 4/4
+    (`control-plane-court-1798394146`), lua-adapter-court 1/1
+    (`lua-adapter-court-1798394151`), native-commands-court 1/1
+    (`native-commands-court-1798394159`); seam 15/15 (`seam-1798394826`),
+    gl-seam 6/6 with 101 GL recoveries (`gl-seam-1798394831`, llvmpipe
+    software-GL only).
+  - Bounded integrated smoke `./lab/run faults-extended --suite integrated
+    --shards 100 --shard 0` PASS (`faults-extended-1798394310`):
+    **1,000/1,000** (7 integrated courts, 150/100/150/150/150/100/200,
+    `forbidden_frames_total=0`, release). Full 100k integrated/legacy suites
+    **NOT RUN**: recovery/epoch/fencing state machines were not materially
+    changed; 101/101 faults, bounded 1,000/1,000 integrated and the new
+    surface-hierarchy worker-kill court are fresh evidence.
+  - Short synthetic guest `./lab/run drm-session-court --count 2` PASS
+    (`drm-session-court-1798394325`): QEMU **TCG**, synthetic guest
+    VKMS/virtio-gpu writeback oracle 640×480 XRGB8888 exact, 2 recoveries,
+    boundaries idle/submit, stale/duplicate completion faults released,
+    kill-to-restored-verified 177/185 ms (TCG label
+    `guest_qemu_tcg_not_native`), not physical GPU/R2/R3.
+  - `./lab/run nested-court` PASS (`nested-court-1798394339`): seed 20261225,
+    synthetic guest Hyprland 0.57.2 parent + uinput + llvmpipe 1280×720;
+    17 screenshots, 54 transcript lines; inner foot/deterministic clients
+    preserved across idle/active/recovering/locked/Lua worker kills, outer
+    window recreated with byte-exact restore, inner lock fail-closed, parent
+    close/escape explicit restart, Lua style/binding and scoped shortcut
+    inhibition observed; QEMU TCG only, no host devices/physical GPU and no
+    parent-desktop security claim.
+  - `./lab/run budget` PASS (`budget-1798394228`) after deliberate binary
+    ceiling revision; `./lab/run footprint` PASS (`footprint-1798394243`);
+    `./lab/run perf-court` PASS (`perf-court-1798394248`); `./lab/run bench`
+    PASS 17/17 (`bench-1798394253`).
+- **Budgets/footprint (fresh, D112 deliberate measured revision):**
+  authority **32,726/33,500 SLOC in 39 files** (774 headroom; was 29,215/
+  29,250; new `core/surface.rs` 512 raw/354 SLOC, `session/surface.rs` 2,173
+  SLOC, `session/wayland.rs` 2,585 SLOC, `session/mod.rs` raw 6,619/6,700);
+  focused control.rs 2,563/2,650, control_presentation.rs 416/475,
+  control_plane.rs 1,962/1,980, control_cli.rs 790/820; renderer
+  **1,753/1,800**; nested presenter 1,133/1,200; adapter Rust 1,599/1,600
+  (bin 790 + protocol 809); shim 753/800; deployment **37,211/38,000 SLOC**;
+  ready RSS **4,164/6,144 KiB**, baseline 3,912 KiB, idle 0 ns/0 switches;
+  authority binary **30,816,512 B** unstripped / **3,291,712 B** stripped
+  (new ceilings 32,000,000 / 3,407,872 B; +266,736 B stripped vs D108 for
+  protocol/hierarchy code; combined deployment stripped
+  **3,906,888/4,194,304 B**); adapter 2,074,800 / 615,176 B; deps 64 normal
+  / 70 all / 125 lock; hook strings absent; same four dynamic libs; perf-court
+  worst pooled/trial frame p50 delta 217.7/225.1 µs, p99 delta 434.8/471.0 µs,
+  0 control errors, minima 2,782.3 frames/s and 25,855.8 control req/s; bench
+  arena minflt=0, allocations 5,200, retiring 0, snapshot bytes 384,000,000,
+  idle budget PASS, configured lookup mean 68.7 ns. No supervisor/control/
+  presentation/renderer/adapter ceiling raised; no code moved out of the
+  trusted boundary.
+- **Remaining unverified / NOT RUN:** no unmodified real GTK/Qt/Firefox/
+  desktop menu suite run (real deterministic Wayland SHM clients + existing
+  foot/waybar/Quickshell-slice courts only); minimal deterministic popup
+  constraints/subsurface semantics and documented deviations in §39; no SSD
+  titlebars/decoration toolkit; no layer-shell popups; clipboard/primary
+  transfer/DnD remains a separate open follow-up (object graph intact, no
+  transfer claimed); full 100k suites NOT RUN (reason above); compat-court
+  NOT RUN (compat scripts/fixtures unchanged this change; release compat gate
+  remains separate honest FAIL/OPEN); nested/DRM guest courts are synthetic
+  QEMU TCG VKMS/llvmpipe evidence, not physical GPU/presentation or
+  parent-desktop security; no full Omarchy shell/IPC/Xwayland/LLM/physical
+  GPU.

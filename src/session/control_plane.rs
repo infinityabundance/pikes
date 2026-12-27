@@ -353,7 +353,7 @@ impl SessionState {
 
     fn control_render_inspect_scene(&self) -> Result<String, String> {
         let empty = BTreeSet::new();
-        let layers = self.visible_layers_for(&self.wm, &self.layer_stack, None, &empty);
+        let layers = self.visible_layers_for(&self.wm, &self.layer_stack, &[], &empty);
         let retained_count = self.core.scene.len();
         let hidden_retained = self
             .core
@@ -1303,9 +1303,9 @@ impl SessionState {
         if let Ok(simulation) = &simulation {
             let empty = BTreeSet::new();
             let before_layers =
-                self.visible_layers_for(&simulation.before, &self.layer_stack, None, &empty);
+                self.visible_layers_for(&simulation.before, &self.layer_stack, &[], &empty);
             let after_layers =
-                self.visible_layers_for(&simulation.after, &self.layer_stack, None, &empty);
+                self.visible_layers_for(&simulation.after, &self.layer_stack, &[], &empty);
             scene_changed = before_layers != after_layers;
             layout_bump = !simulation.before.layout_equal(&simulation.after);
             let mut visible_input = Vec::new();
@@ -1407,8 +1407,8 @@ impl SessionState {
 
     fn control_scene_changed(&self, candidate: &Wm) -> bool {
         let empty = BTreeSet::new();
-        let before = self.visible_layers_for(&self.wm, &self.layer_stack, None, &empty);
-        let after = self.visible_layers_for(candidate, &self.layer_stack, None, &empty);
+        let before = self.visible_layers_for(&self.wm, &self.layer_stack, &[], &empty);
+        let after = self.visible_layers_for(candidate, &self.layer_stack, &[], &empty);
         before != after
     }
 

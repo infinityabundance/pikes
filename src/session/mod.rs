@@ -12,6 +12,7 @@ mod input_source;
 mod lock_auth;
 mod snapshot;
 mod status;
+mod surface;
 mod trust;
 mod wayland;
 mod window_identity;
@@ -54,7 +55,8 @@ use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_callback, wl_sh
 use smithay::reexports::wayland_server::{Display, DisplayHandle, ListeningSocket, Resource};
 use smithay::utils::Transform;
 use smithay::wayland::compositor::{
-    with_states, BufferAssignment, CompositorClientState, CompositorState, SurfaceAttributes,
+    get_parent, is_sync_subsurface, with_states, BufferAssignment, CompositorClientState,
+    CompositorState, SurfaceAttributes,
 };
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shm::{with_buffer_contents, ShmState};
@@ -64,9 +66,13 @@ use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v
 use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::{
     self, ExtSessionLockV1,
 };
+use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
+use wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup;
 use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
+
+use crate::core::surface::WindowGeometry;
 
 use crate::arena::{arena_capacity, AuthorityArena};
 use crate::backend::software::FrameComposer;
@@ -92,8 +98,8 @@ use crate::core::theme::{
 };
 use crate::core::wm::{TileRect, Wm, WmCommand, WORKSPACE_COUNT};
 use crate::core::{
-    BorderStyle, ConnectionId, Effect, Event, FailureReason, Layer, OutputGeometry, PixelFormat,
-    SessionCore, SnapshotId, StateError, SurfaceKey, WorkerEpoch, WorkerPhase,
+    BorderStyle, ClipRect, ConnectionId, Effect, Event, FailureReason, Layer, OutputGeometry,
+    PixelFormat, SessionCore, SnapshotId, StateError, SurfaceKey, WorkerEpoch, WorkerPhase,
     MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_LAYERS, MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
 use crate::ipc::{
@@ -424,12 +430,41 @@ fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
         format: layer.format,
         stack,
         border: layer.border,
+        src_x: layer.src_x,
+        src_y: layer.src_y,
+        clip: layer.clip,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum XdgRoleKind {
+    Toplevel,
+    Popup,
+}
+
+pub(crate) struct DecorationRecord {
+    pub decoration: ZxdgToplevelDecorationV1,
+    pub last_sent_mode: Option<u32>,
+    pub requested_mode: Option<u32>,
+}
+
+pub(crate) struct StagedCommit {
+    pub key: SurfaceKey,
+    pub buffer: Option<BufferAssignment>,
+    pub callbacks: Vec<wl_callback::WlCallback>,
 }
 
 pub(crate) struct XdgSurfaceRecord {
     pub xdg_surface: XdgSurface,
-    pub toplevel: XdgToplevel,
+    pub wm_base: XdgWmBase,
+    pub role_kind: XdgRoleKind,
+    pub toplevel: Option<XdgToplevel>,
+    pub popup: Option<XdgPopup>,
+    /// Pending `set_window_geometry` state (applied on the next commit).
+    pub pending_geometry: Option<WindowGeometry>,
+    /// Raw committed geometry not yet clamped to a known buffer/subsurface
+    /// bounding rectangle (bufferless initial commit).
+    pub committed_geometry: Option<WindowGeometry>,
     pub initial_configure_sent: bool,
     /// Last configure serial sent on this surface. Serial numbers are
     /// non-zero and strictly increasing per surface.
@@ -998,6 +1033,14 @@ pub struct SessionState {
     pub(crate) surface_keys: std::collections::HashMap<ObjectId, SurfaceKey>,
     pub(crate) generations: BTreeMap<SurfaceKey, u64>,
     pub(crate) xdg_records: std::collections::HashMap<ObjectId, XdgSurfaceRecord>,
+    pub(crate) xdg_surface_map: std::collections::HashMap<ObjectId, ObjectId>,
+    pub(crate) toplevel_map: std::collections::HashMap<ObjectId, ObjectId>,
+    pub(crate) positioners: std::collections::HashMap<ObjectId, crate::core::surface::Positioner>,
+    pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
+    pub(crate) hierarchy: surface::SurfaceHierarchy,
+    pub(crate) staged_commits: Vec<StagedCommit>,
+    pub(crate) user_serials: VecDeque<u32>,
+    pub(crate) next_hierarchy_order: u64,
     pub(crate) layer_records: std::collections::HashMap<ObjectId, LayerSurfaceRecord>,
     /// Authority-owned ext-session-lock state (M1.4). Lock state survives
     /// worker replacement and is owned only by the session authority.
@@ -2998,6 +3041,32 @@ impl SessionState {
     }
 
     pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
+        self.on_surface_forgotten(key);
+        let child_keys = if self.hierarchy.nodes.contains_key(&key) {
+            self.retire_hierarchy_nodes(key, true)
+                .into_iter()
+                .filter(|removed| *removed != key)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        self.remove_surface_key_inner(key);
+        if !child_keys.is_empty() {
+            self.refresh_scene_after_hierarchy_change(&child_keys);
+        }
+    }
+
+    fn remove_surface_key_inner(&mut self, key: SurfaceKey) {
+        if let Some(key_surface) = self.surfaces.get(&key).cloned() {
+            let id = key_surface.id();
+            self.xdg_surface_map.remove(&id);
+            self.toplevel_map.retain(|_, value| *value != id);
+            if let Some(record) = self.xdg_records.get(&id) {
+                if let Some(toplevel) = &record.toplevel {
+                    self.toplevel_map.remove(&toplevel.id());
+                }
+            }
+        }
         self.committed_surfaces.remove(&key);
         self.retire_window_id(key);
         let maybe_surface_id = self.surfaces.get(&key).map(|surface| surface.id());
@@ -3079,6 +3148,10 @@ impl SessionState {
     /// buffer. Configure serial monotonicity and the consumed-ack watermark are
     /// preserved across the unmap so old serials remain invalid.
     pub(crate) fn unmap_surface_key(&mut self, key: SurfaceKey) {
+        if let Some(node) = self.hierarchy.nodes.get_mut(&key) {
+            node.mapped = false;
+            node.buffer_size = None;
+        }
         let mapped =
             self.core.scene.contains_key(&key) || (self.config.wm_enabled && self.wm.contains(key));
         if !mapped {
@@ -3147,12 +3220,23 @@ impl SessionState {
     /// wl_surface/xdg_surface identities are retired by their own destroy
     /// requests or client disconnect (`remove_surface_key`).
     pub(super) fn on_xdg_toplevel_destroy(&mut self, key: SurfaceKey) {
+        let child_keys = if self.hierarchy.nodes.contains_key(&key) {
+            self.retire_hierarchy_nodes(key, true)
+                .into_iter()
+                .filter(|removed| *removed != key)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         if self.config.wm_enabled {
             if self.wm.contains(key) || self.core.scene.contains_key(&key) {
                 self.wm_drop_window(key);
             }
         } else {
             self.remove_unmanaged_surface_scene(key);
+        }
+        if !child_keys.is_empty() {
+            self.refresh_scene_after_hierarchy_change(&child_keys);
         }
         self.retire_window_id(key);
     }
@@ -3272,6 +3356,9 @@ impl SessionState {
                     tile_height: self.output_height(),
                     format: PixelFormat::Xrgb8888,
                     border: BorderStyle::default(),
+                    src_x: 0,
+                    src_y: 0,
+                    clip: ClipRect::NONE,
                 };
                 self.secure_blank_layer = Some(layer);
                 Some(layer)
@@ -3419,6 +3506,7 @@ impl SessionState {
         self.lock_surface_records.clear();
         self.pre_lock_wm_focus = self.wm.focused();
         self.cancel_pending_target_for_lock();
+        let _ = self.dismiss_all_popups();
         // Immediately suppress ordinary input routing and emit leave events.
         self.set_lock_input_active(true);
         let blank = self.ensure_secure_blank_layer();
@@ -3697,6 +3785,9 @@ impl SessionState {
             tile_height: self.output_height(),
             format,
             border: BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: ClipRect::NONE,
         };
         let visible = self.lock_visible_layers(Some(layer));
         let callback_pending = !callbacks.is_empty();
@@ -4018,7 +4109,7 @@ impl SessionState {
             }
             SessionLockPhase::Locked => {
                 let visible =
-                    self.visible_layers_for(&self.wm, &self.layer_stack, None, &BTreeSet::new());
+                    self.visible_layers_for(&self.wm, &self.layer_stack, &[], &BTreeSet::new());
                 match self.core.reduce(Event::UnlockScene { visible }) {
                     Ok(effects) => {
                         self.lock_phase = SessionLockPhase::Unlocked;
@@ -4059,6 +4150,7 @@ impl SessionState {
                         } else {
                             self.sync_layer_input();
                         }
+                        self.sync_hierarchy_pointer_input();
                         Ok(())
                     }
                     Err(err) => {
@@ -4106,20 +4198,7 @@ impl SessionState {
     }
 
     fn ensure_initial_configure(&mut self, surface: &wl_surface::WlSurface) {
-        let Some(record) = self.xdg_records.get_mut(&surface.id()) else {
-            return;
-        };
-        if record.initial_configure_sent {
-            return;
-        }
-        // Initial configure with unconstrained size (0x0) and no states.
-        record.toplevel.configure(0, 0, Vec::new());
-        record.serial = record.serial.wrapping_add(1);
-        if record.serial == 0 {
-            record.serial = 1;
-        }
-        record.xdg_surface.configure(record.serial);
-        record.initial_configure_sent = true;
+        let _ = self.ensure_initial_configure_surface(surface);
     }
 
     fn layer_protocol_error(err: LayerError) -> zwlr_layer_surface_v1::Error {
@@ -4573,6 +4652,9 @@ impl SessionState {
                     tile_height: geometry.height,
                     format,
                     border: BorderStyle::default(),
+                    src_x: 0,
+                    src_y: 0,
+                    clip: ClipRect::NONE,
                 };
                 self.layer_commit_transaction(key, layer, pending_state, key.connection, callbacks);
             }
@@ -4605,12 +4687,49 @@ impl SessionState {
             let _ = std::mem::take(&mut current.damage);
             (buffer, callbacks)
         });
-        if self.layer_records.contains_key(&surface.id()) {
+        let is_layer = self.layer_records.contains_key(&surface.id());
+        let is_lock_surface = self.lock_surface_records.contains_key(&surface.id());
+        if (is_layer || is_lock_surface) && !self.staged_commits.is_empty() {
+            // Synchronized subsurface commits attached to a layer/lock parent
+            // are outside the composited surface hierarchy: release their
+            // buffers and complete callbacks deterministically.
+            let staged = std::mem::take(&mut self.staged_commits);
+            for mut item in staged {
+                if let Some(BufferAssignment::NewBuffer(buffer)) = item.buffer.take() {
+                    buffer.release();
+                }
+                self.complete_callbacks_now(item.callbacks);
+            }
+        }
+        if is_layer {
             self.on_layer_commit(surface, key, buffer, callbacks);
             return;
         }
-        if self.lock_surface_records.contains_key(&surface.id()) {
+        if is_lock_surface {
             self.on_lock_surface_commit(surface, key, buffer, callbacks);
+            return;
+        }
+        if is_sync_subsurface(surface) && get_parent(surface).is_some() {
+            self.staged_commits.push(StagedCommit {
+                key,
+                buffer,
+                callbacks,
+            });
+            return;
+        }
+        let hierarchy_complex = self.hierarchy.is_complex()
+            || !self.staged_commits.is_empty()
+            || self.xdg_records.get(&surface.id()).is_some_and(|record| {
+                record.pending_geometry.is_some() || record.committed_geometry.is_some()
+            })
+            || self
+                .hierarchy
+                .nodes
+                .get(&key)
+                .is_some_and(|node| !matches!(node.role, surface::NodeRole::Toplevel));
+        if hierarchy_complex {
+            let staged = std::mem::take(&mut self.staged_commits);
+            self.apply_hierarchy_commit(surface, key, buffer, callbacks, staged);
             return;
         }
         let has_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
@@ -4706,8 +4825,15 @@ impl SessionState {
                             tile_height: height,
                             format,
                             border: BorderStyle::default(),
+                            src_x: 0,
+                            src_y: 0,
+                            clip: ClipRect::NONE,
                         };
                         self.snapshots.insert(snapshot_id, entry);
+                        if let Some(node) = self.hierarchy.nodes.get_mut(&key) {
+                            node.mapped = true;
+                            node.buffer_size = Some((width, height));
+                        }
                         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked
                         {
                             // Ordinary client commits while locked retain state
@@ -4769,13 +4895,13 @@ impl SessionState {
                             let desired = self.visible_layers_for(
                                 &self.wm,
                                 &self.layer_stack,
-                                Some(layer),
+                                &[layer],
                                 &BTreeSet::new(),
                             );
                             let before_generation = self.core.scene_generation;
                             let before_coalesced = self.core.scene_coalesced;
                             let result = self.core.reduce(Event::WmTransaction {
-                                commit: Some(layer),
+                                commits: vec![layer],
                                 remove: Vec::new(),
                                 visible: desired,
                                 callback_pending: true,
@@ -5506,10 +5632,11 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     };
     let compositor_state = CompositorState::new::<SessionState>(&dh);
     let shm_state = ShmState::new::<SessionState>(&dh, []);
-    let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(2, ());
+    let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(3, ());
     wayland::create_seat_global(&dh);
     wayland::create_data_device_manager_global(&dh);
     wayland::create_layer_shell_global(&dh);
+    wayland::create_decoration_global(&dh);
     wayland::create_session_lock_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5566,6 +5693,14 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         surface_keys: std::collections::HashMap::new(),
         generations: BTreeMap::new(),
         xdg_records: std::collections::HashMap::new(),
+        xdg_surface_map: std::collections::HashMap::new(),
+        toplevel_map: std::collections::HashMap::new(),
+        positioners: std::collections::HashMap::new(),
+        decoration_records: std::collections::HashMap::new(),
+        hierarchy: surface::SurfaceHierarchy::default(),
+        staged_commits: Vec::new(),
+        user_serials: VecDeque::new(),
+        next_hierarchy_order: 1,
         layer_records: std::collections::HashMap::new(),
         lock_phase: SessionLockPhase::Unlocked,
         lock_owner_connection: None,
@@ -6078,6 +6213,14 @@ mod tests {
             surface_keys: std::collections::HashMap::new(),
             generations: BTreeMap::new(),
             xdg_records: std::collections::HashMap::new(),
+            xdg_surface_map: std::collections::HashMap::new(),
+            toplevel_map: std::collections::HashMap::new(),
+            positioners: std::collections::HashMap::new(),
+            decoration_records: std::collections::HashMap::new(),
+            hierarchy: surface::SurfaceHierarchy::default(),
+            staged_commits: Vec::new(),
+            user_serials: VecDeque::new(),
+            next_hierarchy_order: 1,
             layer_records: std::collections::HashMap::new(),
             lock_phase: SessionLockPhase::Unlocked,
             lock_owner_connection: None,
@@ -6225,6 +6368,9 @@ mod tests {
             format: PixelFormat::Xrgb8888,
             stack: 0,
             border: BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: ClipRect::NONE,
         }
     }
 

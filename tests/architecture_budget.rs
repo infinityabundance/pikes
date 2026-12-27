@@ -106,6 +106,21 @@ fn production_source_size_budgets_hold() {
     ) + production_sloc(
         &fs::read_to_string(manifest.join("src/backend/worker.rs")).expect("read worker"),
     );
+    // D109-D112: the shared surface hierarchy is trusted production code and
+    // the pure geometry module stays free of unsafe code; both are measured in
+    // the authority total rather than excluded.
+    for required in ["src/core/surface.rs", "src/session/surface.rs"] {
+        assert!(
+            per_file.contains_key(required),
+            "surface hierarchy source {required} must be counted in production SLOC"
+        );
+    }
+    let pure_geometry = fs::read_to_string(manifest.join("src/core/surface.rs"))
+        .expect("read core surface geometry");
+    assert!(
+        pure_geometry.contains("#![deny(unsafe_code)]"),
+        "core surface geometry must remain pure and unsafe-free"
+    );
     let renderer_budget = budget(&map, "RENDERER_SLOC_BUDGET");
     println!("architecture_budget: renderer_sloc={renderer_sloc} budget={renderer_budget}");
     assert!(

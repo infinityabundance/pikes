@@ -63,6 +63,9 @@ fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.tile_height == b.tile_height
         && a.format == b.format
         && a.border == b.border
+        && a.src_x == b.src_x
+        && a.src_y == b.src_y
+        && a.clip == b.clip
 }
 
 /// A GL texture imported from an authority snapshot plus its placement
@@ -299,15 +302,33 @@ impl GlesCompositor {
                     &[],
                 )
                 .map_err(|e| format!("GL background draw: {e}"))?;
-            let clip_band =
-                |x0: i32, y0: i32, x1: i32, y1: i32| -> Option<Rectangle<i32, Physical>> {
-                    let x0 = x0.max(0);
-                    let y0 = y0.max(0);
-                    let x1 = x1.min(w);
-                    let y1 = y1.min(h);
-                    (x1 > x0 && y1 > y0)
-                        .then(|| Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()))
+            let clip_band = |meta: &LayerMeta,
+                             x0: i32,
+                             y0: i32,
+                             x1: i32,
+                             y1: i32|
+             -> Option<Rectangle<i32, Physical>> {
+                let (cx0, cy0, cx1, cy1) = if meta.clip.is_none() {
+                    (0, 0, w, h)
+                } else {
+                    (
+                        meta.clip.x,
+                        meta.clip.y,
+                        meta.clip
+                            .x
+                            .saturating_add(meta.clip.width.min(i32::MAX as u32) as i32),
+                        meta.clip
+                            .y
+                            .saturating_add(meta.clip.height.min(i32::MAX as u32) as i32),
+                    )
                 };
+                let x0 = x0.max(cx0).max(0);
+                let y0 = y0.max(cy0).max(0);
+                let x1 = x1.min(cx1).min(w);
+                let y1 = y1.min(cy1).min(h);
+                (x1 > x0 && y1 > y0)
+                    .then(|| Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()))
+            };
             for layer in layers {
                 let bw = layer.meta.border.width.min(i32::MAX as u32) as i32;
                 if bw > 0 {
@@ -326,7 +347,7 @@ impl GlesCompositor {
                         (ix1, iy0, ix1 + bw, iy1),
                     ];
                     for (x0, y0, x1, y1) in bands {
-                        let Some(dest) = clip_band(x0, y0, x1, y1) else {
+                        let Some(dest) = clip_band(&layer.meta, x0, y0, x1, y1) else {
                             continue;
                         };
                         let src = Rectangle::from_size(Size::from((1, 1))).to_f64();
@@ -346,27 +367,31 @@ impl GlesCompositor {
                             .map_err(|e| format!("GL border draw: {e}"))?;
                     }
                 }
-                // Destination tile clip: the drawn region is the intersection of
-                // the source buffer and the destination tile at the layer origin.
-                let drawn_w = layer
-                    .meta
-                    .width
-                    .min(layer.meta.tile_width)
-                    .min(i32::MAX as u32) as i32;
-                let drawn_h = layer
-                    .meta
-                    .height
-                    .min(layer.meta.tile_height)
-                    .min(i32::MAX as u32) as i32;
-                if drawn_w <= 0 || drawn_h <= 0 {
+                let ix0 = layer.meta.x;
+                let iy0 = layer.meta.y;
+                let ix1 = ix0.saturating_add(layer.meta.tile_width.min(i32::MAX as u32) as i32);
+                let iy1 = iy0.saturating_add(layer.meta.tile_height.min(i32::MAX as u32) as i32);
+                let vx0 = ix0.saturating_sub(layer.meta.src_x);
+                let vy0 = iy0.saturating_sub(layer.meta.src_y);
+                let vx1 = vx0.saturating_add(layer.meta.width.min(i32::MAX as u32) as i32);
+                let vy1 = vy0.saturating_add(layer.meta.height.min(i32::MAX as u32) as i32);
+                let Some(dest) = clip_band(
+                    &layer.meta,
+                    ix0.max(vx0),
+                    iy0.max(vy0),
+                    ix1.min(vx1),
+                    iy1.min(vy1),
+                ) else {
                     continue;
-                }
-                let dest = Rectangle::new(
-                    (layer.meta.x, layer.meta.y).into(),
-                    (drawn_w, drawn_h).into(),
-                );
-                let src = Rectangle::from_size(Size::from((drawn_w, drawn_h))).to_f64();
-                let local = Rectangle::from_size(Size::from((drawn_w, drawn_h)));
+                };
+                let sx0 = dest.loc.x - ix0 + layer.meta.src_x;
+                let sy0 = dest.loc.y - iy0 + layer.meta.src_y;
+                let src = Rectangle::<i32, BufferCoord>::new(
+                    (sx0, sy0).into(),
+                    (dest.size.w, dest.size.h).into(),
+                )
+                .to_f64();
+                let local = Rectangle::from_size(dest.size);
                 let opaque: &[Rectangle<i32, Physical>] =
                     if layer.meta.format == PixelFormat::Xrgb8888 {
                         std::slice::from_ref(&local)
@@ -571,6 +596,10 @@ impl GlesWorker {
                     && old.tile_width == meta.tile_width
                     && old.tile_height == meta.tile_height
                     && old.format == meta.format
+                    && old.src_x == meta.src_x
+                    && old.src_y == meta.src_y
+                    && old.clip == meta.clip
+                    && old.border == meta.border
             })
         {
             return self.report_presentation(seq, PresentedStats::skipped(reused_layers));
@@ -1086,6 +1115,9 @@ mod tests {
             format: PixelFormat::Xrgb8888,
             stack: 0,
             border: crate::core::BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: crate::core::ClipRect::NONE,
         };
         let meta2 = LayerMeta {
             surface: SurfaceKey {
@@ -1103,6 +1135,9 @@ mod tests {
             format: PixelFormat::Xrgb8888,
             stack: 1,
             border: crate::core::BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: crate::core::ClipRect::NONE,
         };
         let px1 = xrgb_pattern(160, 120, 1);
         let px2 = xrgb_pattern(40, 30, 9);

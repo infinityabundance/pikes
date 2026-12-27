@@ -7378,3 +7378,124 @@ integration or model is implemented.
 - **Reverse if:** a real parent presentation feedback protocol is bound and
   propagated with actual feedback evidence, or hardware-backed scanout/fence
   evidence feeds the authority (each requires separate evidence and tests).
+
+## D109 — One minimal authority surface hierarchy for xdg popups and wl_subsurfaces
+
+- **Context:** Reviewer P0/P1 found valid `xdg_surface.get_popup` requests
+  terminated applications (`invalid_surface_state`) and `wl_subcompositor` was
+  presence-only; implementing popups and subsurfaces as separate subsystems
+  would duplicate parent/child, stacking, commit, clipping and recovery logic.
+- **Decision:** Add one authority-owned `SurfaceHierarchy`
+  (`src/session/surface.rs`) over toplevels, xdg popups and wl_subsurfaces, with
+  pure geometry/constraint math in `src/core/surface.rs`
+  (`#![deny(unsafe_code)]`), bounded nodes=64/depth=4/children=8, pending
+  pre-role subsurface edges cleaned on destruction, and deterministic
+  flattening into the existing ordered `Layer` scene via `WmTransaction` (no
+  second state engine). `xdg_wm_base` is advertised at version 3; positioners,
+  configure/ack, nested popup chains, topmost-destroy checks, popup_done,
+  v3 reposition and reactive reconstrain, serial-validated grab capture and
+  outside-click/Escape/workspace/focus/lock/parent-unmap dismissal are
+  authority-owned. `wl_subsurface` supports sync/desync atomic commits,
+  position, sibling stacking, clipping to the parent window/output, pointer
+  hit-testing without keyboard focus, role/cycle/limit errors and deterministic
+  destroy; subsurfaces under layer-shell/lock/roleless parents are released
+  hidden. IPC bumps to version 6 with per-layer `src_x/src_y` + clip metadata
+  consumed identically by software/GL/nested workers; the scalar oracle covers
+  clipped/scrolled layers; lock dismisses popups and suppresses subsurfaces
+  with unlock restoration; hidden workspaces retain the hierarchy; worker
+  kill/recovery restores exact pixels/stacking/connections.
+- **Acceptance:** `tests/surface_hierarchy.rs`, `tests/surface_hierarchy_court.rs`
+  (`./lab/run surface-hierarchy-court`), existing app/wm/faults/courts green,
+  scalar/GL parity, worker-kill exact oracle recovery and unchanged
+  connection/PID, protocol limits/errors only for invalid requests, no
+  application termination for valid popups/subsurfaces; clipboard remains
+  separate and unfaked.
+- **Reverse if:** hierarchy state exists in the renderer or in multiple
+  authority trees, valid popup/subsurface requests post protocol errors or
+  terminate clients, staging/clipping/input diverges between workers, or lock/
+  hidden/recovery leaks or resurrects stale surfaces.
+
+## D110 — xdg window geometry distinguishes visible bounds from buffer coordinates
+
+- **Context:** Reviewer P1 found window geometry effectively ignored; client
+  shadows and geometry offsets must not affect placement, layout or input.
+- **Decision:** `xdg_surface.set_window_geometry` is double-buffered into the
+  hierarchy node, clamped to the surface + subsurface-tree bounding rectangle,
+  rejects non-positive size or empty effective geometry with `invalid_size`,
+  and is applied on the next root commit (buffer or geometry-only). Flattened
+  layers carry `(src_x, src_y)` mapping the geometry origin into the buffer and
+  the logical window rectangle; renderers crop source pixels to the window, and
+  pointer hit regions use the window rectangle so shadows are not interactive.
+  Unmanaged windows use geometry size at the origin; WM windows bound the
+  visible window inside the allocated tile at the tile origin; popup/subsurface
+  coordinates stay relative to parent window geometry/buffer origin as above.
+  Unset geometry remains base-buffer bounds (documented simpler contract).
+- **Acceptance:** offset/shadow patterned-buffer pixel oracle, pointer enter/
+  leave hit-testing inside vs outside geometry, geometry-only update, partial
+  clamp, invalid size/outside errors isolating only offenders, WM geometry +
+  popup/subsurface placement, worker recovery.
+- **Reverse if:** geometry alters buffer coordinates or shadow regions receive
+  pointer input, layout/configure/placement contradicts geometry, or
+  geometry-only commits are lost under backpressure/recovery.
+
+## D111 — Minimal xdg-decoration negotiation is always client-side
+
+- **Context:** Reviewer P1 requested decoration negotiation without claiming
+  server-side support Pikes does not implement.
+- **Decision:** Advertise `zxdg_decoration_manager_v1` v1 and
+  `zxdg_toplevel_decoration_v1` v1; always negotiate `client_side`. Emit the
+  decoration configure immediately on creation and only when the effective
+  mode changes; accept `set_mode`/`unset_mode` (including a `server_side`
+  request) without termination, answering with `client_side` and an
+  `xdg_surface.configure` after the initial configure per the protocol response
+  rule; validate invalid modes, duplicate decoration, pre-buffer violation and
+  orphaned decoration errors. Pikes draws no SSD/titlebars/toolkit; border rings
+  and gaps are compositor-drawn spacing around the window geometry.
+- **Acceptance:** negotiation test verifies first configure client_side,
+  no termination or duplicate decoration configure on `server_side` request,
+  xdg configure responses and clean destroy; docs/compat profile state no SSD.
+- **Reverse if:** server-side decoration is claimed without drawing and
+  testing real window treatment, or valid `set_mode`/`unset_mode` causes client
+  termination.
+
+## D112 — Deliberate measured authority/deployment budget revision for surface interoperability
+
+- **Context:** The reviewer authorised ONE deliberate measured revision of the
+  authority budget for essential application interoperability (popups,
+  subsurfaces, window geometry, decoration; clipboard later), with a freeze on
+  discretionary supervisor/control-plane/presentation expansion and no moving
+  code out to game counters after consolidating duplicated machinery first.
+- **Decision:** Fresh bounded-lab measurement at the revision
+  (`budget-1798394228`, `footprint-1798394243`): authority **32,726 SLOC in 39
+  files** (was 29,215/29,250; +3,511: new pure `core/surface.rs` 512 raw
+  lines/354 SLOC, `session/surface.rs` 2,173 SLOC, popup/positioner/
+  subsurface/decoration protocol in `session/wayland.rs`, hierarchy pointer
+  hit/grab in `core/input.rs`, multi-commit `WmTransaction` and IPC v6
+  clip/src fields in `core/mod.rs`/`ipc.rs`); `session/mod.rs` raw **6,619**
+  lines (was 6,473/6,600); renderer **1,753/1,800** (software.rs shrank the
+  duplicated full-compose loop and gained clip/src support within unchanged
+  ceiling); nested presenter **1,133/1,200** unchanged; adapter Rust
+  **1,599/1,600** and shim **753/800** unchanged; complete deployment
+  32,726 + 1,753 + 1,133 + 1,599 = **37,211** SLOC. Deliberate measured
+  ceilings: authority **33,500** (774 headroom, ~2.4%), `session/mod.rs` raw
+  **6,700** (81 headroom), deployment **38,000** (789 headroom); the same
+  revision adjusts authority release binary ceilings from 30,000,000 B
+  unstripped / 3,145,728 B stripped to **32,000,000 B** (30,816,512 measured,
+  3.8% headroom) and **3,407,872 B** (3.25 MiB; 3,291,712 measured, 3.5%
+  headroom), since the new protocol/hierarchy code grew the stripped binary by
+  266,736 B (+8.8%); combined deployment stripped binary remains
+  4,194,304 B (3,906,888 measured), and focused control budgets, per-module
+  6,000, supervisor/control-plane/presentation/renderer/nested/adapter/
+  adapter-binary ceilings are not raised. `lab/budgets.env`,
+  `tests/architecture_budget.rs` (asserts the new surface modules are counted
+  and core geometry remains `#![deny(unsafe_code)]`) and
+  `docs/architecture-budget.md` record the rationale and measured values; no
+  code was moved out of the trusted boundary, and the hierarchy is shared by
+  popups/subsurfaces/geometry/input rather than four subsystems. Clipboard
+  transfer remains a separate follow-up without budget claimed or faked here.
+- **Acceptance:** `./lab/run budget`, `./lab/run footprint`, default tests,
+  faults and courts pass within revised ceilings; stripped authority binary,
+  ready RSS and deployment byte budgets reported from fresh artifacts.
+- **Reverse if:** further discretionary growth occurs in supervisor/control/
+  presentation/renderer/adapter modules, code is excluded or moved to dodge the
+  counters, or clipboard work is claimed without real transfer evidence.
