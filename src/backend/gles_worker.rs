@@ -33,7 +33,7 @@ use crate::backend::worker::{
     load_pixels, report_presentation_with_fault, worker_send, FaultPoint, FaultState,
     ImportedPixels, WorkerOptions,
 };
-use crate::core::{PixelFormat, SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use crate::core::{PixelFormat, SurfaceKey, MAX_LAYERS};
 use crate::ipc::{recv_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats};
 use crate::output::{write_frame, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
 
@@ -361,6 +361,8 @@ impl GlesCompositor {
 
 struct GlesWorker {
     epoch: u64,
+    width: u32,
+    height: u32,
     ipc: OwnedFd,
     output: File,
     layers: Vec<GlesLayer>,
@@ -402,8 +404,8 @@ impl GlesWorker {
         let header = OutputHeader {
             version: OUTPUT_VERSION,
             format: OUTPUT_FORMAT_XRGB8888,
-            width: OUTPUT_WIDTH,
-            height: OUTPUT_HEIGHT,
+            width: self.width,
+            height: self.height,
             epoch: self.epoch,
             seq: next,
             pid: std::process::id(),
@@ -506,9 +508,7 @@ impl GlesWorker {
         }
         let old_rect = old_meta.map(|old| layer_rect(&old)).unwrap_or(Rect::EMPTY);
         let new_rect = layer_rect(&meta);
-        let damage = old_rect
-            .union(new_rect)
-            .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        let damage = old_rect.union(new_rect).clip_to(self.width, self.height);
         if self.initialized && !order_changed {
             if damage.is_empty() {
                 return self.report_presentation(seq, PresentedStats::skipped(reused_layers));
@@ -525,7 +525,7 @@ impl GlesWorker {
         }
         let _ = content_unchanged;
         self.render_full()?;
-        let mut stats = PresentedStats::full();
+        let mut stats = PresentedStats::full_for(self.width, self.height);
         stats.reused_layers = reused_layers;
         self.report_presentation(seq, stats)
     }
@@ -547,7 +547,7 @@ impl GlesWorker {
         self.layers = next;
         self.render_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
-        self.send_completion(seq, PresentedStats::full())?;
+        self.send_completion(seq, PresentedStats::full_for(self.width, self.height))?;
         Ok(())
     }
 
@@ -569,7 +569,7 @@ impl GlesWorker {
         self.layers = next;
         self.render_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
-        self.send_completion(seq, PresentedStats::full())?;
+        self.send_completion(seq, PresentedStats::full_for(self.width, self.height))?;
         Ok(())
     }
 
@@ -706,7 +706,7 @@ impl GlesWorker {
         self.layers = next;
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
         self.render_full()?;
-        let mut stats = PresentedStats::full();
+        let mut stats = PresentedStats::full_for(self.width, self.height);
         stats.reused_layers = reused;
         self.report_presentation(seq, stats)
     }
@@ -774,7 +774,7 @@ impl GlesWorker {
         self.layers = next;
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
         self.render_full()?;
-        let mut stats = PresentedStats::full();
+        let mut stats = PresentedStats::full_for(self.width, self.height);
         stats.reused_layers = reused;
         self.report_presentation(seq, stats)
     }
@@ -787,12 +787,12 @@ impl GlesWorker {
         let old = old_index.map(|index| self.layers.remove(index));
         if !self.initialized {
             self.render_full()?;
-            self.send_completion(seq, PresentedStats::full())?;
+            self.send_completion(seq, PresentedStats::full_for(self.width, self.height))?;
             return Ok(());
         }
         let mut wrote = false;
         if let Some(old) = old {
-            let damage = layer_rect(old.meta()).clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+            let damage = layer_rect(old.meta()).clip_to(self.width, self.height);
             if !damage.is_empty() {
                 let higher_start = old_index.unwrap_or(0).min(self.layers.len());
                 if !self.covered_above(higher_start, damage) {
@@ -802,7 +802,7 @@ impl GlesWorker {
             }
         }
         let stats = if wrote {
-            PresentedStats::full()
+            PresentedStats::full_for(self.width, self.height)
         } else {
             PresentedStats::skipped(0)
         };
@@ -935,10 +935,12 @@ pub fn run_gles_worker(opts: WorkerOptions) -> Result<(), String> {
         }
         None => None,
     };
-    let compositor =
-        GlesCompositor::new_with_background(OUTPUT_WIDTH, OUTPUT_HEIGHT, opts.background)?;
+    crate::core::OutputGeometry::new(opts.width, opts.height)?;
+    let compositor = GlesCompositor::new_with_background(opts.width, opts.height, opts.background)?;
     let mut worker = GlesWorker {
         epoch: opts.epoch,
+        width: opts.width,
+        height: opts.height,
         ipc,
         output,
         layers: Vec::new(),

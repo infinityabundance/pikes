@@ -6597,3 +6597,121 @@ integration or model is implemented.
   fullscreen/mapping/removal/workspace/move/recovery paths can leave a stale
   obscured focus; or the policy is changed without updating the contract,
   tests, and reference comparison note.
+
+## D92 — Cached authoritative WM layout, clone-free content commits and redundant-sync elimination
+
+- **Context:** reviewer performance findings measured quadratic layout work
+  (`Wm::rect_for` recomputed a whole workspace per query during scene
+  construction, input routing, configure sync and ordinary surface commits),
+  plus a full WM clone and input/configure sync on every visible content commit
+  even when membership/order/geometry/focus did not change.
+- **Decision:** (1) `Wm` owns one generation-stamped authoritative layout cache
+  keyed by `(layout_version, output, area)` covering all ten workspaces;
+  layout-intent mutations bump `layout_version` once, focus/workspace-only
+  transitions do not invalidate geometry, and every query (scene, input,
+  configures, control/status, obscure check) reads the same cached layout. The
+  old pure computation remains as an uncached scalar oracle used by unit tests,
+  including deterministic mixed sequences and clone independence. `Wm` stays
+  pure, `#![deny(unsafe_code)]`, renderer-free; cache cells are part of the
+  cloned value. Bounded observability counters `wm_layout_recomputes` and
+  `wm_layout_cache_reuses` are exposed in status (not a hot-path teardown and
+  not compiled out). (2) Existing mapped-window content commits (visible,
+  hidden-workspace and locked-retained) use clone-free paths: no WM clone, no
+  layout recomputation, no input sync, no configure generation; only the
+  accepted scene/snapshot/callback/release transaction runs. New-window maps
+  retain one atomic candidate map transaction and post-admission input/configure
+  sync. Focus/workspace operations still sync when they changed geometry/focus.
+  (3) Rejected ideas: keeping per-query recomputation; caching a single
+  workspace only; accepting a content commit that advances layout generation or
+  silently skips snapshot/release/hidden isolation; adding GPU/AVX2/Rayon or
+  extra full-frame copies solely for this change (not measured as wins).
+- **Measured before/after (fresh bounded lab release, same new `workload15`
+  source compiled against HEAD `46797ec` as baseline, 3 trials × 320
+  frames/phase; baseline `shell-1798346552`, optimized `shell-1798346598`, then
+  fresh full bench `bench-1798346830`):** content-only visible commits
+  (10 clients/10 windows/10 workspaces, 8 visible, adapter attached):
+  monolithic total client+authority+worker+adapter CPU 24.48±1.82 → 21.14±1.44
+  µs/frame (−13.6%), authority+worker 19.00±1.76 → 14.35±1.37 µs/frame
+  (−24.5%), p50 latency 563.7 → 415.4 µs (−26.3%); split arena total
+  30.89±1.10 → 27.42±1.46 µs/frame (−11.2%), authority+worker 22.98±0.70 →
+  19.22±1.29 µs/frame (−16.4%), p50 495.6 → 384.9 µs, p99 666.0 → 504.6 µs;
+  0 layout recomputations, 8,670 cache reuses and 0 configures in the optimized
+  3-trial content runs. Layout phase (320 commits + 20 transactions):
+  monolithic total 34.21±0.36 → 31.55±2.48 µs/frame (−7.8%), authority+worker
+  22.09±0.16 → 18.73±1.13 (−15.2%), WM transaction p50 233.3/215.3/212.2 →
+  158.4/153.4/153.3 µs; split arena total 34.95±0.43 → 31.78±0.28
+  (−9.1%), authority+worker 22.78±0.27 → 19.95±0.26 (−12.4%), transaction p50
+  111.8/114.2/116.1 → 80.7/82.8/86.3 µs; 18 recomputations and 9,216 reuses over
+  3 trials (6/3,072 per trial), 36 configures. Fresh full bench `bench-1798346830`
+  reproduced the direction (content mono 22.80 total/16.17 authority+worker,
+  split 25.89/18.21; layout mono 29.28/17.62, split 31.73/19.97; all parity
+  flags 1) and passed 17/17. Single-window arena control preserved within
+  run-to-run noise, not claimed as a win: paired fresh runs baseline arena
+  39.61/39.47/43.13 vs optimized 40.53/40.83/44.36 µs/frame (~2–3%, monolithic
+  medians both ~33–34 µs/frame); the non-gating
+  `split_cpu_budget_5pct=FAIL` diagnostic remains pre-existing in every budget
+  artifact. The adapter was attached/configured and CPU-sampled in all
+  workload15 phases; its idle delta measured 0 ns, so all-process figures
+  above are client+authority+worker with adapter presence included, not an
+  active-adapter claim.
+- **Evidence:** `src/core/wm.rs` cached-layout oracle/mixed-sequence/clone
+  unit test; `tests/wm.rs`
+  `wm_content_commits_do_not_recompute_layout_or_sync_configures` (visible
+  content updates, hidden-workspace updates, 0 configures, 0 layout
+  recomputes, cache reuse, hidden restore, recovery); existing
+  focus/float/fullscreen/swap/workspace/close/hidden/recovery suites green;
+  `workload15_wm_large_workspace_content_and_layout` in fresh `bench-1798346830`
+  (17/17); `./lab/run test` fresh, courts, `faults`, integrated 1000 smoke,
+  `drm-session-court --count 2` TCG; budget/footprint fresh
+  `budget-1798346737`/`footprint-1798346777`.
+- **Reverse if:** any WM op returns a stale rect after intent mutation or geometry
+  change; cache recompute counts grow per query in content-only commits;
+  content commits clone WM, recompute layout, emit configures or advance
+  layout_generation; hidden isolation/callback/release/recovery or lock
+  fail-closed semantics change; or a claimed performance win lacks a fresh
+  paired artifact and variance.
+
+## D93 — Validated startup output geometry and pure resize planning (runtime resize OPEN)
+
+- **Context:** the headless output was fixed at 320×240; reviewer requested
+  validated configurable geometry affecting output file/header slots, worker
+  composers, scene/geometry, layers/exclusive zones, WM tiling/float/fullscreen
+  and recovery, with transactional runtime resize if feasible.
+- **Decision:** `OutputGeometry` validates non-zero dimensions, per-axis
+  `MAX_SURFACE_DIM=4096` and `width*height*4 ≤ MAX_SNAPSHOT_BYTES=8 MiB` (bounded
+  output file is header + two slots via `output_file_bytes`).
+  `pikes session --output-size WxH` and `pikes worker --output-size WxH`
+  default to 320×240; the authority propagates the geometry to spawned workers
+  and epoch output rotation/restart, and validates before runtime/output
+  creation; invalid/oversize specs fail explicitly with a non-zero exit and no
+  output frame (tested). Geometry drives output header/slots, software/GL/
+  in-process compositors, scene/snapshot validation, input hit-test bounds,
+  lock surfaces, layer geometry/exclusive zones/usable area, WM tiling/float/
+  fullscreen and status `output_size`. `OutputResizePlan` is a pure validated
+  planning value (`from`, `to`, `changed`, `frame_bytes`,
+  `output_file_bytes`). Startup/non-default sizes 640×480 and 500×300 are
+  covered end-to-end (tiling, float, fullscreen, configures, input, worker
+  recovery, exact scalar pixel oracle) plus layer/usable-area scaling and
+  rejection tests (`tests/wm.rs`).
+- **Honest open piece:** transactional runtime `output.resize` is **NOT
+  implemented** in control plane v3 and is not advertised. Live cutover would
+  require an authority-owned generation-bound action with session+layout-gen
+  preconditions, atomic scene/layout-generation advance, safe output-file/epoch
+  rotation and worker geometry replacement/restore, recomputation/configure of
+  layers and WM tiles, lock-secure resizing (refusing/forcing before new
+  geometry is presented), bounded memory accounting, and explicit
+  rollback/reversibility semantics. Those pieces are deliberately left OPEN
+  rather than faking an action; pure planning tests and startup variable
+  geometry are the completed scope. No speculative GPU/AVX2/Rayon changes were
+  added.
+- **Evidence:** `tests/wm.rs`
+  `wm_variable_output_geometry_tiling_float_fullscreen_and_recovery`
+  (640×480 and 500×300), `output_geometry_validation_resize_plan_and_layer_scaling_are_bounded`,
+  `output_size_cli_rejects_invalid_and_oversize_geometry_explicitly`; fresh
+  default suite and `faults`/integrated/TCG smoke; budget/footprint/bench fresh
+  (`budget-1798346737`, `footprint-1798346777`, `bench-1798346830`).
+- **Reverse if:** geometry is accepted without bounds/byte-budget validation;
+  any component still assumes 320×240 outside explicit default compat helpers;
+  invalid/oversize start creates output state; or a runtime `output.resize`
+  action is advertised/applied without the full generation-bound transactional
+  contract/tests above.

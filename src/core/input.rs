@@ -174,6 +174,8 @@ impl InputDelta {
 /// Single-writer authority-owned seat input state.
 #[derive(Debug)]
 pub struct InputState {
+    output_width: u32,
+    output_height: u32,
     next_serial: u32,
     keyboard_focus: Option<SurfaceKey>,
     pointer_focus: Option<SurfaceKey>,
@@ -222,6 +224,8 @@ impl Default for InputState {
 impl InputState {
     pub fn new() -> Self {
         Self {
+            output_width: OUTPUT_WIDTH,
+            output_height: OUTPUT_HEIGHT,
             next_serial: 1,
             keyboard_focus: None,
             pointer_focus: None,
@@ -242,6 +246,12 @@ impl InputState {
             lock_surfaces: Vec::new(),
             pre_lock_toplevel_focus: None,
         }
+    }
+
+    pub fn with_output_size(mut self, width: u32, height: u32) -> Self {
+        self.output_width = width;
+        self.output_height = height;
+        self
     }
 
     pub fn lock_active(&self) -> bool {
@@ -473,7 +483,7 @@ impl InputState {
     /// Stacking order: overlay > top > regular toplevels > bottom > background;
     /// within a layer, authority insertion order (last is on top).
     fn hit_test(&self, x: i32, y: i32) -> Option<SurfaceKey> {
-        if x < 0 || y < 0 || x >= OUTPUT_WIDTH as i32 || y >= OUTPUT_HEIGHT as i32 {
+        if x < 0 || y < 0 || x >= self.output_width as i32 || y >= self.output_height as i32 {
             return None;
         }
         if self.lock_active {
@@ -645,21 +655,21 @@ impl InputState {
             return true;
         }
         let (x, y) = (self.pointer_x, self.pointer_y);
-        let new_pointer = if x < 0 || y < 0 || x >= OUTPUT_WIDTH as i32 || y >= OUTPUT_HEIGHT as i32
-        {
-            None
-        } else if let Some(surface) = self.hit_test_layers(x, y, true) {
-            Some(surface)
-        } else if let Some(surface) = visible.iter().rev().find_map(|(surface, rect)| {
-            (rect.width != 0
-                && rect.height != 0
-                && new_toplevels.get(surface).is_some_and(|r| r.contains(x, y)))
-            .then_some(*surface)
-        }) {
-            Some(surface)
-        } else {
-            self.hit_test_layers(x, y, false)
-        };
+        let new_pointer =
+            if x < 0 || y < 0 || x >= self.output_width as i32 || y >= self.output_height as i32 {
+                None
+            } else if let Some(surface) = self.hit_test_layers(x, y, true) {
+                Some(surface)
+            } else if let Some(surface) = visible.iter().rev().find_map(|(surface, rect)| {
+                (rect.width != 0
+                    && rect.height != 0
+                    && new_toplevels.get(surface).is_some_and(|r| r.contains(x, y)))
+                .then_some(*surface)
+            }) {
+                Some(surface)
+            } else {
+                self.hit_test_layers(x, y, false)
+            };
         if new_pointer != self.pointer_focus {
             return true;
         }

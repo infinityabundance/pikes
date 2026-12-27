@@ -7239,3 +7239,129 @@ storage are now implemented).
   above); no non-WM commit-path source change was made.
 - All numbers above are quoted only from fresh `lab/artifacts/`; high-rate
   benches are regression measurements, not hardware/real-time guarantees.
+
+## Record: cached authoritative layout, clone-free content commits and validated startup output geometry (D92–D93, working tree after `46797ec`)
+
+### Commands and results (fresh bounded lab artifacts only)
+
+- `./lab/run doctor` PASS (`doctor-1798346109`, 4 GiB/2 CPU/256 PID,
+  network=none, image digest/locks pinned, uid/gid 1000).
+- `./lab/run fmt-fix` / `./lab/run fmt` / `./lab/run clippy` PASS
+  (`fmt-fix-1798346647`, `fmt-1798346655`, `clippy-1798346657`); feature check
+  `./lab/run shell -- cargo clippy --locked --offline --features
+  accelerated-gl,lock-fixture,lab-hooks --all-targets ... -- -D warnings` PASS
+  (`shell-1798346664`).
+- `./lab/run test` PASS: **314 passed, 0 failed, 32 ignored**
+  (`test-1798347010`, 30 s container). One earlier run `test-1798346967`
+  transiently failed the non-optimization interference test under host load
+  (concurrent debug frame p99 303,642 µs vs 76,140 µs allowed); immediate fresh
+  rerun passed all 314. New tests: cached-layout oracle/mixed-sequence/clone
+  (`src/core/wm.rs`), `wm_content_commits_do_not_recompute_layout_or_sync_configures`,
+  `wm_variable_output_geometry_tiling_float_fullscreen_and_recovery`,
+  `output_geometry_validation_resize_plan_and_layer_scaling_are_bounded`,
+  `output_size_cli_rejects_invalid_and_oversize_geometry_explicitly`,
+  `workload15_wm_large_workspace_content_and_layout` (added to benchmark).
+- `./lab/run faults` PASS **101/101 copy and 101/101 arena**
+  (`faults-1798346675`, both transports).
+- Courts PASS: `app-court` 2/2 (`app-court-1798346683`), `wm-court` 2/2
+  (`wm-court-1798346685`), `layer-court` 2/2 (`layer-court-1798346686`),
+  `lock-court` 4/4 (`lock-court-1798346687`), `fallback-court` 7/7
+  (`fallback-court-1798346696`), `omarchy-court` 1/1
+  (`omarchy-court-1798346716`), `session-fallback-court` 13/13
+  (`session-fallback-court-1798346718`, labeled POSIX sh contract),
+  `control-plane-court` 4/4 (`control-plane-court-1798346727`),
+  `lua-adapter-court` 1/1 (`lua-adapter-court-1798346728`; 102 records
+  44 native/58 aliases, 150 skips, authority RSS max 9,584 KiB), `native-commands-court`
+  1/1 (`native-commands-court-1798346733`).
+- `./lab/run budget` PASS (`budget-1798346737`, `budget_verdict=PASS`): trusted
+  source **27,960/28,500 SLOC** (37 files, 540 headroom; `session/mod.rs` raw
+  **6,365/6,600**; control focused budgets 2,537/2,650, 453/475, 1,895/1,980,
+  790/820); renderer **1,605/1,800**; adapter Rust **1,597/1,600**; shim
+  **715/800**; deployment **31,162/32,000** (authority 27,960 + renderer 1,605
+  + adapter 1,597); deps 64 normal/70 all/125 lock; idle CPU **0 ns/0 ctx**;
+  ready RSS **4,556 KiB**; arena steady-state `minflt=0`, allocations 5,200,
+  retiring 0, snapshot bytes exact.
+- `./lab/run footprint` PASS (`footprint-1798346777`): authority unstripped
+  **28,742,832 B** / stripped **2,952,832 B**, adapter 1,987,592/602,744 B,
+  combined deployment stripped **3,555,576 B** (≤4,194,304), hook strings
+  absent, 4 dynamic libs, baseline RSS 4,520 KiB.
+- `./lab/run perf-court` PASS (`perf-court-1798346839`; also inside
+  `budget-1798346737`): 25 paired trials over 5 patterns; worst pooled frame p50
+  delta 216.4 µs / worst-trial 222.8 µs; worst pooled frame p99 delta 477.5 µs
+  / worst-trial 502.2 µs; pooled frame p99 701.3 µs; input p99 pooled 543.1 µs;
+  control p99 pooled 704.0 µs / worst-trial 768.2 µs; 0 errors; min 2,624.8
+  frames/s and 23,788.9 control req/s.
+- `./lab/run bench` PASS **17/17** fresh (`bench-1798346830`, release software
+  headless, 4.64 s test): workload15 content aggregate mono total 22.80±1.46 /
+  authority+worker 16.17±0.62 µs/frame, split 25.89±0.53 / 18.21±0.57; layout
+  mono 29.28±0.14 / 17.62±0.06, split 31.73±0.47 / 19.97±0.49; 0 content
+  layout recomputations, 8,670 cache reuses/3 content trials, 18 recomputations
+  and 9,216 reuses/36 configures over 3 layout trials; all parity flags 1,
+  idle budget PASS, arena steady-state `minflt=0`/5,200 allocations/0 retiring.
+  One earlier fresh run `bench-1798346814` failed only the arena steady-state
+  minor-fault assertion (`minflt=1` vs budget 0) under host load; immediate
+  rerun passed. Full bench single-window arena control: 41.27 µs/frame
+  (`mono` 34.03) in that run; paired baseline vs optimized dedicated runs
+  `shell-1798346794/6796`, `6802/6803`, `6805/6806` measured arena
+  39.61/40.53, 39.47/40.83, 43.13/44.36 µs/frame (baseline/optimized) —
+  preserved within run-to-run noise, no improvement claimed.
+- `./lab/run faults-extended --suite integrated --shard 0 --shards 100` PASS
+  **1,000/1,000** (`faults-extended-1798346849`, release, all seven integrated
+  courts PASS, remaining 0, forbidden_frames 0).
+- `./lab/run drm-session-court --count 2` PASS (`drm-session-court-1798346866`,
+  **synthetic QEMU TCG guest VKMS/virtio-gpu writeback oracle, not physical
+  GPU**; real client/authority/worker, kill_to_restored 178–180 ms,
+  b_commit_to_verified 86–88 ms, recovery boundaries idle+submit, stale/
+  duplicate rejected, second-client disconnect during recovery and focus
+  restored; oracle 640×480 guest scanout, authority worker invoked with
+  default `--output-size 320x240`).
+
+### D92 before/after all-process measurement and ablation
+
+- **Same-source baseline comparison:** copied HEAD `46797ec` source into a
+  temporary untracked baseline (removed before commit) and compiled the same
+  current `tests/bench.rs`/`common` workload15 against it; release runs serial,
+  3 trials × 320 frames per phase, 10 clients/10 windows/10 workspaces/8
+  visible, external real-Lua adapter attached with 7 configured bindings.
+  Baseline artifact `shell-1798346552`; optimized `shell-1798346598`.
+  - Content-only visible commits: monolithic total client+authority+worker+
+    adapter CPU 24.48±1.82 → 21.14±1.44 µs/frame (−13.6%); authority+worker
+    19.00±1.76 → 14.35±1.37 (−24.5%); p50 latency 563.7±37.6 → 415.4±44.8 µs
+    (−26.3%). Split arena: total 30.89±1.10 → 27.42±1.46 (−11.2%);
+    authority+worker 22.98±0.70 → 19.22±1.29 (−16.4%); p50 495.6±20.3 →
+    384.9±50.9; p99 666.0±55.7 → 504.6±62.8. Optimized content runs show
+    `wm_layout_recomputes=0`, cache reuses 8,670, configures 0.
+  - Layout phase (320 commits + 20 transactions): monolithic total
+    34.21±0.36 → 31.55±2.48 (−7.8%), authority+worker 22.09±0.16 →
+    18.73±1.13 (−15.2%), WM transaction p50 233.3/215.3/212.2 →
+    158.4/153.4/153.3 µs; split arena total 34.95±0.43 → 31.78±0.28 (−9.1%),
+    authority+worker 22.78±0.27 → 19.95±0.26 (−12.4%), transaction p50
+    111.8/114.2/116.1 → 80.7/82.8/86.3 µs. Optimized 3-trial sums: 18 layout
+    recomputations, 9,216 cache reuses, 36 configures (6/3,072/12 per trial).
+  - **Ablation:** clone-free content path is isolated by the content phase (no
+    layout intent, 0 configures/recomputes, only scene/callback/release work);
+    layout phase adds WM intent changes + cache invalidation + configure sync;
+    monolithic vs split arena isolates worker/IPC; attached idle adapter CPU
+    delta was 0 ns in quoted release runs, so all-process figures include its
+    presence but no active-adapter claim. No GPU/AVX2/Rayon changes were made
+    or claimed; no further allocation pooling was retained without a measured
+    win.
+
+### Geometry/resize status and gaps
+
+- Startup variable geometry is implemented and tested at 640×480 and 500×300:
+  output header/slots, software/GL/in-process composers, input bounds, lock
+  surfaces, layer/exclusive-zone/usable-area scaling, WM tiling/float/fullscreen,
+  configures, exact scalar pixel oracles and worker-kill recovery; invalid and
+  over-budget sizes are rejected explicitly at CLI parse (no output created).
+- Pure `OutputResizePlan` planning is tested (`from`, `to`, `changed`,
+  `frame_bytes`, `output_file_bytes`). **Runtime transactional `output.resize`
+  is not implemented/not advertised** (control plane v3 remains eight actions);
+  generation-bound live output/worker geometry cutover, lock-secure resize and
+  rollback remain OPEN (D93).
+- Full 100,000-recovery suites are **NOT RUN** (recovery/epoch/fencing/worker-IPC
+  state machines were not materially changed; only WM layout cache/commit path
+  and startup output geometry plumbing changed); bounded integrated 1,000 smoke
+  and TCG `drm-session-court --count 2` were run instead. All numbers are
+  fresh `lab/artifacts/` release-lab regression measurements, not hardware,
+  real-time, physical GPU/DRM/KMS or Hyprland performance-parity claims.

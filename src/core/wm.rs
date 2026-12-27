@@ -59,6 +59,7 @@
 //!   never forwarded to clients.
 #![deny(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::input::MAX_KEYS_DOWN;
@@ -352,6 +353,16 @@ struct Workspace {
     focused: Option<SurfaceKey>,
 }
 
+/// Generation-stamped authoritative layout cache for one output/usable-area
+/// geometry, covering all workspaces (bounded by `MAX_LAYERS` total windows).
+#[derive(Debug, Clone)]
+struct LayoutCache {
+    version: u64,
+    output: TileRect,
+    area: TileRect,
+    workspaces: Vec<Vec<(SurfaceKey, TileRect)>>,
+}
+
 /// Pure single-writer window/workspace/focus state.
 #[derive(Debug, Clone)]
 pub struct Wm {
@@ -362,6 +373,10 @@ pub struct Wm {
     /// Keys whose press was consumed as a WM shortcut and whose release must
     /// also be consumed instead of leaking to the focused client.
     consumed_keys: BTreeSet<u32>,
+    layout_version: u64,
+    layout_cache: RefCell<Option<LayoutCache>>,
+    layout_recomputes: Cell<u64>,
+    layout_cache_reuses: Cell<u64>,
 }
 
 impl Default for Wm {
@@ -377,7 +392,27 @@ impl Wm {
             workspaces: vec![Workspace::default(); WORKSPACE_COUNT],
             windows: BTreeMap::new(),
             consumed_keys: BTreeSet::new(),
+            layout_version: 0,
+            layout_cache: RefCell::new(None),
+            layout_recomputes: Cell::new(0),
+            layout_cache_reuses: Cell::new(0),
         }
+    }
+
+    pub fn layout_version(&self) -> u64 {
+        self.layout_version
+    }
+
+    pub fn layout_recomputes(&self) -> u64 {
+        self.layout_recomputes.get()
+    }
+
+    pub fn layout_cache_reuses(&self) -> u64 {
+        self.layout_cache_reuses.get()
+    }
+
+    fn note_layout_intent(&mut self) {
+        self.layout_version = self.layout_version.saturating_add(1);
     }
 
     pub fn current_workspace(&self) -> usize {
@@ -463,6 +498,90 @@ impl Wm {
         ox0 <= ix0 && oy0 <= iy0 && ox1 >= ix1 && oy1 >= iy1
     }
 
+    /// Compute one workspace layout from current state without consulting the
+    /// cache. Callers go through [`Wm::with_layout`] so all reads share one
+    /// authoritative generation-stamped result.
+    fn compute_layout_in_output(
+        &self,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+    ) -> Vec<(SurfaceKey, TileRect)> {
+        let order = self.workspace_windows(workspace);
+        let tiled: Vec<SurfaceKey> = order
+            .iter()
+            .copied()
+            .filter(|key| {
+                self.windows
+                    .get(key)
+                    .is_some_and(|meta| !meta.floating && !meta.fullscreen)
+            })
+            .collect();
+        let tiled_layout = layout_workspace_in_area(&tiled, area);
+        let mut out = Vec::with_capacity(order.len());
+        let mut tiled_index = 0usize;
+        let mut floating_index = 0usize;
+        for key in order {
+            let Some(meta) = self.windows.get(key) else {
+                continue;
+            };
+            let rect = if meta.fullscreen {
+                output
+            } else if meta.floating {
+                let rect = floating_rect(area, floating_index);
+                floating_index += 1;
+                rect
+            } else {
+                let rect = tiled_layout
+                    .get(tiled_index)
+                    .map(|(_, rect)| *rect)
+                    .unwrap_or_default();
+                tiled_index += 1;
+                rect
+            };
+            out.push((*key, rect));
+        }
+        out
+    }
+
+    fn with_layout<R>(
+        &self,
+        workspace: usize,
+        output: TileRect,
+        area: TileRect,
+        f: impl FnOnce(&[(SurfaceKey, TileRect)]) -> R,
+    ) -> R {
+        let mut cache = self.layout_cache.borrow_mut();
+        let stale = !matches!(
+            cache.as_ref(),
+            Some(c) if c.version == self.layout_version
+                && c.output == output
+                && c.area == area
+        );
+        if stale {
+            let workspaces = (0..WORKSPACE_COUNT)
+                .map(|ws| self.compute_layout_in_output(ws, output, area))
+                .collect();
+            *cache = Some(LayoutCache {
+                version: self.layout_version,
+                output,
+                area,
+                workspaces,
+            });
+            self.layout_recomputes
+                .set(self.layout_recomputes.get().saturating_add(1));
+        } else {
+            self.layout_cache_reuses
+                .set(self.layout_cache_reuses.get().saturating_add(1));
+        }
+        let layout = cache
+            .as_ref()
+            .and_then(|c| c.workspaces.get(workspace))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        f(layout)
+    }
+
     /// Whether `surface` is completely obscured (or has no presentable rect)
     /// on its workspace by any higher-stacked visible regular window.
     pub fn is_obscured_in(&self, surface: SurfaceKey, output: TileRect, area: TileRect) -> bool {
@@ -473,21 +592,22 @@ impl Wm {
         let Some(index) = stacked.iter().position(|key| *key == surface) else {
             return true;
         };
-        let layout = self.layout_in_output(workspace, output, area);
-        let Some(rect) = layout
-            .iter()
-            .find_map(|(key, rect)| (*key == surface).then_some(*rect))
-        else {
-            return true;
-        };
-        if rect.is_empty() {
-            return true;
-        }
-        stacked[index + 1..].iter().any(|higher| {
-            layout
+        self.with_layout(workspace, output, area, |layout| {
+            let Some(rect) = layout
                 .iter()
-                .find_map(|(key, other)| (*key == *higher).then_some(*other))
-                .is_some_and(|other| Self::covers(other, rect))
+                .find_map(|(key, rect)| (*key == surface).then_some(*rect))
+            else {
+                return true;
+            };
+            if rect.is_empty() {
+                return true;
+            }
+            stacked[index + 1..].iter().any(|higher| {
+                layout
+                    .iter()
+                    .find_map(|(key, other)| (*key == *higher).then_some(*other))
+                    .is_some_and(|other| Self::covers(other, rect))
+            })
         })
     }
 
@@ -561,10 +681,12 @@ impl Wm {
         output: TileRect,
         area: TileRect,
     ) -> Option<TileRect> {
-        let meta = self.windows.get(&surface)?;
-        self.layout_in_output(meta.workspace, output, area)
-            .into_iter()
-            .find_map(|(key, rect)| (key == surface).then_some(rect))
+        let workspace = self.windows.get(&surface)?.workspace;
+        self.with_layout(workspace, output, area, |layout| {
+            layout
+                .iter()
+                .find_map(|(key, rect)| (*key == surface).then_some(*rect))
+        })
     }
 
     /// Tile rectangle of any tracked window in its workspace's layout.
@@ -601,48 +723,15 @@ impl Wm {
     }
 
     /// Current layout of one workspace with an explicit full output rect and
-    /// usable area. Returns entries in stable workspace order.
+    /// usable area. Returns entries in stable workspace order from the
+    /// authoritative layout cache.
     pub fn layout_in_output(
         &self,
         workspace: usize,
         output: TileRect,
         area: TileRect,
     ) -> Vec<(SurfaceKey, TileRect)> {
-        let order = self.workspace_windows(workspace);
-        let tiled: Vec<SurfaceKey> = order
-            .iter()
-            .copied()
-            .filter(|key| {
-                self.windows
-                    .get(key)
-                    .is_some_and(|meta| !meta.floating && !meta.fullscreen)
-            })
-            .collect();
-        let tiled_layout = layout_workspace_in_area(&tiled, area);
-        let mut out = Vec::with_capacity(order.len());
-        let mut tiled_index = 0usize;
-        let mut floating_index = 0usize;
-        for key in order {
-            let Some(meta) = self.windows.get(key) else {
-                continue;
-            };
-            let rect = if meta.fullscreen {
-                output
-            } else if meta.floating {
-                let rect = floating_rect(area, floating_index);
-                floating_index += 1;
-                rect
-            } else {
-                let rect = tiled_layout
-                    .get(tiled_index)
-                    .map(|(_, rect)| *rect)
-                    .unwrap_or_default();
-                tiled_index += 1;
-                rect
-            };
-            out.push((*key, rect));
-        }
-        out
+        self.with_layout(workspace, output, area, |layout| layout.to_vec())
     }
 
     /// Whether a window is part of the current workspace's presented scene.
@@ -703,6 +792,7 @@ impl Wm {
                 fullscreen: false,
             },
         );
+        self.note_layout_intent();
         let output = TileRect::new(0, 0, out_w, out_h);
         self.enforce_focus_visibility(output, output);
         true
@@ -712,9 +802,22 @@ impl Wm {
     /// falls back deterministically to the window now at the same index, or the
     /// last remaining window, or none.
     pub fn remove_window(&mut self, surface: SurfaceKey) -> bool {
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        self.remove_window_in(surface, output, output)
+    }
+
+    /// Remove a window and recompute focus visibility against explicit output
+    /// and usable-area geometry.
+    pub fn remove_window_in(
+        &mut self,
+        surface: SurfaceKey,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
         let Some(meta) = self.windows.remove(&surface) else {
             return false;
         };
+        self.note_layout_intent();
         let workspace = meta.workspace;
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return true;
@@ -733,8 +836,7 @@ impl Wm {
         } else if ws.focused.is_some_and(|f| !ws.order.contains(&f)) {
             ws.focused = ws.order.last().copied();
         }
-        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
-        self.enforce_focus_visibility(output, output);
+        self.enforce_focus_visibility(output, area);
         true
     }
 
@@ -805,30 +907,33 @@ impl Wm {
 
     fn swap_step(&mut self, previous: bool) -> bool {
         let current = self.current;
-        let Some(ws) = self.workspaces.get_mut(current) else {
-            return false;
-        };
-        let n = ws.order.len();
-        if n < 2 {
-            return false;
+        {
+            let Some(ws) = self.workspaces.get_mut(current) else {
+                return false;
+            };
+            let n = ws.order.len();
+            if n < 2 {
+                return false;
+            }
+            let Some(focused) = ws.focused else {
+                return false;
+            };
+            let Some(index) = ws.order.iter().position(|s| *s == focused) else {
+                return false;
+            };
+            let neighbor = if previous {
+                (index + n - 1) % n
+            } else {
+                (index + 1) % n
+            };
+            if neighbor == index {
+                return false;
+            }
+            ws.order.swap(index, neighbor);
+            // Focus stays with the same surface, now at the swapped position.
+            ws.focused = Some(focused);
         }
-        let Some(focused) = ws.focused else {
-            return false;
-        };
-        let Some(index) = ws.order.iter().position(|s| *s == focused) else {
-            return false;
-        };
-        let neighbor = if previous {
-            (index + n - 1) % n
-        } else {
-            (index + 1) % n
-        };
-        if neighbor == index {
-            return false;
-        }
-        ws.order.swap(index, neighbor);
-        // Focus stays with the same surface, now at the swapped position.
-        ws.focused = Some(focused);
+        self.note_layout_intent();
         true
     }
 
@@ -927,19 +1032,22 @@ impl Wm {
         if self.workspace_of(neighbor) != Some(workspace) {
             return false;
         }
-        let Some(ws) = self.workspaces.get_mut(workspace) else {
-            return false;
-        };
-        let Some(a) = ws.order.iter().position(|s| *s == surface) else {
-            return false;
-        };
-        let Some(b) = ws.order.iter().position(|s| *s == neighbor) else {
-            return false;
-        };
-        if a == b {
-            return false;
+        {
+            let Some(ws) = self.workspaces.get_mut(workspace) else {
+                return false;
+            };
+            let Some(a) = ws.order.iter().position(|s| *s == surface) else {
+                return false;
+            };
+            let Some(b) = ws.order.iter().position(|s| *s == neighbor) else {
+                return false;
+            };
+            if a == b {
+                return false;
+            }
+            ws.order.swap(a, b);
         }
-        ws.order.swap(a, b);
+        self.note_layout_intent();
         true
     }
 
@@ -980,10 +1088,13 @@ impl Wm {
         let Some(surface) = self.resolve_target(window) else {
             return false;
         };
-        let Some(meta) = self.windows.get_mut(&surface) else {
-            return false;
-        };
-        meta.floating = !meta.floating;
+        {
+            let Some(meta) = self.windows.get_mut(&surface) else {
+                return false;
+            };
+            meta.floating = !meta.floating;
+        }
+        self.note_layout_intent();
         true
     }
 
@@ -992,10 +1103,13 @@ impl Wm {
         let Some(surface) = self.resolve_target(window) else {
             return false;
         };
-        let Some(meta) = self.windows.get_mut(&surface) else {
-            return false;
-        };
-        meta.fullscreen = !meta.fullscreen;
+        {
+            let Some(meta) = self.windows.get_mut(&surface) else {
+                return false;
+            };
+            meta.fullscreen = !meta.fullscreen;
+        }
+        self.note_layout_intent();
         true
     }
 
@@ -1071,6 +1185,7 @@ impl Wm {
         if follow {
             self.current = target;
         }
+        self.note_layout_intent();
         self.enforce_workspace_focus(source, output, area);
         self.enforce_workspace_focus(target, output, area);
         true
@@ -1885,6 +2000,175 @@ mod tests {
             .apply_command_in(WmCommand::FocusWindow(key(2)), output, output)
             .changed());
         assert_eq!(wm.focused(), Some(key(2)));
+    }
+
+    fn assert_layout_matches_uncached_oracle(wm: &Wm, output: TileRect, area: TileRect) {
+        for workspace in 0..WORKSPACE_COUNT {
+            let expected = wm.compute_layout_in_output(workspace, output, area);
+            assert_eq!(
+                wm.layout_in_output(workspace, output, area),
+                expected,
+                "workspace {workspace} cached layout mismatch"
+            );
+            for (key, rect) in &expected {
+                assert_eq!(wm.rect_for(*key, output, area), Some(*rect));
+            }
+        }
+    }
+
+    #[test]
+    fn cached_layout_matches_uncached_oracle_and_invalidates_only_on_intent() {
+        let mut wm = Wm::new();
+        let output = TileRect::new(0, 0, 320, 240);
+        let area = TileRect::new(0, 24, 320, 216);
+        wm.map_window(key(1), 320, 240);
+        wm.map_window(key(2), 320, 240);
+        assert_layout_matches_uncached_oracle(&wm, output, area);
+        let before = wm.layout_recomputes();
+        assert_layout_matches_uncached_oracle(&wm, output, area);
+        assert_eq!(
+            wm.layout_recomputes(),
+            before,
+            "unchanged layout must not recompute"
+        );
+        let reuses = wm.layout_cache_reuses();
+        let version = wm.layout_version();
+        // Focus/workspace-only transitions do not change per-workspace geometry
+        // and therefore do not invalidate the layout cache when evaluated with
+        // the same configured output/usable geometry.
+        assert!(wm
+            .apply_command_in(WmCommand::FocusPrev, output, area)
+            .changed());
+        assert!(wm
+            .apply_command_in(WmCommand::SwitchWorkspace(1), output, area)
+            .changed());
+        assert!(wm
+            .apply_command_in(WmCommand::SwitchWorkspace(0), output, area)
+            .changed());
+        assert_eq!(wm.layout_version(), version);
+        assert_layout_matches_uncached_oracle(&wm, output, area);
+        assert_eq!(wm.layout_recomputes(), before);
+        assert!(wm.layout_cache_reuses() > reuses);
+
+        // Each layout-intent mutation invalidates the cache and recomputes once
+        // per geometry; the cached result equals the uncached scalar oracle.
+        let check_change = |wm: &mut Wm, label: &str, changed: bool| {
+            assert!(changed, "{label}: expected change");
+            assert_layout_matches_uncached_oracle(wm, output, area);
+            let prev_recomputes = wm.layout_recomputes();
+            assert_layout_matches_uncached_oracle(wm, output, area);
+            assert_eq!(
+                wm.layout_recomputes(),
+                prev_recomputes,
+                "{label}: cached oracle must reuse one layout"
+            );
+        };
+        let version = wm.layout_version();
+        let changed = wm.toggle_floating(Some(key(2)));
+        assert!(wm.layout_version() > version, "toggle_floating version");
+        check_change(&mut wm, "toggle_floating", changed);
+        let version = wm.layout_version();
+        let changed = wm.toggle_floating(Some(key(2)));
+        assert!(wm.layout_version() > version, "toggle_floating restore");
+        check_change(&mut wm, "toggle_floating restore", changed);
+        let version = wm.layout_version();
+        let changed = wm.toggle_fullscreen(Some(key(1)));
+        assert!(wm.layout_version() > version, "toggle_fullscreen version");
+        check_change(&mut wm, "toggle_fullscreen", changed);
+        let version = wm.layout_version();
+        let changed = wm.swap_prev();
+        assert!(wm.layout_version() > version, "swap version");
+        check_change(&mut wm, "swap", changed);
+        let version = wm.layout_version();
+        let changed = wm.move_window_to_workspace(key(1), 3);
+        assert!(wm.layout_version() > version, "move version");
+        check_change(&mut wm, "move workspace", changed);
+        let version = wm.layout_version();
+        let changed = wm.remove_window_in(key(2), output, area);
+        assert!(wm.layout_version() > version, "remove version");
+        check_change(&mut wm, "remove_window_in", changed);
+        let version = wm.layout_version();
+        let changed = wm.map_window(key(9), 320, 240);
+        assert!(wm.layout_version() > version, "map version");
+        check_change(&mut wm, "map", changed);
+
+        // Geometry change invalidates without a layout-intent version bump.
+        for (w, h, ax, ay, aw, ah) in [
+            (640u32, 480u32, 0i32, 0i32, 640u32, 480u32),
+            (500, 300, 0, 30, 500, 270),
+            (640, 480, 10, 0, 630, 480),
+            (320, 240, 0, 24, 320, 216),
+        ] {
+            let out = TileRect::new(0, 0, w, h);
+            let ar = TileRect::new(ax, ay, aw, ah);
+            let prev = wm.layout_recomputes();
+            assert_layout_matches_uncached_oracle(&wm, out, ar);
+            assert_eq!(wm.layout_recomputes(), prev + 1, "geometry recompute");
+        }
+
+        // Deterministic mixed transition sequence across workspaces/geometries.
+        let geometries = [
+            (TileRect::new(0, 0, 320, 240), TileRect::new(0, 0, 320, 240)),
+            (
+                TileRect::new(0, 0, 640, 480),
+                TileRect::new(0, 24, 640, 456),
+            ),
+            (
+                TileRect::new(0, 0, 500, 300),
+                TileRect::new(20, 0, 480, 300),
+            ),
+        ];
+        let mut seed = 0x9E37_79B9u64;
+        for step in 0..400u32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let pick = (seed >> 33) as u32 % 10;
+            match pick {
+                0 => {
+                    let _ = wm.map_window(key(100 + u64::from(step % 64)), 320, 240);
+                }
+                1 => {
+                    let _ = wm.remove_window(key(100 + u64::from((seed >> 45) as u32 % 70)));
+                }
+                2 => {
+                    let _ = wm.toggle_floating(Some(key(1 + u64::from(step % 12))));
+                }
+                3 => {
+                    let _ = wm.toggle_fullscreen(Some(key(1 + u64::from(step % 12))));
+                }
+                4 => {
+                    let _ = wm.swap_prev();
+                }
+                5 => {
+                    let _ = wm.swap_next();
+                }
+                6 => {
+                    let _ = wm.focus_direction(Direction::Right, geometries[0].0, geometries[0].1);
+                }
+                7 => {
+                    let _ = wm.move_window_to_workspace(
+                        key(1 + u64::from(step % 10)),
+                        (step % 10) as usize,
+                    );
+                }
+                8 => {
+                    let _ = wm.switch_workspace((step % WORKSPACE_COUNT as u32) as usize);
+                }
+                _ => {
+                    let _ = wm.focus_window(key(1 + u64::from((seed >> 29) as u32 % 12)));
+                }
+            }
+            let (out, ar) = geometries[(seed >> 27) as usize % geometries.len()];
+            assert_layout_matches_uncached_oracle(&wm, out, ar);
+        }
+        // Cloned candidates carry a coherent cache that invalidates after a
+        // layout-intent mutation in the clone only.
+        let mut candidate = wm.clone();
+        assert_layout_matches_uncached_oracle(&candidate, output, area);
+        let _ = candidate.toggle_fullscreen(None);
+        assert_layout_matches_uncached_oracle(&candidate, output, area);
+        assert_layout_matches_uncached_oracle(&wm, output, area);
     }
 
     #[test]

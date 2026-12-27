@@ -53,7 +53,11 @@ pub fn fixture_pixels(frame: u32, width: u32, height: u32) -> Vec<u8> {
 
 /// Independent prediction of the empty-scene headless output.
 pub fn expected_empty_output() -> Vec<u8> {
-    let mut out = vec![0u8; (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize];
+    expected_empty_output_sized(OUTPUT_WIDTH, OUTPUT_HEIGHT)
+}
+
+pub fn expected_empty_output_sized(width: u32, height: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (width * height * 4) as usize];
     for chunk in out.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&pikes::backend::software::BACKGROUND);
     }
@@ -101,19 +105,23 @@ pub struct SolidLayer {
 /// drawn size is `min(source, tile)` at the tile origin, matching the software
 /// composer and GL worker contract.
 pub fn expected_solid_scene(layers: &[SolidLayer]) -> Vec<u8> {
-    let mut out = expected_empty_output();
+    expected_solid_scene_sized(layers, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+}
+
+pub fn expected_solid_scene_sized(layers: &[SolidLayer], output_w: u32, output_h: u32) -> Vec<u8> {
+    let mut out = expected_empty_output_sized(output_w, output_h);
     for layer in layers {
         let w = layer.tile_w.min(layer.src_w) as i32;
         let h = layer.tile_h.min(layer.src_h) as i32;
         for oy in layer.y..layer.y.saturating_add(h) {
-            if oy < 0 || oy >= OUTPUT_HEIGHT as i32 {
+            if oy < 0 || oy >= output_h as i32 {
                 continue;
             }
             for ox in layer.x..layer.x.saturating_add(w) {
-                if ox < 0 || ox >= OUTPUT_WIDTH as i32 {
+                if ox < 0 || ox >= output_w as i32 {
                     continue;
                 }
-                let i = ((oy as usize) * OUTPUT_WIDTH as usize + ox as usize) * 4;
+                let i = ((oy as usize) * output_w as usize + ox as usize) * 4;
                 out[i] = layer.color[0];
                 out[i + 1] = layer.color[1];
                 out[i + 2] = layer.color[2];
@@ -424,6 +432,7 @@ struct LaunchSpec<'a> {
     presenter: Option<&'a str>,
     wm: bool,
     theme_path: Option<&'a Path>,
+    output_size: Option<(u32, u32)>,
     trusted_lockers: Vec<PathBuf>,
     trusted_input_sources: Vec<PathBuf>,
     quarantine_hold: Option<PathBuf>,
@@ -445,6 +454,7 @@ impl<'a> LaunchSpec<'a> {
             presenter: None,
             wm: false,
             theme_path: None,
+            output_size: None,
             trusted_lockers: default_trusted_lockers(),
             trusted_input_sources: default_trusted_input_sources(),
             quarantine_hold: None,
@@ -540,6 +550,13 @@ impl SessionProc {
         let mut spec = LaunchSpec::new(1000, 3000);
         spec.wm = true;
         spec.theme_path = Some(theme_path);
+        Self::launch_internal(spec)
+    }
+
+    pub fn launch_wm_with_output_size(width: u32, height: u32) -> Self {
+        let mut spec = LaunchSpec::new(1000, 3000);
+        spec.wm = true;
+        spec.output_size = Some((width, height));
         Self::launch_internal(spec)
     }
 
@@ -717,6 +734,7 @@ impl SessionProc {
             presenter,
             wm,
             theme_path,
+            output_size,
             trusted_lockers,
             trusted_input_sources,
             quarantine_hold,
@@ -766,6 +784,9 @@ impl SessionProc {
         }
         if wm {
             cmd.arg("--wm");
+        }
+        if let Some((width, height)) = output_size {
+            cmd.arg("--output-size").arg(format!("{width}x{height}"));
         }
         if let Some(theme_path) = theme_path {
             cmd.arg("--theme").arg(theme_path);
@@ -960,7 +981,7 @@ impl SessionProc {
 
     pub fn read_output(&self) -> Option<(OutputHeader, Vec<u8>)> {
         let file = File::open(&self.output_path).ok()?;
-        read_frame(&file, (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize)
+        read_frame(&file, pikes::core::MAX_SNAPSHOT_BYTES)
             .ok()
             .flatten()
     }
@@ -2199,6 +2220,7 @@ pub struct WmFixtureClient {
     _xdg_surface: xdg_surface::XdgSurface,
     _toplevel: xdg_toplevel::XdgToplevel,
     buffers: Vec<wl_buffer::WlBuffer>,
+    pool_size: usize,
     next_frame: u64,
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -2268,6 +2290,7 @@ impl WmFixtureClient {
             _xdg_surface: xdg_surface,
             _toplevel: toplevel,
             buffers: Vec::new(),
+            pool_size: (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize,
             next_frame: 0,
             seat,
             keyboard,
@@ -2445,13 +2468,29 @@ impl WmFixtureClient {
         )
     }
 
+    fn ensure_capacity(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let need = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "solid size overflow".to_string())?;
+        if width == 0 || height == 0 || need > pikes::core::MAX_SNAPSHOT_BYTES {
+            return Err(format!("invalid solid geometry {width}x{height}"));
+        }
+        if need > self.pool_size {
+            rustix::fs::ftruncate(&self.file, need as u64)
+                .map_err(|e| format!("grow solid memfd: {e}"))?;
+            self.pool.resize(need as i32);
+            self.pool_size = need;
+        }
+        Ok(())
+    }
+
     fn write_solid(&self, color: [u8; 4], width: u32, height: u32) -> Result<(), String> {
         let need = (width as usize)
             .checked_mul(height as usize)
             .and_then(|p| p.checked_mul(4))
             .ok_or_else(|| "solid size overflow".to_string())?;
-        let max = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize;
-        if width == 0 || height == 0 || need > max {
+        if width == 0 || height == 0 || need > self.pool_size {
             return Err(format!("invalid solid geometry {width}x{height}"));
         }
         let pixels = solid_pixels(color, width, height);
@@ -2473,6 +2512,7 @@ impl WmFixtureClient {
         width: u32,
         height: u32,
     ) -> Result<(u64, u64), String> {
+        self.ensure_capacity(width, height)?;
         self.write_solid(color, width, height)?;
         let buffer = self.pool.create_buffer(
             0,

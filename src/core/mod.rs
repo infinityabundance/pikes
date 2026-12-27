@@ -20,9 +20,84 @@ pub mod wm;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Fixed headless lab output geometry.
+/// Default headless lab output geometry (startup-configurable within bounds).
 pub const OUTPUT_WIDTH: u32 = 320;
 pub const OUTPUT_HEIGHT: u32 = 240;
+
+/// Validated output geometry. Bounded by `MAX_SURFACE_DIM` per axis and the
+/// snapshot/frame byte budget (`width * height * 4 <= MAX_SNAPSHOT_BYTES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputGeometry {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl OutputGeometry {
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("output geometry must be non-zero".to_string());
+        }
+        if width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+            return Err(format!(
+                "output geometry exceeds maximum dimension {MAX_SURFACE_DIM}"
+            ));
+        }
+        let bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "output geometry byte size overflow".to_string())?;
+        if bytes > MAX_SNAPSHOT_BYTES as u64 {
+            return Err(format!(
+                "output geometry {width}x{height} exceeds byte budget {MAX_SNAPSHOT_BYTES}"
+            ));
+        }
+        Ok(Self { width, height })
+    }
+
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let (width, height) = spec
+            .split_once('x')
+            .ok_or_else(|| format!("invalid output size (expected WxH): {spec}"))?;
+        let width = width
+            .parse::<u32>()
+            .map_err(|_| format!("invalid output width: {width}"))?;
+        let height = height
+            .parse::<u32>()
+            .map_err(|_| format!("invalid output height: {height}"))?;
+        Self::new(width, height)
+    }
+
+    pub fn frame_bytes(self) -> usize {
+        (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4)
+    }
+
+    pub fn output_file_bytes(self) -> usize {
+        crate::output::OUTPUT_HEADER_LEN + self.frame_bytes() * crate::output::OUTPUT_SLOT_COUNT
+    }
+
+    /// Pure, validated resize plan (generation binding/apply is authority-owned;
+    /// no runtime output resize is applied by this plan).
+    pub fn plan_resize(self, target: Self) -> OutputResizePlan {
+        OutputResizePlan {
+            from: self,
+            to: target,
+            changed: self != target,
+            frame_bytes: target.frame_bytes(),
+            output_file_bytes: target.output_file_bytes(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputResizePlan {
+    pub from: OutputGeometry,
+    pub to: OutputGeometry,
+    pub changed: bool,
+    pub frame_bytes: usize,
+    pub output_file_bytes: usize,
+}
 
 /// Hard limits. All arithmetic touching client input is checked against these.
 pub const MAX_LAYERS: usize = 16;

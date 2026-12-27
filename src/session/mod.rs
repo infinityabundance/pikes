@@ -92,9 +92,9 @@ use crate::core::theme::{
 };
 use crate::core::wm::{TileRect, Wm, WmCommand, WORKSPACE_COUNT};
 use crate::core::{
-    ConnectionId, Effect, Event, FailureReason, Layer, PixelFormat, SessionCore, SnapshotId,
-    StateError, SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_LAYERS,
-    MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
+    ConnectionId, Effect, Event, FailureReason, Layer, OutputGeometry, PixelFormat, SessionCore,
+    SnapshotId, StateError, SurfaceKey, WorkerEpoch, WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES,
+    MAX_LAYERS, MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
 use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
@@ -247,6 +247,9 @@ pub struct SessionConfig {
     /// Enable the M1.2 authority-owned minimal tiling/focus/workspace WM.
     /// Default off preserves the M0/M1 unmanaged stacked-toplevel contract.
     pub wm_enabled: bool,
+    /// Validated startup output geometry (default 320x240).
+    pub output_width: u32,
+    pub output_height: u32,
     /// Optional pinned Omarchy `colors.toml` file. The authority reads it
     /// directly (bounded parse, no shell evaluation) to derive the output root
     /// background color; missing/malformed input falls back to the default.
@@ -305,6 +308,8 @@ impl SessionConfig {
             #[cfg(feature = "lab-hooks")]
             output_fault: None,
             wm_enabled: false,
+            output_width: OUTPUT_WIDTH,
+            output_height: OUTPUT_HEIGHT,
             theme_path: None,
             background: crate::backend::software::BACKGROUND,
             trusted_lockers: Vec::new(),
@@ -1420,8 +1425,13 @@ impl SessionState {
                     let result = if self.output_epoch != epoch.0 {
                         self.rotate_epoch_output(epoch.0)
                     } else {
-                        invalidate_output(&self.output_file, epoch.0, OUTPUT_WIDTH, OUTPUT_HEIGHT)
-                            .map_err(|e| format!("output invalidate: {e}"))
+                        invalidate_output(
+                            &self.output_file,
+                            epoch.0,
+                            self.output_width(),
+                            self.output_height(),
+                        )
+                        .map_err(|e| format!("output invalidate: {e}"))
                     };
                     if let Err(e) = result {
                         // No output generation is established for any worker
@@ -2160,7 +2170,7 @@ impl SessionState {
             );
             return Err(format!("injected output create failure for epoch {epoch}"));
         }
-        let file = match create_output_file(&new_path, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
+        let file = match create_output_file(&new_path, self.output_width(), self.output_height()) {
             Ok(file) => file,
             Err(e) => {
                 self.record_journal_at(
@@ -2187,7 +2197,7 @@ impl SessionState {
                 "injected output invalidate failure for epoch {epoch}"
             ));
         }
-        if let Err(e) = invalidate_output(&file, epoch, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
+        if let Err(e) = invalidate_output(&file, epoch, self.output_width(), self.output_height()) {
             drop(file);
             let _ = fs::remove_file(&new_path);
             self.record_journal_at(
@@ -2199,7 +2209,7 @@ impl SessionState {
             );
             return Err(format!("invalidate epoch output: {e}"));
         }
-        let writer = match FrameWriterState::new(&file, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
+        let writer = match FrameWriterState::new(&file, self.output_width(), self.output_height()) {
             Ok(writer) => writer,
             Err(e) => {
                 drop(file);
@@ -2393,7 +2403,9 @@ impl SessionState {
             .arg("--presenter")
             .arg(current_presenter.label())
             .arg("--background")
-            .arg(xrgb_bytes_to_hex(self.config.background));
+            .arg(xrgb_bytes_to_hex(self.config.background))
+            .arg("--output-size")
+            .arg(format!("{}x{}", self.output_width(), self.output_height()));
         if let Some(raw) = child_arena_raw {
             cmd.arg("--arena-fd").arg(raw.to_string());
         }
@@ -3150,7 +3162,11 @@ impl SessionState {
         if let Some(layer) = self.secure_blank_layer {
             return Some(layer);
         }
-        match self.create_internal_solid_snapshot(OUTPUT_WIDTH, OUTPUT_HEIGHT, SECURE_BLANK_COLOR) {
+        match self.create_internal_solid_snapshot(
+            self.output_width(),
+            self.output_height(),
+            SECURE_BLANK_COLOR,
+        ) {
             Ok((snapshot, width, height)) => {
                 let layer = Layer {
                     surface: SECURE_BLANK_SURFACE,
@@ -3160,8 +3176,8 @@ impl SessionState {
                     height,
                     x: 0,
                     y: 0,
-                    tile_width: OUTPUT_WIDTH,
-                    tile_height: OUTPUT_HEIGHT,
+                    tile_width: self.output_width(),
+                    tile_height: self.output_height(),
                     format: PixelFormat::Xrgb8888,
                 };
                 self.secure_blank_layer = Some(layer);
@@ -3209,7 +3225,7 @@ impl SessionState {
             }
             surfaces.push(LockInputSurface {
                 surface: record.surface_key,
-                rect: InputRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+                rect: InputRect::new(0, 0, self.output_width(), self.output_height()),
                 output: record.output,
                 order: record.surface_key.surface,
             });
@@ -3373,7 +3389,8 @@ impl SessionState {
         let Some(key) = self.surface_keys.get(&surface.id()).copied() else {
             return Err("lock surface is not registered".to_string());
         };
-        let (handshake, serial) = LockSurfaceHandshake::new(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        let (handshake, serial) =
+            LockSurfaceHandshake::new(self.output_width(), self.output_height());
         let surface_id = surface.id();
         self.lock_surface_records.insert(
             surface_id.clone(),
@@ -3394,7 +3411,7 @@ impl SessionState {
             },
         );
         self.sync_lock_input();
-        lock_surface.configure(serial, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        lock_surface.configure(serial, self.output_width(), self.output_height());
         self.bump_state_generation();
         self.bump_layout_generation();
         self.record_journal(JournalEvent::SessionLock {
@@ -3583,8 +3600,8 @@ impl SessionState {
             height,
             x: 0,
             y: 0,
-            tile_width: OUTPUT_WIDTH,
-            tile_height: OUTPUT_HEIGHT,
+            tile_width: self.output_width(),
+            tile_height: self.output_height(),
             format,
         };
         let visible = self.lock_visible_layers(Some(layer));
@@ -3927,7 +3944,7 @@ impl SessionState {
                             if let Some(saved) = self.pre_lock_wm_focus {
                                 let _ = self.wm.focus_surface(saved);
                             }
-                            let output = Self::wm_output_rect();
+                            let output = self.wm_output_rect();
                             let area = self.usable_area_for(&self.layer_stack);
                             self.wm.enforce_focus_visibility(output, area);
                         }
@@ -4304,15 +4321,16 @@ impl SessionState {
             self.complete_callbacks_now(callbacks);
             return;
         };
-        let geometry = match compute_geometry(&pending_state, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
-            Ok(geometry) => geometry,
-            Err(err) => {
-                layer_surface.post_error(Self::layer_protocol_error(err), err.to_string());
-                Self::release_buffer_assignment(buffer);
-                self.complete_callbacks_now(callbacks);
-                return;
-            }
-        };
+        let geometry =
+            match compute_geometry(&pending_state, self.output_width(), self.output_height()) {
+                Ok(geometry) => geometry,
+                Err(err) => {
+                    layer_surface.post_error(Self::layer_protocol_error(err), err.to_string());
+                    Self::release_buffer_assignment(buffer);
+                    self.complete_callbacks_now(callbacks);
+                    return;
+                }
+            };
         // Normative initial-mapping/configure handshake: the initial commit
         // must be bufferless; a buffer may only be committed after the latest
         // configure has been acknowledged.
@@ -4410,10 +4428,11 @@ impl SessionState {
             return;
         }
         let state_changed = !old_initial || pending_state != applied_state;
-        let geometry_changed = match compute_geometry(&applied_state, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
-            Ok(old) => old != geometry,
-            Err(_) => true,
-        };
+        let geometry_changed =
+            match compute_geometry(&applied_state, self.output_width(), self.output_height()) {
+                Ok(old) => old != geometry,
+                Err(_) => true,
+            };
         let new_serial = if state_changed || !old_initial {
             let mut serial = old_serial.wrapping_add(1);
             if serial == 0 {
@@ -4577,7 +4596,7 @@ impl SessionState {
                         let width = entry.width;
                         let height = entry.height;
                         let format = entry.format;
-                        let mut layer = Layer {
+                        let layer = Layer {
                             surface: key,
                             snapshot: snapshot_id,
                             generation,
@@ -4596,57 +4615,7 @@ impl SessionState {
                             // without presentation; callbacks complete now so
                             // invisible clients cannot drive repaint loops.
                             if self.config.wm_enabled {
-                                let was_new = !self.wm.contains(key);
-                                let mut candidate = self.wm.clone();
-                                if was_new
-                                    && !candidate.map_window(key, OUTPUT_WIDTH, OUTPUT_HEIGHT)
-                                {
-                                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                                    self.record_journal(JournalEvent::CommitRejected {
-                                        reason: state_error_code(&StateError::LayerLimit),
-                                    });
-                                    self.set_last_error("commit rejected: LayerLimit");
-                                    self.complete_callbacks_now(callbacks);
-                                    self.release_snapshot(snapshot_id);
-                                    return;
-                                }
-                                let area = self.usable_area_for(&self.layer_stack);
-                                let tile = candidate.rect_for(key, Self::wm_output_rect(), area);
-                                match tile {
-                                    Some(tile) if !tile.is_empty() => {
-                                        layer.x = tile.x;
-                                        layer.y = tile.y;
-                                        layer.tile_width = tile.width;
-                                        layer.tile_height = tile.height;
-                                    }
-                                    _ => {
-                                        layer.tile_width = width.max(1);
-                                        layer.tile_height = height.max(1);
-                                    }
-                                }
-                                match self.core.reduce(Event::RetainCommit { layer }) {
-                                    Ok(effects) => {
-                                        self.wm = candidate;
-                                        if was_new {
-                                            self.record_window_map(key);
-                                        }
-                                        self.hidden_commits = self.hidden_commits.saturating_add(1);
-                                        self.bump_state_generation();
-                                        self.apply_effects(effects, 0);
-                                        self.complete_callbacks_now(callbacks);
-                                        self.wm_sync_input();
-                                    }
-                                    Err(err) => {
-                                        self.rejected_commits =
-                                            self.rejected_commits.saturating_add(1);
-                                        self.record_journal(JournalEvent::CommitRejected {
-                                            reason: state_error_code(&err),
-                                        });
-                                        self.set_last_error(format!("commit rejected: {err:?}"));
-                                        self.complete_callbacks_now(callbacks);
-                                        self.release_snapshot(snapshot_id);
-                                    }
-                                }
+                                self.wm_commit_locked_toplevel(key, layer, callbacks);
                             } else {
                                 let was_new = !self.window_ids.contains_key(&key);
                                 match self.core.reduce(Event::RetainCommit { layer }) {
@@ -4676,116 +4645,8 @@ impl SessionState {
                             return;
                         }
                         if self.config.wm_enabled {
-                            // Resolve a previously deferred WM target first; if it
-                            // still cannot be admitted this client commit is
-                            // rejected atomically without advancing WM, input,
-                            // configures, scene or worker obligations.
-                            if self.pending_target.is_some() {
-                                let _ = self.wm_retry_pending();
-                            }
-                            if self.pending_target.is_some() {
-                                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                                self.record_journal(JournalEvent::CommitRejected {
-                                    reason: state_error_code(&StateError::InFlightFull),
-                                });
-                                self.set_last_error(
-                                    "commit rejected: wm transaction pending under backpressure",
-                                );
-                                self.complete_callbacks_now(callbacks);
-                                self.release_snapshot(snapshot_id);
-                                return;
-                            }
-                            let was_new = !self.wm.contains(key);
-                            let mut candidate = self.wm.clone();
-                            if was_new && !candidate.map_window(key, OUTPUT_WIDTH, OUTPUT_HEIGHT) {
-                                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                                self.record_journal(JournalEvent::CommitRejected {
-                                    reason: state_error_code(&StateError::LayerLimit),
-                                });
-                                self.set_last_error("commit rejected: LayerLimit");
-                                self.complete_callbacks_now(callbacks);
-                                self.release_snapshot(snapshot_id);
-                                return;
-                            }
-                            let area = self.usable_area_for(&self.layer_stack);
-                            let tile = candidate.rect_for(key, Self::wm_output_rect(), area);
-                            match tile {
-                                Some(tile) if !tile.is_empty() => {
-                                    layer.x = tile.x;
-                                    layer.y = tile.y;
-                                    layer.tile_width = tile.width;
-                                    layer.tile_height = tile.height;
-                                }
-                                _ => {
-                                    layer.tile_width = width.max(1);
-                                    layer.tile_height = height.max(1);
-                                }
-                            }
-                            let visible = candidate.is_visible(key)
-                                && tile.is_some_and(|tile| !tile.is_empty());
-                            let desired = self.wm_visible_layers_for(&candidate, Some(layer));
-                            let before_generation = self.core.scene_generation;
-                            let before_coalesced = self.core.scene_coalesced;
-                            let result = self.core.reduce(Event::WmTransaction {
-                                commit: Some(layer),
-                                remove: Vec::new(),
-                                visible: desired,
-                                callback_pending: visible,
-                            });
-                            match result {
-                                Ok(effects) => {
-                                    self.wm = candidate;
-                                    if was_new {
-                                        self.record_window_map(key);
-                                    }
-                                    self.pending_target = None;
-                                    self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
-                                    if !visible {
-                                        self.hidden_commits = self.hidden_commits.saturating_add(1);
-                                    }
-                                    if let Some(seq) = effects.iter().find_map(|e| match e {
-                                        Effect::Committed { seq } => Some(*seq),
-                                        _ => None,
-                                    }) {
-                                        if !callbacks.is_empty() {
-                                            self.callbacks.insert(seq, (connection, callbacks));
-                                        }
-                                    } else {
-                                        // Hidden-workspace commits retain their
-                                        // snapshot but are not presented; permit
-                                        // client progress without blocking.
-                                        self.complete_callbacks_now(callbacks);
-                                    }
-                                    if self.core.scene_generation != before_generation
-                                        || self.core.scene_coalesced > before_coalesced
-                                    {
-                                        self.bump_state_generation();
-                                        self.wm_note_scene_journal(
-                                            WmSceneOutcome::Accepted,
-                                            before_generation,
-                                            before_coalesced,
-                                        );
-                                    }
-                                    self.apply_effects(effects, 0);
-                                    if visible || was_new {
-                                        self.wm_sync_input();
-                                        self.wm_sync_configures();
-                                    }
-                                    return;
-                                }
-                                Err(err) => {
-                                    // The core changed nothing; keep the accepted
-                                    // WM target and input routing unchanged.
-                                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                                    self.record_journal(JournalEvent::CommitRejected {
-                                        reason: state_error_code(&err),
-                                    });
-                                    self.set_last_error(format!("commit rejected: {err:?}"));
-                                    self.complete_callbacks_now(callbacks);
-                                    self.release_snapshot(snapshot_id);
-                                    return;
-                                }
-                            }
+                            self.wm_commit_toplevel(key, connection, layer, callbacks);
+                            return;
                         }
                         if self.layer_stack.mapped_count() > 0 || self.pending_target.is_some() {
                             // Layer surfaces present in unmanaged mode: keep the
@@ -5496,6 +5357,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             theme_accent = Some(xrgb_bytes_to_hex(rgb_to_xrgb_bytes(colors.accent)));
         }
     }
+    OutputGeometry::new(config.output_width, config.output_height)?;
     fs::create_dir_all(&config.runtime_dir).map_err(|e| format!("create runtime dir: {e}"))?;
     fs::set_permissions(&config.runtime_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod runtime dir: {e}"))?;
@@ -5506,17 +5368,18 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     let output_path = config.runtime_dir.join("headless-0.frame");
     let initial_output_epoch = 1u64;
     let epoch_path = epoch_output_path(&config.runtime_dir, initial_output_epoch);
-    let output_file = create_output_file(&epoch_path, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    let output_file = create_output_file(&epoch_path, config.output_width, config.output_height)
         .map_err(|e| format!("create output: {e}"))?;
     invalidate_output(
         &output_file,
         initial_output_epoch,
-        OUTPUT_WIDTH,
-        OUTPUT_HEIGHT,
+        config.output_width,
+        config.output_height,
     )
     .map_err(|e| format!("initialize output epoch: {e}"))?;
-    let output_writer = FrameWriterState::new(&output_file, OUTPUT_WIDTH, OUTPUT_HEIGHT)
-        .map_err(|e| format!("output writer state: {e}"))?;
+    let output_writer =
+        FrameWriterState::new(&output_file, config.output_width, config.output_height)
+            .map_err(|e| format!("output writer state: {e}"))?;
     publish_output_symlink(
         &config.runtime_dir,
         &output_path,
@@ -5562,7 +5425,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     );
     let _ = output.create_global::<SessionState>(&dh);
     let mode = OutputMode {
-        size: (OUTPUT_WIDTH as i32, OUTPUT_HEIGHT as i32).into(),
+        size: (config.output_width as i32, config.output_height as i32).into(),
         refresh: 60_000,
     };
     output.change_current_state(
@@ -5631,7 +5494,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         lock_unlocks: 0,
         lock_surface_commits: 0,
         committed_surfaces: BTreeSet::new(),
-        input: InputState::new(),
+        input: InputState::new().with_output_size(config.output_width, config.output_height),
         layer_stack: LayerRegistry::new(),
         wm: Wm::new(),
         adapter: adapter_ipc::AdapterBridge::new(&config.runtime_dir),
@@ -6139,7 +6002,7 @@ mod tests {
             lock_unlocks: 0,
             lock_surface_commits: 0,
             committed_surfaces: BTreeSet::new(),
-            input: InputState::new(),
+            input: InputState::new().with_output_size(config.output_width, config.output_height),
             layer_stack: LayerRegistry::new(),
             wm: Wm::new(),
             adapter: adapter_ipc::AdapterBridge::new(&runtime_dir),

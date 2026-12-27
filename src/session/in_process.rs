@@ -65,6 +65,8 @@ impl SessionState {
         epoch: WorkerEpoch,
         op: InProcessRenderOp,
     ) -> bool {
+        let width = self.output_width();
+        let height = self.output_height();
         let mut composer = std::mem::take(&mut self.in_process_composer);
         let old_metas: Vec<LayerMeta> = self.in_process_layers.clone();
         let ordered: Vec<Layer> = match &op {
@@ -103,9 +105,9 @@ impl SessionState {
                 match &op {
                     InProcessRenderOp::Hello(_) => {
                         composer.invalidate();
-                        ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
+                        ok = composer.full(width, height, &views);
                         let reused = in_process_reused_layers(&old_metas, &new_metas);
-                        stats = PresentedStats::full();
+                        stats = PresentedStats::full_for(width, height);
                         stats.reused_layers = reused;
                     }
                     InProcessRenderOp::Scene(_) => {
@@ -115,8 +117,8 @@ impl SessionState {
                         let new_order: Vec<SurfaceKey> =
                             new_metas.iter().map(|meta| meta.surface).collect();
                         if !composer.initialized || old_order != new_order {
-                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
-                            stats = PresentedStats::full();
+                            ok = composer.full(width, height, &views);
+                            stats = PresentedStats::full_for(width, height);
                             stats.reused_layers = reused;
                         } else {
                             let mut damage = Rect::EMPTY;
@@ -138,7 +140,7 @@ impl SessionState {
                                     damage = damage.union(layer_rect(layer));
                                 }
                             }
-                            let damage = damage.clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+                            let damage = damage.clip_to(width, height);
                             if damage.is_empty() {
                                 publish = false;
                                 stats = PresentedStats::skipped(reused);
@@ -182,16 +184,11 @@ impl SessionState {
                                     publish = false;
                                     stats = PresentedStats::skipped(reused);
                                 } else {
-                                    ok = composer.damage(
-                                        OUTPUT_WIDTH,
-                                        OUTPUT_HEIGHT,
-                                        &views,
-                                        damage,
-                                    );
+                                    ok = composer.damage(width, height, &views, damage);
                                     publish = ok;
                                     stats = PresentedStats::damage(
                                         reused,
-                                        in_process_rect_area(damage, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+                                        in_process_rect_area(damage, width, height),
                                     );
                                 }
                             }
@@ -215,8 +212,8 @@ impl SessionState {
                             .zip(new_index)
                             .is_some_and(|(old, new)| old != new);
                         if !composer.initialized || order_changed {
-                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
-                            stats = PresentedStats::full();
+                            ok = composer.full(width, height, &views);
+                            stats = PresentedStats::full_for(width, height);
                             stats.reused_layers = reused;
                         } else if reused == 1 {
                             publish = false;
@@ -228,9 +225,7 @@ impl SessionState {
                             let new_rect = new_meta
                                 .map(|meta| layer_rect(&meta))
                                 .unwrap_or(Rect::EMPTY);
-                            let damage = old_rect
-                                .union(new_rect)
-                                .clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+                            let damage = old_rect.union(new_rect).clip_to(width, height);
                             if damage.is_empty() {
                                 publish = false;
                                 stats = PresentedStats::skipped(reused);
@@ -245,16 +240,11 @@ impl SessionState {
                                     publish = false;
                                     stats = PresentedStats::skipped(reused);
                                 } else {
-                                    ok = composer.damage(
-                                        OUTPUT_WIDTH,
-                                        OUTPUT_HEIGHT,
-                                        &views,
-                                        damage,
-                                    );
+                                    ok = composer.damage(width, height, &views, damage);
                                     publish = ok;
                                     stats = PresentedStats::damage(
                                         reused,
-                                        in_process_rect_area(damage, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+                                        in_process_rect_area(damage, width, height),
                                     );
                                 }
                             }
@@ -263,10 +253,10 @@ impl SessionState {
                     InProcessRenderOp::Remove(surface) => {
                         let old_index = old_metas.iter().position(|meta| meta.surface == *surface);
                         if !composer.initialized {
-                            ok = composer.full(OUTPUT_WIDTH, OUTPUT_HEIGHT, &views);
-                            stats = PresentedStats::full();
+                            ok = composer.full(width, height, &views);
+                            stats = PresentedStats::full_for(width, height);
                         } else if let Some(old_meta) = old_index.map(|index| old_metas[index]) {
-                            let damage = layer_rect(&old_meta).clip_to(OUTPUT_WIDTH, OUTPUT_HEIGHT);
+                            let damage = layer_rect(&old_meta).clip_to(width, height);
                             if damage.is_empty() {
                                 publish = false;
                                 stats = PresentedStats::skipped(0);
@@ -275,16 +265,11 @@ impl SessionState {
                                 let visible =
                                     !covered_by_opaque_layer(&views[higher_start..], damage);
                                 if visible {
-                                    ok = composer.damage(
-                                        OUTPUT_WIDTH,
-                                        OUTPUT_HEIGHT,
-                                        &views,
-                                        damage,
-                                    );
+                                    ok = composer.damage(width, height, &views, damage);
                                     publish = ok;
                                     stats = PresentedStats::damage(
                                         0,
-                                        in_process_rect_area(damage, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+                                        in_process_rect_area(damage, width, height),
                                     );
                                 } else {
                                     publish = false;
@@ -315,8 +300,8 @@ impl SessionState {
             let header = OutputHeader {
                 version: OUTPUT_VERSION,
                 format: OUTPUT_FORMAT_XRGB8888,
-                width: OUTPUT_WIDTH,
-                height: OUTPUT_HEIGHT,
+                width,
+                height,
                 epoch: epoch.0,
                 seq: frame_seq,
                 pid: std::process::id(),

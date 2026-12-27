@@ -6,20 +6,28 @@ use super::*;
 use crate::core::wm::CommandOutcome;
 
 impl SessionState {
+    pub(super) fn output_width(&self) -> u32 {
+        self.config.output_width
+    }
+
+    pub(super) fn output_height(&self) -> u32 {
+        self.config.output_height
+    }
+
     pub(super) fn usable_area_for(&self, layers: &LayerRegistry) -> TileRect {
-        match layers.usable_area(OUTPUT_WIDTH, OUTPUT_HEIGHT) {
+        match layers.usable_area(self.output_width(), self.output_height()) {
             Ok(rect) => TileRect::new(rect.x, rect.y, rect.width, rect.height),
-            Err(_) => TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+            Err(_) => TileRect::new(0, 0, self.output_width(), self.output_height()),
         }
     }
 
-    pub(super) fn wm_output_rect() -> TileRect {
-        TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    pub(super) fn wm_output_rect(&self) -> TileRect {
+        TileRect::new(0, 0, self.output_width(), self.output_height())
     }
 
     fn wm_rect_for_in(&self, wm: &Wm, layers: &LayerRegistry, key: SurfaceKey) -> Option<TileRect> {
         let area = self.usable_area_for(layers);
-        wm.rect_for(key, Self::wm_output_rect(), area)
+        wm.rect_for(key, self.wm_output_rect(), area)
     }
 
     fn wm_layer_for_in(
@@ -51,7 +59,8 @@ impl SessionState {
         if !surface.mapped {
             return None;
         }
-        let rect = compute_geometry(&surface.state, OUTPUT_WIDTH, OUTPUT_HEIGHT).ok()?;
+        let rect =
+            compute_geometry(&surface.state, self.output_width(), self.output_height()).ok()?;
         if rect.is_empty() {
             return None;
         }
@@ -198,7 +207,9 @@ impl SessionState {
                 let Some(surface) = layers.get(key) else {
                     continue;
                 };
-                let Ok(rect) = compute_geometry(&surface.state, OUTPUT_WIDTH, OUTPUT_HEIGHT) else {
+                let Ok(rect) =
+                    compute_geometry(&surface.state, self.output_width(), self.output_height())
+                else {
                     continue;
                 };
                 if rect.is_empty() {
@@ -234,7 +245,7 @@ impl SessionState {
         what: &'static str,
         count_tx: bool,
     ) -> Result<(), StateError> {
-        let output = Self::wm_output_rect();
+        let output = self.wm_output_rect();
         let area = self.usable_area_for(&target.layers);
         target.wm.enforce_focus_visibility(output, area);
         let commit_layer = target.commit.as_ref().map(|commit| commit.layer);
@@ -378,7 +389,7 @@ impl SessionState {
     pub(super) fn wm_sync_input(&mut self) {
         if self.config.wm_enabled {
             let area = self.usable_area_for(&self.layer_stack);
-            let output = Self::wm_output_rect();
+            let output = self.wm_output_rect();
             let mut visible = Vec::new();
             for key in self.wm.visible_windows() {
                 if let Some(rect) = self.wm.rect_for(key, output, area) {
@@ -400,7 +411,7 @@ impl SessionState {
         }
         let focus = self.wm.focused();
         let area = self.usable_area_for(&self.layer_stack);
-        let output = Self::wm_output_rect();
+        let output = self.wm_output_rect();
         let mut desired = Vec::new();
         for key in self.wm.visible_windows() {
             if let Some(rect) = self.wm.rect_for(key, output, area) {
@@ -459,10 +470,10 @@ impl SessionState {
             return;
         }
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
-            let mut candidate = self.wm.clone();
-            let changed = candidate.remove_window(key);
-            let output = Self::wm_output_rect();
+            let output = self.wm_output_rect();
             let area = self.usable_area_for(&self.layer_stack);
+            let mut candidate = self.wm.clone();
+            let changed = candidate.remove_window_in(key, output, area);
             let enforced = candidate.enforce_focus_visibility(output, area);
             self.wm = candidate;
             if changed || enforced {
@@ -478,13 +489,15 @@ impl SessionState {
             return;
         }
         let had_pending = self.pending_target.is_some();
+        let output = self.wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
         let mut candidate = self
             .pending_target
             .as_ref()
             .map(|pending| pending.wm.clone())
             .unwrap_or_else(|| self.wm.clone());
         candidate.copy_consumed_from(&self.wm);
-        candidate.remove_window(key);
+        candidate.remove_window_in(key, output, area);
         let mut target = match self.pending_target.clone() {
             Some(mut pending) => {
                 pending.wm = candidate;
@@ -540,7 +553,7 @@ impl SessionState {
             .as_ref()
             .map(|pending| pending.wm.clone())
             .unwrap_or_else(|| self.wm.clone());
-        let output = Self::wm_output_rect();
+        let output = self.wm_output_rect();
         let area = self.usable_area_for(&self.layer_stack);
         match candidate.apply_command_in(command, output, area) {
             CommandOutcome::Close(key) => {
@@ -559,6 +572,188 @@ impl SessionState {
                 if let Err(err) = self.wm_try_apply(candidate, had_pending) {
                     self.set_last_error(format!("wm transaction deferred: {err:?}"));
                 }
+            }
+        }
+    }
+
+    /// Retain one ordinary client commit while the session is locked in WM
+    /// mode. Existing-window content updates avoid cloning WM state or running
+    /// input/configures; a new hidden window maps atomically and syncs input.
+    pub(super) fn wm_commit_locked_toplevel(
+        &mut self,
+        key: SurfaceKey,
+        mut layer: Layer,
+        callbacks: Vec<wl_callback::WlCallback>,
+    ) {
+        let was_new = !self.wm.contains(key);
+        let output = self.wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
+        let mut candidate = was_new.then(|| self.wm.clone());
+        if let Some(candidate) = candidate.as_mut() {
+            if !candidate.map_window(key, output.width, output.height) {
+                self.rejected_commits = self.rejected_commits.saturating_add(1);
+                self.record_journal(JournalEvent::CommitRejected {
+                    reason: state_error_code(&StateError::LayerLimit),
+                });
+                self.set_last_error("commit rejected: LayerLimit");
+                self.complete_callbacks_now(callbacks);
+                self.release_snapshot(layer.snapshot);
+                return;
+            }
+        }
+        let wm_ref = candidate.as_ref().unwrap_or(&self.wm);
+        let tile = wm_ref.rect_for(key, output, area);
+        match tile {
+            Some(tile) if !tile.is_empty() => {
+                layer.x = tile.x;
+                layer.y = tile.y;
+                layer.tile_width = tile.width;
+                layer.tile_height = tile.height;
+            }
+            _ => {
+                layer.tile_width = layer.width.max(1);
+                layer.tile_height = layer.height.max(1);
+            }
+        }
+        match self.core.reduce(Event::RetainCommit { layer }) {
+            Ok(effects) => {
+                if let Some(candidate) = candidate {
+                    self.wm = candidate;
+                    self.record_window_map(key);
+                }
+                self.hidden_commits = self.hidden_commits.saturating_add(1);
+                self.bump_state_generation();
+                self.apply_effects(effects, 0);
+                self.complete_callbacks_now(callbacks);
+                if was_new {
+                    self.wm_sync_input();
+                }
+            }
+            Err(err) => {
+                self.rejected_commits = self.rejected_commits.saturating_add(1);
+                self.record_journal(JournalEvent::CommitRejected {
+                    reason: state_error_code(&err),
+                });
+                self.set_last_error(format!("commit rejected: {err:?}"));
+                self.complete_callbacks_now(callbacks);
+                self.release_snapshot(layer.snapshot);
+            }
+        }
+    }
+
+    /// Apply one mapped xdg_toplevel buffer commit in WM mode. Existing-window
+    /// content-only commits take the clone-free path: no WM clone, layout
+    /// recomputation (the cached layout is already authoritative), input sync
+    /// or configure sync runs because membership/order/geometry/focus did not
+    /// change. New windows still run one atomic map/layout transaction and sync
+    /// input/configures after admission.
+    pub(super) fn wm_commit_toplevel(
+        &mut self,
+        key: SurfaceKey,
+        connection: ConnectionId,
+        mut layer: Layer,
+        callbacks: Vec<wl_callback::WlCallback>,
+    ) {
+        if self.pending_target.is_some() {
+            let _ = self.wm_retry_pending();
+        }
+        if self.pending_target.is_some() {
+            self.rejected_commits = self.rejected_commits.saturating_add(1);
+            self.record_journal(JournalEvent::CommitRejected {
+                reason: state_error_code(&StateError::InFlightFull),
+            });
+            self.set_last_error("commit rejected: wm transaction pending under backpressure");
+            self.complete_callbacks_now(callbacks);
+            self.release_snapshot(layer.snapshot);
+            return;
+        }
+        let was_new = !self.wm.contains(key);
+        let output = self.wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
+        let mut candidate = was_new.then(|| self.wm.clone());
+        if let Some(candidate) = candidate.as_mut() {
+            if !candidate.map_window(key, output.width, output.height) {
+                self.rejected_commits = self.rejected_commits.saturating_add(1);
+                self.record_journal(JournalEvent::CommitRejected {
+                    reason: state_error_code(&StateError::LayerLimit),
+                });
+                self.set_last_error("commit rejected: LayerLimit");
+                self.complete_callbacks_now(callbacks);
+                self.release_snapshot(layer.snapshot);
+                return;
+            }
+        }
+        let wm_ref = candidate.as_ref().unwrap_or(&self.wm);
+        let tile = wm_ref.rect_for(key, output, area);
+        match tile {
+            Some(tile) if !tile.is_empty() => {
+                layer.x = tile.x;
+                layer.y = tile.y;
+                layer.tile_width = tile.width;
+                layer.tile_height = tile.height;
+            }
+            _ => {
+                layer.tile_width = layer.width.max(1);
+                layer.tile_height = layer.height.max(1);
+            }
+        }
+        let visible = wm_ref.is_visible(key) && tile.is_some_and(|tile| !tile.is_empty());
+        let desired = self.wm_visible_layers_for(wm_ref, Some(layer));
+        let before_generation = self.core.scene_generation;
+        let before_coalesced = self.core.scene_coalesced;
+        let result = self.core.reduce(Event::WmTransaction {
+            commit: Some(layer),
+            remove: Vec::new(),
+            visible: desired,
+            callback_pending: visible,
+        });
+        match result {
+            Ok(effects) => {
+                if let Some(candidate) = candidate {
+                    self.wm = candidate;
+                    self.record_window_map(key);
+                }
+                self.pending_target = None;
+                self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
+                if !visible {
+                    self.hidden_commits = self.hidden_commits.saturating_add(1);
+                }
+                if let Some(seq) = effects.iter().find_map(|e| match e {
+                    Effect::Committed { seq } => Some(*seq),
+                    _ => None,
+                }) {
+                    if !callbacks.is_empty() {
+                        self.callbacks.insert(seq, (connection, callbacks));
+                    }
+                } else {
+                    // Hidden-workspace commits retain their snapshot but are not
+                    // presented; permit client progress without blocking.
+                    self.complete_callbacks_now(callbacks);
+                }
+                if self.core.scene_generation != before_generation
+                    || self.core.scene_coalesced > before_coalesced
+                {
+                    self.bump_state_generation();
+                    self.wm_note_scene_journal(
+                        WmSceneOutcome::Accepted,
+                        before_generation,
+                        before_coalesced,
+                    );
+                }
+                self.apply_effects(effects, 0);
+                if was_new {
+                    self.wm_sync_input();
+                    self.wm_sync_configures();
+                }
+            }
+            Err(err) => {
+                self.rejected_commits = self.rejected_commits.saturating_add(1);
+                self.record_journal(JournalEvent::CommitRejected {
+                    reason: state_error_code(&err),
+                });
+                self.set_last_error(format!("commit rejected: {err:?}"));
+                self.complete_callbacks_now(callbacks);
+                self.release_snapshot(layer.snapshot);
             }
         }
     }

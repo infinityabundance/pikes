@@ -69,7 +69,7 @@ and updated evidence.
 
 | Surface | Current status (lab profile) | Evidence / limit |
 |---|---|---|
-| `wl_compositor` v5, `wl_surface`, `wl_shm` (`ARGB8888`/`XRGB8888`), `wl_output` | **SUPPORTED subset** | One fixed headless `HEADLESS-1` 320×240 scale 1 output; SHM only; max 4096×4096/snapshot, bounded aggregate snapshot budget. No GPU/DRM/scanout. |
+| `wl_compositor` v5, `wl_surface`, `wl_shm` (`ARGB8888`/`XRGB8888`), `wl_output` | **SUPPORTED subset** | One headless `HEADLESS-1` output, default 320×240 scale 1; startup `--output-size WxH` validated (non-zero, ≤4096/axis, frame ≤8 MiB; tested 640×480 and 500×300, D93); SHM only; max 4096×4096/snapshot, bounded aggregate snapshot budget. Runtime resize OPEN/not advertised. No GPU/DRM/scanout. |
 | `xdg_wm_base` v1 toplevel subset | **SUPPORTED subset** | Toplevel only; configures/acks, tile-size/`activated`, unmap/remap with fresh configure/ack, toplevel-only scene role. `get_popup` rejected with `invalid_surface_state`; no CSD (`xdg-decoration` absent); no roleless/cursor/subsurface composition. |
 | `wl_seat` v5 keyboard + pointer | **SUPPORTED subset (synthetic)** | Authority-owned focus/serials/held state; static minimal keymap; no `wl_touch`, no physical devices; synthetic input only via private `ctl.sock` lab hooks (`lab-hooks` build). Guest uinput/evdev broker is a **guest-only fixture** (D50/§26), not a production seat manager. |
 | `zwlr_layer_shell_v1` v4 | **SUPPORTED subset** | Panel/background/bottom/top/overlay, `set_layer`, `destroy`, `on_demand`, top/left/right/left-right/top-sides anchors; no v5 exclusive-edge, no popups/popup grabs, no IME/input-method, no output selection/removal/`closed`. |
@@ -102,8 +102,8 @@ metadata, `wl_touch`, xdg-output beyond the single v3 subset, and **Xwayland
 
 | Surface | Current status (lab profile) | Evidence / limit |
 |---|---|---|
-| Monitor | **FIXED SINGLE OUTPUT** | `HEADLESS-1`, 320×240, scale 1, `Pikes`/`Software Headless`; software/headless (and pinned software-GL `llvmpipe` accelerated fallback path). No hardware GPU/DRM/KMS/physical scanout. |
-| Monitor configuration / mode / transform / fractional scale / VRR / hotplug / multi-monitor | **NOT IMPLEMENTED** | No Hyprland monitor rules, no `wl_output` mode/scale control, no `xdg-output` beyond v3 subset. |
+| Monitor | **SINGLE OUTPUT, STARTUP-CONFIGURABLE GEOMETRY** | `HEADLESS-1`, default 320×240 (validated `--output-size WxH` at session/worker startup; D93), scale 1, `Pikes`/`Software Headless`; software/headless (and pinned software-GL `llvmpipe` accelerated fallback path). No hardware GPU/DRM/KMS/physical scanout. |
+| Monitor configuration / mode / transform / fractional scale / VRR / hotplug / multi-monitor | **NOT IMPLEMENTED** | Startup `--output-size WxH` geometry only (bounds tested/rejected explicitly); no runtime `output.resize` action, no Hyprland monitor rules, no `wl_output` mode/scale control, no `xdg-output` beyond v3 subset, no hotplug/multi-monitor. |
 | Window rules | **NOT IMPLEMENTED** | No floating/tiling rules, tags, workspace assignment rules, opacity, blur, rounding, shadows, animations, layer rules, `no_xwayland`, or Hyprland app-rule Lua. Only the deterministic opt-in `--wm` tiling/visibility/focus behavior exists. |
 | Theme | **SUPPORTED minimal subset** | Bounded parser reads only `background`, `foreground`, `accent` exact `#RRGGBB` keys from a pinned `colors.toml` via `--theme PATH`; default background fallback; no assets/fonts/icons, no live theme switching, no theme engine. |
 | Layer placement/stacking | **SUPPORTED minimal subset** | Explicit background < bottom < regular toplevels < top < overlay stacking; single-edge exclusive zones, per-edge max and usable-area clamp; bounded `zwlr_layer_shell_v1` v4 subset. |

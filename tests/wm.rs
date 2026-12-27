@@ -9,11 +9,12 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::process::Command;
 use std::time::Duration;
 
 use common::{
-    expected_empty_output, expected_solid_scene, parse_wm_layout, wait_until, SessionProc,
-    SolidLayer, SolidPipelinedClient, WmFixtureClient, WmLayoutEntry,
+    expected_empty_output, expected_solid_scene, expected_solid_scene_sized, parse_wm_layout,
+    wait_until, SessionProc, SolidLayer, SolidPipelinedClient, WmFixtureClient, WmLayoutEntry,
 };
 use rustix::process::Signal;
 
@@ -3653,4 +3654,501 @@ fn wm_fullscreen_focus_invariant_blocks_obscured_input_and_survives_recovery() {
     b.wait_key_count(b_keys + 2, T)
         .expect("key reaches B after exiting fullscreen");
     sess.quit();
+}
+
+#[test]
+fn wm_content_commits_do_not_recompute_layout_or_sync_configures() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a map");
+    wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].visible && l[0].configured_w == 320,
+        "a mapped",
+    );
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 160, 120, T).expect("b map");
+    let (st, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].visible
+                && l[1].visible
+                && l[0].tile_w == 160
+                && l[1].tile_w == 160
+                && l[0].configured_w == 160
+                && l[1].configured_w == 160
+        },
+        "two tiled",
+    );
+    let b_key = layout[1].key();
+    let expected_ab = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 160,
+            src_h: 120,
+            color: COL_B,
+        },
+    ]);
+    wait_output(&sess, &expected_ab, "initial tiled output");
+    a.pump(Duration::from_millis(20)).expect("pump a");
+    b.pump(Duration::from_millis(20)).expect("pump b");
+    assert_eq!(st["output_size"], "320x240");
+    let recomputes = u64_status(&st, "wm_layout_recomputes");
+    let reuses = u64_status(&st, "wm_layout_cache_reuses");
+    let layout_gen = u64_status(&st, "layout_generation");
+    let cfg_a = a.configure_count();
+    let cfg_b = b.configure_count();
+    let new_color = [0x22, 0x33, 0x44, 0xFF];
+    for _ in 0..8 {
+        a.commit_solid(new_color, 320, 240, T)
+            .expect("visible content update");
+    }
+    let expected_updated = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: new_color,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 160,
+            src_h: 120,
+            color: COL_B,
+        },
+    ]);
+    wait_output(&sess, &expected_updated, "visible content updated");
+    a.pump(Duration::from_millis(20)).expect("pump a after");
+    b.pump(Duration::from_millis(20)).expect("pump b after");
+    let after_content = sess.status();
+    assert_eq!(
+        u64_status(&after_content, "wm_layout_recomputes"),
+        recomputes,
+        "visible content commits recomputed layout"
+    );
+    assert!(
+        u64_status(&after_content, "wm_layout_cache_reuses") > reuses,
+        "content path must reuse cached layout"
+    );
+    assert_eq!(
+        u64_status(&after_content, "layout_generation"),
+        layout_gen,
+        "content commits advanced layout_generation"
+    );
+    assert_eq!(a.configure_count(), cfg_a, "visible content sent configure");
+    assert_eq!(b.configure_count(), cfg_b, "visible content reconfigured B");
+    assert_eq!(after_content["wm_focus"], b_key);
+
+    // Hidden-workspace content commits use the same clone-free path, publish no
+    // frame and do not invalidate the cached layout.
+    shortcut(&sess, MOD_ALT, KEY_2);
+    let _ = sess.wait_status(
+        |s| {
+            s.get("workspace").is_some_and(|v| v == "2")
+                && s.get("wm_visible").is_some_and(|v| v == "0")
+        },
+        T,
+        "workspace 2 empty",
+    );
+    let hidden_empty = expected_empty_output();
+    wait_output(&sess, &hidden_empty, "workspace 2 empty output");
+    let hidden_st = sess.status();
+    let hidden_recomputes = u64_status(&hidden_st, "wm_layout_recomputes");
+    let hidden_scene_gen = u64_status(&hidden_st, "scene_generation");
+    let (before_hidden_header, _) = sess.read_output().expect("output before hidden");
+    let hidden_color = COL_C;
+    a.commit_solid(hidden_color, 320, 240, T)
+        .expect("hidden content update");
+    let hidden_after = wait_quiet(&sess, "hidden content quiescent");
+    assert_eq!(
+        u64_status(&hidden_after, "wm_layout_recomputes"),
+        hidden_recomputes,
+        "hidden content commit recomputed layout"
+    );
+    assert_eq!(
+        u64_status(&hidden_after, "scene_generation"),
+        hidden_scene_gen,
+        "hidden content commit changed scene generation"
+    );
+    let (after_hidden_header, hidden_pixels) = sess.read_output().expect("output after hidden");
+    assert_eq!(after_hidden_header.seq, before_hidden_header.seq);
+    assert_eq!(hidden_pixels, hidden_empty);
+
+    // Returning restores the hidden client's retained new contents over the
+    // original connection while B keeps its last committed frame.
+    shortcut(&sess, MOD_ALT, KEY_1);
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l.iter().all(|e| e.visible) && l.iter().any(|e| e.focused),
+        "workspace 1 restored",
+    );
+    let expected_restored = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: hidden_color,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 160,
+            src_h: 120,
+            color: COL_B,
+        },
+    ]);
+    wait_output(&sess, &expected_restored, "hidden contents restored");
+    sess.quit();
+}
+
+fn run_wm_output_geometry_case(width: u32, height: u32) {
+    let mut sess = SessionProc::launch_wm_with_output_size(width, height);
+    sess.wait_epoch_running(1, T);
+    let status = sess.status();
+    assert_eq!(status["output_size"], format!("{width}x{height}"));
+    assert_eq!(
+        status["usable_area"],
+        format!("0,0,{width},{height}"),
+        "usable area must follow configured output geometry"
+    );
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("geometry a");
+    a.commit_solid(COL_A, width, height, T)
+        .expect("geometry a commit");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 1
+                && l[0].visible
+                && l[0].x == 0
+                && l[0].y == 0
+                && l[0].tile_w == width
+                && l[0].tile_h == height
+                && l[0].configured_w == width
+                && l[0].configured_h == height
+                && l[0].configured_active
+        },
+        "single window full configured output",
+    );
+    a.wait_toplevel_configure(width as i32, height as i32, true, T)
+        .expect("full-output configure");
+    let full_a = expected_solid_scene_sized(
+        &[SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: width,
+            tile_h: height,
+            src_w: width,
+            src_h: height,
+            color: COL_A,
+        }],
+        width,
+        height,
+    );
+    let (header, pixels) = sess.wait_output_raw(1, &full_a, T, "geometry full output");
+    assert_eq!((header.width, header.height), (width, height));
+    assert_eq!(pixels, full_a);
+    let a_key = layout[0].key();
+
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("geometry b");
+    b.commit_solid(COL_B, width, height, T)
+        .expect("geometry b commit");
+    let base = width / 2;
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].visible
+                && l[1].visible
+                && l[0].x == 0
+                && l[0].tile_w == base
+                && l[1].x == base as i32
+                && l[1].tile_w == width - base
+                && l[0].tile_h == height
+                && l[1].tile_h == height
+                && l[1].focused
+        },
+        "two columns at configured output size",
+    );
+    assert_eq!(layout[0].key(), a_key);
+    let b_key = layout[1].key();
+    a.wait_toplevel_configure(base as i32, height as i32, false, T)
+        .expect("A inactive configure");
+    b.wait_toplevel_configure((width - base) as i32, height as i32, true, T)
+        .expect("B active configure");
+    let tiled = expected_solid_scene_sized(
+        &[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: base,
+                tile_h: height,
+                src_w: width,
+                src_h: height,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: base as i32,
+                y: 0,
+                tile_w: width - base,
+                tile_h: height,
+                src_w: width,
+                src_h: height,
+                color: COL_B,
+            },
+        ],
+        width,
+        height,
+    );
+    wait_output(&sess, &tiled, "geometry tiled output");
+
+    // Float B: 2/3 of usable area centered.
+    shortcut(&sess, MOD_ALT, 33);
+    let fw = width * 2 / 3;
+    let fh = height * 2 / 3;
+    let fx = ((width - fw) / 2) as i32;
+    let fy = ((height - fh) / 2) as i32;
+    wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().any(|e| {
+                    e.key() == a_key
+                        && e.x == 0
+                        && e.y == 0
+                        && e.tile_w == width
+                        && e.tile_h == height
+                })
+                && l.iter().any(|e| {
+                    e.key() == b_key
+                        && e.x == fx
+                        && e.y == fy
+                        && e.tile_w == fw
+                        && e.tile_h == fh
+                        && e.focused
+                })
+        },
+        "floating geometry at configured output size",
+    );
+    let floating = expected_solid_scene_sized(
+        &[
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: width,
+                tile_h: height,
+                src_w: width,
+                src_h: height,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: fx,
+                y: fy,
+                tile_w: fw,
+                tile_h: fh,
+                src_w: width,
+                src_h: height,
+                color: COL_B,
+            },
+        ],
+        width,
+        height,
+    );
+    wait_output(&sess, &floating, "geometry floating output");
+
+    // Fullscreen B uses the full configured output rect.
+    shortcut(&sess, MOD_ALT, 28);
+    wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().any(|e| {
+                    e.key() == b_key
+                        && e.x == 0
+                        && e.y == 0
+                        && e.tile_w == width
+                        && e.tile_h == height
+                        && e.focused
+                })
+        },
+        "fullscreen geometry at configured output size",
+    );
+    let fullscreen = expected_solid_scene_sized(
+        &[SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: width,
+            tile_h: height,
+            src_w: width,
+            src_h: height,
+            color: COL_B,
+        }],
+        width,
+        height,
+    );
+    wait_output(&sess, &fullscreen, "geometry fullscreen output");
+
+    // Worker replacement preserves the configured output geometry and scene.
+    let connections = sess.status()["active_connection_ids"].clone();
+    let epoch_before = u64_status(&sess.status(), "epoch");
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        T,
+        "geometry worker recovery",
+    );
+    let recovered_epoch: u64 = recovered["epoch"].parse().expect("recovered epoch");
+    assert_eq!(recovered["output_size"], format!("{width}x{height}"));
+    assert_eq!(recovered["active_connection_ids"], connections);
+    let (header, pixels) = sess.wait_output_raw(
+        recovered_epoch,
+        &fullscreen,
+        T,
+        "geometry fullscreen restored",
+    );
+    assert_eq!((header.width, header.height), (width, height));
+    assert_eq!(pixels, fullscreen);
+    sess.quit();
+}
+
+#[test]
+fn wm_variable_output_geometry_tiling_float_fullscreen_and_recovery() {
+    run_wm_output_geometry_case(640, 480);
+    run_wm_output_geometry_case(500, 300);
+}
+
+#[test]
+fn output_size_cli_rejects_invalid_and_oversize_geometry_explicitly() {
+    for (spec, needle) in [
+        ("0x240", "non-zero"),
+        ("640x0", "non-zero"),
+        ("4097x1", "maximum dimension"),
+        ("2049x1024", "exceeds byte budget"),
+        ("640", "expected WxH"),
+        ("axb", "invalid output width"),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "pikes-output-size-reject-{}-{}",
+            std::process::id(),
+            spec.replace('x', "_")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = Command::new(env!("CARGO_BIN_EXE_pikes"))
+            .arg("session")
+            .arg("--runtime-dir")
+            .arg(&dir)
+            .arg("--output-size")
+            .arg(spec)
+            .output()
+            .expect("run pikes session for invalid output size");
+        assert!(
+            !output.status.success(),
+            "invalid output size {spec:?} was accepted"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(needle),
+            "invalid output size {spec:?} stderr {stderr:?} lacks {needle:?}"
+        );
+        assert!(
+            !dir.join("headless-0.frame").exists(),
+            "invalid output size {spec:?} created an output frame"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn output_geometry_validation_resize_plan_and_layer_scaling_are_bounded() {
+    use pikes::core::layer::{
+        compute_geometry, Anchor, LayerKind, LayerRect, LayerRegistry, LayerState,
+    };
+    use pikes::core::{ConnectionId, OutputGeometry, SurfaceKey};
+    assert_eq!(
+        OutputGeometry::parse("640x480").unwrap(),
+        OutputGeometry::new(640, 480).unwrap()
+    );
+    assert_eq!(
+        OutputGeometry::parse("500x300").unwrap(),
+        OutputGeometry::new(500, 300).unwrap()
+    );
+    assert!(OutputGeometry::parse("0x240").is_err());
+    assert!(OutputGeometry::parse("640x0").is_err());
+    assert!(OutputGeometry::parse("4097x1").is_err());
+    assert!(OutputGeometry::parse("2049x1024").is_err());
+    assert!(OutputGeometry::parse("640").is_err());
+    assert!(OutputGeometry::parse("axb").is_err());
+    assert!(OutputGeometry::new(2048, 1024).is_ok());
+    let from = OutputGeometry::new(320, 240).unwrap();
+    let to = OutputGeometry::new(500, 300).unwrap();
+    let plan = from.plan_resize(to);
+    assert!(plan.changed);
+    assert_eq!(plan.from, from);
+    assert_eq!(plan.to, to);
+    assert_eq!(plan.frame_bytes, 500 * 300 * 4);
+    assert_eq!(plan.output_file_bytes, 64 + 2 * 500 * 300 * 4);
+    assert!(!from.plan_resize(from).changed);
+
+    let key = SurfaceKey {
+        connection: ConnectionId(1),
+        surface: 1,
+    };
+    let state = LayerState {
+        layer: LayerKind::Top,
+        anchor: Anchor::from_bits(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT).unwrap(),
+        width: 0,
+        height: 40,
+        exclusive_zone: 40,
+        ..LayerState::default()
+    };
+    let mut registry = LayerRegistry::new();
+    registry.insert(key, "panel", state).unwrap();
+    registry.set_mapped(key, true);
+    assert_eq!(
+        compute_geometry(&state, 640, 480).unwrap(),
+        LayerRect::new(0, 0, 640, 40)
+    );
+    assert_eq!(
+        compute_geometry(&state, 500, 300).unwrap(),
+        LayerRect::new(0, 0, 500, 40)
+    );
+    assert_eq!(
+        registry.usable_area(640, 480).unwrap(),
+        LayerRect::new(0, 40, 640, 440)
+    );
+    assert_eq!(
+        registry.usable_area(500, 300).unwrap(),
+        LayerRect::new(0, 40, 500, 260)
+    );
 }

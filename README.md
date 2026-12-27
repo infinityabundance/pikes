@@ -484,7 +484,8 @@ This is not a daily-driver compositor yet.
   restoration watermark with queued intervening commits, reconciled removals
   and removal acknowledgements.
 - Persistent session authority (`pikes session`) with real Wayland/SHM clients
-  on a fixed headless `HEADLESS-1` output (320×240): `wl_compositor`,
+  on a headless `HEADLESS-1` output (default 320×240; startup
+  `--output-size WxH` is validated by D93): `wl_compositor`,
   `wl_surface`, `wl_shm` (ARGB8888/XRGB8888), `wl_output`, a minimal direct
   `xdg-shell` v1 toplevel subset (popups explicitly rejected), the M1
   synthetic headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no
@@ -548,7 +549,8 @@ This is not a daily-driver compositor yet.
   ten workspaces and up to 16 windows with stable per-workspace order and
   remembered focus, deterministic bounded floating/fullscreen state, a closed
   shared `WmCommand` reducer and close requests. Tiling is deterministic and
-  gapless: a single window fills `320×240`; N≥2 tiled windows split into equal
+  gapless: a single window fills `W×H` (default 320×240; startup
+  `--output-size WxH` validated per D93); N≥2 tiled windows split into equal
   columns `base=W/N` at `x=base*i` with the last window absorbing the remainder;
   floating windows use a bounded centered 2/3 usable-area rect cascaded 16 px,
   fullscreen uses the full output, stacking is tiled < floating < fullscreen
@@ -602,6 +604,14 @@ This is not a daily-driver compositor yet.
   move/swap/destroy/close re-tiling and idle+active worker-kill recovery with
   byte-exact restored pixels, unchanged connection IDs/PIDs/focus/order and
   post-recovery proofs `ef`/`g`. Opt-in minimal WM only — not a production WM.
+  D92 caches the generation-stamped authoritative layout per output/usable area
+  and takes clone-free content/locked-retained commit paths (no WM clone, layout
+  recomputation, input sync or configure sync when geometry/focus is unchanged;
+  visible/hidden commit tests and `wm_layout_recomputes`/`wm_layout_cache_reuses`
+  status counters); D93 adds validated startup `--output-size WxH` geometry
+  (640×480 and 500×300 tests + explicit invalid/oversize rejection); runtime
+  transactional `output.resize` remains OPEN/not advertised. Measurements and
+  artifact IDs are in `docs/decisions.md` D92/D93 and `docs/evidence.md`.
 - **M1.3 real layer-shell panel and theme court** (`./lab/run layer-court`,
   `tests/layer_shell.rs`, `tests/layer_court.rs`, `src/core/layer.rs`,
   `src/core/theme.rs`, D46): production authority advertises
@@ -613,7 +623,7 @@ This is not a daily-driver compositor yet.
   `LayerMeta.stack`/worker order as background < bottom < regular < top <
   overlay with stable insertion order inside a layer. Positive exclusive
   zones reserve only for normative single-edge anchors, combine by edge max,
-  clamp to the 320×240 output, and drive atomic usable-area WM retiling via
+  clamp to the configured output (default 320×240), and drive atomic usable-area WM retiling via
   D42 `PendingTarget` (panel changes deferred/coalesced under backpressure).
   The pinned `-m3-layer` image adds real unmodified `waybar 0.16.0-3`
   (`gtk-layer-shell 0.10.1-1`; `yambar` unavailable at snapshot);
@@ -1829,7 +1839,7 @@ host. There is no Python anywhere.
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default), WM-enabled or integrated new-path suite (release; receipts)
-./lab/run bench      # release benchmark + microbenchmarks + single/multi-window WM workload courts (14 tests)
+./lab/run bench      # release benchmark + microbenchmarks + single/multi-window WM workload courts (17 tests, incl. workload15 large-workspace content/layout + attached adapter CPU)
 ./lab/run oom-court  # disposable 64 MiB cgroup OOM classification court
 ./lab/run reserve-selftest  # budget/headroom formula with mocked small hosts
 ./lab/run fmt        # cargo fmt --check

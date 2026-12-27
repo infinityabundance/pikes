@@ -81,8 +81,12 @@ pub struct PresentedStats {
 
 impl PresentedStats {
     pub fn full() -> Self {
+        Self::full_for(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT)
+    }
+
+    pub fn full_for(width: u32, height: u32) -> Self {
         Self {
-            composed_pixels: crate::core::OUTPUT_WIDTH * crate::core::OUTPUT_HEIGHT,
+            composed_pixels: width.saturating_mul(height),
             reused_layers: 0,
             full_recompose: true,
             damage_recompose: false,

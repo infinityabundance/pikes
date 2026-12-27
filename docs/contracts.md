@@ -2525,6 +2525,47 @@ full 100k campaign).
   fullscreen, validate/apply/rollback preconditions (stale layout/session,
   locked rejects), close honored/ignored irreversible, worker kill/recovery
   preserving state/pixels/connections, and bounded FD/RSS.
+- **D92 cached authoritative layout and clone-free content commits:** `Wm`
+  keeps generation-stamped authoritative per-output/usable-area layouts for all
+  ten workspaces in one cache keyed by `(layout_version, output, area)`; intent
+  changes (map/remove/swap/move/follow/float/fullscreen) advance
+  `layout_version`, while focus/workspace-only transitions reuse it. All
+  presentation, input-routing, configure and status queries read the same
+  cached layout; the uncached scalar computation remains in the module as the
+  oracle exercised by unit tests and deterministic mixed-transition sequences.
+  Cache state is part of the pure `Wm` value (cloned coherently, invalidated
+  independently in candidates). Status exposes `wm_layout_recomputes` and
+  `wm_layout_cache_reuses` as bounded observability counters, not hot-path
+  teardown. Existing-window content commits (visible, hidden-workspace and
+  locked-retained) take a clone-free path: no WM clone, no layout recomputation
+  (the cache is reused), no input sync and no configure generation because
+  membership/order/geometry/focus are unchanged; new-window maps still use one
+  atomic candidate transaction plus input/configures. Callback/release,
+  snapshot retention, hidden isolation, layout-generation and recovery
+  semantics are unchanged. Tests compare cached layouts against the scalar
+  oracle across ops, geometries and clones, assert content commits do not
+  change `layout_generation`, `wm_layout_recomputes` or client configure
+  counts, and verify hidden retention and recovery; measurements are recorded
+  in D92/evidence.
+- **D93 validated startup output geometry and resize status:** `pikes session`
+  and `pikes worker` accept `--output-size WxH` (default 320×240); the
+  authority propagates the validated size to spawned workers and
+  restarts/output epochs. `OutputGeometry::new/parse` rejects zero dimensions,
+  dimensions above `MAX_SURFACE_DIM` (4096) and `width*height*4` above
+  `MAX_SNAPSHOT_BYTES` (8 MiB) explicitly before creating a runtime dir or
+  output file. The size drives output file header/slot geometry, software/GL/
+  in-process compositors, scene/snapshot validation, lock surfaces, layer
+  geometry/exclusive zones/usable area, WM tiling/float/fullscreen and input
+  hit-test bounds; status reports `output_size`. Integration tests exercise
+  default, 640×480 and non-16:9 500×300 startup geometry through tiling, float,
+  fullscreen, configures, input and worker recovery, plus CLI rejection of
+  invalid/oversize geometry and pure layer/usable-area scaling. `OutputResizePlan`
+  is a pure planning value (`from`, `to`, `changed`, `frame_bytes`,
+  `output_file_bytes`) covered by tests. **Runtime transactional resize
+  (`output.resize`) is NOT implemented and is not advertised by control plane
+  v3**; generation-bound live output-file/worker geometry cutover, secure-lock
+  resize forcing, configure/layer recomputation and rollback semantics remain
+  OPEN (D93).
 
 ## 22. Guest-only source-framebuffer keeper validation (`drm-session-court --keeper-pending`, `drm-wb-crash` keeper cases)
 
@@ -2839,7 +2880,7 @@ full 100k campaign).
   hit-testing/focus tests. Existing app-court, wm-court and D45 paths remain
   green.
 
-## 24. Multi-window WM/transaction benchmark court contract (`tests/bench.rs` `workload9`–`workload14`, `./lab/run bench`)
+## 24. Multi-window WM/transaction benchmark court contract (`tests/bench.rs` `workload9`–`workload15`, `./lab/run bench`)
 
 - **Scope and non-claims:** this is a controlled software headless SHM
   benchmark court (fixed 320×240 XRGB8888 output, release profile, bounded
@@ -2884,10 +2925,23 @@ full 100k campaign).
   zero IPC, retained snapshots, and after uncommitted backing overwrite the
   switch back shows the retained updated colors); `workload14` static
   three-window idle (`400 ms`, settles 50 ms) asserting zero server/worker
-  CPU, zero context switches, unchanged RSS/FDs/output. Debug runs use
-  reduced bounded frame counts for default-suite function/parity checks;
-  release `./lab/run bench` is the measurement profile, repeated for ≥5 fresh
-  paired samples in `docs/evidence.md`.
+  CPU, zero context switches, unchanged RSS/FDs/output; `workload15`
+  (D92) ten clients / ten mapped windows / ten workspaces with eight visible
+  tiles (`8×40×240` + `2×320×240` sources), an attached external real-Lua
+  adapter process with seven configured native bindings, and two phases:
+  `content` (320 content-only visible commits; asserts 0 configures, 0 layout
+  recomputations, cache reuses > 0, parity of output/snapshots/worker stats)
+  and `layout` (320 commits + 20 interleaved shortcut transactions exercising
+  swap/workspace/focus/configures; asserts configures > 0 and cache
+  recomputes/invalidation); release runs three trials per phase/mode and prints
+  mean/sd/min/max for total client+authority+worker+adapter CPU, authority+
+  worker CPU, p50/p99 latency, aggregate layout recomputations/reuses and
+  configure deltas. Adapter CPU is sampled per-task schedstat alongside
+  authority/worker/client; in the recorded runs the attached adapter was idle
+  during frame phases (0 ns delta), so no active-adapter overhead is claimed.
+  Debug runs use reduced bounded frame counts for default-suite function/parity
+  checks; release `./lab/run bench` is the measurement profile, repeated for
+  ≥3 fresh paired samples in `docs/evidence.md`.
 - **Coalesced/deferred backpressure (not paired):** the synchronous in-process
   monolithic presenter cannot enter D42 deferred/coalesced pending-target
   state, so this court does not time that path (all final workload11 samples
@@ -4966,7 +5020,13 @@ no nested/physical session evidence.
   control-plane confirmation source. Layout generation is intentionally coarse
   (any layout-intent change invalidates; no dependency tracking). Design intent
   and rejected alternatives are recorded in D63/D66/D67/D69 and
-  `docs/control-plane.md`/`docs/architecture-budget.md`.
+  `control-plane.md`/`docs/architecture-budget.md`.
+- **D93 open resize piece:** control plane v3 still advertises only the eight
+  closed actions above; no `output.resize` action/transaction exists. Startup
+  `--output-size WxH` is validated and covered by tests, and pure
+  `OutputResizePlan` planning is tested, but live generation-bound output
+  geometry cutover is **NOT implemented** (no fake action, no silent acceptance
+  of resize requests; unknown actions remain rejected).
 - **Reverse if:** protocol version/schema/fields/bounds change (update
   `src/core/control.rs`, `control_presentation.rs`, capabilities, tests/courts,
   `docs/control-plane.md`, §34/D63/D66/D67/D69/evidence); layout generation

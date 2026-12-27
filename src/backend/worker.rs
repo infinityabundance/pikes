@@ -81,6 +81,9 @@ pub struct WorkerOptions {
     /// XRGB output background/root clear color derived from the pinned theme
     /// (default `BACKGROUND` when no valid theme is configured).
     pub background: [u8; 4],
+    /// Validated startup output geometry (must match the inherited output file).
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -464,6 +467,8 @@ fn rect_area(rect: Rect, width: u32, height: u32) -> u32 {
 
 struct Worker {
     epoch: u64,
+    width: u32,
+    height: u32,
     ipc: OwnedFd,
     output: File,
     output_state: FrameWriterState,
@@ -523,8 +528,8 @@ impl Worker {
         let header = OutputHeader {
             version: OUTPUT_VERSION,
             format: OUTPUT_FORMAT_XRGB8888,
-            width: crate::core::OUTPUT_WIDTH,
-            height: crate::core::OUTPUT_HEIGHT,
+            width: self.width,
+            height: self.height,
             epoch: self.epoch,
             seq: next,
             pid: std::process::id(),
@@ -539,11 +544,7 @@ impl Worker {
     fn compose_full(&mut self) -> WorkerResult<()> {
         let ok = {
             let views = Self::build_views(&self.layers, self.arena.as_ref())?;
-            self.composer.full(
-                crate::core::OUTPUT_WIDTH,
-                crate::core::OUTPUT_HEIGHT,
-                &views,
-            )
+            self.composer.full(self.width, self.height, &views)
         };
         if !ok {
             return Err("composition buffer size mismatch".to_string());
@@ -564,7 +565,7 @@ impl Worker {
         if !self.composer.initialized || order_changed {
             self.layers = next;
             self.compose_full()?;
-            let mut stats = PresentedStats::full();
+            let mut stats = PresentedStats::full_for(self.width, self.height);
             stats.reused_layers = reused_layers;
             return self.report_presentation(seq, stats);
         }
@@ -587,7 +588,7 @@ impl Worker {
                 damage = damage.union(layer_rect(&layer.meta));
             }
         }
-        let damage = damage.clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
+        let damage = damage.clip_to(self.width, self.height);
         if damage.is_empty() {
             self.layers = next;
             let stats = PresentedStats::skipped(reused_layers);
@@ -627,26 +628,16 @@ impl Worker {
         }
         let ok = {
             let views = Self::build_views(&next, self.arena.as_ref())?;
-            self.composer.damage(
-                crate::core::OUTPUT_WIDTH,
-                crate::core::OUTPUT_HEIGHT,
-                &views,
-                damage,
-            )
+            self.composer
+                .damage(self.width, self.height, &views, damage)
         };
         if !ok {
             return Err("composition buffer size mismatch".to_string());
         }
         self.layers = next;
         self.write_output_frame()?;
-        let stats = PresentedStats::damage(
-            reused_layers,
-            rect_area(
-                damage,
-                crate::core::OUTPUT_WIDTH,
-                crate::core::OUTPUT_HEIGHT,
-            ),
-        );
+        let stats =
+            PresentedStats::damage(reused_layers, rect_area(damage, self.width, self.height));
         self.report_presentation(seq, stats)
     }
 
@@ -668,7 +659,7 @@ impl Worker {
         let reused_layers = u32::from(reused);
         if !self.composer.initialized || order_changed {
             self.compose_full()?;
-            let mut stats = PresentedStats::full();
+            let mut stats = PresentedStats::full_for(self.width, self.height);
             stats.reused_layers = reused_layers;
             return self.report_presentation(seq, stats);
         }
@@ -682,9 +673,7 @@ impl Worker {
             .map(|meta| layer_rect(&meta))
             .unwrap_or(Rect::EMPTY);
         let new_rect = layer_rect(&new_meta);
-        let damage = old_rect
-            .union(new_rect)
-            .clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
+        let damage = old_rect.union(new_rect).clip_to(self.width, self.height);
         if damage.is_empty() {
             let stats = PresentedStats::skipped(reused_layers);
             return self.report_presentation(seq, stats);
@@ -706,25 +695,15 @@ impl Worker {
         }
         let ok = {
             let views = Self::build_views(&self.layers, self.arena.as_ref())?;
-            self.composer.damage(
-                crate::core::OUTPUT_WIDTH,
-                crate::core::OUTPUT_HEIGHT,
-                &views,
-                damage,
-            )
+            self.composer
+                .damage(self.width, self.height, &views, damage)
         };
         if !ok {
             return Err("composition buffer size mismatch".to_string());
         }
         self.write_output_frame()?;
-        let stats = PresentedStats::damage(
-            reused_layers,
-            rect_area(
-                damage,
-                crate::core::OUTPUT_WIDTH,
-                crate::core::OUTPUT_HEIGHT,
-            ),
-        );
+        let stats =
+            PresentedStats::damage(reused_layers, rect_area(damage, self.width, self.height));
         self.report_presentation(seq, stats)
     }
 
@@ -763,7 +742,7 @@ impl Worker {
         self.composer.invalidate();
         self.compose_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
-        let mut stats = PresentedStats::full();
+        let mut stats = PresentedStats::full_for(self.width, self.height);
         stats.reused_layers = reused;
         self.send_completion(seq, stats)?;
         Ok(())
@@ -829,7 +808,7 @@ impl Worker {
         self.composer.invalidate();
         self.compose_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
-        let mut stats = PresentedStats::full();
+        let mut stats = PresentedStats::full_for(self.width, self.height);
         stats.reused_layers = reused;
         self.send_completion(seq, stats)?;
         Ok(())
@@ -1090,12 +1069,11 @@ impl Worker {
         let old_layer = old_index.map(|index| self.layers.remove(index));
         if !self.composer.initialized {
             self.compose_full()?;
-            self.send_completion(seq, PresentedStats::full())?;
+            self.send_completion(seq, PresentedStats::full_for(self.width, self.height))?;
             return Ok(());
         }
         if let Some(old) = old_layer {
-            let damage = layer_rect(&old.meta)
-                .clip_to(crate::core::OUTPUT_WIDTH, crate::core::OUTPUT_HEIGHT);
+            let damage = layer_rect(&old.meta).clip_to(self.width, self.height);
             if !damage.is_empty() {
                 let visible = {
                     let views = Self::build_views(&self.layers, self.arena.as_ref())?;
@@ -1105,22 +1083,14 @@ impl Worker {
                 if visible {
                     let ok = {
                         let views = Self::build_views(&self.layers, self.arena.as_ref())?;
-                        self.composer.damage(
-                            crate::core::OUTPUT_WIDTH,
-                            crate::core::OUTPUT_HEIGHT,
-                            &views,
-                            damage,
-                        )
+                        self.composer
+                            .damage(self.width, self.height, &views, damage)
                     };
                     if !ok {
                         return Err("composition buffer size mismatch".to_string());
                     }
                     self.write_output_frame()?;
-                    let area = rect_area(
-                        damage,
-                        crate::core::OUTPUT_WIDTH,
-                        crate::core::OUTPUT_HEIGHT,
-                    );
+                    let area = rect_area(damage, self.width, self.height);
                     self.send_completion(seq, PresentedStats::damage(0, area))?;
                     return Ok(());
                 }
@@ -1229,12 +1199,9 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
     // this epoch and this process only; ownership is transferred here once.
     let ipc = unsafe { OwnedFd::from_raw_fd(opts.ipc_fd) };
     let output = File::from(unsafe { OwnedFd::from_raw_fd(opts.output_fd) });
-    let output_state = FrameWriterState::new(
-        &output,
-        crate::core::OUTPUT_WIDTH,
-        crate::core::OUTPUT_HEIGHT,
-    )
-    .map_err(|e| format!("output writer state: {e}"))?;
+    crate::core::OutputGeometry::new(opts.width, opts.height)?;
+    let output_state = FrameWriterState::new(&output, opts.width, opts.height)
+        .map_err(|e| format!("output writer state: {e}"))?;
     let arena = match opts.arena_fd {
         Some(raw) => {
             // SAFETY: inherited arena descriptor owned by this worker process.
@@ -1245,6 +1212,8 @@ pub fn run_worker(opts: WorkerOptions) -> Result<(), String> {
     };
     let mut worker = Worker {
         epoch: opts.epoch,
+        width: opts.width,
+        height: opts.height,
         ipc,
         output,
         output_state,
@@ -1311,6 +1280,8 @@ mod tests {
             FrameWriterState::new(&output, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("writer state");
         let worker = Worker {
             epoch: 1,
+            width: OUTPUT_WIDTH,
+            height: OUTPUT_HEIGHT,
             ipc: parent,
             output,
             output_state,

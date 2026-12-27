@@ -35,7 +35,7 @@ impl SessionState {
             let area = self.usable_area_for(&self.layer_stack);
             let layout = self
                 .wm
-                .layout_in_output(workspace, Self::wm_output_rect(), area);
+                .layout_in_output(workspace, self.wm_output_rect(), area);
             for (index, key) in order.iter().enumerate() {
                 let tile = layout.get(index).map(|(_, tile)| *tile).unwrap_or_default();
                 let scene = self.core.scene.get(key);
@@ -163,7 +163,7 @@ impl SessionState {
             let order = self.wm.workspace_windows(workspace);
             let layout = self
                 .wm
-                .layout_in_output(workspace, Self::wm_output_rect(), area);
+                .layout_in_output(workspace, self.wm_output_rect(), area);
             for (index, key) in order.iter().enumerate() {
                 total += 1;
                 if emitted >= MAX_LAYERS {
@@ -495,7 +495,8 @@ impl SessionState {
                 ),
                 None => (0, "-".to_string(), false, false),
             };
-            let geometry = compute_geometry(&surface.state, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+            let geometry =
+                compute_geometry(&surface.state, self.output_width(), self.output_height());
             let (x, y, w, h) = match geometry {
                 Ok(rect) => (rect.x, rect.y, rect.width, rect.height),
                 Err(_) => (0, 0, 0, 0),
@@ -845,6 +846,16 @@ impl SessionState {
         out.push_str(&format!(
             "wm_tx_pending={}\n",
             u8::from(self.pending_target.is_some())
+        ));
+        out.push_str(&format!(
+            "output_size={}x{}\n",
+            self.output_width(),
+            self.output_height()
+        ));
+        out.push_str(&format!(
+            "wm_layout_recomputes={}\nwm_layout_cache_reuses={}\n",
+            self.wm.layout_recomputes(),
+            self.wm.layout_cache_reuses()
         ));
         out.push_str(&self.adapter.status_text());
         out.push_str(&format!("hidden_commits={}\n", self.hidden_commits));

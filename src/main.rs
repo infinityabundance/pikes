@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use pikes::backend::software::BACKGROUND;
 use pikes::backend::worker::{run_worker, WorkerOptions};
 use pikes::core::theme::{parse_hex_rgb, rgb_to_xrgb_bytes};
+use pikes::core::{OutputGeometry, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use pikes::ctl;
 use pikes::session::{run_session, PresenterMode, SessionConfig, SnapshotTransport};
 #[cfg(feature = "lab-hooks")]
@@ -15,7 +16,7 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> --runtime-dir DIR [--explain] [--json]\n  pikes events --runtime-dir DIR [--since N] [--json]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]"
+        "usage:\n  pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--output-size WxH] [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> --runtime-dir DIR [--explain] [--json]\n  pikes events --runtime-dir DIR [--since N] [--json]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]"
     );
     #[cfg(feature = "lab-hooks")]
     eprintln!(
@@ -282,6 +283,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "lab-hooks")]
     let mut output_fault: Option<OutputFault> = None;
     let mut wm_enabled = false;
+    let mut output_size = OutputGeometry::new(OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("default output");
     let mut theme_path: Option<PathBuf> = None;
     let mut trusted_lockers: Vec<PathBuf> = Vec::new();
     let mut trusted_input_sources: Vec<PathBuf> = Vec::new();
@@ -355,6 +357,9 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                 )?)?)
             }
             "--bench-in-process-presenter" => in_process_presenter = true,
+            "--output-size" => {
+                output_size = OutputGeometry::parse(&take_value(args, &mut i, "--output-size")?)?
+            }
             "--wm" => wm_enabled = true,
             "--theme" => theme_path = Some(PathBuf::from(take_value(args, &mut i, "--theme")?)),
             "--trusted-locker" => {
@@ -465,6 +470,8 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
         config.test_session_stall_status_after = test_session_stall_status_after;
     }
     config.wm_enabled = wm_enabled;
+    config.output_width = output_size.width;
+    config.output_height = output_size.height;
     config.theme_path = theme_path;
     config.trusted_lockers = trusted_lockers;
     config.trusted_input_sources = trusted_input_sources;
@@ -547,6 +554,7 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
     let mut import_mapped = false;
     let mut arena_fd: Option<i32> = None;
     let mut presenter = "software".to_string();
+    let mut output_size = OutputGeometry::new(OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("default output");
     #[allow(unused_mut)]
     let mut fault: Option<String> = None;
     #[allow(unused_mut)]
@@ -591,6 +599,9 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
                 )
             }
             "--presenter" => presenter = take_value(args, &mut i, "--presenter")?,
+            "--output-size" => {
+                output_size = OutputGeometry::parse(&take_value(args, &mut i, "--output-size")?)?
+            }
             #[cfg(feature = "lab-hooks")]
             "--fault" => fault = Some(take_value(args, &mut i, "--fault")?),
             #[cfg(feature = "lab-hooks")]
@@ -621,6 +632,8 @@ fn run_worker_command(args: &[String]) -> Result<(), String> {
         fault,
         fault_marker,
         background,
+        width: output_size.width,
+        height: output_size.height,
     };
     match presenter.as_str() {
         "software" => run_worker(options),

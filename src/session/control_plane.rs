@@ -266,7 +266,7 @@ impl SessionState {
             let order = self.wm.workspace_windows(workspace);
             let layout = self
                 .wm
-                .layout_in_output(workspace, Self::wm_output_rect(), area);
+                .layout_in_output(workspace, self.wm_output_rect(), area);
             let visible_count = if workspace == current {
                 layout.iter().filter(|(_, tile)| !tile.is_empty()).count()
             } else {
@@ -717,7 +717,7 @@ impl SessionState {
             .as_ref()
             .and_then(|order| order.iter().position(|entry| *entry == key));
         let tile = if workspace.is_some() {
-            self.wm.rect_for(key, Self::wm_output_rect(), area)
+            self.wm.rect_for(key, self.wm_output_rect(), area)
         } else {
             None
         };
@@ -1100,7 +1100,7 @@ impl SessionState {
 
     fn control_delta_json(&self, simulation: &ActionSimulation) -> Result<String, String> {
         let area = self.usable_area_for(&self.layer_stack);
-        let output = Self::wm_output_rect();
+        let output = self.wm_output_rect();
         let focus_before = simulation.before.focused();
         let focus_after = simulation.after.focused();
         let before_focus = focus_before.map(surface_key_label);
@@ -1228,7 +1228,7 @@ impl SessionState {
                 errors.push(ControlErrorCode::StaleLayoutGeneration.code());
             }
         }
-        let output = Self::wm_output_rect();
+        let output = self.wm_output_rect();
         let area = self.usable_area_for(&self.layer_stack);
         let simulation = simulate_action(
             action,
@@ -1590,7 +1590,7 @@ impl SessionState {
                 expected_layout_generation,
             );
         }
-        let output = Self::wm_output_rect();
+        let output = self.wm_output_rect();
         let area = self.usable_area_for(&self.layer_stack);
         let simulation = match simulate_action(
             action,

@@ -31,6 +31,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -2527,6 +2528,7 @@ const WM_KEY_1: u32 = 2;
 const WM_KEY_2: u32 = 3;
 const WM_KEY_H: u32 = 35;
 const WM_KEY_L: u32 = 38;
+const WM_KEY_0: u32 = 11;
 const WM_MAX_PENDING: usize = 32;
 const WM_IDLE_INTERVAL_MS: u64 = 400;
 const WM_TX_CYCLE: [(u32, u32); 6] = [
@@ -2535,6 +2537,16 @@ const WM_TX_CYCLE: [(u32, u32); 6] = [
     (WM_MOD_ALT_SHIFT, WM_KEY_H),
     (WM_MOD_ALT_SHIFT, WM_KEY_L),
     (WM_MOD_ALT, WM_KEY_2),
+    (WM_MOD_ALT, WM_KEY_1),
+];
+const W15_TX_CYCLE: [(u32, u32); 8] = [
+    (WM_MOD_ALT, WM_KEY_H),
+    (WM_MOD_ALT, WM_KEY_L),
+    (WM_MOD_ALT_SHIFT, WM_KEY_H),
+    (WM_MOD_ALT_SHIFT, WM_KEY_L),
+    (WM_MOD_ALT, WM_KEY_2),
+    (WM_MOD_ALT, WM_KEY_1),
+    (WM_MOD_ALT, WM_KEY_0),
     (WM_MOD_ALT, WM_KEY_1),
 ];
 
@@ -2897,6 +2909,7 @@ fn drive_wm_updates(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_wm_transactions(
     sess: &SessionProc,
     clients: &mut [WmPipelinedClient],
@@ -2905,6 +2918,7 @@ fn drive_wm_transactions(
     transaction_every: usize,
     max_pending: usize,
     timeout: Duration,
+    cycle: &[(u32, u32)],
 ) -> Result<WmDriverOutcome, String> {
     let n = clients.len();
     assert_eq!(start_frames.len(), n);
@@ -2940,7 +2954,7 @@ fn drive_wm_transactions(
                 clients[i].submit_color(wm_color(i, frame))?;
                 submitted += 1;
                 if submitted == next_tx_at && submitted <= total_commits {
-                    let (mods, key) = WM_TX_CYCLE[tx_index % WM_TX_CYCLE.len()];
+                    let (mods, key) = cycle[tx_index % cycle.len()];
                     let tx_start = Instant::now();
                     wm_shortcut(sess, mods, key)?;
                     tx_latencies_ns.push(tx_start.elapsed().as_nanos() as u64);
@@ -3061,6 +3075,8 @@ struct WmMetrics {
     active_connections: u64,
     active_connection_ids: String,
     workers_spawned: u64,
+    wm_layout_recomputes: u64,
+    wm_layout_cache_reuses: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3148,6 +3164,8 @@ fn build_wm_metrics(
             .cloned()
             .unwrap_or_default(),
         workers_spawned: status_u64(after_status, "workers_spawned"),
+        wm_layout_recomputes: status_delta(before_status, after_status, "wm_layout_recomputes"),
+        wm_layout_cache_reuses: status_delta(before_status, after_status, "wm_layout_cache_reuses"),
     }
 }
 
@@ -3208,7 +3226,7 @@ fn print_wm_mode(workload: &str, m: &WmMetrics) {
         );
     }
     println!(
-        "bench: {workload} mode={} stats output_frames={} hidden_commits={} snapshots_created={} snapshot_bytes_copied={} ipc_messages={} ipc_fds_passed={} worker_reused_layers={} worker_composed_pixels={} worker_full_recomposes={} worker_damage_recomposes={} worker_skipped_composes={} wm_commands={} wm_tx_accepted={} wm_tx_deferred={} wm_tx_coalesced={} scene_generation_delta={} rejected_commits={} stale_rejected={} duplicates_ignored={} arena_allocations={} arena_reuses={} arena_retiring_slots={} arena_free_bytes={} accepted_connections={} active_connections={} active_connection_ids={} workers_spawned={}",
+        "bench: {workload} mode={} stats output_frames={} hidden_commits={} snapshots_created={} snapshot_bytes_copied={} ipc_messages={} ipc_fds_passed={} worker_reused_layers={} worker_composed_pixels={} worker_full_recomposes={} worker_damage_recomposes={} worker_skipped_composes={} wm_commands={} wm_tx_accepted={} wm_tx_deferred={} wm_tx_coalesced={} wm_layout_recomputes={} wm_layout_cache_reuses={} scene_generation_delta={} rejected_commits={} stale_rejected={} duplicates_ignored={} arena_allocations={} arena_reuses={} arena_retiring_slots={} arena_free_bytes={} accepted_connections={} active_connections={} active_connection_ids={} workers_spawned={}",
         m.mode.label(),
         m.output_frames,
         m.hidden_commits,
@@ -3225,6 +3243,8 @@ fn print_wm_mode(workload: &str, m: &WmMetrics) {
         m.wm_tx_accepted,
         m.wm_tx_deferred,
         m.wm_tx_coalesced,
+        m.wm_layout_recomputes,
+        m.wm_layout_cache_reuses,
         m.scene_generation_delta,
         m.rejected_commits,
         m.stale_rejected,
@@ -3739,6 +3759,7 @@ fn run_w11_case(mode: WmBenchMode) -> WmMetrics {
         tx_every,
         WM_MAX_PENDING,
         T,
+        &WM_TX_CYCLE,
     )
     .expect("w11 warmup");
     let expected_warm = wm_two_scene([warm.last_frames[0], warm.last_frames[1]]);
@@ -3759,6 +3780,7 @@ fn run_w11_case(mode: WmBenchMode) -> WmMetrics {
         tx_every,
         WM_MAX_PENDING,
         T,
+        &WM_TX_CYCLE,
     )
     .expect("w11 measured");
     let after = proc_sample(&sess, worker_pid);
@@ -4151,6 +4173,500 @@ fn workload13_wm_hidden_workspace_animation() {
     assert_eq!(arena.frames, (frames * 2) as usize);
     assert_eq!(copy.frames, (frames * 2) as usize);
     assert_eq!(mono.output_frames, 0);
+}
+
+fn wm_eight_scene(frames: &[u32; 8]) -> Vec<u8> {
+    let mut layers = Vec::with_capacity(8);
+    for (i, frame) in frames.iter().enumerate() {
+        layers.push(wm_solid_layer(
+            (i as i32) * 40,
+            0,
+            40,
+            240,
+            40,
+            240,
+            wm_color(i, *frame),
+        ));
+    }
+    expected_solid_scene(&layers)
+}
+
+fn wm_client_configures(clients: &[WmPipelinedClient]) -> u64 {
+    clients
+        .iter()
+        .map(|client| client.configure_count() as u64)
+        .sum()
+}
+
+struct BenchAdapter {
+    child: Child,
+    pid: u32,
+}
+
+impl Drop for BenchAdapter {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_bench_adapter(sess: &SessionProc) -> BenchAdapter {
+    let base = sess.runtime_dir.join("bench-adapter");
+    let home = base.join("home");
+    fs::create_dir_all(&home).expect("bench adapter home");
+    let config = base.join("config.lua");
+    fs::write(
+        &config,
+        concat!(
+            "hl.bind(\"ALT + H\", hl.dsp.window.cycle_next({ next = false }))\n",
+            "hl.bind(\"ALT + L\", hl.dsp.window.cycle_next())\n",
+            "hl.bind(\"ALT + SHIFT + H\", hl.dsp.window.swap({ direction = \"l\" }))\n",
+            "hl.bind(\"ALT + SHIFT + L\", hl.dsp.window.swap({ direction = \"r\" }))\n",
+            "hl.bind(\"ALT + 1\", hl.dsp.focus({ workspace = 1 }))\n",
+            "hl.bind(\"ALT + 2\", hl.dsp.focus({ workspace = 2 }))\n",
+            "hl.bind(\"ALT + 0\", hl.dsp.focus({ workspace = 10 }))\n",
+        ),
+    )
+    .expect("bench adapter config");
+    let log = base.join("adapter.log");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"));
+    cmd.arg("--runtime-dir")
+        .arg(&sess.runtime_dir)
+        .arg("--config")
+        .arg(&config)
+        .arg("--home")
+        .arg(&home)
+        .arg("--omarchy-path")
+        .arg("/usr/share/omarchy")
+        .arg("--log")
+        .arg(&log)
+        .arg("--lua-timeout-ms")
+        .arg("1000")
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+        .env("OMARCHY_PATH", "/usr/share/omarchy")
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("LANG", "C.UTF-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = cmd.spawn().expect("spawn bench adapter");
+    let pid = child.id();
+    let st = sess.wait_status(
+        |s| status_u64(s, "adapter_installs_ok") >= 1,
+        T,
+        "bench adapter installed",
+    );
+    assert_eq!(
+        st.get("bindings_mode").map(String::as_str),
+        Some("configured")
+    );
+    assert!(
+        status_u64(&st, "bindings_records") >= 7,
+        "adapter records={} native={} log={}",
+        status_u64(&st, "bindings_records"),
+        status_u64(&st, "bindings_native"),
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    BenchAdapter { child, pid }
+}
+
+fn pid_cpu_ns(pid: u32) -> (u64, &'static str) {
+    if let Some(ns) = proc_schedstat_ns(pid) {
+        (ns, "schedstat_ns")
+    } else {
+        (
+            proc_cpu_ticks(pid).saturating_mul(10_000_000),
+            "proc_ticks_10ms",
+        )
+    }
+}
+
+struct W15Setup {
+    sess: SessionProc,
+    clients: Vec<WmPipelinedClient>,
+    worker_pid: u32,
+    epoch: u64,
+    idle_authority_rss_kib: u64,
+    idle_worker_rss_kib: u64,
+    adapter: BenchAdapter,
+}
+
+fn setup_w15(mode: WmBenchMode) -> W15Setup {
+    let sess = launch_wm_bench(mode);
+    let adapter = spawn_bench_adapter(&sess);
+    let worker_pid = sess.worker_pid();
+    let epoch = sess.epoch();
+    let idle_authority_rss_kib = sess.rss_kib();
+    let idle_worker_rss_kib = proc_status_kv(worker_pid, "VmRSS:");
+    let mut clients = Vec::with_capacity(10);
+    for i in 0..8usize {
+        clients.push(wm_map_client(&sess, 40, 240, 4, wm_color(i, 0), i + 1, T));
+    }
+    drain_wm_clients(&mut clients).expect("w15 drain ws1");
+    sess.wait_output_raw(epoch, &wm_eight_scene(&[0; 8]), T, "w15 ws1 initial");
+    wm_shortcut(&sess, WM_MOD_ALT, WM_KEY_2).expect("w15 switch ws2");
+    sess.wait_status(
+        |s| {
+            status_u64(s, "workspace") == 2
+                && status_u64(s, "wm_visible") == 0
+                && wm_status_quiescent(s)
+        },
+        T,
+        "w15 ws2 empty",
+    );
+    clients.push(wm_map_client(&sess, 320, 240, 4, wm_color(8, 0), 9, T));
+    wm_shortcut(&sess, WM_MOD_ALT, WM_KEY_0).expect("w15 switch ws10");
+    sess.wait_status(
+        |s| {
+            status_u64(s, "workspace") == 10
+                && status_u64(s, "wm_visible") == 0
+                && wm_status_quiescent(s)
+        },
+        T,
+        "w15 ws10 empty",
+    );
+    clients.push(wm_map_client(&sess, 320, 240, 4, wm_color(9, 0), 10, T));
+    wm_shortcut(&sess, WM_MOD_ALT, WM_KEY_1).expect("w15 back ws1");
+    sess.wait_status(
+        |s| {
+            status_u64(s, "workspace") == 1
+                && status_u64(s, "wm_visible") == 8
+                && wm_status_quiescent(s)
+        },
+        T,
+        "w15 ws1 restored",
+    );
+    drain_wm_clients(&mut clients).expect("w15 drain restored");
+    sess.wait_output_raw(epoch, &wm_eight_scene(&[0; 8]), T, "w15 ws1 restored");
+    W15Setup {
+        sess,
+        clients,
+        worker_pid,
+        epoch,
+        idle_authority_rss_kib,
+        idle_worker_rss_kib,
+        adapter,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum W15Phase {
+    Content,
+    Layout,
+}
+
+fn run_w15_case(mode: WmBenchMode, phase: W15Phase) -> (WmMetrics, u64, u64) {
+    let W15Setup {
+        mut sess,
+        mut clients,
+        worker_pid,
+        epoch,
+        idle_authority_rss_kib,
+        idle_worker_rss_kib,
+        adapter,
+    } = setup_w15(mode);
+    let (adapter_cpu0, adapter_cpu_source) = pid_cpu_ns(adapter.pid);
+    let configures_delta;
+    let metrics = match phase {
+        W15Phase::Content => {
+            let warm: u32 = if cfg!(debug_assertions) { 2 } else { 8 };
+            let fpc: u32 = if cfg!(debug_assertions) { 2 } else { 40 };
+            let warm_frames: Vec<u32> = (1..=warm).collect();
+            let mut warm_batches: Vec<Vec<u32>> = vec![warm_frames; 8];
+            warm_batches.extend(std::iter::repeat_n(Vec::new(), 2));
+            drive_wm_updates(&mut clients, &warm_batches, WM_MAX_PENDING, T)
+                .expect("w15 content warmup");
+            let (before_header, _) = sess.wait_output_raw(
+                epoch,
+                &wm_eight_scene(&[warm; 8]),
+                T,
+                "w15 content warm output",
+            );
+            let before_status = sess.wait_status(wm_status_quiescent, T, "w15 content warm");
+            drain_wm_clients(&mut clients).expect("w15 content pre-drain");
+            let configures_before = wm_client_configures(&clients);
+            let before = proc_sample(&sess, worker_pid);
+            let measured: Vec<u32> = ((warm + 1)..=(warm + fpc)).collect();
+            let mut measured_batches: Vec<Vec<u32>> = vec![measured; 8];
+            measured_batches.extend(std::iter::repeat_n(Vec::new(), 2));
+            let outcome = drive_wm_updates(&mut clients, &measured_batches, WM_MAX_PENDING, T)
+                .expect("w15 content measured");
+            let after = proc_sample(&sess, worker_pid);
+            let after_status = sess.wait_status(wm_status_quiescent, T, "w15 content measured");
+            let expected_final = wm_eight_scene(&[warm + fpc; 8]);
+            let (after_header, final_pixels) =
+                sess.wait_output_raw(epoch, &expected_final, T, "w15 content final output");
+            assert_eq!(final_pixels, expected_final);
+            drain_wm_clients(&mut clients).expect("w15 content post-drain");
+            configures_delta = wm_client_configures(&clients).saturating_sub(configures_before);
+            let metrics = build_wm_metrics(
+                mode,
+                &sess,
+                worker_pid,
+                idle_authority_rss_kib,
+                idle_worker_rss_kib,
+                before,
+                after,
+                outcome.wall,
+                outcome.frames,
+                outcome.transactions,
+                outcome.latencies_ns,
+                outcome.tx_latencies_ns,
+                &before_status,
+                &after_status,
+                before_header.seq,
+                after_header.seq,
+            );
+            let total = (8 * fpc) as u64;
+            assert_eq!(metrics.frames, total as usize);
+            assert_eq!(metrics.output_frames, total);
+            assert_eq!(metrics.wm_commands, 0);
+            assert_eq!(metrics.wm_tx_accepted, total);
+            assert_eq!(metrics.hidden_commits, 0);
+            assert_eq!(metrics.snapshots_created, total);
+            assert_eq!(metrics.snapshot_bytes_copied, total * 40 * 240 * 4);
+            assert_eq!(metrics.worker_reused_layers, total * 7);
+            assert_eq!(metrics.worker_damage_recomposes, total);
+            assert_eq!(metrics.worker_full_recomposes, 0);
+            assert_eq!(metrics.worker_skipped_composes, 0);
+            assert_eq!(metrics.scene_generation_delta, total);
+            assert_eq!(configures_delta, 0, "content-only updates sent configures");
+            match mode {
+                WmBenchMode::Monolithic => {
+                    assert_eq!(metrics.ipc_messages, 0);
+                    assert_eq!(metrics.ipc_fds_passed, 0);
+                }
+                WmBenchMode::SplitArena => {
+                    assert_eq!(metrics.ipc_messages, total);
+                    assert_eq!(metrics.ipc_fds_passed, 0);
+                }
+                WmBenchMode::SplitCopy => {
+                    assert_eq!(metrics.ipc_messages, total);
+                    assert_eq!(metrics.ipc_fds_passed, total * 2);
+                }
+            }
+            metrics
+        }
+        W15Phase::Layout => {
+            let tx_every: usize = if cfg!(debug_assertions) { 8 } else { 16 };
+            let frames: usize = if cfg!(debug_assertions) { 64 } else { 320 };
+            let warm_commits = tx_every * 6;
+            let warm = drive_wm_transactions(
+                &sess,
+                &mut clients,
+                &[0; 10],
+                warm_commits,
+                tx_every,
+                WM_MAX_PENDING,
+                T,
+                &W15_TX_CYCLE,
+            )
+            .expect("w15 layout warmup");
+            let before_status = sess.wait_status(
+                |s| wm_status_quiescent(s) && status_u64(s, "workspace") == 1,
+                T,
+                "w15 layout warm quiescent",
+            );
+            drain_wm_clients(&mut clients).expect("w15 layout pre-drain");
+            let (before_header, _) = sess.read_output().expect("w15 layout warm output");
+            let configures_before = wm_client_configures(&clients);
+            let before = proc_sample(&sess, worker_pid);
+            let outcome = drive_wm_transactions(
+                &sess,
+                &mut clients,
+                &warm.last_frames,
+                frames,
+                tx_every,
+                WM_MAX_PENDING,
+                T,
+                &W15_TX_CYCLE,
+            )
+            .expect("w15 layout measured");
+            let after = proc_sample(&sess, worker_pid);
+            let after_status = sess.wait_status(
+                |s| wm_status_quiescent(s) && status_u64(s, "workspace") == 1,
+                T,
+                "w15 layout measured quiescent",
+            );
+            let (after_header, final_pixels) = sess.read_output().expect("w15 layout final output");
+            let final_layout = parse_wm_layout(&after_status).expect("w15 final layout");
+            let visible: Vec<_> = final_layout.iter().filter(|entry| entry.visible).collect();
+            assert_eq!(visible.len(), 8, "w15 final visible windows");
+            let mut expected_layers = Vec::with_capacity(8);
+            for entry in &visible {
+                assert!(
+                    (1..=8).contains(&entry.connection),
+                    "w15 visible connection"
+                );
+                let idx = (entry.connection - 1) as usize;
+                expected_layers.push(wm_solid_layer(
+                    entry.x,
+                    entry.y,
+                    entry.tile_w,
+                    entry.tile_h,
+                    40,
+                    240,
+                    wm_color(idx, outcome.last_frames[idx]),
+                ));
+            }
+            let expected_final = expected_solid_scene(&expected_layers);
+            assert_eq!(final_pixels, expected_final);
+            drain_wm_clients(&mut clients).expect("w15 layout post-drain");
+            configures_delta = wm_client_configures(&clients).saturating_sub(configures_before);
+            let metrics = build_wm_metrics(
+                mode,
+                &sess,
+                worker_pid,
+                idle_authority_rss_kib,
+                idle_worker_rss_kib,
+                before,
+                after,
+                outcome.wall,
+                outcome.frames,
+                outcome.transactions,
+                outcome.latencies_ns,
+                outcome.tx_latencies_ns,
+                &before_status,
+                &after_status,
+                before_header.seq,
+                after_header.seq,
+            );
+            assert_eq!(metrics.frames, frames);
+            assert_eq!(metrics.transactions, frames / tx_every);
+            assert_eq!(metrics.wm_commands, outcome.transactions as u64);
+            assert_eq!(
+                metrics.wm_tx_accepted,
+                (frames + outcome.transactions) as u64
+            );
+            assert_eq!(metrics.wm_tx_deferred, 0);
+            assert_eq!(metrics.wm_tx_coalesced, 0);
+            assert_eq!(metrics.snapshots_created, frames as u64);
+            assert!(metrics.output_frames > 0);
+            assert!(metrics.hidden_commits > 0);
+            assert!(metrics.worker_reused_layers > 0);
+            assert!(metrics.worker_damage_recomposes > 0);
+            assert!(metrics.worker_full_recomposes > 0);
+            assert!(metrics.scene_generation_delta > 0);
+            assert!(
+                configures_delta > 0,
+                "layout/input phase sent no configures"
+            );
+            metrics
+        }
+    };
+    assert_wm_common_invariants(
+        "workload15_wm_large_workspace",
+        mode,
+        &metrics,
+        &sess.status(),
+        &sess.status(),
+        10,
+        worker_pid,
+    );
+    let (adapter_cpu1, _) = pid_cpu_ns(adapter.pid);
+    let adapter_cpu_ns = adapter_cpu1.saturating_sub(adapter_cpu0);
+    assert_eq!(sess.worker_pid(), worker_pid, "w15 worker changed");
+    assert_wm_clients_complete(&clients);
+    println!(
+        "bench: workload15_wm_large_workspace mode={} phase={} adapter_pid={} adapter_cpu_ns={} adapter_cpu_us_per_frame={:.2} adapter_cpu_source={} all_processes_cpu_us_per_frame={:.2}",
+        mode.label(),
+        match phase {
+            W15Phase::Content => "content",
+            W15Phase::Layout => "layout",
+        },
+        adapter.pid,
+        adapter_cpu_ns,
+        adapter_cpu_ns as f64 / metrics.frames.max(1) as f64 / 1000.0,
+        adapter_cpu_source,
+        (metrics.client_cpu_ns + metrics.server_cpu_ns + adapter_cpu_ns) as f64
+            / metrics.frames.max(1) as f64
+            / 1000.0
+    );
+    sess.quit();
+    (metrics, configures_delta, adapter_cpu_ns)
+}
+
+fn summary4(values: &[f64]) -> (f64, f64, f64, f64) {
+    let n = values.len().max(1) as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let sd = (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n).sqrt();
+    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (mean, sd, min, max)
+}
+
+#[test]
+fn workload15_wm_large_workspace_content_and_layout() {
+    let modes = [WmBenchMode::Monolithic, WmBenchMode::SplitArena];
+    for (phase, label) in [
+        (W15Phase::Content, "workload15_wm_large_workspace_content"),
+        (W15Phase::Layout, "workload15_wm_large_workspace_layout"),
+    ] {
+        println!(
+            "bench: {label} profile={} geometry=320x240 headless clients=10 windows=10 workspaces=10 visible=8 sources=8x40x240+2x320x240 buffers=4 workload=large_workspace_content_vs_layout_input_configures_modes=monolithic_control,split_arena",
+            profile_name()
+        );
+        let trials = if cfg!(debug_assertions) { 1 } else { 3 };
+        let mut mode_results = Vec::new();
+        for mode in modes {
+            let mut runs = Vec::new();
+            for trial in 0..trials {
+                let (metrics, configures, adapter_cpu_ns) = run_w15_case(mode, phase);
+                print_wm_mode(label, &metrics);
+                println!(
+                    "bench: {label} mode={} trial={} configures_delta={} layout_recomputes={} layout_cache_reuses={} adapter_cpu_ns={}",
+                    mode.label(),
+                    trial,
+                    configures,
+                    metrics.wm_layout_recomputes,
+                    metrics.wm_layout_cache_reuses,
+                    adapter_cpu_ns
+                );
+                runs.push((metrics, configures, adapter_cpu_ns));
+            }
+            let total_cpu: Vec<f64> = runs
+                .iter()
+                .map(|(m, _, a)| {
+                    (m.client_cpu_ns + m.server_cpu_ns + a) as f64 / m.frames.max(1) as f64 / 1000.0
+                })
+                .collect();
+            let server_cpu: Vec<f64> = runs
+                .iter()
+                .map(|(m, _, _)| m.server_cpu_ns as f64 / m.frames.max(1) as f64 / 1000.0)
+                .collect();
+            let p50: Vec<f64> = runs
+                .iter()
+                .map(|(m, _, _)| stats_us(&m.latencies_ns).p50_us)
+                .collect();
+            let p99: Vec<f64> = runs
+                .iter()
+                .map(|(m, _, _)| stats_us(&m.latencies_ns).p99_us)
+                .collect();
+            let (t_mean, t_sd, t_min, t_max) = summary4(&total_cpu);
+            let (s_mean, s_sd, s_min, s_max) = summary4(&server_cpu);
+            let (p50_mean, p50_sd, p50_min, p50_max) = summary4(&p50);
+            let (p99_mean, p99_sd, p99_min, p99_max) = summary4(&p99);
+            println!(
+                "bench: {label} aggregate mode={} samples={} total_cpu_us_per_frame_mean={:.2} sd={:.2} min={:.2} max={:.2} authority_worker_cpu_us_per_frame_mean={:.2} sd={:.2} min={:.2} max={:.2} p50_us_mean={:.1} sd={:.1} min={:.1} max={:.1} p99_us_mean={:.1} sd={:.1} min={:.1} max={:.1} layout_recomputes_sum={} layout_cache_reuses_sum={} configures_delta_sum={}",
+                mode.label(),
+                trials,
+                t_mean, t_sd, t_min, t_max,
+                s_mean, s_sd, s_min, s_max,
+                p50_mean, p50_sd, p50_min, p50_max,
+                p99_mean, p99_sd, p99_min, p99_max,
+                runs.iter().map(|(m, _, _)| m.wm_layout_recomputes).sum::<u64>(),
+                runs.iter().map(|(m, _, _)| m.wm_layout_cache_reuses).sum::<u64>(),
+                runs.iter().map(|(_, c, _)| *c).sum::<u64>()
+            );
+            mode_results.push(runs);
+        }
+        compare_wm(label, &mode_results[0][0].0, &mode_results[1][0].0, true);
+    }
 }
 
 fn run_w14_case(mode: WmBenchMode) -> WmMetrics {
