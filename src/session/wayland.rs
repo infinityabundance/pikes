@@ -270,6 +270,7 @@ xkb_symbols \"pikes\" {
 pub(crate) struct KeyboardRecord {
     pub id: ObjectId,
     pub connection: ConnectionId,
+    pub seat_id: ObjectId,
     pub keyboard: wl_keyboard::WlKeyboard,
 }
 
@@ -279,8 +280,18 @@ pub(crate) struct KeyboardRecord {
 pub(crate) struct PointerRecord {
     pub id: ObjectId,
     pub connection: ConnectionId,
+    pub seat_id: ObjectId,
     pub pointer: wl_pointer::WlPointer,
     pub enter_serial: u32,
+}
+
+/// One authoritative input serial bound to the connection, seat and surface
+/// that received the delivered event. Single-use for popup grabs.
+#[derive(Clone)]
+pub(crate) struct InputSerialRecord {
+    pub serial: u32,
+    pub surface: SurfaceKey,
+    pub seat: ObjectId,
 }
 
 pub struct SeatBinding {
@@ -507,6 +518,7 @@ impl GlobalDispatch<wl_seat::WlSeat, (), SessionState> for SessionState {
             .map(|data| data.connection)
             .unwrap_or(ConnectionId(0));
         let seat = data_init.init(resource, SeatBinding { connection });
+        state.seat_bindings.push((seat.id(), connection));
         state.seat_objects = state.seat_objects.saturating_add(1);
         state.record_journal(JournalEvent::SeatLifecycle {
             event: SeatEventKind::Bind,
@@ -552,6 +564,7 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
                 state.pointers.push(PointerRecord {
                     id,
                     connection: data.connection,
+                    seat_id: seat.id(),
                     pointer: pointer.clone(),
                     enter_serial: 0,
                 });
@@ -559,7 +572,7 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
                     event: SeatEventKind::PointerGet,
                     count: state.pointers.len() as u32,
                 });
-                state.sync_new_pointer(&pointer, data.connection);
+                state.sync_new_pointer(&pointer, data.connection, seat.id());
             }
             wl_seat::Request::GetKeyboard { id } => {
                 let keyboard = data_init.init(id, KeyboardData);
@@ -583,13 +596,14 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
                 state.keyboards.push(KeyboardRecord {
                     id,
                     connection: data.connection,
+                    seat_id: seat.id(),
                     keyboard: keyboard.clone(),
                 });
                 state.record_journal(JournalEvent::SeatLifecycle {
                     event: SeatEventKind::KeyboardGet,
                     count: state.keyboards.len() as u32,
                 });
-                state.sync_new_keyboard(&keyboard, data.connection);
+                state.sync_new_keyboard(&keyboard, data.connection, seat.id());
             }
             wl_seat::Request::GetTouch { id } => {
                 // Touch is intentionally not advertised. Initializing the new
@@ -613,9 +627,11 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
     fn destroyed(
         state: &mut SessionState,
         _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        _resource: &wl_seat::WlSeat,
+        resource: &wl_seat::WlSeat,
         _data: &SeatBinding,
     ) {
+        let seat_id = resource.id();
+        state.seat_bindings.retain(|(id, _)| *id != seat_id);
         state.seat_objects = state.seat_objects.saturating_sub(1);
         state.record_journal(JournalEvent::SeatLifecycle {
             event: SeatEventKind::Release,
@@ -736,15 +752,24 @@ impl SessionState {
         surface.is_alive().then_some(surface)
     }
 
-    pub(super) fn note_user_serial(&mut self, serial: u32) {
+    pub(super) fn note_user_serial(&mut self, serial: u32, surface: SurfaceKey, seat: ObjectId) {
         if serial == 0 {
             return;
         }
-        if !self.user_serials.contains(&serial) {
-            self.user_serials.push_back(serial);
-            while self.user_serials.len() > 32 {
-                self.user_serials.pop_front();
-            }
+        if self
+            .input_serials
+            .iter()
+            .any(|record| record.serial == serial)
+        {
+            return;
+        }
+        self.input_serials.push_back(InputSerialRecord {
+            serial,
+            surface,
+            seat,
+        });
+        while self.input_serials.len() > 32 {
+            self.input_serials.pop_front();
         }
     }
 
@@ -764,19 +789,37 @@ impl SessionState {
         bytes
     }
 
-    fn keyboard_targets(&self, connection: ConnectionId) -> Vec<wl_keyboard::WlKeyboard> {
+    fn keyboard_targets(
+        &self,
+        connection: ConnectionId,
+    ) -> Vec<(ObjectId, ObjectId, wl_keyboard::WlKeyboard)> {
         self.keyboards
             .iter()
             .filter(|record| record.connection == connection)
-            .map(|record| record.keyboard.clone())
+            .map(|record| {
+                (
+                    record.id.clone(),
+                    record.seat_id.clone(),
+                    record.keyboard.clone(),
+                )
+            })
             .collect()
     }
 
-    fn pointer_targets(&self, connection: ConnectionId) -> Vec<(ObjectId, wl_pointer::WlPointer)> {
+    fn pointer_targets(
+        &self,
+        connection: ConnectionId,
+    ) -> Vec<(ObjectId, ObjectId, wl_pointer::WlPointer)> {
         self.pointers
             .iter()
             .filter(|record| record.connection == connection)
-            .map(|record| (record.id.clone(), record.pointer.clone()))
+            .map(|record| {
+                (
+                    record.id.clone(),
+                    record.seat_id.clone(),
+                    record.pointer.clone(),
+                )
+            })
             .collect()
     }
 
@@ -801,7 +844,12 @@ impl SessionState {
         );
     }
 
-    fn sync_new_keyboard(&mut self, keyboard: &wl_keyboard::WlKeyboard, connection: ConnectionId) {
+    fn sync_new_keyboard(
+        &mut self,
+        keyboard: &wl_keyboard::WlKeyboard,
+        connection: ConnectionId,
+        seat: ObjectId,
+    ) {
         self.send_keymap(keyboard);
         if keyboard.version() >= 4 {
             keyboard.repeat_info(SEAT_REPEAT_RATE, SEAT_REPEAT_DELAY);
@@ -816,12 +864,18 @@ impl SessionState {
             return;
         };
         let serial = self.input.next_serial();
+        self.note_user_serial(serial, focus, seat);
         let keys = self.keys_array();
         keyboard.enter(serial, &surface, keys);
         self.send_keyboard_modifiers(keyboard);
     }
 
-    fn sync_new_pointer(&mut self, pointer: &wl_pointer::WlPointer, connection: ConnectionId) {
+    fn sync_new_pointer(
+        &mut self,
+        pointer: &wl_pointer::WlPointer,
+        connection: ConnectionId,
+        seat: ObjectId,
+    ) {
         let Some(focus) = self.input.pointer_focus() else {
             return;
         };
@@ -835,6 +889,7 @@ impl SessionState {
             return;
         };
         let serial = self.input.next_serial();
+        self.note_user_serial(serial, focus, seat);
         pointer.enter(serial, &surface, f64::from(x), f64::from(y));
         let id = pointer.id();
         if let Some(record) = self.pointers.iter_mut().find(|record| record.id == id) {
@@ -858,7 +913,7 @@ impl SessionState {
         if let Some(old) = delta.keyboard_leave {
             let targets = self.keyboard_targets(old.connection);
             if let Some(surface) = self.live_surface(old) {
-                for keyboard in targets {
+                for (_, _, keyboard) in targets {
                     let serial = self.input.next_serial();
                     keyboard.leave(serial, &surface);
                 }
@@ -867,9 +922,9 @@ impl SessionState {
         if let Some(new) = delta.keyboard_enter {
             let targets = self.keyboard_targets(new.connection);
             if let Some(surface) = self.live_surface(new) {
-                for keyboard in targets {
+                for (_, seat, keyboard) in targets {
                     let serial = self.input.next_serial();
-                    self.note_user_serial(serial);
+                    self.note_user_serial(serial, new, seat);
                     let keys = self.keys_array();
                     keyboard.enter(serial, &surface, keys);
                     self.send_keyboard_modifiers(&keyboard);
@@ -880,7 +935,7 @@ impl SessionState {
             let targets = self.pointer_targets(old.connection);
             let surface = self.live_surface(old);
             let mut sent_leave = false;
-            for (_, pointer) in &targets {
+            for (_, _, pointer) in &targets {
                 if let Some(surface) = &surface {
                     let serial = self.input.next_serial();
                     pointer.leave(serial, surface);
@@ -888,13 +943,13 @@ impl SessionState {
                 }
             }
             if sent_leave {
-                for (_, pointer) in &targets {
+                for (_, _, pointer) in &targets {
                     if pointer.version() >= 5 {
                         pointer.frame();
                     }
                 }
             }
-            for (id, _) in &targets {
+            for (id, _, _) in &targets {
                 if let Some(record) = self.pointers.iter_mut().find(|record| &record.id == id) {
                     record.enter_serial = 0;
                 }
@@ -904,9 +959,9 @@ impl SessionState {
             let targets = self.pointer_targets(new.connection);
             if let Some(surface) = self.live_surface(new) {
                 if let Some((x, y)) = self.input.pointer_local(new) {
-                    for (id, pointer) in &targets {
+                    for (id, seat, pointer) in &targets {
                         let serial = self.input.next_serial();
-                        self.note_user_serial(serial);
+                        self.note_user_serial(serial, new, seat.clone());
                         pointer.enter(serial, &surface, f64::from(x), f64::from(y));
                         if let Some(record) =
                             self.pointers.iter_mut().find(|record| &record.id == id)
@@ -926,7 +981,7 @@ impl SessionState {
                 let targets = self.pointer_targets(focus.connection);
                 if self.live_surface(focus).is_some() {
                     if let Some((x, y)) = self.input.pointer_local(focus) {
-                        for (_, pointer) in &targets {
+                        for (_, _, pointer) in &targets {
                             pointer.motion(time, f64::from(x), f64::from(y));
                             if pointer.version() >= 5 {
                                 pointer.frame();
@@ -990,6 +1045,9 @@ impl SessionState {
             .retain(|record| record.connection != connection);
         self.pointers
             .retain(|record| record.connection != connection);
+        self.input_serials
+            .retain(|record| record.surface.connection != connection);
+        self.seat_bindings.retain(|(_, owner)| *owner != connection);
         if self.config.wm_enabled {
             // WM mode reconciles visible geometry/focus per removed surface in
             // remove_surface_key; hidden windows are not in the interactive set.
@@ -1055,9 +1113,9 @@ impl SessionState {
             if let Some(focus) = self.input.keyboard_focus() {
                 let time = self.now_ms();
                 let targets = self.keyboard_targets(focus.connection);
-                for keyboard in targets {
+                for (_, seat, keyboard) in targets {
                     let serial = self.input.next_serial();
-                    self.note_user_serial(serial);
+                    self.note_user_serial(serial, focus, seat);
                     let state = if pressed {
                         wl_keyboard::KeyState::Pressed
                     } else {
@@ -1079,9 +1137,9 @@ impl SessionState {
             if let Some(focus) = self.input.keyboard_focus() {
                 let time = self.now_ms();
                 let targets = self.keyboard_targets(focus.connection);
-                for keyboard in targets {
+                for (_, seat, keyboard) in targets {
                     let serial = self.input.next_serial();
-                    self.note_user_serial(serial);
+                    self.note_user_serial(serial, focus, seat);
                     let state = if pressed {
                         wl_keyboard::KeyState::Pressed
                     } else {
@@ -1112,7 +1170,7 @@ impl SessionState {
             return InputResult::NoFocus;
         };
         let targets = self.keyboard_targets(focus.connection);
-        for keyboard in targets {
+        for (_, _, keyboard) in targets {
             self.send_keyboard_modifiers(&keyboard);
         }
         InputResult::Applied
@@ -1166,9 +1224,9 @@ impl SessionState {
             if let Some(focus) = self.input.pointer_focus() {
                 let time = self.now_ms();
                 let targets = self.pointer_targets(focus.connection);
-                for (_, pointer) in targets {
+                for (_, seat, pointer) in targets {
                     let serial = self.input.next_serial();
-                    self.note_user_serial(serial);
+                    self.note_user_serial(serial, focus, seat);
                     let state = if pressed {
                         wl_pointer::ButtonState::Pressed
                     } else {
@@ -1195,7 +1253,7 @@ impl SessionState {
         };
         let time = self.now_ms();
         let targets = self.pointer_targets(focus.connection);
-        for (_, pointer) in targets {
+        for (_, _, pointer) in targets {
             let wl_axis = if axis == crate::core::input::AXIS_HORIZONTAL {
                 wl_pointer::Axis::HorizontalScroll
             } else {
@@ -1749,8 +1807,8 @@ impl Dispatch<XdgPopup, XdgPopupData, SessionState> for SessionState {
                 let _ = state.destroy_popup_cleanup(key);
                 state.xdg_records.remove(&surface_id);
             }
-            xdg_popup::Request::Grab { seat: _, serial } => {
-                if let Err((code, message)) = state.handle_popup_grab(key, serial) {
+            xdg_popup::Request::Grab { seat, serial } => {
+                if let Err((code, message)) = state.handle_popup_grab(key, seat.id(), serial) {
                     popup_resource.post_error(code, message);
                 }
             }

@@ -120,6 +120,28 @@ fn last_button_serial(client: &SurfaceClient) -> u32 {
         .expect("pressed pointer button serial")
 }
 
+fn click_for_serial(sess: &SessionProc, client: &mut SurfaceClient, x: i32, y: i32) -> u32 {
+    let before = client.pointer_buttons().len();
+    ctl_ok(sess, &format!("synthetic-pointer-move {x} {y}"));
+    client.pump(Duration::from_millis(10)).expect("pump");
+    ctl_ok(
+        sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+    );
+    ctl_ok(
+        sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} released"),
+    );
+    client
+        .wait_until(
+            |s| s.pointer_buttons.len() > before,
+            T,
+            "fresh pointer button serial",
+        )
+        .expect("fresh button");
+    last_button_serial(client)
+}
+
 #[test]
 fn popup_anchor_gravity_constraints_and_offset_matrix() {
     let (mut sess, mut client) = launch_unmanaged(false);
@@ -503,12 +525,43 @@ fn popup_grab_captures_input_and_dismisses_on_outside_click_escape_and_parent_un
         *client.pointer_enters().last().unwrap(),
         (popup_id, 5.0, 5.0)
     );
-    // Keyboard focus remains on the toplevel.
-    assert_eq!(
-        client.keyboard_enters().last().copied(),
-        Some(toplevel_id),
-        "popup never takes keyboard focus"
-    );
+    // The topmost grabbing popup takes keyboard focus; the toplevel loses it.
+    client
+        .wait_until(
+            |s| s.keyboard_enters.last().copied() == Some(popup_id),
+            T,
+            "popup keyboard focus",
+        )
+        .expect("popup keyboard focus");
+    assert!(client.keyboard_leaves().contains(&toplevel_id));
+    assert_eq!(client.keyboard_repeat(), Some((25, 600)));
+    ctl_ok(&sess, "synthetic-modifiers 1 0 0 0");
+    client
+        .wait_until(
+            |s| {
+                s.keyboard_modifiers
+                    .last()
+                    .is_some_and(|(_, mods)| *mods == 1)
+            },
+            T,
+            "popup modifiers focus",
+        )
+        .expect("popup modifiers");
+    ctl_ok(&sess, "synthetic-modifiers 0 0 0 0");
+    ctl_ok(&sess, "synthetic-key 30 pressed");
+    client
+        .wait_until(
+            |s| {
+                s.keyboard_keys.contains(&(
+                    s.keyboard_keys.last().map(|k| k.0).unwrap_or(0),
+                    30,
+                    true,
+                ))
+            },
+            T,
+            "popup key focus",
+        )
+        .expect("popup key");
     // Pointer grab captures motion outside the popup rectangle.
     let enters_before = client.pointer_enters().len();
     let leaves_before = client.pointer_leaves().len();
@@ -546,19 +599,52 @@ fn popup_grab_captures_input_and_dismisses_on_outside_click_escape_and_parent_un
     client
         .wait_until(|s| s.pointer_leaves.contains(&popup_id), T, "popup leave")
         .expect("leave popup");
+    // Dismissal restores keyboard focus to the parent toplevel with an enter
+    // that carries the physically held key, then delivers the release there.
+    client
+        .wait_until(
+            |s| s.keyboard_enters.last().copied() == Some(toplevel_id),
+            T,
+            "toplevel focus restored",
+        )
+        .expect("focus restored");
+    let keys = client
+        .keyboard_enter_keys()
+        .iter()
+        .rev()
+        .find(|(id, _)| *id == toplevel_id)
+        .map(|(_, keys)| keys.clone())
+        .expect("toplevel enter keys");
+    assert!(
+        keys.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|k| *k == 30u32.to_ne_bytes()),
+        "held key missing from restored enter keys: {keys:?}"
+    );
+    ctl_ok(&sess, "synthetic-key 30 released");
+    client
+        .wait_until(
+            |s| {
+                s.keyboard_keys
+                    .last()
+                    .is_some_and(|(_, key, pressed)| *key == 30 && !*pressed)
+            },
+            T,
+            "key release delivered to toplevel",
+        )
+        .expect("key release");
     wait_output(
         &sess,
         &expected_scene(&[OracleLayer::solid(0, 0, 100, 80, RED)]),
         "popup dismissed",
     );
 
-    // Escape dismisses a fresh grabbed popup.
-    ctl_ok(&sess, "synthetic-pointer-move 25 25");
-    client.pump(Duration::from_millis(10)).expect("pump");
+    // Escape dismisses a fresh grabbed popup (a grab serial is single-use).
+    let serial = click_for_serial(&sess, &mut client, 25, 25);
     let configure = open_popup(&mut client, 3, 1, &spec).expect("open popup 2");
     assert_eq!(configure, (20, 20, 40, 30));
     let popup3_id = client.surface_id(3).expect("popup 3 id");
-    let serial = last_button_serial(&client);
     client.popup_grab(3, serial).expect("grab popup 2");
     client.commit_solid(3, BLUE, 40, 30).expect("map popup 2");
     client
@@ -572,6 +658,13 @@ fn popup_grab_captures_input_and_dismisses_on_outside_click_escape_and_parent_un
             "enter popup 2",
         )
         .expect("enter popup 2");
+    client
+        .wait_until(
+            |s| s.keyboard_enters.last().copied() == Some(popup3_id),
+            T,
+            "keyboard focus popup 2",
+        )
+        .expect("keyboard focus popup 2");
     assert_eq!(
         *client.pointer_enters().last().unwrap(),
         (popup3_id, 5.0, 5.0)
@@ -579,6 +672,13 @@ fn popup_grab_captures_input_and_dismisses_on_outside_click_escape_and_parent_un
     ctl_ok(&sess, &format!("synthetic-key {KEY_ESC} pressed"));
     ctl_ok(&sess, &format!("synthetic-key {KEY_ESC} released"));
     client.wait_popup_done(3, 1, T).expect("popup_done escape");
+    client
+        .wait_until(
+            |s| s.keyboard_enters.last().copied() == Some(toplevel_id),
+            T,
+            "toplevel focus restored after escape",
+        )
+        .expect("focus restored after escape");
     wait_output(
         &sess,
         &expected_scene(&[OracleLayer::solid(0, 0, 100, 80, RED)]),
@@ -586,10 +686,10 @@ fn popup_grab_captures_input_and_dismisses_on_outside_click_escape_and_parent_un
     );
 
     // Parent unmap retires dependent surfaces with popup_done.
+    let serial = click_for_serial(&sess, &mut client, 25, 25);
     let configure = open_popup(&mut client, 4, 1, &spec).expect("open popup 3");
     assert_eq!(configure, (20, 20, 40, 30));
     let popup4_id = client.surface_id(4).expect("popup 4 id");
-    let serial = last_button_serial(&client);
     client.popup_grab(4, serial).expect("grab popup 3");
     client.commit_solid(4, BLUE, 40, 30).expect("map popup 3");
     client
@@ -603,11 +703,562 @@ fn popup_grab_captures_input_and_dismisses_on_outside_click_escape_and_parent_un
             "enter popup 3",
         )
         .expect("enter popup 3");
+    client
+        .wait_until(
+            |s| s.keyboard_enters.last().copied() == Some(popup4_id),
+            T,
+            "keyboard focus popup 3",
+        )
+        .expect("keyboard focus popup 3");
     client.commit_null(1).expect("unmap parent");
     client
         .wait_popup_done(4, 1, T)
         .expect("popup_done parent unmap");
     wait_output(&sess, &expected_scene(&[]), "parent unmap retires popup");
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn popup_grab_serial_is_owned_by_client_seat_and_single_use() {
+    let (mut sess, mut a) = launch_unmanaged(true);
+    map_toplevel(&mut a, 1, RED, 100, 80).expect("map A toplevel");
+    let a_toplevel_id = a.surface_id(1).expect("A toplevel id");
+    ctl_ok(&sess, "synthetic-pointer-move 20 20");
+    a.wait_until(
+        |s| {
+            s.pointer_enters
+                .last()
+                .is_some_and(|(id, _, _)| *id == a_toplevel_id)
+        },
+        T,
+        "pointer over A toplevel",
+    )
+    .expect("pointer over A");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+    );
+    a.wait_until(|s| !s.pointer_buttons.is_empty(), T, "A button press")
+        .expect("A button press");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} released"),
+    );
+    a.pump(Duration::from_millis(10)).expect("A pump");
+    let serial_a = last_button_serial(&a);
+    let spec = PositionerSpec {
+        width: 40,
+        height: 30,
+        anchor_x: 10,
+        anchor_y: 10,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+
+    // Client B may not use A's serial, even with a valid popup and seat.
+    let mut b = SurfaceClient::connect(&sess.socket_path, true).expect("connect B");
+    map_toplevel(&mut b, 11, BLUE, 80, 60).expect("map B toplevel");
+    let _ = open_popup(&mut b, 12, 11, &spec).expect("B popup");
+    b.popup_grab(12, serial_a).expect("send cross-client grab");
+    let (code, message) = b.wait_protocol_error(T).expect("cross-client grab error");
+    assert_eq!(code, 0, "xdg_popup.grab bad_grab: {message}");
+    drop(b);
+    sess.wait_status(
+        |s| s.get("active_connections").map(String::as_str) == Some("1"),
+        T,
+        "B disconnected, A remains",
+    );
+
+    // A's serial is still valid for A's own seat-bound popup and single-use.
+    let _ = open_popup(&mut a, 2, 1, &spec).expect("A popup");
+    let popup_id = a.surface_id(2).expect("A popup id");
+    a.popup_grab(2, serial_a)
+        .expect("A original serial accepted");
+    a.commit_solid(2, BLUE, 40, 30).expect("A popup map");
+    a.wait_until(
+        |s| s.keyboard_enters.last().copied() == Some(popup_id),
+        T,
+        "A popup keyboard focus",
+    )
+    .expect("A popup focus");
+    ctl_ok(&sess, &format!("synthetic-key {KEY_ESC} pressed"));
+    ctl_ok(&sess, &format!("synthetic-key {KEY_ESC} released"));
+    a.wait_popup_done(2, 1, T).expect("A popup dismissed");
+    a.wait_until(
+        |s| s.keyboard_enters.last().copied() == Some(a_toplevel_id),
+        T,
+        "A focus restored",
+    )
+    .expect("A focus restored");
+
+    // Same client, wrong seat object: serial was delivered on the primary seat.
+    let mut c = SurfaceClient::connect(&sess.socket_path, true).expect("connect C");
+    map_toplevel(&mut c, 31, GREEN, 80, 60).expect("map C toplevel");
+    let c_toplevel_id = c.surface_id(31).expect("C toplevel id");
+    ctl_ok(&sess, "synthetic-pointer-move 20 20");
+    c.wait_until(
+        |s| {
+            s.pointer_enters
+                .last()
+                .is_some_and(|(id, _, _)| *id == c_toplevel_id)
+        },
+        T,
+        "pointer over C toplevel",
+    )
+    .expect("pointer over C");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+    );
+    c.wait_until(|s| !s.pointer_buttons.is_empty(), T, "C button")
+        .expect("C button");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} released"),
+    );
+    c.pump(Duration::from_millis(10)).expect("C pump");
+    let serial_c = last_button_serial(&c);
+    let _ = open_popup(&mut c, 32, 31, &spec).expect("C popup");
+    c.popup_grab_on_extra_seat(32, serial_c)
+        .expect("send wrong-seat grab");
+    let (code, message) = c.wait_protocol_error(T).expect("wrong-seat grab error");
+    assert_eq!(code, 0, "xdg_popup.grab bad_grab: {message}");
+    drop(c);
+    sess.wait_status(
+        |s| s.get("active_connections").map(String::as_str) == Some("1"),
+        T,
+        "C disconnected, A remains",
+    );
+
+    // Serial reuse after a successful grab is rejected and consumes nothing
+    // else (offending client only).
+    let mut e = SurfaceClient::connect(&sess.socket_path, true).expect("connect E");
+    map_toplevel(&mut e, 21, YELLOW, 80, 60).expect("map E toplevel");
+    let e_toplevel_id = e.surface_id(21).expect("E toplevel id");
+    ctl_ok(&sess, "synthetic-pointer-move 20 20");
+    e.wait_until(
+        |s| {
+            s.pointer_enters
+                .last()
+                .is_some_and(|(id, _, _)| *id == e_toplevel_id)
+        },
+        T,
+        "pointer over E toplevel",
+    )
+    .expect("pointer over E");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+    );
+    e.wait_until(|s| !s.pointer_buttons.is_empty(), T, "E button")
+        .expect("E button");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} released"),
+    );
+    e.pump(Duration::from_millis(10)).expect("E pump");
+    let serial_e = last_button_serial(&e);
+    let _ = open_popup(&mut e, 22, 21, &spec).expect("E first popup");
+    e.popup_grab(22, serial_e).expect("first grab valid");
+    let _ = open_popup(&mut e, 23, 21, &spec).expect("E second popup");
+    e.popup_grab(23, serial_e).expect("send reused serial");
+    let (code, message) = e.wait_protocol_error(T).expect("reused serial error");
+    assert_eq!(code, 0, "xdg_popup.grab bad_grab: {message}");
+    drop(e);
+    sess.wait_status(
+        |s| s.get("active_connections").map(String::as_str) == Some("1"),
+        T,
+        "E disconnected, A remains",
+    );
+
+    // Unknown/stale nonzero serial is rejected too.
+    let mut f = SurfaceClient::connect(&sess.socket_path, true).expect("connect F");
+    map_toplevel(&mut f, 41, RED, 80, 60).expect("map F toplevel");
+    let _ = open_popup(&mut f, 42, 41, &spec).expect("F popup");
+    f.popup_grab(42, 0x7fff_ffff).expect("send stale serial");
+    let (code, message) = f.wait_protocol_error(T).expect("stale grab error");
+    assert_eq!(code, 0, "xdg_popup.grab bad_grab: {message}");
+    drop(f);
+    sess.wait_status(
+        |s| s.get("active_connections").map(String::as_str) == Some("1"),
+        T,
+        "F disconnected, A remains",
+    );
+
+    a.commit_solid(1, GREEN, 100, 80).expect("A continues");
+    wait_output(
+        &sess,
+        &expected_scene(&[OracleLayer::solid(0, 0, 100, 80, GREEN)]),
+        "A unaffected by rejected clients",
+    );
+    assert!(a.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn subsurface_parent_relative_stacking_pointer_and_recovery() {
+    let (mut sess, mut client) = launch_unmanaged(true);
+    map_toplevel(&mut client, 1, RED, 100, 80).expect("map root");
+    let red = expected_scene(&[OracleLayer::solid(0, 0, 100, 80, RED)]);
+    wait_output(&sess, &red, "root mapped");
+    let root_id = client.surface_id(1).expect("root id");
+    client.create_subsurface(2, 1).expect("child 2");
+    client.subsurface_set_position(2, 10, 10).expect("pos 2");
+    client.commit_solid(2, BLUE, 60, 50).expect("child 2 frame");
+    client.create_subsurface(3, 1).expect("child 3");
+    client.subsurface_set_position(3, 20, 10).expect("pos 3");
+    client
+        .commit_solid(3, GREEN, 40, 30)
+        .expect("child 3 frame");
+    client.commit_empty(1).expect("parent commit");
+    let blue_id = client.surface_id(2).expect("blue id");
+    let green_id = client.surface_id(3).expect("green id");
+    let stacked = expected_scene(&[
+        OracleLayer::solid(0, 0, 100, 80, RED),
+        OracleLayer::solid(10, 10, 60, 50, BLUE).clipped(0, 0, 100, 80),
+        OracleLayer::solid(20, 10, 40, 30, GREEN).clipped(0, 0, 100, 80),
+    ]);
+    wait_output(&sess, &stacked, "children above parent");
+
+    // place_below(parent): the opaque parent covers the below child.
+    client
+        .subsurface_place_below(2, 1)
+        .expect("place 2 below parent");
+    assert_output(&sess, &stacked, "reorder waits for parent commit");
+    client.commit_empty(1).expect("apply parent reorder");
+    let hidden_blue = expected_scene(&[
+        OracleLayer::solid(0, 0, 100, 80, RED),
+        OracleLayer::solid(20, 10, 40, 30, GREEN).clipped(0, 0, 100, 80),
+    ]);
+    wait_output(&sess, &hidden_blue, "below child hidden by opaque parent");
+    ctl_ok(&sess, "synthetic-pointer-move 15 15");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == root_id)
+            },
+            T,
+            "pointer hits parent not below child",
+        )
+        .expect("pointer parent");
+    ctl_ok(&sess, "synthetic-pointer-move 25 15");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == green_id)
+            },
+            T,
+            "pointer hits above sibling",
+        )
+        .expect("pointer green");
+
+    // place_above(parent) puts BLUE between parent and the existing above sibling.
+    client
+        .subsurface_place_above(2, 1)
+        .expect("place 2 above parent");
+    client.commit_empty(1).expect("apply parent reorder");
+    wait_output(&sess, &stacked, "above-parent sibling order");
+    ctl_ok(&sess, "synthetic-pointer-move 25 15");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == green_id)
+            },
+            T,
+            "pointer hits top green",
+        )
+        .expect("pointer green top");
+
+    // place_above(sibling): BLUE moves above GREEN.
+    client
+        .subsurface_place_above(2, 3)
+        .expect("place 2 above 3");
+    client.commit_empty(1).expect("apply sibling reorder");
+    let blue_over_green = expected_scene(&[
+        OracleLayer::solid(0, 0, 100, 80, RED),
+        OracleLayer::solid(20, 10, 40, 30, GREEN).clipped(0, 0, 100, 80),
+        OracleLayer::solid(10, 10, 60, 50, BLUE).clipped(0, 0, 100, 80),
+    ]);
+    wait_output(&sess, &blue_over_green, "blue above green");
+    ctl_ok(&sess, "synthetic-pointer-move 25 15");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == blue_id)
+            },
+            T,
+            "pointer hits top blue",
+        )
+        .expect("pointer blue top");
+
+    // place_below(parent) hides GREEN again.
+    client
+        .subsurface_place_below(3, 1)
+        .expect("place 3 below parent");
+    client.commit_empty(1).expect("apply parent reorder");
+    let green_below = expected_scene(&[
+        OracleLayer::solid(0, 0, 100, 80, RED),
+        OracleLayer::solid(10, 10, 60, 50, BLUE).clipped(0, 0, 100, 80),
+    ]);
+    wait_output(&sess, &green_below, "green below parent hidden");
+
+    // Moving GREEN above a sibling that is above parent crosses the boundary.
+    client
+        .subsurface_place_above(3, 2)
+        .expect("place 3 above 2");
+    client.commit_empty(1).expect("apply crossing reorder");
+    let crossing = expected_scene(&[
+        OracleLayer::solid(0, 0, 100, 80, RED),
+        OracleLayer::solid(10, 10, 60, 50, BLUE).clipped(0, 0, 100, 80),
+        OracleLayer::solid(20, 10, 40, 30, GREEN).clipped(0, 0, 100, 80),
+    ]);
+    wait_output(&sess, &crossing, "crossing above parent");
+    ctl_ok(&sess, "synthetic-pointer-move 25 15");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == green_id)
+            },
+            T,
+            "pointer hits green top after crossing",
+        )
+        .expect("pointer green top");
+
+    // place_below(sibling) moves GREEN below BLUE while staying above parent.
+    client
+        .subsurface_place_below(3, 2)
+        .expect("place 3 below 2");
+    client.commit_empty(1).expect("apply sibling reorder");
+    let final_scene = expected_scene(&[
+        OracleLayer::solid(0, 0, 100, 80, RED),
+        OracleLayer::solid(20, 10, 40, 30, GREEN).clipped(0, 0, 100, 80),
+        OracleLayer::solid(10, 10, 60, 50, BLUE).clipped(0, 0, 100, 80),
+    ]);
+    wait_output(&sess, &final_scene, "sibling order below blue");
+
+    // Worker replacement restores the exact relative stacking and hit regions.
+    let epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch + 1, T);
+    sess.wait_output_raw(epoch + 1, &final_scene, T, "stacking restored after kill");
+    ctl_ok(&sess, "synthetic-pointer-move 25 15");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == green_id)
+            },
+            T,
+            "pointer hit after recovery",
+        )
+        .expect("pointer after recovery");
+
+    client.destroy_subsurface(3).expect("destroy green");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, RED),
+            OracleLayer::solid(10, 10, 60, 50, BLUE).clipped(0, 0, 100, 80),
+        ]),
+        "green destroyed",
+    );
+    client.destroy_subsurface(2).expect("destroy blue");
+    wait_output(&sess, &red, "all subsurfaces removed");
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn locked_and_unlocked_synchronized_hierarchy_commits_are_atomic() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = SurfaceClient::connect(&sess.socket_path, false).expect("connect client");
+    for label in 10..41usize {
+        map_toplevel(&mut client, label, RED, 16, 16).expect("fill layer");
+    }
+    let red_scene = expected_scene(&[OracleLayer::solid(0, 0, 16, 16, RED)]);
+    wait_output(&sess, &red_scene, "31 ordinary layers");
+    // Unmapped parent + synchronized child would add two layers over 31.
+    client
+        .create_toplevel(1, "pikes.atomic.parent")
+        .expect("parent toplevel");
+    client.commit_empty(1).expect("parent initial commit");
+    client.wait_configure(1, 1, T).expect("parent configure");
+    client.ack_latest_configure(1).expect("parent ack");
+    client.create_subsurface(2, 1).expect("child subsurface");
+    client
+        .subsurface_set_position(2, 10, 10)
+        .expect("child pos");
+    let unlocked_before = sess.status();
+    let rejected_before = unlocked_before["rejected_commits"].clone();
+    let commits_before_unlocked = unlocked_before["commits"].clone();
+    client.commit_solid(2, GREEN, 50, 40).expect("child staged");
+    client
+        .commit_solid(1, BLUE, 100, 80)
+        .expect("parent + child commit");
+    wait_quiet(&sess, "unlocked rejection");
+    assert_output(&sess, &red_scene, "unlocked atomic rejection");
+    let st = sess.status();
+    assert_eq!(
+        st["rejected_commits"],
+        (rejected_before.parse::<u64>().unwrap() + 1).to_string(),
+        "unlocked rejection counted"
+    );
+    assert_eq!(st["commits"], commits_before_unlocked);
+
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock client");
+    lock.request_lock().expect("request lock");
+    let engaging = sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "engaging"),
+        T,
+        "engaging",
+    );
+    let lock_scene = expected_scene(&[OracleLayer::solid(0, 0, 320, 240, LOCK_COL)]);
+    let commits_engaging = engaging["commits"].clone();
+    let hidden_engaging = engaging["hidden_commits"].clone();
+    let rejected_engaging = engaging["rejected_commits"].clone();
+    client.commit_solid(2, GREEN, 50, 40).expect("child staged");
+    client
+        .commit_solid(1, BLUE, 100, 80)
+        .expect("parent + child locked");
+    wait_quiet(&sess, "engaging rejection");
+    let blank = expected_scene(&[OracleLayer::solid(0, 0, 320, 240, [0, 0, 0, 0xFF])]);
+    assert_output(&sess, &blank, "engaging atomic rejection blank");
+    let st = sess.status();
+    assert_eq!(st["commits"], commits_engaging);
+    assert_eq!(st["hidden_commits"], hidden_engaging);
+    assert_eq!(
+        st["rejected_commits"],
+        (rejected_engaging.parse::<u64>().unwrap() + 1).to_string()
+    );
+
+    lock.get_lock_surface().expect("lock surface");
+    let configure = lock.wait_lock_configure(T).expect("lock configure");
+    lock.ack_configure(configure.serial).expect("lock ack");
+    lock.commit_lock_solid(LOCK_COL, 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked");
+    wait_output(&sess, &lock_scene, "locked scene");
+    let locked_before = sess.status();
+    let commits_locked = locked_before["commits"].clone();
+    let hidden_locked = locked_before["hidden_commits"].clone();
+    let rejected_locked = locked_before["rejected_commits"].clone();
+    client.commit_solid(2, GREEN, 50, 40).expect("child staged");
+    client
+        .commit_solid(1, BLUE, 100, 80)
+        .expect("parent + child locked");
+    wait_quiet(&sess, "locked rejection");
+    assert_output(
+        &sess,
+        &lock_scene,
+        "locked atomic rejection keeps lock scene",
+    );
+    let st = sess.status();
+    assert_eq!(st["commits"], commits_locked);
+    assert_eq!(st["hidden_commits"], hidden_locked);
+    assert_eq!(
+        st["rejected_commits"],
+        (rejected_locked.parse::<u64>().unwrap() + 1).to_string()
+    );
+
+    // Lost is the same locked branch: still all-or-nothing and fail-closed.
+    lock.destroy_lock().expect("destroy lock while locked");
+    let _ = lock.wait_protocol_error(T).expect("invalid_destroy");
+    let lost = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("lock_retain_on_loss").is_some_and(|v| v == "1")
+        },
+        T,
+        "lost with retained lock",
+    );
+    let commits_lost = lost["commits"].clone();
+    let hidden_lost = lost["hidden_commits"].clone();
+    let rejected_lost = lost["rejected_commits"].clone();
+    client.commit_solid(2, GREEN, 50, 40).expect("child staged");
+    client
+        .commit_solid(1, BLUE, 100, 80)
+        .expect("parent + child lost");
+    wait_quiet(&sess, "lost rejection");
+    assert_output(&sess, &lock_scene, "lost atomic rejection keeps lock scene");
+    let st = sess.status();
+    assert_eq!(st["commits"], commits_lost);
+    assert_eq!(st["hidden_commits"], hidden_lost);
+    assert_eq!(
+        st["rejected_commits"],
+        (rejected_lost.parse::<u64>().unwrap() + 1).to_string()
+    );
+    sess.quit();
+}
+
+#[test]
+fn locked_snapshot_budget_exhaustion_is_atomic_and_unlocks_cleanly() {
+    let lock_and_blank = 320u64 * 240 * 4 * 2;
+    let parent_bytes = 100u64 * 80 * 4;
+    let budget = lock_and_blank + parent_bytes + 1024;
+    let mut sess = SessionProc::launch_with_snapshot_budget(1000, 3000, None, Some(budget));
+    sess.wait_epoch_running(1, T);
+    let mut client = SurfaceClient::connect(&sess.socket_path, false).expect("connect client");
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T).expect("lock");
+    lock.wait_locked(T).expect("locked");
+    let lock_scene = expected_scene(&[OracleLayer::solid(0, 0, 320, 240, LOCK_COL)]);
+    wait_output(&sess, &lock_scene, "locked scene");
+    client
+        .create_toplevel(1, "pikes.budget.parent")
+        .expect("parent toplevel");
+    client.commit_empty(1).expect("parent initial commit");
+    client.wait_configure(1, 1, T).expect("parent configure");
+    client.ack_latest_configure(1).expect("parent ack");
+    client.create_subsurface(2, 1).expect("child subsurface");
+    client
+        .subsurface_set_position(2, 10, 10)
+        .expect("child pos");
+    let before = sess.status();
+    let live_before = before["live_snapshot_bytes"].clone();
+    let rejected_before = before["rejected_commits"].clone();
+    let hidden_before = before["hidden_commits"].clone();
+    let commits_before = before["commits"].clone();
+    client.commit_solid(2, GREEN, 50, 40).expect("child staged");
+    client
+        .commit_solid(1, BLUE, 100, 80)
+        .expect("parent + child budget");
+    wait_quiet(&sess, "snapshot budget rejection");
+    assert_output(&sess, &lock_scene, "budget rejection keeps lock scene");
+    let st = sess.status();
+    assert_eq!(st["live_snapshot_bytes"], live_before);
+    assert_eq!(st["hidden_commits"], hidden_before);
+    assert_eq!(st["commits"], commits_before);
+    assert_eq!(
+        st["rejected_commits"],
+        (rejected_before.parse::<u64>().unwrap() + 1).to_string()
+    );
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked",
+    );
+    // Rejected synchronized parent+child left no ordinary layer behind.
+    wait_output(&sess, &expected_scene(&[]), "no partial ordinary layers");
     assert!(client.protocol_error().is_none());
     sess.quit();
 }

@@ -247,6 +247,10 @@ pub struct SurfaceState {
     pub pointer_buttons: Vec<(u32, u32, bool)>,
     pub keyboard_enters: Vec<u32>,
     pub keyboard_leaves: Vec<u32>,
+    pub keyboard_enter_keys: Vec<(u32, Vec<u8>)>,
+    pub keyboard_keys: Vec<(u32, u32, bool)>,
+    pub keyboard_modifiers: Vec<(u32, u32)>,
+    pub keyboard_repeat: Option<(i32, i32)>,
     pub released: u64,
     pub callbacks_done: Vec<u64>,
 }
@@ -461,11 +465,31 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for SurfaceState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, .. } => {
-                state.keyboard_enters.push(surface.id().protocol_id());
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
+                let id = surface.id().protocol_id();
+                state.keyboard_enters.push(id);
+                state.keyboard_enter_keys.push((id, keys));
             }
             wl_keyboard::Event::Leave { surface, .. } => {
                 state.keyboard_leaves.push(surface.id().protocol_id());
+            }
+            wl_keyboard::Event::Key {
+                serial,
+                key,
+                state: key_state,
+                ..
+            } => state.keyboard_keys.push((
+                serial,
+                key,
+                matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed)),
+            )),
+            wl_keyboard::Event::Modifiers {
+                serial,
+                mods_depressed,
+                ..
+            } => state.keyboard_modifiers.push((serial, mods_depressed)),
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.keyboard_repeat = Some((rate, delay));
             }
             _ => {}
         }
@@ -509,6 +533,7 @@ pub struct SurfaceClient {
     buffers: Vec<wl_buffer::WlBuffer>,
     surfaces: BTreeMap<usize, ClientSurface>,
     seat: Option<wl_seat::WlSeat>,
+    extra_seat: Option<wl_seat::WlSeat>,
     _pointer: Option<wl_pointer::WlPointer>,
     _keyboard: Option<wl_keyboard::WlKeyboard>,
 }
@@ -536,15 +561,18 @@ impl SurfaceClient {
         let shm: wl_shm::WlShm = globals
             .bind(&qh, 1..=1, ())
             .map_err(|e| format!("bind shm: {e:?}"))?;
-        let (seat, pointer, keyboard) = if with_seat {
+        let (seat, extra_seat, pointer, keyboard) = if with_seat {
             let seat: wl_seat::WlSeat = globals
                 .bind(&qh, 5..=5, ())
                 .map_err(|e| format!("bind wl_seat: {e:?}"))?;
+            let extra_seat: wl_seat::WlSeat = globals
+                .bind(&qh, 5..=5, ())
+                .map_err(|e| format!("bind extra wl_seat: {e:?}"))?;
             let keyboard = seat.get_keyboard(&qh, ());
             let pointer = seat.get_pointer(&qh, ());
-            (Some(seat), Some(pointer), Some(keyboard))
+            (Some(seat), Some(extra_seat), Some(pointer), Some(keyboard))
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let pool_size = 1024 * 1024;
         let file = make_memfd("pikes-surface-client-shm", pool_size as u64);
@@ -567,6 +595,7 @@ impl SurfaceClient {
             buffers: Vec::new(),
             surfaces: BTreeMap::new(),
             seat,
+            extra_seat,
             _pointer: pointer,
             _keyboard: keyboard,
         })
@@ -946,15 +975,25 @@ impl SurfaceClient {
     }
 
     pub fn popup_grab(&mut self, label: usize, serial: u32) -> Result<(), String> {
+        self.popup_grab_on_seat(label, serial, false)
+    }
+
+    pub fn popup_grab_on_extra_seat(&mut self, label: usize, serial: u32) -> Result<(), String> {
+        self.popup_grab_on_seat(label, serial, true)
+    }
+
+    fn popup_grab_on_seat(&mut self, label: usize, serial: u32, extra: bool) -> Result<(), String> {
         let popup = self
             .surfaces
             .get(&label)
             .and_then(|entry| entry.popup.clone())
             .ok_or_else(|| format!("popup {label} missing"))?;
-        let seat = self
-            .seat
-            .clone()
-            .ok_or_else(|| "client has no seat".to_string())?;
+        let seat = if extra {
+            self.extra_seat.clone()
+        } else {
+            self.seat.clone()
+        }
+        .ok_or_else(|| "client has no seat".to_string())?;
         popup.grab(&seat, serial);
         self.flush()
     }
@@ -1364,6 +1403,22 @@ impl SurfaceClient {
 
     pub fn keyboard_leaves(&self) -> &[u32] {
         &self.state.keyboard_leaves
+    }
+
+    pub fn keyboard_enter_keys(&self) -> &[(u32, Vec<u8>)] {
+        &self.state.keyboard_enter_keys
+    }
+
+    pub fn keyboard_keys(&self) -> &[(u32, u32, bool)] {
+        &self.state.keyboard_keys
+    }
+
+    pub fn keyboard_modifiers(&self) -> &[(u32, u32)] {
+        &self.state.keyboard_modifiers
+    }
+
+    pub fn keyboard_repeat(&self) -> Option<(i32, i32)> {
+        self.state.keyboard_repeat
     }
 
     pub fn released(&self) -> u64 {

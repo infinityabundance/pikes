@@ -614,8 +614,10 @@ impl SessionState {
                 layer.tile_height = layer.height.max(1);
             }
         }
+        let (layer_w, layer_h) = (layer.width, layer.height);
         match self.core.reduce(Event::RetainCommit { layer }) {
             Ok(effects) => {
+                self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
                 if let Some(candidate) = candidate {
                     self.wm = candidate;
                     self.record_window_map(key);
@@ -698,6 +700,7 @@ impl SessionState {
         }
         let visible = wm_ref.is_visible(key) && tile.is_some_and(|tile| !tile.is_empty());
         let desired = self.wm_visible_layers_for(wm_ref, &[layer]);
+        let (layer_w, layer_h) = (layer.width, layer.height);
         let before_generation = self.core.scene_generation;
         let before_coalesced = self.core.scene_coalesced;
         let result = self.core.reduce(Event::WmTransaction {
@@ -708,6 +711,7 @@ impl SessionState {
         });
         match result {
             Ok(effects) => {
+                self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
                 if let Some(candidate) = candidate {
                     self.wm = candidate;
                     self.record_window_map(key);

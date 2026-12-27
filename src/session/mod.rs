@@ -1039,7 +1039,8 @@ pub struct SessionState {
     pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
     pub(crate) hierarchy: surface::SurfaceHierarchy,
     pub(crate) staged_commits: Vec<StagedCommit>,
-    pub(crate) user_serials: VecDeque<u32>,
+    /// Bounded input-serial ownership records (connection/seat/surface).
+    pub(crate) input_serials: VecDeque<wayland::InputSerialRecord>,
     pub(crate) next_hierarchy_order: u64,
     pub(crate) layer_records: std::collections::HashMap<ObjectId, LayerSurfaceRecord>,
     /// Authority-owned ext-session-lock state (M1.4). Lock state survives
@@ -1099,6 +1100,8 @@ pub struct SessionState {
     hidden_commits: u64,
     pub(crate) keyboards: Vec<wayland::KeyboardRecord>,
     pub(crate) pointers: Vec<wayland::PointerRecord>,
+    /// Live `wl_seat` objects owned by each accepted connection.
+    pub(crate) seat_bindings: Vec<(ObjectId, ConnectionId)>,
     seat_objects: u32,
     synthetic_input_events: u64,
     synthetic_input_ignored: u64,
@@ -4830,10 +4833,7 @@ impl SessionState {
                             clip: ClipRect::NONE,
                         };
                         self.snapshots.insert(snapshot_id, entry);
-                        if let Some(node) = self.hierarchy.nodes.get_mut(&key) {
-                            node.mapped = true;
-                            node.buffer_size = Some((width, height));
-                        }
+                        let (layer_w, layer_h) = (layer.width, layer.height);
                         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked
                         {
                             // Ordinary client commits while locked retain state
@@ -4845,6 +4845,7 @@ impl SessionState {
                                 let was_new = !self.window_ids.contains_key(&key);
                                 match self.core.reduce(Event::RetainCommit { layer }) {
                                     Ok(effects) => {
+                                        self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
                                         if was_new {
                                             self.record_window_map(key);
                                         }
@@ -4908,6 +4909,7 @@ impl SessionState {
                             });
                             match result {
                                 Ok(effects) => {
+                                    self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
                                     self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
                                     if let Some(seq) = effects.iter().find_map(|e| match e {
                                         Effect::Committed { seq } => Some(*seq),
@@ -4950,6 +4952,7 @@ impl SessionState {
                         let effects_result = self.core.reduce(Event::Commit { layer });
                         match effects_result {
                             Ok(effects) => {
+                                self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
                                 if was_new_window {
                                     self.record_window_map(key);
                                 }
@@ -5699,7 +5702,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         decoration_records: std::collections::HashMap::new(),
         hierarchy: surface::SurfaceHierarchy::default(),
         staged_commits: Vec::new(),
-        user_serials: VecDeque::new(),
+        input_serials: VecDeque::new(),
         next_hierarchy_order: 1,
         layer_records: std::collections::HashMap::new(),
         lock_phase: SessionLockPhase::Unlocked,
@@ -5744,6 +5747,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         hidden_commits: 0,
         keyboards: Vec::new(),
         pointers: Vec::new(),
+        seat_bindings: Vec::new(),
         seat_objects: 0,
         synthetic_input_events: 0,
         synthetic_input_ignored: 0,
@@ -6219,7 +6223,7 @@ mod tests {
             decoration_records: std::collections::HashMap::new(),
             hierarchy: surface::SurfaceHierarchy::default(),
             staged_commits: Vec::new(),
-            user_serials: VecDeque::new(),
+            input_serials: VecDeque::new(),
             next_hierarchy_order: 1,
             layer_records: std::collections::HashMap::new(),
             lock_phase: SessionLockPhase::Unlocked,
@@ -6264,6 +6268,7 @@ mod tests {
             hidden_commits: 0,
             keyboards: Vec::new(),
             pointers: Vec::new(),
+            seat_bindings: Vec::new(),
             seat_objects: 0,
             synthetic_input_events: 0,
             synthetic_input_ignored: 0,

@@ -73,6 +73,8 @@ runtime accelerated behavior is implemented.
     client-side negotiation are supported through the single authority surface
     hierarchy in §39; invalid parents/positioners/geometry/grab serials post the
     normative protocol errors only (never terminate clients for valid popups).
+    Popup grab serials are owned per connection/seat/surface and single-use;
+    grabbing popups take keyboard focus (see §39).
   - `xdg_toplevel` title/app_id/move/resize/state requests are accepted and
     ignored (fullscreen/tiled handling in §21). Destroying an `xdg_surface`
     while its toplevel role record still exists posts the `xdg_surface`
@@ -6119,11 +6121,12 @@ default presentation paths are unchanged.
   `pikes` (app_id `pikes`, min=max 1280×720) and presents already-composed
   XRGB8888 frames through two double-buffered memfd `wl_shm` buffers
   (2×1280×720×4 bytes), attaching/damaging/committing the surface and tracking
-  `wl_buffer.release`. Temporary parent backpressure (`WouldBlock`/`EWOULDBLOCK`
-  on commit/flush/buffer wait) is classified as pending and retried through the
-  bounded parent event loop (2 s flush / 2 s free-buffer bounds); only a
-  genuine protocol/parent error, bounded timeout, epoch loss or intentional
-  close is terminal. Parent `xdg_toplevel.close` (or the local
+  `wl_buffer.release`. Frame presentation to the parent is **asynchronous and
+  nonblocking**: `present_frame` never waits for a parent frame callback,
+  buffer release or flush; `WouldBlock` and a full buffer queue are retained as
+  pending state and pumped from the worker's idle parent-event loop. Only a
+  genuine protocol/parent error, closed writer, epoch loss or intentional close
+  is terminal. Parent `xdg_toplevel.close` (or the local
   Ctrl+Alt+Escape escape inside the focused nested window) is an **intentional
   presenter termination** (`presenter_close` / `escape`), reported as
   `Message::Error` code `ERROR_CODE_PRESENTER_CLOSED`; the authority fences
@@ -6205,6 +6208,42 @@ closed). When the parent lacks the protocol the worker logs
 still covered by unit tests and the guest receipt records presence/absence
 honestly.
 
+**Hidden-presenter liveness vs presentation progress (D116).** Worker health
+and parent presentation progress are separate. The worker always completes IPC
+composition/headless output/publication promptly even when the parent withholds
+callbacks/buffer releases; authority stall detection remains based on worker
+IPC completion/progress (`--worker-stall-ms`, default 500 ms), never on parent
+acknowledgement. Parent presentation progress is tracked independently by the
+nested presenter: at most two parent frame callbacks are outstanding and every
+submitted frame requests one; a submission requires a free parent SHM buffer,
+callback capacity and a non-WouldBlock flush, otherwise the composed frame
+becomes the single latest pending frame (fixed one-frame buffer, newer frames
+coalesced/replaced, bounded) and is pumped from the worker idle loop. Lack of a
+parent `wl_surface.frame` callback for the latest submitted frame for 2000 ms
+is logged as an informational `parent_visibility state=hidden` transition
+(and a later parent callback as `state=visible`); this is never a failure,
+restart, epoch advance, authority stall or outer-window recreation trigger.
+Buffer release alone is **not** treated as presentation progress: the guest
+Hyprland parent releases a hidden surface's buffer while withholding its frame
+callback, so callback progress is the visibility signal. While hidden the
+nested presenter retains the latest composed frame pending (coalescing newer
+inner updates), retains the authoritative inner scene/headless output, and
+submits the latest pending frame after showing causes the withheld callback to
+arrive. A real worker SIGKILL while hidden uses the normal immediate failure
+path (new epoch/worker and new outer window; latest inner content restored
+byte-exact on the same accepted connections). `parent_acknowledged` evidence
+(D108) is an informational current-epoch observation: once a parent
+callback/release is observed for the presenter epoch it remains reported for
+that epoch (reset on worker replacement); it never claims the latest frame was
+displayed and never promotes to parent/physical presentation confirmation.
+Deterministic unit tests cover the pure hidden/visible transition and the
+WouldBlock flush/socketpair recovery; the guest court hides the outer window
+(parent workspace switch) beyond the 2 s court stall interval with two
+repeated hide/show cycles, nine animated deterministic inner update frames per
+cycle, byte-exact latest content on show, bounded pending/coalesced counters,
+1.2 s idle authority/worker CPU tick and RSS sampling, unchanged
+epoch/PID/window identity, and a SIGKILL-while-hidden recovery case.
+
 **Presentation evidence levels (D108).** Evidence uses five distinct,
 precisely scoped levels: `accepted` (authority scene transaction committed),
 `worker_confirmed` (worker local composition + submission completed and
@@ -6281,6 +6320,15 @@ pixel comparison against the inner headless output). The scenario sequence:
    press/release routing; switch workspace `Alt+2`/`Alt+1`, focus `Alt+L`,
    float `Alt+F` (exact `213,120,853,480` 2/3 centered rect), fullscreen
    `Alt+Return` (`0,0,1280,720`) and outer-vs-inner compare.
+   Hidden liveness follows: hide the nested window by switching the parent
+   workspace for two repeated hide/show cycles; while hidden drive nine
+   deterministic inner frames per cycle, verify the worker logs the hidden
+   transition, pending stays one coalesced frame, epoch/PID/restart counters and
+   outer window identity are unchanged, wait past the 2 s authority stall
+   interval, sample idle CPU ticks/RSS, then show again and assert the outer
+   window shows the latest inner frame byte-exact; finally SIGKILL the worker
+   while hidden and verify immediate recovery/restore of the latest inner
+   content with preserved inner connections/PIDs.
 3. Kill the worker while idle, while active after a typing/commit trigger,
    and while recovering/paused (`restore_pause` with marker); each time wait
    for a new worker PID/epoch with `restoring=0`, input source reattached with
@@ -6325,7 +6373,7 @@ pixel comparison against the inner headless output). The scenario sequence:
    authority FD/RSS sampled; built-in `max_seconds` timeout bounds the run;
    guest artifacts are copied to `lab/artifacts/nested-court-*`
    (`receipt.txt`, `summary.txt`, `guest-out/nested-session-transcript.txt`,
-   `authority.err`, 17 PNG screenshots).
+   `authority.err`, PNG screenshots including hidden/visible cycles).
 
 **Honest non-claims.** The parent is a synthetic guest-local Hyprland 0.57.2
 with llvmpipe and virtio-gpu (QEMU TCG), not a physical GPU/KMS/scanout or a
@@ -6344,8 +6392,11 @@ and release-on-close are real guest evidence there; parents lacking the
 protocol take the honest no-global-inhibition path (protocol lifecycle still
 unit-tested), and real seat-capability hotplug removal, real parent
 backpressure induction and old-worker SIGSTOP resumption are not induced in
-the guest (covered by pure/unit/socketpair and deterministic stale-connection
-regression tests instead). Full 100k-recovery suites are not claimed to cover
+guest (covered by pure/unit/socketpair and deterministic stale-connection
+regression tests instead); the hidden-parent case is induced through a real
+parent workspace switch (not every occlusion/minimize/unmap policy) and CPU
+bounds are guest TCG regression observations, not hardware real-time claims.
+Full 100k-recovery suites are not claimed to cover
 the nested feature; bounded default/Fault courts, six worker SIGKILLs across
 five scenario boundaries plus two intentional closes/explicit restarts per
 guest run are the nested evidence.
@@ -6370,8 +6421,9 @@ guest run are the nested evidence.
   pixels, stacking, clipping and geometry without client reconnection.
 - **Flattening and stacking order:** background < bottom layer surfaces <
   regular toplevel roots in unmanaged ascending-`SurfaceKey` or WM visible
-  order, each immediately followed by its subsurface tree in child stacking
-  order < all mapped xdg popups associated with placed roots in creation order
+  order, each immediately followed by its parent-relative subsurface tree
+  (below-parent children, parent, above-parent children; recursive) < all
+  mapped xdg popups associated with placed roots in creation order
   (parent before nested child, later sibling above earlier; a popup and its
   subsurface tree follow its own node) < top < overlay layer surfaces. Popups
   are never WM windows; `lock_active`/lock scenes override all ordinary
@@ -6406,16 +6458,26 @@ guest run are the nested evidence.
   positioner, emits `repositioned(token)` then a new popup+surface configure;
   the new position applies only after ack. Reactive popups are reconstrained
   after accepted WM/layout scene changes (new configure; applied on ack).
-  `grab` validates a non-zero serial recorded from a recent user input event
-  (keyboard/pointer button/enter; bounded ring of 32) and requires the popup
-  unmapped/not dismissed, parent mapped and, for nested popups, parent popup
-  grabbing; otherwise `invalid_grab` (code 0). An active grab captures pointer
-  enter/motion/button/axis through the topmost mapped grabbing popup (local
-  coordinates may fall outside the popup rect); keyboard focus stays on the
-  toplevel. Outside pointer press dismisses grabbing popups from the top while
-  the pointer is outside each popup rect (the dismissing press is consumed),
-  Escape dismisses all grabbing popups (consumed), and input is restored to
-  the underlying surface. **Deviations/limits:** `set_parent_size`/
+  `grab` validates a non-zero serial recorded when the authority delivered an
+  input event (keyboard enter/key, pointer enter/button) to a specific client
+  connection and surface through a specific bound `wl_seat` object (bounded 32
+  records). The requesting popup's connection must own the serial record, the
+  `seat` argument must be that client's live `wl_seat` object and the exact
+  seat that delivered the event (seat capability ownership), and the serial is
+  consumed on successful grab (single-use; reused, stale/unknown and
+  cross-client/wrong-seat serials raise `invalid_grab`/bad_grab code 0 on the
+  offending popup only). The popup must be unmapped/not dismissed, parent
+  mapped and, for nested popups, parent popup grabbing; otherwise
+  `invalid_grab` (code 0). An active grab captures pointer enter/motion/button/
+  axis through the topmost mapped grabbing popup (local coordinates may fall
+  outside the popup rect) and gives that topmost mapped grabbing popup wl_keyboard
+  focus (`enter`/`leave`/`key`/`modifiers` focus, including nested popup chain
+  topmost); the parent toplevel receives `leave` and regains focus with an
+  accurate held-keys `enter` when the grab ends. Outside pointer press dismisses
+  grabbing popups from the top while the pointer is outside each popup rect
+  (the dismissing press is consumed), Escape dismisses all grabbing popups
+  (consumed), and input is restored to the underlying surface; lock clears
+  grabs/focus to lock-only input. **Deviations/limits:** `set_parent_size`/
   `set_parent_configure` are validated but not used for future-state constraints;
   reactive reconstrain is triggered by accepted layout/scene changes (not a
   continuous monitor scan); outside-click dismissal consumes the click; no
@@ -6432,11 +6494,17 @@ guest run are the nested evidence.
   double-buffered via Smithay cached state (parent-commit timing while sync;
   next child commit when desync). Subsurfaces always compose above their
   parent in child order; new children stack top-most; `place_above`/
-  `place_below` validate sibling/parent references (`bad_surface`) and reorder
-  siblings, applied by the next hierarchy scene commit (parent bufferless
-  commit included). A sibling reference is required for relative reorder;
-  reference==parent clamps to the bottom of the children stack (parent remains
-  bottom). Nested subsurface trees are supported up to depth 4. Positioning is
+  `place_above`/
+  `place_below` validate sibling/parent references (`bad_surface`) and update
+  the parent-relative order on the next hierarchy scene commit (parent
+  bufferless commit included): each node keeps an ordered child list plus a
+  parent marker, so children before the marker compose below the parent surface
+  and children from the marker compose above it; `place_above`/`place_below`
+  with reference==parent place the child immediately above/below the parent,
+  and sibling references reorder within the below or above group (moving above
+  an above-parent sibling crosses to above parent; moving below a below-parent
+  sibling stays below). New children start above the parent in child order.
+  Nested subsurface trees are supported up to depth 4. Positioning is
   relative to the parent surface's buffer origin (window geometry offsets move
   the parent window origin; child coordinates stay in parent buffer space).
   Children are clipped to the parent's window rectangle intersected with the
@@ -6497,10 +6565,23 @@ guest run are the nested evidence.
   exact pixels. Grabbing popups are dismissed on workspace switch/focus loss.
   Worker failure/replacement restores the complete flattened hierarchy from
   the authority scene with unchanged accepted connection identity and exact
-  oracle pixels. All rejection paths release snapshots/buffers and complete
-  or retain frame callbacks according to visible/hidden commit rules; bound
-  queues/nodes/pre-role pending edges prevent leaks.
-- **Tests and budget:** default `tests/surface_hierarchy.rs` (12 tests: popup
+  oracle pixels. **Atomic hierarchy commits (D115):** a root commit and its
+  synchronized subsurface batch are validated/installed as one all-or-nothing
+  unit in both unlocked and locked (`Engaging`/`Locked`/`Lost`) states:
+  snapshot acquisition, candidate hierarchy, mapped-node flags and geometry
+  are staged, and `RetainCommits` validates every layer and the aggregate
+  `MAX_LAYERS` budget before mutating the retained ordinary scene. Resource
+  exhaustion (layer limit or snapshot budget) rejects the whole synchronized
+  parent+child commit: zero individual layers are retained, no half hierarchy
+  is installed, the secure lock scene/output and commit counters are unchanged,
+  new snapshots are released and callbacks complete immediately; after unlock
+  (or with room) a fresh commit succeeds. Content-only commits of an
+  already-mapped toplevel take a clone-free fast path (no hierarchy/WM clone)
+  while structural/geometry commits still use the validated candidate. All
+  rejection paths release snapshots/buffers and complete or retain frame
+  callbacks according to visible/hidden commit rules; bound queues/nodes/
+  pre-role pending edges prevent leaks.
+- **Tests and budget:** default `tests/surface_hierarchy.rs` (16 tests: popup
   anchor/gravity/offset/flip/slide/resize matrix, configure/ack errors,
   recreate/reposition/ack, nested chain/stacking/parent-destroy popup_done,
   pointer grab/outside click/Escape/parent unmap, independent clipped/scrolled
@@ -6512,5 +6593,10 @@ guest run are the nested evidence.
   `./lab/run surface-hierarchy-court` (repeated worker SIGKILL recovery cycles,
   exact oracle pixels, unchanged connections/PIDs, FD/RSS bounds, artifact).
   D112 is the single deliberate measured authority/deployment budget revision
-  for this essential interoperability work; clipboard transfer remains a
-  separate follow-up and is not faked.
+  for this essential interoperability work; D113–D115 added popup grab serial
+  ownership/keyboard focus, parent-relative subsurface stacking and atomic
+  locked/unlocked synchronized hierarchy admission (with a clone-free
+  content-only fast path), and D116 added asynchronous hidden-presenter
+  liveness, all without a further ceiling revision (consolidated within
+  1,199 nested-presenter SLOC). Clipboard transfer remains a separate
+  follow-up and is not faked.

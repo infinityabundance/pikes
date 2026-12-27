@@ -393,8 +393,8 @@ Observed facts:
 | Capability | Pinned fixture evidence | Lab execution status |
 |---|---|---|
 | Clipboard transfer | `plugins/clipboard/{Clipboard.qml,capture.sh,persist.sh}` uses `wl-paste`/`wl-copy`; both missing in pinned image | **OPEN** — no end-to-end transfer probe; Pikes has no `wl_data_device` transfer |
-| Subsurface composition | No direct shell QML use observed; real toolkits/apps depend on `wl_subcompositor`; Pikes now implements minimal synchronized/desynchronized wl_subsurface (D109) | **IMPLEMENTED minimal subset** — deterministic real-client sync/desync/position/stacking/clipping/destroy/role/cycle/limit/worker-recovery probes in `tests/surface_hierarchy.rs` + `./lab/run surface-hierarchy-court`; full unmodified toolkit/shell composition probe and layer-shell subsurface composition remain **OPEN** |
-| xdg popups/window geometry/client-side decoration | Stock apps/toolkits depend on `xdg_popup`, `set_window_geometry`, `xdg-decoration`; reviewer P0/P1 reported app termination/ignored geometry/absent negotiation | **IMPLEMENTED minimal subset (D109–D111)** — real SHM-client deterministic positioner/configure/ack/grab/dismissal/nested-chain/reposition/parent-retirement, shadow/geometry/input/oracle, client-side-only decoration tests and ignored recovery court; real unmodified GTK/Qt/Firefox suite not run; no SSD/toolkit; clipboard remains OPEN |
+| Subsurface composition | No direct shell QML use observed; real toolkits/apps depend on `wl_subcompositor`; Pikes now implements minimal synchronized/desynchronized wl_subsurface with parent-relative below/above stacking (D109/D114) | **IMPLEMENTED minimal subset** — deterministic real-client sync/desync/position/parent-relative stacking/clipping/destroy/role/cycle/limit/worker-recovery probes in `tests/surface_hierarchy.rs` (16/16 incl. below/above opaque parent, pointer hits, recovery) + `./lab/run surface-hierarchy-court`; full unmodified toolkit/shell composition probe and layer-shell subsurface composition remain **OPEN** |
+| xdg popups/window geometry/client-side decoration | Stock apps/toolkits depend on `xdg_popup`, `set_window_geometry`, `xdg-decoration`; reviewer P0/P1 reported app termination/ignored geometry/absent negotiation/grab ownership | **IMPLEMENTED minimal subset (D109–D111, D113)** — real SHM-client deterministic positioner/configure/ack/serial-owned grab/dismissal/nested-chain/reposition/parent-retirement, popup keyboard focus with parent leave/held-key restore, shadow/geometry/input/oracle, client-side-only decoration tests and ignored recovery court; real unmodified GTK/Qt/Firefox suite not run; no SSD/toolkit; clipboard remains OPEN |
 | Global shortcuts | `shell.qml:1886` + `default/omarchy/shortcuts` + Quickshell `_GlobalShortcuts` → `hyprland_global_shortcuts_manager_v1` | **OPEN** — requires unmodified stock shell execution |
 | Focus grab | `PopupCard.qml:89`, `DockWindow.qml:395` → `hyprland_focus_grab_manager_v1` | **OPEN** — requires unmodified shell dock/popup focus probe |
 | Night light | `nightlight/Service.qml:51,60` + `hyprctl hyprsunset`; `hyprsunset` missing in image | **OPEN** — requires renderer/backend color transform probe |
@@ -463,13 +463,19 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   full decoration/toolkit,
   gradients/animations/rules/monitors, or Omarchy shell/IPC/Xwayland/physical
   GPU support. The compat gate remains separate and honestly FAIL/OPEN.
-- D109–D112 add only a minimal deterministic authority surface hierarchy for
+- D109–D116 add only a minimal deterministic authority surface hierarchy for
   xdg-shell v3 popups/positioners/grab/configure/ack/reposition,
-  wl_subsurface sync/desync/position/stacking/clipping/input, xdg window
-  geometry (shadows excluded from layout/input) and client-side-only
+  wl_subsurface sync/desync/position/parent-relative stacking/clipping/input,
+  xdg window geometry (shadows excluded from layout/input) and client-side-only
   xdg-decoration negotiation, flattened via IPC v6 (`src_x/src_y` + clip).
-  Evidence is deterministic real Wayland SHM clients (`tests/surface_hierarchy.rs`
-  12/12, `surface-hierarchy-court-1798394098` PASS) plus existing
+  D113 binds grab serials to connection/seat/event ownership and gives the
+  topmost grabbing popup keyboard focus; D114 gives genuine parent-relative
+  below/above stacking; D115 makes locked/unlocked synchronized hierarchy
+  commits atomic under layer/snapshot exhaustion; D116 separates nested worker
+  liveness from parent callback progress. Evidence is deterministic real
+  Wayland SHM clients (`tests/surface_hierarchy.rs` 16/16,
+  `surface-hierarchy-court-1798406063` PASS, `test-1798406443` 355 passed/
+  33 ignored) plus existing
   foot/waybar/Quickshell-slice courts; no full desktop menu framework, no full
   GTK/Qt/Firefox application suite, no SSD titlebars/decoration toolkit, no
   layer-shell popups/subsurfaces, and clipboard/primary/DnD transfer remains

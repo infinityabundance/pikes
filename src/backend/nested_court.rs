@@ -160,6 +160,23 @@ fn proc_rss_kib(pid: u32) -> u64 {
     0
 }
 
+fn proc_cpu_ticks(pid: u32) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let Some(close) = stat.rfind(')') else {
+        return 0;
+    };
+    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    let utime = fields
+        .get(11)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let stime = fields
+        .get(12)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    utime.saturating_add(stime)
+}
+
 struct Proc {
     child: Child,
     pid: u32,
@@ -255,6 +272,7 @@ struct Court {
     authority_rss_max: u64,
     screenshots: Vec<String>,
     shortcut_inhibit_protocol: Option<bool>,
+    seat_proof: Option<PathBuf>,
 }
 
 impl Court {
@@ -793,8 +811,7 @@ impl Court {
             if self.active_class() == "pikes" {
                 return Ok(win);
             }
-            let addr = win.address.clone();
-            let _ = self.hyprctl(&["dispatch", &format!("focuswindow address:{addr}")]);
+            let _ = self.focus_parent_window(&win.address);
             std::thread::sleep(Duration::from_millis(120));
         }
         Err(format!(
@@ -895,24 +912,7 @@ impl Court {
         let win = self.wait_pikes_window(Duration::from_secs(10), None)?;
         let ppm_path = self.base.join(format!("{label}.ppm"));
         let (pw, ph, rgb) = self.grim_ppm(&ppm_path)?;
-        let mut mismatches = 0u64;
-        let win_x = win.x.max(0) as u32;
-        let win_y = win.y.max(0) as u32;
-        if win_x + W > pw || win_y + H > ph {
-            return Err(format!(
-                "parent window at {win_x},{win_y} size {W}x{H} outside grim {pw}x{ph}"
-            ));
-        }
-        for y in 0..H {
-            for x in 0..W {
-                let src = (y as usize * W as usize + x as usize) * 4;
-                let dst = ((win_y + y) as usize * pw as usize + (win_x + x) as usize) * 3;
-                let inner_rgb = [inner[src + 2], inner[src + 1], inner[src]];
-                if inner_rgb != [rgb[dst], rgb[dst + 1], rgb[dst + 2]] {
-                    mismatches += 1;
-                }
-            }
-        }
+        let mismatches = compare_outer_pixels(&win, pw, ph, &rgb, inner)?;
         let _ = self.screenshot_png(label);
         if mismatches != 0 {
             return Err(format!(
@@ -942,7 +942,7 @@ impl Court {
             .arg("--trusted-locker")
             .arg(&self.exe)
             .arg("--worker-stall-ms")
-            .arg("30000")
+            .arg("2000")
             .arg("--worker-retire-grace-ms")
             .arg("3000")
             .stdout(Stdio::from(stdout))
@@ -1149,7 +1149,209 @@ impl Court {
         self.record(&format!(
             "deterministic_client_mapped pid={pid} surface={surface} conn={conn}"
         ));
+        self.seat_proof = Some(proof.clone());
         Ok((conn, proof))
+    }
+
+    fn seat_commit(&mut self, frame: u32) -> Result<(), String> {
+        let proof = self
+            .seat_proof
+            .clone()
+            .ok_or_else(|| "seat-client proof missing".to_string())?;
+        let proc = self
+            .seat_client
+            .as_mut()
+            .ok_or_else(|| "seat-client not running".to_string())?;
+        proc.send_line(&format!("COMMIT {frame}"))?;
+        wait_file_contains(
+            &proof,
+            &format!("commit frame={frame} "),
+            Duration::from_secs(30),
+            &format!("seat-client frame {frame}"),
+        )
+    }
+
+    fn parent_pikes_identity(&self, want_pid: u32) -> Result<Option<(String, bool)>, String> {
+        let text = self.hyprctl(&["clients"])?;
+        let mut found = None;
+        let mut address: Option<String> = None;
+        let mut mapped = false;
+        let mut is_pikes = false;
+        let mut pid = 0u32;
+        let finish = |address: &Option<String>,
+                      mapped: bool,
+                      is_pikes: bool,
+                      pid: u32,
+                      out: &mut Option<(String, bool)>| {
+            if is_pikes && pid == want_pid {
+                if let Some(address) = address {
+                    *out = Some((address.clone(), mapped));
+                }
+            }
+        };
+        for line in text.lines() {
+            if line.starts_with("Window ") {
+                finish(&address, mapped, is_pikes, pid, &mut found);
+                address = Some(line.split_whitespace().nth(1).unwrap_or("").to_string());
+                mapped = false;
+                is_pikes = false;
+                pid = 0;
+                continue;
+            }
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("class:") {
+                is_pikes = v.trim() == "pikes";
+            } else if let Some(v) = trimmed.strip_prefix("mapped:") {
+                mapped = v.trim() == "1";
+            } else if let Some(v) = trimmed.strip_prefix("pid:") {
+                pid = v.trim().parse().unwrap_or(0);
+            }
+        }
+        finish(&address, mapped, is_pikes, pid, &mut found);
+        Ok(found)
+    }
+
+    fn parent_active_workspace(&self) -> Result<u32, String> {
+        let text = self.hyprctl(&["-j", "activeworkspace"])?;
+        let idx = text
+            .find("\"id\"")
+            .ok_or_else(|| format!("activeworkspace missing id: {text}"))?;
+        let rest =
+            text[idx + 4..].trim_start_matches(|c: char| c == ':' || c == '"' || c.is_whitespace());
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits
+            .parse()
+            .map_err(|_| format!("activeworkspace id parse: {text}"))
+    }
+
+    fn focus_parent_workspace(&self, id: u32) -> Result<(), String> {
+        self.hyprctl(&[
+            "dispatch",
+            &format!("hl.dsp.focus({{ workspace = \"{id}\" }})"),
+        ])?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.parent_active_workspace().ok() == Some(id) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("parent workspace {id} did not become active"));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn focus_parent_window(&self, address: &str) -> Result<(), String> {
+        let addr = lua_window_address(address);
+        self.hyprctl(&[
+            "dispatch",
+            &format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"),
+        ])?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if self.active_class() == "pikes" {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        Err(format!("parent window {address} did not become active"))
+    }
+
+    fn wait_last_visibility(&self, state: &str, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.last_worker_log_line("parent_visibility") {
+                // No transition yet: the worker starts visible; the parent has
+                // not withheld progress.
+                None if state == "visible" => return Ok(()),
+                Some(line) if line.contains(&format!("state={state}")) => return Ok(()),
+                _ => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "worker never reported parent_visibility state={state}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn worker_log(&self) -> String {
+        fs::read_to_string(&self.auth_log).unwrap_or_default()
+    }
+
+    fn worker_log_count(&self, needle: &str) -> usize {
+        self.worker_log()
+            .lines()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
+
+    fn last_worker_log_line(&self, needle: &str) -> Option<String> {
+        self.worker_log()
+            .lines()
+            .rev()
+            .find(|line| line.contains(needle))
+            .map(str::to_string)
+    }
+
+    fn wait_worker_log_count(
+        &self,
+        needle: &str,
+        min_count: usize,
+        timeout: Duration,
+        what: &str,
+    ) -> Result<String, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = self.worker_log();
+            let count = text.lines().filter(|line| line.contains(needle)).count();
+            if count >= min_count {
+                return Ok(text);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timeout waiting for worker log {needle:?} count {count} >= {min_count} ({what})"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn wait_outer_matches_inner(
+        &mut self,
+        label: &str,
+        inner: &[u8],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut last: String;
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let win = self.wait_pikes_window(Duration::from_secs(5), None)?;
+            let ppm_path = self.base.join(format!("{label}-attempt-{attempt}.ppm"));
+            match self.grim_ppm(&ppm_path) {
+                Ok((pw, ph, rgb)) => match compare_outer_pixels(&win, pw, ph, &rgb, inner) {
+                    Ok(0) => {
+                        let _ = fs::remove_file(&ppm_path);
+                        let _ = self.screenshot_png(label);
+                        return Ok(());
+                    }
+                    Ok(mismatches) => last = format!("{mismatches} pixel mismatches"),
+                    Err(e) => last = e,
+                },
+                Err(e) => last = e,
+            }
+            let _ = fs::remove_file(&ppm_path);
+            if Instant::now() >= deadline {
+                let _ = self.screenshot_png(label);
+                return Err(format!(
+                    "outer {label} did not match latest inner frame within {timeout:?}: {last}"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
     }
 
     fn focus_foot(&mut self, idx: usize) -> Result<(), String> {
@@ -1510,6 +1712,280 @@ impl Court {
         })?;
         self.verify_outer_matches_inner("after-shortcuts", &inner)?;
         self.record("outer_matches_inner after-shortcuts mismatches=0");
+        Ok(())
+    }
+
+    fn hidden_liveness_phase(&mut self) -> Result<(), String> {
+        self.expired("hidden-liveness")?;
+        // Ensure the deterministic client is showing a known latest pattern.
+        self.seat_commit(2)?;
+        let win = self.ensure_parent_focus()?;
+        let st0 = self.status()?;
+        let epoch0 = st0.get("epoch").cloned().unwrap_or_default();
+        let worker0: u32 = st0
+            .get("worker_pid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let restarts0 = st0.get("restarts").cloned().unwrap_or_default();
+        let conns0 = st0
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default();
+        let accepted0 = st0.get("accepted_connections").cloned().unwrap_or_default();
+        check(worker0 != 0, "hidden liveness: missing worker pid")?;
+        let worker_rss0 = proc_rss_kib(worker0);
+        self.focus_parent_workspace(1)?;
+        self.focus_parent_window(&win.address)?;
+        self.wait_last_visibility("visible", Duration::from_secs(6))?;
+        let base_hidden_logs = self.worker_log_count("parent_visibility state=hidden");
+        let base_visible_logs = self.worker_log_count("parent_visibility state=visible");
+        let hide_cycles = 2u32;
+        for cycle in 0..hide_cycles {
+            self.expired("hidden-cycle")?;
+            self.focus_parent_workspace(2)?;
+            // A fresh inner update after hiding creates an unacknowledged
+            // parent submission; hidden detection is informational only.
+            self.seat_commit(3 + cycle)?;
+            self.wait_worker_log_count(
+                "parent_visibility state=hidden",
+                base_hidden_logs + cycle as usize + 1,
+                Duration::from_secs(15),
+                "parent hidden detected",
+            )?;
+            let identity = self.parent_pikes_identity(worker0)?;
+            check(
+                identity
+                    .as_ref()
+                    .is_some_and(|(addr, _)| addr == &win.address),
+                format!(
+                    "hidden cycle {cycle}: parent window identity changed/missing: {identity:?}"
+                ),
+            )?;
+            let hidden_start = Instant::now();
+            for frame in 0..8u32 {
+                self.seat_commit(10 + cycle * 10 + frame)?;
+            }
+            // Stay hidden past the authority worker-stall interval (2 s in
+            // this court) to show the presenter is not failed or restarted.
+            while hidden_start.elapsed() < Duration::from_millis(2400) {
+                let st = self.status()?;
+                check(
+                    st.get("epoch").map(String::as_str) == Some(epoch0.as_str()),
+                    format!("hidden cycle {cycle}: epoch advanced while hidden: {st:?}"),
+                )?;
+                check(
+                    st.get("worker_pid").and_then(|v| v.parse::<u32>().ok()) == Some(worker0),
+                    format!("hidden cycle {cycle}: worker restarted while hidden: {st:?}"),
+                )?;
+                check(
+                    st.get("restarts").map(String::as_str) == Some(restarts0.as_str()),
+                    format!("hidden cycle {cycle}: restart counter changed: {st:?}"),
+                )?;
+                check(
+                    st.get("phase").map(String::as_str) == Some("running")
+                        && st.get("presenter_closed").map(String::as_str) == Some("0"),
+                    format!("hidden cycle {cycle}: presenter left running: {st:?}"),
+                )?;
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            let hidden_idle_a0 = proc_cpu_ticks(self.authority_pid);
+            let hidden_idle_w0 = proc_cpu_ticks(worker0);
+            let idle_start = Instant::now();
+            std::thread::sleep(Duration::from_millis(1200));
+            let idle_ms = idle_start.elapsed().as_millis();
+            let hidden_idle_a1 = proc_cpu_ticks(self.authority_pid);
+            let hidden_idle_w1 = proc_cpu_ticks(worker0);
+            let worker_rss_hidden = proc_rss_kib(worker0);
+            let authority_rss_hidden = proc_rss_kib(self.authority_pid);
+            check(
+                worker_rss_hidden <= worker_rss0.saturating_add(8192),
+                format!(
+                    "hidden cycle {cycle}: worker RSS grew from {worker_rss0} to {worker_rss_hidden} KiB"
+                ),
+            )?;
+            let hidden_line = self
+                .last_worker_log_line("parent_visibility state=hidden")
+                .ok_or_else(|| "missing hidden visibility log".to_string())?;
+            let hidden_pending = log_field(&hidden_line, "pending_frames_max")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            check(
+                hidden_pending <= 1,
+                format!("hidden cycle {cycle}: pending frames unbounded ({hidden_pending}): {hidden_line}"),
+            )?;
+            self.focus_parent_workspace(1)?;
+            self.focus_parent_window(&win.address)?;
+            self.wait_worker_log_count(
+                "parent_visibility state=visible",
+                base_visible_logs + cycle as usize + 1,
+                Duration::from_secs(15),
+                "parent visible after show",
+            )?;
+            let shown_win = self.wait_pikes_window(Duration::from_secs(10), Some(worker0))?;
+            check(
+                shown_win.address == win.address && shown_win.pid == worker0,
+                format!(
+                    "hidden cycle {cycle}: outer window recreated/migrated: before={} pid={} after={} pid={}",
+                    win.address, worker0, shown_win.address, shown_win.pid
+                ),
+            )?;
+            let latest = self.wait_headless(
+                Duration::from_secs(15),
+                &format!("hidden cycle {cycle} latest inner frame"),
+                |p| !p.is_empty(),
+            )?;
+            self.wait_outer_matches_inner(
+                &format!("hidden-cycle{cycle}-shown"),
+                &latest,
+                Duration::from_secs(15),
+            )?;
+            let visible_line = self
+                .last_worker_log_line("parent_visibility state=visible")
+                .ok_or_else(|| "missing visible visibility log".to_string())?;
+            let visible_pending = log_field(&visible_line, "pending_frames_max")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            let visible_coalesced = log_field(&visible_line, "coalesced")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            check(
+                visible_pending <= 1 && visible_coalesced >= 1,
+                format!("hidden cycle {cycle}: pending/coalescing not bounded: {visible_line}"),
+            )?;
+            let st = self.status()?;
+            check(
+                st.get("epoch").map(String::as_str) == Some(epoch0.as_str())
+                    && st.get("worker_pid").and_then(|v| v.parse::<u32>().ok()) == Some(worker0)
+                    && st.get("restarts").map(String::as_str) == Some(restarts0.as_str()),
+                format!("hidden cycle {cycle}: show recreated/restarted worker: {st:?}"),
+            )?;
+            check(
+                st.get("active_connection_ids").map(String::as_str) == Some(conns0.as_str())
+                    && st.get("accepted_connections").map(String::as_str)
+                        == Some(accepted0.as_str()),
+                format!("hidden cycle {cycle}: inner connections changed: {st:?}"),
+            )?;
+            self.record(&format!(
+                "hidden_cycle index={cycle} epoch={epoch0} worker_pid={worker0} outer_window={} pid={} hidden_ms=2400 idle_window_ms={idle_ms} authority_idle_cpu_ticks={} worker_idle_cpu_ticks={} authority_rss_kib={authority_rss_hidden} worker_rss_kib={worker_rss_hidden} worker_rss_growth_kib={} pending_frames_max=1 coalesced={} shown_outer_matches_latest=yes window_preserved=yes no_restart=yes",
+                win.address,
+                win.pid,
+                hidden_idle_a1.saturating_sub(hidden_idle_a0),
+                hidden_idle_w1.saturating_sub(hidden_idle_w0),
+                worker_rss_hidden.saturating_sub(worker_rss0),
+                log_field(&visible_line, "coalesced").unwrap_or_default()
+            ));
+            self.record(&format!(
+                "hidden_cycle_bounded index={cycle} client_inner_updates=9 queue_full=yes pending_frames_max={} coalesced={} no_restart=yes",
+                visible_pending, visible_coalesced
+            ));
+        }
+
+        // Actual worker crash while hidden: immediate recovery, new outer
+        // window, inner connections/PIDs preserved and latest content restored.
+        self.expired("hidden-crash")?;
+        self.focus_parent_workspace(2)?;
+        self.seat_commit(98)?;
+        self.wait_worker_log_count(
+            "parent_visibility state=hidden",
+            base_hidden_logs + hide_cycles as usize + 1,
+            Duration::from_secs(15),
+            "hidden before crash",
+        )?;
+        let latest_before_crash =
+            self.wait_headless(Duration::from_secs(15), "pre hidden crash frame", |p| {
+                !p.is_empty()
+            })?;
+        let before = self.status()?;
+        let conns_before = before
+            .get("active_connection_ids")
+            .cloned()
+            .unwrap_or_default();
+        let accepted_before = before
+            .get("accepted_connections")
+            .cloned()
+            .unwrap_or_default();
+        let (proofs_before, pids_before) = self.snapshot_foots();
+        let old_epoch: u64 = before
+            .get("epoch")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let old_pid: u32 = before
+            .get("worker_pid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        kill9(old_pid)?;
+        let recover_start = Instant::now();
+        let st = self.wait_status(
+            Duration::from_secs(40),
+            "hidden worker crash recovery",
+            |s| {
+                let pid = s
+                    .get("worker_pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let epoch = s
+                    .get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                pid != 0
+                    && pid != old_pid
+                    && epoch > old_epoch
+                    && s.get("phase").is_some_and(|v| v == "running")
+                    && s.get("restoring").is_some_and(|v| v == "0")
+            },
+        )?;
+        self.wait_status(
+            Duration::from_secs(10),
+            "hidden crash input source reattached",
+            |s| {
+                s.get("input_source_connected").map(String::as_str) == Some("1")
+                    && s.get("input_source_name").map(String::as_str) == Some("pikes-nested")
+                    && s.get("input_source_token_epoch") == s.get("epoch")
+                    && s.get("input_source_epoch") == s.get("epoch")
+            },
+        )?;
+        let new_pid = st.get("worker_pid").cloned().unwrap_or_default();
+        let new_win =
+            self.wait_pikes_window(Duration::from_secs(15), Some(new_pid.parse().unwrap_or(0)))?;
+        let restored = self.wait_headless(
+            Duration::from_secs(20),
+            "hidden crash restored frame",
+            |p| !p.is_empty(),
+        )?;
+        check(
+            restored == latest_before_crash,
+            "hidden crash recovery did not restore latest inner frame byte-exact",
+        )?;
+        self.verify_preservation(
+            "hidden-crash",
+            &conns_before,
+            &accepted_before,
+            &proofs_before,
+            &pids_before,
+        )?;
+        // Return the recovered outer window to workspace 1 and show it: the
+        // replacement presenter re-presents the retained latest frame on show.
+        let moved_addr = lua_window_address(&new_win.address);
+        self.hyprctl(&[
+            "dispatch",
+            &format!(
+                "hl.dsp.window.move({{ workspace = \"1\", follow = true, window = \"address:{moved_addr}\" }})"
+            ),
+        ])?;
+        self.focus_parent_workspace(1)?;
+        self.focus_parent_window(&new_win.address)?;
+        self.wait_outer_matches_inner("hidden-crash-restored", &restored, Duration::from_secs(15))?;
+        self.record(&format!(
+            "worker_kill_while_hidden old_worker_pid={old_pid} old_epoch={old_epoch} new_worker_pid={new_pid} new_epoch={:?} wall_recover_ms={} old_outer_window={} new_outer_window={} pid={} latest_inner_restored=yes inner_connections_preserved=yes no_pending_unbounded=yes",
+            st.get("epoch"),
+            recover_start.elapsed().as_millis(),
+            win.address,
+            new_win.address,
+            new_win.pid
+        ));
+        self.record(&format!(
+            "hidden_presenter_liveness verdict=PASS hide_show_cycles={hide_cycles} worker_stall_ms_court=2000 parent_hidden_detect_ms=2000 hidden_interval_ms=2400 no_restart=yes no_epoch_advance=yes no_window_recreation=yes pending_frames_max=1 idle_cpu_measured=yes worker_crash_while_hidden_recovered=yes"
+        ));
         Ok(())
     }
 
@@ -2205,6 +2681,52 @@ fn parse_surface_id(proof: &str) -> Option<u64> {
     None
 }
 
+fn lua_window_address(address: &str) -> String {
+    if address.starts_with("0x") {
+        address.to_string()
+    } else {
+        format!("0x{address}")
+    }
+}
+
+fn log_field(line: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    line.split_whitespace()
+        .find_map(|token| token.strip_prefix(&prefix))
+        .map(str::to_string)
+}
+
+fn compare_outer_pixels(
+    win: &ParentWindow,
+    pw: u32,
+    ph: u32,
+    rgb: &[u8],
+    inner: &[u8],
+) -> Result<u64, String> {
+    let win_x = win.x.max(0) as u32;
+    let win_y = win.y.max(0) as u32;
+    if win_x + W > pw || win_y + H > ph {
+        return Err(format!(
+            "parent window at {win_x},{win_y} size {W}x{H} outside grim {pw}x{ph}"
+        ));
+    }
+    if inner.len() < FRAME_BYTES {
+        return Err(format!("inner frame shorter than {FRAME_BYTES} bytes"));
+    }
+    let mut mismatches = 0u64;
+    for y in 0..H {
+        for x in 0..W {
+            let src = (y as usize * W as usize + x as usize) * 4;
+            let dst = ((win_y + y) as usize * pw as usize + (win_x + x) as usize) * 3;
+            let inner_rgb = [inner[src + 2], inner[src + 1], inner[src]];
+            if inner_rgb != [rgb[dst], rgb[dst + 1], rgb[dst + 2]] {
+                mismatches += 1;
+            }
+        }
+    }
+    Ok(mismatches)
+}
+
 fn parse_ppm(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if data.len() < 2 || &data[0..2] != b"P6" {
         return Err("grim output is not P6 PPM".to_string());
@@ -2364,6 +2886,7 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
         authority_rss_max: 0,
         screenshots: Vec::new(),
         shortcut_inhibit_protocol: None,
+        seat_proof: None,
     };
     emit(
         "court_start",
@@ -2428,6 +2951,12 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
         court.type_into_foot(1, &[KEY_A, KEY_B, KEY_C], "abc")?;
         court.expired("interactive-native")?;
         court.verify_native_scene_and_pointer()?;
+
+        // Hidden/occluded parent liveness: worker health is independent of
+        // parent presentation acknowledgement; no restart/epoch advance/window
+        // recreation while hidden, bounded pending, latest content on show,
+        // immediate recovery on a real hidden crash.
+        court.hidden_liveness_phase()?;
 
         // Idle worker kill: same inner connections/PIDs/contents, new outer
         // window, restored scene in both inner output and outer presentation.

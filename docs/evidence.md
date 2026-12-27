@@ -8264,3 +8264,138 @@ no network in execution containers, no Python.
   QEMU TCG VKMS/llvmpipe evidence, not physical GPU/presentation or
   parent-desktop security; no full Omarchy shell/IPC/Xwayland/LLM/physical
   GPU.
+
+## Record: D113–D116 popup serial/focus ownership, parent-relative stacking, locked hierarchy atomicity and hidden-presenter liveness (fresh bounded lab)
+
+- **Scope:** working tree on `ae64ce0` implementing the surface/nested
+  reviewer P0/P1 fixes; QEMU TCG guest synthetic evidence only, not physical
+  GPU/KMS/scanout or parent-desktop security.
+- **Designs verified:**
+  - **D113 serial/focus:** every delivered keyboard/pointer event records a
+    bounded `(serial, destination connection/surface, bound wl_seat ObjectId)`
+    entry; per-connection seat bindings are tracked. `xdg_popup.grab(seat,
+    serial)` requires the popup client to own the serial, the supplied seat to
+    be that client's live seat and the exact delivery seat, and the popup/
+    parent state checks; the serial is consumed on success. Invalid, unknown,
+    stale, reused, cross-client or wrong-seat attempts post `invalid_grab`
+    (code 0) on the offending popup only and leave other clients' records
+    intact. The topmost mapped grabbing popup (including nested chain topmost)
+    gets wl_keyboard focus (enter/leave/key/modifiers/repeat); the parent
+    toplevel gets leave and regains focus with an accurate held-keys enter on
+    dismissal; lock clears grabs and keeps lock-only input.
+  - **D114 parent-relative stacking:** each node has ordered subsurface
+    children plus a parent marker; below-marker children compose before the
+    parent and above-marker children after it; `place_above/place_below`
+    relative to parent or siblings updates the order on hierarchy commit;
+    clipping, pointer hit regions, destroy/retire and worker recovery use the
+    same flattened order.
+  - **D115 atomic hierarchy commit:** `Event::RetainCommits` validates all
+    layers, duplicate surfaces, lock keys and aggregate `MAX_LAYERS` before
+    mutating the retained scene. The locked branch stages candidate
+    hierarchy/WM/geometry and installs all on success; any layer/snapshot/
+    validation failure releases all snapshots, completes callbacks, leaves
+    the secure lock scene/counters unchanged and retains no ordinary layer.
+    Unlocked `WmTransaction` installs atomically and applies geometry records
+    only on success; mapped-node flags are set only on accepted paths. An
+    already-mapped toplevel content-only commit uses a clone-free fast path
+    (no hierarchy/WM clone).
+  - **D116 hidden liveness:** nested `present_frame` never waits on parent
+    callbacks/release/flush; `WouldBlock`, full buffers or full callback ring
+    queue the single latest pending frame (coalesced/replaced) and pump from
+    the worker idle loop. Every submitted frame requests a callback and at
+    most two are outstanding. Visibility is informational and follows
+    `wl_surface.frame` callback progress only (guest Hyprland releases a hidden
+    surface's buffer while withholding its callback): 2000 ms without the
+    latest callback logs `parent_visibility state=hidden`; a later callback
+    logs visible and flushes the latest pending frame. It never fails/restarts
+    the worker, advances epoch or recreates the window. Authority worker stall
+    recovery remains worker IPC completion/progress based (default 500 ms,
+    court 2000 ms), and a real SIGKILL while hidden recovers immediately.
+- **Validation commands (all via `./lab/run`, fresh artifacts):**
+
+| Command | Result | Fresh artifact / notes |
+|---|---|---|
+| `./lab/run doctor` | **PASS** | `doctor-1798406443` (4 GiB/0 swap/2 CPU/256 PID, isolation, pinned image/rustc/Omarchy/Lua/foot) |
+| `./lab/run fmt-fix` / `fmt` | **PASS** | `fmt-fix-1798406042`, `fmt-1798406044` |
+| `./lab/run clippy` / feature clippy | **PASS** | `clippy-1798406046`, `shell-1798406046` (`nested-presenter,nested-court,lab-hooks --all-targets -D warnings`) |
+| `./lab/run test` | **PASS** | `test-1798406443`: **355 passed / 0 failed / 33 ignored** (39 targets; `surface_hierarchy` 16/16 including D113–D115 regressions; `architecture_budget` 4/4) |
+| nested-worker feature unit tests | **PASS** | `shell-1798406035`: 5/5 (`hidden_parent_is_informational_and_never_a_failure_signal`, deterministic socketpair WouldBlock recovery, seat caps/inhibitor, escape helpers) |
+| `./lab/run faults` | **PASS** | `faults-1798406061`: **101/101 copy + 101/101 arena** |
+| `./lab/run surface-hierarchy-court` | **PASS** | `surface-hierarchy-court-1798406063`: 8 cycles/8 worker-kill recoveries, epoch 9, fd 17/17, RSS max 8,516 KiB, hashes `a77215d608baad55`→`bac01ce6af5b545d` |
+| `./lab/run app-court` / `wm-court` / `layer-court` / `lock-court` | **PASS** | 2/2 (`app-court-1798406063`), 2/2 (`wm-court-1798406064`), 2/2 (`layer-court-1798406064`), 4/4 (`lock-court-1798406065`) |
+| `./lab/run fallback-court` / `omarchy-court` / `session-fallback-court` / `control-plane-court` / `lua-adapter-court` / `native-commands-court` | **PASS** | 7/7 (`fallback-court-1798406070`), 1/1 (`omarchy-court-1798406092`), 13/13 (`session-fallback-court-1798406094`), 4/4 (`control-plane-court-1798406103`), 1/1 (`lua-adapter-court-1798406104`), 1/1 (`native-commands-court-1798406109`) |
+| `./lab/run seam` | **PASS** | `seam-1798406332`: 15/15 |
+| `./lab/run nested-court --max-seconds 540` | **PASS** | `nested-court-1798406121`: seed 20261225, synthetic guest Hyprland 0.57.2 parent + uinput + llvmpipe, guest wall 187 s, 20 PNG screenshots, 60 transcript lines; full existing matrix plus hidden matrix below |
+| `./lab/run faults-extended --suite integrated --shards 100 --shard 0` | **PASS** | `faults-extended-1798406321`: **1,000/1,000** bounded smoke (7 integrated courts, `forbidden_frames_total=0`, release) |
+| `./lab/run drm-session-court --count 2 --max-seconds 300` | **PASS** | `drm-session-court-1798406414`: QEMU **TCG** synthetic guest VKMS/virtio-gpu writeback oracle 640×480 XRGB8888 exact, 2 recoveries, boundaries idle/submit, duplicate/stale completion faults released, kill-to-restored-verified 188/192 ms (avg 190 ms), `guest_qemu_tcg_not_native`; not physical GPU/R2/R3 |
+| `./lab/run budget` | **PASS** | `budget-1798405989`: authority **33,057/33,500 SLOC** (443 headroom) in 39 files; `session/mod.rs` raw 6,624/6,700; renderer **1,753/1,800**; nested presenter **1,199/1,200**; adapter Rust **1,599/1,600** (bin 790 + protocol 809); shim 753/800; deployment **37,608/38,000** (33,057+1,753+1,199+1,599); deps 64 normal/70 all/125 lock; stripped authority 3,306,480/3,407,872 B; deployment stripped 3,921,656/4,194,304 B; ready RSS **4,948/6,144 KiB**; idle 0 ns/0 switches |
+| `./lab/run footprint` | **PASS** | `footprint-1798406112`: baseline RSS 4,932 KiB, authority unstripped 30,907,712 B / stripped 3,306,480 B, adapter 2,074,800 / 615,176 B, combined stripped 3,921,656 B, deps 64/70, hook strings absent |
+| `./lab/run perf-court` | **PASS** | `perf-court-1798406120`: 25 paired trials/5 patterns; worst pooled/worst-trial frame p50 delta 213,997/229,888 ns, p99 delta 454,973/560,370 ns, input p99 483,528/510,647 ns, control p99 633,615/697,694 ns, 0 control errors, minima 2,757.28 frames/s and 25,429.01 control req/s |
+| `./lab/run bench` | **PASS** | `bench-1798406115`: 17/17; arena `minflt=0`, allocations 5,200, retiring 0, snapshot bytes 384,000,000; idle budget PASS; known informational `split_cpu_budget_5pct=FAIL` overhead 18.8% (arena) unchanged |
+
+- **Serial/focus matrix (`tests/surface_hierarchy.rs` + core/input tests in `test-1798406443`):**
+  - Client B using client A's serial → `invalid_grab` code 0 on B; A's original serial
+    remains valid and is consumed once; reused serial rejected; stale nonzero
+    serial rejected; wrong second wl_seat object rejected; A continues normally.
+  - Valid A grab gives topmost grabbing popup keyboard `enter`, repeat info,
+    modifiers and key delivery while parent toplevel gets `leave`; outside
+    click/Escape dismissal gives parent `enter` carrying the held key and the
+    matching release; lock clears grab and keeps lock-only focus; worker kill
+    during grab restores focus/held state and hierarchy; multiple popups
+    (nested chain) route keyboard to topmost and pointer to topmost grabbing
+    popup; existing grab tests use fresh clicks because serials are single-use.
+- **Stacking oracle (`tests/surface_hierarchy.rs`):**
+  - `place_below(parent)` child hidden under opaque parent; `place_above(parent)`
+    visible above; sibling above/below reorder and crossing the parent boundary;
+    pointer hits the correct visible layer; sync/desync commit and clipping
+    retain parent-relative order; worker SIGKILL recovery restores exact pixels,
+    order and pointer hits; destroy/retire removes child and preserves order.
+- **Locked exhaustion matrix (`tests/surface_hierarchy.rs`):**
+  - 31 retained layers (MAX_LAYERS=32) plus synchronized parent+child commit
+    (2 layers) rejected atomically in unlocked, Engaging, Locked and Lost
+    states; `rejected_commits` increments once per batch, commits unchanged,
+    red/secure lock scene unchanged, zero partial layers; freeing one layer
+    after unlock accepts the synchronized commit; Engaging blank stays black;
+    snapshot-budget exhaustion under lock (budget 2×320×240×4 + 100×80×4 + 1024)
+    keeps lock scene/live bytes/hidden/commits and yields empty scene after
+    unlock with no partial layer.
+- **Hidden-presenter liveness matrix (`nested-court-1798406121`):**
+  - Two hide/show cycles via real parent workspace switch `1→2→1` + focus;
+    hidden interval 2400 ms past the court's 2000 ms worker-stall interval and
+    the 2000 ms informational hidden-detection interval; nine deterministic
+    inner updates per cycle while hidden.
+  - Cycle 0: epoch 1, worker PID 199, outer window preserved `55a890a57590`,
+    `authority_idle_cpu_ticks=0`, `worker_idle_cpu_ticks=2`, 1.2 s idle window,
+    authority RSS 13,960 KiB, worker RSS 20,668 KiB (growth 96 KiB),
+    `pending_frames_max=1`, `coalesced=12`, shown outer matches latest inner
+    byte-exact; cycle 1 same epoch/PID/window, hidden duration 2400 ms, worker
+    idle ticks 1, `coalesced=19`, matches latest; no restart/epoch advance/
+    window recreation.
+  - Hidden real SIGKILL: old PID 199/epoch 1 → new PID 267/epoch 2, input
+    source reattached, wall recovery 7,685 ms, latest inner frame restored
+    byte-exact, inner connections/PIDs proof preserved, new outer window moved
+    to workspace 1/focused and matched latest inner; no unbounded pending.
+  - Parent `parent_visibility state=hidden/visible` logs show 2 s callback-only
+    detection (buffer release observed while callback withheld), coalescing
+    bounded to one pending frame and no failure/restart attempt.
+- **Budgets/footprint:** authority **33,057/33,500 SLOC** (443 headroom; was
+  32,726/33,500 at D112), `session/mod.rs` raw **6,624/6,700**, renderer
+  **1,753/1,800**, nested presenter **1,199/1,200** (consolidated within
+  unchanged ceiling; 1 SLOC headroom), adapter **1,599/1,600**, shim 753/800,
+  deployment **37,608/38,000**; no ceiling raised and no code moved out of the
+  trusted boundary; stripped authority **3,306,480 B**, combined deployment
+  stripped **3,921,656 B**, ready RSS **4,948/6,144 KiB**, baseline 4,932 KiB,
+  idle 0 ns/0 context switches, deps 64/70/125, hook strings absent.
+- **Gaps / non-claims / NOT RUN:** synthetic QEMU TCG guest Hyprland 0.57.2 +
+  llvmpipe/virtio-gpu + uinput/seatd only, no physical GPU/KMS/scanout/seat/
+  logind and no parent-desktop security; hidden is induced by parent workspace
+  switch, not every occlusion/minimize/unmap policy; idle CPU ticks are guest
+  TCG regression observations, not hardware real-time claims; hidden detection
+  is informational callback-progress heuristic (buffer release is not proof of
+  presentation); no full GTK/Qt/Firefox/menu toolkit suite, no SSD titlebars,
+  no layer-shell popups, no IME/Xwayland, no clipboard transfer (object graph
+  only), no full Omarchy shell/IPC/LLM. Full 100k integrated/legacy suites
+  **NOT RUN** (bounded 1,000/1,000 integrated smoke, faults 101/101 and the
+  surface-hierarchy/nested courts are fresh evidence; recovery/epoch state
+  machines unchanged, only presentation liveness/authority surface paths
+  changed); compat-court **NOT RUN** (compat scripts/fixtures unchanged).

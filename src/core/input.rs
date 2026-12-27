@@ -217,6 +217,9 @@ pub struct InputState {
     /// Active popup-grab pointer target: all pointer input is captured by this
     /// surface regardless of the hit position until the grab ends.
     grab_focus: Option<(SurfaceKey, InputRect)>,
+    /// Active popup-grab keyboard focus: topmost mapped grabbing popup. Takes
+    /// precedence over toplevel/layer keyboard focus until the grab ends.
+    keyboard_grab: Option<SurfaceKey>,
     /// Regular toplevel focus saved at lock activation and restored on unlock
     /// when that toplevel still exists.
     pre_lock_toplevel_focus: Option<SurfaceKey>,
@@ -253,6 +256,7 @@ impl InputState {
             lock_surfaces: Vec::new(),
             hierarchy_surfaces: Vec::new(),
             grab_focus: None,
+            keyboard_grab: None,
             pre_lock_toplevel_focus: None,
         }
     }
@@ -315,6 +319,7 @@ impl InputState {
             self.pre_lock_toplevel_focus = self.toplevel_keyboard_focus;
             self.lock_active = true;
             self.grab_focus = None;
+            self.keyboard_grab = None;
         } else {
             self.lock_active = false;
             self.lock_surfaces.clear();
@@ -456,6 +461,9 @@ impl InputState {
         if self.lock_active {
             return self.lock_surfaces.first().map(|lock| lock.surface);
         }
+        if let Some(grab) = self.keyboard_grab {
+            return Some(grab);
+        }
         for layer in self.layer_surfaces.iter().rev() {
             if matches!(layer.layer, LayerKind::Top | LayerKind::Overlay)
                 && layer.keyboard == KeyboardInteractivity::Exclusive
@@ -561,13 +569,14 @@ impl InputState {
         delta
     }
 
-    /// Replace the explicit hierarchy pointer hit regions and optional active
-    /// popup-grab target. Recomputes pointer focus and emits leave/enter/motion
-    /// deltas without changing keyboard focus.
+    /// Replace the explicit hierarchy pointer hit regions, active popup-grab
+    /// pointer target and topmost grabbing popup for keyboard focus. Recomputes
+    /// pointer and keyboard focus and emits leave/enter/motion deltas.
     pub fn sync_hierarchy_surfaces(
         &mut self,
         regions: Vec<(SurfaceKey, InputRect)>,
         grab: Option<(SurfaceKey, InputRect)>,
+        keyboard_grab: Option<SurfaceKey>,
     ) -> InputDelta {
         let old_keyboard = self.keyboard_focus;
         let old_pointer = self.pointer_focus;
@@ -577,6 +586,11 @@ impl InputState {
             .filter(|(_, rect)| rect.width != 0 && rect.height != 0)
             .collect();
         self.grab_focus = grab;
+        self.keyboard_grab = if self.lock_active {
+            None
+        } else {
+            keyboard_grab
+        };
         let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
         self.pointer_focus = new_pointer;
         let mut delta = InputDelta::default();

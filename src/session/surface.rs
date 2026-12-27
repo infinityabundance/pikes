@@ -40,6 +40,9 @@ pub(crate) struct SurfaceNode {
     pub role: NodeRole,
     pub parent: Option<SurfaceKey>,
     pub sub_children: Vec<SurfaceKey>,
+    /// Index into `sub_children` where this node's own surface is stacked:
+    /// children before it compose below the parent, children from it above.
+    pub sub_parent_pos: usize,
     pub geometry: Option<WindowGeometry>,
     pub mapped: bool,
     pub buffer_size: Option<(u32, u32)>,
@@ -114,6 +117,7 @@ impl SurfaceHierarchy {
             role: NodeRole::Toplevel,
             parent: None,
             sub_children: Vec::new(),
+            sub_parent_pos: 0,
             geometry: None,
             mapped: false,
             buffer_size: None,
@@ -148,6 +152,7 @@ impl SurfaceHierarchy {
                     role: NodeRole::Subsurface,
                     parent: Some(parent),
                     sub_children: Vec::new(),
+                    sub_parent_pos: 0,
                     geometry: None,
                     mapped: false,
                     buffer_size: None,
@@ -204,6 +209,7 @@ impl SurfaceHierarchy {
                     role: NodeRole::Subsurface,
                     parent: Some(parent),
                     sub_children: Vec::new(),
+                    sub_parent_pos: 0,
                     geometry: None,
                     mapped: false,
                     buffer_size: None,
@@ -251,6 +257,7 @@ impl SurfaceHierarchy {
                 }),
                 parent: Some(parent),
                 sub_children: Vec::new(),
+                sub_parent_pos: 0,
                 geometry: None,
                 mapped: false,
                 buffer_size: None,
@@ -296,7 +303,12 @@ impl SurfaceHierarchy {
         let node = self.nodes.remove(&key)?;
         if let Some(parent) = node.parent {
             if let Some(parent_node) = self.nodes.get_mut(&parent) {
-                parent_node.sub_children.retain(|child| *child != key);
+                if let Some(pos) = parent_node.sub_children.iter().position(|c| *c == key) {
+                    parent_node.sub_children.remove(pos);
+                    if pos < parent_node.sub_parent_pos {
+                        parent_node.sub_parent_pos -= 1;
+                    }
+                }
             }
         }
         for other in self.nodes.values_mut() {
@@ -336,10 +348,12 @@ impl SurfaceHierarchy {
             return Err("surface is not a sibling or parent");
         };
         parent_node.sub_children.remove(pos);
+        if pos < parent_node.sub_parent_pos {
+            parent_node.sub_parent_pos -= 1;
+        }
         let insert_at = if reference == parent {
-            // Subsurfaces always compose above the parent: both parent-relative
-            // requests place the child at the bottom of the child stack.
-            0
+            // Place immediately below or above the parent surface itself.
+            parent_node.sub_parent_pos
         } else {
             let Some(sibling_pos) = parent_node
                 .sub_children
@@ -348,6 +362,10 @@ impl SurfaceHierarchy {
             else {
                 return Err("surface is not a sibling or parent");
             };
+            if sibling_pos < parent_node.sub_parent_pos {
+                // Both surfaces are below the parent; keep the child below it.
+                parent_node.sub_parent_pos += 1;
+            }
             if above {
                 sibling_pos + 1
             } else {
@@ -355,6 +373,9 @@ impl SurfaceHierarchy {
             }
         };
         parent_node.sub_children.insert(insert_at, child);
+        if reference == parent && !above {
+            parent_node.sub_parent_pos += 1;
+        }
         Ok(())
     }
 
@@ -363,6 +384,19 @@ impl SurfaceHierarchy {
             .iter()
             .filter_map(|(key, node)| match &node.role {
                 NodeRole::Popup(popup) if popup.grabbing && !popup.dismissed => {
+                    Some((*key, node.order))
+                }
+                _ => None,
+            })
+            .max_by_key(|(_, order)| *order)
+            .map(|(key, _)| key)
+    }
+
+    pub fn topmost_mapped_grabbing_popup(&self) -> Option<SurfaceKey> {
+        self.nodes
+            .iter()
+            .filter_map(|(key, node)| match &node.role {
+                NodeRole::Popup(popup) if popup.grabbing && !popup.dismissed && node.mapped => {
                     Some((*key, node.order))
                 }
                 _ => None,
@@ -576,7 +610,9 @@ impl SessionState {
             .or_else(|| self.core.scene.get(&key).copied())?;
         match &node.role {
             NodeRole::Toplevel => {
+                let committing = commits.iter().any(|layer| layer.surface == key);
                 if !node.mapped
+                    && !committing
                     && (self.config.wm_enabled && !wm.contains(key) || !self.config.wm_enabled)
                 {
                     return None;
@@ -726,10 +762,41 @@ impl SessionState {
         Some(layer)
     }
 
-    fn push_subsurface_tree(
+    fn push_subsurface_node(
+        &self,
+        hierarchy: &SurfaceHierarchy,
+        key: SurfaceKey,
+        wm: &Wm,
+        layers: &LayerRegistry,
+        commits: &[Layer],
+        out: &mut Vec<Layer>,
+    ) {
+        let Some(node) = hierarchy.nodes.get(&key) else {
+            return;
+        };
+        if !matches!(node.role, NodeRole::Subsurface) || !node.mapped {
+            return;
+        }
+        let Some(layer) = self.placed_layer(hierarchy, key, wm, layers, commits) else {
+            return;
+        };
+        let children = node.sub_children.clone();
+        let split = node.sub_parent_pos.min(children.len());
+        for child in &children[..split] {
+            self.push_subsurface_node(hierarchy, *child, wm, layers, commits, out);
+        }
+        out.push(layer);
+        for child in &children[split..] {
+            self.push_subsurface_node(hierarchy, *child, wm, layers, commits, out);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_subsurface_side(
         &self,
         hierarchy: &SurfaceHierarchy,
         parent: SurfaceKey,
+        below: bool,
         wm: &Wm,
         layers: &LayerRegistry,
         commits: &[Layer],
@@ -739,17 +806,14 @@ impl SessionState {
             return;
         };
         let children = node.sub_children.clone();
-        for child in children {
-            let Some(child_node) = hierarchy.nodes.get(&child) else {
-                continue;
-            };
-            if !matches!(child_node.role, NodeRole::Subsurface) || !child_node.mapped {
-                continue;
-            }
-            if let Some(layer) = self.placed_layer(hierarchy, child, wm, layers, commits) {
-                out.push(layer);
-                self.push_subsurface_tree(hierarchy, child, wm, layers, commits, out);
-            }
+        let split = node.sub_parent_pos.min(children.len());
+        let range = if below {
+            &children[..split]
+        } else {
+            &children[split..]
+        };
+        for child in range {
+            self.push_subsurface_node(hierarchy, *child, wm, layers, commits, out);
         }
     }
 
@@ -771,8 +835,9 @@ impl SessionState {
                 continue;
             }
             if let Some(layer) = self.placed_layer(hierarchy, popup, wm, layers, commits) {
+                self.push_subsurface_side(hierarchy, popup, true, wm, layers, commits, out);
                 out.push(layer);
-                self.push_subsurface_tree(hierarchy, popup, wm, layers, commits, out);
+                self.push_subsurface_side(hierarchy, popup, false, wm, layers, commits, out);
             }
         }
     }
@@ -811,8 +876,9 @@ impl SessionState {
             }
             if hierarchy.is_toplevel(key) {
                 if let Some(layer) = self.placed_layer(hierarchy, key, wm, layers, commits) {
+                    self.push_subsurface_side(hierarchy, key, true, wm, layers, commits, out);
                     out.push(layer);
-                    self.push_subsurface_tree(hierarchy, key, wm, layers, commits, out);
+                    self.push_subsurface_side(hierarchy, key, false, wm, layers, commits, out);
                     self.push_popup_tree(hierarchy, key, wm, layers, commits, out);
                 }
                 return;
@@ -913,25 +979,31 @@ impl SessionState {
             }
             regions.push((key, rect));
         }
-        let grab = self.hierarchy.topmost_grabbing_popup().and_then(|key| {
-            let node = self.hierarchy.nodes.get(&key)?;
-            match &node.role {
-                NodeRole::Popup(popup) if node.mapped && !popup.dismissed => {
-                    let layer = self.core.scene.get(&key)?;
-                    Some((
-                        key,
-                        InputRect::new(layer.x, layer.y, layer.tile_width, layer.tile_height),
-                    ))
+        let grab = self
+            .hierarchy
+            .topmost_mapped_grabbing_popup()
+            .and_then(|key| {
+                let node = self.hierarchy.nodes.get(&key)?;
+                match &node.role {
+                    NodeRole::Popup(popup) if !popup.dismissed => {
+                        let layer = self.core.scene.get(&key)?;
+                        Some((
+                            key,
+                            InputRect::new(layer.x, layer.y, layer.tile_width, layer.tile_height),
+                        ))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-        });
+            });
         (regions, grab)
     }
 
     pub(super) fn sync_hierarchy_pointer_input(&mut self) {
         let (regions, grab) = self.hierarchy_pointer_regions();
-        let delta = self.input.sync_hierarchy_surfaces(regions, grab);
+        let keyboard_grab = self.hierarchy.topmost_mapped_grabbing_popup();
+        let delta = self
+            .input
+            .sync_hierarchy_surfaces(regions, grab, keyboard_grab);
         self.apply_input_delta(delta);
     }
 }
@@ -1374,10 +1446,42 @@ impl SessionState {
     pub(super) fn handle_popup_grab(
         &mut self,
         key: SurfaceKey,
+        seat_id: ObjectId,
         serial: u32,
     ) -> Result<(), (xdg_popup::Error, &'static str)> {
-        if serial == 0 || !self.user_serials.contains(&serial) {
+        if serial == 0 {
             return Err((xdg_popup::Error::InvalidGrab, "invalid grab serial"));
+        }
+        let Some(serial_index) = self
+            .input_serials
+            .iter()
+            .position(|record| record.serial == serial)
+        else {
+            return Err((xdg_popup::Error::InvalidGrab, "unknown grab serial"));
+        };
+        let record = self.input_serials[serial_index].clone();
+        if record.surface.connection != key.connection {
+            return Err((
+                xdg_popup::Error::InvalidGrab,
+                "grab serial belongs to another client",
+            ));
+        }
+        let seat_owner = self
+            .seat_bindings
+            .iter()
+            .find(|(id, _)| *id == seat_id)
+            .map(|(_, connection)| *connection);
+        if seat_owner != Some(key.connection) {
+            return Err((
+                xdg_popup::Error::InvalidGrab,
+                "seat is not bound by the popup client",
+            ));
+        }
+        if record.seat != seat_id {
+            return Err((
+                xdg_popup::Error::InvalidGrab,
+                "grab serial was not delivered on this seat",
+            ));
         }
         let Some(node) = self.hierarchy.nodes.get(&key).cloned() else {
             return Err((xdg_popup::Error::InvalidGrab, "popup is not live"));
@@ -1390,7 +1494,7 @@ impl SessionState {
                 xdg_popup::Error::InvalidGrab,
                 "grab requested after mapping",
             ));
-        }
+        };
         let Some(parent) = node.parent else {
             return Err((xdg_popup::Error::InvalidGrab, "popup has no parent"));
         };
@@ -1409,6 +1513,7 @@ impl SessionState {
                 ));
             }
         }
+        self.input_serials.remove(serial_index);
         if let Some(state) = self.popup_state_mut(key) {
             state.grabbing = true;
             state.grab_serial = Some(serial);
@@ -1632,7 +1737,6 @@ impl SessionState {
                 })
             }
             Err(reason) => {
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
                 if reason == "aggregate snapshot budget exceeded" {
                     self.record_journal(JournalEvent::SnapshotBudgetRefused {
                         live_bytes,
@@ -1760,17 +1864,124 @@ impl SessionState {
                 }
             }
         }
-        let mut candidate = self.hierarchy.clone();
-        if let Some(record) = self.xdg_records.get_mut(&root_sid) {
-            if let Some(geometry) = record.pending_geometry.take() {
-                record.committed_geometry = Some(geometry);
-            }
-        }
-        let mut committed_geometry = self
+        let pending_geometry = self
+            .xdg_records
+            .get(&root_sid)
+            .and_then(|record| record.pending_geometry);
+        let stored_committed_geometry = self
             .xdg_records
             .get(&root_sid)
             .and_then(|record| record.committed_geometry);
+        let mut committed_geometry = pending_geometry.or(stored_committed_geometry);
         let staged_present = !staged.is_empty();
+        // Clone-free content-only path for an already-mapped toplevel without
+        // hierarchy/geometry/removal changes (common while popups/subsurfaces
+        // exist elsewhere in the session): reuse the authoritative hierarchy
+        // and WM state directly and update only the mapped node size.
+        let fast_content = !self.core.lock_active()
+            && pending_geometry.is_none()
+            && stored_committed_geometry.is_none()
+            && staged.is_empty()
+            && matches!(root_node.role, NodeRole::Toplevel)
+            && root_node.mapped
+            && root_has_buffer
+            && self.pending_target.is_none()
+            && (!self.config.wm_enabled || self.wm.contains(root_key));
+        if fast_content {
+            if let Some(BufferAssignment::NewBuffer(buffer)) = &root_buffer {
+                let Some(layer) = self.snapshot_commit_layer(root_key, buffer.clone()) else {
+                    self.rejected_commits = self.rejected_commits.saturating_add(1);
+                    self.record_journal(JournalEvent::CommitRejected {
+                        reason: state_error_code(&StateError::InvalidGeometry),
+                    });
+                    self.complete_callbacks_now(root_callbacks);
+                    return;
+                };
+                let (width, height) = (layer.width, layer.height);
+                let visible = self.build_visible_layers_with(
+                    &self.wm,
+                    &self.layer_stack,
+                    &self.hierarchy,
+                    &[layer],
+                    &BTreeSet::new(),
+                );
+                let callback_pending = visible.iter().any(|l| l.surface == root_key);
+                let root_placed = visible.iter().find(|l| l.surface == root_key).copied();
+                let before_generation = self.core.scene_generation;
+                let before_coalesced = self.core.scene_coalesced;
+                match self.core.reduce(Event::WmTransaction {
+                    commits: vec![layer],
+                    remove: Vec::new(),
+                    visible,
+                    callback_pending,
+                }) {
+                    Ok(effects) => {
+                        self.mark_hierarchy_node_mapped(root_key, width, height);
+                        if self.config.wm_enabled {
+                            self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
+                        }
+                        if !callback_pending {
+                            self.hidden_commits = self.hidden_commits.saturating_add(1);
+                        }
+                        if callback_pending && !root_callbacks.is_empty() {
+                            if let Some(seq) = effects.iter().find_map(|effect| match effect {
+                                Effect::Committed { seq } => Some(*seq),
+                                _ => None,
+                            }) {
+                                self.callbacks
+                                    .insert(seq, (root_key.connection, root_callbacks));
+                            } else {
+                                self.complete_callbacks_now(root_callbacks);
+                            }
+                        } else {
+                            self.complete_callbacks_now(root_callbacks);
+                        }
+                        if self.core.scene_generation != before_generation
+                            || self.core.scene_coalesced > before_coalesced
+                        {
+                            self.bump_state_generation();
+                            self.wm_note_scene_journal(
+                                WmSceneOutcome::Accepted,
+                                before_generation,
+                                before_coalesced,
+                            );
+                        }
+                        self.apply_effects(effects, 0);
+                        if self.config.wm_enabled {
+                            self.wm_sync_input();
+                        } else if let Some(layer) = root_placed {
+                            let rect = InputRect::new(
+                                layer.x,
+                                layer.y,
+                                layer.tile_width,
+                                layer.tile_height,
+                            );
+                            match self.input.map_toplevel(root_key, rect) {
+                                Ok(delta) => self.apply_input_delta(delta),
+                                Err(err) => {
+                                    self.set_last_error(format!("input map rejected: {err}"))
+                                }
+                            }
+                        }
+                        self.sync_layer_input();
+                        self.sync_hierarchy_pointer_input();
+                        self.send_deferred_popup_configures();
+                        self.reconstrain_reactive_popups();
+                    }
+                    Err(err) => {
+                        self.release_snapshot(layer.snapshot);
+                        self.rejected_commits = self.rejected_commits.saturating_add(1);
+                        self.record_journal(JournalEvent::CommitRejected {
+                            reason: state_error_code(&err),
+                        });
+                        self.set_last_error(format!("commit rejected: {err:?}"));
+                        self.complete_callbacks_now(root_callbacks);
+                    }
+                }
+                return;
+            }
+        }
+        let mut candidate = self.hierarchy.clone();
         let mut items: Vec<StagedCommit> = Vec::with_capacity(staged.len() + 1);
         items.push(StagedCommit {
             key: root_key,
@@ -1824,9 +2035,6 @@ impl SessionState {
                         ) {
                             if let Some(node) = candidate.nodes.get_mut(&key) {
                                 node.geometry = Some(effective);
-                            }
-                            if let Some(record) = self.xdg_records.get_mut(&root_sid) {
-                                record.committed_geometry = None;
                             }
                             committed_geometry = None;
                         } else {
@@ -1895,9 +2103,7 @@ impl SessionState {
                         if let Some(node) = candidate.nodes.get_mut(&root_key) {
                             node.geometry = Some(effective);
                         }
-                        if let Some(record) = self.xdg_records.get_mut(&root_sid) {
-                            record.committed_geometry = None;
-                        }
+                        committed_geometry = None;
                         geometry_changed = true;
                     } else {
                         if let Some((_, _, _, xdg_surface, _)) = &xdg_info {
@@ -1960,6 +2166,7 @@ impl SessionState {
                     all_removed.push(*popup_key);
                 }
                 self.hierarchy = candidate;
+                self.commit_hierarchy_geometry(&root_sid, committed_geometry);
                 for key in &all_removed {
                     if self.core.scene.contains_key(key) {
                         if let Ok(effects) =
@@ -2023,6 +2230,7 @@ impl SessionState {
                         self.wm = candidate_wm;
                     }
                     self.hierarchy = candidate;
+                    self.commit_hierarchy_geometry(&root_sid, committed_geometry);
                     for popup_key in &popup_done_keys {
                         self.send_popup_done(*popup_key);
                     }
@@ -2068,6 +2276,7 @@ impl SessionState {
         }
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             let mut candidate_wm = self.wm.clone();
+            let mut new_toplevel = false;
             if self.config.wm_enabled
                 && matches!(root_node.role, NodeRole::Toplevel)
                 && candidate
@@ -2089,32 +2298,37 @@ impl SessionState {
                     self.complete_callbacks_now(complete_now);
                     return;
                 }
-                self.wm = candidate_wm;
-                self.record_window_map(root_key);
+                new_toplevel = true;
             }
-            let mut retained = 0u64;
-            for layer in &commits {
-                match self.core.reduce(Event::RetainCommit { layer: *layer }) {
-                    Ok(effects) => {
-                        retained = retained.saturating_add(1);
-                        self.apply_effects(effects, 0);
+            match self.core.reduce(Event::RetainCommits {
+                layers: commits.clone(),
+            }) {
+                Ok(effects) => {
+                    if new_toplevel {
+                        self.wm = candidate_wm;
+                        self.record_window_map(root_key);
                     }
-                    Err(err) => {
-                        self.rejected_commits = self.rejected_commits.saturating_add(1);
-                        self.record_journal(JournalEvent::CommitRejected {
-                            reason: state_error_code(&err),
-                        });
-                        self.release_snapshot(layer.snapshot);
+                    self.hierarchy = candidate;
+                    self.commit_hierarchy_geometry(&root_sid, committed_geometry);
+                    self.hidden_commits = self.hidden_commits.saturating_add(commits.len() as u64);
+                    if !commits.is_empty() || geometry_changed {
+                        self.bump_state_generation();
                     }
+                    self.apply_effects(effects, 0);
+                    self.complete_callbacks_now(callbacks);
+                    self.complete_callbacks_now(complete_now);
+                }
+                Err(err) => {
+                    self.release_commit_layers(&commits);
+                    self.rejected_commits = self.rejected_commits.saturating_add(1);
+                    self.record_journal(JournalEvent::CommitRejected {
+                        reason: state_error_code(&err),
+                    });
+                    self.set_last_error(format!("hierarchy commit rejected: {err:?}"));
+                    self.complete_callbacks_now(callbacks);
+                    self.complete_callbacks_now(complete_now);
                 }
             }
-            self.hierarchy = candidate;
-            self.hidden_commits = self.hidden_commits.saturating_add(retained);
-            if retained > 0 || geometry_changed {
-                self.bump_state_generation();
-            }
-            self.complete_callbacks_now(callbacks);
-            self.complete_callbacks_now(complete_now);
             return;
         }
         let needs_refresh = geometry_changed
@@ -2125,10 +2339,11 @@ impl SessionState {
                 && root_node.mapped
                 && self.hierarchy.is_complex());
         if commits.is_empty() && !needs_refresh {
+            self.commit_hierarchy_geometry(&root_sid, committed_geometry);
             self.complete_callbacks_now(complete_now);
             return;
         }
-        let mut candidate_wm = self.wm.clone();
+        let mut candidate_wm: Option<Wm> = None;
         let mut new_toplevel = false;
         if self.config.wm_enabled {
             if self.pending_target.is_some() {
@@ -2148,7 +2363,8 @@ impl SessionState {
             if matches!(root_node.role, NodeRole::Toplevel) && !self.wm.contains(root_key) {
                 let output = self.wm_output_rect();
                 let area = self.usable_area_for(&self.layer_stack);
-                if !candidate_wm.map_window_in(root_key, output, area) {
+                let mut wm_candidate = self.wm.clone();
+                if !wm_candidate.map_window_in(root_key, output, area) {
                     self.release_commit_layers(&commits);
                     self.rejected_commits = self.rejected_commits.saturating_add(1);
                     self.record_journal(JournalEvent::CommitRejected {
@@ -2159,12 +2375,13 @@ impl SessionState {
                     self.complete_callbacks_now(complete_now);
                     return;
                 }
+                candidate_wm = Some(wm_candidate);
                 new_toplevel = true;
             }
         }
         let remove_set: BTreeSet<SurfaceKey> = remove_keys.iter().copied().collect();
         let visible = self.build_visible_layers_with(
-            &candidate_wm,
+            candidate_wm.as_ref().unwrap_or(&self.wm),
             &self.layer_stack,
             &candidate,
             &commits,
@@ -2194,7 +2411,7 @@ impl SessionState {
             callback_pending,
         }) {
             Ok(effects) => {
-                if new_toplevel {
+                if let Some(candidate_wm) = candidate_wm {
                     self.wm = candidate_wm;
                     self.record_window_map(root_key);
                 }
@@ -2206,6 +2423,7 @@ impl SessionState {
                 }
                 self.pending_target = None;
                 self.hierarchy = candidate;
+                self.commit_hierarchy_geometry(&root_sid, committed_geometry);
                 if callback_pending {
                     if !callbacks.is_empty() {
                         if let Some(seq) = effects.iter().find_map(|effect| match effect {
@@ -2265,6 +2483,24 @@ impl SessionState {
                 self.complete_callbacks_now(callbacks);
                 self.complete_callbacks_now(complete_now);
             }
+        }
+    }
+
+    pub(super) fn mark_hierarchy_node_mapped(&mut self, key: SurfaceKey, width: u32, height: u32) {
+        if let Some(node) = self.hierarchy.nodes.get_mut(&key) {
+            node.mapped = true;
+            node.buffer_size = Some((width, height));
+        }
+    }
+
+    fn commit_hierarchy_geometry(
+        &mut self,
+        root_sid: &ObjectId,
+        remaining: Option<WindowGeometry>,
+    ) {
+        if let Some(record) = self.xdg_records.get_mut(root_sid) {
+            record.pending_geometry = None;
+            record.committed_geometry = remaining;
         }
     }
 

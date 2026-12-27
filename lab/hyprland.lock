@@ -1,8 +1,8 @@
 compat_format=1
 compat_image_tag=pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2
-compat_image_id=sha256:a7c5b81120956684eebed5148195482ef3af6e75f6dc095ded0acb1130a86341
+compat_image_id=sha256:02bd3984abc3f4945b0971e923038fdaf1281cb6694462319d689393af321ce1
 base_image_tag=pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell
-base_image_id=sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356
+base_image_id=sha256:585b17a9513a057f26afb98d500bff635f845454018626674dba2bbf625e3e39
 arch_snapshot=2026/12/20
 hyprland_package=hyprland
 hyprland_version=0.57.2-5
@@ -32,4 +32,4 @@ compat_packages_sha256=8a90f8c888e6e2e4d2bb72e5e8ea0963fe01626224412211e87f98560
 hyprland_binary_sha256=ea127b5f57f4adc41b9a4151033042107300e9292cd21f95d05b007ef33af4a4
 hyprctl_binary_sha256=8c3910b23834c2092294657b2250262b36333a1b2ea85e2e427167f9a82240c9
 builder_script_sha256=979ebb808058979dd3dc5dcc20fa6e1545f273f48578aca178aeb54a1f3396b6
-built_at=2026-12-26T18:46:25Z
+built_at=2026-12-27T20:45:38Z

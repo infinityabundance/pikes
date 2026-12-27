@@ -85,11 +85,37 @@ fn is_escape_combo(ctrl_alt: bool, evdev: u32) -> bool {
     ctrl_alt && evdev == KEY_ESCAPE
 }
 const MAX_OUTSTANDING_CALLBACKS: usize = 2;
-const PARENT_CONFIRM_WAIT: Duration = Duration::from_millis(1200);
-const PARENT_FLUSH_WAIT: Duration = Duration::from_secs(2);
+/// No parent `wl_surface.frame` callback progress for this interval marks the
+/// presenter invisible/occluded. Informational only: never a failure or
+/// recovery trigger; a hidden presenter keeps the latest frame pending bounded.
+/// Buffer release alone is not presentation progress (a hidden surface's
+/// buffer can be released while its frame callback is withheld until shown).
+const PARENT_HIDDEN_DETECT: Duration = Duration::from_millis(2000);
 
 fn worker_note(text: &str) {
     eprintln!("PIKES-NESTED-WORKER: {text}");
+}
+
+/// Pure informational hidden/visible transition: no frame-callback progress
+/// for the latest submitted frame for `PARENT_HIDDEN_DETECT` marks the parent
+/// invisible; any later parent callback marks it visible again. This is never a
+/// failure or recovery signal.
+fn visibility_transition(
+    invisible: bool,
+    last_submit_seq: u64,
+    confirmed_seq: u64,
+    elapsed: Option<Duration>,
+) -> Option<bool> {
+    let acknowledged = confirmed_seq >= last_submit_seq;
+    let hidden = !invisible
+        && last_submit_seq > 0
+        && !acknowledged
+        && elapsed.is_some_and(|elapsed| elapsed >= PARENT_HIDDEN_DETECT);
+    match (invisible && acknowledged, hidden) {
+        (true, _) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
 }
 
 /// Bounded nonblocking line writer to the authority's private input.sock.
@@ -739,6 +765,7 @@ struct ParentState {
     buffer_seq: [u64; 2],
     released: u64,
     confirmed_seq: u64,
+    callback_seq: u64,
     callbacks: Vec<wl_callback::WlCallback>,
 }
 
@@ -753,6 +780,7 @@ impl ParentState {
             buffer_seq: [0; 2],
             released: 0,
             confirmed_seq: 0,
+            callback_seq: 0,
             callbacks: Vec::new(),
         }
     }
@@ -801,6 +829,7 @@ impl Dispatch<wl_callback::WlCallback, u64> for ParentState {
     ) {
         if matches!(event, wl_callback::Event::Done { .. }) {
             state.confirmed_seq = state.confirmed_seq.max(*data);
+            state.callback_seq = state.callback_seq.max(*data);
             state.callbacks.retain(|entry| entry.id() != callback.id());
         }
     }
@@ -900,6 +929,14 @@ struct NestedPresenter {
     last_parent_acknowledged: bool,
     close_reason: Option<&'static str>,
     flush_blocked: bool,
+    /// Bounded one-frame latest pending presentation (coalesces obsolete frames).
+    pending_pixels: Vec<u8>,
+    pending_seq: Option<u64>,
+    last_submit_seq: u64,
+    last_submit_at: Option<Instant>,
+    parent_invisible: bool,
+    coalesced_frames: u64,
+    pending_frames_max: u32,
 }
 
 impl NestedPresenter {
@@ -1034,6 +1071,13 @@ impl NestedPresenter {
             last_parent_acknowledged: false,
             close_reason: None,
             flush_blocked: false,
+            pending_pixels: Vec::new(),
+            pending_seq: None,
+            last_submit_seq: 0,
+            last_submit_at: None,
+            parent_invisible: false,
+            coalesced_frames: 0,
+            pending_frames_max: 0,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while !presenter.state.configured {
@@ -1116,21 +1160,94 @@ impl NestedPresenter {
             .dispatch_pending(&mut self.state)
             .map_err(|e| format!("parent dispatch: {e:?}"))?;
         let _pending = self.flush_once()?;
+        self.update_parent_visibility();
+        self.try_submit_pending()?;
         self.check_close()?;
         Ok(())
     }
 
-    fn flush_until(&mut self, deadline: Instant) -> Result<(), String> {
-        loop {
-            let pending = self.flush_once()?;
-            if !pending {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("timeout flushing parent surface under backpressure".to_string());
-            }
-            self.pump_once(5)?;
+    fn free_buffer(&self) -> Option<usize> {
+        (0..2).find(|&i| !self.state.buffer_busy[i])
+    }
+
+    fn update_parent_visibility(&mut self) {
+        if self.state.confirmed_seq > 0 {
+            self.last_parent_acknowledged = true;
         }
+        let elapsed = self.last_submit_at.map(|at| at.elapsed());
+        // Visibility follows presentation callbacks, not buffer release: a
+        // compositor may release a hidden surface's buffer while withholding
+        // the frame callback until it is actually shown again.
+        if let Some(hidden) = visibility_transition(
+            self.parent_invisible,
+            self.last_submit_seq,
+            self.state.callback_seq,
+            elapsed,
+        ) {
+            self.parent_invisible = hidden;
+            worker_note(&format!(
+                "parent_visibility state={} presents={} released={} coalesced={} pending_frames_max={} ack={}",
+                if hidden { "hidden" } else { "visible" }, self.presents, self.state.released,
+                self.coalesced_frames, self.pending_frames_max,
+                if self.last_parent_acknowledged { "yes" } else { "no" }
+            ));
+        }
+    }
+
+    fn submit_frame(&mut self, frame_seq: u64, index: usize, pixels: &[u8]) -> Result<(), String> {
+        self.file
+            .write_all_at(pixels, (index * FRAME_BYTES) as u64)
+            .map_err(|e| format!("nested shm write: {e}"))?;
+        let callback = self.surface.frame(&self.qh, frame_seq);
+        self.state.callbacks.push(callback);
+        self.surface.attach(Some(&self.buffers[index]), 0, 0);
+        self.surface
+            .damage(0, 0, NESTED_WIDTH as i32, NESTED_HEIGHT as i32);
+        self.surface.commit();
+        self.state.buffer_busy[index] = true;
+        self.state.buffer_seq[index] = frame_seq;
+        self.last_submit_seq = frame_seq;
+        self.last_submit_at = Some(Instant::now());
+        self.presents = self.presents.saturating_add(1);
+        // Nonblocking flush: WouldBlock is parent backpressure, not failure.
+        let _ = self.flush_once()?;
+        if self.presents <= 3 || self.presents.is_multiple_of(50) {
+            worker_note(&format!(
+                "presented count={} buffer={index} released={} ack={} hidden={} coalesced={} pending={}",
+                self.presents, self.state.released, u8::from(self.last_parent_acknowledged),
+                u8::from(self.parent_invisible), self.coalesced_frames, self.pending_frames_max
+            ));
+        }
+        Ok(())
+    }
+
+    fn try_submit_pending(&mut self) -> Result<(), String> {
+        let Some(seq) = self.pending_seq else {
+            return Ok(());
+        };
+        let Some(index) = (!self.parent_invisible
+            && !self.flush_blocked
+            && self.state.callbacks.len() < MAX_OUTSTANDING_CALLBACKS)
+            .then(|| self.free_buffer())
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let pixels = std::mem::take(&mut self.pending_pixels);
+        self.pending_seq = None;
+        let result = self.submit_frame(seq, index, &pixels);
+        self.pending_pixels = pixels;
+        result
+    }
+
+    fn queue_latest(&mut self, frame_seq: u64, pixels: &[u8]) {
+        if self.pending_seq.replace(frame_seq).is_some() {
+            self.coalesced_frames = self.coalesced_frames.saturating_add(1);
+        } else {
+            self.pending_frames_max = self.pending_frames_max.max(1);
+        }
+        self.pending_pixels.clear();
+        self.pending_pixels.extend_from_slice(pixels);
     }
 
     fn present(&mut self, frame_seq: u64, pixels: &[u8]) -> Result<(), String> {
@@ -1140,50 +1257,18 @@ impl NestedPresenter {
                 pixels.len()
             ));
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let index = loop {
-            if !self.state.buffer_busy[0] {
-                break 0usize;
+        self.pump_once(0)?;
+        if self.pending_seq.is_none()
+            && !self.parent_invisible
+            && !self.flush_blocked
+            && self.state.callbacks.len() < MAX_OUTSTANDING_CALLBACKS
+        {
+            if let Some(index) = self.free_buffer() {
+                return self.submit_frame(frame_seq, index, pixels);
             }
-            if !self.state.buffer_busy[1] {
-                break 1usize;
-            }
-            if Instant::now() >= deadline {
-                return Err("timeout waiting for parent wl_shm buffer release".to_string());
-            }
-            self.pump_once(5)?;
-        };
-        self.file
-            .write_all_at(pixels, (index * FRAME_BYTES) as u64)
-            .map_err(|e| format!("nested shm write: {e}"))?;
-        if self.state.callbacks.len() < MAX_OUTSTANDING_CALLBACKS {
-            let callback = self.surface.frame(&self.qh, frame_seq);
-            self.state.callbacks.push(callback);
         }
-        self.surface.attach(Some(&self.buffers[index]), 0, 0);
-        self.surface
-            .damage(0, 0, NESTED_WIDTH as i32, NESTED_HEIGHT as i32);
-        self.surface.commit();
-        self.state.buffer_busy[index] = true;
-        self.state.buffer_seq[index] = frame_seq;
-        self.flush_until(Instant::now() + PARENT_FLUSH_WAIT)?;
-        self.presents = self.presents.saturating_add(1);
-        let confirm_deadline = Instant::now() + PARENT_CONFIRM_WAIT;
-        let mut acknowledged = self.state.confirmed_seq >= frame_seq;
-        while !acknowledged && Instant::now() < confirm_deadline {
-            self.pump_once(5)?;
-            acknowledged = self.state.confirmed_seq >= frame_seq;
-        }
-        self.last_parent_acknowledged = acknowledged;
-        if self.presents <= 3 || self.presents.is_multiple_of(50) {
-            worker_note(&format!(
-                "presented count={} buffer={index} released={} parent_acknowledged={}",
-                self.presents,
-                self.state.released,
-                if acknowledged { "yes" } else { "no" }
-            ));
-        }
-        Ok(())
+        self.queue_latest(frame_seq, pixels);
+        self.try_submit_pending()
     }
 }
 
@@ -1216,7 +1301,7 @@ impl FramePresenter for NestedPresenter {
     }
 
     fn take_parent_acknowledgement(&mut self) -> bool {
-        std::mem::take(&mut self.last_parent_acknowledged)
+        self.last_parent_acknowledged
     }
 }
 
@@ -1251,6 +1336,21 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn hidden_parent_is_informational_and_never_a_failure_signal() {
+        let short = Some(PARENT_HIDDEN_DETECT / 2);
+        let long = Some(PARENT_HIDDEN_DETECT + Duration::from_millis(1));
+        assert_eq!(visibility_transition(false, 0, 0, long), None);
+        assert_eq!(visibility_transition(false, 5, 5, long), None);
+        assert_eq!(visibility_transition(false, 5, 4, short), None);
+        assert_eq!(visibility_transition(false, 5, 4, long), Some(true));
+        // Repeated polls while hidden and unacknowledged do not re-trigger.
+        assert_eq!(visibility_transition(true, 5, 4, long), None);
+        // A delayed parent callback/buffer release returns it to visible.
+        assert_eq!(visibility_transition(true, 5, 5, short), Some(false));
+        assert_eq!(visibility_transition(true, 6, 5, long), None);
+    }
 
     #[test]
     fn seat_caps_parse_and_inhibitor_lifecycle() {
@@ -1377,15 +1477,10 @@ mod tests {
             .unwrap(),
             0
         );
-        let mut drained = 0usize;
         let mut buf = [0u8; 4096];
         recv.set_nonblocking(true).expect("recv nonblocking");
         while let Ok(n) = recv.read(&mut buf) {
             if n == 0 {
-                break;
-            }
-            drained += n;
-            if drained >= 65_536 {
                 break;
             }
         }

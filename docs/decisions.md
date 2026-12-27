@@ -7499,3 +7499,123 @@ integration or model is implemented.
 - **Reverse if:** further discretionary growth occurs in supervisor/control/
   presentation/renderer/adapter modules, code is excluded or moved to dodge the
   counters, or clipboard work is claimed without real transfer evidence.
+
+## D113 — Popup grab serial ownership (client/seat/event) and keyboard focus
+
+- **Context:** Reviewer P0 found popup grab validation accepted any serial from
+  a shared global ring, ignored the `wl_seat` argument and left keyboard focus
+  on the toplevel during a grab.
+- **Decision:** Authority input delivery records a bounded single-use serial
+  ownership entry bound to the destination connection/surface and the exact
+  bound `wl_seat` object that delivered the keyboard-enter/key or pointer-
+  enter/button event (seat bindings are tracked per live connection).
+  `xdg_popup.grab(seat, serial)` requires the popup client to own the serial,
+  the supplied seat to be that client's live seat and the exact seat that
+  delivered the event, and the popup/parent state checks; invalid/wrong
+  client/seat/stale/reused serials post `xdg_popup` `invalid_grab` (code 0) on
+  the offending popup only without consuming another client's record. A valid
+  grab consumes the serial. While mapped, the topmost mapped grabbing popup
+  receives wl_keyboard focus (enter/leave/key/modifiers; nested chain topmost),
+  the parent toplevel receives leave, and dismissal/lock restores focus to the
+  parent/underlying surface with an accurate held-keys enter. Input serials
+  are cleared for a disconnected client and lock keeps lock-only focus.
+- **Acceptance:** `tests/surface_hierarchy.rs` serial matrix (cross-client
+  rejection, wrong-seat rejection, stale/unknown and reused serial, valid
+  original serial still accepted after another client's rejection, A continues
+  after rejected clients), popup keyboard focus/leave/enter/held-key restore;
+  existing input/lock/WM courts green; no new authority subsystem.
+- **Reverse if:** a serial can be used by another connection or seat, serials
+  are globally accepted or reusable, keyboard focus stays on a covered
+  toplevel during a mapped grab, or dismissal/lock leaves stale focus.
+
+## D114 — Genuine parent-relative subsurface stacking
+
+- **Context:** Reviewer P1 found subsurfaces always composed above the parent,
+  even after `place_below(parent)`.
+- **Decision:** Each hierarchy node stores its ordered subsurface children plus
+  a parent marker index. Children before the marker compose below the parent
+  surface, children from the marker compose above; new children start above
+  in child order. `place_above`/`place_below` with reference==parent place the
+  child immediately above/below the parent; sibling references reorder within
+  the relevant group and cross the parent boundary only when the sibling is on
+  the other side. Scene flattening, clipping, pointer hit regions, destroy and
+  worker recovery use the same parent-relative order; ordering still becomes
+  visible atomically on the next hierarchy scene commit.
+- **Acceptance:** `tests/surface_hierarchy.rs` parent-below hidden under opaque
+  parent, parent-above, sibling above/below, crossing boundary, pointer hit
+  layers and worker-kill exact pixel/pointer recovery; existing sync/desync/
+  clipping tests green.
+- **Reverse if:** any order is hard-coded above parent, sibling reorder
+  mis-handles the parent boundary, or pointer/composition/recovery order
+  diverges.
+
+## D115 — Atomic locked/unlocked synchronized hierarchy commits
+
+- **Context:** Reviewer P1 found locked hierarchy commits applied
+  `RetainCommit` per layer before installing the candidate hierarchy, so a
+  layer-limit failure could partially accept a synchronized parent+child
+  commit; geometry records and mapped-node flags could also be mutated before
+  final admission.
+- **Decision:** Core adds `RetainCommits { layers }`, validating all layers,
+  duplicate surfaces, lock-scene keys and the aggregate `MAX_LAYERS` budget
+  before mutating the retained ordinary scene. The locked hierarchy branch
+  uses it as one all-or-nothing transaction and installs candidate hierarchy,
+  WM map, geometry record and mapped-node flags only on success; any
+  layer-budget, snapshot-budget or validation failure releases all new
+  snapshots, completes callbacks, leaves the secure lock scene/counters and
+  candidate state untouched. The unlocked hierarchy path keeps its atomic
+  `WmTransaction` candidate install and now applies geometry records only on
+  success. An already-mapped toplevel content-only commit takes a clone-free
+  fast path (no hierarchy/WM clone); existing windows no longer clone WM for
+  hierarchy commits. Budgets stay within D112 ceilings (no new authority or
+  deployment ceiling revision).
+- **Acceptance:** `tests/surface_hierarchy.rs` synchronized parent+child
+  commit over 31 retained layers rejected atomically in unlocked, Engaging,
+  Locked and Lost states, then accepted after freeing one layer; snapshot
+  budget exhaustion under lock keeps lock scene/live byte/commit counters and
+  leaves no ordinary layer; existing lock/WM/recovery suites green.
+- **Reverse if:** a partially retained layer, half-installed hierarchy or
+  mutated secure scene/callback/release result can arise from resource
+  exhaustion, or locked/unlocked admission diverges.
+
+## D116 — Hidden-presenter liveness separated from presentation progress
+
+- **Context:** Reviewer P0 found nested presentation blocked waiting for parent
+  buffer release/frame callbacks, so a hidden/occluded/unfocused parent caused
+  repeated worker failures/restarts/epoch/window churn, while worker health
+  must be based on worker IPC/progress rather than parent display feedback.
+- **Decision:** Nested `present_frame` is asynchronous and nonblocking: it never
+  waits for parent buffer release, confirmation or flush; `WouldBlock`/full
+  buffer queue are pending state pumped from the worker idle loop. At most one
+  latest composed frame is retained pending (fixed one-frame buffer, newer
+  frames coalesce/replace); the two parent SHM buffers bound in-flight writes,
+  at most two frame callbacks are outstanding, and every submitted frame has
+  its own callback (submission is gated on callback capacity, free buffer and
+  non-WouldBlock flush). Absence of parent `wl_surface.frame` callback progress
+  for the latest submitted frame for 2000 ms logs an informational
+  `parent_visibility state=hidden` (and a later callback `state=visible`);
+  buffer release is deliberately not progress because the guest Hyprland
+  parent releases a hidden surface's buffer while withholding its callback. It
+  never triggers failure/restart/epoch advance/outer-window recreation and is
+  not the authority stall detector. Authority worker stall recovery remains
+  IPC completion/progress based (default 500 ms), worker crash remains
+  immediate recovery, and a real SIGKILL while hidden recovers with preserved
+  inner connections/PIDs and latest content. Parent `parent_acknowledged`
+  evidence is an informational current-epoch observation (reset on worker
+  replacement) and never claims displayed presentation.
+- **Acceptance:** nested_worker unit visibility-transition and deterministic
+  WouldBlock socketpair tests (5/5 in fresh `shell-1798406035`);
+  `./lab/run nested-court` guest hidden matrix (`nested-court-1798406121`,
+  seed 20261225, guest wall 187 s, 20 screenshots, 60 transcript lines): two
+  hide/show cycles over a real parent workspace switch, nine animated
+  deterministic inner updates per cycle, 2.4 s hidden interval past the 2 s
+  court stall, hidden detection 2 s, idle window 1.2 s with authority CPU
+  0 ticks and worker 2/1 ticks/RSS growth 96 KiB, pending_frames_max=1 and
+  coalesced 12/19, unchanged epoch=1/PID=199/window identity, byte-exact latest
+  outer-vs-inner match on show, and hidden SIGKILL recovery PID 199/epoch 1 to
+  PID 267/epoch 2 in 7685 ms with latest inner content restored and connections
+  preserved; existing presenter_nested tests green; nested presenter
+  1,199/1,200 SLOC within unchanged budget.
+- **Reverse if:** hidden/unacknowledged parent causes worker failure, restart,
+  epoch advance, window recreation or unbounded pending memory; worker health
+  is inferred from parent ack; or latest content is lost on show/crash.

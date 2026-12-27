@@ -502,8 +502,11 @@ This is not a daily-driver compositor yet.
   negotiation and implemented `wl_subcompositor`/`wl_subsurface` (sync/desync,
   position, sibling stacking, parent-window clipping, role/cycle/limit errors)
   through one authority-owned surface hierarchy with IPC v6 scene
-  `src_x/src_y`+clip metadata and deterministic worker recovery (D109–D112;
-  contract §39), the M1
+  `src_x/src_y`+clip metadata and deterministic worker recovery (D109–D116;
+  contract §39: popup grab serials owned per connection/seat/event with
+  topmost-grabbing-popup keyboard focus, genuine parent-relative subsurface
+  stacking, atomic locked/unlocked synchronized hierarchy commits under
+  resource exhaustion), the M1
   synthetic headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no
   physical devices; contract in `docs/contracts.md` §17), and the M1.1 minimal
   `wl_data_device_manager` v3 object graph (no clipboard/DnD transfer).
@@ -560,7 +563,7 @@ This is not a daily-driver compositor yet.
   RSS delta ≤4 KiB. One terminal only — no broad app compatibility, no
   clipboard transfer and no full toolkit/GTK/Qt suite, no GPU/seat (and only
   the bounded M1.4 lock subset); minimal popups/subsurfaces/window geometry/
-  client-side decoration are covered separately by the D109–D112 tests/court.
+  client-side decoration are covered separately by the D109–D116 tests/court.
 - **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
   `tests/wm.rs`, `tests/wm_court.rs`, opt-in `--wm`, `docs/contracts.md` §21,
   D41): pure renderer-free `src/core/wm.rs` (`#![deny(unsafe_code)]`) owns
@@ -1137,7 +1140,7 @@ This is not a daily-driver compositor yet.
   cursor rendering, clipboard/primary selection/DnD data transfer, server-side
   decoration/titlebars/toolkit, layer-shell popups or full layer-shell;
   minimal xdg popups/subsurfaces/window geometry/client-side decoration are
-  implemented and tested by D109–D111. M1.1 advertises only a
+  implemented and tested by D109–D116. M1.1 advertises only a
   minimal `wl_data_device_manager` v3 object graph and a static basic-US
   keymap subset; M1.3 adds only the minimal layer-shell panel subset, three-
   color theme/root background and static waybar adapter. Only unmodified
@@ -2009,7 +2012,7 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   evidence is never a pass. Real waybar Pikes layer-court is separate subset
   evidence, not stock Omarchy shell behavior.
 
-## Nested presentation backend vertical slice status (D97–D102)
+## Nested presentation backend vertical slice status (D97–D102, D116)
 
 The replaceable worker architecture now has a non-default nested presentation
 mode: `session --presenter nested --output-size 1280x720` with
@@ -2043,21 +2046,28 @@ auto-respawn and explicit `restart-presenter` byte-exact restore, focused
 scoped shortcut inhibition/release-on-close, per-epoch input token fencing,
 inner lock fail-closed/input-isolation plus explicit parent desktop activity
 during lock, and external Lua configured-binding launch (`SUPER+RETURN` real
-foot) with recovery continuation. Fresh evidence:
-`nested-court-1798380786` (seed 20261225, PASS, guest wall 162 s) and repeat
-`nested-court-1798380363` (seed 20261226, PASS, 161 s), 17 PNG screenshots +
-49-line transcript under `lab/artifacts/nested-court-*/guest-out/`; default
-suite `test-1798380574` **328 passed/32 ignored/0 failed**; budget
-`budget-1798380722` PASS (authority 28,631/29,000, renderer 1,733/1,800,
-nested presenter 1,133/1,200, adapter 1,598/1,600, deployment 33,095/34,000,
-D99–D102 deliberate measured ceilings). Honest limits: the parent is a
+foot) with recovery continuation. D116 adds hidden-presenter liveness
+separation: `present_frame` is nonblocking, at most one latest composed frame
+is pending/coalesced, at most two frame callbacks are outstanding, callback
+progress (not buffer release) is the informational 2 s visibility signal, and
+hiding the parent window via workspace switch for two cycles causes no worker
+restart/epoch advance/window recreation while retaining latest content for
+byte-exact show and immediate SIGKILL-while-hidden recovery. Fresh evidence:
+`nested-court-1798406121` (seed 20261225, PASS, guest wall 187 s) with 20 PNG
+screenshots + 60-line transcript under `lab/artifacts/nested-court-*/guest-out/`;
+default suite `test-1798406443` **355 passed/33 ignored/0 failed**; budget
+`budget-1798405989` PASS (authority 33,057/33,500, renderer 1,753/1,800,
+nested presenter 1,199/1,200, adapter 1,599/1,600, deployment 37,608/38,000;
+D113–D116 no ceiling revision). Honest limits: the parent is a
 synthetic guest Hyprland + llvmpipe + virtio-gpu under QEMU TCG, input is
-synthetic guest uinput, not a physical/host desktop; inner lock is not
-parent-desktop security; no runtime resize, no physical GPU/scanout, no full
-Omarchy shell/IPC/Xwayland, no LLM; real seat hotplug/backpressure/SIGSTOP
-guest induction, full 100k and parents lacking shortcut-inhibit protocol (use
-honest no-global-inhibition fallback) remain unverified/documented. See
-`docs/contracts.md` §38, D97–D102 and the `docs/evidence.md` record.
+synthetic guest uinput, not a physical/host desktop; hidden is induced by
+workspace switch (not every occlusion/minimize policy), idle CPU ticks are TCG
+observations, inner lock is not parent-desktop security; no runtime resize, no
+physical GPU/scanout, no full Omarchy shell/IPC/Xwayland, no LLM; real seat
+hotplug/backpressure/SIGSTOP guest induction, full 100k and parents lacking
+shortcut-inhibit protocol (use honest no-global-inhibition fallback) remain
+unverified/documented. See `docs/contracts.md` §38, D97–D102/D116 and the
+`docs/evidence.md` record.
 
 ## Lab usage
 
@@ -2067,7 +2077,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + presenter_nested tests with --features lab-hooks (324 passed + 32 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (355 passed + 33 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
@@ -2083,7 +2093,7 @@ host. There is no Python anywhere.
 ./lab/run compat-gate [--self-test | --reference PATH --pikes PATH [--behavioral-evidence PATH]]  # fail-closed release compatibility gate (compat-requirements/3 predicates, compat-compare/4, compat-gate/2 + fresh paired-court provenance): required-row DIFF/UNKNOWN/missing/behavior-not-proven/provenance-invalid/version-below-floor, unclassified rows, or empty/incomplete/malformed observations/reports FAIL; --self-test is fixture-only harness contract
 ./lab/run compat-behavior  # executable behavioral court contracts for required behavioral rows; reports honest OPEN until real end-to-end probes execute (presence is never a pass)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
-./lab/run nested-court [--seed N] [--max-seconds N]  # replaceable nested 1280x720 parent-Wayland presenter court in pinned QEMU TCG guest: real Hyprland 0.57.2 parent + virtio-gpu/llvmpipe + guest uinput/evdev + guest seatd, real foot terminals + deterministic client, parent keyboard/pointer/shortcuts, six worker SIGKILLs across five scenarios with inner-session preservation vs outer-window recreation, per-epoch input token fencing, intentional parent-close/Ctrl+Alt+Escape no-respawn + explicit `restart-presenter`, focused scoped shortcut inhibition/release-on-close, parent-presentation-confirmed evidence (never physical), inner lock isolation (not parent-desktop security), external Lua binding launch/recovery, log-redaction scan, screenshots/transcript artifacts (features nested-court,lab-hooks; 900 s bound)
+./lab/run nested-court [--seed N] [--max-seconds N]  # replaceable nested 1280x720 parent-Wayland presenter court in pinned QEMU TCG guest: real Hyprland 0.57.2 parent + virtio-gpu/llvmpipe + guest uinput/evdev + guest seatd, real foot terminals + deterministic client, parent keyboard/pointer/shortcuts, six worker SIGKILLs across five scenarios with inner-session preservation vs outer-window recreation, two hidden-presenter hide/show cycles via parent workspace switch (callback-only informational visibility, bounded pending/coalescing, idle CPU/RSS, byte-exact latest on show, no restart/window recreation) + SIGKILL-while-hidden recovery, per-epoch input token fencing, intentional parent-close/Ctrl+Alt+Escape no-respawn + explicit `restart-presenter`, focused scoped shortcut inhibition/release-on-close, parent-presentation-confirmed evidence (never physical), inner lock isolation (not parent-desktop security), external Lua binding launch/recovery, log-redaction scan, screenshots/transcript artifacts (features nested-court,lab-hooks; 900 s bound)
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default), WM-enabled or integrated new-path suite (release; receipts)

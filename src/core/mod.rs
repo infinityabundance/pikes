@@ -344,6 +344,12 @@ pub enum Event {
     RetainCommit {
         layer: Layer,
     },
+    /// Atomically retain a complete synchronized commit batch (parent plus
+    /// children) while locked. Validates every layer and the aggregate
+    /// `MAX_LAYERS` limit before mutating the retained ordinary scene.
+    RetainCommits {
+        layers: Vec<Layer>,
+    },
     WorkerReady {
         epoch: WorkerEpoch,
     },
@@ -838,6 +844,36 @@ impl SessionCore {
                 if let Some(old) = old {
                     if old.snapshot != layer.snapshot && !self.snapshot_referenced(old.snapshot) {
                         effects.push(Effect::ReleaseSnapshot(old.snapshot));
+                    }
+                }
+            }
+            Event::RetainCommits { layers } => {
+                if !self.lock_active {
+                    return Err(StateError::InvalidGeometry);
+                }
+                let mut seen = BTreeSet::new();
+                let mut new_keys = BTreeSet::new();
+                for layer in &layers {
+                    layer.validate()?;
+                    if self.lock_keys.contains(&layer.surface) || !seen.insert(layer.surface) {
+                        return Err(StateError::InvalidGeometry);
+                    }
+                    if !self.scene.contains_key(&layer.surface) {
+                        new_keys.insert(layer.surface);
+                    }
+                }
+                if self.regular_scene_len().saturating_add(new_keys.len()) > MAX_LAYERS {
+                    return Err(StateError::LayerLimit);
+                }
+                // All validation passed: apply the complete batch atomically.
+                for layer in layers {
+                    let old = self.scene.insert(layer.surface, layer);
+                    self.commits = self.commits.saturating_add(1);
+                    if let Some(old) = old {
+                        if old.snapshot != layer.snapshot && !self.snapshot_referenced(old.snapshot)
+                        {
+                            effects.push(Effect::ReleaseSnapshot(old.snapshot));
+                        }
                     }
                 }
             }
