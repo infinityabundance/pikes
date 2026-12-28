@@ -10571,3 +10571,40 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   presentation, `--json`/`--jsonl` gains decoration or loses canonical data,
   timeout/superseded/resync are mislabeled as failure/success, JSONL silently
   drops history, or pre-existing CLI behavior changes.
+
+### D146 evidence — bounded `zwlr_foreign_toplevel_manager_v1` v3 authority support
+
+- **Implementation:** `src/session/foreign_toplevel.rs` (565 SLOC), one
+  `SessionState` field, global creation (`v3`), pre-`flush_clients()` sync and
+  disconnect cleanup in `src/session/mod.rs` (6 SLOC); no new crate/package or
+  `Cargo.lock` change. Contract in `docs/contracts.md` §56, decision/budget in
+  `docs/decisions.md` D146 and `docs/architecture-budget.md` D146.
+- **Validation commands and results:** `./lab/run doctor` →
+  `doctor-1798490807` PASS; `./lab/run fmt` → `fmt-1798491782` PASS;
+  `./lab/run clippy` → `clippy-1798491772` PASS; focused
+  `./lab/run shell -- sh -c 'cargo test --locked --offline --features lab-hooks -j 2 --test foreign_toplevel -- --test-threads=2 --nocapture'`
+  → `shell-1798491730` 5 passed/0 failed; `./lab/run test` →
+  `test-1798491837` **488 passed / 0 failed / 42 ignored**; `./lab/run
+  budget` → `budget-1798491965` PASS (prior run `budget-1798491914` failed
+  only statistical perf-court noisy outlier trials; SLOC/binary/RSS checks
+  passed there too); `./lab/run footprint` → `footprint-1798491975`
+  `budget_verdict=yes`.
+- **Measured budgets/footprint:** authority **39,564/40,000 SLOC** (43 files;
+  revised 39,400 -> 40,000), `src/session/mod.rs` raw **6,777/6,800**,
+  deployment **48,441/49,000 SLOC** (revised 48,000 -> 49,000), renderer
+  **1,936/1,980**, nested **1,214/1,225**, adapter **3,466/3,550**, client
+  presentation **2,261/2,360**; unstripped **34,591,504/35,650,000 B**,
+  stripped authority **3,939,296/4,100,000 B** (revised 3,920,000 ->
+  4,100,000 B), deployment stripped **5,047,176/5,185,000 B**, ready RSS
+  budget **4,612/6,144 KiB**, footprint baseline **4,544/6,144 KiB**, idle CPU
+  0 ns / ctx 0; deps **64 normal / 70 all / 125 lock**; adapter binaries
+  unchanged.
+- **Covered / non-claims:** default-suite real client fixture tests cover
+  global v3, initial/changed events, focus/workspace/activate/close/
+  fullscreen/max-min/rectangle, unmap/destroy/remap closed semantics, stale
+  closed requests, manager stop/limit/hostile disconnect bounds, lock
+  refusal/restore, v1 fullscreen omission and worker epoch handle preservation.
+  Real unmodified Omarchy/Quickshell `ToplevelManager` court is pending and not
+  claimed; no `parent` event, maximize/minimize/geometry/icon properties, no
+  Hyprland toplevel mapping protocol and no physical GPU/DRM/input/seat/login
+  claims.

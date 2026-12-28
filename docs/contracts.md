@@ -8662,3 +8662,62 @@ accelerated paths.
   enforce the budgets. Evidence: `test-1798489419` 483 passed/0 failed/42
   ignored, `budget-1798489466` PASS, `footprint-1798489489`
   `budget_verdict=yes`; see D145 and `docs/evidence.md`.
+
+## 56. Bounded `zwlr_foreign_toplevel_manager_v1` (v3) authority support (D146)
+
+- **Scope / boundary.** The authority advertises
+  `zwlr_foreign_toplevel_manager_v1` at version 3 and serves handles at the
+  bound manager version. Implementation is one focused module,
+  `src/session/foreign_toplevel.rs`, plus one `SessionState` field and sync
+  call; no new crate/package and no `Cargo.lock` change. No authority thread,
+  timer or queue is added. `sync_foreign_toplevels()` runs once per event-loop
+  iteration immediately before `flush_clients()`, returns immediately when no
+  manager is bound (apart from draining a bounded overflow-finish queue), and
+  emits nothing when WM/property state is unchanged.
+- **State / events.** In `--wm` mode there is one handle per authoritative WM
+  window across all workspaces in stable workspace/window order; without WM
+  no handles are created. Titles/app_ids come from bounded xdg records;
+  `state` arrays encode activated (2; focused and unlocked) and, for handle
+  version >= 2, fullscreen (3); maximized/minimized are never claimed. The
+  initial batch sends `title`, `app_id`, `state`, `output_enter` for the first
+  live same-client authority `wl_output`, then `done`; later changes send only
+  changed properties then `done`. Output bind after handle creation emits
+  enter later; output change emits leave/enter and never enters dead
+  resources. Hidden-workspace windows remain listed with activated false.
+  The v3 `parent` event is never emitted. Unmap/destroy/disconnect emits
+  `closed` and removes the handle; closed handles are inert and never
+  resurrected (remap creates a fresh handle; explicit handle destroy
+  suppresses recreation while the same window is live).
+- **Bounds / ownership.** At most 16 managers globally and 4 per connection;
+  an over-limit bind still creates the resource and emits `finished` on the
+  next sync (bounded pending-finish queue; flood beyond fails closed with a
+  protocol error). Per-manager live handles are bounded by `MAX_LAYERS` (32)
+  and tracked per manager/window key. Cleanup occurs on handle destroy,
+  manager stop/destroy, window removal and client disconnect. Manager `stop`
+  emits `finished` and removes tracking. Unknown/stale/dead handles and
+  requests are ignored without panicking.
+- **Controls / validation.** Every mutating request revalidates live resource
+  and active manager/handle tracking, current WM window membership, WM enable
+  and unlocked session state (`core.lock_active()` or non-unlocked phase).
+  `activate` requires a live same-client `wl_seat` with an authority seat
+  binding and dispatches `WmCommand::FocusWindow(key)` through the shared
+  `wm_handle_command`; `close` dispatches `WmCommand::Close(Some(key))`;
+  `set_fullscreen` (null or live authority-owned same-client output hint)/
+  `unset_fullscreen` use `wm_client_set_fullscreen`; maximize/minimize
+  requests are no-ops. `set_rectangle` validates a live same-client
+  authority-managed `wl_surface` and bounded non-negative width/height (both
+  zero removes) and posts `invalid_rectangle` only for genuinely invalid
+  rectangles. Mutating requests are ignored while locked; lock clears
+  activated on handles and unlock restores authority state and controls.
+  Worker epoch replacement preserves handles without churn when WM state is
+  unchanged.
+- **Verification / non-claims.** Default `tests/foreign_toplevel.rs` (5 tests)
+  uses real `wayland-client` and `wayland-protocols-wlr` client bindings with
+  `WmFixtureClient`/lock fixtures to cover global v3, initial/changed events,
+  focus/workspace/activate/close/fullscreen/max-min/rectangle, unmap/destroy/
+  remap/closed semantics, stale/closed requests, stop/limit/hostile disconnect
+  bounds, lock refusal/restore, v1 fullscreen omission and worker epoch handle
+  preservation. A real unmodified Omarchy/Quickshell `ToplevelManager` court
+  is still pending and not claimed; no physical GPU/DRM/input/seat/login
+  claims. Evidence: `test-1798491837` 488 passed/0 failed/42 ignored,
+  `budget-1798491965` PASS, `footprint-1798491975` `budget_verdict=yes`.

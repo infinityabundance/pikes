@@ -9812,3 +9812,68 @@ integration or model is implemented.
   change and no new dependency. See `docs/control-plane.md` client-only
   presentation section, `docs/contracts.md` §55 and the `docs/evidence.md`
   D145 record.
+
+## D146 Bounded `zwlr_foreign_toplevel_manager_v1` (v3) authority support
+
+- **Problem:** the unmodified Omarchy/Quickshell shell's
+  `Quickshell.Wayland.ToplevelManager` binds `zwlr_foreign_toplevel_manager_v1`
+  (v3) to list and control Pikes WM toplevels; Pikes advertised no such global.
+- **Decision:** implement a focused authority module
+  `src/session/foreign_toplevel.rs` (565 SLOC) plus one `SessionState` field,
+  one global creation and one pre-`flush_clients()` sync call (6 SLOC in
+  `src/session/mod.rs`). Advertise manager v3; in `--wm` mode expose one
+  bounded handle per authoritative WM window across all workspaces (none when
+  WM disabled). Initial batch emits `title`, `app_id`, `state`,
+  `output_enter` (first live same-client authority output) then `done`; later
+  sync emits only changed properties + `done`; no allocations/events when
+  unchanged and immediate return with no bound manager. `activated` is
+  focused-and-unlocked; `fullscreen` emitted only for handle v>=2; v3
+  `parent` is never claimed. Handles close on unmap/destroy/disconnect and are
+  never resurrected; closed/stale requests are ignored. Bounds: 16 managers
+  global, 4 per connection, 32 handles per manager (`MAX_LAYERS`); over-limit
+  bind creates the resource and emits `finished` on the next sync (bounded
+  finish queue; further flood fails closed with protocol error). Manager
+  `stop` emits `finished`. `activate` requires a live same-client `wl_seat`
+  with authority seat binding and dispatches `WmCommand::FocusWindow`; `close`
+  dispatches `WmCommand::Close(Some(key))`; fullscreen uses
+  `wm_client_set_fullscreen` with null or live authority-owned same-client
+  output hint; maximize/minimize are no-ops; `set_rectangle` validates live
+  same-client surface and bounded non-negative dimensions (0x0 remove) and
+  posts `invalid_rectangle` only for genuinely invalid rectangles. All
+  mutating controls are refused while locked and restored after unlock.
+  Smithay's existing `wayland_protocols_wlr` server reexport is used; no new
+  crate/package or `Cargo.lock` change.
+- **Budget (deliberate measured revision):** fresh bounded lab
+  (`test-1798491837`, `budget-1798491965`, `footprint-1798491975`): authority
+  **39,564/40,000 SLOC** (43 files, was 38,993/39,400 in 42; +571; 436
+  headroom), `src/session/mod.rs` raw 6,777/6,800; deployment **48,441/49,000
+  SLOC** (39,564 + 1,936 renderer + 1,214 nested + 3,466 adapter + 2,261
+  client presentation; was 47,870/48,000; 559 headroom); renderer, nested,
+  adapter, client and RSS ceilings unchanged. Reason: real bounded v3 protocol
+  state/validation/event sync; no code moved or excluded to game counters.
+  Stripped authority **3,939,296/4,100,000 B** (deliberate revision 3,920,000
+  -> 4,100,000 B; +62,232 B, 160,704 B ~4.1% headroom); unstripped
+  **34,591,504/35,650,000 B** and deployment stripped **5,047,176/5,185,000
+  B** remain within unchanged ceilings; Lua adapter **2,074,800/2,500,000 B**
+  and **615,176/1,048,576 B**, Hyprland adapter **1,708,912/1,760,000 B** and
+  **492,704/512,000 B** unchanged; ready RSS budget **4,612/6,144 KiB**,
+  footprint baseline **4,544/6,144 KiB**, idle CPU 0 ns, idle ctx 0, deps 64
+  normal/70 all/125 lock packages.
+- **Acceptance:** `doctor-1798490807` PASS; `fmt-1798491782` PASS;
+  `clippy-1798491772` PASS; focused `foreign_toplevel` 5 tests PASS
+  (`shell-1798491730`, and included in `test-1798491837`); full
+  `test-1798491837` **488 passed / 0 failed / 42 ignored**;
+  `budget-1798491965` PASS (first run `budget-1798491914` failed only the
+  statistical perf court under noisy outlier trials; all SLOC/binary/RSS
+  checks passed there too); `footprint-1798491975` `budget_verdict=yes`.
+- **Non-claims:** default-suite client fixture court only; the real unmodified
+  Omarchy/Quickshell `ToplevelManager` shell court is still pending; no
+  `parent` event, no maximize/minimize state, no floating/geometry/icon/pinned
+  properties, no Hyprland `hyprland_toplevel_mapping_v1` protocol; no physical
+  GPU/DRM/input/seat/login; no authority thread/timer or steady-state work
+  without a manager.
+- **Reverse if:** a request bypasses lock/WM/handle/seat/output validation,
+  emits/resurrects a closed handle, grows manager/handle state past the
+  documented bounds or allocates/emits in steady state without a manager, or
+  the support is described as verified against the unmodified shell before
+  that court exists.

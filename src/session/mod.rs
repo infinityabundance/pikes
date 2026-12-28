@@ -7,6 +7,7 @@ mod agent_input;
 mod capture;
 mod control;
 mod control_plane;
+mod foreign_toplevel;
 #[cfg(feature = "lab-hooks")]
 mod hooks;
 mod in_process;
@@ -1082,6 +1083,7 @@ pub struct SessionState {
     pub(crate) positioners: std::collections::HashMap<ObjectId, crate::core::surface::Positioner>,
     pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
     pub(crate) selection: selection::SelectionState,
+    pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
     pub(crate) hierarchy: surface::SurfaceHierarchy,
     pub(crate) staged_commits: Vec<StagedCommit>,
     pub(crate) next_hierarchy_order: u64,
@@ -3126,6 +3128,7 @@ impl SessionState {
             self.dispatch_event(Event::DisconnectConnection { connection }, 0);
             self.handle_lock_owner_lost(connection, true);
             self.forget_client_selection(connection);
+            self.forget_foreign_toplevel_connection(connection);
             self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
@@ -5779,6 +5782,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     wayland::create_layer_shell_global(&dh);
     wayland::create_decoration_global(&dh);
     wayland::create_session_lock_global(&dh);
+    foreign_toplevel::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
     let output = Output::new(
@@ -5839,6 +5843,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         positioners: std::collections::HashMap::new(),
         decoration_records: std::collections::HashMap::new(),
         selection: selection::SelectionState::default(),
+        foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
         hierarchy: surface::SurfaceHierarchy::default(),
         staged_commits: Vec::new(),
         next_hierarchy_order: 1,
@@ -6129,6 +6134,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             state.service_control(Instant::now());
             state.service_input_source(Instant::now());
             state.adapter_service();
+            state.sync_foreign_toplevels();
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
             }
@@ -6364,6 +6370,7 @@ mod tests {
             positioners: std::collections::HashMap::new(),
             decoration_records: std::collections::HashMap::new(),
             selection: selection::SelectionState::default(),
+            foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
             hierarchy: surface::SurfaceHierarchy::default(),
             staged_commits: Vec::new(),
             next_hierarchy_order: 1,

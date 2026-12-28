@@ -1381,3 +1381,39 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   483 passed / 0 failed / 42 ignored PASS; `budget-1798489466` PASS;
   `footprint-1798489489` PASS. See `docs/decisions.md` D145,
   `docs/evidence.md` D145 and `docs/contracts.md` §55.
+
+### D146 measured addition (bounded `zwlr_foreign_toplevel_manager_v1` v3 authority support)
+
+- **Scope:** one focused module `src/session/foreign_toplevel.rs` (565 SLOC)
+  plus 6 SLOC of `src/session/mod.rs` integration (field, global, sync call,
+  disconnect cleanup). No new crate/package or `Cargo.lock` change; Smithay's
+  existing `wayland_protocols_wlr` server reexport is used. The module owns
+  bounded manager/handle tracking, validation and event sync; no authority
+  thread/timer/queue and no steady-state work without a bound manager.
+- **SLOC (deliberate measured revision):** fresh bounded lab
+  (`test-1798491837`, `budget-1798491965`): authority **39,564/40,000 SLOC**
+  in 43 files (was 38,993/39,400 in 42; +571; 436 headroom), `src/session/mod.rs`
+  raw lines **6,777/6,800**; renderer **1,936/1,980**, nested presenter
+  **1,214/1,225**, adapter Rust **3,466/3,550**, client presentation
+  **2,261/2,360** unchanged; complete deployment **48,441/49,000 SLOC** =
+  39,564 + 1,936 + 1,214 + 3,466 + 2,261 (deliberate revision 48,000 ->
+  49,000; 559 headroom ~1.1%). `SOURCE_TOTAL_SLOC_BUDGET` deliberately revised
+  39,400 -> 40,000 (436 headroom ~1.1%); no code moved or excluded to game
+  counters.
+- **Footprint:** fresh `budget-1798491965` / `footprint-1798491975`:
+  unstripped authority **34,591,504/35,650,000 B** (unchanged ceiling),
+  stripped authority **3,939,296/4,100,000 B** (deliberate revision 3,920,000
+  -> 4,100,000 B; +62,232 B from D145, 160,704 B ~4.1% headroom), deployment
+  stripped **5,047,176/5,185,000 B** (unchanged ceiling), Lua adapter
+  **2,074,800/2,500,000 B** and **615,176/1,048,576 B**, Hyprland adapter
+  **1,708,912/1,760,000 B** and **492,704/512,000 B** unchanged; ready RSS
+  **4,612/6,144 KiB** (budget) / **4,544/6,144 KiB** baseline (footprint),
+  idle CPU 0/10,000,000 ns, ctx 0/20; deps **64 normal / 70 all / 125 lock**.
+- **Validation:** `doctor-1798490807` PASS; `fmt-1798491782` PASS;
+  `clippy-1798491772` PASS; focused 5/5 `foreign_toplevel` PASS;
+  `test-1798491837` **488 passed / 0 failed / 42 ignored**;
+  `budget-1798491965` PASS (a prior `budget-1798491914` run failed only
+  statistical perf-court outlier trials; SLOC/binary/RSS checks passed);
+  `footprint-1798491975` `budget_verdict=yes`. See `docs/decisions.md` D146
+  and `docs/contracts.md` §56; real unmodified-shell `ToplevelManager` court
+  remains pending (no physical claims).
