@@ -1689,3 +1689,46 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   no real toolkit/browser, no nested parent-hidden placement, no accelerated/
   device-loss/authority-crash claim; no new protocol version or general
   Hyprland dispatch/Lua/`hyprctl`/`ext-idle-notify-v1` claim.
+
+### D153 measured addition (bounded toplevel and hierarchy input-region pointer routing)
+
+- **Scope:** production `src/core/input.rs` (pure `HierarchyInputSurface`,
+  region-bearing toplevel/hierarchy/grab records, region-aware hit testing and
+  targeted toplevel region refresh), `src/session/surface.rs`
+  (`pointer_input_surface`, hierarchy pointer regions including popups/
+  subsurfaces, state-only hierarchy refresh), `src/session/wayland.rs`
+  (simple-toplevel map/state region refresh), `src/session/wm.rs`
+  (region-bearing WM input sync and targeted refresh on existing-window
+  content commits without changing the clone-free fast path) and
+  `src/session/control_plane.rs` (validate prediction uses the same records).
+  No new crate, protocol or `Cargo.lock` change; no production budget ceiling
+  revision.
+- **SLOC (within existing ceilings):** fresh bounded lab `budget-1798502099` /
+  `footprint-1798502153`: authority **41,192/41,200 SLOC** in 46 files (was
+  41,137; +55; 8 headroom), `src/session/mod.rs` raw lines **6,806/6,830**,
+  renderer **1,936/1,980**, nested presenter **1,214/1,225**, adapter Rust
+  **3,506/3,550**, Lua shim **777/800**, client presentation **2,261/2,360**
+  unchanged; complete deployment **50,109/50,200 SLOC** (was 50,054; +55; 91
+  headroom). No code moved or excluded to game counters.
+- **Footprint (within existing ceilings):** unstripped authority
+  **35,438,008/35,650,000 B**, stripped authority **4,046,400/4,100,000 B**,
+  deployment stripped **5,156,024/5,185,000 B**, Lua adapter
+  **2,074,896/2,500,000 B** and **616,920/1,048,576 B**, Hyprland adapter
+  **1,708,896/1,760,000 B** and **492,704/512,000 B**; ready RSS budget
+  **4,616/6,144 KiB**, footprint baseline **4,564/6,144 KiB**, idle CPU 0
+  ns/10,000,000, ctx 0/20; deps **64 normal / 70 all / 125 lock packages**.
+- **Validation:** `doctor-1798501630` PASS; `fmt-1798501971` PASS;
+  `clippy-1798501993` PASS; focused unit `shell-1798501977` 12 passed/0
+  failed; focused `input_region` `shell-1798501984` 7 passed/0 failed;
+  focused regression `shell-1798502012` 71 passed/0 failed (`input` 7,
+  `surface_hierarchy` 25, `wm` 21, `layer_shell` 5, `layer_popups` 13);
+  `test-1798502023` **514 passed / 0 failed / 45 ignored** (6 new default
+  tests: 1 unit + 5 integration; prior 508/0/45); `budget-1798502099` PASS;
+  `footprint-1798502153` `budget_verdict=yes`. Real-shell/GTK court for D153
+  NOT RUN (deterministic fixtures only; D147 shell court unchanged). See
+  `docs/decisions.md` D153, `docs/evidence.md` D153 and
+  `docs/contracts.md` §57.
+- **Non-claims:** deterministic fixture coverage only; no real-shell/GTK
+  rerun; lock surfaces, popup-grab capture, keyboard focus and stacking
+  unchanged; no pointer constraints/cursor shape/touch; no physical GPU/DRM/
+  input/seat/login; no full shell/desktop certification.

@@ -1373,7 +1373,7 @@ impl SessionState {
                 if let Some(tile) = simulation.after.rect_for(key, output, area) {
                     let mapping = self.wm_toplevel_input_mapping(key, tile);
                     if !mapping.is_empty() {
-                        visible_input.push((key, mapping));
+                        visible_input.push(self.pointer_input_surface(key, mapping));
                     }
                 }
             }

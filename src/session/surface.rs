@@ -8,7 +8,8 @@
 
 use super::*;
 use crate::core::input::{
-    InputRegionOp, InputRegionRect, LayerPopupInputSurface, SurfaceInputRegion,
+    HierarchyInputSurface, InputRegionOp, InputRegionRect, LayerPopupInputSurface,
+    SurfaceInputRegion,
 };
 use crate::core::surface::{
     clamp_window_geometry, popup_geometry, PopupGeometry, Positioner, WindowGeometry,
@@ -576,10 +577,7 @@ impl SurfaceHierarchy {
     }
 }
 
-type PointerRegions = (
-    Vec<(SurfaceKey, InputRect)>,
-    Option<(SurfaceKey, InputRect)>,
-);
+type PointerRegions = (Vec<HierarchyInputSurface>, Option<HierarchyInputSurface>);
 
 #[derive(Clone, Copy, Debug)]
 struct PlacedNode {
@@ -1329,7 +1327,7 @@ impl SessionState {
                 };
                 rect = clipped;
             }
-            regions.push((key, rect));
+            regions.push(self.pointer_input_surface(key, rect));
         }
         let grab = self
             .hierarchy
@@ -1339,7 +1337,7 @@ impl SessionState {
                 match &node.role {
                     NodeRole::Popup(popup) if !popup.dismissed => {
                         let layer = self.core.scene.get(&key)?;
-                        Some((key, layer_input_mapping(layer)))
+                        Some(self.pointer_input_surface(key, layer_input_mapping(layer)))
                     }
                     _ => None,
                 }
@@ -1624,6 +1622,20 @@ impl SessionState {
             {
                 removals.insert(*key);
             }
+        }
+    }
+
+    /// Build one hierarchy/toplevel pointer hit record with the surface's
+    /// committed input region.
+    pub(super) fn pointer_input_surface(
+        &self,
+        surface: SurfaceKey,
+        rect: InputRect,
+    ) -> HierarchyInputSurface {
+        HierarchyInputSurface {
+            surface,
+            rect,
+            input_region: self.committed_input_region(surface),
         }
     }
 
@@ -2508,7 +2520,8 @@ impl SessionState {
                             self.wm_sync_input();
                         } else if let Some(layer) = root_placed {
                             let rect = layer_input_mapping(&layer);
-                            match self.input.map_toplevel(root_key, rect) {
+                            let region = self.committed_input_region(root_key);
+                            match self.input.map_toplevel(root_key, rect, region) {
                                 Ok(delta) => self.apply_input_delta(delta),
                                 Err(err) => {
                                     self.set_last_error(format!("input map rejected: {err}"))
@@ -2942,9 +2955,11 @@ impl SessionState {
             self.commit_hierarchy_geometry(&root_sid, committed_geometry);
             self.complete_callbacks_now(complete_now);
             // State-only commits can still change a committed wl_surface
-            // input region (for example a mapped layer popup); refresh layer
-            // input hit-testing even when the scene itself is unchanged.
+            // input region (for example a mapped layer popup or hierarchy
+            // surface); refresh layer and hierarchy input hit-testing even
+            // when the scene itself is unchanged.
             self.sync_layer_input();
+            self.sync_hierarchy_pointer_input();
             return;
         }
         let mut candidate_wm: Option<Wm> = None;
@@ -3065,7 +3080,8 @@ impl SessionState {
                 } else if matches!(root_node.role, NodeRole::Toplevel) {
                     if let Some(layer) = root_placed {
                         let rect = layer_input_mapping(&layer);
-                        match self.input.map_toplevel(root_key, rect) {
+                        let region = self.committed_input_region(root_key);
+                        match self.input.map_toplevel(root_key, rect, region) {
                             Ok(delta) => self.apply_input_delta(delta),
                             Err(err) => self.set_last_error(format!("input map rejected: {err}")),
                         }

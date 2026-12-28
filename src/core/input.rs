@@ -201,6 +201,15 @@ pub struct LayerPopupInputSurface {
     pub order: u64,
 }
 
+/// Pointer-relevant geometry and committed input region of one mapped
+/// hierarchy or toplevel surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HierarchyInputSurface {
+    pub surface: SurfaceKey,
+    pub rect: InputRect,
+    pub input_region: Option<SurfaceInputRegion>,
+}
+
 /// Provenance of one authority-delivered input serial. Only genuine user
 /// actions may authorize target-bound protocol operations; focus-enter,
 /// leave and configures are notifications and never authorize a popup grab.
@@ -370,7 +379,7 @@ pub struct InputState {
     buttons_down: BTreeSet<u32>,
     /// Mapped xdg_toplevel geometry. The `BTreeMap` key order matches the
     /// unmanaged software compositor's bottom-to-top layer order.
-    toplevels: BTreeMap<SurfaceKey, InputRect>,
+    toplevels: BTreeMap<SurfaceKey, HierarchyInputSurface>,
     /// Explicit bottom-to-top toplevel stacking order for pointer hit-testing:
     /// ascending `SurfaceKey` in unmanaged mode, WM stacking order in `--wm`.
     toplevel_order: Vec<SurfaceKey>,
@@ -396,10 +405,10 @@ pub struct InputState {
     /// Explicit bottom-to-top pointer hit regions for a non-trivial surface
     /// hierarchy (toplevel window geometry, popups and subsurfaces). Empty
     /// preserves the legacy toplevel/layer hit-test path.
-    hierarchy_surfaces: Vec<(SurfaceKey, InputRect)>,
+    hierarchy_surfaces: Vec<HierarchyInputSurface>,
     /// Active popup-grab pointer target: all pointer input is captured by this
     /// surface regardless of the hit position until the grab ends.
-    grab_focus: Option<(SurfaceKey, InputRect)>,
+    grab_focus: Option<HierarchyInputSurface>,
     /// Active popup-grab keyboard focus: topmost mapped grabbing popup. Takes
     /// precedence over toplevel/layer keyboard focus until the grab ends.
     keyboard_grab: Option<SurfaceKey>,
@@ -556,16 +565,16 @@ impl InputState {
     }
 
     fn surface_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
-        if let Some((key, rect)) = self.grab_focus {
-            if key == surface {
-                return Some(rect);
+        if let Some(grab) = self.grab_focus.as_ref() {
+            if grab.surface == surface {
+                return Some(grab.rect);
             }
         }
         self.hierarchy_surfaces
             .iter()
-            .find(|(key, _)| *key == surface)
-            .map(|(_, rect)| *rect)
-            .or_else(|| self.toplevels.get(&surface).copied())
+            .find(|entry| entry.surface == surface)
+            .map(|entry| entry.rect)
+            .or_else(|| self.toplevels.get(&surface).map(|entry| entry.rect))
             .or_else(|| self.layer_rect(surface))
             .or_else(|| {
                 self.lock_surfaces
@@ -904,22 +913,23 @@ impl InputState {
     }
 
     pub fn toplevel_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
-        self.toplevels.get(&surface).copied()
+        self.toplevels.get(&surface).map(|entry| entry.rect)
     }
 
     /// Surface-local pointer coordinates for a focused surface.
     pub fn pointer_local(&self, surface: SurfaceKey) -> Option<(i32, i32)> {
         let rect = self
             .grab_focus
-            .filter(|(key, _)| *key == surface)
-            .map(|(_, rect)| rect)
+            .as_ref()
+            .filter(|entry| entry.surface == surface)
+            .map(|entry| entry.rect)
             .or_else(|| {
                 self.hierarchy_surfaces
                     .iter()
-                    .find(|(key, _)| *key == surface)
-                    .map(|(_, rect)| *rect)
+                    .find(|entry| entry.surface == surface)
+                    .map(|entry| entry.rect)
             })
-            .or_else(|| self.toplevels.get(&surface).copied())
+            .or_else(|| self.toplevels.get(&surface).map(|entry| entry.rect))
             .or_else(|| self.layer_rect(surface))
             .or_else(|| {
                 self.lock_surfaces
@@ -943,7 +953,7 @@ impl InputState {
             || self
                 .hierarchy_surfaces
                 .iter()
-                .any(|(key, _)| *key == surface)
+                .any(|entry| entry.surface == surface)
             || self.toplevels.contains_key(&surface)
     }
 
@@ -975,7 +985,7 @@ impl InputState {
         if let Some(index) = self
             .hierarchy_surfaces
             .iter()
-            .position(|(key, _)| *key == surface)
+            .position(|entry| entry.surface == surface)
         {
             return (13, index as u64, 0, 0);
         }
@@ -1182,8 +1192,8 @@ impl InputState {
                 .rev()
                 .find_map(|lock| lock.rect.contains(x, y).then_some(lock.surface));
         }
-        if self.grab_focus.is_some() {
-            return self.grab_focus.map(|(key, _)| key);
+        if let Some(grab) = self.grab_focus.as_ref() {
+            return Some(grab.surface);
         }
         if let Some(surface) = self.hit_test_layers(x, y, true) {
             return Some(surface);
@@ -1193,13 +1203,15 @@ impl InputState {
                 .hierarchy_surfaces
                 .iter()
                 .rev()
-                .find_map(|(key, rect)| rect.contains(x, y).then_some(*key))
+                .find_map(|entry| {
+                    Self::region_hit(entry.rect, &entry.input_region, x, y).then_some(entry.surface)
+                })
                 .or_else(|| self.hit_test_layers(x, y, false));
         }
         if let Some(surface) = self.toplevel_order.iter().rev().find_map(|surface| {
             self.toplevels
                 .get(surface)
-                .is_some_and(|rect| rect.contains(x, y))
+                .is_some_and(|entry| Self::region_hit(entry.rect, &entry.input_region, x, y))
                 .then_some(*surface)
         }) {
             return Some(surface);
@@ -1235,8 +1247,8 @@ impl InputState {
     /// pointer and keyboard focus and emits leave/enter/motion deltas.
     pub fn sync_hierarchy_surfaces(
         &mut self,
-        regions: Vec<(SurfaceKey, InputRect)>,
-        grab: Option<(SurfaceKey, InputRect)>,
+        regions: Vec<HierarchyInputSurface>,
+        grab: Option<HierarchyInputSurface>,
         keyboard_grab: Option<SurfaceKey>,
     ) -> InputDelta {
         let old_keyboard = self.keyboard_focus;
@@ -1244,7 +1256,7 @@ impl InputState {
         let old_rect = old_pointer.and_then(|surface| self.surface_rect(surface));
         self.hierarchy_surfaces = regions
             .into_iter()
-            .filter(|(_, rect)| rect.width != 0 && rect.height != 0)
+            .filter(|entry| entry.rect.width != 0 && entry.rect.height != 0)
             .collect();
         self.grab_focus = grab;
         self.keyboard_grab = if self.lock_active {
@@ -1275,21 +1287,27 @@ impl InputState {
         &mut self,
         surface: SurfaceKey,
         rect: InputRect,
+        input_region: Option<SurfaceInputRegion>,
     ) -> Result<InputDelta, InputError> {
         if rect.width == 0 || rect.height == 0 {
             return Ok(InputDelta::default());
         }
         let old_pointer = self.pointer_focus;
         let existing = self.toplevels.contains_key(&surface);
+        if !existing && self.toplevels.len() >= MAX_LAYERS {
+            return Err(InputError::ToplevelLimit);
+        }
+        self.toplevels.insert(
+            surface,
+            HierarchyInputSurface {
+                surface,
+                rect,
+                input_region,
+            },
+        );
         if !existing {
-            if self.toplevels.len() >= MAX_LAYERS {
-                return Err(InputError::ToplevelLimit);
-            }
-            self.toplevels.insert(surface, rect);
             self.toplevel_order = self.toplevels.keys().copied().collect();
             self.focus_order.push(surface);
-        } else {
-            self.toplevels.insert(surface, rect);
         }
         let mut delta = InputDelta::default();
         if !existing {
@@ -1363,18 +1381,18 @@ impl InputState {
     /// bump from input-routing updates without mutating input state.
     pub fn wm_sync_would_change(
         &self,
-        visible: &[(SurfaceKey, InputRect)],
+        visible: &[HierarchyInputSurface],
         keyboard_focus: Option<SurfaceKey>,
     ) -> bool {
         if self.lock_active {
             return false;
         }
-        let mut new_toplevels: BTreeMap<SurfaceKey, InputRect> = BTreeMap::new();
-        for (surface, rect) in visible {
-            if rect.width == 0 || rect.height == 0 {
+        let mut new_toplevels: BTreeMap<SurfaceKey, &HierarchyInputSurface> = BTreeMap::new();
+        for entry in visible {
+            if entry.rect.width == 0 || entry.rect.height == 0 {
                 continue;
             }
-            new_toplevels.insert(*surface, *rect);
+            new_toplevels.insert(entry.surface, entry);
         }
         let new_toplevel_focus =
             keyboard_focus.filter(|surface| new_toplevels.contains_key(surface));
@@ -1405,11 +1423,13 @@ impl InputState {
                 None
             } else if let Some(surface) = self.hit_test_layers(x, y, true) {
                 Some(surface)
-            } else if let Some(surface) = visible.iter().rev().find_map(|(surface, rect)| {
-                (rect.width != 0
-                    && rect.height != 0
-                    && new_toplevels.get(surface).is_some_and(|r| r.contains(x, y)))
-                .then_some(*surface)
+            } else if let Some(surface) = visible.iter().rev().find_map(|entry| {
+                (entry.rect.width != 0
+                    && entry.rect.height != 0
+                    && new_toplevels
+                        .get(&entry.surface)
+                        .is_some_and(|e| Self::region_hit(e.rect, &e.input_region, x, y)))
+                .then_some(entry.surface)
             }) {
                 Some(surface)
             } else {
@@ -1421,12 +1441,12 @@ impl InputState {
         if let Some(focus) = new_pointer {
             let new_rect = new_toplevels
                 .get(&focus)
-                .copied()
+                .map(|entry| entry.rect)
                 .or_else(|| self.layer_rect(focus));
             let old_rect = self
                 .toplevels
                 .get(&focus)
-                .copied()
+                .map(|entry| entry.rect)
                 .or_else(|| self.layer_rect(focus));
             if old_rect != new_rect {
                 return true;
@@ -1437,7 +1457,7 @@ impl InputState {
 
     pub fn sync_wm_toplevels(
         &mut self,
-        visible: &[(SurfaceKey, InputRect)],
+        visible: &[HierarchyInputSurface],
         keyboard_focus: Option<SurfaceKey>,
     ) -> InputDelta {
         let old_keyboard = self.keyboard_focus;
@@ -1445,19 +1465,19 @@ impl InputState {
         let old_pointer_rect = old_pointer.and_then(|surface| {
             self.toplevels
                 .get(&surface)
-                .copied()
+                .map(|entry| entry.rect)
                 .or_else(|| self.layer_rect(surface))
         });
         self.toplevels.clear();
         self.toplevel_order.clear();
         self.focus_order.clear();
-        for (surface, rect) in visible {
-            if rect.width == 0 || rect.height == 0 {
+        for entry in visible {
+            if entry.rect.width == 0 || entry.rect.height == 0 {
                 continue;
             }
-            self.toplevels.insert(*surface, *rect);
-            self.toplevel_order.push(*surface);
-            self.focus_order.push(*surface);
+            self.toplevels.insert(entry.surface, entry.clone());
+            self.toplevel_order.push(entry.surface);
+            self.focus_order.push(entry.surface);
         }
         let new_focus = keyboard_focus.filter(|surface| self.toplevels.contains_key(surface));
         if self.lock_active {
@@ -1482,13 +1502,34 @@ impl InputState {
             let new_rect = self
                 .toplevels
                 .get(&focus)
-                .copied()
+                .map(|entry| entry.rect)
                 .or_else(|| self.layer_rect(focus));
             if old_pointer_rect != new_rect {
                 delta.pointer_motion = true;
             }
         }
         delta
+    }
+
+    /// Replace a mapped toplevel's committed input region and recompute pointer
+    /// focus. `None` means the whole surface; an unmapped surface or unchanged
+    /// region is a no-op.
+    pub fn set_toplevel_input_region(
+        &mut self,
+        surface: SurfaceKey,
+        input_region: Option<SurfaceInputRegion>,
+    ) -> InputDelta {
+        let Some(entry) = self.toplevels.get_mut(&surface) else {
+            return InputDelta::default();
+        };
+        if entry.input_region == input_region {
+            return InputDelta::default();
+        }
+        entry.input_region = input_region;
+        let old_pointer = self.pointer_focus;
+        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        self.pointer_focus = new_pointer;
+        self.pointer_delta(old_pointer, new_pointer, false)
     }
 
     /// Replace the mapped layer-surface and layer-popup input sets (geometry,
@@ -1525,7 +1566,7 @@ impl InputState {
         let old_pointer_rect = old_pointer.and_then(|surface| {
             self.toplevels
                 .get(&surface)
-                .copied()
+                .map(|entry| entry.rect)
                 .or_else(|| self.layer_rect(surface))
         });
         self.layer_surfaces = layers;
@@ -1549,7 +1590,7 @@ impl InputState {
             let new_rect = self
                 .toplevels
                 .get(&focus)
-                .copied()
+                .map(|entry| entry.rect)
                 .or_else(|| self.layer_rect(focus));
             if old_pointer_rect != new_rect {
                 delta.pointer_motion = true;
@@ -1719,24 +1760,32 @@ mod tests {
         InputRect::new(0, 0, w, h)
     }
 
+    fn hsurf(surface: SurfaceKey, rect: InputRect) -> HierarchyInputSurface {
+        HierarchyInputSurface {
+            surface,
+            rect,
+            input_region: None,
+        }
+    }
+
     #[test]
     fn keyboard_focus_follows_mapping_order_and_falls_back() {
         let mut input = InputState::new();
         let a = skey(1, 1);
         let b = skey(2, 1);
         assert_eq!(input.keyboard_focus(), None);
-        let delta = input.map_toplevel(a, rect(160, 120)).unwrap();
+        let delta = input.map_toplevel(a, rect(160, 120), None).unwrap();
         assert_eq!(delta.keyboard_leave, None);
         assert_eq!(delta.keyboard_enter, Some(a));
         assert_eq!(input.keyboard_focus(), Some(a));
 
         // Re-committing the already-mapped surface does not steal focus.
-        let delta = input.map_toplevel(a, rect(200, 140)).unwrap();
+        let delta = input.map_toplevel(a, rect(200, 140), None).unwrap();
         assert!(!delta.keyboard_changed());
         assert_eq!(input.keyboard_focus(), Some(a));
 
         // A newly mapped toplevel takes focus (leave old before enter new).
-        let delta = input.map_toplevel(b, rect(160, 120)).unwrap();
+        let delta = input.map_toplevel(b, rect(160, 120), None).unwrap();
         assert_eq!(delta.keyboard_leave, Some(a));
         assert_eq!(delta.keyboard_enter, Some(b));
         assert_eq!(input.keyboard_focus(), Some(b));
@@ -1764,7 +1813,7 @@ mod tests {
         let a = skey(1, 1);
         let b = skey(2, 1);
         input
-            .map_toplevel(a, InputRect::new(0, 0, 160, 120))
+            .map_toplevel(a, InputRect::new(0, 0, 160, 120), None)
             .unwrap();
         // Pointer starts outside the output, so mapping alone does not focus.
         assert_eq!(input.pointer_focus(), None);
@@ -1783,7 +1832,7 @@ mod tests {
 
         // A higher SurfaceKey (composited on top) wins overlapping hit-testing.
         let delta = input
-            .map_toplevel(b, InputRect::new(0, 0, 160, 120))
+            .map_toplevel(b, InputRect::new(0, 0, 160, 120), None)
             .unwrap();
         assert_eq!(delta.pointer_leave, Some(a));
         assert_eq!(delta.pointer_enter, Some(b));
@@ -1798,7 +1847,9 @@ mod tests {
         assert_eq!(delta.pointer_leave, Some(a));
         assert_eq!(delta.pointer_enter, None);
         input.move_pointer(10, 10).unwrap();
-        let delta = input.map_toplevel(a, InputRect::new(0, 0, 4, 4)).unwrap();
+        let delta = input
+            .map_toplevel(a, InputRect::new(0, 0, 4, 4), None)
+            .unwrap();
         assert_eq!(delta.pointer_leave, Some(a));
         assert_eq!(delta.pointer_enter, None);
     }
@@ -1821,7 +1872,7 @@ mod tests {
         assert_eq!(input.release_button(272), Ok(InputResult::Ignored));
 
         let a = skey(1, 1);
-        input.map_toplevel(a, rect(160, 120)).unwrap();
+        input.map_toplevel(a, rect(160, 120), None).unwrap();
         // Keyboard focus exists, pointer focus still requires motion.
         assert_eq!(input.press_button(272), Ok(InputResult::NoFocus));
         assert!(input.buttons_down().contains(&272));
@@ -1897,14 +1948,14 @@ mod tests {
         let mut input = InputState::new();
         let a = skey(1, 1);
         let b = skey(2, 1);
-        input.map_toplevel(a, rect(160, 120)).unwrap();
+        input.map_toplevel(a, rect(160, 120), None).unwrap();
         input.move_pointer(10, 10).unwrap();
         assert_eq!(input.press_key(30), Ok(InputResult::Applied));
         assert_eq!(input.press_button(272), Ok(InputResult::Applied));
 
         // Focus moves to B while the key is still physically held: the held
         // set stays seat-wide physical state, not per-client phantom state.
-        let delta = input.map_toplevel(b, rect(160, 120)).unwrap();
+        let delta = input.map_toplevel(b, rect(160, 120), None).unwrap();
         assert_eq!(delta.keyboard_leave, Some(a));
         assert_eq!(delta.keyboard_enter, Some(b));
         assert_eq!(input.keys_down().iter().copied().collect::<Vec<_>>(), [30]);
@@ -1931,7 +1982,7 @@ mod tests {
 
         // A later focused client starts with empty physical held state.
         let c = skey(3, 1);
-        let delta = input.map_toplevel(c, rect(160, 120)).unwrap();
+        let delta = input.map_toplevel(c, rect(160, 120), None).unwrap();
         assert_eq!(delta.keyboard_enter, Some(c));
         assert_eq!(delta.pointer_enter, Some(c));
         assert!(input.keys_down().is_empty());
@@ -1943,11 +1994,11 @@ mod tests {
         let mut input = InputState::new();
         let a = skey(1, 1);
         let mapped = InputRect::from_rect_and_origin(0, 0, 80, 60, 10, 8);
-        input.map_toplevel(a, mapped).unwrap();
+        input.map_toplevel(a, mapped, None).unwrap();
         input.move_pointer(5, 5).unwrap();
         assert_eq!(input.pointer_local(a), Some((15, 13)));
         let clipped = mapped.clip(4, 2, 40, 30).unwrap();
-        input.map_toplevel(a, clipped).unwrap();
+        input.map_toplevel(a, clipped, None).unwrap();
         assert_eq!(input.pointer_local(a), Some((15, 13)));
     }
 
@@ -2015,7 +2066,7 @@ mod tests {
         let overlay = skey(1, 2);
         let popup = skey(1, 3);
         input
-            .map_toplevel(toplevel, InputRect::new(0, 0, 320, 240))
+            .map_toplevel(toplevel, InputRect::new(0, 0, 320, 240), None)
             .unwrap();
         let layer = |surface, rect, input_region| LayerInputSurface {
             surface,
@@ -2101,6 +2152,72 @@ mod tests {
     }
 
     #[test]
+    fn toplevel_and_hierarchy_input_regions_track_origins_and_commit_updates() {
+        let mut input = InputState::new();
+        let lower = skey(1, 1);
+        let upper = skey(2, 1);
+        let origin = InputRect::from_rect_and_origin(10, 20, 80, 60, 5, 4);
+        input.map_toplevel(lower, rect(320, 240), None).unwrap();
+        input
+            .map_toplevel(upper, origin, Some(SurfaceInputRegion::empty()))
+            .unwrap();
+        // Empty region is click-through to the lower toplevel.
+        let delta = input.move_pointer(12, 22).unwrap();
+        assert_eq!(delta.pointer_enter, Some(lower));
+        // Origin-adjusted add/subtract region: local (7,6) maps to output (12,22).
+        let region = SurfaceInputRegion::from_rects([
+            InputRegionRect::add(5, 4, 30, 20).unwrap(),
+            InputRegionRect::subtract(9, 8, 4, 4).unwrap(),
+        ]);
+        let delta = input.set_toplevel_input_region(upper, Some(region.clone()));
+        assert_eq!(delta.pointer_leave, Some(lower));
+        assert_eq!(delta.pointer_enter, Some(upper));
+        let delta = input.move_pointer(15, 24).unwrap(); // local (10,8) in hole
+        assert_eq!(delta.pointer_leave, Some(upper));
+        assert_eq!(delta.pointer_enter, Some(lower));
+        let delta = input.move_pointer(12, 22).unwrap();
+        assert_eq!(delta.pointer_leave, Some(lower));
+        assert_eq!(delta.pointer_enter, Some(upper));
+        // Unchanged and cleared regions preserve focus; outside origin falls through.
+        assert_eq!(
+            input.set_toplevel_input_region(upper, Some(region)),
+            InputDelta::default()
+        );
+        assert_eq!(
+            input.set_toplevel_input_region(upper, None),
+            InputDelta::default()
+        );
+        input.move_pointer(95, 85).unwrap();
+        assert_eq!(input.pointer_focus(), Some(lower));
+
+        // Hierarchy records honor clip-adjusted local coordinates per surface.
+        let clipped = InputRect::from_rect_and_origin(40, 20, 20, 20, 5, 4);
+        let child_region =
+            SurfaceInputRegion::from_rects([InputRegionRect::add(6, 5, 4, 4).unwrap()]);
+        input.sync_hierarchy_surfaces(
+            vec![
+                HierarchyInputSurface {
+                    surface: lower,
+                    rect: rect(320, 240),
+                    input_region: None,
+                },
+                HierarchyInputSurface {
+                    surface: upper,
+                    rect: clipped,
+                    input_region: Some(child_region),
+                },
+            ],
+            None,
+            None,
+        );
+        input.move_pointer(41, 21).unwrap(); // clipped local (6,5)
+        assert_eq!(input.pointer_focus(), Some(upper));
+        input.move_pointer(45, 25).unwrap(); // clipped local (10,9), outside
+        assert_eq!(input.pointer_focus(), Some(lower));
+        assert_eq!(input.pointer_local(upper), Some((10, 9)));
+    }
+
+    #[test]
     fn wm_sync_tracks_only_visible_tiles_and_moves_focus_atomically() {
         let mut input = InputState::new();
         let a = skey(1, 1);
@@ -2110,7 +2227,7 @@ mod tests {
         let right = InputRect::new(160, 0, 160, 240);
         let full = rect(320, 240);
 
-        let delta = input.sync_wm_toplevels(&[(a, left), (b, right)], Some(b));
+        let delta = input.sync_wm_toplevels(&[hsurf(a, left), hsurf(b, right)], Some(b));
         assert_eq!(delta.keyboard_enter, Some(b));
         assert_eq!(input.keyboard_focus(), Some(b));
         assert_eq!(input.toplevel_surfaces(), vec![a, b]);
@@ -2128,7 +2245,7 @@ mod tests {
 
         // Focus cycle to a and hide b (workspace switch): keyboard and pointer
         // leave b; hidden b is no longer hit-testable or focusable.
-        let delta = input.sync_wm_toplevels(&[(a, full)], Some(a));
+        let delta = input.sync_wm_toplevels(&[hsurf(a, full)], Some(a));
         assert_eq!(delta.keyboard_leave, Some(b));
         assert_eq!(delta.keyboard_enter, Some(a));
         assert_eq!(delta.pointer_leave, None);
@@ -2139,7 +2256,7 @@ mod tests {
         );
         assert_eq!(input.keyboard_focus(), Some(a));
         assert_eq!(input.toplevel_surfaces(), vec![a]);
-        let delta = input.sync_wm_toplevels(&[(a, full)], None);
+        let delta = input.sync_wm_toplevels(&[hsurf(a, full)], None);
         assert_eq!(delta.keyboard_leave, Some(a));
         assert_eq!(delta.keyboard_enter, None);
         assert_eq!(input.keyboard_focus(), None);
@@ -2147,7 +2264,7 @@ mod tests {
 
         // Geometry change for the focused pointer surface emits motion; focus
         // passed for a hidden/unknown surface is rejected to None.
-        let delta = input.sync_wm_toplevels(&[(c, full)], Some(a));
+        let delta = input.sync_wm_toplevels(&[hsurf(c, full)], Some(a));
         assert_eq!(delta.keyboard_enter, None);
         assert_eq!(delta.keyboard_leave, None);
         assert_eq!(delta.pointer_leave, Some(a));
@@ -2156,11 +2273,11 @@ mod tests {
         assert_eq!(input.pointer_focus(), Some(c));
         let moved = InputRect::new(0, 0, 200, 240);
         assert!(input.sync_wm_toplevels(&[], None).pointer_leave == Some(c));
-        let delta = input.sync_wm_toplevels(&[(c, moved)], Some(c));
+        let delta = input.sync_wm_toplevels(&[hsurf(c, moved)], Some(c));
         assert_eq!(delta.keyboard_enter, Some(c));
         assert_eq!(delta.pointer_enter, Some(c));
         assert!(!delta.pointer_motion);
-        let delta = input.sync_wm_toplevels(&[(c, full)], Some(c));
+        let delta = input.sync_wm_toplevels(&[hsurf(c, full)], Some(c));
         assert!(delta.pointer_motion);
 
         // Physical held-input rules are unchanged by WM sync.

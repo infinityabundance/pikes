@@ -4923,6 +4923,7 @@ impl SessionState {
             return;
         }
         let Some(assignment) = buffer else {
+            self.refresh_toplevel_input_region(key);
             self.complete_callbacks_now(callbacks);
             return;
         };

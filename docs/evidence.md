@@ -11321,3 +11321,67 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   general Hyprland dispatch/Lua/`hyprctl`/`ext-idle-notify-v1` claims; the
   new court remains a bounded authority subset. See `docs/decisions.md` D152,
   `docs/contracts.md` §62 and `docs/architecture-budget.md` D152.
+
+### D153 evidence — bounded toplevel and hierarchy `wl_surface.set_input_region` pointer routing
+
+- **Change scope:** production `src/core/input.rs` (new pure
+  `HierarchyInputSurface { surface, rect, input_region }`; region-bearing
+  `toplevels`/`hierarchy_surfaces`/`grab_focus`; `region_hit` through mapping
+  origins/clips; `map_toplevel`, `sync_wm_toplevels`, `wm_sync_would_change`,
+  `sync_hierarchy_surfaces` region parameters; targeted
+  `set_toplevel_input_region` refresh), `src/session/surface.rs`
+  (`pointer_input_surface` from `committed_input_region`, hierarchy pointer
+  records, state-only hierarchy commit refresh), `src/session/wayland.rs`
+  (simple-toplevel map/state region refresh), `src/session/wm.rs`
+  (region-bearing `wm_sync_input`, targeted refresh on existing-window
+  content-only commits without changing the clone-free fast path), and
+  `src/session/control_plane.rs` (validate prediction uses the same records).
+  Tests: pure unit
+  `core::input::tests::toplevel_and_hierarchy_input_regions_track_origins_and_commit_updates`;
+  `tests/input_region.rs` expanded 2 -> 7 real Wayland SHM client tests
+  (toplevel click-through/add/subtract/empty/clear/commit updates and client
+  input events, window-geometry origin/shadow/commit updates, subsurface and
+  popup local origins with synchronized state-only commits, WM
+  content-only/state-only commit refresh, worker SIGKILL recovery preserving
+  region behavior on the original connection). No new crate, protocol,
+  fixture dependency or `Cargo.lock` change. Scope limits: lock surfaces,
+  popup-grab capture, keyboard focus/stacking unchanged; pointer constraints,
+  cursor shape and touch unchanged/unsupported; deterministic fixtures only
+  (no new GTK/real-shell court run).
+- **Validation commands and results (bounded lab, sequential):**
+  `./lab/run doctor` -> `doctor-1798501630` PASS; `./lab/run fmt` ->
+  `fmt-1798501971` PASS; `./lab/run clippy` -> `clippy-1798501993` PASS;
+  focused unit `./lab/run shell -- sh -c 'cargo test --locked --offline
+  --features lab-hooks --lib core::input::tests -- --nocapture'` ->
+  `shell-1798501977` **12 passed / 0 failed**; focused integration
+  `./lab/run shell -- sh -c 'cargo test --locked --offline --features lab-hooks
+  --test input_region -- --nocapture --test-threads=1'` -> `shell-1798501984`
+  **7 passed / 0 failed**; focused regression
+  `shell-1798502012` **71 passed / 0 failed** (`input` 7,
+  `surface_hierarchy` 25, `wm` 21, `layer_shell` 5, `layer_popups` 13); full
+  `./lab/run test` -> `test-1798502023` **514 passed / 0 failed / 45
+  ignored** (6 new default tests: 1 unit + 5 integration; prior 508/0/45;
+  duration 64 s, memory peak 2,244,874,240 B, oom 0); `./lab/run budget` ->
+  `budget-1798502099` PASS (duration 47 s, memory peak 1,024,061,440 B,
+  oom 0); `./lab/run footprint` -> `footprint-1798502153`
+  `budget_verdict=yes`. Focused sibling test command:
+  `./lab/run shell -- sh -c 'cargo test --locked --offline --features lab-hooks
+  --test input --test surface_hierarchy --test wm --test layer_shell --test
+  layer_popups -- --test-threads=2'`. Real-shell/GTK court for D153 NOT RUN
+  (no shell change; D147 shell court remains the recorded evidence).
+- **Measured budgets/footprint (no revision):** authority **41,192/41,200
+  SLOC** in 46 files (+55, 8 headroom), `src/session/mod.rs` raw
+  **6,806/6,830**, deployment **50,109/50,200 SLOC** (+55, 91 headroom),
+  renderer 1,936/1,980, nested presenter 1,214/1,225, adapter Rust
+  3,506/3,550, Lua shim 777/800, client presentation 2,261/2,360;
+  unstripped authority **35,438,008/35,650,000 B**, stripped authority
+  **4,046,400/4,100,000 B**, deployment stripped **5,156,024/5,185,000 B**,
+  Lua adapter 2,074,896/2,500,000 and 616,920/1,048,576 B, Hyprland adapter
+  1,708,896/1,760,000 and 492,704/512,000 B; ready RSS 4,616/6,144 KiB,
+  footprint baseline 4,564/6,144 KiB, idle CPU 0 ns/10,000,000 and ctx
+  0/20; deps 64 normal / 70 all / 125 lock packages.
+- **Non-claims:** deterministic fixture coverage only (no D153 real-shell/
+  GTK rerun); lock surfaces, popup-grab capture, keyboard focus, layer/toplevel
+  stacking unchanged; no pointer constraints/cursor-shape/touch; no physical
+  GPU/DRM/input/seat/login; no full shell/desktop certification; D147 layer
+  routing and D146–D152 non-claims remain unchanged.

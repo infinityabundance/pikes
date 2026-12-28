@@ -10633,3 +10633,77 @@ integration or model is implemented.
   boundary branch, any zero-invariant counter becomes nonzero, wrong-target/
   stale/duplicate/reconnect/leak behavior is accepted, post-warmup FD/RSS
   trends grow unboundedly, or test-only helpers leak across shards.
+
+## D153 Bounded toplevel and hierarchy `wl_surface.set_input_region` pointer routing
+
+- **Problem:** D147 applied committed `wl_surface.set_input_region` only to
+  mapped layer surfaces and layer popups. Toplevel windows, their xdg popups
+  and wl_subsurfaces still ignored it, so click-through regions in ordinary
+  windows and client-side shadow/window-geometry layouts captured pointer
+  focus.
+- **Decision:** add bounded pure `HierarchyInputSurface { surface, rect,
+  input_region }` in `src/core/input.rs` and store it in `InputState`
+  `toplevels`, `hierarchy_surfaces` and `grab_focus`. `region_hit` uses
+  `InputRect::to_surface_local` so window-geometry origins, clipped subsurface
+  origins and popup parent offsets resolve committed surface-local rectangles
+  correctly; `None` remains the whole surface and `Some(empty)` is fully
+  click-through. `map_toplevel`, `sync_wm_toplevels`, `wm_sync_would_change`
+  and `sync_hierarchy_surfaces` accept region-bearing records;
+  `set_toplevel_input_region` refreshes one mapped toplevel region and pointer
+  focus in place (no full-scene/layout work; no allocation when no region is
+  set). `src/session/surface.rs` adds `pointer_input_surface` fed by
+  `committed_input_region` for `hierarchy_pointer_regions` and populates
+  toplevel records with regions; the state-only hierarchy early return now
+  also calls `sync_hierarchy_pointer_input`. `src/session/wayland.rs` passes
+  the committed region on simple-toplevel map/state commits;
+  `src/session/wm.rs` passes regions in `wm_sync_input` and on existing-window
+  content-only commits only runs targeted toplevel region refresh (the
+  clone-free layout/content fast path remains unchanged when the region did
+  not change); `src/session/control_plane.rs` dry-run prediction uses the same
+  region-bearing records. Lock surfaces and popup-grab pointer capture,
+  keyboard focus, stacking, pointer constraints, cursor shape and touch are
+  unchanged (region is pointer hit-testing only).
+- **Tests:** pure unit test
+  `toplevel_and_hierarchy_input_regions_track_origins_and_commit_updates` in
+  `src/core/input.rs`; default `tests/input_region.rs` grows from 2 to 7 real
+  Wayland SHM client tests: toplevel empty click-through/add/subtract/clear
+  and commit-only refresh with per-client input events, window-geometry
+  origin/shadow and commit updates, subsurface and popup local origins with
+  synchronized state-only commits, WM content-only/state-only commit refresh,
+  and worker SIGKILL recovery preserving region behavior on the original
+  connection. Deterministic fixtures suffice; no new GTK/real-shell court was
+  added (D147's unmodified-shell court remains unchanged). No crate,
+  dependency, protocol or `Cargo.lock` change.
+- **Validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798501630` PASS; `fmt-1798501971` PASS; `clippy-1798501993` PASS;
+  focused unit `shell-1798501977` **12 passed / 0 failed**; focused
+  `input_region` `shell-1798501984` **7 passed / 0 failed**; focused
+  regression `shell-1798502012` **71 passed / 0 failed** (`input` 7,
+  `surface_hierarchy` 25, `wm` 21, `layer_shell` 5, `layer_popups` 13); full
+  `test-1798502023` **514 passed / 0 failed / 45 ignored** (6 new default
+  tests: 1 unit + 5 integration; prior 508/0/45); `budget-1798502099` PASS;
+  `footprint-1798502153` `budget_verdict=yes`.
+- **Budget (no revision):** authority **41,192/41,200 SLOC** in 46 files
+  (+55; 8 headroom), `src/session/mod.rs` raw **6,806/6,830**, deployment
+  **50,109/50,200 SLOC** (+55; 91 headroom), renderer 1,936/1,980, nested
+  presenter 1,214/1,225, adapter Rust 3,506/3,550, Lua shim 777/800, client
+  presentation 2,261/2,360; authority unstripped **35,438,008/35,650,000 B**,
+  stripped **4,046,400/4,100,000 B**, deployment stripped
+  **5,156,024/5,185,000 B**, Lua adapter 2,074,896/2,500,000 and
+  616,920/1,048,576 B, Hyprland adapter 1,708,896/1,760,000 and
+  492,704/512,000 B; ready RSS 4,616/6,144 KiB, footprint baseline
+  4,564/6,144 KiB, idle CPU 0 ns/ctx 0, deps 64 normal / 70 all / 125 lock.
+  All existing ceilings cover the growth; no ceiling revision, no code moved
+  or excluded to game counters.
+- **Non-claims:** no real-shell/GTK court rerun for D153 (deterministic
+  fixtures only); no pointer constraints, cursor-shape or touch support; lock
+  surfaces, popup-grab capture and keyboard focus/stacking unchanged; D147
+  layer behavior unchanged; no physical GPU/DRM/input/seat/login; no full
+  shell/desktop certification.
+- **Reverse if:** an empty toplevel region steals keyboard focus or bypasses
+  lock/popup grabs; region coordinates ignore window-geometry, subsurface
+  clip or popup origins; state-only or content-only region commits fail to
+  refresh pointer focus; an unchanged content-only WM commit reintroduces
+  full scene/layout recomputation; worker replacement loses committed
+  regions; >64 rectangles panic or grow unboundedly; or keyboard/stacking/
+  layer routing changes.

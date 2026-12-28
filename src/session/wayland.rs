@@ -1027,10 +1027,19 @@ impl SessionState {
         }
         let placed = self.core.scene.get(&key).copied().unwrap_or(*layer);
         let rect = super::surface::layer_input_mapping(&placed);
-        match self.input.map_toplevel(key, rect) {
+        let region = self.committed_input_region(key);
+        match self.input.map_toplevel(key, rect, region) {
             Ok(delta) => self.apply_input_delta(delta),
             Err(err) => self.set_last_error(format!("input map rejected: {err}")),
         }
+    }
+
+    /// Refresh pointer routing after a simple-toplevel commit when its
+    /// committed `wl_surface` input region changed.
+    pub(super) fn refresh_toplevel_input_region(&mut self, key: SurfaceKey) {
+        let region = self.committed_input_region(key);
+        let delta = self.input.set_toplevel_input_region(key, region);
+        self.apply_input_delta(delta);
     }
 
     pub(super) fn input_remove_toplevel(&mut self, key: SurfaceKey) {

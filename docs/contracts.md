@@ -8758,16 +8758,19 @@ accelerated paths.
   `test-1798491837` 488/0/42, `budget-1798491965` PASS,
   `footprint-1798491975` `budget_verdict=yes`).
 
-## 57. Bounded layer and layer-popup `wl_surface.set_input_region` pointer hit testing (D147)
+## 57. Bounded layer, layer-popup, toplevel and hierarchy `wl_surface.set_input_region` pointer hit testing (D147, D153)
 
-- **Scope / boundary.** Implemented for mapped layer surfaces and layer
-  popups only: `LayerInputSurface`/`LayerPopupInputSurface` in
-  `src/core/input.rs` carry `Option<SurfaceInputRegion>` read from Smithay's
-  committed `SurfaceAttributes.input_region` in session layer/popup extraction.
-  Toplevel and other hierarchy surface input regions are **NOT applied**; no
-  new protocol/global, crate or `Cargo.lock` change. Keyboard focus rules are
-  unchanged (the input region is pointer input only), as are layer/popup
-  ranking/stacking and existing pointer focus/motion/leave delta behavior.
+- **Scope / boundary.** D147 implements mapped layer surfaces and layer
+  popups (`LayerInputSurface`/`LayerPopupInputSurface`). D153 extends the
+  same bounded pure `SurfaceInputRegion` to mapped xdg toplevels, their xdg
+  popups and wl_subsurfaces through `HierarchyInputSurface { surface, rect,
+  input_region }` stored in `InputState` `toplevels`, `hierarchy_surfaces`
+  and `grab_focus`. Both read Smithay's committed
+  `SurfaceAttributes.input_region`; no new protocol/global, crate or
+  `Cargo.lock` change. Keyboard focus rules and stacking are unchanged (the
+  input region is pointer input only); lock surfaces and popup-grab pointer
+  capture run before ordinary hit testing and are unchanged; pointer
+  constraints, cursor shape and touch remain unchanged/unsupported.
 - **Pure region semantics / bounds.** `SurfaceInputRegion` holds at most
   `MAX_INPUT_REGION_RECTS=64` ordered `InputRegionRect` values with
   `InputRegionOp::Add`/`Subtract` in surface-local coordinates. Only positive
@@ -8781,31 +8784,44 @@ accelerated paths.
 - **Commit behavior.** `committed_input_region` converts Smithay
   `RegionAttributes` preserving add/subtract order. Layer buffer/state commits
   and hierarchy commits call `sync_layer_input()`; the state-only hierarchy
-  commit early return also calls it so a mapped layer popup's committed region
-  update takes effect without a new buffer/geometry change.
+  commit early return also calls `sync_hierarchy_pointer_input()` so mapped
+  layer-popup, popup, subsurface and toplevel region updates take effect
+  without a new buffer/geometry change. Simple-toplevel `on_commit` state-only
+  commits call `refresh_toplevel_input_region` and map/content commits pass
+  the committed region. In `--wm` existing-window content-only commits keep
+  the clone-free layout/content fast path; when the committed region changes
+  only the targeted toplevel region/pointer focus is refreshed
+  (`set_toplevel_input_region`), and unchanged-region content commits do no
+  full scene/layout sync. `wm_sync_input` and control-plane `validate`
+  prediction carry the same region-bearing toplevel records.
 - **Verification.** Pure unit tests in `src/core/input.rs` cover ordered
   add/subtract, non-positive skipping, the 64-rectangle cap, empty/whole
-  behavior, mapping origins and layer/popup hit-test focus updates. Default
-  `tests/input_region.rs` (2 real Wayland SHM client tests through
-  `common::surface::SurfaceClient`) covers empty-region click-through to a
-  lower layer/toplevel, add-region hit area, subtract hole, region commits
-  updating pointer focus (empty -> add/subtract -> cleared -> empty) and
-  layer-popup input regions; fixtures add `wl_surface.set_input_region`/
-  `wl_region` helpers. Real unmodified Omarchy shell court
-  `unmodified_omarchy_shell_toplevel_manager_tracks_active_window` now requires
-  bar pointer focus and the shell `ToplevelManager` middle-click close:
-  `omarchy-court-1798493272` PASS 4/0, pointer `(198,13)` gives
-  `pointer_focus=1:2`/`bar_key=1:2` over empty-region panel `1:8`,
-  `close_click=PASS`/`close_via=shell-toplevelmanager-middle-click`,
-  `window_b_close_count=1`, worker epoch 1->2 and final baseline preserved.
-  Default `test-1798493204` **492 passed / 0 failed / 43 ignored**;
-  `budget-1798493308` PASS and `footprint-1798493364` `budget_verdict=yes`
-  (authority 39,688/40,000 SLOC, deployment 48,565/49,000 SLOC, stripped
-  3,945,336/4,100,000 B; no ceiling revisions).
-- **Non-claims.** No toplevel/hierarchy input-region support; no keyboard-focus
-  change; no layer ranking/stacking change; no physical GPU/DRM/input/seat/
-  login; no full shell certification; D146 non-claims (`parent`, maximize/
-  minimize/geometry/icon/pinned properties, `hyprctl`) remain unchanged.
+  behavior, mapping origins, layer/popup hit testing and (D153)
+  toplevel/hierarchy origin/commit updates. Default `tests/input_region.rs`
+  now has 7 real Wayland SHM client tests through
+  `common::surface::SurfaceClient`: D147 layer/layer-popup tests plus D153
+  toplevel click-through/add/subtract/clear/per-client input events,
+  window-geometry origin/shadow/commit updates, subsurface and popup local
+  origins with synchronized state-only commits, WM content-only/state-only
+  refresh and worker SIGKILL recovery preserving region routing on the
+  original connection. Real unmodified Omarchy shell court
+  `unmodified_omarchy_shell_toplevel_manager_tracks_active_window` requires
+  bar pointer focus and shell `ToplevelManager` middle-click close
+  (`omarchy-court-1798493272` PASS 4/0, `pointer_focus=1:2`/`bar_key=1:2`
+  over empty-region panel `1:8`, `close_click=PASS`, epoch 1->2). D153
+  validation: `test-1798502023` **514 passed / 0 failed / 45 ignored** (6 new
+  default tests), `budget-1798502099` PASS and `footprint-1798502153`
+  `budget_verdict=yes` (authority 41,192/41,200 SLOC, `src/session/mod.rs`
+  raw 6,806/6,830, deployment 50,109/50,200 SLOC, stripped authority
+  4,046,400/4,100,000 B, deployment stripped 5,156,024/5,185,000 B; no
+  ceiling revisions).
+- **Non-claims.** No pointer-constraint, cursor-shape or touch support; lock
+  surfaces, popup-grab pointer capture, keyboard focus and layer/toplevel
+  stacking unchanged; D147 layer routing unchanged; no physical GPU/DRM/
+  input/seat/login; no full shell certification; D146 non-claims (`parent`,
+  maximize/minimize/geometry/icon/pinned properties, `hyprctl`) remain
+  unchanged. D153 has deterministic fixture coverage only and did not rerun
+  a real-shell/GTK court.
 
 ## 58. Bounded `hyprland_toplevel_mapping_v1` (v1) authority support (D148)
 

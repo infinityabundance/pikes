@@ -359,7 +359,7 @@ impl SessionState {
                 if let Some(rect) = self.wm.rect_for(key, output, area) {
                     let mapping = self.wm_toplevel_input_mapping(key, rect);
                     if !mapping.is_empty() {
-                        visible.push((key, mapping));
+                        visible.push(self.pointer_input_surface(key, mapping));
                     }
                 }
             }
@@ -759,6 +759,8 @@ impl SessionState {
                 if was_new {
                     self.wm_sync_input();
                     self.wm_sync_configures();
+                } else {
+                    self.refresh_toplevel_input_region(key);
                 }
             }
             Err(err) => {
