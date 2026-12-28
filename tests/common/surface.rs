@@ -34,6 +34,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 pub fn pattern_pixels(tag: u8, width: u32, height: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
@@ -244,6 +245,8 @@ fn client_adjustment(bits: u32) -> xdg_positioner::ConstraintAdjustment {
 #[derive(Default)]
 pub struct SurfaceState {
     pub configure_serials: BTreeMap<usize, Vec<u32>>,
+    pub layer_configures: BTreeMap<usize, Vec<(u32, u32, u32)>>,
+    pub layer_closed: BTreeMap<usize, u32>,
     pub toplevel_configures: BTreeMap<usize, Vec<(i32, i32, Vec<u32>)>>,
     pub popup_configures: BTreeMap<usize, Vec<(i32, i32, i32, i32)>>,
     pub popup_done: BTreeMap<usize, u32>,
@@ -407,6 +410,33 @@ impl Dispatch<xdg_popup::XdgPopup, usize> for SurfaceState {
             }
             xdg_popup::Event::Repositioned { token } => {
                 state.repositioned.entry(*data).or_default().push(token);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        data: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => state
+                .layer_configures
+                .entry(*data)
+                .or_default()
+                .push((serial, width, height)),
+            zwlr_layer_surface_v1::Event::Closed => {
+                *state.layer_closed.entry(*data).or_default() += 1;
             }
             _ => {}
         }
@@ -716,6 +746,7 @@ delegate_noop!(SurfaceState: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(SurfaceState: ignore wl_seat::WlSeat);
 delegate_noop!(SurfaceState: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(SurfaceState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(SurfaceState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 
 struct ClientSurface {
     surface: wl_surface::WlSurface,
@@ -724,6 +755,7 @@ struct ClientSurface {
     popup: Option<xdg_popup::XdgPopup>,
     subsurface: Option<wl_subsurface::WlSubsurface>,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
 }
 
 pub struct SurfaceClient {
@@ -734,6 +766,7 @@ pub struct SurfaceClient {
     compositor: wl_compositor::WlCompositor,
     subcompositor: wl_subcompositor::WlSubcompositor,
     wm_base: xdg_wm_base::XdgWmBase,
+    layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
     decoration_manager: zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     data_manager: wl_data_device_manager::WlDataDeviceManager,
     primary_manager: zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
@@ -776,6 +809,9 @@ impl SurfaceClient {
         let wm_base: xdg_wm_base::XdgWmBase = globals
             .bind(&qh, 1..=3, ())
             .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
+        let layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = globals
+            .bind(&qh, 1..=4, ())
+            .map_err(|e| format!("bind zwlr_layer_shell_v1: {e:?}"))?;
         let data_manager: wl_data_device_manager::WlDataDeviceManager = globals
             .bind(&qh, 1..=3, ())
             .map_err(|e| format!("bind data device manager: {e:?}"))?;
@@ -818,6 +854,7 @@ impl SurfaceClient {
             compositor,
             subcompositor,
             wm_base,
+            layer_shell,
             decoration_manager,
             data_manager,
             primary_manager,
@@ -1024,6 +1061,7 @@ impl SurfaceClient {
                 popup: None,
                 subsurface: None,
                 decoration: None,
+                layer_surface: None,
             },
         );
         self.flush()
@@ -1040,6 +1078,7 @@ impl SurfaceClient {
                 popup: None,
                 subsurface: None,
                 decoration: None,
+                layer_surface: None,
             },
         );
         self.flush()
@@ -1110,6 +1149,7 @@ impl SurfaceClient {
                 popup: None,
                 subsurface: Some(sub),
                 decoration: None,
+                layer_surface: None,
             },
         );
         self.flush()
@@ -1206,8 +1246,222 @@ impl SurfaceClient {
                 popup: Some(popup),
                 subsurface: None,
                 decoration: None,
+                layer_surface: None,
             },
         );
+        self.flush()
+    }
+
+    pub fn create_unparented_popup(
+        &mut self,
+        label: usize,
+        positioner: &xdg_positioner::XdgPositioner,
+    ) -> Result<(), String> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg_surface = self.wm_base.get_xdg_surface(&surface, &self.qh, label);
+        let popup = xdg_surface.get_popup(None, positioner, &self.qh, label);
+        self.surfaces.insert(
+            label,
+            ClientSurface {
+                surface,
+                xdg_surface: Some(xdg_surface),
+                toplevel: None,
+                popup: Some(popup),
+                subsurface: None,
+                decoration: None,
+                layer_surface: None,
+            },
+        );
+        self.flush()
+    }
+
+    pub fn create_layer_surface(
+        &mut self,
+        label: usize,
+        layer: super::FixtureLayer,
+        namespace: &str,
+    ) -> Result<(), String> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let client_layer = match layer {
+            super::FixtureLayer::Background => zwlr_layer_shell_v1::Layer::Background,
+            super::FixtureLayer::Bottom => zwlr_layer_shell_v1::Layer::Bottom,
+            super::FixtureLayer::Top => zwlr_layer_shell_v1::Layer::Top,
+            super::FixtureLayer::Overlay => zwlr_layer_shell_v1::Layer::Overlay,
+        };
+        let layer_surface = self.layer_shell.get_layer_surface(
+            &surface,
+            None,
+            client_layer,
+            namespace.to_string(),
+            &self.qh,
+            label,
+        );
+        self.surfaces.insert(
+            label,
+            ClientSurface {
+                surface,
+                xdg_surface: None,
+                toplevel: None,
+                popup: None,
+                subsurface: None,
+                decoration: None,
+                layer_surface: Some(layer_surface),
+            },
+        );
+        self.flush()
+    }
+
+    fn layer_surface(
+        &self,
+        label: usize,
+    ) -> Result<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, String> {
+        self.surfaces
+            .get(&label)
+            .and_then(|entry| entry.layer_surface.clone())
+            .ok_or_else(|| format!("layer surface {label} missing"))
+    }
+
+    pub fn layer_set_anchor(&mut self, label: usize, bits: u32) -> Result<(), String> {
+        let mut anchor = zwlr_layer_surface_v1::Anchor::empty();
+        if bits & 1 != 0 {
+            anchor |= zwlr_layer_surface_v1::Anchor::Top;
+        }
+        if bits & 2 != 0 {
+            anchor |= zwlr_layer_surface_v1::Anchor::Bottom;
+        }
+        if bits & 4 != 0 {
+            anchor |= zwlr_layer_surface_v1::Anchor::Left;
+        }
+        if bits & 8 != 0 {
+            anchor |= zwlr_layer_surface_v1::Anchor::Right;
+        }
+        self.layer_surface(label)?.set_anchor(anchor);
+        self.flush()
+    }
+
+    pub fn layer_set_size(&mut self, label: usize, width: u32, height: u32) -> Result<(), String> {
+        self.layer_surface(label)?.set_size(width, height);
+        self.flush()
+    }
+
+    pub fn layer_set_exclusive_zone(&mut self, label: usize, zone: i32) -> Result<(), String> {
+        self.layer_surface(label)?.set_exclusive_zone(zone);
+        self.flush()
+    }
+
+    pub fn layer_set_margin(
+        &mut self,
+        label: usize,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        left: i32,
+    ) -> Result<(), String> {
+        self.layer_surface(label)?
+            .set_margin(top, right, bottom, left);
+        self.flush()
+    }
+
+    pub fn layer_set_keyboard_interactivity(
+        &mut self,
+        label: usize,
+        value: u32,
+    ) -> Result<(), String> {
+        let value = match value {
+            0 => zwlr_layer_surface_v1::KeyboardInteractivity::None,
+            1 => zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+            _ => zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand,
+        };
+        self.layer_surface(label)?.set_keyboard_interactivity(value);
+        self.flush()
+    }
+
+    pub fn layer_set_layer(
+        &mut self,
+        label: usize,
+        layer: super::FixtureLayer,
+    ) -> Result<(), String> {
+        let client_layer = match layer {
+            super::FixtureLayer::Background => zwlr_layer_shell_v1::Layer::Background,
+            super::FixtureLayer::Bottom => zwlr_layer_shell_v1::Layer::Bottom,
+            super::FixtureLayer::Top => zwlr_layer_shell_v1::Layer::Top,
+            super::FixtureLayer::Overlay => zwlr_layer_shell_v1::Layer::Overlay,
+        };
+        self.layer_surface(label)?.set_layer(client_layer);
+        self.flush()
+    }
+
+    pub fn layer_configures(&self, label: usize) -> Vec<(u32, u32, u32)> {
+        self.state
+            .layer_configures
+            .get(&label)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn wait_layer_configure(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.wait_until(
+            |state| {
+                state
+                    .layer_configures
+                    .get(&label)
+                    .is_some_and(|list| list.len() >= count)
+            },
+            timeout,
+            &format!("layer surface {label} configure {count}"),
+        )
+    }
+
+    pub fn ack_layer_configure(&mut self, label: usize, serial: u32) -> Result<(), String> {
+        self.layer_surface(label)?.ack_configure(serial);
+        self.flush()
+    }
+
+    pub fn create_layer_popup(
+        &mut self,
+        layer_label: usize,
+        popup_label: usize,
+        positioner: &xdg_positioner::XdgPositioner,
+    ) -> Result<(), String> {
+        let layer_surface = self.layer_surface(layer_label)?;
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg_surface = self
+            .wm_base
+            .get_xdg_surface(&surface, &self.qh, popup_label);
+        let popup = xdg_surface.get_popup(None, positioner, &self.qh, popup_label);
+        layer_surface.get_popup(&popup);
+        self.surfaces.insert(
+            popup_label,
+            ClientSurface {
+                surface,
+                xdg_surface: Some(xdg_surface),
+                toplevel: None,
+                popup: Some(popup),
+                subsurface: None,
+                decoration: None,
+                layer_surface: None,
+            },
+        );
+        self.flush()
+    }
+
+    pub fn attach_popup_to_layer(
+        &mut self,
+        layer_label: usize,
+        popup_label: usize,
+    ) -> Result<(), String> {
+        let layer_surface = self.layer_surface(layer_label)?;
+        let popup = self
+            .surfaces
+            .get(&popup_label)
+            .and_then(|entry| entry.popup.clone())
+            .ok_or_else(|| format!("popup {popup_label} missing"))?;
+        layer_surface.get_popup(&popup);
         self.flush()
     }
 
@@ -1282,6 +1536,22 @@ impl SurfaceClient {
         self.flush()
     }
 
+    pub fn destroy_layer_surface_object(&mut self, label: usize) -> Result<(), String> {
+        if let Some(entry) = self.surfaces.get_mut(&label) {
+            if let Some(layer_surface) = entry.layer_surface.take() {
+                layer_surface.destroy();
+            }
+        }
+        self.flush()
+    }
+
+    pub fn destroy_wl_surface(&mut self, label: usize) -> Result<(), String> {
+        if let Some(entry) = self.surfaces.remove(&label) {
+            entry.surface.destroy();
+        }
+        self.flush()
+    }
+
     pub fn destroy_surface_group(&mut self, label: usize) -> Result<(), String> {
         if let Some(entry) = self.surfaces.remove(&label) {
             if let Some(decoration) = entry.decoration {
@@ -1295,6 +1565,9 @@ impl SurfaceClient {
             }
             if let Some(sub) = entry.subsurface {
                 sub.destroy();
+            }
+            if let Some(layer_surface) = entry.layer_surface {
+                layer_surface.destroy();
             }
             if let Some(xdg) = entry.xdg_surface {
                 xdg.destroy();

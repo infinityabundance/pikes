@@ -3142,7 +3142,7 @@ impl SessionState {
 
     pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
         self.on_surface_forgotten(key);
-        let child_keys = if self.hierarchy.nodes.contains_key(&key) {
+        let child_keys = if self.hierarchy.nodes.contains_key(&key) && !self.is_layer_key(key) {
             self.retire_hierarchy_nodes(key, true)
                 .into_iter()
                 .filter(|removed| *removed != key)
@@ -4336,6 +4336,11 @@ impl SessionState {
         mapped: bool,
         removal: bool,
     ) {
+        let popup_removals = if removal {
+            self.dismiss_layer_popups(key)
+        } else {
+            Vec::new()
+        };
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             let before = self.layer_stack.get(key).cloned();
             self.layer_stack.set_state(key, state);
@@ -4349,11 +4354,8 @@ impl SessionState {
             self.wm_enforce_focus_geometry();
             self.bump_state_generation();
             if removal {
-                if self.core.scene.contains_key(&key) {
-                    if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
-                        self.apply_effects(effects, 0);
-                    }
-                }
+                self.remove_core_scenes(&popup_removals);
+                self.remove_core_scenes(&[key]);
             } else if mapped {
                 if let Some(base) = self.core.scene.get(&key).copied() {
                     if let Some(layer) = self.layer_layer_for_in(&self.layer_stack, key, base) {
@@ -4382,7 +4384,7 @@ impl SessionState {
         target.layers.set_mapped(key, mapped);
         if removal {
             if let Some(commit) = target.commit.take() {
-                if commit.layer.surface == key {
+                if commit.layer.surface == key || popup_removals.contains(&commit.layer.surface) {
                     if !commit.callbacks.is_empty() {
                         self.complete_callbacks_now(commit.callbacks);
                     }
@@ -4391,6 +4393,7 @@ impl SessionState {
                     target.commit = Some(commit);
                 }
             }
+            self.add_scene_removals(&mut target.removals, &popup_removals);
             if target.removals.len() < MAX_LAYERS {
                 target.removals.insert(key);
             }
@@ -4509,17 +4512,18 @@ impl SessionState {
     }
 
     fn drop_layer_key(&mut self, key: SurfaceKey) {
+        let retired = if self.hierarchy.nodes.contains_key(&key) {
+            self.retire_hierarchy_nodes(key, true)
+        } else {
+            vec![key]
+        };
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             if self.layer_stack.remove(key).is_some() {
                 self.bump_layout_generation();
                 self.bump_state_generation();
             }
             self.wm_enforce_focus_geometry();
-            if self.core.scene.contains_key(&key) {
-                if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
-                    self.apply_effects(effects, 0);
-                }
-            }
+            self.remove_core_scenes(&retired);
             self.sync_layer_input();
             return;
         }
@@ -4536,7 +4540,7 @@ impl SessionState {
         let existed = target.layers.remove(key).is_some();
         let mut dropped_commit = false;
         if let Some(commit) = target.commit.take() {
-            if commit.layer.surface == key {
+            if retired.contains(&commit.layer.surface) {
                 if !commit.callbacks.is_empty() {
                     self.complete_callbacks_now(commit.callbacks);
                 }
@@ -4546,10 +4550,10 @@ impl SessionState {
                 target.commit = Some(commit);
             }
         }
-        let in_scene = self.core.scene.contains_key(&key) || self.core.visible.contains(&key);
-        if !existed && !dropped_commit && !in_scene && !target.removals.contains(&key) {
+        if !existed && !dropped_commit && !self.scene_removal_present(&retired, &target.removals) {
             return;
         }
+        self.add_scene_removals(&mut target.removals, &retired);
         if target.removals.len() < MAX_LAYERS {
             target.removals.insert(key);
         }
@@ -4830,7 +4834,9 @@ impl SessionState {
         let hierarchy_complex = self.hierarchy.is_complex()
             || !self.staged_commits.is_empty()
             || self.xdg_records.get(&surface.id()).is_some_and(|record| {
-                record.pending_geometry.is_some() || record.committed_geometry.is_some()
+                record.pending_geometry.is_some()
+                    || record.committed_geometry.is_some()
+                    || record.role_kind == XdgRoleKind::Popup
             })
             || self
                 .hierarchy

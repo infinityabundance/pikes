@@ -1715,27 +1715,28 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                         .post_error(xdg_wm_base::Error::Role, "surface already has a role");
                     return;
                 }
-                let Some(parent) = parent else {
-                    data.wm_base.post_error(
-                        xdg_wm_base::Error::InvalidPopupParent,
-                        "popup parent surface required",
-                    );
-                    return;
-                };
-                let Some(parent_surface_id) = state.xdg_surface_map.get(&parent.id()).cloned()
-                else {
-                    data.wm_base.post_error(
-                        xdg_wm_base::Error::InvalidPopupParent,
-                        "popup parent is not a live xdg_surface",
-                    );
-                    return;
-                };
-                let Some(parent_key) = state.surface_keys.get(&parent_surface_id).copied() else {
-                    data.wm_base.post_error(
-                        xdg_wm_base::Error::InvalidPopupParent,
-                        "popup parent has no surface",
-                    );
-                    return;
+                let parent_key = match parent {
+                    Some(parent) => {
+                        let Some(parent_surface_id) =
+                            state.xdg_surface_map.get(&parent.id()).cloned()
+                        else {
+                            data.wm_base.post_error(
+                                xdg_wm_base::Error::InvalidPopupParent,
+                                "popup parent is not a live xdg_surface",
+                            );
+                            return;
+                        };
+                        let Some(parent_key) = state.surface_keys.get(&parent_surface_id).copied()
+                        else {
+                            data.wm_base.post_error(
+                                xdg_wm_base::Error::InvalidPopupParent,
+                                "popup parent has no surface",
+                            );
+                            return;
+                        };
+                        Some(parent_key)
+                    }
+                    None => None,
                 };
                 let Some(positioner_state) = state.positioners.get(&positioner.id()).cloned()
                 else {
@@ -1753,9 +1754,13 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                 let Some(key) = state.surface_keys.get(&surface_id).copied() else {
                     return;
                 };
-                if let Err(reason) =
-                    state.hierarchy_register_popup(key, parent_key, positioner_state)
-                {
+                let registered = match parent_key {
+                    Some(parent_key) => {
+                        state.hierarchy_register_popup(key, parent_key, positioner_state)
+                    }
+                    None => state.hierarchy_register_unparented_popup(key, positioner_state),
+                };
+                if let Err(reason) = registered {
                     let error = if reason.contains("parent") {
                         xdg_wm_base::Error::InvalidPopupParent
                     } else {
@@ -2230,7 +2235,8 @@ impl Dispatch<ZxdgToplevelDecorationV1, ToplevelDecorationData, SessionState> fo
 }
 
 /*
- * Minimal zwlr_layer_shell_v1 v4 subset (no popups, no exclusive-edge v5).
+ * Minimal zwlr_layer_shell_v1 v4 subset (get_popup with a parent-NULL
+ * xdg_popup; no exclusive-edge v5).
  */
 
 pub struct LayerShellData;
@@ -2506,11 +2512,110 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceData, SessionState> for SessionSta
                     record.pending.layer = parsed;
                 }
             }
-            zwlr_layer_surface_v1::Request::GetPopup { popup: _ } => {
-                layer_surface.post_error(
-                    zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                    "popups are not supported by the Pikes layer-shell subset",
-                );
+            zwlr_layer_surface_v1::Request::GetPopup { popup } => {
+                let Some(layer_key) = state.surface_keys.get(&surface_id).copied() else {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "layer surface is not registered",
+                    );
+                    return;
+                };
+                if !state.layer_records.contains_key(&surface_id) {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "layer surface is not live",
+                    );
+                    return;
+                }
+                let Some(popup_surface_id) = popup
+                    .data::<XdgPopupData>()
+                    .map(|data| data.wl_surface.id())
+                else {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "popup resource is not live",
+                    );
+                    return;
+                };
+                let Some(popup_key) = state.surface_keys.get(&popup_surface_id).copied() else {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "popup surface is not registered",
+                    );
+                    return;
+                };
+                let Some(popup_record) = state.xdg_records.get(&popup_surface_id) else {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "popup xdg_surface is not live",
+                    );
+                    return;
+                };
+                if popup_record.role_kind != XdgRoleKind::Popup
+                    || popup_record.popup.as_ref().map(|p| p.id()) != Some(popup.id())
+                {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "not a live xdg_popup for this surface",
+                    );
+                    return;
+                }
+                if popup_key.connection != layer_key.connection || popup_key == layer_key {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "popup belongs to another client",
+                    );
+                    return;
+                }
+                if popup_record.initial_configure_sent
+                    || popup_record.configured
+                    || state.committed_surfaces.contains(&popup_key)
+                {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "popup was already committed",
+                    );
+                    return;
+                }
+                let Some(node) = state.hierarchy.nodes.get(&popup_key) else {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "popup hierarchy node is not live",
+                    );
+                    return;
+                };
+                let super::surface::NodeRole::Popup(popup_state) = &node.role else {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "surface is not an xdg_popup",
+                    );
+                    return;
+                };
+                if node.parent.is_some() {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "popup already has a parent",
+                    );
+                    return;
+                }
+                if popup_state.dismissed || node.mapped {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "popup cannot be attached",
+                    );
+                    return;
+                }
+                if let Err(reason) = state.ensure_layer_hierarchy_root(layer_key) {
+                    layer_surface
+                        .post_error(zwlr_layer_surface_v1::Error::InvalidSurfaceState, reason);
+                    return;
+                }
+                if let Err(reason) = state.hierarchy.attach_popup_parent(popup_key, layer_key) {
+                    layer_surface
+                        .post_error(zwlr_layer_surface_v1::Error::InvalidSurfaceState, reason);
+                    return;
+                }
+                state.bump_state_generation();
             }
             zwlr_layer_surface_v1::Request::AckConfigure { serial } => {
                 let Some(record) = state.layer_records.get_mut(&surface_id) else {

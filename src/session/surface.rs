@@ -7,7 +7,7 @@
 //! only the resulting ordered `Layer` list.
 
 use super::*;
-use crate::core::input::SerialAuthError;
+use crate::core::input::{LayerPopupInputSurface, SerialAuthError};
 use crate::core::surface::{
     clamp_window_geometry, popup_geometry, PopupGeometry, Positioner, WindowGeometry,
 };
@@ -32,6 +32,7 @@ pub(crate) struct PopupState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NodeRole {
     Toplevel,
+    Layer,
     Popup(PopupState),
     Subsurface,
 }
@@ -103,7 +104,10 @@ impl SurfaceHierarchy {
             let node = self.nodes.get(&current)?;
             match node.parent {
                 Some(parent) => current = parent,
-                None => return Some(current),
+                None => {
+                    return matches!(node.role, NodeRole::Toplevel | NodeRole::Layer)
+                        .then_some(current)
+                }
             }
         }
         None
@@ -121,6 +125,20 @@ impl SurfaceHierarchy {
             sub_parent_pos: 0,
             geometry: None,
             mapped: false,
+            buffer_size: None,
+            order,
+        });
+        self.adopt_pending(key);
+    }
+
+    pub fn ensure_layer(&mut self, key: SurfaceKey, order: u64, mapped: bool) {
+        self.nodes.entry(key).or_insert(SurfaceNode {
+            role: NodeRole::Layer,
+            parent: None,
+            sub_children: Vec::new(),
+            sub_parent_pos: 0,
+            geometry: None,
+            mapped,
             buffer_size: None,
             order,
         });
@@ -225,6 +243,27 @@ impl SurfaceHierarchy {
         Ok(true)
     }
 
+    fn popup_node(positioner: Positioner, parent: Option<SurfaceKey>, order: u64) -> SurfaceNode {
+        SurfaceNode {
+            role: NodeRole::Popup(PopupState {
+                positioner,
+                configured: None,
+                applied: None,
+                configures: Vec::new(),
+                grabbing: false,
+                grab_serial: None,
+                dismissed: false,
+            }),
+            parent,
+            sub_children: Vec::new(),
+            sub_parent_pos: 0,
+            geometry: None,
+            mapped: false,
+            buffer_size: None,
+            order,
+        }
+    }
+
     pub fn ensure_popup(
         &mut self,
         key: SurfaceKey,
@@ -235,8 +274,11 @@ impl SurfaceHierarchy {
         let Some(parent_node) = self.nodes.get(&parent) else {
             return Err("popup parent is not a live xdg surface");
         };
-        if !matches!(parent_node.role, NodeRole::Toplevel | NodeRole::Popup(_)) {
-            return Err("popup parent must be a toplevel or popup");
+        if !matches!(
+            parent_node.role,
+            NodeRole::Toplevel | NodeRole::Layer | NodeRole::Popup(_)
+        ) {
+            return Err("popup parent must be a toplevel, layer surface or popup");
         }
         if self.nodes.len() >= MAX_HIERARCHY_NODES {
             return Err("surface hierarchy limit reached");
@@ -244,27 +286,60 @@ impl SurfaceHierarchy {
         if self.depth(parent) >= MAX_HIERARCHY_DEPTH {
             return Err("popup hierarchy depth limit reached");
         }
-        self.nodes.insert(
-            key,
-            SurfaceNode {
-                role: NodeRole::Popup(PopupState {
-                    positioner,
-                    configured: None,
-                    applied: None,
-                    configures: Vec::new(),
-                    grabbing: false,
-                    grab_serial: None,
-                    dismissed: false,
-                }),
-                parent: Some(parent),
-                sub_children: Vec::new(),
-                sub_parent_pos: 0,
-                geometry: None,
-                mapped: false,
-                buffer_size: None,
-                order,
-            },
-        );
+        self.nodes
+            .insert(key, Self::popup_node(positioner, Some(parent), order));
+        self.adopt_pending(key);
+        Ok(())
+    }
+
+    pub fn ensure_unparented_popup(
+        &mut self,
+        key: SurfaceKey,
+        positioner: Positioner,
+        order: u64,
+    ) -> Result<(), &'static str> {
+        if self.nodes.contains_key(&key) {
+            return Err("surface already has a hierarchy role");
+        }
+        if self.nodes.len() >= MAX_HIERARCHY_NODES {
+            return Err("surface hierarchy limit reached");
+        }
+        self.nodes
+            .insert(key, Self::popup_node(positioner, None, order));
+        self.adopt_pending(key);
+        Ok(())
+    }
+
+    pub fn attach_popup_parent(
+        &mut self,
+        key: SurfaceKey,
+        parent: SurfaceKey,
+    ) -> Result<(), &'static str> {
+        if key == parent {
+            return Err("popup cannot be its own parent");
+        }
+        let Some(parent_node) = self.nodes.get(&parent) else {
+            return Err("popup parent is not a live layer surface");
+        };
+        if !matches!(
+            parent_node.role,
+            NodeRole::Toplevel | NodeRole::Layer | NodeRole::Popup(_)
+        ) {
+            return Err("popup parent must be a toplevel, layer surface or popup");
+        }
+        if self.depth(parent) >= MAX_HIERARCHY_DEPTH {
+            return Err("popup hierarchy depth limit reached");
+        }
+        let Some(node) = self.nodes.get_mut(&key) else {
+            return Err("popup is not live");
+        };
+        if !matches!(node.role, NodeRole::Popup(_)) {
+            return Err("not a popup");
+        }
+        if node.parent.is_some() {
+            return Err("popup already has a parent");
+        }
+        node.parent = Some(parent);
         self.adopt_pending(key);
         Ok(())
     }
@@ -578,6 +653,45 @@ impl SessionState {
         self.hierarchy.ensure_popup(key, parent, positioner, order)
     }
 
+    pub(super) fn hierarchy_register_unparented_popup(
+        &mut self,
+        key: SurfaceKey,
+        positioner: Positioner,
+    ) -> Result<(), &'static str> {
+        let order = self.hierarchy_next_order();
+        self.hierarchy
+            .ensure_unparented_popup(key, positioner, order)
+    }
+
+    pub(super) fn ensure_layer_hierarchy_root(
+        &mut self,
+        key: SurfaceKey,
+    ) -> Result<(), &'static str> {
+        if let Some(node) = self.hierarchy.nodes.get(&key) {
+            return if matches!(node.role, NodeRole::Layer) {
+                Ok(())
+            } else {
+                Err("surface already has a non-layer hierarchy role")
+            };
+        }
+        if self.hierarchy.nodes.len() >= MAX_HIERARCHY_NODES {
+            return Err("surface hierarchy limit reached");
+        }
+        let order = self.hierarchy_next_order();
+        let mapped = self.layer_stack.is_mapped(key);
+        self.hierarchy.ensure_layer(key, order, mapped);
+        Ok(())
+    }
+
+    pub(super) fn sync_layer_hierarchy_mapped(&mut self) {
+        let layer_stack = &self.layer_stack;
+        for (key, node) in self.hierarchy.nodes.iter_mut() {
+            if matches!(node.role, NodeRole::Layer) {
+                node.mapped = layer_stack.is_mapped(*key);
+            }
+        }
+    }
+
     pub(super) fn hierarchy_register_subsurface(
         &mut self,
         child: SurfaceKey,
@@ -600,6 +714,27 @@ impl SessionState {
         commits: &[Layer],
     ) -> Option<PlacedNode> {
         let node = hierarchy.nodes.get(&key)?;
+        if matches!(node.role, NodeRole::Layer) {
+            let surface = layers.get(key)?;
+            if !surface.mapped {
+                return None;
+            }
+            let rect =
+                compute_geometry(&surface.state, self.output_width(), self.output_height()).ok()?;
+            if rect.is_empty() {
+                return None;
+            }
+            return Some(PlacedNode {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                src_x: 0,
+                src_y: 0,
+                border: BorderStyle::default(),
+                clip: ClipRect::NONE,
+            });
+        }
         if !node.mapped && !matches!(node.role, NodeRole::Toplevel) {
             return None;
         }
@@ -610,6 +745,7 @@ impl SessionState {
             .copied()
             .or_else(|| self.core.scene.get(&key).copied())?;
         match &node.role {
+            NodeRole::Layer => None,
             NodeRole::Toplevel => {
                 let committing = commits.iter().any(|layer| layer.surface == key);
                 if !node.mapped
@@ -958,6 +1094,7 @@ impl SessionState {
             };
             if let Some(layer) = self.layer_layer_for_in(layers, key, base) {
                 out.push(layer);
+                self.push_popup_tree(hierarchy, key, wm, layers, commits, out);
             }
         };
         for kind in [LayerKind::Background, LayerKind::Bottom] {
@@ -1048,7 +1185,20 @@ impl SessionState {
         let mut regions = Vec::new();
         for layer in self.core.visible_layers_ordered() {
             let key = layer.surface;
-            if !self.hierarchy.nodes.contains_key(&key) {
+            let Some(node) = self.hierarchy.nodes.get(&key) else {
+                continue;
+            };
+            if matches!(node.role, NodeRole::Layer) {
+                continue;
+            }
+            if matches!(node.role, NodeRole::Popup(_))
+                && self.hierarchy.root_of(key).is_some_and(|root| {
+                    self.hierarchy
+                        .nodes
+                        .get(&root)
+                        .is_some_and(|root_node| matches!(root_node.role, NodeRole::Layer))
+                })
+            {
                 continue;
             }
             let mut rect = InputRect::new(layer.x, layer.y, layer.tile_width, layer.tile_height);
@@ -1144,13 +1294,26 @@ impl SessionState {
         let parent = node.parent?;
         let parent_placed =
             self.placed_node(hierarchy, parent, &self.wm, &self.layer_stack, &[])?;
-        let area = self.usable_area_for(&self.layer_stack);
-        let target = (
-            area.x.saturating_sub(parent_placed.x),
-            area.y.saturating_sub(parent_placed.y),
-            area.width as i32,
-            area.height as i32,
-        );
+        let layer_parent = hierarchy
+            .nodes
+            .get(&parent)
+            .is_some_and(|parent_node| matches!(parent_node.role, NodeRole::Layer));
+        let target = if layer_parent {
+            (
+                parent_placed.x.saturating_neg(),
+                parent_placed.y.saturating_neg(),
+                self.output_width().min(i32::MAX as u32) as i32,
+                self.output_height().min(i32::MAX as u32) as i32,
+            )
+        } else {
+            let area = self.usable_area_for(&self.layer_stack);
+            (
+                area.x.saturating_sub(parent_placed.x),
+                area.y.saturating_sub(parent_placed.y),
+                area.width as i32,
+                area.height as i32,
+            )
+        };
         let mut positioner = popup.positioner.clone();
         // The anchor rectangle is relative to the parent window geometry and
         // is clamped inside it so the derived anchor point stays on the
@@ -1290,6 +1453,110 @@ impl SessionState {
             self.refresh_scene_after_hierarchy_change(&removed);
         }
     }
+
+    /// Dismiss and detach every popup attached to a layer surface root,
+    /// sending popup_done in reverse creation order. The layer root itself is
+    /// retained so the surface can remap with the same protocol identity.
+    pub(super) fn dismiss_layer_popups(&mut self, root: SurfaceKey) -> Vec<SurfaceKey> {
+        let mut popups = self.hierarchy.popup_descendants(root);
+        popups.sort_by_key(|key| {
+            std::cmp::Reverse(self.hierarchy.nodes.get(key).map(|n| n.order).unwrap_or(0))
+        });
+        for key in &popups {
+            if let Some(popup) = self.popup_state_mut(*key) {
+                popup.grabbing = false;
+                popup.grab_serial = None;
+                popup.dismissed = true;
+            }
+            self.send_popup_done(*key);
+        }
+        for key in &popups {
+            self.hierarchy.remove_node(*key);
+        }
+        popups
+    }
+
+    pub(super) fn remove_core_scenes(&mut self, keys: &[SurfaceKey]) {
+        for key in keys {
+            if self.core.scene.contains_key(key) || self.core.visible.contains(key) {
+                if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: *key }) {
+                    self.bump_state_generation();
+                    self.apply_effects(effects, 0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn scene_removal_present(
+        &self,
+        keys: &[SurfaceKey],
+        removals: &BTreeSet<SurfaceKey>,
+    ) -> bool {
+        keys.iter().any(|key| {
+            self.core.scene.contains_key(key)
+                || self.core.visible.contains(key)
+                || removals.contains(key)
+        })
+    }
+
+    pub(super) fn add_scene_removals(
+        &self,
+        removals: &mut BTreeSet<SurfaceKey>,
+        keys: &[SurfaceKey],
+    ) {
+        for key in keys {
+            if (removals.contains(key)
+                || self.core.scene.contains_key(key)
+                || self.core.visible.contains(key))
+                && removals.len() < MAX_LAYERS
+            {
+                removals.insert(*key);
+            }
+        }
+    }
+
+    pub(super) fn layer_popup_input_surfaces_for(
+        &self,
+        layers: &LayerRegistry,
+    ) -> Vec<LayerPopupInputSurface> {
+        let mut out = Vec::new();
+        for (key, node) in &self.hierarchy.nodes {
+            let NodeRole::Popup(popup) = &node.role else {
+                continue;
+            };
+            if !node.mapped || popup.dismissed {
+                continue;
+            }
+            let Some(root) = self.hierarchy.root_of(*key) else {
+                continue;
+            };
+            let Some(root_node) = self.hierarchy.nodes.get(&root) else {
+                continue;
+            };
+            if !matches!(root_node.role, NodeRole::Layer) {
+                continue;
+            }
+            let Some(layer_surface) = layers.get(root) else {
+                continue;
+            };
+            let Some(placed) = self.placed_node(&self.hierarchy, *key, &self.wm, layers, &[])
+            else {
+                continue;
+            };
+            if placed.width == 0 || placed.height == 0 {
+                continue;
+            }
+            out.push(LayerPopupInputSurface {
+                surface: *key,
+                parent: root,
+                rect: InputRect::new(placed.x, placed.y, placed.width, placed.height),
+                layer: layer_surface.state.layer,
+                parent_order: layer_surface.order,
+                order: node.order,
+            });
+        }
+        out
+    }
 }
 
 impl SessionState {
@@ -1305,6 +1572,7 @@ impl SessionState {
                     }
                 }
             }
+            self.sync_layer_input();
             return;
         }
         if self.pending_target.is_some() {
@@ -1340,6 +1608,7 @@ impl SessionState {
                 if self.config.wm_enabled {
                     self.wm_sync_input();
                 }
+                self.sync_layer_input();
                 self.sync_hierarchy_pointer_input();
             }
             Err(err) => {
@@ -1916,6 +2185,17 @@ impl SessionState {
             self.complete_commit_items(&mut staged, Vec::new());
             return;
         };
+        if matches!(root_node.role, NodeRole::Popup(_)) && root_node.parent.is_none() {
+            if let Some(record) = self.xdg_records.get(&root_sid) {
+                record.xdg_surface.post_error(
+                    xdg_surface::Error::NotConstructed,
+                    "xdg_popup has no parent",
+                );
+            }
+            self.fail_hierarchy_items(root_buffer, root_callbacks, staged);
+            self.hierarchy.remove_node(root_key);
+            return;
+        }
         if self.core.lock_active()
             && self.lock_phase != SessionLockPhase::Unlocked
             && matches!(root_node.role, NodeRole::Popup(_))

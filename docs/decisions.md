@@ -8820,3 +8820,83 @@ integration or model is implemented.
   `budget_verdict=yes` (baseline RSS 5,040/6,144 KiB, hook strings absent).
   Bench fixture code lives under excluded `src/backend` behind non-default
   `nested-court` feature; no ceiling revision needed.
+
+## D138 — Layer-shell popups through `zwlr_layer_surface_v1.get_popup`
+
+- **Decision:** Accept `xdg_surface.get_popup` with `parent = NULL`, create a
+  bounded unparented popup hierarchy node, and let
+  `zwlr_layer_surface_v1.get_popup` attach it to a lazily created
+  `NodeRole::Layer` hierarchy root before its initial commit. Reuse the single
+  authority `SurfaceHierarchy` for layer-rooted popup placement, configure
+  geometry, stacking, pointer/keyboard grabs, dismissal, lock rejection and
+  worker-replacement preservation. Add a separate `LayerPopupInputSurface`
+  list in `InputState` so layer popups rank immediately above their layer
+  parent within the same layer band without altering layer keyboard
+  interactivity semantics.
+- **Why:** stock layer-shell panels (including the future Omarchy shell) need
+  menus/popovers; keeping layer popups in the existing hierarchy avoids a
+  second popup state machine and preserves the already-tested popup grab,
+  serial provenance, lock and recovery invariants. Layer popups are placed
+  against the layer surface's authoritative rectangle and constrained to the
+  output (not the desktop usable area) so menus can extend over panels, while
+  toplevel-parent popup constraints keep their existing usable-area behavior.
+- **Protocol behavior:** an unparented popup committed without assignment
+  posts `xdg_surface.not_constructed` ("xdg_popup has no parent"), releases
+  resources and removes the node; attaching an already-parented popup posts
+  `zwlr_layer_surface_v1.invalid_surface_state`; layer unmap/destroy,
+  wl_surface destroy and client disconnect send `popup_done` to the retired
+  tree in reverse creation order. Lock dismisses all layer popups and rejects
+  commits/grabs without resurrecting them on unlock. `LAYER_SHELL_VERSION`
+  remains 4; no v5 exclusive-edge is claimed.
+- **Alternatives rejected:** a separate layer-popup state engine (duplicates
+  popup grab/focus/serial/lock/recovery rules); treating layer surfaces as
+  full hierarchy roots for all panels (unnecessary node/scene churn for
+  layer-only sessions; lazy root creation keeps existing layer behavior
+  unchanged); rejecting layer menus (blocks stock shell compatibility);
+  constraining layer popups to the usable area (would clip panels' menus);
+  placing all layer popups above every layer surface irrespective of layer
+  order (breaks explicit layer stacking); adding a widget/menu toolkit or
+  decoding icon/atlas formats in the authority (out of scope).
+- **Risk:** layer-root scene/input ordering could diverge from layer stacking;
+  mitigated by ranking `(layer kind, parent order, popup flag, creation
+  order)` and tests for same-layer later surfaces, Overlay above Top popups
+  and regular windows. Attaching before commit could leak unbounded nodes;
+  mitigated by the shared 64-node/4-depth hierarchy bounds, lazy root reuse
+  and test coverage. Unmapping a layer while a popup commit is pending could
+  leave callbacks/snapshots; mitigated by dismissing attached popups in the
+  same transaction, releasing a matching pending commit and testing
+  unmap/remap plus worker recovery.
+- **Acceptance:** default `./lab/run test` (`test-1798473837`: 404 passed /
+  0 failed / 39 ignored, including 10 `tests/layer_popups.rs` cases);
+  real-client regressions `./lab/run layer-court`
+  (`layer-court-1798473722`, PASS) and `./lab/run surface-hierarchy-court`
+  (`surface-hierarchy-court-1798473728`, PASS); `./lab/run fmt-fix`/`fmt`
+  (`fmt-1798473832`) and `./lab/run clippy` (`clippy-1798473820`) PASS;
+  measured `budget-1798474048` PASS and `footprint-1798474060`
+  `budget_verdict=yes`.
+- **Measured budget revision:** D138 adds +451 authority SLOC
+  (`37,962` → **38,413/38,600**, 187 headroom; `session/mod.rs` raw
+  `6,770/6,800`), renderer 1,943/1,980, nested presenter 1,214/1,225,
+  adapter 1,599/1,600 and deployment **43,169/43,400 SLOC**. Stripped
+  authority grew `3,678,296` → **3,710,400 B** (+32,104 B, +0.9%) and combined
+  deployment stripped `4,293,472` → **4,325,576 B** (+32,104 B); both stripped
+  ceilings are narrowly revised in `lab/budgets.env` (authority
+  `3,680,000→3,780,000 B`, 69,600 headroom ~1.9%; deployment
+  `4,300,000→4,400,000 B`, 74,424 headroom ~1.7%). Unstripped authority
+  `33,254,592/33,500,000 B`, adapter binary ceilings, RSS
+  `5,024/6,144 KiB` budget / `5,052/6,144 KiB` footprint baseline, idle
+  0 ns/0 switches, deps 64/70/125 and every SLOC/focused ceiling are
+  unchanged. No code was moved out of the trusted boundary or excluded to
+  game counters; the popup path uses the existing hierarchy/scene/input
+  modules.
+- **Reverse if:** layer popup ordering/constraint semantics diverge from
+  pinned Hyprland/wlroots behavior in a real shell court; a valid layer
+  client can be disconnected by popup lifecycle changes; lock or recovery
+  tests show stale popup scene/input after dismissal; or a future real
+  Omarchy shell menu workload requires a different protocol path that should
+  replace this subset.
+- **Unverified / limits:** real unmodified Omarchy/Quickshell shell menu
+  behavior is NOT RUN; layer-popup reactive reconstrain/`reposition` have no
+  dedicated layer integration test; depth-limit enforcement is not directly
+  tested; no physical GPU/DRM/input/seat/PAM evidence. See
+  `docs/contracts.md` §48 and the `docs/evidence.md` D138 record.

@@ -2269,12 +2269,16 @@ impl FixtureClient {
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
     }
 
-    /// Request an xdg popup, which the M0 authority explicitly rejects.
+    /// Create an xdg popup with no parent and commit it without assigning a
+    /// parent role, which must be rejected as not constructed.
     pub fn request_unsupported_popup(&mut self) -> Result<(), String> {
         let surface = self.compositor.create_surface(&self.qh, ());
         let xdg_surface = self.wm_base.get_xdg_surface(&surface, &self.qh, ());
         let positioner = self.wm_base.create_positioner(&self.qh, ());
+        positioner.set_size(24, 20);
+        positioner.set_anchor_rect(0, 0, 10, 10);
         let _popup = xdg_surface.get_popup(None, &positioner, &self.qh, ());
+        surface.commit();
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
     }
 

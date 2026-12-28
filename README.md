@@ -64,7 +64,7 @@ authority-state/layout/presentation generations, bounded rollback history,
 session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
 `accepted`/`worker_confirmed`/`parent_acknowledged`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
-confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). D133 adds a bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture-client workload court (`./lab/run real-apps-court`, `tests/real_apps_court.rs`, offline-compiled C/C++ fixtures, software-headless; §44) covering form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale targets, lock rejection and log redaction; not Chromium/Firefox/Electron/nested/physical. D134–D135 add an optional pinned real unmodified Chromium 159.0.8154.112 browser layer (`./lab/run browser-image`, explicit network phase; primary/compat pins unchanged) and bounded offline court (`./lab/run browser-court`, `tests/browser_court.rs`, fixed local `file://` page, 320x240 software-headless; §45) covering startup/map/capture, target-bound form fill/submit, native `<select>` popup and custom menu, pinned `wl-paste`/`wl-copy` clipboard, animation, presentation-worker SIGKILL recovery, stale targets, lock rejection and redaction; a minimal bounded same-action selection-serial reuse (max 4) fixes real Chromium primary+clipboard ownership while popup grabs/focus-enter remain strictly single-use; no Firefox/Electron/general browser/GPU/nested/physical claim. D136 adds a separate dedicated 100,000-recovery primitives campaign (`./lab/run primitives-campaign`, `tests/primitives_campaign.rs`; §46) across four new sub-courts (`primitive_input` 30,000, `primitive_capture` 25,000, `primitive_clipboard` 25,000, `primitive_lock_hidden` 20,000) exercising authorized/rejected target-bound input, capture authorization/fd ownership, clipboard serials/ownership, lock/hidden-workspace rejection and state preservation across worker kills; the existing `faults-extended` integrated 100,000 suite is unchanged and separately runnable; headless software-worker synthetic clients only, no physical GPU/DRM/nested/browser claim. D137 adds a guest-only bounded nested agent-desktop comparison court (`./lab/run nested-bench`, `src/backend/nested_bench.rs` behind `nested-court`, `lab/nested_court.sh --mode bench`; §47) in the same parent Hyprland 0.57.2 + uinput + llvmpipe QEMU TCG guest comparing the nested Pikes baseline against a PR-style nested Hyprland 0.57.2 reference; the reference now launches inside the same software-only guest via a private-namespace `/dev/dri` device-number swap (`swap_nodes`, parent DRM master/namespace untouched), yielding `COMPARED_QEMU_TCG_SYNTHETIC` ratios from one N=1 synthetic guest run (`nested-bench-1798471974`: Pikes lower startup total 0.328x, visible compositor RSS 0.164x / PSS 0.124x, visible idle CPU 0.080x, visible uinput task 0.102x, hidden total RSS 0.248x; hidden idle CPU 20 ms vs Hyprland 0 ms recorded as a zero-denominator numeric loss; Hyprland hidden task NOT_RUN and recovery not_applicable capability differences); synthetic guest only, small sample, not native performance or physical GPU/input. Permanent architecture regression budgets
+confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). D133 adds a bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture-client workload court (`./lab/run real-apps-court`, `tests/real_apps_court.rs`, offline-compiled C/C++ fixtures, software-headless; §44) covering form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale targets, lock rejection and log redaction; not Chromium/Firefox/Electron/nested/physical. D134–D135 add an optional pinned real unmodified Chromium 159.0.8154.112 browser layer (`./lab/run browser-image`, explicit network phase; primary/compat pins unchanged) and bounded offline court (`./lab/run browser-court`, `tests/browser_court.rs`, fixed local `file://` page, 320x240 software-headless; §45) covering startup/map/capture, target-bound form fill/submit, native `<select>` popup and custom menu, pinned `wl-paste`/`wl-copy` clipboard, animation, presentation-worker SIGKILL recovery, stale targets, lock rejection and redaction; a minimal bounded same-action selection-serial reuse (max 4) fixes real Chromium primary+clipboard ownership while popup grabs/focus-enter remain strictly single-use; no Firefox/Electron/general browser/GPU/nested/physical claim. D136 adds a separate dedicated 100,000-recovery primitives campaign (`./lab/run primitives-campaign`, `tests/primitives_campaign.rs`; §46) across four new sub-courts (`primitive_input` 30,000, `primitive_capture` 25,000, `primitive_clipboard` 25,000, `primitive_lock_hidden` 20,000) exercising authorized/rejected target-bound input, capture authorization/fd ownership, clipboard serials/ownership, lock/hidden-workspace rejection and state preservation across worker kills; the existing `faults-extended` integrated 100,000 suite is unchanged and separately runnable; headless software-worker synthetic clients only, no physical GPU/DRM/nested/browser claim. D137 adds a guest-only bounded nested agent-desktop comparison court (`./lab/run nested-bench`, `src/backend/nested_bench.rs` behind `nested-court`, `lab/nested_court.sh --mode bench`; §47) in the same parent Hyprland 0.57.2 + uinput + llvmpipe QEMU TCG guest comparing the nested Pikes baseline against a PR-style nested Hyprland 0.57.2 reference; the reference now launches inside the same software-only guest via a private-namespace `/dev/dri` device-number swap (`swap_nodes`, parent DRM master/namespace untouched), yielding `COMPARED_QEMU_TCG_SYNTHETIC` ratios from one N=1 synthetic guest run (`nested-bench-1798471974`: Pikes lower startup total 0.328x, visible compositor RSS 0.164x / PSS 0.124x, visible idle CPU 0.080x, visible uinput task 0.102x, hidden total RSS 0.248x; hidden idle CPU 20 ms vs Hyprland 0 ms recorded as a zero-denominator numeric loss; Hyprland hidden task NOT_RUN and recovery not_applicable capability differences); synthetic guest only, small sample, not native performance or physical GPU/input. D138 adds the bounded layer-shell `get_popup` popup subset (`xdg_surface.get_popup(parent=NULL)` + lazy `NodeRole::Layer` root + layer-relative/output-constrained configure + layer-band stacking/input + popup grabs/keyboard focus + unmap/destroy/disconnect/lock `popup_done` + worker-recovery preservation; §48) with `tests/layer_popups.rs` 10/10, default suite `test-1798473837` 404 passed/39 ignored, real waybar/foot `layer-court-1798473722` and `surface-hierarchy-court-1798473728` PASS, and a deliberate measured stripped-binary ceiling revision (`budget-1798474048` PASS, `footprint-1798474060` `budget_verdict=yes`; no real Omarchy shell menu court, full layer-shell/IME, physical GPU/DRM/input or separate popup subsystem claimed). Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference and repeated statistical
 performance targets) are documented in `docs/architecture-budget.md` and gated
@@ -198,7 +198,8 @@ broad WM/Hyprland/Quickshell compatibility. The working tree also adds **M1.3
 minimal real layer-shell panel, exclusive zones, explicit stacking, Omarchy
 theme colors and worker-crash survival** (`./lab/run layer-court`, D46): the
 production authority advertises `zwlr_layer_shell_v1` v4 (minimal panel
-subset, no popups/IME/v5) and `zxdg_output_manager_v1` v3; real unmodified
+subset; D138 adds layer-rooted `get_popup` popups, still no IME/v5) and
+`zxdg_output_manager_v1` v3; real unmodified
 `waybar 0.16.0-3` configured from pinned Omarchy tokyo-night `colors.toml`
 maps on a 24 px top exclusive zone, reserves usable area `(0,24,320,216)`,
 renders exact theme-colored panel/root pixels, stacks in explicit authority
@@ -208,11 +209,17 @@ across WM workspaces, and survives idle + active presentation-worker kills
 byte-exactly with a real unmodified `foot` terminal below it (2/2 court,
 unchanged panel/foot PIDs/connections, post-recovery PTY proofs `ef`/`gh`).
 `--theme PATH` reads only three exact `#RRGGBB` keys via a bounded parser and
-`lab/theme_panel_config.sh` is a POSIX `sh`+`awk` fixture adapter. This is a
-**minimal layer-shell panel subset only**: no popups/popup grabs, IME/
-input-method, v5 exclusive-edge, output selection/removal/`closed`,
-subsurface/CSD composition, GTK/Quickshell shell, full Omarchy session/theme
-engine or multi-output/hotplug. The working tree also adds **M1.4 fail-closed
+`lab/theme_panel_config.sh` is a POSIX `sh`+`awk` fixture adapter. D138 adds
+the layer-shell `get_popup` popup subset (§48): a parent-NULL xdg_popup is
+attached to a lazy authority layer root, configured/constrained relative to
+the layer surface and output rectangle, composed immediately above its parent
+within the layer band, routed/grabbed through the existing popup/input path,
+and retired with `popup_done` on layer unmap/destroy/disconnect/lock with
+worker-recovery preservation (10 `tests/layer_popups.rs` tests; real waybar/
+foot court regressions PASS). This remains a **minimal layer-shell subset**:
+no IME/input-method, v5 exclusive-edge, output selection/removal/`closed`,
+layer-shell subsurfaces, real Omarchy/Quickshell menu court, GTK/Quickshell
+shell, full Omarchy session/theme engine or multi-output/hotplug. The working tree also adds **M1.4 fail-closed
 `ext-session-lock-v1` session locking** (`./lab/run lock-court`, D48): the
 production authority advertises `ext_session_lock_manager_v1` v1 plus the
 lock/lock-surface v1 handshake and owns a fail-closed lock state machine
@@ -548,8 +555,9 @@ This is not a daily-driver compositor yet.
   that connection, bind-time authorization remains defense in depth; same-UID
   executable trust is not hostile isolation). DnD is not implemented
   (`start_drag` clean no-op); there is no clipboard history/sync/AI/manager
-  and no SSD titlebar/widget toolkit, and layer-shell popups remain
-  unsupported. The pinned image now ships `wl-clipboard 1:2.3.0-1` and real
+  and no SSD titlebar/widget toolkit; D138 adds the bounded layer-shell
+  `get_popup` popup subset (§48) while real Omarchy/Quickshell shell menus
+  remain untested. The pinned image now ships `wl-clipboard 1:2.3.0-1` and real
   `wl-copy`/`wl-paste`/`--watch` are exercised in isolated container and QEMU
   TCG guest sessions; the stock Omarchy clipboard plugin/Quickshell shell is
   not executed. D129 adds the explicit authorized on-demand per-window
@@ -1211,16 +1219,19 @@ This is not a daily-driver compositor yet.
   relative-pointer, grabs, key repeat timers, full XKB layout/compose database,
   cursor rendering, DnD, clipboard history/sync/AI/manager, continuous
   screenshot service, GPU-backed capture or authority image encoder, SSD
-  titlebar/widget toolkit, layer-shell popups or full layer-shell;
+  titlebar/widget toolkit, layer-shell popups beyond the D138 `get_popup`
+  subset or full layer-shell;
   minimal xdg popups/subsurfaces/window geometry and minimal server-side
-  border-ring decoration (D109–D116, D122), lean clipboard/primary
+  border-ring decoration (D109–D116, D122), layer-shell `get_popup` popups
+  (D138/§48), lean clipboard/primary
   selection fd mediation with per-client data-control visibility/offer
   exhaustion recovery (D121/D124–D128) and the explicit authorized on-demand
   per-window capture agent primitive (D129) are implemented and tested,
   including real pinned `wl-clipboard 2.3.0` utilities in isolated Pikes
   container/guest sessions; the stock Omarchy clipboard plugin/Quickshell
   shell remains untested. M1.1 advertises a static basic-US
-  keymap subset; M1.3 adds only the minimal layer-shell panel subset, three-
+  keymap subset; M1.3 adds the minimal layer-shell panel subset and D138 the
+  layer-rooted popup subset, three-
   color theme/root background and static waybar adapter. Real applications
   tested are unmodified `foot`, `waybar`, (D133, software-headless
   fixed-size fixtures) GTK3 3.24.52 + Qt6 6.12.1 clients, and (D134, optional
@@ -1247,7 +1258,8 @@ This is not a daily-driver compositor yet.
   discovery denial; there is no general Hyprland
   config parser, full bind syntax/
   mousebinds/options, arbitrary layouts, per-side gaps/gradients/decoration,
-  tags/special workspaces, multi-output/hotplug, full layer-shell/popups/IME,
+  tags/special workspaces, multi-output/hotplug, layer-shell subsurfaces/
+  full layer-shell/IME (the bounded `get_popup` popup subset is D138/§48),
   window rules, focus/urgency stacks or Hyprland/Quickshell compatibility. WM
   regular tiles remain non-overlapping; explicit overlapping layer stacking is
   now exercised by M1.3 real waybar +
@@ -2232,6 +2244,44 @@ equivalent replaceable presenter worker and target-bound control input in
 this pinned build (capability differences, not a timing race). See
 `docs/contracts.md` §47, D137 and the `docs/evidence.md` record.
 
+## Layer-shell popups (D138)
+
+D138 implements the layer-shell popup path needed before unmodified Omarchy
+shell menus (`docs/contracts.md` §48): `xdg_surface.get_popup(parent=NULL)`
+creates an unparented bounded hierarchy popup node (commit without a parent
+posts `xdg_surface.not_constructed`), and
+`zwlr_layer_surface_v1.get_popup` attaches it to a lazily created
+`NodeRole::Layer` root before initial commit (same-client live validation;
+invalid requests post `invalid_surface_state`; already-parented popups
+rejected). Layer popups configure relative to the layer surface's placed
+rectangle and constrain to the output rectangle (menus may extend over
+panels), compose immediately above their layer surface within the layer band
+(background < bottom < regular windows < top < overlay; later same-layer
+surfaces remain above earlier popups), route pointer/popup-local coordinates,
+support existing user-action-serial popup grabs/keyboard focus/dismissal and
+`on_demand` click-to-focus into the parent layer, and retire with
+`popup_done` in reverse creation order on layer unmap/destroy, wl_surface
+destroy, client disconnect and lock (no stale unlock resurrection); layer
+unmap retains the root for remap. Lock rejects/dismisses layer-popup commits
+and grabs; worker SIGKILL recovery preserves the authority-owned popup scene
+and client connection. No new crate, session field or separate popup
+subsystem; `zwlr_layer_shell_v1` stays v4 (no v5 exclusive-edge).
+
+Validation: `tests/layer_popups.rs` 10/10; `./lab/run test`
+(`test-1798473837`) **404 passed / 0 failed / 39 ignored**; real-client
+regressions `layer-court-1798473722` PASS (waybar + foot) and
+`surface-hierarchy-court-1798473728` PASS; `fmt-1798473832` /
+`clippy-1798473820` PASS; deliberate measured budget revision and gates
+`budget-1798474048` PASS / `footprint-1798474060` `budget_verdict=yes`
+(authority 38,413/38,600 SLOC, stripped 3,710,400/3,780,000 B; deployment
+43,169/43,400 SLOC, stripped 4,325,576/4,400,000 B; ready RSS
+5,024/6,144 KiB budget / 5,052 KiB baseline). Non-claims: software-headless
+SHM/worker synthetic only; no real Omarchy/Quickshell shell menu court,
+physical GPU/DRM/input/seat/login, full layer-shell/subsurfaces/IME;
+layer-popup `reposition`/reactive reconstrain shares the existing geometry
+path but lacks a dedicated layer test; depth-limit not directly tested (node
+bound is). See `docs/contracts.md` §48, D138 and `docs/evidence.md`.
+
 ## Lab usage
 
 Everything builds/tests inside the bounded Docker lab; do not run Cargo on the
@@ -2240,7 +2290,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (394 passed + 39 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + layer_popups + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (404 passed + 39 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run real-apps-court # D133 bounded offline-compiled real GTK3 3.24.52 + Qt6 6.12.1 fixture workload court (form/popup/clipboard/animation/worker-kill/stale-target/lock/redaction; software-headless; NOT Chromium/Firefox/nested/physical; timeout PIKES_REAL_APPS_COURT_TIMEOUT=420)
 ./lab/run browser-image [--force] # explicit bounded network phase: build/verify optional pinned Chromium 159.0.8154.112 browser layer on the primary image (primary/compat pins unchanged; no Python)
@@ -2468,6 +2518,7 @@ tests/
   wm.rs                  # M1.2 minimal WM tiling/focus/workspace/configures/recovery integration tests
   wm_court.rs            # ignored M1.2 real-foot WM + worker-kill recovery court (run via ./lab/run wm-court)
   layer_shell.rs         # M1.3 deterministic SHM layer-shell protocol/stacking/zones/input/backpressure tests
+  layer_popups.rs        # D138 layer-shell get_popup popups: configure/stacking/pointer/keyboard/grab/serial/lock/recovery/protocol errors (default suite)
   layer_court.rs         # ignored M1.3 real waybar + foot theme/stacking/input/worker-kill court (run via ./lab/run layer-court)
   session_lock.rs        # M1.4 default-suite ext-session-lock protocol/input/error/client-loss/stale/unlock tests
   lock_court.rs          # ignored M1.4 real-app/process-SIGKILL/worker-recovery/saturation lock court (run via ./lab/run lock-court)

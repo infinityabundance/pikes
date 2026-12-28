@@ -3,6 +3,7 @@
 //! dispatch path (physical bindings, control plane, Omarchy adapter).
 
 use super::*;
+use crate::core::input::LayerPopupInputSurface;
 use crate::core::wm::CommandOutcome;
 
 impl SessionState {
@@ -178,8 +179,11 @@ impl SessionState {
     }
 
     pub(super) fn sync_layer_input(&mut self) {
+        self.sync_layer_hierarchy_mapped();
         let inputs = self.layer_input_surfaces_for(&self.layer_stack);
-        let delta = self.input.sync_layer_surfaces(inputs);
+        let popups: Vec<LayerPopupInputSurface> =
+            self.layer_popup_input_surfaces_for(&self.layer_stack);
+        let delta = self.input.sync_layer_surfaces(inputs, popups);
         self.apply_input_delta(delta);
     }
 
@@ -221,6 +225,7 @@ impl SessionState {
             Ok(effects) => {
                 self.wm = target.wm;
                 self.layer_stack = target.layers;
+                self.sync_layer_hierarchy_mapped();
                 self.pending_target = None;
                 if count_tx {
                     self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
@@ -261,6 +266,7 @@ impl SessionState {
                 self.wm_sync_configures();
                 self.enforce_popup_grab_focus();
                 self.sync_hierarchy_pointer_input();
+                self.send_deferred_popup_configures();
                 self.reconstrain_reactive_popups();
                 Ok(())
             }
@@ -566,9 +572,14 @@ impl SessionState {
         }
         if let Some(popup) = self.hierarchy.topmost_grabbing_popup() {
             let root = self.hierarchy.root_of(popup);
-            let focused = root
-                .is_some_and(|root| self.wm.is_visible(root) && self.wm.focused() == Some(root));
-            if !focused {
+            let dismiss = match root {
+                Some(root) if self.hierarchy.is_toplevel(root) => {
+                    !(self.wm.is_visible(root) && self.wm.focused() == Some(root))
+                }
+                Some(_) => false,
+                None => true,
+            };
+            if dismiss {
                 self.dismiss_grabbing_popups();
                 self.bump_state_generation();
             }

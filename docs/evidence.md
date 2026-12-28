@@ -9833,3 +9833,71 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   feature-gated main.rs CLI stub measured within the existing authority SLOC/binary
   ceilings (+15 SLOC, +368 B stripped) and fresh
   `budget-1798472545`/`footprint-1798472591` PASS (no ceiling revision).
+
+## Record: D138 layer-shell popups via `zwlr_layer_surface_v1.get_popup` (working tree on `5a70ec3`)
+
+- **Scope:** essential layer-shell interoperability before stock Omarchy shell
+  menu work: `xdg_surface.get_popup` accepts `parent = NULL` (unparented
+  hierarchy popup node; committing without a parent posts
+  `xdg_surface.not_constructed`), `zwlr_layer_surface_v1.get_popup` validates
+  the live same-client popup/layer pair and attaches it to a lazily created
+  `NodeRole::Layer` hierarchy root before the popup's initial commit.
+  Layer-rooted popups use the layer surface's authoritative placed rectangle
+  as parent geometry and constrain to the output rectangle relative to the
+  parent; they compose immediately above their parent layer surface within
+  its layer band (background < bottom < regular windows < top < overlay; later
+  same-layer surfaces stay above earlier popups). Layer unmap/destroy,
+  wl_surface destroy and client disconnect send `popup_done` and retire the
+  popup tree; layer unmap keeps the layer root for remap; lock dismisses all
+  popups, rejects/dismisses commits and does not resurrect popups on unlock;
+  worker SIGKILL recovery preserves the authority-owned layer popup scene and
+  client connection. Pointer routing/popup-local coordinates/click-to-focus
+  map to the parent layer for `on_demand`; grabbing popups get keyboard focus
+  and `keyboard_focus_is_layer` prevents WM bindings from stealing their
+  keys; serial authorization reuses the existing same-client/seat/layer-root
+  user-action provenance path. No new crate, `LAYER_SHELL_VERSION` stays 4,
+  no session field; `src/session/mod.rs` raw grew 6,764→6,770.
+- **Fresh bounded lab commands (sequential, offline, software-headless):**
+  - `./lab/run doctor`: PASS.
+  - `./lab/run fmt-fix` (`fmt-fix-1798473818`), `./lab/run fmt`
+    (`fmt-1798473832`), `./lab/run clippy` (`clippy-1798473820`): PASS.
+  - `./lab/run test` (`test-1798473837`): PASS, **404 passed / 0 failed /
+    39 ignored**, including `tests/layer_popups.rs` **10/10** (deferred
+    initial configure, configure constraint/stacking/unmap/remap, pointer
+    routing/grab capture/dismissal, keyboard focus/WM shortcuts/on-demand,
+    serial authorization single-use/wrong client/seat/focus-enter/key-release,
+    nested tree and destroy/disconnect cleanup, lock dismissal/rejection/
+    unlock isolation, protocol errors, hierarchy bound, worker SIGKILL
+    recovery with preserved connection). Existing `layer_shell`,
+    `surface_hierarchy`, `hostile`, `wm` etc. remain PASS.
+  - `./lab/run layer-court` (`layer-court-1798473722`): PASS 2/2 (real
+    unmodified waybar panel + foot terminal regressions, panel stacking/input
+    and worker-kill recovery).
+  - `./lab/run surface-hierarchy-court`
+    (`surface-hierarchy-court-1798473728`): PASS (decoration/server-side and
+    8 worker-kill recoveries, fd 17/17, RSS 8,960 KiB).
+  - `./lab/run budget` (`budget-1798474048`): PASS after deliberate measured
+    ceiling revision: authority **38,413/38,600 SLOC** in 42 files
+    (`wayland.rs` 2,893, `surface.rs` 2,771, `session/mod.rs` raw
+    6,770/6,800), renderer 1,943/1,980, nested presenter 1,214/1,225,
+    adapter Rust 1,599/1,600, deployment **43,169/43,400 SLOC**, unstripped
+    authority 33,254,592/33,500,000 B, stripped authority
+    **3,710,400/3,780,000 B** (revised from 3,680,000 B; +32,104 B / +0.9%,
+    69,600 B headroom), combined deployment stripped
+    **4,325,576/4,400,000 B** (revised from 4,300,000 B, 74,424 B headroom),
+    adapter 2,074,800/2,500,000 B and 615,176/1,048,576 B, deps 64/70/125,
+    ready RSS 5,024/6,144 KiB, idle 0 ns/0 context switches, perf and
+    interference targets PASS.
+  - `./lab/run footprint` (`footprint-1798474060`): PASS,
+    `budget_verdict=yes`, stripped authority 3,710,400/3,780,000 B, stripped
+    deployment 4,325,576/4,400,000 B, adapter 615,176/1,048,576 B,
+    baseline RSS 5,052/6,144 KiB, deps 64/70, hook strings absent, no Lua
+    linkage.
+- **Not run / non-claims:** physical GPU/DRM/scanout, physical input/seat/
+  login/PAM, nested/guest/accelerated layer-popup paths, real unmodified
+  Omarchy/Quickshell shell menus, full layer-shell/IME/SSD toolkit are NOT
+  RUN and not claimed. Layer popup reactive reconstrain/`xdg_popup.reposition`
+  share the existing geometry path but have no dedicated layer-popup
+  integration test; depth-limit enforcement is not directly exercised (node
+  count bound is). All evidence is bounded software-headless SHM/worker
+  synthetic in the lab container. See `docs/contracts.md` §48, D138.

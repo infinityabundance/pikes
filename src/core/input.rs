@@ -53,6 +53,8 @@ pub const MAX_AXIS_VALUE: f64 = 4096.0;
 pub const AXIS_VERTICAL: u32 = 0;
 pub const AXIS_HORIZONTAL: u32 = 1;
 
+type LayerHitRank = (u32, u64, u8, u64, u64, u64);
+
 /// Half-open output-space rectangle of a mapped xdg_toplevel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputRect {
@@ -102,6 +104,17 @@ pub struct LayerInputSurface {
     pub rect: InputRect,
     pub layer: LayerKind,
     pub keyboard: KeyboardInteractivity,
+    pub order: u64,
+}
+
+/// Pointer-relevant geometry of one mapped popup attached to a layer surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerPopupInputSurface {
+    pub surface: SurfaceKey,
+    pub parent: SurfaceKey,
+    pub rect: InputRect,
+    pub layer: LayerKind,
+    pub parent_order: u64,
     pub order: u64,
 }
 
@@ -264,6 +277,8 @@ pub struct InputState {
     /// Mapped layer surfaces in ascending stacking order
     /// (background, bottom, top, overlay; stable insertion order within).
     layer_surfaces: Vec<LayerInputSurface>,
+    /// Mapped popups of layer surfaces in ascending layer-band order.
+    layer_popups: Vec<LayerPopupInputSurface>,
     /// Last layer surface focused by an authority click-to-focus action
     /// (only `on_demand` surfaces can hold this).
     layer_focus: Option<SurfaceKey>,
@@ -317,6 +332,7 @@ impl InputState {
             focus_order: Vec::new(),
             toplevel_keyboard_focus: None,
             layer_surfaces: Vec::new(),
+            layer_popups: Vec::new(),
             layer_focus: None,
             lock_active: false,
             lock_surfaces: Vec::new(),
@@ -415,6 +431,19 @@ impl InputState {
         delta
     }
 
+    fn layer_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
+        self.layer_surfaces
+            .iter()
+            .find(|layer| layer.surface == surface)
+            .map(|layer| layer.rect)
+            .or_else(|| {
+                self.layer_popups
+                    .iter()
+                    .find(|popup| popup.surface == surface)
+                    .map(|popup| popup.rect)
+            })
+    }
+
     fn surface_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
         if let Some((key, rect)) = self.grab_focus {
             if key == surface {
@@ -426,12 +455,7 @@ impl InputState {
             .find(|(key, _)| *key == surface)
             .map(|(_, rect)| *rect)
             .or_else(|| self.toplevels.get(&surface).copied())
-            .or_else(|| {
-                self.layer_surfaces
-                    .iter()
-                    .find(|layer| layer.surface == surface)
-                    .map(|layer| layer.rect)
-            })
+            .or_else(|| self.layer_rect(surface))
             .or_else(|| {
                 self.lock_surfaces
                     .iter()
@@ -640,19 +664,12 @@ impl InputState {
                     .map(|(_, rect)| *rect)
             })
             .or_else(|| self.toplevels.get(&surface).copied())
-            .or_else(|| {
-                self.layer_surfaces
-                    .iter()
-                    .find(|layer| layer.surface == surface)
-                    .map(|layer| &layer.rect)
-                    .copied()
-            })
+            .or_else(|| self.layer_rect(surface))
             .or_else(|| {
                 self.lock_surfaces
                     .iter()
                     .find(|lock| lock.surface == surface)
-                    .map(|lock| &lock.rect)
-                    .copied()
+                    .map(|lock| lock.rect)
             })?;
         Some((
             self.pointer_x.saturating_sub(rect.x),
@@ -687,11 +704,14 @@ impl InputState {
         self.toplevel_keyboard_focus
     }
 
-    /// True when the effective keyboard focus is a layer-shell surface (so
-    /// authority WM shortcuts must not consume the exclusive surface's keys).
+    /// True when the effective keyboard focus is a layer-shell surface or a
+    /// grabbing layer-surface popup (so authority WM shortcuts must not consume
+    /// the surface's keys).
     pub fn keyboard_focus_is_layer(&self) -> bool {
-        self.keyboard_focus
-            .is_some_and(|focus| self.layer_surfaces.iter().any(|l| l.surface == focus))
+        self.keyboard_focus.is_some_and(|focus| {
+            self.layer_surfaces.iter().any(|l| l.surface == focus)
+                || self.layer_popups.iter().any(|p| p.surface == focus)
+        })
     }
 
     fn update_keyboard_focus(&mut self, delta: &mut InputDelta) {
@@ -704,20 +724,52 @@ impl InputState {
         }
     }
 
-    /// Topmost mapped layer surface containing output-space `(x, y)` within
-    /// the given layer categories.
+    /// Topmost mapped layer surface or layer popup containing output-space
+    /// `(x, y)` within the given layer categories. A popup ranks immediately
+    /// above its parent layer surface and below later surfaces in that layer.
     fn hit_test_layers(&self, x: i32, y: i32, top: bool) -> Option<SurfaceKey> {
-        for layer in self.layer_surfaces.iter().rev() {
+        let mut best: Option<(LayerHitRank, SurfaceKey)> = None;
+        for layer in &self.layer_surfaces {
             let eligible = if top {
                 matches!(layer.layer, LayerKind::Top | LayerKind::Overlay)
             } else {
                 matches!(layer.layer, LayerKind::Background | LayerKind::Bottom)
             };
             if eligible && layer.rect.contains(x, y) {
-                return Some(layer.surface);
+                let rank = (
+                    layer.layer.as_u32(),
+                    layer.order,
+                    0,
+                    0,
+                    layer.surface.connection.0,
+                    layer.surface.surface,
+                );
+                if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                    best = Some((rank, layer.surface));
+                }
             }
         }
-        None
+        for popup in &self.layer_popups {
+            let eligible = if top {
+                matches!(popup.layer, LayerKind::Top | LayerKind::Overlay)
+            } else {
+                matches!(popup.layer, LayerKind::Background | LayerKind::Bottom)
+            };
+            if eligible && popup.rect.contains(x, y) {
+                let rank = (
+                    popup.layer.as_u32(),
+                    popup.parent_order,
+                    1,
+                    popup.order,
+                    popup.surface.connection.0,
+                    popup.surface.surface,
+                );
+                if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                    best = Some((rank, popup.surface));
+                }
+            }
+        }
+        best.map(|(_, surface)| surface)
     }
 
     /// Topmost mapped interactive surface containing output-space `(x, y)`.
@@ -971,18 +1023,15 @@ impl InputState {
             return true;
         }
         if let Some(focus) = new_pointer {
-            let new_rect = new_toplevels.get(&focus).copied().or_else(|| {
-                self.layer_surfaces
-                    .iter()
-                    .find(|layer| layer.surface == focus)
-                    .map(|layer| layer.rect)
-            });
-            let old_rect = self.toplevels.get(&focus).copied().or_else(|| {
-                self.layer_surfaces
-                    .iter()
-                    .find(|layer| layer.surface == focus)
-                    .map(|layer| layer.rect)
-            });
+            let new_rect = new_toplevels
+                .get(&focus)
+                .copied()
+                .or_else(|| self.layer_rect(focus));
+            let old_rect = self
+                .toplevels
+                .get(&focus)
+                .copied()
+                .or_else(|| self.layer_rect(focus));
             if old_rect != new_rect {
                 return true;
             }
@@ -997,8 +1046,12 @@ impl InputState {
     ) -> InputDelta {
         let old_keyboard = self.keyboard_focus;
         let old_pointer = self.pointer_focus;
-        let old_pointer_rect =
-            old_pointer.and_then(|surface| self.toplevels.get(&surface).copied());
+        let old_pointer_rect = old_pointer.and_then(|surface| {
+            self.toplevels
+                .get(&surface)
+                .copied()
+                .or_else(|| self.layer_rect(surface))
+        });
         self.toplevels.clear();
         self.toplevel_order.clear();
         self.focus_order.clear();
@@ -1030,12 +1083,11 @@ impl InputState {
             delta.pointer_leave = old_pointer;
             delta.pointer_enter = new_pointer;
         } else if let Some(focus) = new_pointer {
-            let new_rect = self.toplevels.get(&focus).copied().or_else(|| {
-                self.layer_surfaces
-                    .iter()
-                    .find(|l| l.surface == focus)
-                    .map(|l| l.rect)
-            });
+            let new_rect = self
+                .toplevels
+                .get(&focus)
+                .copied()
+                .or_else(|| self.layer_rect(focus));
             if old_pointer_rect != new_rect {
                 delta.pointer_motion = true;
             }
@@ -1043,11 +1095,16 @@ impl InputState {
         delta
     }
 
-    /// Replace the mapped layer-surface input set (geometry, layer and
-    /// keyboard interactivity) in one deterministic transition. Layer
-    /// surfaces outside the current mapping are removed; pointer hit-testing
-    /// and keyboard focus are recomputed with the layer override rules.
-    pub fn sync_layer_surfaces(&mut self, mut layers: Vec<LayerInputSurface>) -> InputDelta {
+    /// Replace the mapped layer-surface and layer-popup input sets (geometry,
+    /// layer and keyboard interactivity) in one deterministic transition.
+    /// Surfaces/popups outside the current mapping are removed; pointer
+    /// hit-testing and keyboard focus are recomputed with the layer override
+    /// rules.
+    pub fn sync_layer_surfaces(
+        &mut self,
+        mut layers: Vec<LayerInputSurface>,
+        mut popups: Vec<LayerPopupInputSurface>,
+    ) -> InputDelta {
         layers.retain(|layer| layer.rect.width != 0 && layer.rect.height != 0);
         layers.sort_by_key(|layer| {
             (
@@ -1057,7 +1114,26 @@ impl InputState {
                 layer.surface.surface,
             )
         });
+        popups.retain(|popup| popup.rect.width != 0 && popup.rect.height != 0);
+        popups.sort_by_key(|popup| {
+            (
+                popup.layer.as_u32(),
+                popup.parent_order,
+                popup.order,
+                popup.surface.connection,
+                popup.surface.surface,
+            )
+        });
+        let old_keyboard = self.keyboard_focus;
+        let old_pointer = self.pointer_focus;
+        let old_pointer_rect = old_pointer.and_then(|surface| {
+            self.toplevels
+                .get(&surface)
+                .copied()
+                .or_else(|| self.layer_rect(surface))
+        });
         self.layer_surfaces = layers;
+        self.layer_popups = popups;
         if let Some(focus) = self.layer_focus {
             if !self.layer_surfaces.iter().any(|layer| {
                 layer.surface == focus && layer.keyboard == KeyboardInteractivity::OnDemand
@@ -1065,16 +1141,6 @@ impl InputState {
                 self.layer_focus = None;
             }
         }
-        let old_keyboard = self.keyboard_focus;
-        let old_pointer = self.pointer_focus;
-        let old_pointer_rect = old_pointer.and_then(|surface| {
-            self.toplevels.get(&surface).copied().or_else(|| {
-                self.layer_surfaces
-                    .iter()
-                    .find(|layer| layer.surface == surface)
-                    .map(|layer| layer.rect)
-            })
-        });
         let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
         self.pointer_focus = new_pointer;
         let mut delta = InputDelta::default();
@@ -1084,12 +1150,11 @@ impl InputState {
             delta.pointer_leave = old_pointer;
             delta.pointer_enter = new_pointer;
         } else if let Some(focus) = new_pointer {
-            let new_rect = self.toplevels.get(&focus).copied().or_else(|| {
-                self.layer_surfaces
-                    .iter()
-                    .find(|layer| layer.surface == focus)
-                    .map(|layer| layer.rect)
-            });
+            let new_rect = self
+                .toplevels
+                .get(&focus)
+                .copied()
+                .or_else(|| self.layer_rect(focus));
             if old_pointer_rect != new_rect {
                 delta.pointer_motion = true;
             }
@@ -1115,15 +1180,22 @@ impl InputState {
             .layer_surfaces
             .iter()
             .find(|layer| layer.surface == target);
-        match layer {
-            Some(layer) if layer.keyboard == KeyboardInteractivity::OnDemand => {
+        if let Some(layer) = layer {
+            if layer.keyboard == KeyboardInteractivity::OnDemand {
                 self.layer_focus = Some(target);
             }
-            Some(_) => {}
-            None if self.toplevels.contains_key(&target) => {
-                self.layer_focus = None;
+        } else if let Some(popup) = self
+            .layer_popups
+            .iter()
+            .find(|popup| popup.surface == target)
+        {
+            if self.layer_surfaces.iter().any(|layer| {
+                layer.surface == popup.parent && layer.keyboard == KeyboardInteractivity::OnDemand
+            }) {
+                self.layer_focus = Some(popup.parent);
             }
-            None => {}
+        } else if self.toplevels.contains_key(&target) {
+            self.layer_focus = None;
         }
         let mut delta = InputDelta::default();
         self.update_keyboard_focus(&mut delta);

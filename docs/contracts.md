@@ -174,7 +174,8 @@ lean clipboard/primary selection mediation over existing file descriptors in
     `duplicates_ignored`); stale-epoch completions are rejected
     (`stale_rejected`) and never retire current resources.
 - **No advertised unsupported features:** no `wl_touch` capability (or
-  `wl_touch` semantics), no layer-shell popups, no damage semantics beyond
+  `wl_touch` semantics), no layer-shell popups beyond the §48 `get_popup`
+  subset, no damage semantics beyond
   consuming the attribute, no presentation-time, no session-lock beyond the §25
   subset, no DMA-BUF, no SSD titlebars/widget toolkit/decoration framework
   (only the existing compositor border ring with server-side negotiation;
@@ -2850,8 +2851,9 @@ full 100k campaign).
 - **Scope and non-claims:** Pikes implements a deliberately small
   `zwlr_layer_shell_v1` / `zwlr_layer_surface_v1` subset so one real,
   unmodified panel (`waybar 0.16.0-3` on the pinned `-m3-layer` image) can map
-  on the headless software output. This is not a full layer-shell
-  implementation: there are no popups (rejected), popup grabs, IME/
+  on the headless software output. This M1.3 slice did not include popups
+  (later added as the `get_popup` layer-rooted popup subset in §48); it also
+  excludes popup grabs for the original panel slice, IME/
   input-method, exclusive-edge v5, output-specific layer surfaces, layer
   output removal/hotplug, subsurface composition or panel-side configuration
   protocol. Layer surfaces are compositor-owned scene layers only; the
@@ -3959,9 +3961,9 @@ no nested/physical session evidence.
   minimal QML slice are supported; no general Hyprland IPC/Quickshell.Hyprland
   emulation, no Omarchy shell plugin/IPC/`applyTheme`/lock-plugin/PAM flows, no
   theme assets/fonts/icons or live theme switching, no Wayland SSD titlebar/
-  widget/toolkit or layer-shell popups/subsurfaces/IME (minimal xdg
-  popup/subsurface and border-ring server-side-decoration support is
-  §39/§41), no multi-output or
+  widget/toolkit or layer-shell subsurfaces/IME (minimal xdg popup/subsurface,
+  layer-shell `get_popup` popups §48 and border-ring server-side-decoration
+  support is §39/§41), no multi-output or
   fractional scaling, no
   physical GPU/input/seatd/logind/VT, no production lock authentication UI; the
   Qt package version warning above is a pinned-image observation, not resolved
@@ -6608,7 +6610,8 @@ nested evidence.
   `set_parent_configure` are validated but not used for future-state constraints;
   reactive reconstrain is triggered by accepted layout/scene changes (not a
   continuous monitor scan); outside-click dismissal consumes the click; no
-  pointer warp/barrier; layer-shell popups remain rejected. Positioner/geometry
+  pointer warp/barrier; layer-shell `get_popup` layer-rooted popups are
+  supported per §48 (with the same grab/focus/dismissal mechanics). Positioner/geometry
   choices are minimal deterministic semantics, not a full desktop menu framework.
 - **wl_subcompositor / wl_subsurface:** `wl_subcompositor.get_subsurface`
   accepts only a wl_surface without another role (Smithay role guard; xdg
@@ -7767,3 +7770,99 @@ accelerated paths.
   minimal core; foot dispatch overhead), not native performance; Pikes
   recovery/target-bound input are capability differences with architectural
   caveats, not a fair timing race.
+
+## 48. Layer-shell popups via `zwlr_layer_surface_v1.get_popup` (D138)
+
+- **Purpose / scope:** implement the layer-shell popup path required before an
+  unmodified Omarchy shell can open menus from layer surfaces, reusing the
+  existing authority surface hierarchy, scene/WM transaction, socket input,
+  lock and worker-replacement machinery. No new crate, session field or
+  separate popup subsystem was introduced; `src/session/mod.rs` grew by only
+  a few raw lines (`6,770/6,800`).
+- **Protocol contract:**
+  - `xdg_surface.get_popup` accepts `parent = NULL` and creates an unparented
+    popup hierarchy node with its validated positioner. Committing that popup
+    before a layer parent is assigned posts `xdg_surface.not_constructed`
+    ("xdg_popup has no parent"), releases buffers/callbacks and removes the
+    node without publishing scene state (matching wlroots behavior).
+  - `zwlr_layer_surface_v1.get_popup(popup)` resolves the live `xdg_popup`
+    resource/surface, requires the same connection, a live layer surface, a
+    Popup role, no existing parent, no prior configure/commit/dismissal, then
+    lazily creates a `NodeRole::Layer` hierarchy root (mapped synced from the
+    authority `LayerRegistry`) and attaches the popup parent. Invalid requests
+    post `zwlr_layer_surface_v1.invalid_surface_state`; already-parented
+    popups are rejected. Multiple popups and popup->popup nested chains are
+    supported. `LAYER_SHELL_VERSION` stays 4 (no v5 exclusive-edge).
+  - Layer keyboard-interactivity semantics govern the layer root; existing
+    popup-grab rules give the topmost mapped grabbing popup keyboard focus
+    (inherited layer-child focus semantics), restore focus on dismissal and
+    restrict grab serials to genuine user actions delivered to the same
+    client/seat/layer-root tree. `keyboard_focus_is_layer` treats a grabbing
+    layer popup as layer-focused so WM bindings do not steal its keys.
+- **Geometry / stacking contract:**
+  - Layer roots are not scene layers of the hierarchy; layer scene layers stay
+    in `LayerRegistry` order. Each layer surface's popup tree is emitted
+    immediately above that layer surface within its layer band
+    (background < bottom < regular windows < top < overlay; later same-layer
+    surfaces remain above earlier surfaces' popups).
+  - Popup configure geometry uses the layer surface's authoritative placed
+    rectangle as the parent window geometry (anchor callback clamped inside
+    the layer rectangle) and constrains to the full output rectangle relative
+    to the parent (so panel menus may overlay outside the usable area);
+    toplevel-parent popup comments remain on the usable-area path. Popup
+    `x/y` configure coordinates, `applied` geometry, configure/ack history,
+    reposition and reactive reconstrain reuse the existing path.
+  - Layer unmapping (null buffer) dismisses and retires its attached popup
+    tree with `popup_done` in reverse creation order while retaining the layer
+    root for remap; layer protocol-object destroy, wl_surface destroy,
+    parent-layer client disconnect and layer slot removal retire the root and
+    popup descendants with `popup_done`, scene removal and no stale input
+    entries. Lock engaging/Locked/Lost dismisses all popups (including
+    layer-rooted), rejects/dismisses layer-popup commits and does not
+    resurrect them on unlock. Worker SIGKILL recovery restores the
+    authority-owned layer popup scene and preserves client connections.
+- **Input contract:** layer popups participate in layer-band hit-testing
+  immediately above their parent layer surface and below later surfaces in
+  the same layer; Top/Overlay layer popups sit above regular windows and
+  Bottom/Background popups below them. Pointer focus/active popup-local
+  coordinates, click-to-focus into an `on_demand` parent layer, grabbing popup
+  pointer capture, outside-click dismissal, Escape dismissal and keyboard
+  focus restore reuse the existing `InputState` hierarchy/grab paths. Layer
+  roots and layer-rooted popups are excluded from regular hierarchy pointer
+  regions so ordering is deterministic. Existing layer-only hit-testing and
+  keyboard interactivity are unchanged.
+- **Bounds / errors:** layer popup nodes count against the existing bounded
+  hierarchy node limit (64 total, including the lazy layer root; `get_popup`
+  errors beyond it), depth limit and child caps; popup buffers/snapshots use
+  the existing bounded snapshot/page accounting. No new protocol success is
+  fabricated for unsupported capabilities.
+- **Validation (bounded software-headless default suite):**
+  - `tests/layer_popups.rs` (10 new tests: deferred initial configure,
+    lifecycle/configure constraint/stacking/unmap+remap, pointer routing/grab
+    capture/dismissal, keyboard focus/WM shortcut/on-demand, serial
+    authorization/single-use/wrong-client/seat/focus-enter/key-release, nested
+    popup tree and layer destroy/wl_surface destroy/disconnect cleanup, lock
+    dismissal/rejection/unlock isolation, protocol error cases, hierarchy
+    node bound, worker SIGKILL recovery with preserved connection).
+  - `./lab/run test` artifact `test-1798473837`: **404 passed / 0 failed /
+    39 ignored**; `./lab/run layer-court` `layer-court-1798473722` PASS (real
+    waybar + foot regressions); `./lab/run surface-hierarchy-court`
+    `surface-hierarchy-court-1798473728` PASS; `./lab/run fmt-fix`/`fmt`
+    `fmt-1798473832` PASS; `./lab/run clippy` `clippy-1798473820` PASS.
+  - Measured gates: `budget-1798474048` PASS / `footprint-1798474060`
+    `budget_verdict=yes`: authority **38,413/38,600 SLOC** in 42 files
+    (wayland.rs 2,893, surface.rs 2,771, session/mod.rs raw 6,770/6,800),
+    deployment **43,169/43,400 SLOC**, stripped authority
+    **3,710,400/3,780,000 B** (deliberate D138 revision 3,680,000→3,780,000
+    B), combined deployment stripped **4,325,576/4,400,000 B** (revision
+    4,300,000→4,400,000 B), unstripped authority 33,254,592/33,500,000 B,
+    ready RSS 5,024/6,144 KiB (budget) / baseline 5,052 KiB (footprint),
+    idle 0 ns/0 switches, deps 64/70/125, hook strings absent.
+- **Explicit non-claims:** real Omarchy/Quickshell shell popup behavior and
+  stock shell acceptance remain **NOT RUN/OPEN**; no full layer-shell/IME/
+  input-method/SSD toolkit; layer popup reactive reconstrain and explicit
+  `xdg_popup.reposition` share the existing geometry path but do not yet have
+  a dedicated layer-popup integration test; depth-limit enforcement is not
+  directly exercised (node-count bound is); evidence is bounded
+  software-headless SHM/worker synthetic, not physical GPU/DRM/scanout or
+  physical input.
