@@ -64,7 +64,7 @@ authority-state/layout/presentation generations, bounded rollback history,
 session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
 `accepted`/`worker_confirmed`/`parent_acknowledged`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
-confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). D133 adds a bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture-client workload court (`./lab/run real-apps-court`, `tests/real_apps_court.rs`, offline-compiled C/C++ fixtures, software-headless; §44) covering form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale targets, lock rejection and log redaction; not Chromium/Firefox/Electron/nested/physical. Permanent architecture regression budgets
+confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). D133 adds a bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture-client workload court (`./lab/run real-apps-court`, `tests/real_apps_court.rs`, offline-compiled C/C++ fixtures, software-headless; §44) covering form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale targets, lock rejection and log redaction; not Chromium/Firefox/Electron/nested/physical. D134–D135 add an optional pinned real unmodified Chromium 159.0.8154.112 browser layer (`./lab/run browser-image`, explicit network phase; primary/compat pins unchanged) and bounded offline court (`./lab/run browser-court`, `tests/browser_court.rs`, fixed local `file://` page, 320x240 software-headless; §45) covering startup/map/capture, target-bound form fill/submit, native `<select>` popup and custom menu, pinned `wl-paste`/`wl-copy` clipboard, animation, presentation-worker SIGKILL recovery, stale targets, lock rejection and redaction; a minimal bounded same-action selection-serial reuse (max 4) fixes real Chromium primary+clipboard ownership while popup grabs/focus-enter remain strictly single-use; no Firefox/Electron/general browser/GPU/nested/physical claim. Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference and repeated statistical
 performance targets) are documented in `docs/architecture-budget.md` and gated
@@ -624,8 +624,12 @@ This is not a daily-driver compositor yet.
   clipboard/primary selection exercise in this fixture; D133 separately adds
   bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture clients (`./lab/run
   real-apps-court`, `docs/contracts.md` §44; fixed-size frameless windows,
-  software-headless), but there is still no full toolkit/desktop menu suite
-  and no Chromium/Firefox/Electron/nested/physical claim, no GPU/seat (and
+  software-headless), and D134 adds an optional pinned real unmodified
+  Chromium 159.0.8154.112 layer with a bounded local file-page court
+  (`./lab/run browser-court`, `docs/contracts.md` §45; 320x240 software-
+  headless, startup/form/native-popup/clipboard/animation/worker-kill/stale/
+  lock/redaction), but there is still no full toolkit/desktop menu or general
+  browser suite and no Firefox/Electron/nested/physical claim, no GPU/seat (and
   only the bounded M1.4 lock subset); minimal popups/subsurfaces/window
   geometry/server-side border-ring decoration and lean clipboard/primary
   selection mediation (including real pinned `wl-clipboard 2.3.0` container/
@@ -1218,9 +1222,11 @@ This is not a daily-driver compositor yet.
   shell remains untested. M1.1 advertises a static basic-US
   keymap subset; M1.3 adds only the minimal layer-shell panel subset, three-
   color theme/root background and static waybar adapter. Real applications
-  tested are unmodified `foot`, `waybar` and (D133, software-headless
-  fixed-size fixtures) GTK3 3.24.52 + Qt6 6.12.1 clients, so no broad app
-  compatibility is claimed. The M1 `wl_seat` v5 is synthetic/headless
+  tested are unmodified `foot`, `waybar`, (D133, software-headless
+  fixed-size fixtures) GTK3 3.24.52 + Qt6 6.12.1 clients, and (D134, optional
+  pinned layer, software-headless fixed local file page) unmodified Chromium
+  159.0.8154.112, so no broad app/browser compatibility is claimed. The M1
+  `wl_seat` v5 is synthetic/headless
   only, with a minimal deterministic focus policy and private-control-socket
   test injection; it does not claim evdev/libinput/udev/logind/seatd,
   login/session integration, or nested/physical presentation. M1.4 adds only
@@ -2026,6 +2032,12 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   `hyprland 0.57.2-5`, `aquamarine 0.16.0-1`, `grim 1.5.0-2`,
   `wayland-utils 1.3.0-1`; primary image/guest pins unchanged). The explicit
   network phase is bounded to the pinned package closure.
+- **Optional pinned browser layer (D134):** `./lab/run browser-image` builds
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-browser-chromium159.0.8154.112`
+  (`lab/browser.lock`, `lab/browser-packages.lock`; real unmodified `chromium
+  159.0.8154.112-1`, 369 packages/10 added; no Python; primary/compat pins
+  unchanged); `./lab/run browser-court` runs the offline software-headless
+  fixed-local-file-page workload/recovery court.
 - **Real reference execution result:** the unprivileged container attempt is
   **BLOCKED** (`CBackend::create() failed!`, exit 134; no `/dev/dri`,
   seatd/logind or parent Wayland). In the bounded disposable **QEMU TCG
@@ -2185,9 +2197,11 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (360 passed + 33 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (394 passed + 38 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run real-apps-court # D133 bounded offline-compiled real GTK3 3.24.52 + Qt6 6.12.1 fixture workload court (form/popup/clipboard/animation/worker-kill/stale-target/lock/redaction; software-headless; NOT Chromium/Firefox/nested/physical; timeout PIKES_REAL_APPS_COURT_TIMEOUT=420)
+./lab/run browser-image [--force] # explicit bounded network phase: build/verify optional pinned Chromium 159.0.8154.112 browser layer on the primary image (primary/compat pins unchanged; no Python)
+./lab/run browser-court # offline bounded real unmodified Chromium workload court on the optional pinned browser layer (startup/map/capture, form fill, native select popup + custom menu, wl-paste/wl-copy clipboard, animation, worker-kill recovery, stale target, lock, redaction; software-headless 320x240 fixed file page; NOT Firefox/Electron/nested/physical/general browser; timeout PIKES_BROWSER_COURT_TIMEOUT=600)
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
 ./lab/run lock-court  # M1.4 fail-closed ext-session-lock court: real foot/waybar lock/input/unlock, lock-client SIGKILL, worker kills/stale/duplicate/saturation, authenticated takeover/quarantine fence (feature lock-fixture)
@@ -2383,6 +2397,7 @@ tests/
   app_protocol.rs        # M1.1 focused protocol tests (data-device graph, keymap, toplevel role guard, xdg-shell configure/ack matrix, D45 unmap/remap)
   app_terminal.rs        # ignored M1.1 unmodified foot terminal court (run via ./lab/run app-court)
   real_apps_court.rs     # ignored D133 real GTK3/Qt6 fixture workload court (run via ./lab/run real-apps-court; fixtures gtk_app.c/qt_app.cpp compiled offline in lab)
+  browser_court.rs       # ignored D134 real unmodified Chromium workload court (run via ./lab/run browser-court on the optional pinned browser layer; fixture chromium_page.html is a local file:// page)
   wm.rs                  # M1.2 minimal WM tiling/focus/workspace/configures/recovery integration tests
   wm_court.rs            # ignored M1.2 real-foot WM + worker-kill recovery court (run via ./lab/run wm-court)
   layer_shell.rs         # M1.3 deterministic SHM layer-shell protocol/stacking/zones/input/backpressure tests
@@ -2406,6 +2421,7 @@ tests/
   bench.rs               # monolithic vs split + pipelined/occluded/idle/recovery/saturation/primitive court
   perf_court.rs          # ignored D73 repeated interleaved paired statistical control-plane performance court (run via ./lab/run perf-court / budget)
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock
+  browser_image.sh       # D134 explicit bounded network builder for the optional pinned Chromium browser layer (lab/browser.lock, lab/browser-packages.lock)
   nested_court.sh        # D97 bounded QEMU TCG guest nested presenter court (pinned compat rootfs, parent Hyprland 0.57.2, virtio-gpu/llvmpipe, guest seatd, real uinput, grim/hyprctl, artifacts)
   session-supervisor-fixture.sh # P0 POSIX sh contract fixture: pre-admission/contradictory-gate authority, fallback-* and stubborn process-group survivor (NOT real Hyprland, no host effect)
   journal_export.sh      # external bounded/redacted POSIX sh+awk diagnose->JSON lab export fixture consuming `pikes diagnose --schema` (offline-tested, not a daemon, not a production protocol)

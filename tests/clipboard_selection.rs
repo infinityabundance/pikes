@@ -266,14 +266,25 @@ fn clipboard_transfer_binary_mime_focus_changes_and_serial_authorization() {
         .expect("a reuses own grant");
     a.wait_data_offer(a_events_before + 1, T, "a new offer after own serial")
         .expect("a own serial accepted");
-    // Reuse of an already consumed serial is rejected.
+    // Real Chromium sets primary and clipboard selections with one user-action
+    // serial; the same connection may authorize a bounded selection burst.
+    // Reuse beyond the bound is rejected and never creates another selection.
+    for _ in 1..pikes::core::input::MAX_SELECTION_SERIAL_USES {
+        let before = a.data_selection_events().len();
+        a.set_selection_source(Some(1), a_serial)
+            .expect("bounded reuse request");
+        a.wait_data_offer(before + 1, T, "offer after bounded reuse")
+            .expect("bounded reuse accepted");
+    }
+    let over_bound_before = a.data_selection_events().len();
     a.set_selection_source(Some(1), a_serial)
-        .expect("reuse request");
-    a.pump(Duration::from_millis(30)).expect("pump reuse");
+        .expect("over-bound reuse request");
+    a.pump(Duration::from_millis(30))
+        .expect("pump over-bound reuse");
     assert_eq!(
         a.data_selection_events().len(),
-        a_events_before + 1,
-        "reused serial must not create another selection"
+        over_bound_before,
+        "serial reuse beyond the bounded selection burst must not change selection"
     );
 
     // Drag-and-drop start_drag is rejected cleanly (no termination, no change).

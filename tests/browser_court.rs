@@ -1,0 +1,1684 @@
+//! Bounded real unmodified Chromium workload court (ignored; run via
+//! `./lab/run browser-court` on the optional pinned browser image layer).
+//!
+//! Launches the real pinned `/usr/bin/chromium` process (Chromium 159.0.8154.112,
+//! Arch package `chromium 159.0.8154.112-1` at snapshot 2026/12/20) with a
+//! fixed local `file://` page through a real Wayland connection to the
+//! production Pikes software-headless authority. The page's own JavaScript
+//! state (`document.title`, bounded untrusted desktop metadata) and Chromium's
+//! console/stderr log are the application oracles; Pikes only observes them via
+//! standard inspect/control/capture and receives authorized target-bound input.
+//!
+//! Scope: software-headless presentation, one real unmodified Chromium
+//! process, fixed local file page, fixed 320x240 headless output. Explicitly
+//! NOT Firefox/Electron, NOT nested/parent-hidden, NOT physical GPU/present
+//! ation, NOT general browser/desktop/GPU/video/Web-Store compatibility.
+
+mod common;
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::capture::{
+    array_field, assert_capture_error, bool_field, capture_raw, capture_request_json, fnv1a64,
+    parse_ppm_p6, str_field, u64_field, CaptureReply,
+};
+use common::{LockFixtureClient, SessionProc, WmFixtureClient};
+use pikes::core::control::{
+    validate_response_envelope, ControlAction, ControlCommand, InputAction, InspectTarget,
+    JsonValue,
+};
+use rustix::process::{kill_process_group, Pid, Signal};
+
+const T: Duration = Duration::from_secs(10);
+const ACT_T: Duration = Duration::from_secs(15);
+const APP_T: Duration = Duration::from_secs(45);
+
+const CHROMIUM_BIN: &str = "/usr/bin/chromium";
+const PAGE_HTML: &str = include_str!("fixtures/chromium_page.html");
+const TITLE_PREFIX: &str = "PIKESCHROM|";
+const EXPECTED_APP_ID: &str = "pikes-chromium-fixture";
+
+const BTN_LEFT: u32 = 272;
+const MOD_SHIFT: u32 = 1;
+const MOD_CTRL: u32 = 4;
+const KEY_ESC: u32 = 1;
+const KEY_RETURN: u32 = 28;
+const KEY_A: u32 = 30;
+const KEY_C: u32 = 46;
+const KEY_V: u32 = 47;
+const KEY_DOWN: u32 = 108;
+const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+const UNRELATED_COL: [u8; 4] = [0x20, 0x40, 0x60, 0xFF];
+
+// Fixed page layout coordinates (viewport origin == window content origin).
+const INPUT_POINT: (u32, u32) = (80, 31);
+const INPUT_END_POINT: (u32, u32) = (230, 31);
+const SUBMIT_POINT: (u32, u32) = (66, 71);
+const SELECT_POINT: (u32, u32) = (90, 111);
+const CUSTOM_TOGGLE_POINT: (u32, u32) = (235, 111);
+const CUSTOM_BETA_POINT: (u32, u32) = (235, 170);
+const ANIMATE_POINT: (u32, u32) = (66, 151);
+
+fn wait_quiet(sess: &SessionProc, what: &str) {
+    sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+                && s.get("wm_tx_pending").is_some_and(|v| v == "0")
+        },
+        T,
+        what,
+    );
+}
+
+fn inspect_workspace(sess: &SessionProc) -> JsonValue {
+    sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Workspace,
+    })
+}
+
+fn inspect_scene(sess: &SessionProc) -> JsonValue {
+    sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    })
+}
+
+fn find_window_by_title(sess: &SessionProc) -> Option<JsonValue> {
+    array_field(&inspect_workspace(sess), "windows")
+        .iter()
+        .find(|window| {
+            window
+                .field("title")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|title| title.starts_with(TITLE_PREFIX))
+        })
+        .cloned()
+}
+
+fn wait_chromium_ready(sess: &SessionProc, timeout: Duration) -> JsonValue {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(entry) = find_window_by_title(sess) {
+            let title = entry
+                .field("title")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if title_field(title, "ready") == Some("1") {
+                return entry;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for Chromium page ready; workspace={:?}",
+                inspect_workspace(sess)
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_window_gone_by_title(sess: &SessionProc, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if find_window_by_title(sess).is_none() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for Chromium window gone; workspace={:?}",
+                inspect_workspace(sess)
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn window_title(sess: &SessionProc, window_id: u64) -> String {
+    array_field(&inspect_workspace(sess), "windows")
+        .iter()
+        .find(|window| window.field("window_id").and_then(JsonValue::as_u64) == Some(window_id))
+        .and_then(|window| window.field("title").and_then(JsonValue::as_str))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn title_field<'a>(title: &'a str, key: &str) -> Option<&'a str> {
+    title.split('|').skip(1).find_map(|part| {
+        part.strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix('='))
+    })
+}
+
+fn wait_title_field(
+    sess: &SessionProc,
+    window_id: u64,
+    key: &str,
+    expected: &str,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let title = window_title(sess, window_id);
+        if title_field(&title, key) == Some(expected) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for title {key}={expected:?}; last title={title:?} workspace={:?}",
+                inspect_workspace(sess)
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn try_wait_title_field(
+    sess: &SessionProc,
+    window_id: u64,
+    key: &str,
+    expected: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let title = window_title(sess, window_id);
+        if title_field(&title, key) == Some(expected) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn session_and_layout(sess: &SessionProc) -> (String, u64) {
+    let workspace = inspect_workspace(sess);
+    (
+        str_field(&workspace, "authority_session_id").to_string(),
+        u64_field(&workspace, "layout_generation"),
+    )
+}
+
+fn apply_action(
+    sess: &SessionProc,
+    action: ControlAction,
+    layout_generation: u64,
+    session_id: &str,
+) -> JsonValue {
+    let response = sess.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_layout_generation: layout_generation,
+        expected_session_id: session_id.to_string(),
+    });
+    assert!(
+        bool_field(&response, "ok"),
+        "apply action failed: {response:?}"
+    );
+    response
+}
+
+/// Ensure the Chromium window is on the current workspace, visible and focused.
+/// Returns the fresh session/layout generation after any focus transition.
+fn focus_chromium(sess: &SessionProc, window_id: u64) -> (String, u64) {
+    let workspace = inspect_workspace(sess);
+    let entry = array_field(&workspace, "windows")
+        .iter()
+        .find(|window| window.field("window_id").and_then(JsonValue::as_u64) == Some(window_id))
+        .cloned()
+        .unwrap_or_else(|| panic!("window {window_id} missing while focusing"));
+
+    let entry_key = str_field(&entry, "key").to_string();
+    let entry_workspace = u64_field(&entry, "workspace");
+    let current_workspace = u64_field(&workspace, "workspace");
+    let focus = workspace
+        .field("focus")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("-");
+    let visible = bool_field(&entry, "visible");
+    if focus != entry_key || entry_workspace != current_workspace || !visible {
+        let session = str_field(&workspace, "authority_session_id").to_string();
+        let layout = u64_field(&workspace, "layout_generation");
+        apply_action(
+            sess,
+            ControlAction::FocusWindow { window_id },
+            layout,
+            &session,
+        );
+        wait_quiet(sess, "focus Chromium window");
+    }
+    session_and_layout(sess)
+}
+
+fn input_raw(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    layout: Option<u64>,
+    action: InputAction,
+) -> (String, JsonValue) {
+    let command = ControlCommand::Input {
+        window_id,
+        expected_layout_generation: layout,
+        expected_session_id: session.to_string(),
+        action,
+    };
+    let raw = sess.control(&command.render_request_json());
+    let value = validate_response_envelope(raw.trim())
+        .unwrap_or_else(|e| panic!("non-canonical input response {raw:?}: {e}"));
+    (raw, value)
+}
+
+fn input_action(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    layout: Option<u64>,
+    action: InputAction,
+) -> JsonValue {
+    input_raw(sess, window_id, session, layout, action).1
+}
+
+fn assert_dispatched(reply: &JsonValue, action: &str) -> u64 {
+    assert!(bool_field(reply, "ok"), "input failed: {reply:?}");
+    assert_eq!(str_field(reply, "op"), "input");
+    assert_eq!(str_field(reply, "input_action"), action);
+    let events = u64_field(reply, "dispatched_events");
+    assert_eq!(bool_field(reply, "dispatched"), events > 0);
+    assert_eq!(str_field(reply, "status"), "dispatched");
+    assert!(events > 0, "expected dispatched events: {reply:?}");
+    events
+}
+
+fn assert_error_in(reply: &JsonValue, codes: &[&str]) {
+    assert!(
+        !bool_field(reply, "ok"),
+        "expected error {codes:?}: {reply:?}"
+    );
+    assert_eq!(str_field(reply, "op"), "input");
+    let code = str_field(reply, "error");
+    assert!(
+        codes.contains(&code),
+        "unexpected error {code} (expected one of {codes:?}): {reply:?}"
+    );
+}
+
+fn click_at(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    layout: Option<u64>,
+    point: (u32, u32),
+) -> JsonValue {
+    input_action(
+        sess,
+        window_id,
+        session,
+        layout,
+        InputAction::PointerClick {
+            x: point.0,
+            y: point.1,
+            button: BTN_LEFT,
+        },
+    )
+}
+
+fn key_tap(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    layout: Option<u64>,
+    keycode: u32,
+    modifiers: u32,
+) -> (String, JsonValue) {
+    input_raw(
+        sess,
+        window_id,
+        session,
+        layout,
+        InputAction::Key { keycode, modifiers },
+    )
+}
+
+fn key_for_char(ch: char) -> Option<(u32, bool)> {
+    let letter = match ch.to_ascii_lowercase() {
+        'q' => Some(16),
+        'w' => Some(17),
+        'e' => Some(18),
+        'r' => Some(19),
+        't' => Some(20),
+        'y' => Some(21),
+        'u' => Some(22),
+        'i' => Some(23),
+        'o' => Some(24),
+        'p' => Some(25),
+        'a' => Some(30),
+        's' => Some(31),
+        'd' => Some(32),
+        'f' => Some(33),
+        'g' => Some(34),
+        'h' => Some(35),
+        'j' => Some(36),
+        'k' => Some(37),
+        'l' => Some(38),
+        'z' => Some(44),
+        'x' => Some(45),
+        'c' => Some(46),
+        'v' => Some(47),
+        'b' => Some(48),
+        'n' => Some(49),
+        'm' => Some(50),
+        _ => None,
+    };
+    if let Some(code) = letter {
+        return Some((code, ch.is_ascii_uppercase()));
+    }
+    let (code, shift) = match ch {
+        '1' => (2, false),
+        '2' => (3, false),
+        '3' => (4, false),
+        '4' => (5, false),
+        '5' => (6, false),
+        '6' => (7, false),
+        '7' => (8, false),
+        '8' => (9, false),
+        '9' => (10, false),
+        '0' => (11, false),
+        ' ' => (57, false),
+        '-' => (12, false),
+        '_' => (12, true),
+        _ => return None,
+    };
+    Some((code, shift))
+}
+
+fn send_text(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    layout: Option<u64>,
+    text: &str,
+) -> u64 {
+    let mut dispatched = 0;
+    for ch in text.chars() {
+        let (keycode, shift) = key_for_char(ch)
+            .unwrap_or_else(|| panic!("fixture text contains unsupported character {ch:?}"));
+        let (raw, reply) = key_tap(
+            sess,
+            window_id,
+            session,
+            layout,
+            keycode,
+            if shift { MOD_SHIFT } else { 0 },
+        );
+        assert!(
+            !raw.contains(text),
+            "input response leaked typed text: {raw}"
+        );
+        dispatched += assert_dispatched(&reply, "key");
+    }
+    dispatched
+}
+
+fn shortcut(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    layout: Option<u64>,
+    keycode: u32,
+) -> JsonValue {
+    let (_, reply) = key_tap(sess, window_id, session, layout, keycode, MOD_CTRL);
+    assert_dispatched(&reply, "key");
+    reply
+}
+
+fn capture_app(sess: &SessionProc, window_id: u64, expected_layout: Option<u64>) -> CaptureReply {
+    let reply = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, expected_layout, None),
+    );
+    assert!(
+        bool_field(&reply.value, "ok"),
+        "capture failed: {}",
+        reply.raw
+    );
+    let image = reply
+        .image
+        .as_ref()
+        .expect("successful capture must deliver an image descriptor");
+    let (width, height, rgb) = parse_ppm_p6(image).unwrap_or_else(|e| panic!("parse PPM: {e}"));
+    assert_eq!(u64_field(&reply.value, "width"), u64::from(width));
+    assert_eq!(u64_field(&reply.value, "height"), u64::from(height));
+    assert_eq!(u64_field(&reply.value, "image_bytes"), image.len() as u64);
+    assert_eq!(str_field(&reply.value, "format"), "ppm_p6");
+    assert_eq!(str_field(&reply.value, "hash_algorithm"), "fnv1a64");
+    assert_eq!(str_field(&reply.value, "fd_mode"), "scm_rights");
+    assert_eq!(str_field(&reply.value, "freshness"), "fresh_worker");
+    assert_eq!(
+        str_field(&reply.value, "materializer"),
+        "presentation_worker"
+    );
+    assert_eq!(
+        str_field(&reply.value, "image_hash"),
+        format!("{:016x}", fnv1a64(image)),
+        "image_hash matches descriptor content"
+    );
+    assert_eq!(rgb.len(), (width as usize) * (height as usize) * 3);
+    assert!(!reply.raw.contains("P6\n"), "encoded pixels in JSON");
+    if let Some(layout) = expected_layout {
+        assert_eq!(u64_field(&reply.value, "geometry_generation"), layout);
+    }
+    reply
+}
+
+fn wait_content_change(
+    sess: &SessionProc,
+    window_id: u64,
+    expected_layout: u64,
+    old_content: u64,
+    timeout: Duration,
+) -> CaptureReply {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let reply = capture_app(sess, window_id, Some(expected_layout));
+        let content = u64_field(&reply.value, "content_generation");
+        if content != old_content {
+            return reply;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for content_generation change from {old_content} on window {window_id}"
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_capture_error_in(sess: &SessionProc, window_id: u64, codes: &[&str]) {
+    let reply = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, None, None),
+    );
+    assert!(!bool_field(&reply.value, "ok"), "expected capture error");
+    assert_eq!(str_field(&reply.value, "op"), "capture");
+    let code = str_field(&reply.value, "error");
+    assert!(
+        codes.contains(&code),
+        "unexpected capture error {code} (expected {codes:?}): {}",
+        reply.raw
+    );
+    assert!(reply.image.is_none());
+    assert!(reply.value.field("image_hash").is_none());
+    assert!(!reply.raw.contains("P6\n"));
+}
+
+fn scene_layer_summary(sess: &SessionProc, root_window_id: u64) -> String {
+    let scene = inspect_scene(sess);
+    let mut out = String::new();
+    for layer in array_field(&scene, "layers") {
+        let surface = layer
+            .field("surface")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-");
+        let window_id = layer
+            .field("window_id")
+            .and_then(JsonValue::as_u64)
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let kind = layer
+            .field("kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-");
+        let x = layer.field("x").and_then(JsonValue::as_i64).unwrap_or(0);
+        let y = layer.field("y").and_then(JsonValue::as_i64).unwrap_or(0);
+        let w = layer
+            .field("tile_width")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let h = layer
+            .field("tile_height")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let src_w = layer
+            .field("src_width")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let src_h = layer
+            .field("src_height")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let marker = if window_id == "none" {
+            " child_or_popup"
+        } else if window_id == root_window_id.to_string() {
+            " root"
+        } else {
+            " other"
+        };
+        out.push_str(&format!(
+            "{marker}[surface={surface} window_id={window_id} kind={kind} rect={x},{y},{w},{h} src={src_w}x{src_h}]"
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("empty");
+    }
+    out
+}
+
+fn popup_layer_count(sess: &SessionProc) -> usize {
+    let scene = inspect_scene(sess);
+    array_field(&scene, "layers")
+        .iter()
+        .filter(|layer| {
+            layer.field("window_id").is_none()
+                && u64_field(layer, "tile_width") > 0
+                && u64_field(layer, "tile_height") > 0
+                && layer.field("surface").is_some()
+        })
+        .count()
+}
+
+fn tool_path(name: &str) -> PathBuf {
+    for dir in ["/usr/bin", "/bin"] {
+        let path = Path::new(dir).join(name);
+        if path.exists() {
+            return fs::canonicalize(&path).unwrap_or(path);
+        }
+    }
+    panic!("required pinned wl-clipboard tool missing: {name}");
+}
+
+fn tool_env_command(sess: &SessionProc, bin: &Path, args: &[&str]) -> Command {
+    let home = sess.runtime_dir.join("tools-home");
+    let tmp = sess.runtime_dir.join("tools-tmp");
+    let _ = fs::create_dir_all(&home);
+    let _ = fs::create_dir_all(&tmp);
+    let wayland_display = sess
+        .socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let mut cmd = Command::new("timeout");
+    cmd.arg("8s").arg(bin).args(args);
+    cmd.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp)
+        .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+        .env("WAYLAND_DISPLAY", &wayland_display)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn wl_copy_text(sess: &SessionProc, payload: &str) {
+    let bin = tool_path("wl-copy");
+    let mut cmd = tool_env_command(sess, &bin, &["--type", "text/plain"]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn wl-copy");
+    child
+        .stdin
+        .take()
+        .expect("wl-copy stdin")
+        .write_all(payload.as_bytes())
+        .expect("write wl-copy stdin");
+    let output = child.wait_with_output().expect("wait wl-copy");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "wl-copy failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn wl_paste_text(sess: &SessionProc) -> String {
+    let bin = tool_path("wl-paste");
+    let output = tool_env_command(sess, &bin, &["--no-newline"])
+        .output()
+        .expect("run wl-paste");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "wl-paste failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+struct ChromiumProc {
+    child: Child,
+    pid: u32,
+    err_path: PathBuf,
+    process_group: bool,
+    reaped: bool,
+}
+
+impl ChromiumProc {
+    fn alive(&mut self) -> bool {
+        if self.reaped {
+            return false;
+        }
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn assert_alive(&mut self, context: &str) {
+        assert!(
+            self.alive(),
+            "Chromium process {} exited during {context}; stderr={:?}",
+            self.pid,
+            self.err_tail()
+        );
+    }
+
+    fn err_text(&self) -> String {
+        fs::read_to_string(&self.err_path).unwrap_or_default()
+    }
+
+    fn err_tail(&self) -> String {
+        let text = self.err_text();
+        let mut lines: Vec<&str> = text.lines().collect();
+        if lines.len() > 40 {
+            lines = lines.split_off(lines.len() - 40);
+        }
+        lines.join("\n")
+    }
+
+    fn console_states(&self) -> Vec<String> {
+        self.err_text()
+            .lines()
+            .filter_map(|line| {
+                let idx = line.find("PIKESCHROM-STATE ")?;
+                let rest = &line[idx + "PIKESCHROM-STATE ".len()..];
+                let title = rest.split(['"', '\n', ']']).next().unwrap_or("").trim();
+                if title.starts_with(TITLE_PREFIX) {
+                    Some(title.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn console_has_state(&self, title: &str) -> bool {
+        self.console_states().iter().any(|state| state == title)
+    }
+
+    fn wait_console_state(&self, title: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.console_has_state(title) {
+                return true;
+            }
+            if !self.console_states().is_empty() && Instant::now() >= deadline {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                return self.console_has_state(title);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn terminate(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if let Some(pid) = Pid::from_raw(self.pid as i32) {
+            if self.process_group {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+        }
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait().expect("reap Chromium process");
+        self.reaped = true;
+    }
+}
+
+impl Drop for ChromiumProc {
+    fn drop(&mut self) {
+        if let Some(dir) = std::env::var_os("PIKES_ARTIFACT_DIR") {
+            let dir = PathBuf::from(dir);
+            let _ = fs::create_dir_all(&dir);
+            let name = self
+                .err_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("chromium.err");
+            let _ = fs::copy(&self.err_path, dir.join(format!("{name}.log")));
+        }
+        if !self.reaped {
+            if let Some(pid) = Pid::from_raw(self.pid as i32) {
+                if self.process_group {
+                    let _ = kill_process_group(pid, Signal::KILL);
+                }
+            }
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+fn chromium_version() -> String {
+    let output = Command::new(CHROMIUM_BIN)
+        .args(["--no-sandbox", "--version"])
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", "/tmp")
+        .env("TMPDIR", "/tmp")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run chromium --version");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.lines()
+        .find(|line| line.contains("Chromium"))
+        .unwrap_or("unknown")
+        .trim()
+        .to_string()
+}
+
+fn chromium_launch_args(page_url: &str, profile: &Path, cache: &Path) -> Vec<String> {
+    vec![
+        "--no-sandbox".to_string(),
+        "--test-type".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-background-networking".to_string(),
+        "--disable-component-update".to_string(),
+        "--disable-sync".to_string(),
+        "--disable-translate".to_string(),
+        "--disable-extensions".to_string(),
+        "--disable-default-apps".to_string(),
+        "--disable-crash-reporter".to_string(),
+        "--disable-breakpad".to_string(),
+        "--disable-dev-shm-usage".to_string(),
+        "--disable-gpu".to_string(),
+        "--disable-gpu-compositing".to_string(),
+        "--password-store=basic".to_string(),
+        "--ozone-platform=wayland".to_string(),
+        "--force-device-scale-factor=1".to_string(),
+        "--window-size=320,240".to_string(),
+        format!("--class={EXPECTED_APP_ID}"),
+        format!("--app={page_url}"),
+        format!("--user-data-dir={}", profile.display()),
+        format!("--disk-cache-dir={}", cache.display()),
+        "--enable-logging=stderr".to_string(),
+        "--v=0".to_string(),
+    ]
+}
+
+fn spawn_chromium(
+    sess: &SessionProc,
+    index: usize,
+    page_path: &Path,
+) -> (ChromiumProc, Vec<String>) {
+    let runtime = &sess.runtime_dir;
+    let base = runtime.join(format!("chromium-{index}"));
+    let home = base.join("home");
+    let config = home.join("config");
+    let cache = base.join("cache");
+    let data = home.join("data");
+    let profile = base.join("profile");
+    let disk_cache = base.join("disk-cache");
+    fs::create_dir_all(&config).expect("create Chromium config dir");
+    fs::create_dir_all(&cache).expect("create Chromium cache dir");
+    fs::create_dir_all(&data).expect("create Chromium data dir");
+    fs::create_dir_all(&profile).expect("create Chromium profile dir");
+    fs::create_dir_all(&disk_cache).expect("create Chromium disk cache dir");
+    let out_path = runtime.join(format!("chromium-{index}.out"));
+    let err_path = runtime.join(format!("chromium-{index}.err"));
+    let out_file = File::create(&out_path).expect("create Chromium stdout");
+    let err_file = File::create(&err_path).expect("create Chromium stderr");
+    let wayland_display = sess
+        .socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let page_url = format!("file://{}", page_path.display());
+    let launch_args = chromium_launch_args(&page_url, &profile, &disk_cache);
+    let mut cmd = Command::new(CHROMIUM_BIN);
+    cmd.args(&launch_args);
+    cmd.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("WAYLAND_DISPLAY", &wayland_display)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TMPDIR", "/tmp")
+        .env("NO_AT_BRIDGE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    // Own process group so cleanup terminates Chromium zygote/renderer/gpu
+    // children together and never leaves tasks behind inside the container.
+    cmd.process_group(0);
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn Chromium {}: {e}; args={launch_args:?}", CHROMIUM_BIN));
+    let pid = child.id();
+    (
+        ChromiumProc {
+            child,
+            pid,
+            err_path,
+            process_group: true,
+            reaped: false,
+        },
+        launch_args,
+    )
+}
+
+fn assert_redacted_input_events(sess: &SessionProc) -> usize {
+    let events = sess.control_cmd(&ControlCommand::Events { since: 0 });
+    let input_events: Vec<&JsonValue> = array_field(&events, "events")
+        .iter()
+        .filter(|event| event.field("kind").and_then(JsonValue::as_str) == Some("agent_input"))
+        .collect();
+    assert!(!input_events.is_empty(), "expected agent_input events");
+    for event in &input_events {
+        assert!(
+            event
+                .field("window_id")
+                .and_then(JsonValue::as_u64)
+                .is_some(),
+            "agent_input event missing window_id: {event:?}"
+        );
+        assert!(
+            event.field("keycode").is_none()
+                && event.field("button").is_none()
+                && event.field("x").is_none()
+                && event.field("y").is_none()
+                && event.field("modifiers").is_none()
+                && event.field("text").is_none(),
+            "agent_input event leaked raw input field: {event:?}"
+        );
+        if let Some(outcome) = event.field("outcome").and_then(JsonValue::as_str) {
+            assert!(
+                ["dispatched", "accepted", "consumed", "rejected"].contains(&outcome),
+                "unexpected agent_input outcome {outcome}"
+            );
+        }
+    }
+    assert!(input_events.iter().any(|event| {
+        event.field("input_action").and_then(JsonValue::as_str) == Some("pointer_click")
+    }));
+    assert!(input_events
+        .iter()
+        .any(|event| { event.field("input_action").and_then(JsonValue::as_str) == Some("key") }));
+    input_events.len()
+}
+
+fn assert_no_raw_leak(sess: &SessionProc, forbidden: &[&str]) {
+    let events = sess.control(&ControlCommand::Events { since: 0 }.render_request_json());
+    let texts = [
+        ("status", sess.ctl("status")),
+        ("diagnose", sess.ctl("diagnose")),
+        ("journal", sess.ctl("journal")),
+        ("events", events),
+    ];
+    for (name, text) in texts {
+        assert!(!text.contains("P6\n"), "{name} leaked encoded pixels");
+        for needle in forbidden {
+            assert!(
+                !text.contains(needle),
+                "{name} leaked raw input content {needle:?}"
+            );
+        }
+    }
+}
+
+fn write_artifact(name: &str, summary: &str) {
+    for line in summary.lines() {
+        println!("browser-court: {line}");
+    }
+    if let Some(dir) = std::env::var_os("PIKES_ARTIFACT_DIR") {
+        let dir = PathBuf::from(dir);
+        fs::create_dir_all(&dir).expect("create artifact dir");
+        let path = dir.join(format!("browser-court-{name}.txt"));
+        fs::write(&path, summary).expect("write browser-court artifact");
+        println!("browser-court artifact: {}", path.display());
+    }
+}
+
+fn cgroup_metric(name: &str) -> String {
+    fs::read_to_string(format!("/sys/fs/cgroup/{name}"))
+        .unwrap_or_default()
+        .trim()
+        .replace('\n', " ")
+}
+
+fn proc_rss_kib(pid: u32) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+struct NativeSelectProbe {
+    status: &'static str,
+    detail: String,
+}
+
+fn probe_native_select(
+    sess: &SessionProc,
+    chromium: &mut ChromiumProc,
+    window_id: u64,
+    session: &str,
+    layout: u64,
+) -> NativeSelectProbe {
+    let scene_before = scene_layer_summary(sess, window_id);
+    let capture_before = capture_app(sess, window_id, Some(layout));
+    let layers_before = u64_field(&capture_before.value, "layers");
+    let hash_before = str_field(&capture_before.value, "image_hash").to_string();
+    let popups_before = popup_layer_count(sess);
+    let windows_before = inspect_workspace(sess);
+    let windows_before_count = array_field(&windows_before, "windows").len();
+
+    let open = click_at(sess, window_id, session, Some(layout), SELECT_POINT);
+    if !bool_field(&open, "ok") {
+        return NativeSelectProbe {
+            status: "FAIL",
+            detail: format!("select click failed: {open:?}"),
+        };
+    }
+    thread::sleep(Duration::from_millis(500));
+    let alive_after_open = chromium.alive();
+    let scene_after = scene_layer_summary(sess, window_id);
+    let popups_after = popup_layer_count(sess);
+    let windows_after = inspect_workspace(sess);
+    let windows_after_count = array_field(&windows_after, "windows").len();
+    let capture_after = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, Some(layout), None),
+    );
+    let layers_after = capture_after
+        .value
+        .field("layers")
+        .and_then(JsonValue::as_u64);
+    let hash_after = capture_after
+        .value
+        .field("image_hash")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    if !alive_after_open {
+        return NativeSelectProbe {
+            status: "FAIL",
+            detail: format!(
+                "Chromium exited after native select click; scene_before={scene_before} scene_after={scene_after} stderr_tail={}",
+                chromium.err_tail()
+            ),
+        };
+    }
+
+    let (current_session, current_layout) = session_and_layout(sess);
+    let (_, down) = key_tap(
+        sess,
+        window_id,
+        &current_session,
+        Some(current_layout),
+        KEY_DOWN,
+        0,
+    );
+    let down_ok = bool_field(&down, "ok");
+    let (_, ret) = key_tap(
+        sess,
+        window_id,
+        &current_session,
+        Some(current_layout),
+        KEY_RETURN,
+        0,
+    );
+    let ret_ok = bool_field(&ret, "ok");
+    let changed = try_wait_title_field(sess, window_id, "choice", "Beta", Duration::from_secs(2));
+    let title_after = window_title(sess, window_id);
+    let alive_after_keys = chromium.alive();
+
+    if changed {
+        return NativeSelectProbe {
+            status: "PASS",
+            detail: format!(
+                "choice=Beta via native select popup keyboard Down+Return; layers {layers_before}->{layers_after:?} popup_layers {popups_before}->{popups_after} windows {windows_before_count}->{windows_after_count} hash_changed={} scene_after={scene_after}",
+                hash_before != hash_after.clone().unwrap_or_default()
+            ),
+        };
+    }
+
+    // Close any still-open native popup before continuing.
+    let (_, esc) = key_tap(sess, window_id, session, None, KEY_ESC, 0);
+    thread::sleep(Duration::from_millis(200));
+    NativeSelectProbe {
+        status: "FAIL",
+        detail: format!(
+            "native select did not reach choice=Beta; down_ok={down_ok} ret_ok={ret_ok} esc_ok={} alive_after_keys={alive_after_keys} title_after={title_after:?} layers {layers_before}->{layers_after:?} popup_layers {popups_before}->{popups_after} windows {windows_before_count}->{windows_after_count} hash_changed={} scene_before={scene_before} scene_after={scene_after} stderr_tail={}",
+            bool_field(&esc, "ok"),
+            hash_before != hash_after.unwrap_or_default(),
+            chromium.err_tail()
+        ),
+    }
+}
+
+#[ignore = "run via ./lab/run browser-court (bounded real unmodified Chromium software-headless court)"]
+#[test]
+fn browser_court_matrix_summary() {
+    let started = Instant::now();
+    assert!(
+        Path::new(CHROMIUM_BIN).exists(),
+        "pinned Chromium binary missing at {CHROMIUM_BIN}; run ./lab/run browser-image"
+    );
+    let chrome_version = chromium_version();
+    let exe = std::fs::canonicalize(std::env::current_exe().expect("test exe"))
+        .expect("canonical test exe");
+    let spec = format!("{},capture,input", exe.display());
+    let mut sess = SessionProc::launch_wm_with_controller_spec(1000, 3000, &spec);
+    sess.wait_epoch_running(1, T);
+
+    // The repository is mounted read-only at /pikes inside the bounded court
+    // container, so the fixture URL (and Chromium's path-derived app_id) is
+    // stable across relaunches.
+    let page_path = PathBuf::from("/pikes/tests/fixtures/chromium_page.html");
+    assert!(page_path.exists(), "fixture page missing at {page_path:?}");
+    assert_eq!(
+        fs::read_to_string(&page_path).expect("read fixture page"),
+        PAGE_HTML,
+        "mounted fixture page differs from embedded copy"
+    );
+    println!("browser-court: chromium_version={chrome_version}");
+
+    // --- Scenario 1: startup/window map/geometry/capture ---
+    let (mut chromium, launch_args) = spawn_chromium(&sess, 0, &page_path);
+    let launch_args_display = launch_args.join(" ");
+    println!("browser-court: chromium_launch_args={launch_args_display}");
+    let entry = wait_chromium_ready(&sess, APP_T);
+    chromium.assert_alive("startup ready");
+    let window_id = u64_field(&entry, "window_id");
+    assert_ne!(window_id, 0);
+    let app_id = str_field(&entry, "app_id").to_string();
+    let title_ready = str_field(&entry, "title").to_string();
+    assert!(title_ready.starts_with(TITLE_PREFIX));
+    assert_eq!(title_field(&title_ready, "ready"), Some("1"));
+    assert_eq!(title_field(&title_ready, "name"), Some(""));
+    assert_eq!(title_field(&title_ready, "choice"), Some("Alpha"));
+    assert_eq!(title_field(&title_ready, "anim"), Some("off"));
+    assert!(
+        !app_id.is_empty(),
+        "Chromium window has empty app_id; workspace={:?}",
+        inspect_workspace(&sess)
+    );
+    let ws = inspect_workspace(&sess);
+    let windows = array_field(&ws, "windows");
+    assert_eq!(
+        windows.len(),
+        1,
+        "unexpected extra windows at Chromium startup: {ws:?}"
+    );
+    assert_eq!(
+        windows[0].field("title").and_then(JsonValue::as_str),
+        Some(title_ready.as_str())
+    );
+    println!(
+        "browser-court: startup window_id={window_id} app_id={app_id} title={title_ready:?} rect={},{} {}x{} src={}x{}",
+        u64_field(&entry, "x"),
+        u64_field(&entry, "y"),
+        u64_field(&entry, "width"),
+        u64_field(&entry, "height"),
+        u64_field(&entry, "src_width"),
+        u64_field(&entry, "src_height"),
+    );
+    let (_, layout) = focus_chromium(&sess, window_id);
+    wait_quiet(&sess, "Chromium startup quiet");
+    let startup_capture = capture_app(&sess, window_id, Some(layout));
+    let startup_w = u64_field(&startup_capture.value, "width");
+    let startup_h = u64_field(&startup_capture.value, "height");
+    let startup_layers = u64_field(&startup_capture.value, "layers");
+    assert!(startup_w >= 280 && startup_h >= 200);
+    assert!(startup_layers >= 1);
+    let startup_hash = str_field(&startup_capture.value, "image_hash").to_string();
+    assert!(!startup_hash.is_empty());
+    let console_oracle_present = !chromium.console_states().is_empty();
+
+    // Deterministic unrelated window on workspace 2 must receive no input.
+    let mut unrelated =
+        WmFixtureClient::connect(&sess.socket_path, true).expect("connect unrelated fixture");
+    unrelated.set_title("pikes-unrelated-fixture");
+    unrelated.set_app_id("pikes.unrelated");
+    unrelated
+        .commit_solid(UNRELATED_COL, 320, 240, T)
+        .expect("unrelated solid frame");
+    let unrel_id = u64_field(
+        &array_field(&inspect_workspace(&sess), "windows")
+            .iter()
+            .find(|window| {
+                window.field("app_id").and_then(JsonValue::as_str) == Some("pikes.unrelated")
+            })
+            .cloned()
+            .expect("unrelated window entry"),
+        "window_id",
+    );
+    let (sess_id, layout_now) = session_and_layout(&sess);
+    apply_action(
+        &sess,
+        ControlAction::MoveWindow {
+            window_id: unrel_id,
+            target_workspace: 2,
+            follow: false,
+        },
+        layout_now,
+        &sess_id,
+    );
+    focus_chromium(&sess, window_id);
+    wait_quiet(&sess, "unrelated moved away");
+    unrelated
+        .pump(Duration::from_millis(50))
+        .expect("pump unrelated");
+    let unrel_keys_before = unrelated.key_count();
+    let unrel_buttons_before = unrelated.pointer_buttons().len();
+    let unrel_enters_before = unrelated.pointer_enters().len();
+    wait_quiet(&sess, "Chromium refocused");
+
+    // --- Scenario 2: agent form fill + submit (target-bound input) ---
+    let (session, layout) = focus_chromium(&sess, window_id);
+    let before_click_content = u64_field(
+        &capture_app(&sess, window_id, Some(layout)).value,
+        "content_generation",
+    );
+    let click_input = click_at(&sess, window_id, &session, Some(layout), INPUT_POINT);
+    assert_dispatched(&click_input, "pointer_click");
+    assert_eq!(u64_field(&click_input, "geometry_generation"), layout);
+    let sentinel = "PikesChrom42";
+    let typed_events = send_text(&sess, window_id, &session, Some(layout), sentinel);
+    wait_title_field(&sess, window_id, "name", sentinel, ACT_T);
+    chromium.assert_alive("form typing");
+    let typed_capture = wait_content_change(&sess, window_id, layout, before_click_content, T);
+    assert_eq!(
+        u64_field(&typed_capture.value, "geometry_generation"),
+        layout
+    );
+    let submit_click = click_at(&sess, window_id, &session, Some(layout), SUBMIT_POINT);
+    assert_dispatched(&submit_click, "pointer_click");
+    assert_eq!(u64_field(&submit_click, "geometry_generation"), layout);
+    assert_ne!(
+        u64_field(&submit_click, "content_generation"),
+        before_click_content
+    );
+    wait_title_field(&sess, window_id, "submit", sentinel, ACT_T);
+    let full_state = window_title(&sess, window_id);
+    if console_oracle_present {
+        assert!(
+            chromium.wait_console_state(&full_state, T),
+            "Chromium console oracle missing state {full_state:?}; stderr_tail={}",
+            chromium.err_tail()
+        );
+    }
+    assert_eq!(sess.status()["keys_down"], "0");
+    assert_eq!(sess.status()["modifiers_active"], "0");
+    wait_quiet(&sess, "form submitted");
+    capture_app(&sess, window_id, Some(layout));
+    unrelated
+        .pump(Duration::from_millis(50))
+        .expect("pump unrelated after form");
+    assert_eq!(unrelated.key_count(), unrel_keys_before);
+    assert_eq!(unrelated.pointer_buttons().len(), unrel_buttons_before);
+    assert_eq!(unrelated.pointer_enters().len(), unrel_enters_before);
+
+    // --- Scenario 3: native select popup probe + deterministic custom menu ---
+    let (session, layout) = focus_chromium(&sess, window_id);
+    let native = probe_native_select(&sess, &mut chromium, window_id, &session, layout);
+    println!(
+        "browser-court: native_select status={} detail={}",
+        native.status, native.detail
+    );
+    assert_eq!(
+        native.status, "PASS",
+        "real Chromium native select popup failed: {}",
+        native.detail
+    );
+    chromium.assert_alive("after native select probe");
+    let (session, layout) = focus_chromium(&sess, window_id);
+    let base_content = u64_field(
+        &capture_app(&sess, window_id, Some(layout)).value,
+        "content_generation",
+    );
+    // The in-page custom menu is independent of the native select value.
+    let toggle = click_at(
+        &sess,
+        window_id,
+        &session,
+        Some(layout),
+        CUSTOM_TOGGLE_POINT,
+    );
+    assert_dispatched(&toggle, "pointer_click");
+    thread::sleep(Duration::from_millis(120));
+    let beta_click = click_at(&sess, window_id, &session, Some(layout), CUSTOM_BETA_POINT);
+    assert_dispatched(&beta_click, "pointer_click");
+    wait_title_field(&sess, window_id, "custom", "Two", ACT_T);
+    let custom_capture = wait_content_change(&sess, window_id, layout, base_content, T);
+    assert_eq!(
+        u64_field(&custom_capture.value, "geometry_generation"),
+        layout
+    );
+    chromium.assert_alive("custom menu selection");
+
+    // --- Scenario 4: clipboard interoperability (Chromium <-> wl-clipboard) ---
+    let (session, layout) = focus_chromium(&sess, window_id);
+    let _ = click_at(&sess, window_id, &session, Some(layout), INPUT_POINT);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_A);
+    let clip_sentinel = "ClipChrom99";
+    send_text(&sess, window_id, &session, Some(layout), clip_sentinel);
+    wait_title_field(&sess, window_id, "name", clip_sentinel, ACT_T);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_A);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_C);
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        wl_paste_text(&sess),
+        clip_sentinel,
+        "Chromium copy -> wl-paste"
+    );
+    let paste_sentinel = "PasteFromWl77";
+    wl_copy_text(&sess, paste_sentinel);
+    let (session, layout) = focus_chromium(&sess, window_id);
+    let _ = click_at(&sess, window_id, &session, Some(layout), INPUT_POINT);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_A);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_V);
+    wait_title_field(&sess, window_id, "name", paste_sentinel, ACT_T);
+    chromium.assert_alive("clipboard paste");
+    assert_eq!(sess.status()["keys_down"], "0");
+    assert_eq!(sess.status()["modifiers_active"], "0");
+
+    // --- Scenario 5: continuous animation stability ---
+    let (session, layout) = focus_chromium(&sess, window_id);
+    let start_anim = click_at(&sess, window_id, &session, Some(layout), ANIMATE_POINT);
+    assert_dispatched(&start_anim, "pointer_click");
+    wait_title_field(&sess, window_id, "anim", "on", ACT_T);
+    let anim_before = capture_app(&sess, window_id, Some(layout));
+    let anim_content = u64_field(&anim_before.value, "content_generation");
+    thread::sleep(Duration::from_millis(250));
+    let anim_after = wait_content_change(&sess, window_id, layout, anim_content, T);
+    assert_eq!(u64_field(&anim_after.value, "geometry_generation"), layout);
+    let anim_click = click_at(&sess, window_id, &session, Some(layout), INPUT_POINT);
+    assert_dispatched(&anim_click, "pointer_click");
+    assert_eq!(u64_field(&anim_click, "geometry_generation"), layout);
+    assert_ne!(
+        u64_field(&anim_click, "content_generation"),
+        anim_content,
+        "animation commits did not advance content_generation"
+    );
+    shortcut(&sess, window_id, &session, Some(layout), KEY_A);
+    send_text(&sess, window_id, &session, Some(layout), "AnimKey");
+    wait_title_field(&sess, window_id, "name", "AnimKey", ACT_T);
+    for _ in 0..3 {
+        let reply = click_at(&sess, window_id, &session, Some(layout), SUBMIT_POINT);
+        assert_dispatched(&reply, "pointer_click");
+        assert_eq!(u64_field(&reply, "geometry_generation"), layout);
+        thread::sleep(Duration::from_millis(60));
+    }
+    let anim_capture = capture_app(&sess, window_id, Some(layout));
+    assert!(u64_field(&anim_capture.value, "layers") >= 1);
+    let stop_anim = click_at(&sess, window_id, &session, Some(layout), ANIMATE_POINT);
+    assert_dispatched(&stop_anim, "pointer_click");
+    wait_title_field(&sess, window_id, "anim", "off", ACT_T);
+    chromium.assert_alive("animation stop");
+    wait_quiet(&sess, "animation stopped");
+
+    // --- Scenario 6: Pikes presentation-worker SIGKILL mid-task ---
+    let (session, layout) = focus_chromium(&sess, window_id);
+    let _ = click_at(&sess, window_id, &session, Some(layout), INPUT_POINT);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_A);
+    let partial = "Recov";
+    send_text(&sess, window_id, &session, Some(layout), partial);
+    wait_title_field(&sess, window_id, "name", partial, ACT_T);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_A);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_C);
+    thread::sleep(Duration::from_millis(180));
+    let (pre_kill_session, pre_kill_layout) = focus_chromium(&sess, window_id);
+    wait_quiet(&sess, "pre-kill quiet");
+    let epoch_before = sess.epoch();
+    let chrome_pid = chromium.pid;
+    let status_before = sess.status();
+    let accepted_before = status_before["accepted_connections"].clone();
+    let active_ids_before = status_before["active_connection_ids"].clone();
+    let active_before = status_before["active_connections"].clone();
+    let entry_before = find_window_by_title(&sess).expect("Chromium window before kill");
+    let window_key_before = str_field(&entry_before, "key").to_string();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch_before + 1, T);
+    wait_quiet(&sess, "replacement worker running");
+    chromium.assert_alive("worker kill recovery");
+    assert_eq!(chromium.pid, chrome_pid, "Chromium process replaced");
+    let entry_after = find_window_by_title(&sess).expect("Chromium window after recovery");
+    assert_eq!(u64_field(&entry_after, "window_id"), window_id);
+    assert_eq!(str_field(&entry_after, "key"), window_key_before.as_str());
+    wait_title_field(&sess, window_id, "name", partial, T);
+    let status_after = sess.status();
+    assert_eq!(status_after["accepted_connections"], accepted_before);
+    assert_eq!(status_after["active_connection_ids"], active_ids_before);
+    assert_eq!(status_after["active_connections"], active_before);
+    // Worker replacement preserves layout/session and the restored scene.
+    let (_, layout_after_kill) = session_and_layout(&sess);
+    assert_eq!(layout_after_kill, pre_kill_layout);
+    assert_eq!(pre_kill_session, session);
+    let recovery_capture = capture_app(&sess, window_id, Some(pre_kill_layout));
+    assert!(u64_field(&recovery_capture.value, "worker_epoch") > epoch_before);
+    let recovery_content = u64_field(&recovery_capture.value, "content_generation");
+    // Continue typing the remaining sentinel + submit without relaunching.
+    // Click at the far right of the input so the caret collapses to the end.
+    let end_click = click_at(
+        &sess,
+        window_id,
+        &session,
+        Some(pre_kill_layout),
+        INPUT_END_POINT,
+    );
+    assert_dispatched(&end_click, "pointer_click");
+    assert_eq!(
+        u64_field(&end_click, "geometry_generation"),
+        pre_kill_layout
+    );
+    let suffix = "ery42";
+    send_text(&sess, window_id, &session, Some(pre_kill_layout), suffix);
+    let full_recovered = "Recovery42";
+    wait_title_field(&sess, window_id, "name", full_recovered, ACT_T);
+    let post_type_capture =
+        wait_content_change(&sess, window_id, pre_kill_layout, recovery_content, T);
+    assert!(u64_field(&post_type_capture.value, "worker_epoch") > epoch_before);
+    let submit_after_kill = click_at(
+        &sess,
+        window_id,
+        &session,
+        Some(pre_kill_layout),
+        SUBMIT_POINT,
+    );
+    assert_dispatched(&submit_after_kill, "pointer_click");
+    assert_eq!(
+        u64_field(&submit_after_kill, "geometry_generation"),
+        pre_kill_layout
+    );
+    wait_title_field(&sess, window_id, "submit", full_recovered, ACT_T);
+    wait_quiet(&sess, "post-kill submit");
+    let post_kill_capture = capture_app(&sess, window_id, Some(pre_kill_layout));
+    assert!(u64_field(&post_kill_capture.value, "worker_epoch") > epoch_before);
+    chromium.assert_alive("post worker recovery");
+    // Clipboard selection made before the worker kill still serves the text.
+    // Pinned wl-paste 2.3.0 maps a transient 1x1 toplevel to receive offers;
+    // this is the last step of the scenario so its layout churn is isolated.
+    assert_eq!(wl_paste_text(&sess), partial, "clipboard after worker kill");
+    wait_quiet(&sess, "post-kill clipboard check");
+
+    // --- Scenario 7: stale target lifecycle / relaunch ---
+    let (session, _) = focus_chromium(&sess, window_id);
+    let old_window_id = window_id;
+    chromium.terminate();
+    wait_window_gone_by_title(&sess, T);
+    wait_quiet(&sess, "old Chromium window gone");
+    let old_input = click_at(&sess, old_window_id, &session, None, INPUT_POINT);
+    assert_error_in(&old_input, &["unknown_window", "window_gone"]);
+    assert_capture_error_in(&sess, old_window_id, &["unknown_window", "window_gone"]);
+    let (mut chromium2, _) = spawn_chromium(&sess, 1, &page_path);
+    let entry2 = wait_chromium_ready(&sess, APP_T);
+    chromium2.assert_alive("relaunch ready");
+    let new_window_id = u64_field(&entry2, "window_id");
+    assert_ne!(
+        new_window_id, old_window_id,
+        "relaunched window reused stale id"
+    );
+    let old_again = click_at(&sess, old_window_id, &session, None, INPUT_POINT);
+    assert_error_in(&old_again, &["unknown_window", "window_gone"]);
+    assert_capture_error_in(&sess, old_window_id, &["unknown_window", "window_gone"]);
+    let (session, layout) = focus_chromium(&sess, new_window_id);
+    let _ = click_at(&sess, new_window_id, &session, Some(layout), INPUT_POINT);
+    send_text(&sess, new_window_id, &session, Some(layout), "NewWin");
+    wait_title_field(&sess, new_window_id, "name", "NewWin", ACT_T);
+    let _ = click_at(&sess, new_window_id, &session, Some(layout), SUBMIT_POINT);
+    wait_title_field(&sess, new_window_id, "submit", "NewWin", ACT_T);
+    wait_quiet(&sess, "new Chromium window used");
+    let new_capture = capture_app(&sess, new_window_id, Some(layout));
+    assert!(u64_field(&new_capture.value, "layers") >= 1);
+    drop(chromium);
+    chromium = chromium2;
+    let window_id = new_window_id;
+
+    // --- Scenario 8: lock mid-task rejects input/capture, preserves state ---
+    let (session, layout) = focus_chromium(&sess, window_id);
+    let _ = click_at(&sess, window_id, &session, Some(layout), INPUT_POINT);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_A);
+    let lock_text = "LockKeep";
+    send_text(&sess, window_id, &session, Some(layout), lock_text);
+    wait_title_field(&sess, window_id, "name", lock_text, ACT_T);
+    wait_quiet(&sess, "pre-lock Chromium state");
+    let lock_pid = chromium.pid;
+    let (_, layout_before_lock) = session_and_layout(&sess);
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock client");
+    let lock_status = sess.status();
+    let lock_active_ids = lock_status["active_connection_ids"].clone();
+    let lock_accepted = lock_status["accepted_connections"].clone();
+    lock.request_lock().expect("request lock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "engaging"),
+        T,
+        "lock engaging",
+    );
+    for reply in [
+        click_at(&sess, window_id, &session, None, SUBMIT_POINT),
+        key_tap(&sess, window_id, &session, None, KEY_A, 0).1,
+    ] {
+        assert_error_in(&reply, &["locked"]);
+    }
+    let locked_capture = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, None, None),
+    );
+    assert_capture_error(&locked_capture, "locked");
+    thread::sleep(Duration::from_millis(120));
+    wait_title_field(&sess, window_id, "name", lock_text, T);
+    chromium.assert_alive("lock engaging");
+    lock.get_lock_surface().expect("lock surface");
+    let configure = lock.wait_lock_configure(T).expect("lock configure");
+    lock.ack_configure(configure.serial).expect("ack lock");
+    lock.commit_lock_solid(LOCK_COL, 320, 240, T)
+        .expect("commit lock");
+    lock.wait_locked(T).expect("locked");
+    let locked_input = click_at(&sess, window_id, &session, None, SUBMIT_POINT);
+    assert_error_in(&locked_input, &["locked"]);
+    let locked_capture = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, None, None),
+    );
+    assert_capture_error(&locked_capture, "locked");
+    let locked_status = sess.status();
+    assert_eq!(locked_status["active_connection_ids"], lock_active_ids);
+    assert_eq!(locked_status["accepted_connections"], lock_accepted);
+    chromium.assert_alive("locked");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+        },
+        T,
+        "unlocked",
+    );
+    wait_quiet(&sess, "post-unlock quiet");
+    let (post_session, protected_layout) = session_and_layout(&sess);
+    assert!(protected_layout > layout_before_lock);
+    let stale = click_at(
+        &sess,
+        window_id,
+        &post_session,
+        Some(layout_before_lock),
+        SUBMIT_POINT,
+    );
+    assert_error_in(&stale, &["stale_layout_generation"]);
+    wait_title_field(&sess, window_id, "name", lock_text, T);
+    let preserved_submit = click_at(
+        &sess,
+        window_id,
+        &post_session,
+        Some(protected_layout),
+        SUBMIT_POINT,
+    );
+    assert_dispatched(&preserved_submit, "pointer_click");
+    wait_title_field(&sess, window_id, "submit", lock_text, ACT_T);
+    wait_quiet(&sess, "post-unlock submit");
+    let unlocked_capture = capture_app(&sess, window_id, Some(protected_layout));
+    assert!(u64_field(&unlocked_capture.value, "layers") >= 1);
+    assert_eq!(chromium.pid, lock_pid);
+    chromium.assert_alive("post-unlock");
+    assert_eq!(sess.status()["keys_down"], "0");
+    assert_eq!(sess.status()["modifiers_active"], "0");
+
+    // --- Scenario 9: truthful/redacted evidence ---
+    let (session, layout) = focus_chromium(&sess, window_id);
+    let _ = click_at(&sess, window_id, &session, Some(layout), INPUT_POINT);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_A);
+    let secret = "SecretChr7";
+    send_text(&sess, window_id, &session, Some(layout), secret);
+    wait_title_field(&sess, window_id, "name", secret, ACT_T);
+    let (submit_raw, submit_reply) = input_raw(
+        &sess,
+        window_id,
+        &session,
+        Some(layout),
+        InputAction::PointerClick {
+            x: SUBMIT_POINT.0,
+            y: SUBMIT_POINT.1,
+            button: BTN_LEFT,
+        },
+    );
+    assert_dispatched(&submit_reply, "pointer_click");
+    assert!(!submit_raw.contains(secret));
+    wait_title_field(&sess, window_id, "submit", secret, ACT_T);
+    let event_count = assert_redacted_input_events(&sess);
+    assert_no_raw_leak(
+        &sess,
+        &[
+            sentinel,
+            partial,
+            "Recovery42",
+            clip_sentinel,
+            paste_sentinel,
+            lock_text,
+            "NewWin",
+            "AnimKey",
+            secret,
+        ],
+    );
+    let ws_final = inspect_workspace(&sess);
+    assert_eq!(
+        str_field(&ws_final, "metadata_policy"),
+        "untrusted_desktop_metadata"
+    );
+    let final_entry = array_field(&ws_final, "windows")
+        .iter()
+        .find(|window| window.field("window_id").and_then(JsonValue::as_u64) == Some(window_id))
+        .cloned()
+        .expect("final Chromium window entry");
+    let final_title = str_field(&final_entry, "title").to_string();
+    assert!(
+        final_title.contains(secret),
+        "title oracle missing final sentinel"
+    );
+    assert!(final_title.len() <= 128, "untrusted title exceeded bound");
+    let final_capture = capture_app(&sess, window_id, Some(layout));
+    assert!(u64_field(&final_capture.value, "layers") >= 1);
+    chromium.assert_alive("final");
+    let chrome_rss_kib = proc_rss_kib(chromium.pid);
+    let final_status = sess.status();
+    assert_eq!(final_status["phase"], "running");
+    assert_eq!(final_status["keys_down"], "0");
+    assert_eq!(final_status["modifiers_active"], "0");
+
+    let elapsed_ms = started.elapsed().as_millis();
+    let memory_peak = cgroup_metric("memory.peak");
+    let memory_events = cgroup_metric("memory.events");
+    let summary = format!(
+        "test=browser_court_matrix_summary\n\
+         result=PASS\n\
+         backend=software-headless\n\
+         scope=real-unmodified-chromium-process\n\
+         chromium_version={chrome_version}\n\
+         chromium_app_id={app_id}\n\
+         chromium_capture_dimensions={startup_w}x{startup_h}\n\
+         chromium_startup_layers={startup_layers}\n\
+         chromium_launch_args={launch_args_display}\n\
+         chromium_console_oracle={}\n\
+         scenario_startup_map_geometry_capture=PASS\n\
+         scenario_form_fill_submit=PASS\n\
+         scenario_native_select={}\n\
+         scenario_custom_menu_pointer=PASS\n\
+         scenario_clipboard_interop=PASS\n\
+         scenario_animation=PASS\n\
+         scenario_worker_kill_recovery=PASS\n\
+         scenario_stale_target_lifecycle=PASS\n\
+         scenario_lock_mid_task=PASS\n\
+         scenario_redaction_no_raw_text=PASS\n\
+         agent_input_events={event_count}\n\
+         typed_key_events={typed_events}\n\
+         chromium_rss_kib={chrome_rss_kib}\n\
+         container_memory_peak={memory_peak}\n\
+         container_memory_events={memory_events}\n\
+         firefox=NOT_RUN\n\
+         electron=NOT_RUN\n\
+         nested_parent_hidden=NOT_RUN\n\
+         physical_gpu_presentation=NOT_RUN\n\
+         general_browser_compatibility=NOT_RUN\n\
+         elapsed_ms={elapsed_ms}\n",
+        if console_oracle_present {
+            "present"
+        } else {
+            "absent"
+        },
+        native.status,
+    );
+    write_artifact("summary", &summary);
+    if native.status != "PASS" {
+        write_artifact(
+            "native-select-detail",
+            &format!("status={}\ndetail={}\n", native.status, native.detail),
+        );
+    }
+    println!(
+        "browser-court: PASS backend=software-headless chromium={} app_id={} native_select={} firefox=NOT_RUN electron=NOT_RUN nested=NOT_RUN physical=NOT_RUN scenarios=9/9 elapsed_ms={}",
+        chrome_version, app_id, native.status, elapsed_ms
+    );
+    chromium.terminate();
+    drop(unrelated);
+    sess.quit();
+}

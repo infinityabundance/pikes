@@ -8487,3 +8487,104 @@ integration or model is implemented.
   leak into Pikes logs/responses, the court weakens lock/focus/serial
   invariants or relies on non-real/faked app oracles, or any compatibility
   claim exceeds real GTK3/Qt6 software-headless fixture evidence.
+
+## D134 — Optional pinned Chromium browser layer and real Chromium workload court
+
+- **Context:** D133 proved real GTK3/Qt6 fixture clients, but the primary lab
+  image deliberately contains no browser, and Pikes had no real-browser
+  workload/recovery evidence. Chromium is a large optional closure and must
+  not change the primary/compat pins or introduce Python/new crates; network
+  access must stay confined to an explicit bounded image-build phase with
+  offline execution afterward.
+- **Decision:** mirror the optional compat layer pattern with
+  `lab/browser_image.sh`, new `PIKES_BROWSER_*`/`PIKES_CHROMIUM_VERSION_PIN`
+  fields in `lab/manifest.env`, and new `./lab/run browser-image`
+  (explicit bounded network phase, `--force`, budget/disk checks, root
+  bounded container, docker commit with root/WORKDIR /pikes/ENV, receipts,
+  `lab/browser.lock`/`lab/browser-packages.lock`, post-write verification) and
+  `./lab/run browser-court` (offline `--network=none`, bounded browser image,
+  repo read-only, compatibility SKIP/FAIL messages when lock/image missing or
+  mismatched). Pin snapshot `2026/12/20`, package `chromium
+  159.0.8154.112-1` (observed `Chromium 159.0.8154.112 Arch Linux`), 369
+  packages total (10 added: chromium, libva, libxslt, libxss, minizip, nspr,
+  nss, openh264, simdutf, ttf-liberation), tag
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-browser-chromium159.0.8154.112`.
+  Primary `PIKES_IMAGE_TAG`/`lab/image.lock`/`lab/image-packages.lock` and
+  compat Hyprland pins are unchanged; Python is removed/verified absent.
+  Add ignored `tests/browser_court.rs::browser_court_matrix_summary` with
+  deterministic local `tests/fixtures/chromium_page.html` (inline HTML/CSS/JS,
+  no external resources/fonts/network), fixed `320x240` window/output and
+  clean env. Launch real unmodified `/usr/bin/chromium` with `--app=file://...`,
+  `--ozone-platform=wayland`, GPU/network/background/crash flags disabled and
+  `--no-sandbox --test-type` (test-only rationale: bounded cap-drop/
+  no-new-privileges container requires `--no-sandbox`; `--test-type` suppresses
+  the unsupported-flag infobar that otherwise shifts the viewport; neither is
+  a production Pikes setting). Application oracle is the page's own bounded
+  `document.title` state observed as untrusted desktop metadata via
+  `inspect workspace` plus Chromium stderr console state; Pikes only observes
+  via control/inspect/capture and receives target-bound input. Cover
+  startup/map/geometry/capture, form fill/submit, native `<select>` popup
+  layer capture + keyboard selection and in-page custom menu pointer,
+  Chromium↔real `wl-paste`/`wl-copy` clipboard interop, continuous animation,
+  worker SIGKILL mid-task with unchanged PID/connection/window_id/state,
+  stale-target lifecycle/relaunch, lock mid-task, and redaction/no-raw-text
+  evidence. Summary labels Chromium version/args and explicitly
+  `firefox=NOT_RUN electron=NOT_RUN nested_parent_hidden=NOT_RUN
+  physical_gpu_presentation=NOT_RUN general_browser_compatibility=NOT_RUN`.
+- **Alternatives rejected:** installing Chromium into the primary lab image or
+  changing primary/compat pins; fetching latest/live Chromium; adding Python
+  or new Cargo crates; using a stub/fake browser instead of the real process;
+  driving the test through Pikes-only state instead of the page's own JS
+  oracle; claiming general browser/GPU/desktop compatibility from one local
+  file page.
+- **Acceptance:** `browser-image-1798461372` PASS (11 s, peak 753,729,536 B,
+  oom_kill=0, lock written and verified), `browser-court-1798462657` PASS
+  (9/9 scenario groups, elapsed 5,875 ms, peak 158,650,368 B, oom_kill=0,
+  native select PASS, no extra windows); full receipts in `docs/evidence.md`.
+
+## D135 — Bounded same-action selection serial reuse for real Chromium and measured validation
+
+- **Context:** real Chromium's Ctrl+C updates both primary selection and
+  clipboard selection using the **same** user-action serial. Pikes' D119/
+  D126 single-use `SerialGrant` was consumed by the first selection update,
+  so Chromium's clipboard ownership was rejected and `wl-paste` failed. This
+  is a real-browser interoperability gap, not a court workaround.
+- **Decision:** keep `MAX_SERIAL_GRANTS=32`, strict popup-grab semantics and
+  all existing owner/connection/seat/focus/target/lock checks. Add
+  `MAX_SELECTION_SERIAL_USES=4` and a private `selection_uses` counter on
+  `SerialGrant`: genuine user-action serials (including
+  `KeyboardKeyRelease` where `is_clipboard_action` allows it) may authorize
+  selection updates for the same connection/seat/focused surface up to that
+  bound and are then removed; over-bound reuse is rejected silently.
+  `FocusEnterClipboard` stays strictly single-use. Any selection use marks
+  the grant so a popup grab (`authorize_serial`) can never consume a serial
+  that has already authorized selection, and popup grabs remain strictly
+  single-use. Update unit/integration tests to assert bounded reuse,
+  over-bound rejection, and popup-grab rejection after selection use.
+- **Measured fresh (D135):** authority SLOC 37,931 → **37,947/38,600** in 42
+  files (16 SLOC delta; headroom 653; `session/mod.rs` raw 6,764/6,800,
+  focused module ceilings unchanged); renderer 1,943/1,980, nested presenter
+  1,214/1,225, adapter Rust 1,599/1,600, deployment **42,703/43,400**;
+  unstripped authority **33,114,944/33,500,000 B**, stripped authority
+  **3,677,928/3,680,000 B** (2,072 B headroom), combined deployment stripped
+  **4,293,104/4,300,000 B** (6,896 B headroom), adapter 2,074,800/2,500,000 B
+  and 615,176/1,048,576 B, deps 64 normal/70 all/125 lock; ready RSS
+  4,936/6,144 KiB, idle 0 ns/0 context switches, arena minflt 0. **No
+  `lab/budgets.env` ceiling revision is required**; all existing ceilings hold
+  and no code was moved or excluded. `budget-1798462580` PASS
+  (`budget_verdict=PASS`; an earlier `budget-1798462499` run hit transient
+  host-timing perf-court failures while all SLOC/binary ceilings passed, and
+  the immediate serial rerun passed all perf targets);
+  `footprint-1798462554` `budget_verdict=yes`.
+- **Alternatives rejected:** making all serial grants freely reusable
+  (would weaken popup/serial binding); allowing popup grabs after selection
+  use; accepting non-user-action serials for clipboard; changing the court
+  to copy only one selection kind instead of matching real Chromium; revising
+  budget ceilings or excluding code to hide the +16 SLOC/+48 B delta.
+- **Reverse if:** selection reuse exceeds the bound, grants become reusable
+  across connection/seat/focus/lock transitions, popup grabs accept a
+  selection-used or non-user-action serial, focus-enter grants become
+  reusable, budgets are exceeded without a measured revision, or raw
+  input/clipboard content leaks into Pikes logs/responses. Non-claims: same
+  as D134/D133 — software-headless fixed local file page only, no Firefox/
+  Electron/general browser compatibility, no nested/physical/GPU evidence.

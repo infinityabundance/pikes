@@ -1,0 +1,17 @@
+browser_format=1
+browser_image_tag=pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-browser-chromium159.0.8154.112
+browser_image_id=sha256:b5ca6518757d4a1892ca777984dbe000cfed02ab8350d16dfed7396c53617fb8
+base_image_tag=pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard
+base_image_id=sha256:bb5a270ec4286621e8ffee5c33c520d7f9fe4ceb0984e5cd10ca39e74ed4a139
+arch_snapshot=2026/12/20
+chromium_package=chromium
+chromium_version=159.0.8154.112-1
+chromium_version_line=Chromium 159.0.8154.112 Arch Linux
+chromium_binary_sha256=eaed39c36bdf6ff6ff23f9f5215aaab017e59723b96f27f7fcd5e0be833a172b
+chromium_core_binary_sha256=60f2ca04931f7dd6dd7966d92c9ac54cd45f1aa1f1e348f0bd92337915c1807f
+chromium_binary_size=16K
+chromium_lib_dir_size=423M
+packages_sha256=c9cfe182ce935c61762fc3875df359fbba5732e5c2d9a9161fbd38c1747103fc
+browser_packages_sha256=49932d53c724682205bf7fedca7e54c3a0d92d00dd584ab1da8ed5773041e352
+builder_script_sha256=8f4dacb42bc203da9ddc63da6ed0da47e6c1e90d02279452d4d69808afcda4fa
+built_at=2026-12-28T12:36:24Z

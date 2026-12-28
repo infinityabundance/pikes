@@ -2219,6 +2219,213 @@ cmd_compat_court() {
     return 1
 }
 
+browser_lock_get() {
+    [ -f "$LAB/browser.lock" ] || return 0
+    awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$LAB/browser.lock" 2>/dev/null || true
+}
+
+# Verify the optional pinned Chromium browser image against lab/browser.lock
+# and the pinned primary image. Returns 0 ok; 1 id mismatch; 2 image missing;
+# 3 lock missing; 4 pin/base/snapshot/script mismatch.
+verify_browser_image() {
+    docker image inspect "$PIKES_BROWSER_IMAGE_TAG" >/dev/null 2>&1 || return 2
+    [ -f "$LAB/browser.lock" ] || return 3
+    [ "$(browser_lock_get browser_image_tag)" = "$PIKES_BROWSER_IMAGE_TAG" ] || return 4
+    [ "$(browser_lock_get arch_snapshot)" = "$PIKES_ARCH_SNAPSHOT" ] || return 4
+    [ "$(browser_lock_get chromium_version)" = "$PIKES_CHROMIUM_VERSION_PIN" ] || return 4
+    _bw="$(browser_lock_get builder_script_sha256)"
+    [ -n "$_bw" ] || return 4
+    [ "$_bw" = "$(sha256sum "$LAB/browser_image.sh" | awk '{print $1}')" ] || return 4
+    _bb="$(browser_lock_get base_image_id)"
+    _pb="$(awk -F= '$1 == "image_id" { print $2; exit }' "$IMAGE_LOCK" 2>/dev/null || true)"
+    [ -n "$_bb" ] && [ "$_bb" = "$_pb" ] || return 4
+    _bg="$(docker image inspect "$PIKES_BROWSER_IMAGE_TAG" --format '{{.Id}}')"
+    [ "$_bg" = "$(browser_lock_get browser_image_id)" ] || return 1
+    return 0
+}
+
+cmd_browser_image() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    _force=0
+    for _a in "$@"; do
+        case "$_a" in
+            --force) _force=1 ;;
+            *) die "unknown browser-image option: $_a" ;;
+        esac
+    done
+    require_image; compute_budget; refuse_budget; check_disk
+    _rc=0
+    verify_browser_image || _rc=$?
+    if [ "$_force" = "0" ] && [ "$_rc" = "0" ]; then
+        log "browser-image: cached and verified against lab/browser.lock (image=$PIKES_BROWSER_IMAGE_TAG chromium=$(browser_lock_get chromium_version)); use --force to rebuild"
+        return 0
+    fi
+    _base_id="$(awk -F= '$1 == "image_id" { print $2; exit }' "$IMAGE_LOCK" 2>/dev/null || true)"
+    [ -n "$_base_id" ] || die "lab/image.lock missing base image id; run ./lab/run image first"
+    [ "$(docker image inspect "$PIKES_IMAGE_TAG" --format '{{.Id}}' 2>/dev/null || true)" = "$_base_id" ] \
+        || die "primary lab image id does not match lab/image.lock; run ./lab/run image --force"
+    _out="$(artifact_dir browser-image)"
+    mkdir -p "$_out" "$RUNS/browser-image"
+    chmod 0777 "$_out"
+    _conf="$STATE/pacman.conf"
+    sed "s|@SNAPSHOT@|$PIKES_ARCH_SNAPSHOT|g" "$LAB/pacman.conf.in" > "$_conf"
+    log "browser-image: building $PIKES_BROWSER_IMAGE_TAG from $PIKES_IMAGE_TAG snapshot=$PIKES_ARCH_SNAPSHOT packages=$PIKES_BROWSER_PACKAGES (bounded network phase)"
+    _cname="pikes-lab-browser-image-$(date +%s)-$$"
+    _cid=""
+    if ! _cid="$(docker run -d --name "$_cname" --label "$LABEL" \
+        --init --memory="$BUDGET_MEM_BYTES" --memory-swap="$BUDGET_MEM_BYTES" \
+        --cpus="$BUDGET_CPUS" --pids-limit="$BUDGET_PIDS" \
+        --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --network=host --user 0:0 --ulimit core=0:0 \
+        --tmpfs /tmp:rw,nosuid,nodev,exec,size=768m \
+        -v "$_conf:/etc/pacman.conf:ro" \
+        -v "$_out:/lab/out:rw" \
+        -v "$ROOT:/pikes:ro" \
+        -v "$LAB/exec.sh:/lab/exec.sh:ro" \
+        --workdir / \
+        "$PIKES_IMAGE_TAG" sh /lab/exec.sh sh /pikes/lab/browser_image.sh 2>&1)"; then
+        printf 'lab: failed to start browser-image container: %s\n' "$_cid" >&2
+        docker rm -f "$_cname" >/dev/null 2>&1 || true
+        return 1
+    fi
+    _cid="$(printf '%s' "$_cid" | tail -n1)"
+    _started=$(date +%s)
+    docker logs -f "$_cid" 2>&1 &
+    _logf=$!
+    (
+        sleep "$PIKES_BROWSER_IMAGE_TIMEOUT"
+        : > "$_out/timed-out"
+        docker kill "$_cid" >/dev/null 2>&1 || true
+    ) >/dev/null 2>&1 </dev/null &
+    _watcher=$!
+    docker wait "$_cid" > "$_out/exit" 2>/dev/null || true
+    _status="$(cat "$_out/exit" 2>/dev/null || echo 125)"
+    kill "$_logf" >/dev/null 2>&1 || true
+    wait "$_logf" 2>/dev/null || true
+    kill "$_watcher" >/dev/null 2>&1 || true; wait "$_watcher" 2>/dev/null || true
+    docker logs "$_cid" > "$_out/console.log" 2>&1 || true
+    _timed=no; [ -f "$_out/timed-out" ] && _timed=yes
+    {
+        printf 'exit_status=%s\n' "$_status"
+        printf 'timed_out=%s\n' "$_timed"
+        printf 'duration_s=%s\n' "$(( $(date +%s) - _started ))"
+        _cg="$(find /sys/fs/cgroup -maxdepth 6 -type d -name "docker-$_cid.scope" 2>/dev/null | head -n1 || true)"
+        if [ -n "$_cg" ] && [ -d "$_cg" ]; then
+            for _f in memory.max memory.peak memory.swap.max memory.events cpu.max pids.max; do
+                [ -r "$_cg/$_f" ] && printf '%s=%s\n' "$_f" "$(tr '\n' ' ' < "$_cg/$_f")"
+            done
+        fi
+    } > "$_out/metrics.txt"
+    if [ "$_status" != "0" ] || [ "$_timed" = "yes" ]; then
+        tail -n 40 "$_out/console.log" >&2 || true
+        docker rm -f "$_cid" >/dev/null 2>&1 || true
+        log "browser-image: FAIL (status=$_status timed_out=$_timed); artifacts: $_out"
+        return 1
+    fi
+    _id="$(docker commit \
+        --change 'USER root' --change 'WORKDIR /pikes' \
+        --change 'ENV OMARCHY_PATH=/usr/share/omarchy' \
+        --change 'ENV PATH=/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+        -m "pikes lab optional pinned Chromium $PIKES_CHROMIUM_VERSION_PIN layer on $PIKES_IMAGE_TAG" \
+        "$_cid" "$PIKES_BROWSER_IMAGE_TAG")"
+    docker rm -f "$_cid" >/dev/null 2>&1 || true
+    _line() { awk 'NR == 1 { print; exit }' "$_out/$1" 2>/dev/null || true; }
+    _pkgv() { awk -v k="$1" '$1 == k { print $2; exit }' "$_out/packages.txt" 2>/dev/null || true; }
+    _bin_sha() { awk -v p="$1" '$2 == p { print $1; exit }' "$_out/binary-sha256.txt" 2>/dev/null || true; }
+    _pkg_sha="$(sha256sum "$_out/packages.txt" | awk '{print $1}')"
+    _bpkg_sha="$(sha256sum "$_out/browser-packages.txt" | awk '{print $1}')"
+    _cv="$(_pkgv "$PIKES_BROWSER_PACKAGE")"
+    _bsha="$(_bin_sha /usr/bin/chromium)"
+    [ -n "$_bsha" ] || { log "browser-image: FAIL missing /usr/bin/chromium sha256 receipt"; return 1; }
+    _csha="$(_bin_sha /usr/lib/chromium/chromium)"
+    _bin_size="$(awk '$2 == "/usr/bin/chromium" { print $1; exit }' "$_out/sizes.txt" 2>/dev/null || true)"
+    _lib_size="$(awk '$2 == "/usr/lib/chromium" { print $1; exit }' "$_out/sizes.txt" 2>/dev/null || true)"
+    {
+        printf 'browser_format=1\n'
+        printf 'browser_image_tag=%s\n' "$PIKES_BROWSER_IMAGE_TAG"
+        printf 'browser_image_id=%s\n' "$_id"
+        printf 'base_image_tag=%s\n' "$PIKES_IMAGE_TAG"
+        printf 'base_image_id=%s\n' "$_base_id"
+        printf 'arch_snapshot=%s\n' "$PIKES_ARCH_SNAPSHOT"
+        printf 'chromium_package=%s\n' "$PIKES_BROWSER_PACKAGE"
+        printf 'chromium_version=%s\n' "$_cv"
+        printf 'chromium_version_line=%s\n' "$(_line chromium-version.txt)"
+        printf 'chromium_binary_sha256=%s\n' "$_bsha"
+        printf 'chromium_core_binary_sha256=%s\n' "$_csha"
+        printf 'chromium_binary_size=%s\n' "$_bin_size"
+        printf 'chromium_lib_dir_size=%s\n' "$_lib_size"
+        printf 'packages_sha256=%s\n' "$_pkg_sha"
+        printf 'browser_packages_sha256=%s\n' "$_bpkg_sha"
+        printf 'builder_script_sha256=%s\n' "$(sha256sum "$LAB/browser_image.sh" | awk '{print $1}')"
+        printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$LAB/browser.lock"
+    cp "$_out/packages.txt" "$LAB/browser-packages.lock"
+    _vrc=0
+    verify_browser_image || _vrc=$?
+    if [ "$_vrc" != "0" ]; then
+        log "browser-image: FAIL post-write verification rc=$_vrc"
+        return 1
+    fi
+    log "browser-image: PASS image=$PIKES_BROWSER_IMAGE_TAG id=$_id chromium=$_cv binary_sha256=$_bsha"
+    log "browser-image: wrote lab/browser.lock and lab/browser-packages.lock; artifacts: $_out"
+}
+
+cmd_browser_court() {
+    need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
+    [ $# -eq 0 ] || die "browser-court takes no options"
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _rc=0
+    verify_browser_image || _rc=$?
+    case "$_rc" in
+        0) ;;
+        3) log "browser-court: SKIP: lab/browser.lock missing; run ./lab/run browser-image (explicit network phase)"; return 3 ;;
+        2) log "browser-court: SKIP: browser image $PIKES_BROWSER_IMAGE_TAG missing; run ./lab/run browser-image (explicit network phase)"; return 3 ;;
+        1|4) log "browser-court: FAIL: browser image/lock mismatch rc=$_rc; run ./lab/run browser-image --force"; return 1 ;;
+        *) log "browser-court: FAIL: browser image verification error rc=$_rc"; return 1 ;;
+    esac
+    _out="$(artifact_dir browser-court)"
+    mkdir -p "$_out"
+    _status=0
+    run_bounded "browser-court" "$PIKES_BROWSER_IMAGE_TAG" "1000:1000" "none" "$PIKES_BROWSER_COURT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --test browser_court -- --ignored --test-threads=1 --nocapture || _status=$?
+    _receipt="$_out/receipt.txt"
+    if [ -f "$_out/console.log" ]; then
+        grep -a '^browser-court:' "$_out/console.log" 2>/dev/null | tr -d '\r' > "$_receipt" || true
+    fi
+    _timed="$(awk -F= '$1 == "timed_out" { print $2; exit }' "$_out/metrics.txt" 2>/dev/null || true)"
+    log "browser-court: image=$PIKES_BROWSER_IMAGE_TAG container_exit=$_status timed_out=${_timed:-no}"
+    _summary=""
+    [ -f "$_out/browser-court-summary.txt" ] && _summary="$_out/browser-court-summary.txt"
+    [ -f "$_out/summary.txt" ] && _summary="$_out/summary.txt"
+    if [ -n "$_summary" ]; then
+        log "browser-court: summary ($_summary):"
+        sed -n '1,40p' "$_summary" || true
+    fi
+    if [ -f "$_receipt" ]; then
+        log "browser-court: receipt lines ($(wc -l < "$_receipt")):"
+        head -n 80 "$_receipt" || true
+    fi
+    log "browser-court: artifacts: $_out"
+    if [ "$_timed" = "yes" ]; then
+        log "browser-court: FAIL: container timed out after ${PIKES_BROWSER_COURT_TIMEOUT}s"
+        return 1
+    fi
+    if [ "$_status" = "0" ]; then
+        log "browser-court: PASS (scope: real unmodified Chromium software-headless scenarios; see summary/receipt; no general browser/Firefox/Electron/nested/physical claim)"
+        return 0
+    fi
+    if [ "$_status" = "10" ]; then
+        log "browser-court: BLOCKED (real Chromium court did not complete; exact blocker in artifacts)"
+        return 3
+    fi
+    if [ "$_status" = "3" ]; then
+        return 3
+    fi
+    log "browser-court: FAIL (exit=$_status)"
+    return 1
+}
+
 cmd_compat_gate() {
     need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
     _self=no; _ref=""; _pks=""; _ev=""
@@ -2468,6 +2675,8 @@ case "$cmd" in
     drm-wb-crash) cmd_drm_wb_crash "$@" ;;
     compat-image) cmd_compat_image "$@" ;;
     compat-court) cmd_compat_court "$@" ;;
+    browser-image) cmd_browser_image "$@" ;;
+    browser-court) cmd_browser_court "$@" ;;
     compat-gate) cmd_compat_gate "$@" ;;
     compat-behavior) cmd_compat_behavior "$@" ;;
     omarchy) cmd_omarchy "$@" ;;
@@ -2610,6 +2819,16 @@ commands:
               typed observation normalization/comparison and fixture-backed
               harness self-test (labeled harness contract only when no real
               reference executed)
+  browser-image [--force]  explicit network phase: build the optional pinned
+              unmodified Chromium browser image layer on top of the primary
+              lab image (does not replace PIKES_IMAGE_TAG)
+  browser-court  offline bounded real unmodified Chromium workload court on
+              the optional pinned browser layer: startup/map/capture,
+              target-bound form fill, native select/custom menu, clipboard
+              wl-paste/wl-copy interop, animation, worker SIGKILL recovery,
+              stale targets, lock rejection and log redaction (software-
+              headless file:// fixture only; NOT Firefox/Electron/nested/
+              physical/general browser compatibility)
   compat-gate [--self-test | --reference PATH --pikes PATH [--behavioral-evidence PATH]]
               fail-closed release compatibility gate: validates observations
               and compat-compare/4 report, classifies rows with semantic/

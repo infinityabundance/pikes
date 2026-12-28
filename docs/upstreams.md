@@ -19,6 +19,7 @@ lab's pinned Cargo cache (`lab/.state/cargo/registry/src/...`).
 | Arch package snapshot | `2026/12/20` | `lab/image.lock` |
 | Lab image (current, D124 real clipboard utility inputs over M1.5) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard`, id `sha256:bb5a270ec4286621e8ffee5c33c520d7f9fe4ceb0984e5cd10ca39e74ed4a139` | `lab/image.lock`; `./lab/run doctor` PASS (`doctor-1798420406`), built `image` network phase with pinned `wl-clipboard 1:2.3.0-1`; supersedes M1.5 `-m1.5-quickshell` (`sha256:6d8af236…`, 358 packages), M1.3 `-m3-layer` (`sha256:dced8cf0…`), M1.1 `-m3-app` (`sha256:05d39d50…`), historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
 | Optional compatibility reference layer (D68, rebuilt on D124 base) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-compat-hyprland0.57.2`, id `sha256:c0bba3291b3d15721bec598f72b3acb9a74143533d7db5ded2c75beaa414b3dd` | `lab/hyprland.lock`, `lab/hyprland-packages.lock`; built by `./lab/run compat-image --force` (`lab/hyprland_image.sh`, explicit bounded network phase, `compat-image-1798419323`) from the primary image; primary `lab/image.lock`/`PIKES_IMAGE_TAG` unchanged |
+| Optional browser workload layer (D134, on D124 base) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-browser-chromium159.0.8154.112`, id `sha256:b5ca6518757d4a1892ca777984dbe000cfed02ab8350d16dfed7396c53617fb8` | `lab/browser.lock`, `lab/browser-packages.lock`; built by `./lab/run browser-image --force` (`lab/browser_image.sh`, explicit bounded network phase, `browser-image-1798461372`) from the primary image; unmodified `chromium 159.0.8154.112-1`; primary/compat pins unchanged |
 | Package manifest (current, M1.5) | 358 packages, sha256 `6211d54da216e8d03b68b70bc39cf00be726f9770865f53c580e8f9b8c553c2e`; **no python**, no `llvm-lit`; includes QEMU `11.1.4-1`, M1.1 `foot 1.29.0-2`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`/`fcft`/`fontconfig`, M1.3 `waybar 0.16.0-3` + `gtk-layer-shell 0.10.1-1` + GTK stack, and M1.5 `quickshell 0.3.2-1` + Qt `qt6-base 6.12.1-2`/`qt6-declarative 6.12.1-1`/`qt6-wayland 6.12.1-1`/`qt6-svg 6.12.1-1` + `pam 1.7.3-1`/`polkit 128-2` (+ Qt6/QML, cpptrace/jemalloc/libpipewire/xcb transitive closure) | `lab/image-packages.lock`; M1.3 334-package `-m3-layer` manifest sha256 `9ba7d0e9…`, M1.1 231-package `-m3-app` `d40badec…`, 223-package `-m2-drm` `b56d0248…`, M2 Step 0 190-package `a1b3ff37…` and 168-package `7bd97da8…` are superseded |
 | Rust toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Arch `rust 1:1.100.1-2`; `cargo-clippy` and `rustfmt` present; **no python**, no node | `./lab/run doctor` PASS |
 | Omarchy source | tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1`, `https://github.com/omacom/omarchy.git` | `lab/omarchy.lock`, `lab/manifest.env`, `./lab/run doctor` PASS |
@@ -469,6 +470,48 @@ extra crate/Python dependency; see the D124 section below.
 - **Non-claims:** no clipboard history/sync/AI/manager, no DnD, no payload
   storage/logging; the allowlist is an executable/uid trust policy, not a
   sandbox against a compromised same-uid allowlisted binary.
+
+### D134 optional pinned Chromium browser layer (`chromium 159.0.8154.112-1`)
+
+- **Optional browser image layer:** built from the pinned primary
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard`
+  (`sha256:bb5a270ec4286621e8ffee5c33c520d7f9fe4ceb0984e5cd10ca39e74ed4a139`)
+  at Arch snapshot `2026/12/20` in the explicit bounded network phase
+  (`./lab/run browser-image --force`, `lab/browser_image.sh`,
+  `browser-image-1798461372`, 11 s, peak 753,729,536 B, oom_kill=0): tag
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-browser-chromium159.0.8154.112`,
+  id `sha256:b5ca6518757d4a1892ca777984dbe000cfed02ab8350d16dfed7396c53617fb8`.
+  Pacman installs only the `chromium` closure: 10 packages added over the
+  359-package primary image (369 total): `chromium 159.0.8154.112-1`,
+  `libva 2.24.1-1`, `libxslt 1.1.45-5`, `libxss 1.2.5-1`, `minizip 1:1.4-1`,
+  `nspr 4.41-1`, `nss 3.135-1`, `openh264 2.7.0-1`, `simdutf 9.3.3-1`,
+  `ttf-liberation 2.1.5-2`. No source build, no Python (script removes/verifies
+  absence), no new Cargo dependency. Primary `PIKES_IMAGE_TAG`/`lab/image.lock`,
+  `lab/image-packages.lock`, and the compat Hyprland pins are unchanged.
+- **Pinned inputs/receipts (`lab/browser.lock`, `lab/browser-packages.lock`):**
+  `chromium_version=159.0.8154.112-1`, observed version line
+  `Chromium 159.0.8154.112 Arch Linux`; `/usr/bin/chromium` wrapper sha256
+  `eaed39c36bdf6ff6ff23f9f5215aaab017e59723b96f27f7fcd5e0be833a172b`
+  (16 KiB), core `/usr/lib/chromium/chromium` sha256
+  `60f2ca04931f7dd6dd7966d92c9ac54cd45f1aa1f1e348f0bd92337915c1807f`
+  (328 MiB; `/usr/lib/chromium` total 423 MiB); `builder_script_sha256`
+  `8f4dacb42bc203da9ddc63da6ed0da47e6c1e90d02279452d4d69808afcda4fa`;
+  package receipt sha256 `c9cfe182…`, browser-package summary sha256
+  `49932d53…`. Recents/fonts remain system-only; no live/latest fetch beyond
+  the pinned snapshot.
+- **Observed bounded result:** `./lab/run browser-court` runs the real
+  unmodified Chromium process on Pikes software-headless in the offline
+  bounded container (`browser-court-1798462657` PASS 9/9, 5,875 ms, peak
+  158,650,368 B, oom_kill=0) with a deterministic local `file://` page
+  (`tests/fixtures/chromium_page.html`), 320x240 output/window, targeted
+  capture/input and worker SIGKILL recovery; see `docs/contracts.md` §45,
+  D134/D135 and `docs/evidence.md`.
+- **Non-claims:** one fixed local file page at 320x240 software-headless
+  only; not Firefox/Electron, not a general browser/desktop/video/Web-Store/
+  GPU/DRM/physical-presentation or physical-input claim. `--no-sandbox` and
+  `--test-type` are test-only flags required by the bounded cap-drop/no-new-
+  privileges container and a Chromium test-mode infobar; neither is a
+  production Pikes configuration.
 
 ### D68 differential compatibility reference inputs (`hyprland 0.57.2-5`)
 

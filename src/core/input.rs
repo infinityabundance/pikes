@@ -32,6 +32,11 @@ use super::{ConnectionId, SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 pub const MAX_KEYS_DOWN: usize = 32;
 /// Maximum pending authority input-serial grants (bounded single-use ring).
 pub const MAX_SERIAL_GRANTS: usize = 32;
+/// Maximum selection updates (clipboard/primary) one genuine user-action
+/// serial may authorize for the same focused connection/seat. Real Chromium
+/// updates primary and clipboard selections with one Ctrl+C serial; popup
+/// grabs still consume a grant strictly once and never share it with selection.
+pub const MAX_SELECTION_SERIAL_USES: u8 = 4;
 /// Maximum simultaneously pressed synthetic pointer buttons tracked for one seat.
 pub const MAX_POINTER_BUTTONS: usize = 16;
 /// Synthetic input coordinates are accepted only in
@@ -133,15 +138,16 @@ impl SerialProvenance {
     }
 }
 
-/// One bounded single-use authorization grant bound to the delivering
-/// connection/surface and seat token. Reusable by popup grabs and future
-/// clipboard or target-bound input operations.
+/// One bounded authorization grant bound to the delivering connection/surface
+/// and seat token. Popup grabs consume it strictly once; selection updates
+/// consume it once per selection request up to `MAX_SELECTION_SERIAL_USES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SerialGrant {
     pub serial: u32,
     pub surface: SurfaceKey,
     pub seat: u32,
     pub provenance: SerialProvenance,
+    selection_uses: u8,
 }
 
 /// Validation failure for a target-bound serial authorization request.
@@ -474,6 +480,7 @@ impl InputState {
             surface,
             seat,
             provenance,
+            selection_uses: 0,
         });
         while self.serial_grants.len() > MAX_SERIAL_GRANTS {
             self.serial_grants.pop_front();
@@ -521,6 +528,9 @@ impl InputState {
         let grant = self.serial_grants[index];
         if !grant.provenance.is_user_action() {
             return Err(SerialAuthError::NotUserAction);
+        }
+        if grant.selection_uses != 0 {
+            return Err(SerialAuthError::Unknown);
         }
         if grant.surface.connection != connection {
             return Err(SerialAuthError::WrongConnection);
@@ -571,7 +581,17 @@ impl InputState {
         if !allowed(grant.surface) {
             return Err(SerialAuthError::TargetNotAuthorized);
         }
-        self.serial_grants.remove(index);
+        if grant.provenance == SerialProvenance::FocusEnterClipboard {
+            self.serial_grants.remove(index);
+            return Ok(grant);
+        }
+        let mut grant = grant;
+        grant.selection_uses = grant.selection_uses.saturating_add(1);
+        if grant.selection_uses >= MAX_SELECTION_SERIAL_USES {
+            self.serial_grants.remove(index);
+        } else {
+            self.serial_grants[index] = grant;
+        }
         Ok(grant)
     }
 
@@ -1565,6 +1585,32 @@ mod tests {
         assert!(input
             .authorize_clipboard_serial(8, ConnectionId(1), seat_a, a, |_| true)
             .is_ok());
+        // Clipboard-only provenance stays rejected for popup grabs even after
+        // it has authorized a selection.
+        assert_eq!(
+            input.authorize_serial(8, ConnectionId(1), seat_a, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        for _ in 1..MAX_SELECTION_SERIAL_USES {
+            assert!(input
+                .authorize_clipboard_serial(8, ConnectionId(1), seat_a, a, |_| true)
+                .is_ok());
+        }
+        assert_eq!(
+            input.authorize_clipboard_serial(8, ConnectionId(1), seat_a, a, |_| true),
+            Err(SerialAuthError::Unknown)
+        );
+        // A genuine user-action serial may authorize a bounded selection burst
+        // (Chromium sets primary+clipboard with one serial), but a popup grab
+        // can never follow a selection use of that serial.
+        input.grant_serial(9, a, seat_a, SerialProvenance::PointerButtonPress);
+        assert!(input
+            .authorize_clipboard_serial(9, ConnectionId(1), seat_a, a, |_| true)
+            .is_ok());
+        assert_eq!(
+            input.authorize_serial(9, ConnectionId(1), seat_a, |_| true),
+            Err(SerialAuthError::Unknown)
+        );
         assert_eq!(
             input.authorize_serial(7, ConnectionId(1), seat_a, |_| true),
             Err(SerialAuthError::NotUserAction)
@@ -1607,6 +1653,7 @@ mod tests {
                 surface: a,
                 seat: seat_a,
                 provenance: SerialProvenance::PointerButtonPress,
+                selection_uses: 0,
             })
         );
         assert_eq!(

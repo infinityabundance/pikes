@@ -6564,9 +6564,13 @@ nested evidence.
   the new position applies only after ack. Reactive popups are reconstrained
   after accepted WM/layout scene changes (new configure; applied on ack).
   `grab` authorizes a non-zero serial through a bounded, reusable **serial
-  provenance/authorization registry** in `src/core/input.rs` (D119:
-  `MAX_SERIAL_GRANTS=32`, single-use `SerialGrant` entries binding serial,
-  destination surface, connection and live bound `wl_seat` token). Each grant
+  provenance/authorization registry** in `src/core/input.rs` (D119/D135:
+  `MAX_SERIAL_GRANTS=32`, `SerialGrant` entries binding serial, destination
+  surface, connection and live bound `wl_seat` token). Popup grabs consume a
+  grant strictly once; legacy clipboard/primary selection may consume a
+  genuine user-action serial at most `MAX_SELECTION_SERIAL_USES=4` times for
+  the same connection/seat/focused surface (real Chromium sets primary and
+  clipboard with one Ctrl+C serial; §40). Each grant
   records provenance: only genuine user actions (`PointerButtonPress`,
   `KeyboardKeyPress`) are user-action serials; key releases are recorded as
   `KeyboardKeyRelease` (the completion half of an already-pressed user key,
@@ -6824,23 +6828,30 @@ nested evidence.
     explicit capability grant, D129/§42).
 - **Legacy clipboard serial grant provenance matrix (D126):** legacy
   `wl_data_device.set_selection` / `zwp_primary_selection_device_v1.set_selection`
-  accepts a single-use serial only when delivered to that connection on the
-  exact bound `wl_seat` token and the requesting connection holds keyboard
-  focus. Accepted for selection are user-action
-  (`KeyboardKeyPress`/`PointerButtonPress`), `KeyboardKeyRelease` (the
-  completion half of an already-pressed user key — real GTK3/Qt6 toolkits use
-  the latest keyboard serial, which for an atomic key tap is the release;
-  never accepted by popup grabs or focus-enter paths), and the narrowly scoped
-  `FocusEnterClipboard` created only from a keyboard `enter` event and only
-  usable for legacy clipboard/primary `set_selection` while that same
-  surface remains the current keyboard focus on that seat/connection. It is
-  single-use, invalidated on focus loss/change, disconnect, seat destruction,
-  lock engage/locked/lost/unlock (`clear_serial_grants` plus focus-enter grant
+  accepts a serial only when delivered to that connection on the exact bound
+  `wl_seat` token and the requesting connection holds keyboard focus. Accepted
+  for selection are user-action (`KeyboardKeyPress`/`PointerButtonPress`),
+  `KeyboardKeyRelease` (the completion half of an already-pressed user key —
+  real GTK3/Qt6 toolkits use the latest keyboard serial, which for an atomic
+  key tap is the release; never accepted by popup grabs or focus-enter paths),
+  and the narrowly scoped `FocusEnterClipboard` created only from a keyboard
+  `enter` event and only usable for legacy clipboard/primary `set_selection`
+  while that same surface remains the current keyboard focus on that
+  seat/connection. `FocusEnterClipboard` remains strictly single-use. A
+  genuine user-action/`KeyboardKeyRelease` serial may authorize a bounded
+  same-action selection burst of at most `MAX_SELECTION_SERIAL_USES=4`
+  updates for the same connection/seat/focused surface (D135: real Chromium
+  updates the primary selection and clipboard selection with the same Ctrl+C
+  serial); after that bound the grant is removed, and a popup grab can never
+  use a serial that has authorized any selection use. All grants are
+  invalidated on focus loss/change, disconnect, seat destruction, lock
+  engage/locked/lost/unlock (`clear_serial_grants` plus focus-enter grant
   clear), and **never** accepted by popup grabs or any other operation (popup
-  grab remains strict user-action-only). Pointer enter (`FocusEnter`),
-  notification, unknown/reused serials, wrong connection/seat/device,
-  unfocused or locked requests are rejected silently (selection unchanged, no
-  error event, no client termination, no other client's grant consumed).
+  grab remains strict user-action-only and strictly single-use). Pointer
+  enter (`FocusEnter`), notification, unknown/over-bound reused serials,
+  wrong connection/seat/device, unfocused or locked requests are rejected
+  silently (selection unchanged, no error event, no client termination, no
+  other client's grant consumed).
   Replacing selection cancels the previous owner's source (`cancelled`) and
   installs the new owner; setting NULL clears ownership (previous source
   cancelled). This lets legacy `wl-copy` work without data-control while
@@ -7445,8 +7456,99 @@ nested evidence.
   agent key tap is the **release** serial. Pikes now tags key releases with
   `SerialProvenance::KeyboardKeyRelease` accepted only by clipboard/primary
   selection (`is_clipboard_action`), never by popup grabs/focus-enter
-  (`is_user_action` unchanged) and still single-use. See D133 and `docs/evidence.md`.
+  (`is_user_action` unchanged); D135 allows a bounded same-action selection
+  burst (max 4) while popup grabs remain strictly single-use. See D133 and
+  `docs/evidence.md`.
 - **Reverse if:** the court drops real processes/connections, fakes application
   oracle logs, weakens popup-grab/focus/serial/lock invariants, claims
   Chromium/Firefox/Electron/nested/physical evidence, leaks raw input text or
   pixels into Pikes logs/responses, or requires new crates/packages/network.
+
+## 45. Optional pinned Chromium browser layer and real Chromium workload court (D134–D135)
+
+- **Layer contract:** `./lab/run browser-image [--force]` is the only network
+  phase for the optional browser workload layer. It verifies the pinned
+  primary image against `lab/image.lock`, builds `chromium 159.0.8154.112-1`
+  from the pinned Arch snapshot `2026/12/20` in a bounded root container
+  (4 GiB/2 CPU/256 PIDs, 1200 s timeout, private home/runtime/out), removes and
+  checks absence of Python, verifies `/usr/bin/chromium --version`, and writes
+  receipts (`packages.txt`, `browser-packages.txt`, `chromium-version.txt`,
+  `binary-sha256.txt`, `sizes.txt`, `build-info.txt`) plus `lab/browser.lock`
+  and `lab/browser-packages.lock` (369 locked packages; 10 added over the
+  359-package primary image). The tag is
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-browser-chromium159.0.8154.112`
+  (id `sha256:b5ca6518757d4a1892ca777984dbe000cfed02ab8350d16dfed7396c53617fb8`,
+  base `sha256:bb5a270e…`). Primary `PIKES_IMAGE_TAG`/`lab/image.lock`/
+  `lab/image-packages.lock` and compat Hyprland pins are unchanged.
+  `./lab/run browser-court` runs offline (`--network=none`) in a bounded
+  `1000:1000` container using the browser image as the test image with the
+  repository read-only and 600 s timeout; missing/mismatched lock/image is
+  SKIP/FAIL before test execution.
+- **Court contract:** ignored single test
+  `tests/browser_court.rs::browser_court_matrix_summary` (`./lab/run
+  browser-court`) launches the real unmodified `/usr/bin/chromium` process
+  (no fixtures replacing Chromium) with a clean env, unique runtime/profile
+  dirs and the deterministic local page `tests/fixtures/chromium_page.html`
+  (`file:///pikes/tests/fixtures/chromium_page.html`, inline CSS/JS, no
+  external resources/fonts/network), `--ozone-platform=wayland`, fixed
+  `320x240` window/output, `--disable-gpu --disable-gpu-compositing` and
+  `--no-sandbox --test-type` (test-only: bounded cap-drop/no-new-privileges
+  container needs `--no-sandbox`; `--test-type` suppresses the unsupported-
+  flag infobar that otherwise shifts the viewport and is never a production
+  Pikes setting). The page owns deterministic controls and updates
+  `document.title` plus a Chromium stderr console sentinel as the
+  application-state oracle; Pikes exposes the bounded untrusted title
+  metadata via `inspect workspace` (not journaled) and otherwise reports
+  only captures/control responses. The court prints the exact Chromium
+  version and launch arguments in summary/artifacts.
+- **Scenarios (all PASS 9/9, `browser-court-1798462657`, elapsed 5,875 ms,
+  peak 158,650,368 B, oom_kill=0):** (1) startup/window map/geometry/capture:
+  one 320x240 toplevel with deterministic path-derived app_id, page-ready
+  title, nonzero PPM P6 capture/hash, no extra windows; (2) target-bound
+  agent form fill/submit: window-local click/type/click updates the page
+  state exactly, `dispatched`/event counts truthful, unrelated fixture gets
+  nothing, content generation changes while geometry generation is stable;
+  (3) native `<select>` popup: click opens a separate Chromium popup layer
+  (capture layers 1→2, scene popup layer rect 16,126,160x50), targeted
+  keyboard Down+Return selects `Beta` and hash changes, windows unchanged;
+  an in-page custom menu pointer selection is also verified; (4) clipboard
+  interoperability: Chromium Ctrl+A/Copy text is read by real `wl-paste
+  --no-newline`, real `wl-copy` text pasted via Ctrl+V updates Chromium,
+  with no raw clipboard text in Pikes status/diagnose/journal/events; (5)
+  continuous animation keeps input accepted, layout generation stable and
+  captures working; (6) presentation-worker SIGKILL mid-task: partial input
+  preserved across the new worker epoch, Chromium PID/connection/`window_id`
+  unchanged, typing completes, Submit and capture work without relaunch and
+  pre-kill clipboard selection still pastes; (7) stale target lifecycle:
+  terminated Chromium window id rejects input/capture with
+  `unknown_window`/`window_gone`, relaunch gets a distinct id, old remains
+  rejected, new target works; (8) lock mid-task: engaging/locked rejects
+  input (`locked`) and capture, Chromium stays alive/connected with state
+  preserved, unlock allows fresh generation input and rejects pre-lock
+  pinned requests `stale_layout_generation`; (9) redaction/no-pixel logging
+  and explicit non-claim labels.
+- **Production compatibility fix (D135):** real Chromium sets both primary
+  and clipboard selections with the same Ctrl+C user-action serial. Pikes'
+  `SerialGrant` remains bounded (`MAX_SERIAL_GRANTS=32`), popup grabs remain
+  strict user-action-only strictly single-use, `FocusEnterClipboard` remains
+  single-use, wrong-connection/seat/target/lock/focus checks are unchanged;
+  genuine user-action serials may authorize at most
+  `MAX_SELECTION_SERIAL_USES=4` selection updates for the same
+  connection/seat/focused surface, then are removed. Unit/integration tests
+  cover bounded reuse, over-bound rejection and popup-grab rejection after
+  selection use. Measured fresh: authority 37,947/38,600 SLOC, stripped
+  3,677,928/3,680,000 B, deployment 4,293,104/4,300,000 B; no ceiling revision.
+- **Non-claims:** software-headless, one fixed local file page, one Chromium
+  version, fixed 320x240 geometry, no general browser/desktop/video/media/
+  Web-Store/drop-in compatibility, no Firefox or Electron, no nested/
+  parent-hidden, no physical GPU/DRM/KMS/scanout or physical input/seat/login
+  evidence. Chromium's own process stderr/console artifact is app-side
+  oracle metadata and may contain the page's test sentinel; Pikes
+  status/diagnose/journal/events/control responses contain no raw typed text,
+  clipboard payload, keycodes, coordinates or pixels.
+- **Reverse if:** the optional layer changes primary/compat pins, adds
+  Python/new crates/network during court execution, weakens sandbox/cap-drop/
+  lock/serial invariants beyond the bounded `--no-sandbox --test-type`
+  test-only rationale, fakes Chromium success from Pikes responses, claims
+  Chromium coverage beyond the executed local file-page scenarios, or leaks
+  raw input/clipboard/pixels into Pikes logs/responses.

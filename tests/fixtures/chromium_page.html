@@ -1,0 +1,171 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>PIKESCHROM|ready=0</title>
+<style>
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #ffffff;
+  font-family: sans-serif;
+  font-size: 14px;
+}
+#name, #submit, #choice, #custom-toggle, #animate, #swatch,
+#custom-menu, #custom-alpha, #custom-beta {
+  position: absolute;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-family: sans-serif;
+  font-size: 14px;
+}
+#name {
+  left: 16px; top: 16px; width: 220px; height: 30px;
+  border: 1px solid #000000; background: #ffffff; color: #000000;
+  padding: 4px;
+}
+#submit {
+  left: 16px; top: 56px; width: 100px; height: 30px;
+  background: #3366cc; color: #ffffff;
+}
+#choice {
+  left: 16px; top: 96px; width: 160px; height: 30px;
+  border: 1px solid #000000; background: #ffffff; color: #000000;
+}
+#custom-toggle {
+  left: 190px; top: 96px; width: 90px; height: 30px;
+  background: #669933; color: #ffffff;
+}
+#custom-menu {
+  display: none;
+  left: 190px; top: 126px; width: 90px; height: 60px;
+  background: #eeeeee; border: 1px solid #000000;
+  z-index: 10;
+}
+#custom-alpha {
+  left: 0; top: 0; width: 88px; height: 29px;
+  background: #dddddd; color: #000000;
+}
+#custom-beta {
+  left: 0; top: 30px; width: 88px; height: 29px;
+  background: #cccccc; color: #000000;
+}
+#animate {
+  left: 16px; top: 136px; width: 100px; height: 30px;
+  background: #993366; color: #ffffff;
+}
+#swatch {
+  left: 130px; top: 136px; width: 150px; height: 60px;
+  background: #202020;
+}
+</style>
+</head>
+<body>
+<input id="name" autocomplete="off" spellcheck="false">
+<button id="submit">Submit</button>
+<select id="choice">
+  <option value="Alpha">Alpha</option>
+  <option value="Beta">Beta</option>
+</select>
+<button id="custom-toggle">Menu</button>
+<div id="custom-menu">
+  <button id="custom-alpha">One</button>
+  <button id="custom-beta">Two</button>
+</div>
+<button id="animate">Animate</button>
+<div id="swatch"></div>
+<script>
+(function () {
+  var input = document.getElementById('name');
+  var submit = document.getElementById('submit');
+  var choice = document.getElementById('choice');
+  var customToggle = document.getElementById('custom-toggle');
+  var customMenu = document.getElementById('custom-menu');
+  var customAlpha = document.getElementById('custom-alpha');
+  var customBeta = document.getElementById('custom-beta');
+  var animateBtn = document.getElementById('animate');
+  var swatch = document.getElementById('swatch');
+  var st = {
+    ready: '0',
+    name: '',
+    submitted: '',
+    choice: choice.value,
+    custom: '',
+    anim: 'off',
+    ticks: 0
+  };
+  function title() {
+    return 'PIKESCHROM|ready=' + st.ready +
+      '|name=' + encodeURIComponent(st.name) +
+      '|submit=' + encodeURIComponent(st.submitted) +
+      '|choice=' + encodeURIComponent(st.choice) +
+      '|custom=' + encodeURIComponent(st.custom) +
+      '|anim=' + st.anim;
+  }
+  function publish() {
+    var t = title();
+    document.title = t;
+    console.log('PIKESCHROM-STATE ' + t);
+  }
+  input.addEventListener('input', function () {
+    st.name = input.value;
+    publish();
+  });
+  submit.addEventListener('click', function () {
+    st.submitted = input.value;
+    publish();
+  });
+  choice.addEventListener('change', function () {
+    st.choice = choice.value;
+    publish();
+  });
+  customToggle.addEventListener('click', function () {
+    customMenu.style.display = (customMenu.style.display === 'block') ? 'none' : 'block';
+  });
+  function pickCustom(value) {
+    st.custom = value;
+    customMenu.style.display = 'none';
+    publish();
+  }
+  customAlpha.addEventListener('click', function () { pickCustom('One'); });
+  customBeta.addEventListener('click', function () { pickCustom('Two'); });
+  var timer = null;
+  animateBtn.addEventListener('click', function () {
+    if (st.anim === 'off') {
+      st.anim = 'on';
+      timer = setInterval(function () {
+        st.ticks++;
+        swatch.style.background = (st.ticks % 2) ? '#cc3311' : '#1166cc';
+      }, 50);
+    } else {
+      st.anim = 'off';
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    }
+    publish();
+  });
+  window.__pikesState = st;
+  window.addEventListener('load', function () {
+    st.ready = '1';
+    function rect(id) {
+      var r = document.getElementById(id).getBoundingClientRect();
+      return id + '=' + Math.round(r.left) + ',' + Math.round(r.top) +
+        ',' + Math.round(r.width) + 'x' + Math.round(r.height);
+    }
+    console.log('PIKESCHROM-PROBE viewport=' + window.innerWidth + 'x' + window.innerHeight +
+      ' outer=' + window.outerWidth + 'x' + window.outerHeight +
+      ' dpr=' + window.devicePixelRatio + ' ' + rect('name') + ' ' + rect('submit') +
+      ' ' + rect('choice') + ' ' + rect('custom-toggle') + ' ' + rect('animate'));
+    publish();
+  });
+})();
+</script>
+</body>
+</html>

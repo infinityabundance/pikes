@@ -9251,3 +9251,163 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   deterministic geometry. Rows for Firefox/Chromium/desktop shell remain
   OPEN/NOT RUN in compatibility docs. Docs edits after the final code/court
   runs were documentation-only.
+
+## Record: D134–D135 optional pinned Chromium layer and real Chromium workload court
+
+- **Scope:** new optional pinned browser image layer
+  (`lab/browser_image.sh`, `PIKES_BROWSER_*`/`PIKES_CHROMIUM_VERSION_PIN` in
+  `lab/manifest.env`, `lab/browser.lock`, `lab/browser-packages.lock`,
+  `./lab/run browser-image [--force]` and `./lab/run browser-court`) plus
+  ignored real unmodified Chromium court
+  `tests/browser_court.rs::browser_court_matrix_summary` with deterministic
+  local page `tests/fixtures/chromium_page.html` (inline HTML/CSS/JS, no
+  external resources/fonts/network). Only the explicit `browser-image`
+  network phase installs packages in a bounded root container; `browser-court`
+  executes offline (`--network=none`) in a bounded `1000:1000` container on
+  the browser image with repository read-only and 600 s timeout. No Python
+  (builder removes/verifies absence), no new Cargo crate; primary
+  `PIKES_IMAGE_TAG`/`lab/image.lock`/`lab/image-packages.lock` and compat
+  Hyprland pins are unchanged.
+- **Pinned browser layer (`browser-image-1798461372` PASS, 11 s, peak
+  753,729,536 B, pids peak 12, oom_kill=0):** base primary image
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard` id
+  `sha256:bb5a270ec4286621e8ffee5c33c520d7f9fe4ceb0984e5cd10ca39e74ed4a139`;
+  browser tag
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-browser-chromium159.0.8154.112`
+  id `sha256:b5ca6518757d4a1892ca777984dbe000cfed02ab8350d16dfed7396c53617fb8`;
+  Arch snapshot `2026/12/20`; `chromium 159.0.8154.112-1` (observed
+  `Chromium 159.0.8154.112 Arch Linux`); 369 locked packages (10 added over
+  the 359-package primary: `chromium`, `libva 2.24.1-1`, `libxslt
+  1.1.45-5`, `libxss 1.2.5-1`, `minizip 1:1.4-1`, `nspr 4.41-1`, `nss
+  3.135-1`, `openh264 2.7.0-1`, `simdutf 9.3.3-1`, `ttf-liberation
+  2.1.5-2`); `/usr/bin/chromium` wrapper sha256
+  `eaed39c36bdf6ff6ff23f9f5215aaab017e59723b96f27f7fcd5e0be833a172b` (16 KiB),
+  core `/usr/lib/chromium/chromium` sha256
+  `60f2ca04931f7dd6dd7966d92c9ac54cd45f1aa1f1e348f0bd92337915c1807f`
+  (328 MiB; `/usr/lib/chromium` total 423 MiB); `builder_script_sha256`
+  `8f4dacb42bc203da9ddc63da6ed0da47e6c1e90d02279452d4d69808afcda4fa`;
+  `lab/browser.lock` written and post-write verified; Python absent.
+- **Essential production fix (D135):** real Chromium sets primary selection
+  and clipboard selection with the **same** Ctrl+C user-action serial. Pikes'
+  prior single-use `SerialGrant` was consumed by primary and rejected
+  clipboard ownership, so `wl-paste` saw no selection. `src/core/input.rs`
+  adds `MAX_SELECTION_SERIAL_USES=4` and a private `selection_uses` counter:
+  genuine user-action serials (including `KeyboardKeyRelease` where
+  `is_clipboard_action` allows it) may authorize a bounded same-action
+  selection burst for the same connection/seat/focused surface and are then
+  removed; over-bound reuse is rejected silently; `FocusEnterClipboard`
+  remains strictly single-use; any selection use prevents a popup grab from
+  consuming that serial and popup grabs remain strictly user-action-only and
+  single-use; owner/connection/seat/focus/target/lock invalidation checks are
+  unchanged. `src/core/input.rs` unit test and
+  `tests/clipboard_selection.rs` updated for bounded reuse/over-bound/popup-
+  grab rejection.
+- **Court launch/scope:** real unmodified `/usr/bin/chromium` as user 1000
+  with clean env (`HOME`/XDG dirs/user-data-dir/disk-cache under
+  `sess.runtime_dir`, `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `LANG/LC_ALL=
+  C.UTF-8`, `TMPDIR=/tmp`, no DISPLAY/DBUS), deterministic page
+  `file:///pikes/tests/fixtures/chromium_page.html`, arguments:
+  `--no-sandbox --test-type --no-first-run --no-default-browser-check
+  --disable-background-networking --disable-component-update --disable-sync
+  --disable-translate --disable-extensions --disable-default-apps
+  --disable-crash-reporter --disable-breakpad --disable-dev-shm-usage
+  --disable-gpu --disable-gpu-compositing --password-store=basic
+  --ozone-platform=wayland --force-device-scale-factor=1
+  --window-size=320,240 --class=pikes-chromium-fixture --app=<page>
+  --user-data-dir=<runtime>/chromium-N/profile --disk-cache-dir=<runtime>/
+  chromium-N/disk-cache --enable-logging=stderr --v=0`.
+  `--no-sandbox` is required by the bounded cap-drop/no-new-privileges
+  container; `--test-type` is needed to suppress Chromium's unsupported-flag
+  infobar that otherwise shrinks the viewport and shifts page coordinates;
+  both are test-only (not production Pikes configuration). Page JS updates
+  `document.title` (`PIKESCHROM|ready=1|name=...|submit=...|choice=...|
+  custom=...|anim=...`, bounded untrusted desktop metadata observed via
+  `inspect workspace`, not journaled) and Chromium stderr console state as the
+  application-state oracle; Chromium stderr is retained as bounded app-side
+  artifacts (`chromium-0.err.log`, `chromium-1.err.log`).
+- **Court result (`browser-court-1798462657` PASS, 9/9 scenario groups, elapsed
+  5,875 ms, peak 158,650,368 B, Chromium RSS 210,316 KiB, oom_kill=0,
+  `chromium_app_id=chrome-__pikes_tests_fixtures_chromium_page.html-Default`,
+  `chromium_capture_dimensions=320x240`, `chromium_startup_layers=1`):**
+  1. Startup/map/geometry/capture: one 320x240 toplevel, page ready title,
+     nonzero PPM P6 capture/hash, no extra windows.
+  2. Target-bound form fill/submit: click input, type `PikesChrom42`,
+     title/console oracle exact; Submit click sets `submit=PikesChrom42`;
+     truthful `dispatched`/event counts, content generation changes,
+     geometry generation stable; unrelated fixture receives no input.
+  3. Native `<select>` popup + custom menu: click opens a separate Chromium
+     popup layer (`layers 1→2`, scene popup `rect=16,126,160x50`, windows
+     unchanged); targeted Down+Return selects `Beta` (`choice=Beta`);
+     in-page custom menu pointer selects `custom=Two`. Native select PASS
+     (no Pikes protocol blocker).
+  4. Clipboard interop: Chromium Ctrl+A/C text read by real `/usr/bin/wl-paste
+     --no-newline` exactly (`ClipChrom99`); real `/usr/bin/wl-copy` text
+     (`PasteFromWl77`) pasted via Ctrl+V updates Chromium input/title; real
+     Chromium `wl_data_device` selection works.
+  5. Continuous animation: page animation toggled on/off; content commits
+     advance content generation while geometry generation stays stable;
+     clicks/keys/submit accepted and capture works.
+  6. Presentation-worker SIGKILL mid-task: partial `Recov` typed, worker
+     SIGKILL with epoch advance; Chromium PID/connection/window_id/key/title
+     unchanged, session/layout generation preserved, old worker epoch not
+     reused; continued typing `ery42` → `Recovery42`, Submit works and
+     capture uses newer worker epoch without relaunching Chromium; pre-kill
+     clipboard selection still pastes after the kill.
+  7. Stale target lifecycle: terminate Chromium; old window_id input/capture
+     rejected `unknown_window`/`window_gone`; relaunch yields different
+     `window_id`, old remains rejected, new input/submit/capture works.
+  8. Lock mid-task: trusted locker engages; targeted input rejects `locked`,
+     capture rejects locked, Chromium stays alive/connected and state
+     preserved; unlock preserves page state, fresh input works, old
+     generation-pinned request rejects `stale_layout_generation`.
+  9. Truthful/redacted evidence: 10 `agent_input` events contain only
+     outcome/input_action/window_id; status/diagnose/journal/events contain no
+     raw typed/clipboard sentinels, keycodes, coordinates or P6 pixels;
+     capture PPM validated; final title includes the sentinel as bounded
+     untrusted metadata; summary explicitly labels software-headless and
+     `firefox=NOT_RUN electron=NOT_RUN nested_parent_hidden=NOT_RUN
+     physical_gpu_presentation=NOT_RUN general_browser_compatibility=NOT_RUN`.
+- **Validation commands (all `./lab/run`, serial, bounded):**
+  - `./lab/run doctor` (initial session `doctor-1798461188` **PASS**: 4 GiB
+    RAM, 0 swap, 2 CPUs, 256 PIDs, pinned image/rustc/Omarchy locks, no
+    non-loopback network, no Python; Docker root free ~20.7 GiB).
+  - `./lab/run browser-image --force` `browser-image-1798461372` **PASS**
+    (details above; primary image unchanged).
+  - `./lab/run fmt` `fmt-1798462367` **PASS** and
+    `fmt-1798462428` **PASS** (after test edit); `./lab/run clippy`
+    `clippy-1798462372` **PASS** and `clippy-1798462644` **PASS** (final).
+  - `./lab/run browser-court` `browser-court-1798462657` **PASS** (details
+    above; final run after lab/run summary receipt fix).
+  - `./lab/run test` `test-1798462432` **PASS**: **394 passed, 0 failed,
+    38 ignored** (previous 37 ignored + new ignored `browser_court`).
+  - `./lab/run budget` `budget-1798462580` **PASS**
+    (`budget_verdict=PASS`): authority **37,947/38,600 SLOC in 42 files**
+    (653 headroom), renderer 1,943/1,980, nested 1,214/1,225, adapter
+    1,599/1,600, deployment **42,703/43,400**; unstripped authority
+    **33,114,944/33,500,000 B**, stripped **3,677,928/3,680,000 B** (2,072 B
+    headroom), combined deployment **4,293,104/4,300,000 B** (6,896 B),
+    deps 64 normal/70 all/125 lock; ready RSS 4,936/6,144 KiB; ready/idle/
+    perf/arena targets PASS. An earlier serial attempt `budget-1798462499`
+    passed all SLOC/binary ceilings but failed six perf-court timing targets
+    under transient host load; immediate rerun passed all perf targets. No
+    `lab/budgets.env` ceiling revision (SLOC +16, stripped +48 B within
+    unchanged ceilings).
+  - `./lab/run footprint` `footprint-1798462554` **PASS**
+    (`budget_verdict=yes`): unstripped 33,114,944 B, stripped 3,677,928 B,
+    adapter 2,074,800/615,176 B, deployment 4,293,104 B, baseline RSS
+    4,800/6,144 KiB, hook strings absent, production hook flags rejected,
+    no Lua linkage.
+  - Regression courts after production fix (fresh, serial, all **PASS**):
+    `agent-input-court-1798462557`, `real-apps-court-1798462559` (10/10,
+    GTK3 3.24.52/Qt6 6.12.1), `capture-court-1798462564`,
+    `lock-court-1798462566` (4/4), `clipboard-court-1798462576` (wl-clipboard
+    2.3.0 roundtrip/clear/watch/legacy PASS).
+- **Explicit non-claims:** Pikes software-headless only, one real unmodified
+  Chromium process/version, one fixed local `file://` page, fixed 320x240
+  geometry, targeted control input/capture. Not Firefox/Electron/nested/
+  parent-hidden, not physical GPU/DRM/KMS/scanout or physical input/seat/login,
+  not general browser compatibility, browser chrome, video/media, Web Store,
+  extensions, site compatibility or production `--no-sandbox` configuration.
+  Chromium console/stderr artifacts contain app-side test page state; Pikes
+  status/diagnose/journal/events/control responses stay redacted. Docs edits
+  after final code/court runs were documentation-only.
