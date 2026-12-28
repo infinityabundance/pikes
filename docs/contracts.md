@@ -7662,6 +7662,13 @@ nested evidence.
 
 ## 46. Dedicated extended primitives campaign (`./lab/run primitives-campaign`, D136)
 
+> **Schedule superseded by D152 (§62):** this §46 D136 four-court schedule
+> (input 30k/capture 25k/clipboard 25k/lock_hidden 20k) remains the historical
+> contract record. D152 keeps the 100,000-recovery union and rebalances it to
+> five 20,000-recovery sub-courts by adding `boundary_shell_protocols` for the
+> D146–D151 boundaries; the full revised 100,000 run is **NOT YET RUN**
+> (bounded smoke only). See §62 for the revised schedule/receipt/invariants.
+
 The dedicated primitives campaign is a separately invoked, `#[ignore]`
 integration target (`tests/primitives_campaign.rs`, `./lab/run
 primitives-campaign`) that runs **100,000** deterministic seeded recoveries
@@ -9118,3 +9125,90 @@ accelerated paths.
   no physical GPU/DRM/input/seat/login; software-headless 320x240 only; no
   full Omarchy shell/desktop certification; full
   `behavior.global_shortcuts.workflow` certification remains OPEN.
+
+## 62. Extended primitives campaign schedule with `boundary_shell_protocols` (D152 part 1; full 100,000 run NOT YET RUN)
+
+- **Scope / dependency boundary.** Test/docs-only revision of
+  `tests/primitives_campaign.rs`, `tests/common/surface.rs` (reset stale
+  focus-grab cleared count when a protocol id is reused for a new grab
+  object) and `lab/run` help text; D152 docs. No production `src/`,
+  dependency or `Cargo.lock` change; test-only code has no production budget
+  impact. The campaign remains `#[ignore]`, invoked only through
+  `./lab/run primitives-campaign` with the existing `lab-hooks` release
+  build and bounded-container rules (§46); the command/options do not change.
+- **Revised schedule (union exactly 100,000; one worker SIGKILL/recovery per
+  iteration):**
+
+  | Sub-court | Recoveries | Focus |
+  |---|---:|---|
+  | `primitive_input` | 20,000 | Existing D136 input invariants/logic unchanged (target-bound pointer/key actions, rejects, paused-recovery delivery, layout bump, redaction). |
+  | `primitive_capture` | 20,000 | Existing D136 capture invariants/logic unchanged (hierarchy memfd oracle, rejects/lock/hidden, recovering unavailable, leaks/FD/RSS). |
+  | `primitive_clipboard` | 20,000 | Existing D136 clipboard invariants/logic unchanged (serial bounds, wrong conn/seat, focus grants, lock, recovery, redaction). |
+  | `primitive_lock_hidden` | 20,000 | Existing D136 lock/hidden invariants/logic unchanged (engaging/locked cycles, kills, frames, unlock restore, stale rejects). |
+  | `boundary_shell_protocols` | 20,000 | D146–D151 boundaries: foreign toplevel v3 handles/events/controls/closed; Hyprland mapping exact address/one-shot/closed/stale failed/wrong-client fail-closed; focus grab whitelist active/clear/inside/outside/motion/keyboard/destroy/replace/lock; global shortcuts registration+adapter global binding paired triggers/unknown/unrelated/duplicate/bounds/cleanup/recovery; layer input regions empty/add/subtract/clear/committed updates; occasional lock transition with grab clear, shortcut suppression, foreign refusal, kill while locked and connection-preserving restore. |
+
+  Court ids remain 31–34; new court id is 35. Existing sub-court code and
+  assertions are unchanged except counts, seed partition/header/receipt
+  expectations. Seed is `SplitMix64(mix64(BASE_SEED ^ (court_id * const +
+  global_index * const)))`. Sharding uses the implementation's contiguous
+  range `[total*shard/shards, total*(shard+1)/shards)` over each court's
+  ordered schedule (`PIKES_PRIMITIVES_SHARD`/`SHARDS` default 0/1).
+  `PIKES_PRIMITIVES_MAX_SECONDS` still stops cleanly with an `INCOMPLETE`
+  non-zero receipt; receipt filename remains
+  `primitives-campaign-shard-<S>-of-<N>.json` with
+  `campaign_total_recoveries=100000` and per-court latency/trend/counters.
+  Receipt additionally includes `boundary_counters_total` summing every new
+  `boundary_*` counter across courts; console lines remain bounded
+  `PIKES-PRIMITIVES ...` plus the final campaign summary. Receipts do not
+  include raw payloads/keycodes/coordinates/pixels.
+- **New-court branch contract.** Deterministic periodic/global-index branches
+  ensure every shard length ≥256 and the full union hit all branches: every
+  16th index runs a temp WM window close-request/unmap-or-destroy `closed`
+  plus stale closed-handle ignore and a lock transition; every 32nd runs a
+  stopped-wlr-manager stale mapping `failed`, a cross-connection/foreign
+  mapping injection rejected fail-closed, and a temporary `omarchy:absent`
+  shortcut trigger with alternating destroy/disconnect cleanup; every 64th
+  tries duplicate `omarchy:menu.root` (`already_taken` 0); every 256th
+  registers 64 shortcuts then expects 65th capacity error 2; every 4th
+  exercises cleared-default input region; every seeded iteration exercises
+  focus-grab inside/outside/motion/keyboard and lock-free grab recovery plus
+  seeded foreign title/app_id/focus/workspace/fullscreen/activate actions.
+  All temporary clients are dropped and active connections/base ids/
+  `accepted_connections` return to the long-lived set before each worker
+  kill; long-lived client events are drained to avoid disconnects. Mapping
+  closed/stale handles return `failed`; cross-client/foreign handle injection
+  is rejected fail-closed with no address (Wayland object ids are
+  connection-scoped; authority `same_client` rejection remains defensive).
+- **Invariants / acceptance.** Every iteration performs exactly one real
+  presentation-worker SIGKILL/recovery (non-lock: idle or paused restore;
+  lock transition: idle kill while locked), verifies new epoch/running and
+  unchanged base connection ids + expected accepted count, preserves
+  authority window ids, foreign handle identity/counts/no churn, mapping
+  addresses, layer keys/committed input region, grab active state (non-lock),
+  shortcut registration, and lock phase. All existing zero-invariant totals
+  (`forbidden_frames`, `reconnect_events`, `raw_leak_events`,
+  `wrong_target_events`, `stale_completion_accepts`) remain 0; new positive
+  check counters cover stale/duplicate/wrong-target/reconnect/leak/cleanup
+  checks. FD bounds remain constant within ±4 and RSS span/growth within
+  recorded per-court bounds after warmup. A shard `PASS` requires
+  completed==expected and all zero invariants 0; union of four 20,000-split
+  shards must be exactly 100,000.
+- **Evidence / status.** Bounded smoke only in D152 part 1:
+  `primitives-campaign-1798498439` shard 0/100 **PASS 1,000/1,000** (200 per
+  court; wall 14,109 ms, container peak 575,184,896 B, oom 0; boundary court
+  898 ms, FD 27–27, RSS span/growth 100/100 KiB; all new branch counters
+  nonzero, all zero invariants 0), `shell-1798498474` focused compile PASS,
+  `fmt-1798498419` PASS, `clippy-1798498422` PASS, `test-1798498478` 508/0/45.
+  **FULL 100,000-recovery run NOT YET RUN / pending part 2** (planned four
+  serial shards `--shards 4 --shard S --timeout 3600`, 5,000/sub-court per
+  shard, 25,000/shard, union 100,000); budget/footprint NOT RUN (test/docs
+  only, production `src/` unchanged). See `docs/evidence.md` D152 and
+  `docs/decisions.md` D152.
+- **Non-claims.** Same headless software-worker/synthetic Wayland client/
+  real authority path scope as §46; no physical GPU/DRM/KMS/scanout/input/
+  seat/login, no real toolkit/browser, no nested parent-hidden placement, no
+  accelerated/device-loss/authority-crash claim; paused-restore timings
+  include harness hold. No new protocol version, general Hyprland dispatch/
+  Lua, arbitrary commands, `hyprctl` or `ext-idle-notify-v1`; foreign
+  toplevel v3 only; focus-grab/global-shortcut/lock branches are bounded
+  authority subsets.

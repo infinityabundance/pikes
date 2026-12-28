@@ -977,6 +977,9 @@ impl SurfaceClient {
         let id = grab.id().protocol_id();
         self.focus_grabs.insert(label, grab);
         self.focus_grab_ids.insert(label, id);
+        // Protocol ids are reused after destroy; a fresh grab object starts
+        // with a zero cleared count.
+        self.state.focus_grab_clears.remove(&id);
         self.flush()
     }
 

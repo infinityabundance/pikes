@@ -9414,6 +9414,13 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 
 ## Record: D136 dedicated extended primitives campaign (100,000 seeded recoveries across input/capture/clipboard/lock-hidden boundaries)
 
+> **Historical schedule; superseded by D152:** D136's four-sub-court split
+> (30k/25k/25k/20k) and its full-run evidence below remain unchanged as the
+> historical record. D152 rebalances the same 100,000-recovery union to five
+> 20,000 sub-courts (adding `boundary_shell_protocols` for D146–D151
+> boundaries); the full revised 100,000 run is **NOT YET RUN** (bounded smoke
+> only). See D152 evidence at the end of this document.
+
 - **Scope:** new ignored integration campaign `tests/primitives_campaign.rs`
   and `./lab/run primitives-campaign` (contract §46, D136) running exactly
   **100,000** seeded recoveries, one presentation-worker `SIGKILL`/recovery
@@ -11108,3 +11115,81 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full
   Omarchy shell/desktop or general compatibility certification; full
   `behavior.global_shortcuts.workflow` certification remains OPEN.
+
+## Record: D152 extended 100,000-recovery primitives campaign schedule — `boundary_shell_protocols` added (FULL 100,000 RUN NOT YET RUN; bounded smoke only)
+
+- **Scope (test/docs only):** revise `tests/primitives_campaign.rs` to the
+  D152 five-sub-court schedule totaling exactly **100,000** recoveries:
+  `primitive_input` 20,000, `primitive_capture` 20,000,
+  `primitive_clipboard` 20,000, `primitive_lock_hidden` 20,000 and new
+  `boundary_shell_protocols` 20,000 (court id 35; existing court ids/logic/
+  assertions unchanged). The new court adds real Wayland client fixtures and
+  checks for `zwlr_foreign_toplevel_manager_v1` v3,
+  `hyprland_toplevel_mapping_v1`, `hyprland_focus_grab_v1`,
+  `hyprland_global_shortcuts_v1` + adapter global bindings, layer input
+  regions, occasional lock transitions, all across one presentation-worker
+  SIGKILL/recovery per iteration. Receipt adds `boundary_counters_total`
+  aggregate counters and keeps per-court counters/zero invariants. Test-only
+  `tests/common/surface.rs` resets stale focus-grab cleared counts on reused
+  protocol ids; `lab/run` help text updates counts. No production `src/`,
+  dependency or `Cargo.lock` change; test-only code excluded from budgets.
+- **Validation commands/artifacts (serial, bounded `./lab/run` only):**
+  - focused compile `./lab/run shell -- sh -c 'cargo test --locked
+    --offline --features lab-hooks -j 2 --test primitives_campaign
+    --no-run'` `shell-1798498474` **PASS**;
+  - `./lab/run fmt` `fmt-1798498419` **PASS**;
+  - `./lab/run clippy` `clippy-1798498422` **PASS**;
+  - bounded smoke `./lab/run primitives-campaign --shards 100 --shard 0
+    --max-seconds 120 --timeout 900` `primitives-campaign-1798498439`
+    **PASS 1,000/1,000** (200 per sub-court; release+lab-hooks; wall
+    14,109 ms, container peak 575,184,896 B, `oom_kill=0`; receipt
+    `primitives-campaign-shard-0-of-100.json`);
+  - `./lab/run test` `test-1798498478` **PASS 508 passed / 0 failed /
+    45 ignored** (unchanged default/ignored counts).
+  - `./lab/run budget` / `./lab/run footprint` **NOT RUN**: test/docs-only,
+    production `src/` unchanged and tests excluded from budgets; D150/D151
+    measured ceilings remain current baseline (authority 41,137/41,200 SLOC
+    in 46 files, deployment 50,054/50,200 SLOC, deps 64/70/125; binary/RSS
+    ceilings unchanged).
+- **Bounded smoke detail (`primitives-campaign-1798498439`, shard 0/100):**
+  per-court completed 200/200 PASS; `boundary_shell_protocols` wall 898 ms,
+  detect_us p50/p95/p99/max 426/1,065/1,116/1,418, recover_us
+  1,365/2,451/2,532/2,861, verify_after_detect_us 951/1,517/1,684/1,774,
+  FD 27–27, RSS 6,136–6,236 KiB (span 100, growth 100, 180 samples); all
+  courts zero `forbidden_frames`, `reconnect_events`, `raw_leak_events`,
+  `wrong_target_events`, `stale_completion_accepts`. New court counters:
+  `boundary_recoveries` 200; foreign initial events 2/titles 263/appids 56/
+  states 253/activate 29/close 13/closed 13/stale ignored 13/fullscreen 21/
+  workspace 26/recovery 200; mapping ok 400/one-shot 400/recovery 200/
+  cleanup 420/failed 20 (closed 13, stale 7)/wrong-client rejected 7;
+  grab activate 213/inside pass 200/motion no-clear 200/keyboard 200/outside
+  clear 123/commit clear 15/surface-destroy clear 12/grab destroy 38/
+  replacement 24/lock clear 13/recovery 187/cleanup 200; shortcut adapter
+  install 1/register 1/pressed 420/released 407/timestamps 420/unknown target
+  no-event 200/unrelated chord no-event 200/duplicate release 50/duplicate
+  rejected 4/bounds rejected 1/lock suppressed 13/destroy cleanup 4/
+  disconnect cleanup 3/recovery 200; region empty click-through 250/add hit
+  200/subtract hole 200/commit update 400/clear whole 50/recovery 200; lock
+  transitions 13 with grab-cleared/shortcut-suppressed/foreign-refused/
+  kills-locked/stale-cleanup/restore/connection-preserved 13 each;
+  no-stale/duplicate/wrong-target/reconnect/leak/cleanup checks 200 each.
+  (`shortcut_pressed` exceeds `shortcut_released` by 13 because each lock
+  transition deliberately leaves one pre-lock press unpaired to prove lock
+  release-pairing cleanup/no stray release after unlock.) Smoke unions:
+  200×5 = 1,000; full-run union remains five 20,000 = 100,000.
+- **Explicit FULL RUN status:** **NOT YET RUN / pending part 2.** Planned
+  part 2: four serial release shards `--shards 4 --shard S --timeout 3600`
+  (`S=0..3`: 5,000 per sub-court/shard, 25,000/shard, union 100,000), with
+  per-shard receipts, counter union and FD/RSS trends recorded; no full
+  100,000-recovery PASS is claimed in D152 part 1.
+- **Non-claims:** headless software presentation worker, synthetic real
+  Wayland client fixtures, real authority path only; no physical GPU/DRM/
+  KMS/scanout/presentation/input/seat/login, no real toolkit/browser or
+  nested parent-hidden placement, no accelerated path/device loss/authority
+  crash claims; paused-restore timings include harness hold. Mapping
+  closed/stale handles return `failed`; cross-connection/foreign handle
+  injection is rejected fail-closed without an address (counted
+  `boundary_mapping_wrong_client_rejected`). No new protocol versions or
+  general Hyprland dispatch/Lua/`hyprctl`/`ext-idle-notify-v1` claims; the
+  new court remains a bounded authority subset. See `docs/decisions.md` D152,
+  `docs/contracts.md` §62 and `docs/architecture-budget.md` D152.

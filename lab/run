@@ -2976,8 +2976,9 @@ commands:
               receipts under lab/artifacts)
   primitives-campaign [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
               run a deterministic resumable shard of the dedicated 100,000-recovery
-              primitives campaign (primitive_input 30k, primitive_capture 25k,
-              primitive_clipboard 25k, primitive_lock_hidden 20k) compiled with
+              primitives campaign (primitive_input 20k, primitive_capture 20k,
+              primitive_clipboard 20k, primitive_lock_hidden 20k,
+              boundary_shell_protocols 20k; D152 schedule) compiled with
               lab-hooks; release build by default; receipts under lab/artifacts
   oom-court   run a disposable tiny-budget cgroup OOM classification court
   reserve-selftest  test the budget/headroom formula with mocked small hosts

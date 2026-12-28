@@ -1630,3 +1630,42 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   dispatch/Lua, arbitrary commands, `hyprctl` or `ext-idle-notify-v1`; no
   physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full
   Omarchy shell/desktop certification or general compatibility certification.
+
+### D152 schedule revision (extended primitives campaign `boundary_shell_protocols`, test/docs only; full 100,000 run NOT YET RUN)
+
+- **Scope:** `tests/primitives_campaign.rs` rebalanced from four to five
+  20,000-recovery sub-courts (still exactly 100,000 union): existing
+  `primitive_input`/`primitive_capture`/`primitive_clipboard`/
+  `primitive_lock_hidden` reduced to 20,000 each with logic/assertions
+  unchanged, plus new `boundary_shell_protocols` 20,000 (court id 35)
+  exercising D146–D151 foreign-toplevel/mapping/focus-grab/global-shortcut/
+  layer-input-region/lock boundaries with real Wayland clients and one
+  presentation-worker SIGKILL/recovery per iteration. Test-only
+  `tests/common/surface.rs` resets stale focus-grab cleared counts on reused
+  protocol ids and `lab/run` help text updates counts; receipt adds
+  `boundary_counters_total`. No production `src/`, dependency, protocol or
+  `Cargo.lock` change; test-only code has no production/binary budget impact.
+- **Budget/footprint:** **NOT RUN** because only test/doc files changed and
+  no production/binary artifact is affected; tests are excluded from
+  production SLOC/binary budgets. D150/D151 measured production ceilings
+  remain the current baseline: authority **41,137/41,200 SLOC** in 46 files,
+  deployment **50,054/50,200 SLOC**, adapter Rust 3,506/3,550, Lua shim
+  777/800, deps 64 normal / 70 all / 125 lock; unstripped authority
+  35,371,792/35,650,000 B, stripped 4,039,720/4,100,000 B, deployment
+  stripped 5,149,344/5,185,000 B, ready RSS 4,780/6,144 KiB, baseline
+  4,732/6,144 KiB, idle CPU 0 ns/ctx 0.
+- **Validation:** `fmt-1798498419` PASS; `clippy-1798498422` PASS; focused
+  `shell-1798498474` PASS (release/debug compile with `lab-hooks`); bounded
+  smoke `primitives-campaign-1798498439` **PASS 1,000/1,000** across five
+  courts (200 each, shard 0/100, wall 14,109 ms, container peak 575,184,896
+  B, `oom_kill=0`; boundary court wall 898 ms, FD 27–27, RSS span/growth
+  100/100 KiB, all branch counters nonzero, zero invariants 0); default
+  `test-1798498478` **508 passed / 0 failed / 45 ignored** (unchanged).
+  **FULL 100,000-recovery run NOT YET RUN** (part 2: four serial release
+  shards, 25,000/shard). See `docs/decisions.md` D152,
+  `docs/evidence.md` D152 and `docs/contracts.md` §62.
+- **Non-claims:** same headless software-worker/synthetic-Wayland-client/
+  real-authority scope; no physical GPU/DRM/KMS/scanout/input/seat/login,
+  no real toolkit/browser, no nested parent-hidden placement, no accelerated/
+  device-loss/authority-crash claim; no new protocol version or general
+  Hyprland dispatch/Lua/`hyprctl`/`ext-idle-notify-v1` claim.

@@ -8591,6 +8591,14 @@ integration or model is implemented.
 
 ## D136 — Dedicated extended primitives campaign (100,000 seeded recoveries across input/capture/clipboard/lock-hidden boundaries)
 
+> **Schedule superseded by D152:** the four-sub-court allocation below
+> (`primitive_input` 30,000 / `primitive_capture` 25,000 /
+> `primitive_clipboard` 25,000 / `primitive_lock_hidden` 20,000) and its
+> D136 run remain the historical record. D152 keeps the 100,000-recovery
+> union and rebalances it to five 20,000 sub-courts, adding
+> `boundary_shell_protocols` for the D146–D151 boundaries; the full revised
+> 100,000 run is **NOT YET RUN** (bounded smoke only). See D152 below.
+
 - **Context:** the control-plane v5 agent primitives (`input`, `capture`),
   bounded clipboard/primary selection and lock/hidden-workspace handling added
   security/resource-ownership boundaries (authorization/capability checks,
@@ -10470,3 +10478,105 @@ integration or model is implemented.
   physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full
   Omarchy shell/desktop or general compatibility certification; full
   `behavior.global_shortcuts.workflow` certification remains OPEN.
+
+## D152 — Extended 100,000-recovery primitives campaign with `boundary_shell_protocols` (schedule revision; full run pending)
+
+- **Context:** since D136, authority boundaries for
+  `zwlr_foreign_toplevel_manager_v1` v3 (D146), layer/layer-popup
+  `wl_surface.set_input_region` (D147), `hyprland_toplevel_mapping_v1`
+  (D148), `hyprland_focus_grab_v1` (D149),
+  `hyprland_global_shortcuts_v1` + typed global bindings (D150) and the
+  combined real-shell shortcut court (D151) were added. The reviewer
+  requires the next full 100,000-recovery campaign to exercise these
+  security/resource-ownership boundaries as well as the original four
+  primitives. The D136 historical schedule/evidence remains intact.
+- **Decision (schedule revision, still exactly 100,000 union):** rebalance
+  `tests/primitives_campaign.rs` to five 20,000-recovery sub-courts:
+  `primitive_input` 20,000, `primitive_capture` 20,000,
+  `primitive_clipboard` 20,000, `primitive_lock_hidden` 20,000, and new
+  `boundary_shell_protocols` 20,000 (court id 35; existing court ids 31–34
+  and all existing sub-court logic/assertions unchanged; only counts, seed
+  partition, header and receipt expectations change). The new court uses one
+  long-lived WM-enabled session per shard with real Wayland clients and one
+  real presentation-worker SIGKILL/recovery per iteration (`SplitMix64` seed
+  from court id 35 + global schedule index; contiguous `[total*shard/shards,
+  total*(shard+1)/shards)` partition per implementation). Every iteration
+  performs: real `zwlr_foreign_toplevel_manager_v1` v3 handle initial/event
+  checks, seeded title/app_id/focus/workspace/fullscreen/activate changes
+  with exact events+done, occasional temp-window close request/unmap/destroy
+  `closed` plus stale closed-handle request ignore, durable handle identity
+  across recovery; real `hyprland_toplevel_mapping_v1` exact hi/lo
+  `0x<window_id>` mapping, one-shot cleanup and recovery mapping, periodic
+  closed/stale-handle `failed` outcomes and cross-connection/foreign-handle
+  injection rejected fail-closed without an address; real
+  `hyprland_focus_grab_v1` active/inside/outside-pointer/motion/keyboard
+  checks, grab/surface destroy, commit-empty and second-grab replacement,
+  active grab preservation across recovery and lock clearing; real
+  `hyprland_global_shortcuts_v1` registration plus adapter-installed bounded
+  table (`rec 64 57 global omarchy:menu.root`, `rec 64 51 global
+  omarchy:absent`), paired pressed/released timestamps, unknown/unrelated
+  chord suppression, duplicate `already_taken` and 64+1 bound rejection,
+  destroy/disconnect cleanup, lock suppression/stale-release cleanup and
+  post-recovery triggering; mapped layer `wl_surface.set_input_region`
+  empty click-through, committed add/subtract/clear and state-only focus
+  updates plus recovery preservation; occasional (every 16th global index)
+  lock transition proving grab clear, shortcut suppression, foreign handle
+  deactivation/control refusal, worker kill while locked, unlock restore,
+  stale release-pairing cleanup and connection identity. Counters cover
+  every branch and the receipt adds `boundary_counters_total`; zero
+  invariant totals remain enforced. Test-only helper changes:
+  `tests/common/surface.rs` resets stale focus-grab `cleared` count when a
+  protocol id is reused for a fresh grab object; `lab/run` help text updates
+  the schedule counts. No production `src/`, dependency or `Cargo.lock`
+  change.
+- **Validation (bounded, serial, `./lab/run` only):** focused compile
+  `shell-1798498474` PASS; `fmt-1798498419` PASS; `clippy-1798498422` PASS;
+  bounded smoke
+  `./lab/run primitives-campaign --shards 100 --shard 0 --max-seconds 120
+  --timeout 900` `primitives-campaign-1798498439` **PASS 1,000/1,000**
+  (200 per sub-court, release+lab-hooks; wall 14,109 ms, container peak
+  575,184,896 B, pids peak 10, `oom_kill=0`; `boundary_shell_protocols`
+  wall 898 ms, detect µs 426/1,065/1,116/1,418 p50/p95/p99/max, recover µs
+  1,365/2,451/2,532/2,861, verify-after-detect µs 951/1,517/1,684/1,774,
+  FD 27–27, RSS 6,136–6,236 KiB span/growth 100/100 over 180 samples;
+  all zero invariants 0; every new branch counter nonzero: foreign titles
+  263/appids 56/states 253/activate 29/close 13/closed 13/stale-ignored 13/
+  fullscreen 21/workspace 26/recovery 200; mapping ok 400/one-shot 400/
+  recovery 200/cleanup 420/closed-failed 13/stale-failed 7/wrong-client
+  rejected 7; grab activate 213/inside 200/motion 200/keyboard 200/outside
+  clear 123/commit clear 15/surface-destroy clear 12/destroy 38/replace 24/
+  lock clear 13/recovery 187/cleanup 200; shortcut adapter install 1/register
+  1/pressed 420/released 407/timestamps 420/unknown 200/unrelated 200/
+  duplicate-release 50/duplicate-rejected 4/bounds 1/lock-suppressed 13/
+  destroy-cleanup 4/disconnect-cleanup 3/recovery 200; region empty 250/
+  add 200/subtract 200/commit-update 400/clear 50/recovery 200; lock
+  transitions 13 with grab-clear/shortcut-suppress/foreign-refused/
+  kill-locked/stale-cleanup/restore/connection-preserved 13 each; no-stale/
+  duplicate/wrong-target/reconnect/leak/cleanup checks 200 each).
+  `./lab/run test` `test-1798498478` **PASS 508 passed / 0 failed /
+  45 ignored** (default suite and ignored count unchanged from D151).
+  Budget/footprint **NOT RUN** (test/docs-only; production `src/` unchanged
+  and tests excluded from budgets; D150/D151 production ceilings remain the
+  current baseline).
+- **FULL 100,000-RECOVERY RUN: NOT YET RUN.** Part 1 records only the
+  revised schedule and bounded smoke. Part 2 will run four serial release
+  shards `./lab/run primitives-campaign --shards 4 --shard S --timeout 3600`
+  (`S=0..3`, 5,000 per sub-court per shard = 25,000/shard; union 100,000),
+  record per-shard receipts/artifacts/counters and update docs with full
+  evidence; no full-run PASS is claimed here.
+- **Non-claims:** same headless software-worker/synthetic-Wayland-client/
+  real-authority path scope as D136; no physical GPU/DRM/KMS/scanout/
+  presentation/input/seat/login, no real toolkit/browser in this campaign,
+  no nested parent-hidden placement, no accelerated path or device-loss/
+  authority-crash claim; paused-restore latencies include harness hold.
+  Mapping wrong-client injection is rejected fail-closed by Wayland object
+  scoping/client handling without returning an address (closed/stale handles
+  return `failed`); foreign handles use v3 only (no maximize/minimize/
+  geometry/icon/parent state); focus-grab and global-shortcut campaigns do
+  not add protocol versions or general Hyprland dispatch/Lua/
+  `ext-idle-notify-v1` claims.
+- **Reverse if:** shard receipts no longer sum to the 100,000 union or the
+  five 20,000 split, any iteration skips worker SIGKILL/recovery or a named
+  boundary branch, any zero-invariant counter becomes nonzero, wrong-target/
+  stale/duplicate/reconnect/leak behavior is accepted, post-warmup FD/RSS
+  trends grow unboundedly, or test-only helpers leak across shards.

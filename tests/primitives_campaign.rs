@@ -9,7 +9,7 @@
 //!
 //! Sub-courts (the union totals exactly 100,000 scheduled recoveries; each
 //! iteration performs one presentation-worker SIGKILL/recovery):
-//! - `primitive_input` (30,000): authorized target-bound pointer/key actions on
+//! - `primitive_input` (20,000): authorized target-bound pointer/key actions on
 //!   two real tiled Wayland clients, truthful dispatched/status/generation
 //!   metadata, wrong-session/old-layout/unknown-window/out-of-bounds/
 //!   not-focused/wrong-version/invalid-action/hidden-workspace rejections with
@@ -17,14 +17,14 @@
 //!   recovery, stable window ids/connection ids/accepted connections across
 //!   recovery, follow-up targeted delivery after recovery, and a post-recovery
 //!   layout bump proving pre-kill generation-pinned requests reject.
-//! - `primitive_capture` (25,000): authorized per-window hierarchy capture via
+//! - `primitive_capture` (20,000): authorized per-window hierarchy capture via
 //!   out-of-band memfd/SCM_RIGHTS with exact PPM oracle verification,
 //!   `fresh_worker`/new-epoch metadata, stale session/layout, unknown/destroyed/
 //!   unmapped/invalid targets, hidden-workspace capture with retained hierarchy
 //!   and hidden input rejection, occasional lock rejection, recovering-worker
 //!   `capture_unavailable` (no fabricated pixels/fd), post-recovery capture
 //!   with the new `worker_epoch`, no pixel/hash logging and bounded FD/RSS.
-//! - `primitive_clipboard` (25,000): real client `wl_data_device` + primary
+//! - `primitive_clipboard` (20,000): real client `wl_data_device` + primary
 //!   selection driven by authorized control-plane input key/pointer serials,
 //!   focus-change offer refresh, exact payload fd transfers, bounded same-action
 //!   selection serial reuse (4 accepted uses then silent over-bound rejection),
@@ -40,6 +40,28 @@
 //!   and fresh generation input/capture/selection, stale pre-lock generation and
 //!   serial rejection, hidden-workspace capture/input separation, and bounded
 //!   FD/RSS trends.
+//! - `boundary_shell_protocols` (20,000): long-lived WM session with real
+//!   Wayland clients over the D146-D151 authority boundaries: real
+//!   `zwlr_foreign_toplevel_manager_v1` v3 handles (initial/changed
+//!   title/app_id/activated/fullscreen/workspace events with done, occasional
+//!   activate/close/fullscreen/closed-stale handling, durable handle identity
+//!   across recovery); real `hyprland_toplevel_mapping_v1` exact hi/lo
+//!   `0x<window_id>` mapping, one-shot cleanup, closed/stale failed and
+//!   wrong-client fail-closed rejection across recovery; real
+//!   `hyprland_focus_grab_v1` whitelist active/cleared, inside/outside pointer,
+//!   motion, keyboard routing, grab/surface destroy, second-grab replacement
+//!   and lock clearing; real `hyprland_global_shortcuts_v1` registration plus
+//!   adapter-installed `rec 64 57 global omarchy:menu.root`, paired
+//!   pressed/released timestamps, unknown/unrelated suppression, duplicate and
+//!   bound rejection, destroy/disconnect cleanup and lock suppression; mapped
+//!   layer `wl_surface.set_input_region` empty click-through, add/subtract/clear
+//!   and committed state-only updates; occasional lock transition with grab
+//!   clearing, shortcut suppression, foreign-control refusal and restoration
+//!   preserving connection identity; bounded FD/RSS.
+//!
+//! D152 keeps the union at exactly 100,000 (five 20,000 sub-courts); the full
+//! 100,000-recovery run for this revised schedule is pending a separate
+//! release run (only bounded smoke evidence is recorded for D152).
 //!
 //! Shard/resume semantics:
 //! - `PIKES_PRIMITIVES_SHARD` (0-based, default 0) and `PIKES_PRIMITIVES_SHARDS`
@@ -67,21 +89,28 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::ops::Range;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::capture::{
     array_field, assert_capture_error, bool_field, capture_oracle_rgb, capture_raw,
     capture_request_json, str_field, u64_field, verify_capture_image, CaptureLayer, CaptureReply,
 };
 use common::surface::{pattern_pixels, SurfaceClient};
-use common::{solid_pixels, LockFixtureClient, SessionProc};
+use common::{
+    parse_layer_layout, solid_pixels, FixtureLayer, FixtureRegionRect, LockFixtureClient,
+    SessionProc, WmFixtureClient,
+};
 use pikes::core::control::{
     validate_response_envelope, ControlAction, ControlCommand, InputAction, InputAxis,
     InspectTarget, JsonValue,
 };
 use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(20);
@@ -126,20 +155,42 @@ const LOCK_HA: u32 = 90;
 const LOCK_WB: u32 = 100;
 const LOCK_HB: u32 = 80;
 
+const APP_BND_A: &str = "pikes.prim.boundary.a";
+const APP_BND_B: &str = "pikes.prim.boundary.b";
+const BND_TITLE_A: &str = "BoundaryAlpha";
+const BND_TITLE_B: &str = "BoundaryBeta";
+const BND_COL_A: [u8; 4] = [0x30, 0x60, 0x90, 0xFF];
+const BND_COL_B: [u8; 4] = [0x90, 0x60, 0x30, 0xFF];
+const BND_LAYER_TOP_COL: [u8; 4] = [0x20, 0x80, 0x30, 0xFF];
+const BND_LAYER_OVER_COL: [u8; 4] = [0x70, 0x30, 0x90, 0xFF];
+const BND_LAYER_GRAB_COL: [u8; 4] = [0xE0, 0xE0, 0x10, 0xFF];
+const BND_LAYER_TMP_COL: [u8; 4] = [0x10, 0xE0, 0xE0, 0xFF];
+const BND_ANCHOR_TOP_LEFT: u32 = 1 | 4;
+const BND_ANCHOR_BOTTOM_RIGHT: u32 = 2 | 8;
+const BND_ANCHOR_BOTTOM_LEFT: u32 = 2 | 4;
+const BND_MOD_SUPER: u32 = 64;
+const BND_KEY_SPACE: u32 = 57;
+const BND_KEY_COMMA: u32 = 51;
+const BND_KEY_G: u32 = 34;
+const BND_FOREIGN_STATE_ACTIVATED: u32 = 2;
+const BND_FOREIGN_STATE_FULLSCREEN: u32 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrimitiveCourt {
     Input,
     Capture,
     Clipboard,
     LockHidden,
+    BoundaryShellProtocols,
 }
 
 impl PrimitiveCourt {
-    const ALL: [PrimitiveCourt; 4] = [
+    const ALL: [PrimitiveCourt; 5] = [
         PrimitiveCourt::Input,
         PrimitiveCourt::Capture,
         PrimitiveCourt::Clipboard,
         PrimitiveCourt::LockHidden,
+        PrimitiveCourt::BoundaryShellProtocols,
     ];
 
     fn name(self) -> &'static str {
@@ -148,15 +199,17 @@ impl PrimitiveCourt {
             PrimitiveCourt::Capture => "primitive_capture",
             PrimitiveCourt::Clipboard => "primitive_clipboard",
             PrimitiveCourt::LockHidden => "primitive_lock_hidden",
+            PrimitiveCourt::BoundaryShellProtocols => "boundary_shell_protocols",
         }
     }
 
     fn total(self) -> u64 {
         match self {
-            PrimitiveCourt::Input => 30_000,
-            PrimitiveCourt::Capture => 25_000,
-            PrimitiveCourt::Clipboard => 25_000,
+            PrimitiveCourt::Input => 20_000,
+            PrimitiveCourt::Capture => 20_000,
+            PrimitiveCourt::Clipboard => 20_000,
             PrimitiveCourt::LockHidden => 20_000,
+            PrimitiveCourt::BoundaryShellProtocols => 20_000,
         }
     }
 
@@ -166,6 +219,7 @@ impl PrimitiveCourt {
             PrimitiveCourt::Capture => 32,
             PrimitiveCourt::Clipboard => 33,
             PrimitiveCourt::LockHidden => 34,
+            PrimitiveCourt::BoundaryShellProtocols => 35,
         }
     }
 }
@@ -505,6 +559,72 @@ macro_rules! for_each_primitive_count {
             lock_hidden_commits,
             lock_forbidden_frame_checks,
             lock_unlock_frame_checks,
+            boundary_recoveries,
+            boundary_foreign_initial_events,
+            boundary_foreign_titles,
+            boundary_foreign_appids,
+            boundary_foreign_states,
+            boundary_foreign_activate,
+            boundary_foreign_close,
+            boundary_foreign_closed,
+            boundary_foreign_stale_ignored,
+            boundary_foreign_fullscreen,
+            boundary_foreign_workspace,
+            boundary_foreign_recovery,
+            boundary_mapping_ok,
+            boundary_mapping_failed,
+            boundary_mapping_closed_failed,
+            boundary_mapping_stale_failed,
+            boundary_mapping_wrong_client_rejected,
+            boundary_mapping_oneshot,
+            boundary_mapping_recovery,
+            boundary_mapping_cleanup,
+            boundary_grab_activate,
+            boundary_grab_cleared_outside,
+            boundary_grab_commit_clear,
+            boundary_grab_inside_pass,
+            boundary_grab_motion_no_clear,
+            boundary_grab_keyboard,
+            boundary_grab_surface_destroy_clear,
+            boundary_grab_destroy,
+            boundary_grab_replace,
+            boundary_grab_lock_clear,
+            boundary_grab_recovery,
+            boundary_grab_cleanup,
+            boundary_shortcut_adapter_install,
+            boundary_shortcut_register,
+            boundary_shortcut_pressed,
+            boundary_shortcut_released,
+            boundary_shortcut_timestamp_ok,
+            boundary_shortcut_unknown_target_no_event,
+            boundary_shortcut_unrelated_chord_no_event,
+            boundary_shortcut_duplicate_release_ignored,
+            boundary_shortcut_duplicate_rejected,
+            boundary_shortcut_bounds_rejected,
+            boundary_shortcut_suppressed_lock,
+            boundary_shortcut_destroy_cleanup,
+            boundary_shortcut_disconnect_cleanup,
+            boundary_shortcut_recovery,
+            boundary_region_empty_clickthrough,
+            boundary_region_add_hit,
+            boundary_region_subtract_hole,
+            boundary_region_commit_update,
+            boundary_region_clear_whole,
+            boundary_region_recovery,
+            boundary_lock_transitions,
+            boundary_lock_grab_cleared,
+            boundary_lock_shortcut_suppressed,
+            boundary_lock_foreign_refused,
+            boundary_lock_kills_locked,
+            boundary_lock_stale_cleanup,
+            boundary_lock_restore,
+            boundary_lock_connection_preserved,
+            boundary_no_stale_checks,
+            boundary_no_duplicate_checks,
+            boundary_no_wrong_target_checks,
+            boundary_no_reconnect_checks,
+            boundary_no_leak_checks,
+            boundary_cleanup_checks,
             forbidden_frames,
             reconnect_events,
             raw_leak_events,
@@ -512,6 +632,93 @@ macro_rules! for_each_primitive_count {
             stale_completion_accepts,
         );
     };
+}
+
+macro_rules! for_each_boundary_count {
+    ($m:ident) => {
+        $m!(
+            boundary_recoveries,
+            boundary_foreign_initial_events,
+            boundary_foreign_titles,
+            boundary_foreign_appids,
+            boundary_foreign_states,
+            boundary_foreign_activate,
+            boundary_foreign_close,
+            boundary_foreign_closed,
+            boundary_foreign_stale_ignored,
+            boundary_foreign_fullscreen,
+            boundary_foreign_workspace,
+            boundary_foreign_recovery,
+            boundary_mapping_ok,
+            boundary_mapping_failed,
+            boundary_mapping_closed_failed,
+            boundary_mapping_stale_failed,
+            boundary_mapping_wrong_client_rejected,
+            boundary_mapping_oneshot,
+            boundary_mapping_recovery,
+            boundary_mapping_cleanup,
+            boundary_grab_activate,
+            boundary_grab_cleared_outside,
+            boundary_grab_commit_clear,
+            boundary_grab_inside_pass,
+            boundary_grab_motion_no_clear,
+            boundary_grab_keyboard,
+            boundary_grab_surface_destroy_clear,
+            boundary_grab_destroy,
+            boundary_grab_replace,
+            boundary_grab_lock_clear,
+            boundary_grab_recovery,
+            boundary_grab_cleanup,
+            boundary_shortcut_adapter_install,
+            boundary_shortcut_register,
+            boundary_shortcut_pressed,
+            boundary_shortcut_released,
+            boundary_shortcut_timestamp_ok,
+            boundary_shortcut_unknown_target_no_event,
+            boundary_shortcut_unrelated_chord_no_event,
+            boundary_shortcut_duplicate_release_ignored,
+            boundary_shortcut_duplicate_rejected,
+            boundary_shortcut_bounds_rejected,
+            boundary_shortcut_suppressed_lock,
+            boundary_shortcut_destroy_cleanup,
+            boundary_shortcut_disconnect_cleanup,
+            boundary_shortcut_recovery,
+            boundary_region_empty_clickthrough,
+            boundary_region_add_hit,
+            boundary_region_subtract_hole,
+            boundary_region_commit_update,
+            boundary_region_clear_whole,
+            boundary_region_recovery,
+            boundary_lock_transitions,
+            boundary_lock_grab_cleared,
+            boundary_lock_shortcut_suppressed,
+            boundary_lock_foreign_refused,
+            boundary_lock_kills_locked,
+            boundary_lock_stale_cleanup,
+            boundary_lock_restore,
+            boundary_lock_connection_preserved,
+            boundary_no_stale_checks,
+            boundary_no_duplicate_checks,
+            boundary_no_wrong_target_checks,
+            boundary_no_reconnect_checks,
+            boundary_no_leak_checks,
+            boundary_cleanup_checks,
+        );
+    };
+}
+
+fn boundary_totals_to_json(courts: &[PrimitiveCourtStats]) -> String {
+    let mut parts = Vec::new();
+    macro_rules! emit {
+        ($($field:ident),* $(,)?) => {
+            $(
+                let total: u64 = courts.iter().map(|court| court.counts.$field).sum();
+                parts.push(format!("\"{}\":{}", stringify!($field), total));
+            )*
+        };
+    }
+    for_each_boundary_count!(emit);
+    format!("{{{}}}", parts.join(","))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -595,6 +802,72 @@ struct PrimitiveCounts {
     lock_hidden_commits: u64,
     lock_forbidden_frame_checks: u64,
     lock_unlock_frame_checks: u64,
+    boundary_recoveries: u64,
+    boundary_foreign_initial_events: u64,
+    boundary_foreign_titles: u64,
+    boundary_foreign_appids: u64,
+    boundary_foreign_states: u64,
+    boundary_foreign_activate: u64,
+    boundary_foreign_close: u64,
+    boundary_foreign_closed: u64,
+    boundary_foreign_stale_ignored: u64,
+    boundary_foreign_fullscreen: u64,
+    boundary_foreign_workspace: u64,
+    boundary_foreign_recovery: u64,
+    boundary_mapping_ok: u64,
+    boundary_mapping_failed: u64,
+    boundary_mapping_closed_failed: u64,
+    boundary_mapping_stale_failed: u64,
+    boundary_mapping_wrong_client_rejected: u64,
+    boundary_mapping_oneshot: u64,
+    boundary_mapping_recovery: u64,
+    boundary_mapping_cleanup: u64,
+    boundary_grab_activate: u64,
+    boundary_grab_cleared_outside: u64,
+    boundary_grab_commit_clear: u64,
+    boundary_grab_inside_pass: u64,
+    boundary_grab_motion_no_clear: u64,
+    boundary_grab_keyboard: u64,
+    boundary_grab_surface_destroy_clear: u64,
+    boundary_grab_destroy: u64,
+    boundary_grab_replace: u64,
+    boundary_grab_lock_clear: u64,
+    boundary_grab_recovery: u64,
+    boundary_grab_cleanup: u64,
+    boundary_shortcut_adapter_install: u64,
+    boundary_shortcut_register: u64,
+    boundary_shortcut_pressed: u64,
+    boundary_shortcut_released: u64,
+    boundary_shortcut_timestamp_ok: u64,
+    boundary_shortcut_unknown_target_no_event: u64,
+    boundary_shortcut_unrelated_chord_no_event: u64,
+    boundary_shortcut_duplicate_release_ignored: u64,
+    boundary_shortcut_duplicate_rejected: u64,
+    boundary_shortcut_bounds_rejected: u64,
+    boundary_shortcut_suppressed_lock: u64,
+    boundary_shortcut_destroy_cleanup: u64,
+    boundary_shortcut_disconnect_cleanup: u64,
+    boundary_shortcut_recovery: u64,
+    boundary_region_empty_clickthrough: u64,
+    boundary_region_add_hit: u64,
+    boundary_region_subtract_hole: u64,
+    boundary_region_commit_update: u64,
+    boundary_region_clear_whole: u64,
+    boundary_region_recovery: u64,
+    boundary_lock_transitions: u64,
+    boundary_lock_grab_cleared: u64,
+    boundary_lock_shortcut_suppressed: u64,
+    boundary_lock_foreign_refused: u64,
+    boundary_lock_kills_locked: u64,
+    boundary_lock_stale_cleanup: u64,
+    boundary_lock_restore: u64,
+    boundary_lock_connection_preserved: u64,
+    boundary_no_stale_checks: u64,
+    boundary_no_duplicate_checks: u64,
+    boundary_no_wrong_target_checks: u64,
+    boundary_no_reconnect_checks: u64,
+    boundary_no_leak_checks: u64,
+    boundary_cleanup_checks: u64,
     forbidden_frames: u64,
     reconnect_events: u64,
     raw_leak_events: u64,
@@ -4500,6 +4773,3009 @@ fn run_primitive_lock_hidden(
     assert_eq!(counts.zero_invariant_total(), 0);
 }
 
+mod bnd_mapping_generated {
+    #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
+    #![allow(non_upper_case_globals, non_snake_case, unused_imports)]
+    #![allow(missing_docs, clippy::all)]
+
+    pub mod client {
+        use wayland_client;
+        use wayland_client::protocol::*;
+        use wayland_protocols::ext::foreign_toplevel_list::v1::client::*;
+        use wayland_protocols_wlr::foreign_toplevel::v1::client::*;
+
+        pub mod __interfaces {
+            use wayland_client::backend as wayland_backend;
+            use wayland_client::protocol::__interfaces::*;
+            use wayland_protocols::ext::foreign_toplevel_list::v1::client::__interfaces::*;
+            use wayland_protocols_wlr::foreign_toplevel::v1::client::__interfaces::*;
+
+            wayland_scanner::generate_interfaces!(
+                "protocols/hyprland/hyprland-toplevel-mapping-v1.xml"
+            );
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!(
+            "protocols/hyprland/hyprland-toplevel-mapping-v1.xml"
+        );
+    }
+}
+
+mod bnd_shortcuts_generated {
+    #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
+    #![allow(non_upper_case_globals, non_snake_case, unused_imports)]
+    #![allow(missing_docs, clippy::all)]
+
+    pub mod client {
+        use wayland_client;
+        use wayland_client::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_client::backend as wayland_backend;
+            use wayland_client::protocol::__interfaces::*;
+
+            wayland_scanner::generate_interfaces!(
+                "protocols/hyprland/hyprland-global-shortcuts-v1.xml"
+            );
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!(
+            "protocols/hyprland/hyprland-global-shortcuts-v1.xml"
+        );
+    }
+}
+
+use bnd_mapping_generated::client::hyprland_toplevel_mapping_manager_v1::{
+    self as bnd_mapping_manager_proto, HyprlandToplevelMappingManagerV1,
+};
+use bnd_mapping_generated::client::hyprland_toplevel_window_mapping_handle_v1::{
+    self as bnd_mapping_handle_proto, HyprlandToplevelWindowMappingHandleV1,
+};
+use bnd_shortcuts_generated::client::hyprland_global_shortcut_v1::{
+    self as bnd_shortcut_proto, HyprlandGlobalShortcutV1,
+};
+use bnd_shortcuts_generated::client::hyprland_global_shortcuts_manager_v1::{
+    self as bnd_shortcuts_manager_proto, HyprlandGlobalShortcutsManagerV1,
+};
+use wayland_client::backend::WaylandError;
+use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
+use wayland_client::protocol::{wl_output, wl_registry, wl_seat};
+use wayland_client::{
+    delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
+    self as bnd_wlr_handle_proto, ZwlrForeignToplevelHandleV1,
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::{
+    self as bnd_wlr_manager_proto, ZwlrForeignToplevelManagerV1,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BndObsEvent {
+    Title(String),
+    AppId(String),
+    State(Vec<u32>),
+    OutputEnter(u32),
+    OutputLeave(u32),
+    Done,
+    Closed,
+    Parent,
+}
+
+struct BndHandleObs {
+    proxy: ZwlrForeignToplevelHandleV1,
+    title: Option<String>,
+    app_id: Option<String>,
+    states: Vec<u32>,
+    outputs: Vec<u32>,
+    done_count: u32,
+    closed_count: u32,
+    parent_seen: bool,
+    events: Vec<BndObsEvent>,
+}
+
+impl BndHandleObs {
+    fn new(proxy: ZwlrForeignToplevelHandleV1) -> Self {
+        Self {
+            proxy,
+            title: None,
+            app_id: None,
+            states: Vec::new(),
+            outputs: Vec::new(),
+            done_count: 0,
+            closed_count: 0,
+            parent_seen: false,
+            events: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct BndManagerState {
+    handles: BTreeMap<u32, BndHandleObs>,
+    order: Vec<u32>,
+    finished_managers: Vec<u32>,
+}
+
+impl BndManagerState {
+    fn handle_id_for_app(&self, app_id: &str) -> Option<u32> {
+        self.handles.iter().find_map(|(id, obs)| {
+            (obs.closed_count == 0 && obs.app_id.as_deref() == Some(app_id)).then_some(*id)
+        })
+    }
+
+    fn handle(&self, id: u32) -> &BndHandleObs {
+        self.handles
+            .get(&id)
+            .unwrap_or_else(|| panic!("missing boundary handle {id}"))
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for BndManagerState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for BndManagerState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelManagerV1,
+        event: bnd_wlr_manager_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            bnd_wlr_manager_proto::Event::Toplevel { toplevel } => {
+                let id = toplevel.id().protocol_id();
+                state.order.push(id);
+                state.handles.insert(id, BndHandleObs::new(toplevel));
+            }
+            bnd_wlr_manager_proto::Event::Finished => {
+                state.finished_managers.push(proxy.id().protocol_id());
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(BndManagerState, ZwlrForeignToplevelManagerV1, [
+        bnd_wlr_manager_proto::EVT_TOPLEVEL_OPCODE =>
+            (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for BndManagerState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: bnd_wlr_handle_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id().protocol_id();
+        let Some(obs) = state.handles.get_mut(&id) else {
+            return;
+        };
+        match event {
+            bnd_wlr_handle_proto::Event::Title { title } => {
+                obs.title = Some(title.clone());
+                obs.events.push(BndObsEvent::Title(title));
+            }
+            bnd_wlr_handle_proto::Event::AppId { app_id } => {
+                obs.app_id = Some(app_id.clone());
+                obs.events.push(BndObsEvent::AppId(app_id));
+            }
+            bnd_wlr_handle_proto::Event::State { state } => {
+                let states: Vec<u32> = state
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| u32::from_ne_bytes(*chunk))
+                    .collect();
+                obs.states = states.clone();
+                obs.events.push(BndObsEvent::State(states));
+            }
+            bnd_wlr_handle_proto::Event::OutputEnter { output } => {
+                let output_id = output.id().protocol_id();
+                if !obs.outputs.contains(&output_id) {
+                    obs.outputs.push(output_id);
+                }
+                obs.events.push(BndObsEvent::OutputEnter(output_id));
+            }
+            bnd_wlr_handle_proto::Event::OutputLeave { output } => {
+                let output_id = output.id().protocol_id();
+                obs.outputs.retain(|id| *id != output_id);
+                obs.events.push(BndObsEvent::OutputLeave(output_id));
+            }
+            bnd_wlr_handle_proto::Event::Done => {
+                obs.done_count += 1;
+                obs.events.push(BndObsEvent::Done);
+            }
+            bnd_wlr_handle_proto::Event::Closed => {
+                obs.closed_count += 1;
+                obs.events.push(BndObsEvent::Closed);
+            }
+            bnd_wlr_handle_proto::Event::Parent { .. } => {
+                obs.parent_seen = true;
+                obs.events.push(BndObsEvent::Parent);
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(BndManagerState: ignore wl_output::WlOutput);
+delegate_noop!(BndManagerState: ignore wl_seat::WlSeat);
+
+struct BndManagerClient {
+    conn: Connection,
+    event_queue: EventQueue<BndManagerState>,
+    state: BndManagerState,
+    globals: GlobalList,
+    _managers: Vec<ZwlrForeignToplevelManagerV1>,
+    output: wl_output::WlOutput,
+    seat: wl_seat::WlSeat,
+}
+
+impl BndManagerClient {
+    fn connect(socket_path: &Path) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect manager: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, event_queue) =
+            registry_queue_init::<BndManagerState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let output: wl_output::WlOutput = globals
+            .bind(&qh, 4..=4, ())
+            .map_err(|e| format!("bind wl_output: {e:?}"))?;
+        let seat: wl_seat::WlSeat = globals
+            .bind(&qh, 5..=5, ())
+            .map_err(|e| format!("bind wl_seat: {e:?}"))?;
+        let manager: ZwlrForeignToplevelManagerV1 = globals
+            .bind(&qh, 3..=3, ())
+            .map_err(|e| format!("bind foreign toplevel manager: {e:?}"))?;
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        let mut client = Self {
+            conn,
+            event_queue,
+            state: BndManagerState::default(),
+            globals,
+            _managers: vec![manager],
+            output,
+            seat,
+        };
+        client.roundtrip()?;
+        Ok(client)
+    }
+
+    fn advertised_version(&self, interface: &str) -> Option<u32> {
+        self.globals.contents().with_list(|list| {
+            list.iter()
+                .find(|global| global.interface == interface)
+                .map(|global| global.version)
+        })
+    }
+
+    fn roundtrip(&mut self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        self.event_queue
+            .roundtrip(&mut self.state)
+            .map_err(|e| format!("roundtrip: {e:?}"))?;
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn drain_now(&mut self) -> Result<(), String> {
+        for _ in 0..8 {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+                break;
+            }
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        Ok(())
+    }
+
+    fn wait_until<F>(&mut self, timeout: Duration, mut pred: F, what: &str) -> Result<(), String>
+    where
+        F: FnMut(&BndManagerState) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if pred(&self.state) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout waiting for {what}"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ms = remaining.as_millis().clamp(1, 10) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+
+    fn proxy(&self, handle_id: u32) -> ZwlrForeignToplevelHandleV1 {
+        self.state.handle(handle_id).proxy.clone()
+    }
+
+    fn activate(&self, handle_id: u32) -> Result<(), String> {
+        self.proxy(handle_id).activate(&self.seat);
+        self.flush()
+    }
+
+    fn close_window(&self, handle_id: u32) -> Result<(), String> {
+        self.proxy(handle_id).close();
+        self.flush()
+    }
+
+    fn set_fullscreen(&self, handle_id: u32) -> Result<(), String> {
+        self.proxy(handle_id).set_fullscreen(Some(&self.output));
+        self.flush()
+    }
+
+    fn unset_fullscreen(&self, handle_id: u32) -> Result<(), String> {
+        self.proxy(handle_id).unset_fullscreen();
+        self.flush()
+    }
+
+    fn destroy_handle(&self, handle_id: u32) -> Result<(), String> {
+        self.proxy(handle_id).destroy();
+        self.flush()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BndMappingOutcome {
+    Address { hi: u32, lo: u32 },
+    Failed,
+}
+
+#[derive(Default)]
+struct BndMappingHandleObs {
+    outcome: Option<BndMappingOutcome>,
+    window_address_events: usize,
+    failed_events: usize,
+}
+
+struct BndWlrHandleObs {
+    proxy: ZwlrForeignToplevelHandleV1,
+    app_id: Option<String>,
+    closed: usize,
+}
+
+#[derive(Default)]
+struct BndMappingState {
+    wlr_handles: BTreeMap<u32, BndWlrHandleObs>,
+    wlr_finished: Vec<u32>,
+    mapping_handles: BTreeMap<u32, BndMappingHandleObs>,
+}
+
+impl BndMappingState {
+    fn wlr_handle_id_for_app(&self, app_id: &str) -> Option<u32> {
+        self.wlr_handles.iter().find_map(|(id, obs)| {
+            (obs.closed == 0 && obs.app_id.as_deref() == Some(app_id)).then_some(*id)
+        })
+    }
+
+    fn wlr_proxy(&self, handle_id: u32) -> Result<ZwlrForeignToplevelHandleV1, String> {
+        self.wlr_handles
+            .get(&handle_id)
+            .map(|obs| obs.proxy.clone())
+            .ok_or_else(|| format!("missing boundary wlr handle {handle_id}"))
+    }
+
+    fn mapping_outcome(&self, handle_id: u32) -> Option<BndMappingOutcome> {
+        self.mapping_handles
+            .get(&handle_id)
+            .and_then(|obs| obs.outcome)
+    }
+
+    fn mapping_event_count(&self, handle_id: u32) -> usize {
+        self.mapping_handles
+            .get(&handle_id)
+            .map(|obs| obs.window_address_events + obs.failed_events)
+            .unwrap_or(0)
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for BndMappingState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for BndMappingState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelManagerV1,
+        event: bnd_wlr_manager_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            bnd_wlr_manager_proto::Event::Toplevel { toplevel } => {
+                let id = toplevel.id().protocol_id();
+                state.wlr_handles.insert(
+                    id,
+                    BndWlrHandleObs {
+                        proxy: toplevel,
+                        app_id: None,
+                        closed: 0,
+                    },
+                );
+            }
+            bnd_wlr_manager_proto::Event::Finished => {
+                state.wlr_finished.push(proxy.id().protocol_id());
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(BndMappingState, ZwlrForeignToplevelManagerV1, [
+        bnd_wlr_manager_proto::EVT_TOPLEVEL_OPCODE =>
+            (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for BndMappingState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: bnd_wlr_handle_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id().protocol_id();
+        let Some(obs) = state.wlr_handles.get_mut(&id) else {
+            return;
+        };
+        match event {
+            bnd_wlr_handle_proto::Event::AppId { app_id } => {
+                obs.app_id = Some(app_id);
+            }
+            bnd_wlr_handle_proto::Event::Closed => {
+                obs.closed += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<HyprlandToplevelMappingManagerV1, ()> for BndMappingState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &HyprlandToplevelMappingManagerV1,
+        _event: bnd_mapping_manager_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<HyprlandToplevelWindowMappingHandleV1, ()> for BndMappingState {
+    fn event(
+        state: &mut Self,
+        proxy: &HyprlandToplevelWindowMappingHandleV1,
+        event: bnd_mapping_handle_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id().protocol_id();
+        let obs = state.mapping_handles.entry(id).or_default();
+        match event {
+            bnd_mapping_handle_proto::Event::WindowAddress {
+                address_hi,
+                address,
+            } => {
+                obs.window_address_events += 1;
+                obs.outcome = Some(BndMappingOutcome::Address {
+                    hi: address_hi,
+                    lo: address,
+                });
+            }
+            bnd_mapping_handle_proto::Event::Failed => {
+                obs.failed_events += 1;
+                obs.outcome = Some(BndMappingOutcome::Failed);
+            }
+        }
+    }
+}
+
+delegate_noop!(BndMappingState: ignore wl_seat::WlSeat);
+
+struct BndMappingClient {
+    conn: Connection,
+    event_queue: EventQueue<BndMappingState>,
+    state: BndMappingState,
+    globals: GlobalList,
+    wlr_manager: Option<ZwlrForeignToplevelManagerV1>,
+    mapping_managers: Vec<HyprlandToplevelMappingManagerV1>,
+}
+
+impl BndMappingClient {
+    fn connect(socket_path: &Path) -> Result<Self, String> {
+        Self::connect_inner(socket_path, true)
+    }
+
+    fn connect_mapping_only(socket_path: &Path) -> Result<Self, String> {
+        Self::connect_inner(socket_path, false)
+    }
+
+    fn connect_inner(socket_path: &Path, with_wlr: bool) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect mapping: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, event_queue) =
+            registry_queue_init::<BndMappingState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let wlr_manager = if with_wlr {
+            Some(
+                globals
+                    .bind(&qh, 3..=3, ())
+                    .map_err(|e| format!("bind wlr foreign toplevel manager: {e:?}"))?,
+            )
+        } else {
+            None
+        };
+        let manager: HyprlandToplevelMappingManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind hyprland mapping manager: {e:?}"))?;
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        let mut client = Self {
+            conn,
+            event_queue,
+            state: BndMappingState::default(),
+            globals,
+            wlr_manager,
+            mapping_managers: vec![manager],
+        };
+        client.roundtrip()?;
+        Ok(client)
+    }
+
+    fn advertised_version(&self, interface: &str) -> Option<u32> {
+        self.globals.contents().with_list(|list| {
+            list.iter()
+                .find(|global| global.interface == interface)
+                .map(|global| global.version)
+        })
+    }
+
+    fn wlr_handle_id_for_app(&self, app_id: &str) -> Option<u32> {
+        self.state.wlr_handle_id_for_app(app_id)
+    }
+
+    fn mapping_manager(&self) -> &HyprlandToplevelMappingManagerV1 {
+        self.mapping_managers
+            .first()
+            .expect("boundary mapping client has a mapping manager")
+    }
+
+    fn roundtrip(&mut self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        self.event_queue
+            .roundtrip(&mut self.state)
+            .map(|_| ())
+            .map_err(|e| format!("roundtrip: {e:?}"))
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn protocol_error(&self) -> Option<(u32, String)> {
+        self.conn.protocol_error().map(|e| (e.code, e.message))
+    }
+
+    fn drain_now(&mut self) -> Result<(), String> {
+        for _ in 0..8 {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+                break;
+            }
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        Ok(())
+    }
+
+    fn pump_for(&mut self, duration: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + duration;
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if self.protocol_error().is_some() {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let ms = remaining.as_millis().clamp(1, 10) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+
+    fn wait_until<F>(&mut self, timeout: Duration, mut pred: F, what: &str) -> Result<(), String>
+    where
+        F: FnMut(&BndMappingState) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if let Some((code, message)) = self.protocol_error() {
+                return Err(format!(
+                    "timeout waiting for {what}: protocol error {code} {message}"
+                ));
+            }
+            if pred(&self.state) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout waiting for {what}"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ms = remaining.as_millis().clamp(1, 10) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+
+    fn map_wlr(
+        &mut self,
+        wlr_handle_id: u32,
+    ) -> Result<HyprlandToplevelWindowMappingHandleV1, String> {
+        let proxy = self.state.wlr_proxy(wlr_handle_id)?;
+        self.map_proxy(&proxy)
+    }
+
+    fn map_foreign_proxy(
+        &mut self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+    ) -> Result<HyprlandToplevelWindowMappingHandleV1, String> {
+        self.map_proxy(proxy)
+    }
+
+    fn map_proxy(
+        &mut self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+    ) -> Result<HyprlandToplevelWindowMappingHandleV1, String> {
+        let manager = self.mapping_manager().clone();
+        let qh = self.event_queue.handle();
+        let handle = manager.get_window_for_toplevel_wlr(proxy, &qh, ());
+        let id = handle.id().protocol_id();
+        if id == 0 {
+            return Err("mapping handle creation failed (foreign/inert proxy)".to_string());
+        }
+        self.state
+            .mapping_handles
+            .insert(id, BndMappingHandleObs::default());
+        self.flush()?;
+        Ok(handle)
+    }
+
+    fn stop_wlr_manager(&self) -> Result<(), String> {
+        let manager = self
+            .wlr_manager
+            .as_ref()
+            .ok_or_else(|| "boundary mapping client has no wlr manager".to_string())?;
+        manager.stop();
+        self.flush()
+    }
+}
+
+#[derive(Default)]
+struct BndShortcutObs {
+    pressed: Vec<(u32, u32, u32)>,
+    released: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Default)]
+struct BndShortcutState {
+    shortcuts: BTreeMap<u32, BndShortcutObs>,
+}
+
+impl BndShortcutState {
+    fn pressed_count(&self, id: u32) -> usize {
+        self.shortcuts
+            .get(&id)
+            .map(|obs| obs.pressed.len())
+            .unwrap_or(0)
+    }
+
+    fn released_count(&self, id: u32) -> usize {
+        self.shortcuts
+            .get(&id)
+            .map(|obs| obs.released.len())
+            .unwrap_or(0)
+    }
+
+    fn pressed(&self, id: u32) -> Vec<(u32, u32, u32)> {
+        self.shortcuts
+            .get(&id)
+            .map(|obs| obs.pressed.clone())
+            .unwrap_or_default()
+    }
+
+    fn released(&self, id: u32) -> Vec<(u32, u32, u32)> {
+        self.shortcuts
+            .get(&id)
+            .map(|obs| obs.released.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for BndShortcutState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<HyprlandGlobalShortcutsManagerV1, ()> for BndShortcutState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &HyprlandGlobalShortcutsManagerV1,
+        _event: bnd_shortcuts_manager_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<HyprlandGlobalShortcutV1, ()> for BndShortcutState {
+    fn event(
+        state: &mut Self,
+        proxy: &HyprlandGlobalShortcutV1,
+        event: bnd_shortcut_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let obs = state.shortcuts.entry(proxy.id().protocol_id()).or_default();
+        match event {
+            bnd_shortcut_proto::Event::Pressed {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => obs.pressed.push((tv_sec_hi, tv_sec_lo, tv_nsec)),
+            bnd_shortcut_proto::Event::Released {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => obs.released.push((tv_sec_hi, tv_sec_lo, tv_nsec)),
+        }
+    }
+}
+
+struct BndShortcutClient {
+    conn: Connection,
+    event_queue: EventQueue<BndShortcutState>,
+    state: BndShortcutState,
+    globals: GlobalList,
+    managers: Vec<HyprlandGlobalShortcutsManagerV1>,
+    shortcuts: BTreeMap<u32, HyprlandGlobalShortcutV1>,
+}
+
+impl BndShortcutClient {
+    fn connect(socket_path: &Path) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect shortcut: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, event_queue) = registry_queue_init::<BndShortcutState>(&conn)
+            .map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let manager: HyprlandGlobalShortcutsManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind global shortcuts manager: {e:?}"))?;
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        let mut client = Self {
+            conn,
+            event_queue,
+            state: BndShortcutState::default(),
+            globals,
+            managers: vec![manager],
+            shortcuts: BTreeMap::new(),
+        };
+        client.roundtrip()?;
+        Ok(client)
+    }
+
+    fn advertised_version(&self, interface: &str) -> Option<u32> {
+        self.globals.contents().with_list(|list| {
+            list.iter()
+                .find(|global| global.interface == interface)
+                .map(|global| global.version)
+        })
+    }
+
+    fn register_shortcut(
+        &mut self,
+        manager_index: usize,
+        id: &str,
+        app_id: &str,
+        description: &str,
+        trigger_description: &str,
+    ) -> Result<u32, String> {
+        let manager = self
+            .managers
+            .get(manager_index)
+            .cloned()
+            .ok_or_else(|| format!("shortcut manager {manager_index} missing"))?;
+        let qh = self.event_queue.handle();
+        let shortcut = manager.register_shortcut(
+            id.to_string(),
+            app_id.to_string(),
+            description.to_string(),
+            trigger_description.to_string(),
+            &qh,
+            (),
+        );
+        let object_id = shortcut.id().protocol_id();
+        self.shortcuts.insert(object_id, shortcut);
+        self.state.shortcuts.entry(object_id).or_default();
+        Ok(object_id)
+    }
+
+    fn destroy_shortcut(&mut self, id: u32) -> Result<(), String> {
+        if let Some(shortcut) = self.shortcuts.remove(&id) {
+            shortcut.destroy();
+        }
+        self.flush()
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn roundtrip(&mut self) -> Result<(), String> {
+        self.flush()?;
+        self.event_queue
+            .roundtrip(&mut self.state)
+            .map(|_| ())
+            .map_err(|e| format!("roundtrip: {e:?}"))
+    }
+
+    fn protocol_error(&self) -> Option<(u32, String)> {
+        self.conn.protocol_error().map(|e| (e.code, e.message))
+    }
+
+    fn drain_now(&mut self) -> Result<(), String> {
+        for _ in 0..8 {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+                break;
+            }
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        Ok(())
+    }
+
+    fn pump_for(&mut self, duration: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + duration;
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if self.protocol_error().is_some() {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let ms = remaining.as_millis().clamp(1, 5) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+
+    fn wait_until<F>(&mut self, timeout: Duration, mut pred: F, what: &str) -> Result<(), String>
+    where
+        F: FnMut(&BndShortcutState) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if let Some((code, message)) = self.protocol_error() {
+                return Err(format!(
+                    "timeout waiting for {what}: protocol error {code} {message}"
+                ));
+            }
+            if pred(&self.state) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout waiting for {what}"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ms = remaining.as_millis().clamp(1, 5) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+
+    fn wait_protocol_error(&mut self, timeout: Duration) -> Option<(u32, String)> {
+        let _ = self.conn.flush();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let _ = self.pump_for(Duration::from_millis(5));
+            if let Some(err) = self.protocol_error() {
+                return Some(err);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
+    fn wait_events(
+        &mut self,
+        shortcut_id: u32,
+        pressed: usize,
+        released: usize,
+        what: &str,
+    ) -> Result<(), String> {
+        self.wait_until(
+            T,
+            |state| {
+                state.pressed_count(shortcut_id) == pressed
+                    && state.released_count(shortcut_id) == released
+            },
+            what,
+        )
+    }
+}
+
+struct BndAdapterClient {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl BndAdapterClient {
+    fn connect(sess: &SessionProc) -> Self {
+        let stream = UnixStream::connect(sess.runtime_dir.join("adapter.sock"))
+            .expect("connect boundary adapter socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("adapter read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .expect("adapter write timeout");
+        let clone = stream.try_clone().expect("clone adapter socket");
+        Self {
+            stream,
+            reader: BufReader::new(clone),
+        }
+    }
+
+    fn send(&mut self, text: &str) {
+        self.stream
+            .write_all(text.as_bytes())
+            .expect("write boundary adapter socket");
+    }
+
+    fn recv(&mut self) -> String {
+        let mut line = String::new();
+        self.reader
+            .read_line(&mut line)
+            .expect("read boundary adapter line");
+        line
+    }
+
+    fn hello(&mut self) {
+        self.send("hello 3\n");
+        assert_eq!(self.recv(), "ok hello\n");
+    }
+
+    fn install(&mut self, token: u64, records: &[&str]) -> String {
+        let mut text = format!("install {token} {}\n", records.len());
+        for record in records {
+            text.push_str(record);
+            text.push('\n');
+        }
+        text.push_str(&format!("end {token}\n"));
+        self.send(&text);
+        self.recv()
+    }
+
+    fn disconnect(self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+fn bnd_ctl_ok(sess: &SessionProc, command: &str) -> String {
+    let response = sess.ctl(command);
+    assert!(
+        response.starts_with("ok"),
+        "boundary ctl {command:?} failed: {response}"
+    );
+    response
+}
+
+fn bnd_synth_modifiers(sess: &SessionProc, depressed: u32) {
+    let response = sess.ctl(&format!("synthetic-modifiers {depressed} 0 0 0"));
+    assert!(
+        response.starts_with("ok"),
+        "boundary modifiers failed: {response}"
+    );
+}
+
+fn bnd_chord(sess: &SessionProc, depressed: u32, keycode: u32) -> (String, String) {
+    bnd_synth_modifiers(sess, depressed);
+    let press = sess.ctl(&format!("synthetic-key {keycode} pressed"));
+    let release = sess.ctl(&format!("synthetic-key {keycode} released"));
+    bnd_synth_modifiers(sess, 0);
+    (press, release)
+}
+
+fn bnd_timestamp_seconds(timestamp: (u32, u32, u32)) -> u64 {
+    (u64::from(timestamp.0) << 32) | u64::from(timestamp.1)
+}
+
+fn bnd_check_timestamp(timestamp: (u32, u32, u32), what: &str) {
+    let (_, _, nsec) = timestamp;
+    let seconds = bnd_timestamp_seconds(timestamp);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    assert!(nsec < 1_000_000_000, "{what}: invalid nsec {nsec}");
+    assert!(seconds > 0, "{what}: zero seconds");
+    assert!(
+        seconds <= now + 5 && now <= seconds + 300,
+        "{what}: timestamp seconds {seconds} not near now {now}"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bnd_map_layer(
+    client: &mut SurfaceClient,
+    label: usize,
+    layer: FixtureLayer,
+    anchor: Option<u32>,
+    width: u32,
+    height: u32,
+    color: [u8; 4],
+    region: Option<&[FixtureRegionRect]>,
+) {
+    client
+        .create_layer_surface(label, layer, "pikes.prim.boundary")
+        .expect("create boundary layer");
+    if let Some(anchor) = anchor {
+        client
+            .layer_set_anchor(label, anchor)
+            .expect("boundary layer anchor");
+    }
+    client
+        .layer_set_size(label, width, height)
+        .expect("boundary layer size");
+    client
+        .layer_set_exclusive_zone(label, 0)
+        .expect("boundary layer exclusive zone");
+    client
+        .layer_set_keyboard_interactivity(label, 0)
+        .expect("boundary layer keyboard");
+    if let Some(rects) = region {
+        client
+            .set_input_region(label, rects)
+            .expect("boundary layer region");
+    }
+    let before = client.layer_configures(label).len();
+    client
+        .commit_empty(label)
+        .expect("boundary layer initial commit");
+    client
+        .wait_layer_configure(label, before + 1, T)
+        .expect("boundary layer configure");
+    let serial = *client
+        .layer_configures(label)
+        .last()
+        .map(|configure| &configure.0)
+        .expect("boundary layer configure serial");
+    client
+        .ack_layer_configure(label, serial)
+        .expect("boundary layer ack");
+    client
+        .commit_solid(label, color, width, height)
+        .expect("boundary layer map");
+    client.roundtrip().expect("boundary layer roundtrip");
+}
+
+fn bnd_layer_key_by_geometry(
+    sess: &SessionProc,
+    layer: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> String {
+    let status = sess.status();
+    let entries = parse_layer_layout(&status).expect("parse boundary layer_layout");
+    entries
+        .iter()
+        .find(|entry| {
+            entry.mapped
+                && entry.layer == layer
+                && entry.x == x
+                && entry.y == y
+                && entry.width == width
+                && entry.height == height
+        })
+        .map(|entry| entry.key())
+        .unwrap_or_else(|| {
+            panic!(
+                "missing boundary layer key layer={layer} rect=({x},{y},{width},{height}) in {:?}",
+                entries
+            )
+        })
+}
+
+fn bnd_move_expect(sess: &SessionProc, x: i32, y: i32, expected: &str, what: &str) {
+    bnd_ctl_ok(sess, &format!("synthetic-pointer-move {x} {y}"));
+    fast_wait_status(sess, what, |status| {
+        status_field(status, "pointer_focus") == expected
+    });
+}
+
+fn bnd_window_key_for_point(ws: &JsonValue, x: i32, y: i32) -> String {
+    for window in array_field(ws, "windows") {
+        let (wx, wy, ww, wh) = entry_rect(window);
+        if x >= wx && y >= wy && x < wx + ww as i32 && y < wy + wh as i32 {
+            return str_field(window, "key").to_string();
+        }
+    }
+    panic!("no boundary window contains point ({x},{y}): {ws:?}");
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BndHandleSnap {
+    done: u32,
+    closed: u32,
+    title: String,
+    app_id: String,
+    states: Vec<u32>,
+    outputs: Vec<u32>,
+    events_len: usize,
+    parent_seen: bool,
+}
+
+fn bnd_foreign_snapshot(ft: &BndManagerClient) -> (Vec<u32>, BTreeMap<u32, BndHandleSnap>) {
+    let handles = ft
+        .state
+        .handles
+        .iter()
+        .map(|(id, obs)| {
+            (
+                *id,
+                BndHandleSnap {
+                    done: obs.done_count,
+                    closed: obs.closed_count,
+                    title: obs.title.clone().unwrap_or_default(),
+                    app_id: obs.app_id.clone().unwrap_or_default(),
+                    states: obs.states.clone(),
+                    outputs: obs.outputs.clone(),
+                    events_len: obs.events.len(),
+                    parent_seen: obs.parent_seen,
+                },
+            )
+        })
+        .collect();
+    (ft.state.order.clone(), handles)
+}
+
+fn bnd_foreign_set_title(
+    ft: &mut BndManagerClient,
+    win: &mut WmFixtureClient,
+    handle_id: u32,
+    title: &str,
+    counts: &mut PrimitiveCounts,
+) {
+    let before_done = ft.state.handle(handle_id).done_count;
+    let before_events = ft.state.handle(handle_id).events.len();
+    win.set_title(title);
+    ft.wait_until(
+        T,
+        |state| {
+            let obs = state.handle(handle_id);
+            obs.title.as_deref() == Some(title)
+                && obs.done_count > before_done
+                && obs.events.last() == Some(&BndObsEvent::Done)
+        },
+        "boundary title event",
+    )
+    .expect("boundary title update");
+    let obs = ft.state.handle(handle_id);
+    let suffix = &obs.events[before_events..];
+    assert!(
+        suffix.contains(&BndObsEvent::Title(title.to_string())),
+        "missing boundary title event: {suffix:?}"
+    );
+    assert_eq!(suffix.last(), Some(&BndObsEvent::Done));
+    counts.boundary_foreign_titles += 1;
+}
+
+fn bnd_foreign_set_app_id(
+    ft: &mut BndManagerClient,
+    win: &mut WmFixtureClient,
+    handle_id: u32,
+    app_id: &str,
+    counts: &mut PrimitiveCounts,
+) {
+    let before_done = ft.state.handle(handle_id).done_count;
+    let before_events = ft.state.handle(handle_id).events.len();
+    win.set_app_id(app_id);
+    ft.wait_until(
+        T,
+        |state| {
+            let obs = state.handle(handle_id);
+            obs.app_id.as_deref() == Some(app_id)
+                && obs.done_count > before_done
+                && obs.events.last() == Some(&BndObsEvent::Done)
+        },
+        "boundary app_id event",
+    )
+    .expect("boundary app_id update");
+    let obs = ft.state.handle(handle_id);
+    let suffix = &obs.events[before_events..];
+    assert!(
+        suffix.contains(&BndObsEvent::AppId(app_id.to_string())),
+        "missing boundary app_id event: {suffix:?}"
+    );
+    assert_eq!(suffix.last(), Some(&BndObsEvent::Done));
+    counts.boundary_foreign_appids += 1;
+}
+
+fn bnd_foreign_wait_activated(
+    ft: &mut BndManagerClient,
+    active: u32,
+    inactive: u32,
+    counts: &mut PrimitiveCounts,
+    what: &str,
+) {
+    let active_done = ft.state.handle(active).done_count;
+    ft.wait_until(
+        T,
+        |state| {
+            let a = state.handle(active);
+            let b = state.handle(inactive);
+            a.states.contains(&BND_FOREIGN_STATE_ACTIVATED)
+                && !b.states.contains(&BND_FOREIGN_STATE_ACTIVATED)
+                && a.done_count > active_done
+        },
+        what,
+    )
+    .unwrap_or_else(|error| panic!("{what}: {error}"));
+    counts.boundary_foreign_states += 1;
+}
+
+fn bnd_trigger_menu_pair(
+    sess: &SessionProc,
+    scut: &mut BndShortcutClient,
+    menu: u32,
+    counts: &mut PrimitiveCounts,
+    what: &str,
+) {
+    let pressed_before = scut.state.pressed_count(menu);
+    let released_before = scut.state.released_count(menu);
+    let (press, release) = bnd_chord(sess, BND_MOD_SUPER, BND_KEY_SPACE);
+    assert!(
+        press.contains("consumed"),
+        "{what}: press not consumed: {press}"
+    );
+    assert!(
+        release.contains("consumed"),
+        "{what}: release not consumed: {release}"
+    );
+    scut.wait_events(menu, pressed_before + 1, released_before + 1, what)
+        .unwrap_or_else(|error| panic!("{what}: {error}"));
+    let pressed = scut.state.pressed(menu);
+    let released = scut.state.released(menu);
+    let last_pressed = *pressed.last().expect("menu pressed timestamp");
+    let last_released = *released.last().expect("menu released timestamp");
+    bnd_check_timestamp(last_pressed, "boundary menu pressed");
+    bnd_check_timestamp(last_released, "boundary menu released");
+    assert!(
+        (bnd_timestamp_seconds(last_released), last_released.2)
+            >= (bnd_timestamp_seconds(last_pressed), last_pressed.2),
+        "{what}: released timestamp precedes pressed"
+    );
+    counts.boundary_shortcut_pressed += 1;
+    counts.boundary_shortcut_released += 1;
+    counts.boundary_shortcut_timestamp_ok += 1;
+}
+
+fn bnd_wait_connections_back(
+    sess: &SessionProc,
+    expected_accepted: u64,
+    base_ids_sorted: &[u64],
+    what: &str,
+) {
+    fast_wait_status(sess, what, |status| {
+        status_u64(status, "accepted_connections") == expected_accepted
+            && status_u64(status, "active_connections") == base_ids_sorted.len() as u64
+            && sorted_ids(status) == base_ids_sorted
+    });
+}
+
+fn bnd_map_expect_address(
+    mapc: &mut BndMappingClient,
+    app_id: &str,
+    window_id: u64,
+    what: &str,
+    counts: &mut PrimitiveCounts,
+) {
+    let wlr_id = mapc
+        .wlr_handle_id_for_app(app_id)
+        .unwrap_or_else(|| panic!("{what}: missing wlr handle for {app_id}"));
+    let handle = mapc
+        .map_wlr(wlr_id)
+        .unwrap_or_else(|error| panic!("{what}: map request failed: {error}"));
+    let id = handle.id().protocol_id();
+    mapc.wait_until(T, |state| state.mapping_outcome(id).is_some(), what)
+        .unwrap_or_else(|error| panic!("{what}: {error}"));
+    let expected = BndMappingOutcome::Address {
+        hi: (window_id >> 32) as u32,
+        lo: window_id as u32,
+    };
+    assert_eq!(
+        mapc.state.mapping_outcome(id),
+        Some(expected),
+        "{what}: expected exact hi/lo for window id {window_id}"
+    );
+    assert_eq!(
+        mapc.state.mapping_event_count(id),
+        1,
+        "{what}: mapping handle must emit exactly once"
+    );
+    mapc.drain_now().expect("boundary mapping one-shot drain");
+    assert_eq!(
+        mapc.state.mapping_event_count(id),
+        1,
+        "{what}: mapping handle is one-shot"
+    );
+    let BndMappingOutcome::Address { hi, lo } = expected else {
+        unreachable!("expected address outcome");
+    };
+    let reconstructed = (u64::from(hi) << 32) | u64::from(lo);
+    assert_eq!(
+        format!("0x{reconstructed:x}"),
+        format!("0x{window_id:x}"),
+        "{what}: synthetic 0x<window_id> address space"
+    );
+    handle.destroy();
+    mapc.roundtrip()
+        .expect("boundary mapping handle destroy roundtrip");
+    counts.boundary_mapping_ok += 1;
+    counts.boundary_mapping_oneshot += 1;
+    counts.boundary_mapping_cleanup += 1;
+}
+
+fn run_boundary_shell_protocols(
+    range: Range<u64>,
+    deadline: &Deadline,
+    court: &mut PrimitiveCourtStats,
+) {
+    if range.is_empty() || deadline.expired() {
+        return;
+    }
+    let len = range_len(&range);
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    wait_running_epoch(&sess, 1, "boundary initial running");
+    wait_quiet(&sess, "boundary initial quiet");
+    court.sessions += 1;
+
+    let mut counts = PrimitiveCounts::default();
+    let mut win_a = WmFixtureClient::connect(&sess.socket_path, false).expect("boundary window a");
+    win_a.set_title(BND_TITLE_A);
+    win_a.set_app_id(APP_BND_A);
+    win_a
+        .commit_solid(BND_COL_A, 160, 120, T)
+        .expect("map boundary window a");
+    wait_quiet(&sess, "boundary window a mapped");
+    let mut win_b = WmFixtureClient::connect(&sess.socket_path, false).expect("boundary window b");
+    win_b.set_title(BND_TITLE_B);
+    win_b.set_app_id(APP_BND_B);
+    win_b
+        .commit_solid(BND_COL_B, 160, 120, T)
+        .expect("map boundary window b");
+    wait_quiet(&sess, "boundary window b mapped");
+    let ws0 = inspect_workspace(&sess);
+    assert!(window_visible(&ws0, APP_BND_A) && window_visible(&ws0, APP_BND_B));
+    let a_id = window_id_from_ws(&ws0, APP_BND_A);
+    let b_id = window_id_from_ws(&ws0, APP_BND_B);
+    assert!(a_id > 0 && b_id > 0 && a_id != b_id);
+
+    let mut ft = BndManagerClient::connect(&sess.socket_path).expect("boundary foreign manager");
+    assert_eq!(
+        ft.advertised_version("zwlr_foreign_toplevel_manager_v1"),
+        Some(3)
+    );
+    ft.wait_until(
+        T,
+        |state| {
+            state.handle_id_for_app(APP_BND_A).is_some()
+                && state.handle_id_for_app(APP_BND_B).is_some()
+        },
+        "boundary initial foreign handles",
+    )
+    .expect("boundary sees both windows");
+    let a_h = ft.state.handle_id_for_app(APP_BND_A).unwrap();
+    let b_h = ft.state.handle_id_for_app(APP_BND_B).unwrap();
+    ft.wait_until(
+        T,
+        |state| state.handle(a_h).done_count >= 1 && state.handle(b_h).done_count >= 1,
+        "boundary initial handle done",
+    )
+    .expect("boundary initial done");
+    let output_id = ft.output.id().protocol_id();
+    for (handle_id, title, app_id, active) in [
+        (a_h, BND_TITLE_A, APP_BND_A, false),
+        (b_h, BND_TITLE_B, APP_BND_B, true),
+    ] {
+        let obs = ft.state.handle(handle_id);
+        assert_eq!(obs.title.as_deref(), Some(title));
+        assert_eq!(obs.app_id.as_deref(), Some(app_id));
+        assert_eq!(obs.states.contains(&BND_FOREIGN_STATE_ACTIVATED), active);
+        assert!(!obs.states.contains(&BND_FOREIGN_STATE_FULLSCREEN));
+        assert_eq!(obs.outputs, vec![output_id]);
+        assert!(!obs.parent_seen);
+        assert_eq!(
+            obs.events.len(),
+            5,
+            "initial boundary events={:?}",
+            obs.events
+        );
+        assert_eq!(obs.events[0], BndObsEvent::Title(title.to_string()));
+        assert_eq!(obs.events[1], BndObsEvent::AppId(app_id.to_string()));
+        assert!(matches!(
+            &obs.events[2],
+            BndObsEvent::State(states)
+                if states.contains(&BND_FOREIGN_STATE_ACTIVATED) == active
+        ));
+        assert_eq!(obs.events[3], BndObsEvent::OutputEnter(output_id));
+        assert_eq!(obs.events[4], BndObsEvent::Done);
+        counts.boundary_foreign_initial_events += 1;
+    }
+
+    let mut mapc = BndMappingClient::connect(&sess.socket_path).expect("boundary mapping client");
+    assert_eq!(
+        mapc.advertised_version("hyprland_toplevel_mapping_manager_v1"),
+        Some(1)
+    );
+    assert_eq!(
+        mapc.advertised_version("zwlr_foreign_toplevel_manager_v1"),
+        Some(3)
+    );
+    mapc.wait_until(
+        T,
+        |state| {
+            state.wlr_handle_id_for_app(APP_BND_A).is_some()
+                && state.wlr_handle_id_for_app(APP_BND_B).is_some()
+        },
+        "boundary mapping wlr handles",
+    )
+    .expect("boundary mapping sees both windows");
+
+    let mut sc = SurfaceClient::connect(&sess.socket_path, true).expect("boundary surface client");
+    assert_eq!(
+        sc.advertised_global_version("hyprland_focus_grab_manager_v1"),
+        Some(1)
+    );
+    bnd_map_layer(
+        &mut sc,
+        10,
+        FixtureLayer::Top,
+        Some(BND_ANCHOR_TOP_LEFT),
+        200,
+        150,
+        BND_LAYER_TOP_COL,
+        None,
+    );
+    wait_quiet(&sess, "boundary top layer mapped");
+    bnd_map_layer(
+        &mut sc,
+        11,
+        FixtureLayer::Overlay,
+        Some(BND_ANCHOR_TOP_LEFT),
+        200,
+        150,
+        BND_LAYER_OVER_COL,
+        Some(&[]),
+    );
+    wait_quiet(&sess, "boundary overlay layer mapped");
+    bnd_map_layer(
+        &mut sc,
+        12,
+        FixtureLayer::Overlay,
+        Some(BND_ANCHOR_BOTTOM_RIGHT),
+        80,
+        60,
+        BND_LAYER_GRAB_COL,
+        None,
+    );
+    wait_quiet(&sess, "boundary grab layer mapped");
+    let top_key = bnd_layer_key_by_geometry(&sess, 2, 0, 0, 200, 150);
+    let over_key = bnd_layer_key_by_geometry(&sess, 3, 0, 0, 200, 150);
+    let grab_key = bnd_layer_key_by_geometry(&sess, 3, 240, 180, 80, 60);
+    assert!(top_key != over_key && top_key != grab_key && over_key != grab_key);
+    let grab_surface = sc.surface_id(12).expect("boundary grab surface id");
+    let focus_manager = sc
+        .bind_focus_grab_manager()
+        .expect("bind boundary focus grab manager");
+    assert_eq!(focus_manager, 0);
+
+    let mut adapter = BndAdapterClient::connect(&sess);
+    adapter.hello();
+    let installed = adapter.install(
+        1,
+        &[
+            "rec 64 57 global omarchy:menu.root",
+            "rec 64 51 global omarchy:absent",
+        ],
+    );
+    assert_eq!(
+        installed, "ok install token=1 gen=1 records=2 native=0 aliases=0 defaults=0\n",
+        "boundary adapter install: {installed}"
+    );
+    counts.boundary_shortcut_adapter_install += 1;
+    let adapter_status = sess.status();
+    assert_eq!(status_field(&adapter_status, "bindings_installed"), "1");
+    assert_eq!(status_field(&adapter_status, "bindings_mode"), "configured");
+    assert_eq!(status_u64(&adapter_status, "bindings_records"), 2);
+    assert_eq!(status_u64(&adapter_status, "bindings_native"), 0);
+    assert_eq!(status_u64(&adapter_status, "bindings_aliases"), 0);
+    assert_eq!(status_u64(&adapter_status, "bindings_globals"), 2);
+    assert_eq!(status_u64(&adapter_status, "adapter_installs_ok"), 1);
+
+    let mut scut = BndShortcutClient::connect(&sess.socket_path).expect("boundary shortcut client");
+    assert_eq!(
+        scut.advertised_version("hyprland_global_shortcuts_manager_v1"),
+        Some(1)
+    );
+    let menu = scut
+        .register_shortcut(
+            0,
+            "menu.root",
+            "omarchy",
+            "Boundary root menu",
+            "SUPER + SPACE",
+        )
+        .expect("register boundary menu shortcut");
+    scut.roundtrip().expect("boundary shortcut roundtrip");
+    fast_wait_status(&sess, "boundary shortcut registered", |status| {
+        status_field(status, "global_shortcuts") == "1"
+            && status_field(status, "global_shortcut_managers") == "1"
+    });
+    counts.boundary_shortcut_register += 1;
+
+    let base_status = sess.status();
+    let base_ids_sorted = sorted_ids(&base_status);
+    let base_len = base_ids_sorted.len() as u64;
+    let mut expected_accepted = status_u64(&base_status, "accepted_connections");
+    let mut current_epoch = status_u64(&base_status, "epoch");
+    let mut current_pid = status_u64(&base_status, "worker_pid") as u32;
+    let mut trend = TrendCollector::new(len);
+
+    for (ordinal, global_index) in range.enumerate() {
+        if deadline.expired() {
+            break;
+        }
+        let mut rng = SplitMix64(seed_for_primitive(
+            PrimitiveCourt::BoundaryShellProtocols,
+            global_index,
+        ));
+
+        if global_index % 16 == 0 {
+            let temp_app = format!("pikes.prim.boundary.tmp.{global_index}");
+            let temp_title = format!("BoundaryTmp-{global_index}");
+            let mut temp =
+                WmFixtureClient::connect(&sess.socket_path, false).expect("boundary temp window");
+            expected_accepted += 1;
+            temp.set_title(&temp_title);
+            temp.set_app_id(&temp_app);
+            temp.commit_solid(BND_COL_A, 160, 120, T)
+                .expect("map boundary temp window");
+            wait_quiet(&sess, "boundary temp mapped");
+            ft.wait_until(
+                T,
+                |state| state.handle_id_for_app(&temp_app).is_some(),
+                "boundary temp foreign handle",
+            )
+            .expect("boundary temp handle");
+            let temp_h = ft.state.handle_id_for_app(&temp_app).unwrap();
+            ft.wait_until(
+                T,
+                |state| state.handle(temp_h).done_count >= 1,
+                "boundary temp initial done",
+            )
+            .expect("boundary temp initial done");
+            {
+                let obs = ft.state.handle(temp_h);
+                assert_eq!(obs.title.as_deref(), Some(temp_title.as_str()));
+                assert_eq!(obs.app_id.as_deref(), Some(temp_app.as_str()));
+                assert_eq!(obs.closed_count, 0);
+            }
+            mapc.wait_until(
+                T,
+                |state| state.wlr_handle_id_for_app(&temp_app).is_some(),
+                "boundary temp wlr handle",
+            )
+            .expect("boundary temp wlr handle");
+            let temp_wlr = mapc.wlr_handle_id_for_app(&temp_app).unwrap();
+            let close_before = temp.close_count();
+            ft.close_window(temp_h)
+                .expect("boundary temp foreign close request");
+            temp.wait_close(T).expect("boundary temp xdg close");
+            assert!(temp.close_count() > close_before);
+            counts.boundary_foreign_close += 1;
+            if (global_index / 16).is_multiple_of(2) {
+                temp.unmap().expect("boundary temp unmap");
+            } else {
+                temp.destroy_surface().expect("boundary temp destroy");
+            }
+            ft.wait_until(
+                T,
+                |state| state.handle(temp_h).closed_count == 1,
+                "boundary temp foreign closed",
+            )
+            .expect("boundary temp foreign closed");
+            {
+                let obs = ft.state.handle(temp_h);
+                assert_eq!(obs.closed_count, 1);
+                assert_eq!(obs.events.last(), Some(&BndObsEvent::Closed));
+            }
+            counts.boundary_foreign_closed += 1;
+            mapc.wait_until(
+                T,
+                |state| {
+                    state
+                        .wlr_handles
+                        .get(&temp_wlr)
+                        .is_some_and(|obs| obs.closed >= 1)
+                },
+                "boundary temp wlr closed",
+            )
+            .expect("boundary temp wlr closed");
+            let closed_handle = mapc
+                .map_wlr(temp_wlr)
+                .expect("boundary closed mapping request");
+            let closed_id = closed_handle.id().protocol_id();
+            mapc.wait_until(
+                T,
+                |state| state.mapping_outcome(closed_id).is_some(),
+                "boundary closed mapping failed",
+            )
+            .expect("boundary closed mapping outcome");
+            assert_eq!(
+                mapc.state.mapping_outcome(closed_id),
+                Some(BndMappingOutcome::Failed)
+            );
+            assert!(mapc
+                .state
+                .mapping_handles
+                .get(&closed_id)
+                .is_some_and(|obs| obs.failed_events == 1));
+            closed_handle.destroy();
+            mapc.roundtrip()
+                .expect("boundary closed mapping destroy roundtrip");
+            counts.boundary_mapping_failed += 1;
+            counts.boundary_mapping_closed_failed += 1;
+            counts.boundary_mapping_cleanup += 1;
+
+            let events_before = ft.state.handle(temp_h).events.len();
+            let done_before = ft.state.handle(temp_h).done_count;
+            let temp_close_before = temp.close_count();
+            ft.close_window(temp_h).expect("boundary stale close");
+            ft.activate(temp_h).expect("boundary stale activate");
+            ft.set_fullscreen(temp_h)
+                .expect("boundary stale fullscreen");
+            ft.unset_fullscreen(temp_h)
+                .expect("boundary stale unfullscreen");
+            ft.roundtrip().expect("boundary stale roundtrip");
+            ft.drain_now().expect("boundary stale drain");
+            let obs = ft.state.handle(temp_h);
+            assert_eq!(obs.closed_count, 1);
+            assert_eq!(obs.done_count, done_before);
+            assert_eq!(obs.events.len(), events_before);
+            assert_eq!(temp.close_count(), temp_close_before);
+            counts.boundary_foreign_stale_ignored += 1;
+            ft.destroy_handle(temp_h)
+                .expect("boundary temp handle destroy");
+            ft.roundtrip()
+                .expect("boundary temp handle destroy roundtrip");
+            drop(temp);
+            bnd_wait_connections_back(
+                &sess,
+                expected_accepted,
+                &base_ids_sorted,
+                "boundary temp window cleanup",
+            );
+            wait_quiet(&sess, "boundary temp window cleanup quiet");
+        }
+
+        let ws = inspect_workspace(&sess);
+        assert_eq!(
+            u64_field(&window_entry_from_ws(&ws, APP_BND_A), "window_id"),
+            a_id
+        );
+        assert_eq!(
+            u64_field(&window_entry_from_ws(&ws, APP_BND_B), "window_id"),
+            b_id
+        );
+        assert!(window_visible(&ws, APP_BND_A) && window_visible(&ws, APP_BND_B));
+
+        sc.set_input_region(11, &[])
+            .expect("boundary overlay empty region");
+        sc.commit_empty(11).expect("boundary overlay empty commit");
+        bnd_move_expect(
+            &sess,
+            20,
+            20,
+            &top_key,
+            "boundary empty overlay clickthrough top",
+        );
+        counts.boundary_region_empty_clickthrough += 1;
+        let toplevel_key = bnd_window_key_for_point(&ws, 250, 100);
+        bnd_move_expect(
+            &sess,
+            250,
+            100,
+            &toplevel_key,
+            "boundary toplevel outside layers",
+        );
+        if global_index % 4 == 0 {
+            sc.clear_input_region(11)
+                .expect("boundary overlay clear region");
+            sc.commit_empty(11).expect("boundary overlay clear commit");
+            bnd_move_expect(
+                &sess,
+                150,
+                120,
+                &over_key,
+                "boundary cleared region whole overlay",
+            );
+            counts.boundary_region_clear_whole += 1;
+            sc.set_input_region(11, &[])
+                .expect("boundary overlay re-empty region");
+            sc.commit_empty(11)
+                .expect("boundary overlay re-empty commit");
+            bnd_move_expect(
+                &sess,
+                150,
+                120,
+                &top_key,
+                "boundary re-emptied overlay clickthrough",
+            );
+            counts.boundary_region_empty_clickthrough += 1;
+        }
+        bnd_move_expect(&sess, 20, 20, &top_key, "boundary empty overlay add point");
+        sc.set_input_region(11, &[FixtureRegionRect::add(0, 0, 100, 80)])
+            .expect("boundary overlay add region");
+        sc.commit_empty(11).expect("boundary overlay add commit");
+        fast_wait_status(&sess, "boundary add update at pointer", |status| {
+            status_field(status, "pointer_focus") == over_key
+        });
+        counts.boundary_region_commit_update += 1;
+        bnd_move_expect(
+            &sess,
+            150,
+            120,
+            &top_key,
+            "boundary add region outside fallthrough",
+        );
+        bnd_move_expect(&sess, 20, 20, &over_key, "boundary add region hit");
+        counts.boundary_region_add_hit += 1;
+        sc.set_input_region(
+            11,
+            &[
+                FixtureRegionRect::add(0, 0, 100, 80),
+                FixtureRegionRect::subtract(10, 10, 20, 20),
+            ],
+        )
+        .expect("boundary overlay subtract region");
+        sc.commit_empty(11)
+            .expect("boundary overlay subtract commit");
+        fast_wait_status(&sess, "boundary subtract update at pointer", |status| {
+            status_field(status, "pointer_focus") == top_key
+        });
+        counts.boundary_region_commit_update += 1;
+        bnd_move_expect(&sess, 5, 5, &over_key, "boundary subtract outside hole");
+        bnd_move_expect(
+            &sess,
+            15,
+            15,
+            &top_key,
+            "boundary subtract hole fallthrough",
+        );
+        counts.boundary_region_subtract_hole += 1;
+        bnd_move_expect(&sess, 5, 5, &over_key, "boundary region recovery point");
+
+        let map_is_a = (rng.next() & 1) == 0;
+        if map_is_a {
+            bnd_map_expect_address(
+                &mut mapc,
+                APP_BND_A,
+                a_id,
+                "boundary pre mapping A",
+                &mut counts,
+            );
+        } else {
+            bnd_map_expect_address(
+                &mut mapc,
+                APP_BND_B,
+                b_id,
+                "boundary pre mapping B",
+                &mut counts,
+            );
+        }
+        if global_index % 32 == 0 {
+            let mut stale = BndMappingClient::connect(&sess.socket_path)
+                .expect("boundary stale mapping client");
+            expected_accepted += 1;
+            stale
+                .wait_until(
+                    T,
+                    |state| state.wlr_handle_id_for_app(APP_BND_A).is_some(),
+                    "boundary stale wlr handle",
+                )
+                .expect("boundary stale wlr handle");
+            let stale_wlr = stale.wlr_handle_id_for_app(APP_BND_A).unwrap();
+            let wlr_manager_id = stale
+                .wlr_manager
+                .as_ref()
+                .expect("boundary stale wlr manager")
+                .id()
+                .protocol_id();
+            stale.stop_wlr_manager().expect("boundary stop wlr manager");
+            stale
+                .wait_until(
+                    T,
+                    |state| state.wlr_finished.contains(&wlr_manager_id),
+                    "boundary wlr manager finished",
+                )
+                .expect("boundary wlr manager finished");
+            let stale_handle = stale
+                .map_wlr(stale_wlr)
+                .expect("boundary stale mapping request");
+            let stale_id = stale_handle.id().protocol_id();
+            stale
+                .wait_until(
+                    T,
+                    |state| state.mapping_outcome(stale_id).is_some(),
+                    "boundary stale mapping failed",
+                )
+                .expect("boundary stale mapping outcome");
+            assert_eq!(
+                stale.state.mapping_outcome(stale_id),
+                Some(BndMappingOutcome::Failed)
+            );
+            stale_handle.destroy();
+            stale
+                .roundtrip()
+                .expect("boundary stale mapping destroy roundtrip");
+            counts.boundary_mapping_failed += 1;
+            counts.boundary_mapping_stale_failed += 1;
+            counts.boundary_mapping_cleanup += 1;
+            drop(stale);
+            bnd_wait_connections_back(
+                &sess,
+                expected_accepted,
+                &base_ids_sorted,
+                "boundary stale mapping cleanup",
+            );
+
+            let mut wrong = BndMappingClient::connect_mapping_only(&sess.socket_path)
+                .expect("boundary wrong-client mapping client");
+            expected_accepted += 1;
+            let foreign_wlr = mapc
+                .wlr_handle_id_for_app(APP_BND_A)
+                .expect("boundary long-lived wlr handle");
+            let foreign_proxy = mapc
+                .state
+                .wlr_proxy(foreign_wlr)
+                .expect("boundary foreign wlr proxy");
+            let (rejected, detail) = match wrong.map_foreign_proxy(&foreign_proxy) {
+                Ok(handle) => {
+                    let id = handle.id().protocol_id();
+                    let died = wrong.roundtrip().is_err();
+                    if !died {
+                        let _ = wrong.pump_for(Duration::from_millis(50));
+                    }
+                    let outcome = wrong.state.mapping_outcome(id);
+                    let error = wrong.protocol_error();
+                    assert!(
+                        !matches!(outcome, Some(BndMappingOutcome::Address { .. })),
+                        "wrong-client mapping injection returned an address"
+                    );
+                    let rejected =
+                        outcome == Some(BndMappingOutcome::Failed) || died || error.is_some();
+                    (
+                        rejected,
+                        format!("id={id} outcome={outcome:?} died={died} error={error:?}"),
+                    )
+                }
+                Err(error) => (true, format!("map error={error}")),
+            };
+            assert!(
+                rejected,
+                "wrong-client mapping handle must fail closed without an address: {detail}"
+            );
+            counts.boundary_mapping_wrong_client_rejected += 1;
+            drop(wrong);
+            bnd_wait_connections_back(
+                &sess,
+                expected_accepted,
+                &base_ids_sorted,
+                "boundary wrong-client mapping cleanup",
+            );
+            mapc.roundtrip()
+                .expect("boundary mapping healthy after wrong-client");
+        }
+
+        let branch = (rng.next() % 8) as u8;
+        match branch {
+            0 | 1 => {
+                let title = format!("Boundary-{global_index}-pre-{:04x}", rng.next() & 0xffff);
+                bnd_foreign_set_title(&mut ft, &mut win_a, a_h, &title, &mut counts);
+            }
+            2 => {
+                let alt = format!("{APP_BND_A}.alt.{global_index}");
+                bnd_foreign_set_app_id(&mut ft, &mut win_a, a_h, &alt, &mut counts);
+                bnd_foreign_set_app_id(&mut ft, &mut win_a, a_h, APP_BND_A, &mut counts);
+            }
+            3 => {
+                if focused_window_id(&ws) == Some(a_id) {
+                    bnd_ctl_ok(&sess, &format!("omarchy-focus-window {b_id}"));
+                    bnd_foreign_wait_activated(
+                        &mut ft,
+                        b_h,
+                        a_h,
+                        &mut counts,
+                        "boundary pre focus B",
+                    );
+                } else {
+                    bnd_ctl_ok(&sess, &format!("omarchy-focus-window {a_id}"));
+                    bnd_foreign_wait_activated(
+                        &mut ft,
+                        a_h,
+                        b_h,
+                        &mut counts,
+                        "boundary pre focus A",
+                    );
+                }
+            }
+            4 => {
+                if focused_window_id(&ws) != Some(a_id) {
+                    bnd_ctl_ok(&sess, &format!("omarchy-focus-window {a_id}"));
+                    bnd_foreign_wait_activated(
+                        &mut ft,
+                        a_h,
+                        b_h,
+                        &mut counts,
+                        "boundary pre workspace focus A",
+                    );
+                }
+                bnd_ctl_ok(&sess, &format!("omarchy-move-window {a_id} 2 nofollow"));
+                bnd_foreign_wait_activated(
+                    &mut ft,
+                    b_h,
+                    a_h,
+                    &mut counts,
+                    "boundary pre move hidden A",
+                );
+                bnd_ctl_ok(&sess, "omarchy-workspace 2");
+                bnd_foreign_wait_activated(
+                    &mut ft,
+                    a_h,
+                    b_h,
+                    &mut counts,
+                    "boundary pre workspace 2",
+                );
+                bnd_ctl_ok(&sess, "omarchy-workspace 1");
+                bnd_foreign_wait_activated(
+                    &mut ft,
+                    b_h,
+                    a_h,
+                    &mut counts,
+                    "boundary pre workspace 1",
+                );
+                bnd_ctl_ok(&sess, &format!("omarchy-move-window {a_id} 1 nofollow"));
+                wait_quiet(&sess, "boundary pre workspace restore");
+                counts.boundary_foreign_workspace += 1;
+            }
+            5 => {
+                let done_b = ft.state.handle(b_h).done_count;
+                ft.set_fullscreen(b_h).expect("boundary pre set fullscreen");
+                ft.wait_until(
+                    T,
+                    |state| {
+                        let obs = state.handle(b_h);
+                        obs.states.contains(&BND_FOREIGN_STATE_FULLSCREEN)
+                            && obs.done_count > done_b
+                            && obs.events.last() == Some(&BndObsEvent::Done)
+                    },
+                    "boundary pre fullscreen state",
+                )
+                .expect("boundary pre fullscreen state");
+                counts.boundary_foreign_states += 1;
+                let ws_fs = inspect_workspace(&sess);
+                assert_eq!(
+                    window_entry_from_ws(&ws_fs, APP_BND_B)
+                        .field("fullscreen")
+                        .and_then(JsonValue::as_bool),
+                    Some(true)
+                );
+                let done_b = ft.state.handle(b_h).done_count;
+                ft.unset_fullscreen(b_h)
+                    .expect("boundary pre unset fullscreen");
+                ft.wait_until(
+                    T,
+                    |state| {
+                        let obs = state.handle(b_h);
+                        !obs.states.contains(&BND_FOREIGN_STATE_FULLSCREEN)
+                            && obs.done_count > done_b
+                            && obs.events.last() == Some(&BndObsEvent::Done)
+                    },
+                    "boundary pre unfullscreen state",
+                )
+                .expect("boundary pre unfullscreen state");
+                counts.boundary_foreign_states += 1;
+                wait_quiet(&sess, "boundary pre fullscreen restore");
+                counts.boundary_foreign_fullscreen += 1;
+            }
+            6 => {
+                if focused_window_id(&ws) != Some(a_id) {
+                    bnd_ctl_ok(&sess, &format!("omarchy-focus-window {a_id}"));
+                    bnd_foreign_wait_activated(
+                        &mut ft,
+                        a_h,
+                        b_h,
+                        &mut counts,
+                        "boundary pre activate setup",
+                    );
+                }
+                ft.activate(b_h)
+                    .expect("boundary pre foreign activate handle");
+                bnd_foreign_wait_activated(
+                    &mut ft,
+                    b_h,
+                    a_h,
+                    &mut counts,
+                    "boundary pre activate B",
+                );
+                let ws_act = inspect_workspace(&sess);
+                assert_eq!(focused_window_id(&ws_act), Some(b_id));
+                counts.boundary_foreign_activate += 1;
+            }
+            7 => {
+                let title = format!("Boundary-{global_index}-preb-{:04x}", rng.next() & 0xffff);
+                bnd_foreign_set_title(&mut ft, &mut win_b, b_h, &title, &mut counts);
+            }
+            _ => unreachable!(),
+        }
+
+        bnd_trigger_menu_pair(
+            &sess,
+            &mut scut,
+            menu,
+            &mut counts,
+            "boundary pre-kill menu",
+        );
+        let menu_p = scut.state.pressed_count(menu);
+        let menu_r = scut.state.released_count(menu);
+        let (press, release) = bnd_chord(&sess, BND_MOD_SUPER, BND_KEY_COMMA);
+        assert!(
+            press.contains("consumed") && release.contains("consumed"),
+            "boundary unknown target chord must be consumed: {press} / {release}"
+        );
+        scut.drain_now().expect("boundary unknown target drain");
+        assert_eq!(scut.state.pressed_count(menu), menu_p);
+        assert_eq!(scut.state.released_count(menu), menu_r);
+        counts.boundary_shortcut_unknown_target_no_event += 1;
+        let (press, release) = bnd_chord(&sess, BND_MOD_SUPER, BND_KEY_G);
+        assert!(
+            !press.contains("consumed") && !release.contains("consumed"),
+            "boundary unrelated chord must not be consumed: {press} / {release}"
+        );
+        scut.drain_now().expect("boundary unrelated chord drain");
+        assert_eq!(scut.state.pressed_count(menu), menu_p);
+        assert_eq!(scut.state.released_count(menu), menu_r);
+        counts.boundary_shortcut_unrelated_chord_no_event += 1;
+        if global_index % 4 == 0 {
+            let before = scut.state.released_count(menu);
+            let response = sess.ctl(&format!("synthetic-key {BND_KEY_SPACE} released"));
+            assert!(
+                response.starts_with("ok"),
+                "boundary duplicate release response: {response}"
+            );
+            scut.drain_now().expect("boundary duplicate release drain");
+            assert_eq!(scut.state.released_count(menu), before);
+            counts.boundary_shortcut_duplicate_release_ignored += 1;
+        }
+
+        if global_index % 32 == 0 {
+            let mut extra = BndShortcutClient::connect(&sess.socket_path)
+                .expect("boundary absent shortcut client");
+            expected_accepted += 1;
+            let absent = extra
+                .register_shortcut(0, "absent", "omarchy", "Boundary absent", "SUPER + COMMA")
+                .expect("register boundary absent shortcut");
+            extra
+                .roundtrip()
+                .expect("boundary absent shortcut roundtrip");
+            fast_wait_status(&sess, "boundary absent shortcut registered", |status| {
+                status_field(status, "global_shortcuts") == "2"
+            });
+            let main_p = scut.state.pressed_count(menu);
+            let main_r = scut.state.released_count(menu);
+            let (press, release) = bnd_chord(&sess, BND_MOD_SUPER, BND_KEY_COMMA);
+            assert!(
+                press.contains("consumed") && release.contains("consumed"),
+                "boundary absent shortcut trigger chord: {press} / {release}"
+            );
+            extra
+                .wait_events(absent, 1, 1, "boundary absent shortcut trigger")
+                .expect("boundary absent shortcut trigger");
+            let absent_pressed = extra.state.pressed(absent);
+            let absent_released = extra.state.released(absent);
+            bnd_check_timestamp(absent_pressed[0], "boundary absent pressed");
+            bnd_check_timestamp(absent_released[0], "boundary absent released");
+            counts.boundary_shortcut_pressed += 1;
+            counts.boundary_shortcut_released += 1;
+            counts.boundary_shortcut_timestamp_ok += 1;
+            scut.drain_now().expect("boundary absent main drain");
+            assert_eq!(scut.state.pressed_count(menu), main_p);
+            assert_eq!(scut.state.released_count(menu), main_r);
+            if (global_index / 32).is_multiple_of(2) {
+                extra
+                    .destroy_shortcut(absent)
+                    .expect("boundary destroy absent shortcut");
+                extra
+                    .roundtrip()
+                    .expect("boundary destroy absent roundtrip");
+                fast_wait_status(&sess, "boundary shortcut destroy cleanup", |status| {
+                    status_field(status, "global_shortcuts") == "1"
+                });
+                let absent_p = extra.state.pressed_count(absent);
+                let absent_r = extra.state.released_count(absent);
+                let (press, release) = bnd_chord(&sess, BND_MOD_SUPER, BND_KEY_COMMA);
+                assert!(press.contains("consumed") && release.contains("consumed"));
+                extra
+                    .drain_now()
+                    .expect("boundary destroyed shortcut drain");
+                assert_eq!(extra.state.pressed_count(absent), absent_p);
+                assert_eq!(extra.state.released_count(absent), absent_r);
+                counts.boundary_shortcut_destroy_cleanup += 1;
+                drop(extra);
+            } else {
+                drop(extra);
+                fast_wait_status(&sess, "boundary shortcut disconnect cleanup", |status| {
+                    status_field(status, "global_shortcuts") == "1"
+                });
+                let (press, release) = bnd_chord(&sess, BND_MOD_SUPER, BND_KEY_COMMA);
+                assert!(press.contains("consumed") && release.contains("consumed"));
+                scut.drain_now()
+                    .expect("boundary disconnected shortcut drain");
+                assert_eq!(scut.state.pressed_count(menu), main_p);
+                assert_eq!(scut.state.released_count(menu), main_r);
+                counts.boundary_shortcut_disconnect_cleanup += 1;
+            }
+            bnd_wait_connections_back(
+                &sess,
+                expected_accepted,
+                &base_ids_sorted,
+                "boundary absent shortcut cleanup",
+            );
+        }
+
+        if global_index % 64 == 0 {
+            let mut duplicate = BndShortcutClient::connect(&sess.socket_path)
+                .expect("boundary duplicate shortcut client");
+            expected_accepted += 1;
+            duplicate
+                .register_shortcut(0, "menu.root", "omarchy", "Dup", "Dup")
+                .expect("send boundary duplicate registration");
+            duplicate
+                .flush()
+                .expect("flush boundary duplicate registration");
+            let error = duplicate
+                .wait_protocol_error(T)
+                .expect("boundary duplicate protocol error");
+            assert_eq!(
+                error.0, 0,
+                "boundary duplicate must be already_taken: {error:?}"
+            );
+            drop(duplicate);
+            bnd_wait_connections_back(
+                &sess,
+                expected_accepted,
+                &base_ids_sorted,
+                "boundary duplicate cleanup",
+            );
+            fast_wait_status(&sess, "boundary duplicate preserves shortcuts", |status| {
+                status_field(status, "global_shortcuts") == "1"
+            });
+            counts.boundary_shortcut_duplicate_rejected += 1;
+        }
+
+        if global_index % 256 == 0 {
+            let mut bounds = BndShortcutClient::connect(&sess.socket_path)
+                .expect("boundary bounds shortcut client");
+            expected_accepted += 1;
+            for index in 0..64 {
+                bounds
+                    .register_shortcut(0, &format!("b{index}"), "bounds.app", "d", "t")
+                    .expect("register boundary bounded shortcut");
+            }
+            bounds.roundtrip().expect("boundary 64 shortcut roundtrip");
+            fast_wait_status(&sess, "boundary 64 shortcuts active", |status| {
+                status_field(status, "global_shortcuts") == "65"
+            });
+            bounds
+                .register_shortcut(0, "overflow", "bounds.app", "d", "t")
+                .expect("send boundary overflow shortcut");
+            let error = bounds
+                .wait_protocol_error(T)
+                .expect("boundary bounds protocol error");
+            assert_eq!(error.0, 2, "boundary shortcut capacity error: {error:?}");
+            drop(bounds);
+            bnd_wait_connections_back(
+                &sess,
+                expected_accepted,
+                &base_ids_sorted,
+                "boundary bounds cleanup",
+            );
+            fast_wait_status(&sess, "boundary bounds cleanup counts", |status| {
+                status_field(status, "global_shortcuts") == "1"
+            });
+            counts.boundary_shortcut_bounds_rejected += 1;
+        }
+
+        let do_lock = global_index % 16 == 0;
+        if do_lock {
+            let menu_p = scut.state.pressed_count(menu);
+            let menu_r = scut.state.released_count(menu);
+            bnd_synth_modifiers(&sess, BND_MOD_SUPER);
+            let pre_press = sess.ctl(&format!("synthetic-key {BND_KEY_SPACE} pressed"));
+            assert!(
+                pre_press.contains("consumed"),
+                "boundary lock pre-press not consumed: {pre_press}"
+            );
+            bnd_synth_modifiers(&sess, 0);
+            scut.wait_events(menu, menu_p + 1, menu_r, "boundary lock pre-press event")
+                .expect("boundary lock pre-press event");
+            let last_pressed = *scut.state.pressed(menu).last().expect("pressed timestamp");
+            bnd_check_timestamp(last_pressed, "boundary lock pre-press");
+            counts.boundary_shortcut_pressed += 1;
+            counts.boundary_shortcut_timestamp_ok += 1;
+        }
+        sc.create_focus_grab(0, 100).expect("boundary grab create");
+        sc.focus_grab_add_surface(100, 12)
+            .expect("boundary grab add");
+        sc.focus_grab_commit(100).expect("boundary grab commit");
+        fast_wait_status(&sess, "boundary grab active", |status| {
+            status_field(status, "focus_grab_active") == "1"
+                && status_u64(status, "focus_grab_grabs") == 1
+        });
+        counts.boundary_grab_activate += 1;
+        sc.wait_until(
+            |state| state.keyboard_enters.last().copied() == Some(grab_surface),
+            T,
+            "boundary grab keyboard enter",
+        )
+        .expect("boundary grab keyboard enter");
+        bnd_move_expect(&sess, 260, 200, &grab_key, "boundary grab inside pointer");
+        let buttons_before = sc.pointer_buttons().len();
+        let inside_press = bnd_ctl_ok(
+            &sess,
+            &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+        );
+        assert!(
+            !inside_press.contains("consumed"),
+            "boundary grab inside click must pass: {inside_press}"
+        );
+        bnd_ctl_ok(
+            &sess,
+            &format!("synthetic-pointer-button {BTN_LEFT} released"),
+        );
+        sc.wait_until(
+            |state| state.pointer_buttons.len() >= buttons_before + 2,
+            T,
+            "boundary grab inside click delivery",
+        )
+        .expect("boundary grab inside click delivery");
+        assert_eq!(sc.focus_grab_cleared(100), 0);
+        counts.boundary_grab_inside_pass += 1;
+        bnd_move_expect(&sess, 150, 120, &top_key, "boundary grab outside motion");
+        sc.roundtrip().expect("boundary grab motion roundtrip");
+        assert_eq!(sc.focus_grab_cleared(100), 0);
+        assert_eq!(status_field(&sess.status(), "focus_grab_active"), "1");
+        counts.boundary_grab_motion_no_clear += 1;
+        let keys_before = sc.keyboard_keys().len();
+        let key_press = bnd_ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+        assert!(
+            !key_press.contains("consumed"),
+            "boundary grab key must route to client: {key_press}"
+        );
+        bnd_ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+        sc.wait_until(
+            |state| state.keyboard_keys.len() >= keys_before + 2,
+            T,
+            "boundary grab key delivery",
+        )
+        .expect("boundary grab key delivery");
+        assert_eq!(sc.keyboard_enters().last().copied(), Some(grab_surface));
+        counts.boundary_grab_keyboard += 1;
+        bnd_move_expect(&sess, 5, 5, &over_key, "boundary grab recovery pointer");
+
+        if do_lock {
+            let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false)
+                .expect("boundary lock client");
+            expected_accepted += 1;
+            lock.lock_and_commit(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+                .expect("boundary lock and commit");
+            lock.wait_locked(T).expect("boundary lock locked event");
+            fast_wait_status(&sess, "boundary lock phase locked", |status| {
+                status_field(status, "locked") == "1"
+                    && status_field(status, "lock_phase") == "locked"
+                    && status_u64(status, "lock_outputs_secure_verified") == 1
+            });
+            sc.wait_focus_grab_cleared(100, 1, T)
+                .expect("boundary lock clears focus grab");
+            fast_wait_status(&sess, "boundary lock grab cleared", |status| {
+                status_field(status, "focus_grab_active") == "0"
+            });
+            counts.boundary_grab_lock_clear += 1;
+            counts.boundary_lock_grab_cleared += 1;
+
+            let p_before = scut.state.pressed_count(menu);
+            let r_before = scut.state.released_count(menu);
+            let (press, release) = bnd_chord(&sess, BND_MOD_SUPER, BND_KEY_SPACE);
+            assert!(
+                !press.contains("consumed"),
+                "boundary lock shortcut press must be suppressed: {press}"
+            );
+            assert!(
+                release.starts_with("ok"),
+                "boundary lock shortcut release response: {release}"
+            );
+            scut.drain_now().expect("boundary lock shortcut drain");
+            assert_eq!(scut.state.pressed_count(menu), p_before);
+            assert_eq!(scut.state.released_count(menu), r_before);
+            counts.boundary_shortcut_suppressed_lock += 1;
+            counts.boundary_lock_shortcut_suppressed += 1;
+
+            ft.wait_until(
+                T,
+                |state| {
+                    let a = state.handle(a_h);
+                    let b = state.handle(b_h);
+                    !a.states.contains(&BND_FOREIGN_STATE_ACTIVATED)
+                        && !b.states.contains(&BND_FOREIGN_STATE_ACTIVATED)
+                },
+                "boundary lock deactivates foreign handles",
+            )
+            .expect("boundary lock foreign deactivate");
+            counts.boundary_foreign_states += 1;
+            let events_a = ft.state.handle(a_h).events.len();
+            let events_b = ft.state.handle(b_h).events.len();
+            let done_a = ft.state.handle(a_h).done_count;
+            let done_b = ft.state.handle(b_h).done_count;
+            let close_before = win_b.close_count();
+            ft.activate(b_h).expect("boundary locked activate ignored");
+            ft.close_window(b_h).expect("boundary locked close ignored");
+            ft.set_fullscreen(b_h)
+                .expect("boundary locked fullscreen ignored");
+            ft.unset_fullscreen(b_h)
+                .expect("boundary locked unfullscreen ignored");
+            ft.roundtrip().expect("boundary locked roundtrip");
+            ft.drain_now().expect("boundary locked drain");
+            assert_eq!(ft.state.handle(a_h).done_count, done_a);
+            assert_eq!(ft.state.handle(b_h).done_count, done_b);
+            assert_eq!(ft.state.handle(a_h).events.len(), events_a);
+            assert_eq!(ft.state.handle(b_h).events.len(), events_b);
+            assert!(!ft
+                .state
+                .handle(b_h)
+                .states
+                .contains(&BND_FOREIGN_STATE_FULLSCREEN));
+            assert_eq!(win_b.close_count(), close_before);
+            counts.boundary_lock_foreign_refused += 1;
+
+            ft.drain_now().expect("boundary lock snapshot drain");
+            let snapshot_before_kill = bnd_foreign_snapshot(&ft);
+            let grab_clears_before = sc.focus_grab_cleared(100);
+            counts.idle_kills += 1;
+            let timing = kill_idle_and_recover(
+                &sess,
+                current_epoch,
+                current_pid,
+                expected_accepted,
+                &base_ids_sorted,
+                true,
+                "boundary lock worker recovery",
+            );
+            current_epoch = timing.next_epoch;
+            current_pid = timing.new_pid;
+            let st = &timing.quiet;
+            assert_eq!(status_field(st, "lock_phase"), "locked");
+            assert_eq!(status_field(st, "locked"), "1");
+            assert_eq!(status_u64(st, "lock_outputs_secure_verified"), 1);
+            assert_connections_stable(
+                st,
+                expected_accepted,
+                &base_ids_sorted,
+                true,
+                "boundary lock recovery connections",
+            );
+            counts.boundary_lock_kills_locked += 1;
+            ft.drain_now().expect("boundary lock post snapshot drain");
+            assert_eq!(
+                bnd_foreign_snapshot(&ft),
+                snapshot_before_kill,
+                "boundary foreign handles must not churn across lock recovery"
+            );
+            counts.boundary_foreign_recovery += 1;
+            assert_eq!(sc.focus_grab_cleared(100), grab_clears_before);
+            assert_eq!(status_field(&sess.status(), "focus_grab_active"), "0");
+            assert_eq!(status_field(&sess.status(), "global_shortcuts"), "1");
+            bnd_map_expect_address(
+                &mut mapc,
+                APP_BND_A,
+                a_id,
+                "boundary locked recovery mapping",
+                &mut counts,
+            );
+            counts.boundary_mapping_recovery += 1;
+            let lock_recover_us = timing.started.elapsed().as_micros() as u64;
+
+            lock.unlock_and_destroy().expect("boundary unlock");
+            fast_wait_status(&sess, "boundary unlocked", |status| {
+                status_field(status, "lock_phase") == "unlocked"
+                    && status_field(status, "locked") == "0"
+            });
+            wait_quiet(&sess, "boundary unlock quiet");
+            drop(lock);
+            bnd_wait_connections_back(
+                &sess,
+                expected_accepted,
+                &base_ids_sorted,
+                "boundary lock client cleanup",
+            );
+            counts.boundary_lock_connection_preserved += 1;
+
+            let released_before = scut.state.released_count(menu);
+            let stray = sess.ctl(&format!("synthetic-key {BND_KEY_SPACE} released"));
+            assert!(
+                stray.starts_with("ok"),
+                "boundary stale release response: {stray}"
+            );
+            bnd_synth_modifiers(&sess, 0);
+            scut.drain_now().expect("boundary stale release drain");
+            assert_eq!(scut.state.released_count(menu), released_before);
+            counts.boundary_lock_stale_cleanup += 1;
+
+            let ws_unlock = inspect_workspace(&sess);
+            let focused = focused_window_id(&ws_unlock).expect("focused window after unlock");
+            if focused == a_id {
+                bnd_foreign_wait_activated(
+                    &mut ft,
+                    a_h,
+                    b_h,
+                    &mut counts,
+                    "boundary unlock restores A",
+                );
+            } else {
+                assert_eq!(focused, b_id);
+                bnd_foreign_wait_activated(
+                    &mut ft,
+                    b_h,
+                    a_h,
+                    &mut counts,
+                    "boundary unlock restores B",
+                );
+            }
+            bnd_trigger_menu_pair(
+                &sess,
+                &mut scut,
+                menu,
+                &mut counts,
+                "boundary post-unlock menu",
+            );
+            counts.boundary_shortcut_recovery += 1;
+            sc.create_focus_grab(0, 105)
+                .expect("boundary unlock fresh grab");
+            sc.focus_grab_add_surface(105, 12)
+                .expect("boundary unlock fresh grab add");
+            sc.focus_grab_commit(105)
+                .expect("boundary unlock fresh grab commit");
+            fast_wait_status(&sess, "boundary unlock fresh grab active", |status| {
+                status_field(status, "focus_grab_active") == "1"
+            });
+            counts.boundary_grab_activate += 1;
+            sc.destroy_focus_grab(105)
+                .expect("boundary unlock fresh grab destroy");
+            fast_wait_status(&sess, "boundary unlock fresh grab inactive", |status| {
+                status_field(status, "focus_grab_active") == "0"
+            });
+            counts.boundary_grab_destroy += 1;
+            sc.destroy_focus_grab(100)
+                .expect("boundary lock cleared grab destroy");
+            fast_wait_status(&sess, "boundary lock grab cleanup", |status| {
+                status_u64(status, "focus_grab_grabs") == 0
+            });
+            bnd_move_expect(&sess, 5, 5, &over_key, "boundary unlock region point");
+            bnd_move_expect(&sess, 15, 15, &top_key, "boundary unlock region hole");
+            counts.boundary_region_recovery += 1;
+            let title = format!("Boundary-{global_index}-post-{:04x}", rng.next() & 0xffff);
+            bnd_foreign_set_title(&mut ft, &mut win_a, a_h, &title, &mut counts);
+            court.latencies.push(timing.detect_us, lock_recover_us);
+            court.completed += 1;
+            counts.post_recovery_verified += 1;
+            counts.boundary_recoveries += 1;
+            counts.boundary_lock_transitions += 1;
+            counts.boundary_lock_restore += 1;
+            counts.boundary_no_reconnect_checks += 1;
+            counts.boundary_no_stale_checks += 1;
+            counts.boundary_no_wrong_target_checks += 1;
+            counts.boundary_no_duplicate_checks += 1;
+        } else {
+            ft.drain_now().expect("boundary pre snapshot drain");
+            let snapshot_before_kill = bnd_foreign_snapshot(&ft);
+            let shortcut_count_before =
+                status_field(&sess.status(), "global_shortcuts").to_string();
+            let grab_clears_before = sc.focus_grab_cleared(100);
+            let kill_paused = rng.next().is_multiple_of(8);
+            let timing = if kill_paused {
+                let (started, detect_us, next, marker, paused) = kill_paused_start(
+                    &sess,
+                    current_epoch,
+                    current_pid,
+                    "restore_pause",
+                    true,
+                    "boundary paused recovery",
+                );
+                assert_connections_stable(
+                    &paused,
+                    expected_accepted,
+                    &base_ids_sorted,
+                    false,
+                    "boundary paused recovery connections",
+                );
+                counts.paused_kills += 1;
+                release_paused_and_recover(
+                    &sess,
+                    started,
+                    detect_us,
+                    next,
+                    &marker,
+                    current_pid,
+                    expected_accepted,
+                    &base_ids_sorted,
+                    false,
+                    "boundary paused release recovery",
+                )
+            } else {
+                counts.idle_kills += 1;
+                kill_idle_and_recover(
+                    &sess,
+                    current_epoch,
+                    current_pid,
+                    expected_accepted,
+                    &base_ids_sorted,
+                    false,
+                    "boundary idle recovery",
+                )
+            };
+            current_epoch = timing.next_epoch;
+            current_pid = timing.new_pid;
+            assert_eq!(status_u64(&timing.quiet, "epoch"), current_epoch);
+            assert_eq!(status_field(&timing.quiet, "focus_grab_active"), "1");
+            assert_eq!(
+                status_field(&timing.quiet, "global_shortcuts"),
+                shortcut_count_before.as_str()
+            );
+            let post_status = sess.status();
+            assert_eq!(
+                status_field(&post_status, "pointer_focus"),
+                over_key.as_str(),
+                "boundary region state must survive recovery"
+            );
+            bnd_move_expect(
+                &sess,
+                15,
+                15,
+                &top_key,
+                "boundary post recovery region hole",
+            );
+            bnd_move_expect(
+                &sess,
+                5,
+                5,
+                &over_key,
+                "boundary post recovery region point",
+            );
+            counts.boundary_region_recovery += 1;
+            ft.drain_now().expect("boundary post snapshot drain");
+            assert_eq!(
+                bnd_foreign_snapshot(&ft),
+                snapshot_before_kill,
+                "boundary foreign handles must not churn across recovery"
+            );
+            counts.boundary_foreign_recovery += 1;
+            bnd_map_expect_address(
+                &mut mapc,
+                APP_BND_A,
+                a_id,
+                "boundary post-recovery mapping A",
+                &mut counts,
+            );
+            counts.boundary_mapping_recovery += 1;
+            assert_eq!(sc.focus_grab_cleared(100), grab_clears_before);
+            assert_eq!(status_u64(&sess.status(), "focus_grab_grabs"), 1);
+            counts.boundary_grab_recovery += 1;
+            let nonlock_recover_us = timing.started.elapsed().as_micros() as u64;
+            let action = rng.next() % 8;
+            match action {
+                0..=4 => {
+                    bnd_move_expect(&sess, 150, 120, &top_key, "boundary grab outside point");
+                    let buttons_before = sc.pointer_buttons().len();
+                    let press = bnd_ctl_ok(
+                        &sess,
+                        &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+                    );
+                    assert!(
+                        press.contains("consumed"),
+                        "boundary outside click must be consumed: {press}"
+                    );
+                    bnd_ctl_ok(
+                        &sess,
+                        &format!("synthetic-pointer-button {BTN_LEFT} released"),
+                    );
+                    sc.wait_focus_grab_cleared(100, 1, T)
+                        .expect("boundary outside click clears grab");
+                    fast_wait_status(&sess, "boundary outside grab inactive", |status| {
+                        status_field(status, "focus_grab_active") == "0"
+                    });
+                    sc.roundtrip().expect("boundary outside click roundtrip");
+                    assert_eq!(sc.pointer_buttons().len(), buttons_before);
+                    counts.boundary_grab_cleared_outside += 1;
+                    sc.destroy_focus_grab(100)
+                        .expect("boundary cleared grab destroy");
+                }
+                5 => {
+                    sc.destroy_focus_grab(100)
+                        .expect("boundary active grab destroy");
+                    fast_wait_status(&sess, "boundary destroyed grab inactive", |status| {
+                        status_field(status, "focus_grab_active") == "0"
+                    });
+                    sc.roundtrip().expect("boundary destroyed grab roundtrip");
+                    assert_eq!(
+                        sc.focus_grab_cleared(100),
+                        0,
+                        "destroyed grab must not receive cleared"
+                    );
+                    counts.boundary_grab_destroy += 1;
+                }
+                6 => {
+                    sc.create_focus_grab(0, 101)
+                        .expect("boundary replacement grab create");
+                    sc.focus_grab_add_surface(101, 12)
+                        .expect("boundary replacement add");
+                    sc.focus_grab_commit(101)
+                        .expect("boundary replacement commit");
+                    sc.wait_focus_grab_cleared(100, 1, T)
+                        .expect("boundary replacement clears old grab");
+                    fast_wait_status(&sess, "boundary replacement active", |status| {
+                        status_field(status, "focus_grab_active") == "1"
+                    });
+                    sc.roundtrip().expect("boundary replacement roundtrip");
+                    assert_eq!(sc.focus_grab_cleared(101), 0);
+                    counts.boundary_grab_replace += 1;
+                    sc.destroy_focus_grab(101)
+                        .expect("boundary replacement destroy");
+                    sc.destroy_focus_grab(100)
+                        .expect("boundary old grab destroy");
+                    fast_wait_status(&sess, "boundary replacement cleanup", |status| {
+                        status_field(status, "focus_grab_active") == "0"
+                    });
+                }
+                7 => {
+                    sc.focus_grab_remove_surface(100, 12)
+                        .expect("boundary commit-clear remove");
+                    sc.focus_grab_commit(100)
+                        .expect("boundary commit-clear commit");
+                    sc.wait_focus_grab_cleared(100, 1, T)
+                        .expect("boundary commit empty clears grab");
+                    fast_wait_status(&sess, "boundary commit-clear inactive", |status| {
+                        status_field(status, "focus_grab_active") == "0"
+                    });
+                    counts.boundary_grab_commit_clear += 1;
+                    sc.destroy_focus_grab(100)
+                        .expect("boundary commit-clear grab destroy");
+                }
+                _ => unreachable!(),
+            }
+            fast_wait_status(&sess, "boundary grab post action cleanup", |status| {
+                status_field(status, "focus_grab_active") == "0"
+                    && status_u64(status, "focus_grab_grabs") == 0
+            });
+            if global_index % 16 == 8 {
+                bnd_map_layer(
+                    &mut sc,
+                    14,
+                    FixtureLayer::Overlay,
+                    Some(BND_ANCHOR_BOTTOM_LEFT),
+                    40,
+                    30,
+                    BND_LAYER_TMP_COL,
+                    None,
+                );
+                wait_quiet(&sess, "boundary temp layer mapped");
+                sc.create_focus_grab(0, 102)
+                    .expect("boundary surface-destroy grab create");
+                sc.focus_grab_add_surface(102, 14)
+                    .expect("boundary surface-destroy add");
+                sc.focus_grab_commit(102)
+                    .expect("boundary surface-destroy commit");
+                fast_wait_status(&sess, "boundary surface-destroy grab active", |status| {
+                    status_field(status, "focus_grab_active") == "1"
+                });
+                sc.destroy_surface_group(14)
+                    .expect("boundary temp layer destroy");
+                sc.wait_focus_grab_cleared(102, 1, T)
+                    .expect("boundary surface destroy clears grab");
+                fast_wait_status(&sess, "boundary surface-destroy grab inactive", |status| {
+                    status_field(status, "focus_grab_active") == "0"
+                });
+                counts.boundary_grab_surface_destroy_clear += 1;
+                sc.destroy_focus_grab(102)
+                    .expect("boundary surface-destroy grab destroy");
+                fast_wait_status(&sess, "boundary temp layer cleanup", |status| {
+                    status_u64(status, "focus_grab_grabs") == 0
+                });
+                wait_quiet(&sess, "boundary temp layer unmapped quiet");
+            }
+            bnd_trigger_menu_pair(
+                &sess,
+                &mut scut,
+                menu,
+                &mut counts,
+                "boundary post-recovery menu",
+            );
+            counts.boundary_shortcut_recovery += 1;
+            let title = format!("Boundary-{global_index}-post-{:04x}", rng.next() & 0xffff);
+            bnd_foreign_set_title(&mut ft, &mut win_a, a_h, &title, &mut counts);
+            court.latencies.push(timing.detect_us, nonlock_recover_us);
+            court.completed += 1;
+            counts.post_recovery_verified += 1;
+            counts.boundary_recoveries += 1;
+            counts.boundary_no_reconnect_checks += 1;
+            counts.boundary_no_stale_checks += 1;
+            counts.boundary_no_wrong_target_checks += 1;
+            counts.boundary_no_duplicate_checks += 1;
+        }
+        fast_wait_status(&sess, "boundary end grab cleanup", |status| {
+            status_field(status, "focus_grab_active") == "0"
+                && status_u64(status, "focus_grab_grabs") == 0
+        });
+        assert_eq!(status_field(&sess.status(), "global_shortcuts"), "1");
+        bnd_wait_connections_back(
+            &sess,
+            expected_accepted,
+            &base_ids_sorted,
+            "boundary end connections",
+        );
+        assert_eq!(status_u64(&sess.status(), "active_connections"), base_len);
+        counts.boundary_cleanup_checks += 1;
+        counts.boundary_grab_cleanup += 1;
+        counts.boundary_no_leak_checks += 1;
+        trend.maybe_sample(ordinal as u64, &sess);
+    }
+
+    drop(scut);
+    drop(sc);
+    drop(mapc);
+    drop(ft);
+    drop(win_a);
+    drop(win_b);
+    adapter.disconnect();
+    sess.quit();
+    court.trend.merge(trend.finish("boundary_shell_protocols"));
+    court.counts.merge(&counts);
+    assert_eq!(counts.forbidden_frames(), 0);
+    assert_eq!(counts.zero_invariant_total(), 0);
+}
+
 fn percentile(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
@@ -4612,6 +7888,10 @@ fn write_receipt(
     out.push_str(&format!(
         "  \"stale_completion_accepts_total\": {stale_accepts},\n"
     ));
+    out.push_str(&format!(
+        "  \"boundary_counters_total\": {},\n",
+        boundary_totals_to_json(courts)
+    ));
     out.push_str("  \"non_claims\": [\"headless_software_worker_synthetic_wayland_clients_authority_path\", \"no_physical_gpu_drm_scanout\", \"no_nested_parent_hidden_placement_in_campaign\", \"no_real_toolkit_or_browser_in_campaign\", \"paused_restore_latencies_include_harness_hold\"],\n");
     out.push_str("  \"courts\": [\n");
     for (idx, c) in courts.iter().enumerate() {
@@ -4703,6 +7983,9 @@ fn primitives_campaign() {
                 }
                 PrimitiveCourt::LockHidden => {
                     run_primitive_lock_hidden(range, &deadline, &mut courts[idx])
+                }
+                PrimitiveCourt::BoundaryShellProtocols => {
+                    run_boundary_shell_protocols(range, &deadline, &mut courts[idx])
                 }
             }
         }
