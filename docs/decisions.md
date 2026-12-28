@@ -10235,7 +10235,8 @@ integration or model is implemented.
   `budget-1798495076` PASS; `footprint-1798495126` `budget_verdict=yes`.
 - **Non-claims:** bounded authority protocol subset only; same-surface
   whitelist membership (no optional ancestor/descendant matching); no new
-  status listing beyond active/grab counts; no `hyprland_global_shortcuts_v1`,
+  status listing beyond active/grab counts; D150 later adds bounded
+  `hyprland_global_shortcuts_v1` registration/typed bindings; no
   `ext-idle-notify-v1`, `hyprctl` binary/commands, general Hyprland
   dispatch/Lua or other Hyprland-private protocols; real-shell evidence
   covers the unmodified dock settings menu outside-click path and worker
@@ -10248,3 +10249,148 @@ integration or model is implemented.
   while locked, loses grab state on manager destroy/worker replacement, or
   any real unmodified-shell court reports the focus-grab protocol warning
   again.
+
+## D150 — Bounded `hyprland_global_shortcuts_v1` (v1) authority support and typed global bindings
+
+- **Protocol support and dependency boundary:** add the exact official
+  BSD-licensed `protocols/hyprland/hyprland-global-shortcuts-v1.xml` (same
+  upstream XML as Hyprland protocols / Quickshell) and generate server code
+  at build time with the existing pinned `wayland-scanner = "=0.31.11"`
+  pattern from `focus_grab.rs`/`hyprland_mapping.rs`. No new crate or
+  `Cargo.lock` change (deps stay 64 normal / 70 all / 125 lock packages). The
+  authority advertises `hyprland_global_shortcuts_manager_v1` v1 alongside
+  the other authority globals. `hyprland_global_shortcuts_manager_v1` supports
+  `register_shortcut(new_id hyprland_global_shortcut_v1, id, app_id,
+  description, trigger_description)` and destructor `destroy`; shortcut
+  objects support `destroy` and receive `pressed`/`released` with
+  `(tv_sec_hi, tv_sec_lo, tv_nsec)`.
+- **Authority state, bounds and semantics (`src/session/global_shortcuts.rs`):**
+  managers: at most 16 global / 4 per connection; shortcuts: at most 256
+  global / 128 per connection / 64 per manager. Metadata is bounded printable
+  ASCII: `id` and `app_id` non-empty <=128 bytes; optional `description` and
+  `trigger_description` <=256 bytes; control, non-ASCII and overlong values
+  fail closed with protocol error 1. Capacity failures use protocol error 2.
+  Duplicate `app_id` + `id` across live shortcuts raises protocol-defined
+  `already_taken` (error 0) on the manager and leaves the existing shortcut
+  registered; the offending connection is terminated by the protocol error.
+  Each shortcut stores its owning connection, manager id and exact
+  `app_id`/`id`; manager `destroy` removes only manager tracking so existing
+  shortcut objects remain valid and triggerable until their own
+  destroy/disconnect; shortcut destroy, resource destruction and connection
+  disconnect remove tracking and stop events without panicking on stale
+  objects. Status adds bounded `global_shortcut_managers` and
+  `global_shortcuts` counts.
+- **Generic typed trigger API and release pairing:**
+  `trigger_global_shortcut(target, pressed)` accepts `app_id:name` (split on
+  the first colon so names may contain colons, e.g.
+  `omarchy:panelAt.right:1`), validates `A-Za-z0-9_.:-` with non-empty
+  bounded parts and rejects invalid targets. It emits `pressed`/`released`
+  with the realtime `SystemTime::now()` split into `tv_sec_hi`/`tv_sec_lo`
+  and `tv_nsec` to matching live shortcut resources and returns whether a
+  live shortcut matched. It is suppressed while locked, uses no authority
+  thread/timer and never blocks. Registration lives in authority state and
+  is preserved across lock cycles, focus grabs and worker replacement.
+  Adapter global-binding presses remember at most 32 `keycode -> target`
+  pairs; the release path emits `released` for the remembered target
+  alongside the WM's `release_consumed` semantics even though the binding
+  consumed the key, clears pairings on release/lock/disconnect/shortcut
+  destruction and never emits duplicate pressed/released events.
+- **Typed binding table and adapter integration:** add closed
+  `BindingAction::GlobalShortcut(String)` and bounded target validation to
+  `src/core/bindings.rs`; `BindingTable` counts native, aliases and globals
+  separately with `aliases` counting only `DispatchAlias` records, `records`
+  including all records and the existing install wire response
+  `ok install token= gen= records= native= aliases= defaults=` unchanged.
+  Adapter wire adds `rec <mod> <keycode> global <target>`; `hl_shim.lua`
+  classifies `hl.dsp.global(arg)` as `global` only when `arg` is a bounded
+  `app_id:name` string over `A-Za-z0-9_.:-` with first-colon split (otherwise
+  explicit `unsupported global:...`), treats blocked options on global as
+  unsupported like native/exec, and `protocol.rs` parses/translates/encodes
+  `WireAction::Global`, preserving duplicate-chord shadowing, option/key
+  filtering, skipped reasons and last-known-good behavior. The authority
+  adapter socket accepts `global` via the dedicated bounded validator and
+  rejects malformed targets with `invalid_global`; status adds
+  `bindings_globals` and adapter logs record `globals=` after
+  `duplicate_shadows=` without changing the existing wire response contract.
+  Global shortcut bindings follow the existing adapter gating: they are not
+  dispatched while locked or while layer/focus-grab keyboard focus is active,
+  and existing focus-grab/lock invariants are not weakened.
+- **Default tests:** new `tests/hyprland_global_shortcuts.rs` (real
+  `wayland-client` + generated client code from the XML, 2 tests) covers
+  global v1 advertisement, register/exact app_id/id storage, duplicate
+  `app_id+id` protocol error 0 with existing shortcut still triggering,
+  string/manager/shortcut per-manager/per-connection/global bounds fail
+  closed, manager destroy keeps shortcuts, shortcut destroy stops events,
+  disconnect cleanup, colon-containing target names, adapter handshake plus
+  invalid target rejection, consumed synthetic modifier/key press/release
+  producing exactly one `pressed` then one `released` with valid realtime
+  split timestamps, unrelated/unknown targets producing no event, lock
+  suppression and release-pairing cleanup, worker SIGKILL preservation and
+  fresh post-recovery trigger. `src/core/bindings.rs` adds a focused target
+  validation/mixed-count unit test; `tests/compat_lua_adapter.rs` adds shim
+  global classification/translation/encode and authority global record
+  install/validation/dispatch tests (19 tests total).
+- **Real Lua adapter court:** pinned unmodified Omarchy config still records
+  `lua_bind_calls=252`; before this change it installed `records=102
+  native=44 aliases=58 skipped=150` with explicit `global:51`,
+  `keys_unsupported:11`, `option_unsupported:27`. After global support the
+  measured install is `records=140 native=44 aliases=58 globals=38
+  skipped=112 duplicate_shadows=0`; `global:51` is gone, with 38 bindings
+  installed as globals and 13 of the 51 moved to existing explicit reasons
+  (`keys_unsupported:13`, `option_unsupported:38`); exact explicit list is
+  `callback_expression:8,callback_lua:7,dispatch:31,focus_monitor:2,
+  focus_workspace:5,keys_unsupported:13,option_unsupported:38,
+  window_fullscreen:1,window_move:5,window_move_workspace:2`. Reload,
+  last-known-good, lock, adapter-kill/restart, worker and discovery tests all
+  pass (`lua-adapter-court-1798496600` PASS 1/0); the Lua court verifies shim
+  translation/install only, not live global trigger delivery to a real shell.
+- **Real unmodified shell court:** `tests/omarchy_court.rs` now tracks
+  `warn_global_shortcut_protocol` (protocol warning plus
+  `GlobalShortcut`/`global shortcut` lines) and asserts 0 in all four
+  real-shell courts; shell startup helpers wait for exactly 46 registered
+  shortcut objects over the protocol. Full `omarchy-court-1798496608` PASS
+  **5 passed / 0 failed / 0 ignored** (software-headless 320x240) with
+  `warn_global_shortcut_protocol=0` in every real-shell leaf summary and no
+  shell errors; prior expected non-global warnings remain. Shells run with
+  the Hyprland IPC adapter only, so combined real-shell+Lua-adapter live
+  global-shortcut trigger is not exercised; default tests exercise the
+  hand-built adapter wire plus a real Wayland shortcut client.
+- **Budget/footprint (deliberate measured revision):** final
+  `test-1798496559` **508 passed / 0 failed / 44 ignored**,
+  `budget-1798496664` PASS and `footprint-1798496677`
+  `budget_verdict=yes`: authority **41,137/41,200 SLOC** in 46 files (was
+  40,677/45; +460), `src/session/mod.rs` raw **6,805/6,830** (deliberate
+  measured revision 6,800→6,830 for the essential module declaration, state
+  field, two initializers, global creation, disconnect cleanup and lock
+  release-pairing cleanup; never gamed), deployment **50,054/50,200 SLOC**
+  (+500), renderer 1,936/1,980, nested presenter 1,214/1,225, adapter Rust
+  **3,506/3,550** (+40), Lua shim **777/800** lines (+24), client
+  presentation 2,261/2,360, deps 64 normal / 70 all / 125 lock packages
+  unchanged. Binary/footprint ceilings unchanged: unstripped authority
+  **35,371,792/35,650,000 B**, stripped **4,039,720/4,100,000 B**,
+  deployment stripped **5,149,344/5,185,000 B**, Lua adapter
+  **2,074,896/2,500,000 B** and **616,920/1,048,576 B**, Hyprland adapter
+  **1,708,896/1,760,000 B** and **492,704/512,000 B**, ready RSS budget
+  **4,780/6,144 KiB**, footprint baseline **4,732/6,144 KiB**, idle CPU
+  0 ns/ctx 0.
+- **Acceptance:** `doctor-1798495863` PASS; `fmt-1798496547` PASS; focused
+  `shell-1798496554` PASS (new `hyprland_global_shortcuts` 2/0,
+  `compat_lua_adapter` 19/0, `core::bindings` global unit 1/0);
+  `clippy-1798496556` PASS; full `test-1798496559` 508/0/44;
+  `lua-adapter-court-1798496600` PASS 1/0;
+  `omarchy-court-1798496608` PASS 5/0; `budget-1798496664` PASS;
+  `footprint-1798496677` `budget_verdict=yes`.
+- **Non-claims:** bounded authority registration/trigger subset only; no
+  general Hyprland dispatch/Lua in the authority, arbitrary commands, or
+  `hyprctl`; no `ext-idle-notify-v1`; no live combined real-shell + Lua
+  global-shortcut trigger evidence; no real-shell trigger delivery claim
+  beyond 46 registrations/warning-free logs; no physical GPU/DRM/input/seat/
+  login; software-headless 320x240 only; no full Omarchy shell certification
+  or general compatibility/certification claim.
+- **Reverse if:** duplicate `app_id+id` registers twice or lacks
+  `already_taken`, over-limit/invalid metadata accumulates state or panics,
+  manager destroy invalidates existing shortcut objects, trigger emits to
+  wrong/dead clients or duplicates pressed/released, locks emit triggers or
+  retain release pairings, release semantics change native/alias behavior,
+  adapter global classification accepts invalid targets, or any real-shell
+  court reports the global-shortcut protocol warning again.

@@ -213,6 +213,25 @@ local dsp = setmetatable({}, {
 -- ---------------------------------------------------------------------------
 local hl = {}
 
+local function valid_global_target(target)
+  if type(target) ~= "string" or #target == 0 or #target > 257 then
+    return false
+  end
+  local app_id, name = target:match("^([^:]+):(.+)$")
+  if not app_id or not name or #app_id > 128 or #name > 128 then
+    return false
+  end
+  for i = 1, #target do
+    local b = target:byte(i)
+    local ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+      or b == 95 or b == 46 or b == 58 or b == 45
+    if not ok then
+      return false
+    end
+  end
+  return true
+end
+
 local function classify_dispatch(dispatcher)
   if type(dispatcher) == "string" then
     return "exec", dispatcher
@@ -344,6 +363,9 @@ local function classify_dispatch(dispatcher)
     return "native", "fullscreen"
   end
   if kind == "global" then
+    if valid_global_target(arg) then
+      return "global", arg
+    end
     return "unsupported", "global:" .. tostring(arg)
   end
   return "unsupported", "dispatch:" .. tostring(kind)
@@ -373,6 +395,8 @@ function hl.bind(keys, dispatcher, options)
   if blocked and class == "native" then
     class, payload = "unsupported", "options:" .. table.concat(opts_parts, ",")
   elseif blocked and class == "exec" then
+    class, payload = "unsupported", "options:" .. table.concat(opts_parts, ",")
+  elseif blocked and class == "global" then
     class, payload = "unsupported", "options:" .. table.concat(opts_parts, ",")
   end
   if bind_count <= MAX_BINDS then

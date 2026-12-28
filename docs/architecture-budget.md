@@ -1547,3 +1547,53 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   path and worker recovery, not every PopupCard/menu/dock popup; no physical
   GPU/DRM/input/seat/login; no full shell certification; software-headless
   320x240 only.
+
+### D150 measured addition (bounded `hyprland_global_shortcuts_v1` v1 authority support and typed global bindings)
+
+- **Scope:** new `src/session/global_shortcuts.rs` (generated server module
+  from exact official `protocols/hyprland/hyprland-global-shortcuts-v1.xml`
+  using existing pinned `wayland-scanner = "=0.31.11"`) plus closed
+  `BindingAction::GlobalShortcut`/target validation in
+  `src/core/bindings.rs`, adapter global record handling in
+  `src/session/adapter_ipc.rs`, status counts in `src/session/status.rs`,
+  release-pairing hook in `src/session/wayland.rs`, essential wiring in
+  `src/session/mod.rs` (+7 raw lines), and adapter protocol/shim changes in
+  `src/compat_adapter/protocol.rs`, `src/compat_adapter/hl_shim.lua` and
+  `src/bin/pikes-compat-lua.rs`. No new crate/Cargo.lock package; no code
+  moved or excluded to game counters.
+- **SLOC (one deliberate measured revision):** fresh bounded lab
+  `test-1798496559` / `budget-1798496664`: authority **41,137/41,200 SLOC**
+  in 46 files (was 40,677/45; +460; 63 headroom), `src/session/mod.rs` raw
+  lines **6,805/6,830** (deliberate revision 6,800→6,830 for the essential
+  module declaration, state field, two initializers, global creation,
+  disconnect cleanup and lock release-pairing cleanup), renderer
+  **1,936/1,980**, nested presenter **1,214/1,225**, adapter Rust
+  **3,506/3,550** (+40), Lua shim **777/800** lines (+24), client
+  presentation **2,261/2,360** unchanged; complete deployment
+  **50,054/50,200 SLOC** = 41,137 + 1,936 + 1,214 + 3,506 + 2,261 (146
+  headroom). All other ceilings unchanged; no other deliberate revision.
+- **Footprint (within unchanged binary/RSS/deps ceilings):**
+  `footprint-1798496677` `budget_verdict=yes`: unstripped authority
+  **35,371,792/35,650,000 B**, stripped authority **4,039,720/4,100,000 B**,
+  deployment stripped **5,149,344/5,185,000 B**, Lua adapter **2,074,896/
+  2,500,000 B** and **616,920/1,048,576 B**, Hyprland adapter **1,708,896/
+  1,760,000 B** and **492,704/512,000 B**; ready RSS budget **4,780/6,144
+  KiB**, footprint baseline **4,732/6,144 KiB**, idle CPU 0/10,000,000 ns,
+  idle ctx 0/20, deps **64 normal / 70 all / 125 lock packages**.
+- **Validation:** `doctor-1798495863` PASS; `fmt-1798496547` PASS;
+  focused `shell-1798496554` PASS (new `hyprland_global_shortcuts` 2/0,
+  `compat_lua_adapter` 19/0, `core::bindings` global unit 1/0);
+  `clippy-1798496556` PASS; full `test-1798496559` **508 passed / 0 failed /
+  44 ignored**; `lua-adapter-court-1798496600` PASS 1/0 with
+  `records=140 native=44 aliases=58 globals=38 skipped=112` and `global:51`
+  removed; `omarchy-court-1798496608` **5 passed / 0 failed** with
+  `warn_global_shortcut_protocol=0` in all four real-shell leaves and 46
+  registered shortcuts; `budget-1798496664` PASS;
+  `footprint-1798496677` `budget_verdict=yes`. See `docs/decisions.md` D150,
+  `docs/evidence.md` D150 and `docs/contracts.md` §60.
+- **Non-claims:** bounded authority registration/trigger subset only; no
+  general Hyprland dispatch/Lua, arbitrary commands, `hyprctl` or
+  `ext-idle-notify-v1`; no combined real-shell+Lua live global-shortcut
+  trigger evidence; no physical GPU/DRM/input/seat/login; software-headless
+  320x240 only; no full shell certification or general compatibility
+  certification.

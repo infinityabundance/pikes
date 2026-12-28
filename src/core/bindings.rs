@@ -6,8 +6,9 @@
 //!
 //! - chord: XKB modifier mask (Shift/Control/Alt/Super) plus a Linux input
 //!   keycode supported by the authority's static keymap;
-//! - action: a closed enum of native WM commands or a bounded opaque alias
-//!   token that the authority forwards asynchronously to the adapter.
+//! - action: a closed enum of native WM commands, a bounded opaque alias
+//!   token that the authority forwards asynchronously to the adapter, or a
+//!   bounded global-shortcut target (`app_id:name`) triggered in the authority.
 //!
 //! No Lua, command string, shell text or arbitrary dispatch is represented
 //! here. When no configured table is installed the hardcoded `Alt` defaults
@@ -29,12 +30,16 @@ pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 pub const MAX_BINDINGS: usize = 1024;
 /// Bounded opaque adapter dispatch alias length (ASCII token).
 pub const MAX_ALIAS_BYTES: usize = 64;
+/// Bounded global-shortcut target (`app_id:name`) length and part limits.
+pub const MAX_GLOBAL_TARGET_BYTES: usize = MAX_GLOBAL_TARGET_PART_BYTES * 2 + 1;
+pub const MAX_GLOBAL_TARGET_PART_BYTES: usize = 128;
 
-/// Closed native action plus adapter alias dispatch action.
+/// Closed native action plus adapter alias and global-shortcut actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindingAction {
     Native(WmCommand),
     DispatchAlias(String),
+    GlobalShortcut(String),
 }
 
 /// One validated configured keybinding record.
@@ -54,6 +59,7 @@ pub enum BindError {
     InvalidKeycode,
     InvalidAction,
     InvalidAlias,
+    InvalidGlobal,
     InvalidWorkspace,
 }
 
@@ -66,6 +72,7 @@ impl BindError {
             Self::InvalidKeycode => "invalid_keycode",
             Self::InvalidAction => "invalid_action",
             Self::InvalidAlias => "invalid_alias",
+            Self::InvalidGlobal => "invalid_global",
             Self::InvalidWorkspace => "invalid_workspace",
         }
     }
@@ -78,6 +85,7 @@ pub struct InstallSummary {
     pub records: usize,
     pub native: usize,
     pub aliases: usize,
+    pub globals: usize,
 }
 
 /// Whether a Linux input keycode is accepted by configured binding validation.
@@ -115,6 +123,36 @@ pub fn validate_alias(alias: &str) -> Result<(), BindError> {
         return Err(BindError::InvalidAlias);
     }
     Ok(())
+}
+
+/// Split and validate a bounded global-shortcut target (`app_id:name`). Splits
+/// on the first colon so the name may itself contain colons; both parts must
+/// be non-empty, bounded and printable ASCII over `A-Za-z0-9_.:-`.
+pub fn global_target_parts(target: &str) -> Option<(&str, &str)> {
+    if target.is_empty() || target.len() > MAX_GLOBAL_TARGET_BYTES {
+        return None;
+    }
+    let (app_id, name) = target.split_once(':')?;
+    if app_id.is_empty()
+        || name.is_empty()
+        || app_id.len() > MAX_GLOBAL_TARGET_PART_BYTES
+        || name.len() > MAX_GLOBAL_TARGET_PART_BYTES
+    {
+        return None;
+    }
+    let valid =
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-');
+    if !target.bytes().all(valid) {
+        return None;
+    }
+    Some((app_id, name))
+}
+
+/// Validate a bounded global-shortcut target.
+pub fn validate_global_target(target: &str) -> Result<(), BindError> {
+    global_target_parts(target)
+        .map(|_| ())
+        .ok_or(BindError::InvalidGlobal)
 }
 
 /// Parse an authority-side action token into the closed shared command enum.
@@ -212,6 +250,7 @@ pub struct BindingTable {
     rejected: u64,
     native: usize,
     aliases: usize,
+    globals: usize,
     last_error: Option<&'static str>,
 }
 
@@ -230,6 +269,7 @@ impl BindingTable {
             rejected: 0,
             native: 0,
             aliases: 0,
+            globals: 0,
             last_error: None,
         }
     }
@@ -253,18 +293,27 @@ impl BindingTable {
             .iter()
             .filter(|r| matches!(r.action, BindingAction::Native(_)))
             .count();
-        let aliases = records.len() - native;
+        let aliases = records
+            .iter()
+            .filter(|r| matches!(r.action, BindingAction::DispatchAlias(_)))
+            .count();
+        let globals = records
+            .iter()
+            .filter(|r| matches!(r.action, BindingAction::GlobalShortcut(_)))
+            .count();
         self.records = records;
         self.installed = true;
         self.generation = self.generation.saturating_add(1);
         self.native = native;
         self.aliases = aliases;
+        self.globals = globals;
         self.last_error = None;
         Ok(InstallSummary {
             generation: self.generation,
             records: self.records.len(),
             native,
             aliases,
+            globals,
         })
     }
 
@@ -279,6 +328,7 @@ impl BindingTable {
             match &record.action {
                 BindingAction::Native(command) => validate_native_command(*command)?,
                 BindingAction::DispatchAlias(alias) => validate_alias(alias)?,
+                BindingAction::GlobalShortcut(target) => validate_global_target(target)?,
             }
         }
         keys.sort_unstable();
@@ -323,6 +373,10 @@ impl BindingTable {
 
     pub fn alias_count(&self) -> usize {
         self.aliases
+    }
+
+    pub fn global_count(&self) -> usize {
+        self.globals
     }
 
     pub fn rejected_count(&self) -> u64 {
@@ -556,6 +610,58 @@ mod tests {
         assert_eq!(
             parse_action_token("workspace:999999999999999999999999"),
             Err(BindError::InvalidWorkspace)
+        );
+    }
+
+    #[test]
+    fn global_shortcut_targets_and_table_counts_are_bounded() {
+        assert_eq!(
+            global_target_parts("omarchy:panelAt.right:1"),
+            Some(("omarchy", "panelAt.right:1"))
+        );
+        let long = format!("{}:x", "a".repeat(MAX_GLOBAL_TARGET_PART_BYTES + 1));
+        for bad in [
+            "",
+            "no_colon",
+            ":name",
+            "app:",
+            "app:bad name",
+            "app:bad/name",
+            "appé:x",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                validate_global_target(bad),
+                Err(BindError::InvalidGlobal),
+                "target {bad:?}"
+            );
+        }
+        let mut table = BindingTable::new();
+        let summary = table
+            .install(vec![
+                BindingRecord {
+                    keycode: 50,
+                    modifiers: MOD_SUPER,
+                    action: BindingAction::GlobalShortcut("omarchy:menu.root".to_string()),
+                },
+                BindingRecord {
+                    keycode: 51,
+                    modifiers: MOD_SUPER,
+                    action: BindingAction::DispatchAlias("c0".to_string()),
+                },
+                native(52, MOD_SUPER, WmCommand::FocusNext),
+            ])
+            .expect("mixed native/alias/global install");
+        assert_eq!(summary.records, 3);
+        assert_eq!(summary.native, 1);
+        assert_eq!(summary.aliases, 1);
+        assert_eq!(summary.globals, 1);
+        assert_eq!(table.global_count(), 1);
+        assert_eq!(
+            table.match_action(50, MOD_SUPER),
+            Some(BindingAction::GlobalShortcut(
+                "omarchy:menu.root".to_string()
+            ))
         );
     }
 

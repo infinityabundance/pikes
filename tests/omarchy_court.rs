@@ -1835,6 +1835,7 @@ const REAL_SHELL_BOTTOM_HEIGHT: u32 = 39;
 const REAL_SHELL_PANEL_REQ_W: u32 = 399;
 const REAL_SHELL_PANEL_X: i32 = -79;
 const REAL_SHELL_USABLE_AREA: (i32, i32, u32, u32) = (0, 26, 320, 214);
+const REAL_SHELL_GLOBAL_SHORTCUT_COUNT: usize = 46;
 const REAL_SHELL_MIN_BAR_PIXELS: usize = 64;
 const REAL_SHELL_MIN_NON_BG_PIXELS: usize = 64;
 const REAL_SHELL_MENU_MIN_EXTRA_PIXELS: usize = 1024;
@@ -2370,9 +2371,14 @@ fn wait_real_shell_base(
         let layers_ok = status.get("layer_count") == Some(&"4".to_string())
             && status.get("layer_mapped") == Some(&"4".to_string())
             && status.get("layer_configured") == Some(&"4".to_string());
+        let shortcuts_ok = status
+            .get("global_shortcuts")
+            .and_then(|value| value.parse::<usize>().ok())
+            == Some(REAL_SHELL_GLOBAL_SHORTCUT_COUNT);
         if quiet
             && connections_ok
             && layers_ok
+            && shortcuts_ok
             && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
         {
             if let Ok(layout) = parse_layer_layout(&status) {
@@ -2886,6 +2892,7 @@ struct ShellLogSummary {
     hyprland_ipc_errors: usize,
     hyprland_toplevel_mapping: usize,
     hyprland_focus_grab: usize,
+    global_shortcut_protocol: usize,
     hyprctl: usize,
     dbus: usize,
     pipewire: usize,
@@ -2933,6 +2940,14 @@ fn real_shell_log_summary(shell: &AppProc, what: &str) -> ShellLogSummary {
         hyprland_focus_grab: log_line_count(
             &log,
             &["compositor does not support the hyprland_focus_grab_v1"],
+        ),
+        global_shortcut_protocol: log_line_count(
+            &log,
+            &[
+                "hyprland_global_shortcuts_v1",
+                "globalshortcut",
+                "global shortcut",
+            ],
         ),
         hyprctl: log_line_count(&log, &["hyprctl"]),
         dbus: log_line_count(&log, &["dbus"]),
@@ -3444,6 +3459,10 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
     shell.assert_alive("final unmodified Omarchy shell");
 
     let log_summary = real_shell_log_summary(&shell, "real unmodified Omarchy shell court");
+    assert_eq!(
+        log_summary.global_shortcut_protocol, 0,
+        "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported"
+    );
     assert!(
         log_summary.hyprland_missing() > 0,
         "expected Hyprland IPC absence warnings in the shell log: hyprland_unset={} ipc_errors={}",
@@ -3597,6 +3616,7 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
          expected_warnings_allowed=true\n\
          warn_hyprland_instance_signature_unset={}\n\
          warn_hyprland_ipc_errors={}\n\
+         warn_global_shortcut_protocol={}\n\
          warn_hyprctl_missing={}\n\
          warn_dbus_unavailable={}\n\
          warn_pipewire_unavailable={}\n\
@@ -3608,7 +3628,7 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
          socat_present={socat_present}\n\
          omarchy_shell_cli_used=false\n\
          synthetic_input=NOT RUN (menu key handling not verified in minimal lab image)\n\
-         non_claim_hyprland_ipc=NOT RUN: HYPRLAND_INSTANCE_SIGNATURE unset and hyprctl absent; Quickshell.Hyprland IPC (monitors/workspaces/toplevels/active-window), dock, global shortcuts, dispatch and hyprctl commands are not exercised\n\
+         non_claim_hyprland_ipc=NOT RUN: HYPRLAND_INSTANCE_SIGNATURE unset and hyprctl absent; Quickshell.Hyprland IPC (monitors/workspaces/toplevels/active-window), dock, global shortcut triggering, dispatch and hyprctl commands are not exercised; unmodified shell global shortcut registration via hyprland_global_shortcuts_v1 is warning-free\n\
          non_claim_cli=omarchy-shell CLI not used because the pinned primary image lacks socat; direct Quickshell qs ipc used\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality in minimal lab container; no python3/agent collectors; no physical GPU/DRM/input/seat/login; synthetic software-headless only; unmodified pinned Omarchy shell 4.6.3 tree, 320x240\n\
          non_claim_menu=menu overlay layer/scene/output observed; full menu item functionality NOT verified because Hyprland IPC is absent\n\
@@ -3665,6 +3685,7 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
         final_stats.hash,
         log_summary.hyprland_unset,
         log_summary.hyprland_ipc_errors,
+        log_summary.global_shortcut_protocol,
         log_summary.hyprctl,
         log_summary.dbus,
         log_summary.pipewire,
@@ -4030,9 +4051,14 @@ fn wait_real_shell_base_hypr(
         let layers_ok = status.get("layer_count") == Some(&expected_text)
             && status.get("layer_mapped") == Some(&expected_text)
             && status.get("layer_configured") == Some(&expected_text);
+        let shortcuts_ok = status
+            .get("global_shortcuts")
+            .and_then(|value| value.parse::<usize>().ok())
+            == Some(REAL_SHELL_GLOBAL_SHORTCUT_COUNT);
         if quiet
             && connections_ok
             && layers_ok
+            && shortcuts_ok
             && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
         {
             if let Ok(layout) = parse_layer_layout(&status) {
@@ -5461,14 +5487,14 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         log_summary.hyprland_focus_grab, 0,
         "Quickshell must not warn that hyprland_focus_grab_v1 is unsupported; log={full_log}"
     );
-    let global_shortcut = log_line_count(&full_log, &["globalshortcut", "global shortcut"]);
+    let global_shortcut = log_summary.global_shortcut_protocol;
+    assert_eq!(
+        global_shortcut, 0,
+        "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported; log={full_log}"
+    );
     assert!(
         log_summary.hyprctl > 0,
         "expected absent-hyprctl warnings to remain; log={full_log}"
-    );
-    assert!(
-        global_shortcut > 0,
-        "expected absent global-shortcut protocol warnings to remain; log={full_log}"
     );
     assert!(
         log_summary.dbus > 0,
@@ -5557,7 +5583,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
          bar_pointer_click=NOT_RUN (no deterministic pointer click coordinate proof in this court; real shell consumed adapter dispatch and rendered bar changes)\n\
          session_lock_with_real_shell=PASS (LockFixtureClient locked the real shell session; adapter reads answered, dispatch returned err locked, state stayed unchanged; unlock restored the shell scene; shell and adapter PIDs unchanged)\n\
          non_claim_hyprctl=no hyprctl binary in pinned primary image; hyprctl commands are not implemented or exercised\n\
-         non_claim_protocols=no hyprland_global_shortcuts_v1 in Pikes; bounded hyprland_focus_grab_v1 implemented; hyprland-toplevel-mapping-v1 warning asserted 0; other expected Quickshell warnings remain\n\
+         non_claim_protocols=bounded hyprland_global_shortcuts_v1 registration implemented (warning asserted 0); bounded hyprland_focus_grab_v1 implemented; hyprland-toplevel-mapping-v1 warning asserted 0; combined real-shell+Lua adapter live global-shortcut trigger not exercised (shell runs with hypr IPC adapter only); other expected Quickshell warnings remain\n\
          non_claim_startup_cover=adapter serves only .socket.sock/.socket2.sock; shell startup-cover.sock is absent and the shell logs its bounded QLocalSocket ServerNotFoundError retries\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality in minimal lab container; no python collectors; no physical GPU/DRM/input/seat/login; software-headless only\n\
          non_claim_menu=menu overlay layer/scene/output observed; full menu item functionality not exercised\n\
@@ -6410,6 +6436,10 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         log_summary.hyprland_focus_grab, 0,
         "Quickshell must not warn that hyprland_focus_grab_v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.global_shortcut_protocol, 0,
+        "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported; log={full_log}"
+    );
     let foreign_toplevel_warnings = log_line_count(
         &full_log,
         &[
@@ -6480,10 +6510,10 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
          recovery_widget_item_width={} recovery_widget_matches_pre_geometry=true recovery_window_a_present=true recovery_stale_close_count=0\n\
          final_widget_hidden_geometry={final_hidden:?}\n\
          final_output_hash={:#018x} final_bar_band_hash={:#018x} final_bar_matches_baseline=true\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_foreign_toplevel_toplevelmanager={foreign_toplevel_warnings}\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_global_shortcut_protocol={} warn_foreign_toplevel_toplevelmanager={foreign_toplevel_warnings}\n\
          warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          toplevel_manager_binding_proof=omarchy.active-window widget enabled via real shell IPC tracked title/app_id/active focus/close/hide through Quickshell ToplevelManager; no internal protocol logs claimed\n\
-         non_claim_protocols=no hyprland_global_shortcuts_v1; bounded hyprland_focus_grab_v1 implemented; hyprland-toplevel-mapping-v1 warning asserted 0; no full shell certification; only software-headless 320x240\n\
+         non_claim_protocols=bounded hyprland_global_shortcuts_v1 registration implemented (warning asserted 0); bounded hyprland_focus_grab_v1 implemented; hyprland-toplevel-mapping-v1 warning asserted 0; combined real-shell+Lua adapter live global-shortcut trigger not exercised (shell runs with hypr IPC adapter only); no full shell certification; only software-headless 320x240\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no physical GPU/DRM/input/seat/login; no hyprctl\n\
          non_claim_menu=menu not exercised in this focused ToplevelManager court\n\
          shell_descendant_count={descendant_count} shell_children_reaped=true shell_gone=true adapter_gone=true session_quit=true\n\
@@ -6541,6 +6571,7 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         log_summary.hyprland_ipc_errors,
         log_summary.hyprland_toplevel_mapping,
         log_summary.hyprland_focus_grab,
+        log_summary.global_shortcut_protocol,
         log_summary.hyprctl,
         log_summary.dbus,
         log_summary.pipewire,
@@ -6806,6 +6837,10 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
         log_summary.hyprland_focus_grab, 0,
         "Quickshell must not warn that hyprland_focus_grab_v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.global_shortcut_protocol, 0,
+        "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported; log={full_log}"
+    );
 
     let shell_descendants = all_descendants(shell.pid);
     let descendant_count = shell_descendants.len();
@@ -6850,11 +6885,11 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
          pre_kill_epoch={pre_kill_epoch} pre_kill_worker_pid={pre_kill_worker} recovery_epoch={} recovery_worker_pid={} recovery_epoch_advanced=true\n\
          focus_grab_active_after_recovery=1 recovery_output_hash={:#018x} recovery_matches_reopen={recovered_equal}\n\
          post_recovery_outside_press={recovered_outside} post_recovery_focus_grab_active=0 final_output_hash={:#018x} final_matches_baseline=true\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={}\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_global_shortcut_protocol={}\n\
          warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          popup_proof=dock settings menu opened by real shell synthetic right click; outside synthetic click consumed by authority focus grab and shell cleared closed menu without shell hide IPC\n\
          worker_recovery=grab active across worker SIGKILL epoch {pre_kill_epoch}->{}; outside click still closed menu\n\
-         non_claim_protocols=no hyprland_global_shortcuts_v1; hyprland_focus_grab_v1 bounded authority subset exercised through unmodified shell dock menu; no full shell certification\n\
+         non_claim_protocols=bounded hyprland_global_shortcuts_v1 registration implemented (warning asserted 0); hyprland_focus_grab_v1 bounded authority subset exercised through unmodified shell dock menu; combined real-shell+Lua adapter live global-shortcut trigger not exercised (shell runs with hypr IPC adapter only); no full shell certification\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no physical GPU/DRM/input/seat/login; software-headless 320x240 only\n\
          shell_descendant_count={descendant_count} shell_children_reaped=true shell_gone=true adapter_gone=true session_quit=true\n\
          elapsed_ms={}\n",
@@ -6868,6 +6903,7 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
         baseline_stats.hash,
         log_summary.hyprland_unset, log_summary.hyprland_ipc_errors,
         log_summary.hyprland_toplevel_mapping, log_summary.hyprland_focus_grab,
+        log_summary.global_shortcut_protocol,
         log_summary.hyprctl, log_summary.dbus, log_summary.pipewire,
         log_summary.network, log_summary.python3, log_summary.inotifywait,
         log_summary.theme_state, log_summary.qt_abi,

@@ -10932,3 +10932,102 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   path and worker recovery, not every PopupCard/menu/dock popup workflow; no
   physical GPU/DRM/input/seat/login; no full shell certification; software-
   headless 320x240 only.
+
+### D150 evidence — bounded `hyprland_global_shortcuts_v1` (v1) authority support and typed global bindings
+
+- **Scope/dependency:** new exact official BSD-licensed XML
+  `protocols/hyprland/hyprland-global-shortcuts-v1.xml`, new
+  `src/session/global_shortcuts.rs` (build-time server codegen via pinned
+  `wayland-scanner = "=0.31.11"`, global advertisement,
+  `SessionState` state/init/disconnect/lock cleanup wiring), closed
+  `BindingAction::GlobalShortcut(String)` plus bounded target validation and
+  mixed native/alias/global counts in `src/core/bindings.rs`, authority
+  adapter global record acceptance/validation/status in
+  `src/session/adapter_ipc.rs`, `bindings_globals` and shortcut counts in
+  `src/session/status.rs`, release-pairing hook in `src/session/wayland.rs`,
+  and `hl.dsp.global` classification + wire `rec <mod> <keycode> global
+  <target>` translation/encoding in `src/compat_adapter/protocol.rs`,
+  `src/compat_adapter/hl_shim.lua` and `src/bin/pikes-compat-lua.rs`. No new
+  crate or Cargo.lock package (deps stay 64 normal / 70 all / 125 lock).
+- **Bounds/semantics:** 16 global / 4 per-connection managers; 256 global /
+  128 per-connection / 64 per-manager shortcuts; bounded printable ASCII
+  metadata (`id`/`app_id` non-empty <=128 B, `description`/
+  `trigger_description` <=256 B); invalid metadata closes with error 1,
+  capacity with error 2, duplicate `app_id`+`id` with spec `already_taken`
+  (0) while the existing shortcut remains live; manager destroy keeps
+  shortcut objects valid until their own destroy; shortcut destroy/resource
+  destroy/disconnect cleanup stops events without panics. Generic
+  `trigger_global_shortcut("app_id:name", pressed)` splits on first colon,
+  allows `A-Za-z0-9_.:-` bounded parts (`omarchy:panelAt.right:1`), emits
+  realtime `(tv_sec_hi, tv_sec_lo, tv_nsec)` `pressed`/`released` to matching
+  live shortcuts, returns match status, is suppressed while locked and uses
+  no thread/timer. Adapter binding presses remember at most 32
+  `keycode -> target` pairs; release emits `released` alongside
+  `release_consumed` and clears on release/lock/disconnect/shortcut destroy
+  with no duplicate events. Existing lock/layer/focus-grab input gating is
+  preserved; global bindings are not dispatched under those conditions.
+- **Default tests:** `tests/hyprland_global_shortcuts.rs` (real
+  `wayland-client` + generated client code, 2 tests) covers v1 global,
+  registration/exact app_id/id, duplicate `already_taken` error 0 and
+  existing-shortcut trigger, bounded managers/shortcuts/strings fail closed,
+  manager destroy keeps shortcuts, shortcut destroy stops events, disconnect
+  cleanup, colon names, adapter handshake/invalid target, consumed synthetic
+  key press/release with exactly one pressed+released valid split realtime
+  timestamps, unrelated/unknown target no event, lock suppression/release
+  cleanup, worker SIGKILL preservation and post-recovery trigger.
+  `src/core/bindings.rs` adds target/mixed-count unit test;
+  `tests/compat_lua_adapter.rs` adds shim global classification/translate/
+  encode and authority global install/validation/dispatch tests (19 tests).
+- **Real Lua adapter court:** `lua-adapter-court-1798496600` PASS 1/0
+  (software-headless, container peak 244,367,360 B, oom 0, 4.71 s). Pinned
+  unmodified Omarchy config `lua_bind_calls=252`; before: `records=102
+  native=44 aliases=58 skipped=150` with explicit `global:51`,
+  `keys_unsupported:11`, `option_unsupported:27`. After: `raw_binds=252
+  bind_calls=252`, install `records=140 native=44 aliases=58 globals=38
+  skipped=112 duplicate_shadows=0`; `global:51` removed (38 installed as
+  globals; 13 moved to existing explicit reasons `keys_unsupported:13` and
+  `option_unsupported:38`), exact explicit skipped list
+  `callback_expression:8,callback_lua:7,dispatch:31,focus_monitor:2,
+  focus_workspace:5,keys_unsupported:13,option_unsupported:38,
+  window_fullscreen:1,window_move:5,window_move_workspace:2`. Existing
+  last-known-good/reload/lock/worker/adapter-kill/discovery assertions still
+  pass. Lua court verifies shim translation/install, not live global trigger
+  delivery to a real shell.
+- **Real unmodified shell court:** `omarchy-court-1798496608` PASS **5
+  passed / 0 failed / 0 ignored** (software-headless 320x240, container peak
+  214,929,408 B, oom 0, 53.81 s). All four real-shell leaf summaries record
+  `warn_global_shortcut_protocol=0` (up from 46 shell warnings before) and
+  shell startup helpers wait for exactly 46 registered shortcuts over the
+  protocol; no shell errors. Shells run with the Hyprland IPC adapter only,
+  so combined real-shell+Lua-adapter live global-shortcut trigger is not
+  exercised; default tests exercise a hand-built adapter global record with
+  a real Wayland shortcut client.
+- **Budget/footprint (deliberate measured revision):** `test-1798496559`
+  **508 passed / 0 failed / 44 ignored**; `budget-1798496664` PASS and
+  `footprint-1798496677` `budget_verdict=yes`: authority **41,137/41,200
+  SLOC** in 46 files (was 40,677/45; +460), `src/session/mod.rs` raw
+  **6,805/6,830** (deliberate measured ceiling revision 6,800->6,830 for
+  essential module/state/init/disconnect/lock wiring; no code moved or
+  excluded), deployment **50,054/50,200 SLOC** (+500), renderer 1,936/1,980,
+  nested 1,214/1,225, adapter Rust **3,506/3,550**, Lua shim **777/800**
+  lines, client presentation 2,261/2,360, deps 64 normal / 70 all / 125 lock.
+  Unchanged binary ceilings: unstripped authority **35,371,792/35,650,000 B**,
+  stripped **4,039,720/4,100,000 B**, deployment stripped **5,149,344/
+  5,185,000 B**, Lua adapter **2,074,896/2,500,000 B** and **616,920/
+  1,048,576 B**, Hyprland adapter **1,708,896/1,760,000 B** and **492,704/
+  512,000 B**; ready RSS budget **4,780/6,144 KiB**, footprint baseline
+  **4,732/6,144 KiB**, idle CPU 0 ns/ctx 0.
+- **Validation artifacts:** `doctor-1798495863` PASS; `fmt-1798496547` PASS;
+  focused `shell-1798496554` PASS (`hyprland_global_shortcuts` 2/0,
+  `compat_lua_adapter` 19/0, global bindings unit 1/0);
+  `clippy-1798496556` PASS; full `test-1798496559` 508/0/44;
+  `lua-adapter-court-1798496600` PASS 1/0;
+  `omarchy-court-1798496608` PASS 5/0; `budget-1798496664` PASS;
+  `footprint-1798496677` `budget_verdict=yes`. See `docs/decisions.md`
+  D150, `docs/contracts.md` §60 and `docs/architecture-budget.md` D150.
+- **Non-claims:** bounded authority registration/trigger subset only; no
+  general Hyprland dispatch/Lua, arbitrary commands, `hyprctl` or
+  `ext-idle-notify-v1`; no combined real-shell+Lua live global-shortcut
+  trigger evidence; no physical GPU/DRM/input/seat/login; software-headless
+  320x240 only; no full Omarchy shell certification or general compatibility
+  certification.

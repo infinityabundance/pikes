@@ -9,6 +9,7 @@ mod control;
 mod control_plane;
 mod focus_grab;
 mod foreign_toplevel;
+mod global_shortcuts;
 #[cfg(feature = "lab-hooks")]
 mod hooks;
 mod hyprland_mapping;
@@ -1087,6 +1088,7 @@ pub struct SessionState {
     pub(crate) selection: selection::SelectionState,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
+    pub(crate) global_shortcuts: global_shortcuts::GlobalShortcutState,
     pub(crate) hyprland_mapping: hyprland_mapping::HyprlandMappingState,
     pub(crate) hierarchy: surface::SurfaceHierarchy,
     pub(crate) staged_commits: Vec<StagedCommit>,
@@ -3135,6 +3137,7 @@ impl SessionState {
             self.forget_foreign_toplevel_connection(connection);
             self.forget_hyprland_mapping_connection(connection);
             self.forget_focus_grab_connection(connection);
+            self.forget_global_shortcuts_connection(connection);
             self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
@@ -3538,6 +3541,7 @@ impl SessionState {
         self.apply_input_delta(delta);
         if active {
             self.clear_active_focus_grab();
+            self.clear_global_shortcut_releases();
         }
     }
 
@@ -5799,6 +5803,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     foreign_toplevel::create_global(&dh);
     hyprland_mapping::create_global(&dh);
     focus_grab::create_global(&dh);
+    global_shortcuts::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
     let output = Output::new(
@@ -5861,6 +5866,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         selection: selection::SelectionState::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
+        global_shortcuts: global_shortcuts::GlobalShortcutState::default(),
         hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
         hierarchy: surface::SurfaceHierarchy::default(),
         staged_commits: Vec::new(),
@@ -6391,6 +6397,7 @@ mod tests {
             selection: selection::SelectionState::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
+            global_shortcuts: global_shortcuts::GlobalShortcutState::default(),
             hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
             hierarchy: surface::SurfaceHierarchy::default(),
             staged_commits: Vec::new(),

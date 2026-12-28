@@ -1107,8 +1107,11 @@ impl SessionState {
                         return Ok(InputResult::Consumed);
                     }
                 }
-            } else if self.wm.release_consumed(keycode) {
-                return Ok(InputResult::Consumed);
+            } else {
+                let global_release = self.release_global_shortcut_for_key(keycode);
+                if self.wm.release_consumed(keycode) || global_release {
+                    return Ok(InputResult::Consumed);
+                }
             }
             if let Some(focus) = self.input.keyboard_focus() {
                 let time = self.now_ms();

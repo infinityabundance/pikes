@@ -187,6 +187,46 @@ fn shim_output_translates_supported_subset_and_counts_explicit_gaps() {
 }
 
 #[test]
+fn shim_global_class_translates_valid_targets_and_skips_invalid_or_blocked() {
+    let long_target = format!("{}:x", "a".repeat(129));
+    let long_line = format!("bind\tSUPER + F\tLong\tglobal\t{long_target}\tdescription");
+    let text = shim_text(&[
+        "bind\tSUPER + M\tMenu\tglobal\tomarchy:menu.root\tdescription",
+        "bind\tSUPER + G\tPanel\tglobal\tomarchy:panelAt.right:1\tdescription",
+        "bind\tSUPER + X\tBad target\tglobal\tbadtarget\tdescription",
+        "bind\tSUPER + C\tEmpty app\tglobal\t:name\tdescription",
+        "bind\tSUPER + D\tBad char\tglobal\tomarchy:bad/name\tdescription",
+        "bind\tSUPER + E\tBlocked\tglobal\tomarchy:blocked\tdescription,mouse",
+        long_line.as_str(),
+    ]);
+    let report = parse_shim_output(&text).expect("parse global shim");
+    let translation = translate(&report, "t1").expect("translate global");
+    assert_eq!(translation.raw_binds, 7);
+    assert_eq!(translation.bindings.len(), 2);
+    assert_eq!(translation.native_count, 0);
+    assert_eq!(translation.alias_count, 0);
+    assert_eq!(translation.global_count, 2);
+    assert_eq!(translation.skipped_total, 5);
+    let reasons: std::collections::BTreeMap<_, _> =
+        translation.skipped_reasons.iter().cloned().collect();
+    assert_eq!(reasons.get("action_unsupported"), Some(&4));
+    assert_eq!(reasons.get("option_unsupported"), Some(&1));
+    assert_eq!(translation.skipped_reasons.len(), 2);
+    assert_eq!(
+        translation.bindings[0].action,
+        WireAction::Global("omarchy:menu.root".to_string())
+    );
+    assert_eq!(
+        translation.bindings[1].action,
+        WireAction::Global("omarchy:panelAt.right:1".to_string())
+    );
+    assert_eq!(
+        encode_install(9, &translation),
+        "install 9 2\nrec 64 50 global omarchy:menu.root\nrec 64 34 global omarchy:panelAt.right:1\nend 9\n"
+    );
+}
+
+#[test]
 fn shim_config_values_are_bounded_translated_and_encoded() {
     let text = concat!(
         "shim_version\t1\n",
@@ -1012,6 +1052,57 @@ fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
 
 #[cfg(feature = "lab-hooks")]
 #[test]
+fn authority_adapter_socket_installs_global_records_and_validates_targets() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let bad = install_records(&mut client, 1, &["rec 64 50 global badtarget"]);
+    assert_eq!(bad, "err install token=1 reason=invalid_global\n");
+    let bad_char = install_records(&mut client, 2, &["rec 64 50 global omarchy:bad/name"]);
+    assert_eq!(bad_char, "err install token=2 reason=invalid_global\n");
+    assert_eq!(sess.status()["bindings_installed"], "0");
+    let ok = install_records(
+        &mut client,
+        3,
+        &[
+            "rec 64 28 alias c1",
+            "rec 64 34 native focus_next",
+            "rec 64 50 global omarchy:menu.root",
+            "rec 64 51 global omarchy:panelAt.right:1",
+        ],
+    );
+    assert_eq!(
+        ok,
+        "ok install token=3 gen=1 records=4 native=1 aliases=1 defaults=0\n"
+    );
+    let status = sess.status();
+    assert_eq!(status["bindings_records"], "4");
+    assert_eq!(status["bindings_native"], "1");
+    assert_eq!(status["bindings_aliases"], "1");
+    assert_eq!(status["bindings_globals"], "2");
+    // Global binding is consumed by the authority and never queued as an
+    // adapter alias dispatch; release pairing still consumes the key.
+    let (press, release) = shortcut(&sess, MOD_SUPER, 50);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    assert_eq!(sess.status()["adapter_dispatch_queued"], "0");
+    // Alias behavior is unchanged alongside globals.
+    let (press, release) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    assert_eq!(client.recv(), "dispatch c1\n");
+    assert_eq!(sess.status()["adapter_dispatch_queued"], "1");
+    // Invalid global record keeps the last-known-good table.
+    let bad_after = install_records(&mut client, 4, &["rec 64 52 global missing_colon"]);
+    assert_eq!(bad_after, "err install token=4 reason=invalid_global\n");
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_records"], "4");
+    assert_eq!(status["bindings_globals"], "2");
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
 fn authority_dispatches_shared_native_command_vocabulary_tokens() {
     let sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -1656,7 +1747,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
         .expect("matching ack");
     wait_file_contains(
         &log_path,
-        "event install_ok reload=0 gen=1 records=2 native=1 aliases=1 skipped=0 duplicate_shadows=0 token=1",
+        "event install_ok reload=0 gen=1 records=2 native=1 aliases=1 skipped=0 duplicate_shadows=0 globals=0 token=1",
         "initial ack commit",
     );
     writer
@@ -1725,7 +1816,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
         .expect("gen2 ack");
     wait_file_contains(
         &log_path,
-        "event install_ok reload=1 gen=2 records=2 native=1 aliases=1 skipped=0 duplicate_shadows=0 token=2",
+        "event install_ok reload=1 gen=2 records=2 native=1 aliases=1 skipped=0 duplicate_shadows=0 globals=0 token=2",
         "gen2 commit",
     );
     writer

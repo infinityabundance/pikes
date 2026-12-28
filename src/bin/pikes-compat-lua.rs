@@ -620,10 +620,10 @@ impl Adapter {
 
     fn log_install_ok(&mut self, reload: bool, response: &InstallResponse, t: &Translation) {
         self.logger.log(&format!(
-            "event install_ok reload={} gen={} records={} native={} aliases={} skipped={} duplicate_shadows={} token={} defaults={}",
+            "event install_ok reload={} gen={} records={} native={} aliases={} skipped={} duplicate_shadows={} globals={} token={} defaults={}",
             u8::from(reload), response.generation, response.records, response.native,
-            response.aliases, t.skipped_total, t.duplicate_shadows, response.token,
-            u8::from(response.defaults_active)
+            response.aliases, t.skipped_total, t.duplicate_shadows, t.global_count,
+            response.token, u8::from(response.defaults_active)
         ));
         if !t.skipped_reasons.is_empty() {
             let reasons = t

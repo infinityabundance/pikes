@@ -10,6 +10,8 @@ pub const ADAPTER_PROTOCOL_VERSION: u32 = 3;
 pub const HELLO_LINE: &str = "hello 3\n";
 pub const MAX_BINDINGS: usize = 1024;
 pub const MAX_ALIAS_BYTES: usize = 64;
+pub const MAX_GLOBAL_TARGET_BYTES: usize = MAX_GLOBAL_TARGET_PART_BYTES * 2 + 1;
+pub const MAX_GLOBAL_TARGET_PART_BYTES: usize = 128;
 pub const MAX_COMMAND_BYTES: usize = 1024;
 pub const MAX_DESCRIPTION_BYTES: usize = 256;
 pub const MAX_KEYS_BYTES: usize = 256;
@@ -106,6 +108,7 @@ fn parse_slot(raw: &str) -> Option<usize> {
 pub enum WireAction {
     Native(NativeAction),
     Alias(String),
+    Global(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +145,7 @@ pub struct Translation {
     pub config_values: BTreeMap<String, String>,
     pub native_count: usize,
     pub alias_count: usize,
+    pub global_count: usize,
     pub skipped_total: usize,
     pub skipped_reasons: Vec<(String, usize)>,
     pub duplicate_shadows: usize,
@@ -455,7 +459,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 let keys = unescape(fields[1], MAX_KEYS_BYTES)?;
                 let description = unescape(fields[2], MAX_DESCRIPTION_BYTES)?;
                 let class = fields[3].to_string();
-                if !matches!(class.as_str(), "native" | "exec" | "unsupported") {
+                if !matches!(class.as_str(), "native" | "exec" | "global" | "unsupported") {
                     return Err("unsupported shim bind class".to_string());
                 }
                 let payload = unescape(fields[4], MAX_COMMAND_BYTES)?;
@@ -645,6 +649,27 @@ fn validate_alias(alias: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Validate and split a bounded global target (`app_id:name`, first colon;
+/// `A-Za-z0-9_.:-` only).
+fn validate_global_target(target: &str) -> bool {
+    if target.is_empty() || target.len() > MAX_GLOBAL_TARGET_BYTES {
+        return false;
+    }
+    let Some((app_id, name)) = target.split_once(':') else {
+        return false;
+    };
+    if app_id.is_empty()
+        || name.is_empty()
+        || app_id.len() > MAX_GLOBAL_TARGET_PART_BYTES
+        || name.len() > MAX_GLOBAL_TARGET_PART_BYTES
+    {
+        return false;
+    }
+    target
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+}
+
 struct Candidate {
     keycode: u32,
     modifiers: u32,
@@ -654,6 +679,7 @@ struct Candidate {
 enum CandidateAction {
     Native(NativeAction),
     Exec(String),
+    Global(String),
 }
 
 /// Translate recorded declarative bindings into validated native/alias wire
@@ -705,6 +731,13 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
                 continue;
             };
             CandidateAction::Native(native)
+        } else if raw.class == "global" {
+            if !validate_global_target(&raw.payload) {
+                skip("action_unsupported");
+                skipped_total += 1;
+                continue;
+            }
+            CandidateAction::Global(raw.payload.clone())
         } else {
             let Ok(command) = validate_command(&raw.payload) else {
                 skip("command_invalid");
@@ -736,6 +769,7 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
     let mut bindings = Vec::with_capacity(candidates.len());
     let mut aliases = Vec::new();
     let mut native_count = 0usize;
+    let mut global_count = 0usize;
     for candidate in candidates {
         let action = match candidate.action {
             CandidateAction::Native(native) => {
@@ -749,6 +783,10 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
                 }
                 aliases.push((alias.clone(), command));
                 WireAction::Alias(alias)
+            }
+            CandidateAction::Global(target) => {
+                global_count += 1;
+                WireAction::Global(target)
             }
         };
         bindings.push(WireBinding {
@@ -764,6 +802,7 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
         config_values: report.config_values.clone(),
         native_count,
         alias_count,
+        global_count,
         skipped_total,
         skipped_reasons: skipped.into_iter().collect(),
         duplicate_shadows,
@@ -786,6 +825,10 @@ pub fn encode_install(token: u64, translation: &Translation) -> String {
             WireAction::Alias(alias) => out.push_str(&format!(
                 "rec {} {} alias {}\n",
                 binding.modifiers, binding.keycode, alias
+            )),
+            WireAction::Global(target) => out.push_str(&format!(
+                "rec {} {} global {}\n",
+                binding.modifiers, binding.keycode, target
             )),
         }
     }

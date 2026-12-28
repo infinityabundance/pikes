@@ -674,6 +674,14 @@ impl SessionState {
             "focus_grab_grabs={}\n",
             self.focus_grab.grab_count()
         ));
+        out.push_str(&format!(
+            "global_shortcut_managers={}\n",
+            self.global_shortcuts.manager_count()
+        ));
+        out.push_str(&format!(
+            "global_shortcuts={}\n",
+            self.global_shortcuts.shortcut_count()
+        ));
         let ids: Vec<String> = self.core.active.iter().map(|c| c.0.to_string()).collect();
         out.push_str(&format!("active_connection_ids={}\n", ids.join(",")));
         out.push_str(&format!("commits={}\n", self.core.commits));

@@ -20,8 +20,8 @@ use rustix::net::sockopt::socket_peercred;
 
 use super::{SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
-    parse_action_token, validate_alias, BindingAction, BindingRecord, BindingTable,
-    MAX_ALIAS_BYTES, MAX_BINDINGS,
+    parse_action_token, validate_alias, validate_global_target, BindingAction, BindingRecord,
+    BindingTable, MAX_ALIAS_BYTES, MAX_BINDINGS,
 };
 use crate::core::journal::{BindingTableOutcome, JournalEvent};
 use crate::core::wm::WmConfig;
@@ -445,6 +445,12 @@ impl AdapterBridge {
                                         Ok(BindingAction::DispatchAlias(parts[4].to_string()))
                                     }
                                 }
+                                "global" => match validate_global_target(parts[4]) {
+                                    Ok(()) => {
+                                        Ok(BindingAction::GlobalShortcut(parts[4].to_string()))
+                                    }
+                                    Err(err) => Err(err.label()),
+                                },
                                 _ => Err("invalid_action"),
                             };
                             action.map(|action| BindingRecord {
@@ -584,6 +590,7 @@ impl AdapterBridge {
         let _ = writeln!(out, "bindings_records={}", self.bindings.record_count());
         let _ = writeln!(out, "bindings_native={}", self.bindings.native_count());
         let _ = writeln!(out, "bindings_aliases={}", self.bindings.alias_count());
+        let _ = writeln!(out, "bindings_globals={}", self.bindings.global_count());
         let _ = writeln!(out, "bindings_generation={}", self.bindings.generation());
         let _ = writeln!(out, "bindings_rejected={}", self.bindings.rejected_count());
         let _ = writeln!(
@@ -613,6 +620,11 @@ impl SessionState {
         match action {
             BindingAction::Native(command) => self.wm_handle_command(command),
             BindingAction::DispatchAlias(alias) => self.adapter.dispatch_alias(&alias),
+            BindingAction::GlobalShortcut(target) => {
+                if self.trigger_global_shortcut(&target, true) {
+                    self.remember_global_shortcut_release(keycode, &target);
+                }
+            }
         }
         true
     }
