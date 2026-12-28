@@ -1593,7 +1593,40 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `docs/evidence.md` D150 and `docs/contracts.md` §60.
 - **Non-claims:** bounded authority registration/trigger subset only; no
   general Hyprland dispatch/Lua, arbitrary commands, `hyprctl` or
-  `ext-idle-notify-v1`; no combined real-shell+Lua live global-shortcut
-  trigger evidence; no physical GPU/DRM/input/seat/login; software-headless
-  320x240 only; no full shell certification or general compatibility
-  certification.
+  `ext-idle-notify-v1`; at D150 no combined real-shell+Lua live
+  global-shortcut trigger evidence was recorded (D151 adds the test/docs-only
+  combined court below: real pinned Omarchy Lua config `SUPER + SPACE` opens
+  the real unmodified shell menu overlay, synthetic Escape closes, worker
+  SIGKILL recovery preserves bindings/46 shortcuts; second-press toggle under
+  exclusive layer keyboard focus remains not claimed); no physical GPU/DRM/
+  input/seat/login; software-headless 320x240 only; no full shell
+  certification or general compatibility certification.
+
+### D151 measured addition (combined real-shell + pinned Omarchy Lua live global-shortcut court, test/docs only)
+
+- **Scope:** new ignored test
+  `unmodified_omarchy_shell_global_shortcut_opens_menu` in
+  `tests/omarchy_court.rs` plus isolated Lua-fixture helpers (test-only code
+  has no production SLOC budget) and D151 docs updates. No production `src/`
+  change, no new dependency/protocol, no `Cargo.lock` change; production SLOC,
+  deployment SLOC and binary contents are unchanged from D150.
+- **Budget/footprint:** NOT RUN in this slice because only test/doc files
+  changed and no production/binary artifact is affected; D150 measured
+  ceilings remain the current baseline (authority 41,137/41,200 SLOC in 46
+  files, deployment 50,054/50,200 SLOC, deps 64 normal / 70 all / 125 lock,
+  binary/RSS ceilings unchanged as recorded above).
+- **Validation:** `doctor-1798496977` PASS; `fmt-1798497194` PASS;
+  focused `shell-1798497171` PASS 1/0 (10.94 s, peak 357,249,024 B, oom 0);
+  `omarchy-court-1798497197` PASS **6 passed / 0 failed / 0 ignored**
+  (62.34 s, peak 358,559,744 B, oom 0; new leaf `elapsed_ms=17965`, combined
+  real-shell+Lua live `SUPER + SPACE` menu open/close/worker-recovery hash and
+  bindings evidence); `test-1798497270` **508 passed / 0 failed / 45 ignored**
+  (44 prior ignored + 1 new ignored court; default tests unchanged); final
+  `fmt-1798497469` PASS after docs; `clippy-1798497486` PASS. See
+  `docs/decisions.md` D151,
+  `docs/evidence.md` D151 and `docs/contracts.md` §61.
+- **Non-claims:** same remaining gaps as D150 plus no second-press toggle
+  while the exclusive menu layer holds keyboard focus; no general Hyprland
+  dispatch/Lua, arbitrary commands, `hyprctl` or `ext-idle-notify-v1`; no
+  physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full
+  Omarchy shell/desktop certification or general compatibility certification.

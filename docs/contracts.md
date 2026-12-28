@@ -9040,9 +9040,81 @@ accelerated paths.
   ready RSS 4,780/6,144 KiB, baseline 4,732/6,144 KiB and unchanged binary
   ceilings). Lua court verifies translation/install, not live global trigger
   delivery to a real shell; real-shell courts run with the Hypr IPC adapter
-  only, so combined real-shell+Lua live trigger is not exercised.
+  only, so combined real-shell+Lua live trigger is not exercised in D150
+  (D151 later records the combined live-trigger court in §61).
 - **Non-claims.** Bounded authority subset only; no general Hyprland
-  dispatch/Lua, arbitrary commands, `hyprctl`, `ext-idle-notify-v1`; no
-  combined real-shell+Lua live global-shortcut trigger evidence; no
-  physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full
-  Omarchy shell certification or general compatibility certification.
+  dispatch/Lua, arbitrary commands, `hyprctl`, `ext-idle-notify-v1`; at D150
+  no combined real-shell+Lua live global-shortcut trigger evidence was
+  recorded (D151 closes this in §61; second-press toggle under exclusive
+  layer keyboard focus remains not claimed); no physical GPU/DRM/input/
+  seat/login; software-headless 320x240 only; no full Omarchy shell
+  certification or general compatibility certification.
+
+## 61. Combined real-shell + pinned Omarchy Lua live global-shortcut trigger court (D151)
+
+- **Scope / dependency boundary.** Test-and-docs-only change: ignored court
+  `unmodified_omarchy_shell_global_shortcut_opens_menu` in
+  `tests/omarchy_court.rs` (isolated Lua fixture helpers copied from the Lua
+  adapter court) and D151 documentation. No production `src/` change, no new
+  crate/protocol/dependency and no `Cargo.lock` change; test-only code has no
+  production SLOC budget impact. The court runs under
+  `./lab/run omarchy-court` with the pinned lab image and the existing
+  `lock-fixture,lab-hooks` build, using real pinned Lua 5.5.1, the external
+  `pikes-compat-lua` and `pikes-compat-hypr` adapters, and the unmodified
+  pinned `/usr/share/omarchy/shell` at software-headless 320x240.
+- **Combined fixture / proof contract.** Copy the pinned unmodified
+  `/usr/share/omarchy/config/hypr` tree into an isolated fixture home and
+  verify byte-identity (files, bytes, FNV-1a64: 9 files, 9,383 bytes,
+  `882acb64fc679115`); run `pikes-compat-lua` in trusted mode on the copied
+  `hyprland.lua` and `pikes-compat-hypr` with signature `pikes-hypr-court`.
+  Wait for authority `bindings_mode=configured` with `records=140 native=44
+  aliases=58 globals=38 skipped=112 duplicate_shadows=0`, adapter log
+  `event lua_loaded lua_version=Lua 5.5`, `event install_ok reload=0 gen=1
+  records=140 native=44 aliases=58 skipped=112 duplicate_shadows=0
+  globals=38`, and `event ready`; wait for the real shell base of 5 layers,
+  usable `0,26,320,214`, 46 registered global shortcuts and
+  `warn_global_shortcut_protocol=0`. Baseline must have no menu overlay. Use
+  the verified existing mapping (`parse_key_token("SPACE") -> 57`,
+  `MOD_SUPER = 1 << 6 = 64`): synthetic modifiers 64, keycode 57 press and
+  release consumed, modifiers reset. The configured global binding
+  (`SUPER + SPACE` -> `omarchy:menu.root`) must trigger the real shell's
+  `GlobalShortcut.pressed`, opening its menu overlay without `qs ipc`
+  summon/hide for opening; overlay must be layer 3 namespace length 12
+  keyboard 1 geometry `0,0,320,240` above all base layers with changed
+  output hash/pixels. Close through the focused exclusive menu layer with
+  synthetic Escape keycode 1 when it works (record the observed path
+  honestly, with `qs ipc shell hide` only as an explicitly labelled
+  fallback), and require the exact 5-layer baseline and byte-exact output
+  baseline hash. Then SIGKILL the presentation worker while bindings and
+  global shortcuts are active: shell/Lua/Hypr adapter PIDs and accepted
+  active connection identity stay stable, `bindings_mode=configured` and
+  `global_shortcuts=46` persist across epoch recovery, the same chord opens
+  the menu again after recovery, and closing returns the byte-exact baseline;
+  shell log summary must keep `warn_global_shortcut_protocol=0` and no shell/
+  Lua adapter errors. Reap all children (shell descendants, Lua adapter,
+  Hypr adapter, session, workers).
+- **Evidence.** `omarchy-court-1798497197` PASS **6 passed / 0 failed / 0
+  ignored** (62.34 s, container peak 358,559,744 B, oom 0; new leaf
+  `elapsed_ms=17965`): baseline 5 layers
+  `2:1:2:order=0|1:1:4:order=1|0:1:6:order=2|3:1:8:order=3|2:1:9:order=4`,
+  hash `0xa00175f971e8d64b`; open overlay `1:11` order 5 hash
+  `0xda11c57e5b5866d2` (diff 76,749 px, `menu_open_ms=10`); close
+  `synthetic_escape` baseline diff 0; worker epoch 1 pid 3043 -> epoch 2 pid
+  4623 with shell 3098 / Hypr adapter 3044 / Lua adapter 3045 unchanged,
+  accepted 38 / active id 1, bindings `140/44/58/38`, `global_shortcuts=46`,
+  recovery hash baseline diff 0 (`recover_us=4426`, `recovery_wall_ms=11`);
+  post-recovery overlay `1:12` order 6 hash `0xda11c57e5b5866d2` (diff 76,749
+  px), close `synthetic_escape`, final hash `0xa00175f971e8d64b`. Focused
+  `shell-1798497171` PASS 1/0 (10.94 s, peak 357,249,024 B, oom 0);
+  `test-1798497270` 508 passed / 0 failed / 45 ignored (44 prior + new
+  ignored court); `doctor-1798496977` PASS; `fmt-1798497194` PASS; final
+  `fmt-1798497469` PASS after docs; `clippy-1798497486` PASS; budget/
+  footprint NOT RUN (production `src/` and binaries unchanged; test/docs
+  only).
+- **Non-claims.** No second-press toggle while the exclusive menu layer holds
+  keyboard focus (authority suppresses adapter bindings under layer keyboard
+  focus; court closes via synthetic Escape and records the path); no general
+  Hyprland dispatch/Lua, arbitrary commands, `hyprctl` or `ext-idle-notify-v1`;
+  no physical GPU/DRM/input/seat/login; software-headless 320x240 only; no
+  full Omarchy shell/desktop certification; full
+  `behavior.global_shortcuts.workflow` certification remains OPEN.

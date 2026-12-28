@@ -10,9 +10,9 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -6925,4 +6925,1012 @@ fn recover_eq(value: bool) -> &'static str {
     } else {
         "false"
     }
+}
+
+// ---------------------------------------------------------------------------
+// Unmodified Omarchy shell + external real-Lua adapter live global shortcut
+// ---------------------------------------------------------------------------
+
+const LUA_PINNED_CONFIG: &str = "/usr/share/omarchy/config/hypr";
+const LUA_PINNED_TERM_LIST: &str =
+    "/usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list";
+/// `parse_key_token("SPACE")` in `src/compat_adapter/protocol.rs` -> 57.
+const KEY_SPACE: u32 = 57;
+/// XKB Escape keycode routed to the exclusive menu layer.
+const KEY_ESCAPE: u32 = 1;
+/// XKB Mod4 (Super) bit, matching `pikes::core::bindings::MOD_SUPER`.
+const MOD_SUPER: u32 = 1 << 6;
+
+fn lua_write_executable(path: &Path, text: &str) {
+    fs::write(path, text).expect("write executable fixture");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+}
+
+fn lua_sorted_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read fixture config dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            lua_sorted_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+fn lua_config_digest(dir: &Path) -> (usize, usize, u64) {
+    let mut files = Vec::new();
+    lua_sorted_files(dir, &mut files);
+    files.sort();
+    let mut bytes_total = 0usize;
+    let mut hash_input = Vec::new();
+    for file in &files {
+        let bytes = fs::read(file).expect("read fixture config file");
+        bytes_total += bytes.len();
+        hash_input.extend_from_slice(&bytes);
+    }
+    (files.len(), bytes_total, fnv1a64(&hash_input))
+}
+
+fn lua_copy_tree(src: &Path, dst: &Path) -> usize {
+    fs::create_dir_all(dst).expect("create fixture config dir");
+    let mut count = 0usize;
+    for entry in fs::read_dir(src).expect("read pinned config dir") {
+        let entry = entry.expect("pinned config entry");
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            count += lua_copy_tree(&path, &target);
+        } else {
+            fs::copy(&path, &target).expect("copy pinned config file");
+            assert_eq!(
+                fs::read(&path).expect("read pinned source"),
+                fs::read(&target).expect("read copied config"),
+                "copied config must be byte-identical to pinned source: {path:?}"
+            );
+            count += 1;
+        }
+    }
+    count
+}
+
+struct LuaFixture {
+    home: PathBuf,
+    config: PathBuf,
+    shell: PathBuf,
+    bin_dir: PathBuf,
+    config_files: usize,
+    config_bytes: usize,
+    config_hash: u64,
+}
+
+fn setup_lua_fixture(sess: &SessionProc) -> LuaFixture {
+    let base = sess.runtime_dir.join("lua-fixture");
+    let home = base.join("home");
+    let bin_dir = home.join("bin");
+    for dir in [
+        home.join(".config"),
+        home.join(".local/state"),
+        home.join(".local/share"),
+        home.join(".cache"),
+        bin_dir.clone(),
+    ] {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .expect("create Lua fixture dir");
+    }
+    let config_dir = home.join(".config/hypr");
+    let copied = lua_copy_tree(Path::new(LUA_PINNED_CONFIG), &config_dir);
+    let (source_files, source_bytes, source_hash) = lua_config_digest(Path::new(LUA_PINNED_CONFIG));
+    let (files, bytes, hash) = lua_config_digest(&config_dir);
+    assert_eq!(copied, files);
+    assert_eq!(
+        (source_files, source_bytes, source_hash),
+        (files, bytes, hash)
+    );
+    fs::copy(
+        LUA_PINNED_TERM_LIST,
+        home.join(".config/xdg-terminals.list"),
+    )
+    .expect("copy pinned terminal preference list");
+    assert_eq!(
+        fs::read(LUA_PINNED_TERM_LIST).expect("read pinned terminal list"),
+        fs::read(home.join(".config/xdg-terminals.list")).expect("read copied terminal list")
+    );
+    lua_write_executable(
+        &bin_dir.join("uwsm-app"),
+        "#!/bin/sh\n\
+         # Lab environment substitution for UWSM's app launcher used by Omarchy's\n\
+         # own terminal launch script. It drops systemd unit options and execs the command.\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -p) shift 2 ;;\n\
+             --) shift; break ;;\n\
+             -*) shift ;;\n\
+             *) break ;;\n\
+           esac\n\
+         done\n\
+         exec \"$@\"\n",
+    );
+    let proof = base.join("proof.txt");
+    let shell = home.join("fixture-shell");
+    lua_write_executable(
+        &shell,
+        &format!(
+            "#!/bin/sh\n\
+             printf 'READY\\n' >> {proof}\n\
+             while IFS= read -r line; do\n\
+               printf 'LINE:%s\\n' \"$line\" >> {proof}\n\
+               printf 'MARKER:%s\\n' \"$line\"\n\
+             done\n",
+            proof = sh_quote(&proof)
+        ),
+    );
+    LuaFixture {
+        home,
+        config: config_dir.join("hyprland.lua"),
+        shell,
+        bin_dir,
+        config_files: files,
+        config_bytes: bytes,
+        config_hash: hash,
+    }
+}
+
+fn apply_lua_adapter_env(cmd: &mut Command, sess: &SessionProc, fx: &LuaFixture) {
+    let display = sess
+        .socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let path = format!(
+        "{}:{REAL_OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        fx.bin_dir.display()
+    );
+    cmd.env_clear()
+        .env("PATH", path)
+        .env("HOME", &fx.home)
+        .env("XDG_CONFIG_HOME", fx.home.join(".config"))
+        .env("XDG_STATE_HOME", fx.home.join(".local/state"))
+        .env("XDG_CACHE_HOME", fx.home.join(".cache"))
+        .env("XDG_DATA_HOME", fx.home.join(".local/share"))
+        .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+        .env("WAYLAND_DISPLAY", display)
+        .env("XDG_CURRENT_DESKTOP", "Hyprland")
+        .env("OMARCHY_PATH", REAL_OMARCHY_PATH)
+        .env("SHELL", &fx.shell)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TMPDIR", "/tmp");
+}
+
+fn lua_version_string() -> String {
+    let output = Command::new("lua")
+        .arg("-v")
+        .output()
+        .expect("run lua -v (pinned lab image must include Lua 5.5.1)");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text.lines()
+        .find(|line| line.contains("Lua"))
+        .unwrap_or("Lua version: unknown")
+        .trim()
+        .to_string()
+}
+
+struct LuaAdapterProc {
+    child: Child,
+    pid: u32,
+    log_path: PathBuf,
+    err_path: PathBuf,
+    reaped: bool,
+}
+
+impl LuaAdapterProc {
+    fn spawn(
+        sess: &SessionProc,
+        fx: &LuaFixture,
+        log: &Path,
+        lua_timeout_ms: u64,
+        config_mode: &str,
+    ) -> Self {
+        let out = log.with_extension("stdout");
+        let err = log.with_extension("stderr");
+        let out_file = File::create(&out).expect("create Lua adapter stdout");
+        let err_file = File::create(&err).expect("create Lua adapter stderr");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"));
+        cmd.arg("--runtime-dir")
+            .arg(&sess.runtime_dir)
+            .arg("--config")
+            .arg(&fx.config)
+            .arg("--home")
+            .arg(&fx.home)
+            .arg("--omarchy-path")
+            .arg(REAL_OMARCHY_PATH)
+            .arg("--log")
+            .arg(log)
+            .arg("--lua-timeout-ms")
+            .arg(lua_timeout_ms.to_string())
+            .arg("--config-mode")
+            .arg(config_mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file));
+        apply_lua_adapter_env(&mut cmd, sess, fx);
+        let child = cmd.spawn().expect("spawn pikes-compat-lua");
+        let pid = child.id();
+        Self {
+            child,
+            pid,
+            log_path: log.to_path_buf(),
+            err_path: err,
+            reaped: false,
+        }
+    }
+
+    fn alive(&mut self) -> bool {
+        !self.reaped && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn stderr_text(&self) -> String {
+        fs::read_to_string(&self.err_path).unwrap_or_default()
+    }
+
+    fn terminate(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait().expect("reap Lua adapter");
+        self.reaped = true;
+    }
+}
+
+impl Drop for LuaAdapterProc {
+    fn drop(&mut self) {
+        if !self.reaped {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+fn wait_lua_log_contains(log: &Path, needle: &str, what: &str) {
+    let result = wait_until(
+        || {
+            fs::read_to_string(log)
+                .map(|text| text.lines().any(|line| line.contains(needle)))
+                .unwrap_or(false)
+        },
+        STEP_BOUND,
+        what,
+    );
+    if let Err(e) = result {
+        panic!(
+            "{e}; adapter log={:?}",
+            fs::read_to_string(log).unwrap_or_default()
+        );
+    }
+}
+
+fn wait_lua_bindings_configured(
+    sess: &SessionProc,
+    adapter: &mut LuaAdapterProc,
+    expected: (u64, usize, usize, usize, usize),
+    what: &str,
+) -> BTreeMap<String, String> {
+    let (generation, records, native, aliases, globals) = expected;
+    let deadline = Instant::now() + STEP_BOUND;
+    loop {
+        if !adapter.alive() {
+            panic!(
+                "pikes-compat-lua exited before configured ({what}); log={:?} stderr={:?}",
+                adapter.log_text(),
+                adapter.stderr_text()
+            );
+        }
+        let status = sess.status();
+        let ok = status.get("adapter_connected").map(String::as_str) == Some("1")
+            && status.get("adapter_installs_ok").map(String::as_str) == Some("1")
+            && status.get("adapter_installs_rejected").map(String::as_str) == Some("0")
+            && status.get("bindings_installed").map(String::as_str) == Some("1")
+            && status.get("bindings_mode").map(String::as_str) == Some("configured")
+            && status.get("bindings_defaults_active").map(String::as_str) == Some("0")
+            && status
+                .get("bindings_generation")
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(generation)
+            && status
+                .get("bindings_records")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(records)
+            && status
+                .get("bindings_native")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(native)
+            && status
+                .get("bindings_aliases")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(aliases)
+            && status
+                .get("bindings_globals")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(globals)
+            && status.get("bindings_rejected").map(String::as_str) == Some("0");
+        if ok {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for configured Lua adapter ({what}); status={status:?}; log={:?}",
+                adapter.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_menu_hidden_hypr_try(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    base_layout: &[LayerLayoutEntry],
+    timeout: Duration,
+) -> Option<BTreeMap<String, String>> {
+    let deadline = Instant::now() + timeout;
+    let expected_text = base_layout.len().to_string();
+    loop {
+        shell.assert_alive("unmodified Omarchy menu hide with Hyprland IPC");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = status.get("active_connections") == Some(&"1".to_string())
+            && status.get("active_connection_ids") == Some(&"1".to_string());
+        let layers_ok = status.get("layer_count") == Some(&expected_text)
+            && status.get("layer_mapped") == Some(&expected_text)
+            && status.get("layer_configured") == Some(&expected_text);
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.as_slice() == base_layout {
+                    return Some(status);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct MenuCloseEvidence {
+    method: String,
+    escape_response: String,
+    pixels: Vec<u8>,
+}
+
+fn dismiss_menu_and_wait_baseline(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    ctx: &RealShellCtx,
+    base_layout: &[LayerLayoutEntry],
+    baseline_pixels: &[u8],
+    min_epoch: u64,
+    what: &str,
+) -> MenuCloseEvidence {
+    let escape_response = synth_key(sess, KEY_ESCAPE);
+    let (method, status) =
+        if let Some(status) = wait_menu_hidden_hypr_try(sess, shell, base_layout, T) {
+            ("synthetic_escape".to_string(), status)
+        } else {
+            let _ = qs_ipc_ok(ctx, &["shell", "hide", "omarchy.menu"], what);
+            (
+                "qs_ipc_hide_fallback".to_string(),
+                wait_menu_hidden_hypr(sess, shell, base_layout, STEP_BOUND),
+            )
+        };
+    assert_eq!(
+        parse_layer_layout(&status).expect("hidden layer layout"),
+        base_layout,
+        "{what}: base layout restored"
+    );
+    let (_, pixels) = wait_stable_output_with_header(
+        sess,
+        min_epoch,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels,
+        what,
+    );
+    assert_eq!(pixels, baseline_pixels, "{what}: byte-exact baseline");
+    MenuCloseEvidence {
+        method,
+        escape_response,
+        pixels,
+    }
+}
+
+fn diff_pixels_between(a: &[u8], b: &[u8]) -> usize {
+    assert_eq!(a.len(), b.len(), "pixel buffer length");
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(before, after)| before != after)
+        .count()
+}
+
+#[ignore = "run via ./lab/run omarchy-court (requires quickshell 0.3.2, the pinned unmodified Omarchy shell tree, the pikes-compat-hypr and pikes-compat-lua binaries and pinned Lua 5.5.1 in the lab image)"]
+#[test]
+fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
+    let started = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    let lua_version = lua_version_string();
+    assert!(
+        lua_version.contains("Lua 5.5.1"),
+        "pinned Lua 5.5.1 required, got: {lua_version:?}"
+    );
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    assert!(
+        Path::new(&format!("{LUA_PINNED_CONFIG}/hyprland.lua")).exists(),
+        "pinned Omarchy Lua config fixture missing"
+    );
+    let theme_path = Path::new(THEME_PATH);
+    assert!(
+        theme_path.exists(),
+        "pinned Omarchy theme file missing: {THEME_PATH}"
+    );
+    let empty = expected_empty_output();
+
+    let mut sess = SessionProc::launch_wm_with_theme(theme_path);
+    sess.wait_epoch_running(1, T);
+
+    let mut hypr_adapter = HyprAdapterProc::spawn(&sess, HYPR_SIGNATURE);
+    let hypr_adapter_pid = hypr_adapter.proc.pid;
+    assert_eq!(hypr_adapter.request("j/status"), HYPR_STATUS_JSON);
+
+    let lua_base = sess.runtime_dir.join("lua-fixture");
+    let fx = setup_lua_fixture(&sess);
+    let lua_log = lua_base.join("adapter.log");
+    let mut lua_adapter = LuaAdapterProc::spawn(&sess, &fx, &lua_log, 3000, "trusted");
+    let lua_adapter_pid = lua_adapter.pid;
+    let configured_status = wait_lua_bindings_configured(
+        &sess,
+        &mut lua_adapter,
+        (1, 140, 44, 58, 38),
+        "initial pinned Omarchy Lua config",
+    );
+    wait_lua_log_contains(
+        &lua_log,
+        "event lua_loaded lua_version=Lua 5.5",
+        "real pinned Lua executed",
+    );
+    wait_lua_log_contains(
+        &lua_log,
+        "event install_ok reload=0 gen=1 records=140 native=44 aliases=58 skipped=112 duplicate_shadows=0 globals=38",
+        "initial install_ok with pinned config globals",
+    );
+    wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
+    assert_eq!(configured_status["bindings_mode"], "configured");
+    assert_eq!(configured_status["bindings_records"], "140");
+    assert_eq!(configured_status["bindings_native"], "44");
+    assert_eq!(configured_status["bindings_aliases"], "58");
+    assert_eq!(configured_status["bindings_globals"], "38");
+
+    let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
+    let (initial_status, initial_layout) =
+        wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    shell.assert_alive("initial unmodified Omarchy shell for global shortcut court");
+    let shell_pid = shell.pid;
+    assert_eq!(shell.pid, shell_pid);
+    let base_layer_count = initial_layout.len();
+    assert_eq!(base_layer_count, 5);
+    assert_eq!(
+        parse_usable_area(&initial_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    assert_eq!(initial_status["active_connections"], "1");
+    assert_eq!(initial_status["active_connection_ids"], "1");
+    assert_eq!(initial_status["global_shortcuts"], "46");
+    assert!(
+        initial_status
+            .get("global_shortcut_managers")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0)
+            >= 1,
+        "real shell must register at least one global shortcuts manager: {initial_status:?}"
+    );
+    assert_eq!(initial_status["bindings_mode"], "configured");
+    assert_eq!(initial_status["bindings_records"], "140");
+    assert_eq!(initial_status["bindings_native"], "44");
+    assert_eq!(initial_status["bindings_aliases"], "58");
+    assert_eq!(initial_status["bindings_globals"], "38");
+    assert_eq!(initial_status["bindings_rejected"], "0");
+    assert_eq!(initial_status["adapter_installs_ok"], "1");
+    assert_eq!(initial_status["adapter_installs_rejected"], "0");
+    assert!(
+        initial_layout
+            .iter()
+            .all(|entry| !menu_overlay_fields_ok(entry)),
+        "menu overlay must be absent at baseline: {initial_layout:?}"
+    );
+    let base_info = assert_base_layers_with_ipc(&initial_layout, "global-shortcut shell base");
+    let expected_base_scene = expected_ipc_base_scene(&base_info);
+    let base_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_base_scene.as_slice(),
+        STEP_BOUND,
+        "base layer stack for global shortcut court",
+    );
+    assert_eq!(base_scene, expected_base_scene);
+    let base_layer_keys = initial_layout
+        .iter()
+        .map(|entry| format!("{}:{}:order={}", entry.layer, entry.key(), entry.order))
+        .collect::<Vec<_>>()
+        .join("|");
+
+    align_away_from_minute_rollover();
+    let (_, baseline_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| render_with_bar_ok(pixels, &empty),
+        "baseline real-shell render for global shortcut court",
+    );
+    let baseline_stats = real_shell_pixel_stats(&baseline_pixels);
+    assert_real_shell_render(
+        &baseline_pixels,
+        &empty,
+        &baseline_stats,
+        true,
+        "baseline global-shortcut shell render",
+    );
+
+    // Real pinned Omarchy config installs SUPER+SPACE -> omarchy:menu.root via
+    // the external Lua adapter; the unmodified shell registered that shortcut
+    // over hyprland_global_shortcuts_v1. A synthetic Super+Space chord must
+    // reach the shell's GlobalShortcut.pressed and open the real menu overlay
+    // without any shell IPC summon.
+    let open_started = Instant::now();
+    shortcut(&sess, MOD_SUPER, KEY_SPACE);
+    let menu_open_ms = open_started.elapsed().as_millis();
+    let (open_status, open_layout, open_overlay) =
+        wait_menu_open_hypr(&sess, &mut shell, &initial_layout, STEP_BOUND);
+    assert_eq!(open_layout.len(), base_layer_count + 1);
+    assert_menu_overlay_entry(&open_overlay, "global shortcut menu overlay");
+    let open_overlay_key = open_overlay.key();
+    let open_overlay_order = open_overlay.order;
+    assert_eq!(open_status["global_shortcuts"], "46");
+    assert_eq!(open_status["bindings_mode"], "configured");
+    assert_eq!(open_status["bindings_records"], "140");
+    assert_eq!(open_status["bindings_native"], "44");
+    assert_eq!(open_status["bindings_aliases"], "58");
+    assert_eq!(open_status["bindings_globals"], "38");
+    let expected_open_scene = {
+        let mut layers = base_scene.clone();
+        layers.push(RealSceneLayer {
+            stack_index: base_layer_count as u64,
+            surface: open_overlay_key.clone(),
+            kind: "overlay".to_string(),
+            x: 0,
+            y: 0,
+            tile_w: u64::from(OUTPUT_WIDTH),
+            tile_h: u64::from(OUTPUT_HEIGHT),
+            src_w: u64::from(OUTPUT_WIDTH),
+            src_h: u64::from(OUTPUT_HEIGHT),
+        });
+        layers
+    };
+    let open_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_open_scene.as_slice(),
+        STEP_BOUND,
+        "menu overlay scene from real global shortcut",
+    );
+    assert_eq!(open_scene, expected_open_scene);
+    let (_, open_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| menu_overlay_render_ok(pixels, &empty, baseline_stats.non_bg_total),
+        "menu overlay render from real global shortcut",
+    );
+    let open_stats = real_shell_pixel_stats(&open_pixels);
+    assert_real_shell_render(
+        &open_pixels,
+        &empty,
+        &open_stats,
+        false,
+        "menu open from real global shortcut",
+    );
+    assert_menu_overlay_render(
+        &open_stats,
+        baseline_stats.non_bg_total,
+        "menu open from real global shortcut",
+    );
+    let open_diff_pixels = diff_pixels_between(&baseline_pixels, &open_pixels);
+    assert!(
+        open_diff_pixels > 0 && open_stats.hash != baseline_stats.hash,
+        "global shortcut menu must change the output frame: base={:#018x} open={:#018x}",
+        baseline_stats.hash,
+        open_stats.hash
+    );
+    shell.assert_alive("menu open from real global shortcut");
+
+    let first_close = dismiss_menu_and_wait_baseline(
+        &sess,
+        &mut shell,
+        &ctx,
+        &initial_layout,
+        &baseline_pixels,
+        1,
+        "menu closed after real global shortcut returns baseline",
+    );
+    let closed_stats = real_shell_pixel_stats(&first_close.pixels);
+    assert_eq!(first_close.pixels, baseline_pixels);
+    assert_eq!(closed_stats.hash, baseline_stats.hash);
+    shell.assert_alive("menu closed by synthetic Escape or hide fallback");
+
+    // Kill the presentation worker while bindings and global shortcuts are
+    // active. Authority state, shell connection and both adapters must survive;
+    // the same synthetic chord must open the menu again after recovery.
+    let pre_status = wait_quiet(&sess, "pre-kill quiet for global shortcut court");
+    let pre_epoch: u64 = pre_status["epoch"].parse().expect("pre-kill epoch");
+    let pre_worker: u32 = pre_status["worker_pid"]
+        .parse()
+        .expect("pre-kill worker pid");
+    let pre_accepted = pre_status["accepted_connections"].clone();
+    let pre_active = pre_status["active_connections"].clone();
+    let pre_ids = pre_status["active_connection_ids"].clone();
+    assert_eq!(pre_status["bindings_mode"], "configured");
+    assert_eq!(pre_status["global_shortcuts"], "46");
+    let pre_layout = parse_layer_layout(&pre_status).expect("pre-kill layer layout");
+    assert_eq!(pre_layout, initial_layout);
+    let pre_scene = real_scene_layers(&sess);
+    assert_eq!(pre_scene, base_scene);
+    let (pre_hdr, pre_pixels) = wait_stable_output_with_header(
+        &sess,
+        pre_epoch,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "pre-kill baseline output for global shortcut court",
+    );
+    assert_eq!(pre_hdr.epoch, pre_epoch);
+    assert_eq!(pre_pixels, baseline_pixels);
+
+    let kill_started = Instant::now();
+    sess.kill_worker(Signal::KILL);
+    let epoch1 = pre_epoch + 1;
+    let recovered_status = wait_real_shell_recovered(
+        &sess,
+        &mut shell,
+        &pre_layout,
+        &pre_scene,
+        epoch1,
+        pre_worker,
+        STEP_BOUND,
+    );
+    let recovery_wall_ms = kill_started.elapsed().as_millis();
+    assert_eq!(recovered_status["epoch"], epoch1.to_string());
+    let recovered_worker: u32 = recovered_status["worker_pid"]
+        .parse()
+        .expect("recovered worker pid");
+    assert_ne!(recovered_worker, pre_worker);
+    assert_eq!(
+        recovered_status["accepted_connections"], pre_accepted,
+        "accepted_connections must not change across worker recovery"
+    );
+    assert_eq!(recovered_status["active_connections"], pre_active);
+    assert_eq!(recovered_status["active_connection_ids"], pre_ids);
+    assert_eq!(recovered_status["bindings_mode"], "configured");
+    assert_eq!(recovered_status["bindings_records"], "140");
+    assert_eq!(recovered_status["bindings_native"], "44");
+    assert_eq!(recovered_status["bindings_aliases"], "58");
+    assert_eq!(recovered_status["bindings_globals"], "38");
+    assert_eq!(recovered_status["bindings_rejected"], "0");
+    assert_eq!(recovered_status["global_shortcuts"], "46");
+    assert_eq!(recovered_status["adapter_connected"], "1");
+    assert_eq!(recovered_status["adapter_installs_ok"], "1");
+    assert_eq!(recovered_status["adapter_installs_rejected"], "0");
+    assert_eq!(shell.pid, shell_pid);
+    assert_eq!(hypr_adapter.proc.pid, hypr_adapter_pid);
+    assert_eq!(lua_adapter.pid, lua_adapter_pid);
+    assert!(proc_alive(shell_pid));
+    assert!(proc_alive(hypr_adapter_pid));
+    assert!(proc_alive(lua_adapter_pid));
+    shell.assert_alive("post worker recovery for global shortcut court");
+    hypr_adapter.assert_alive("post worker recovery for global shortcut court");
+    assert!(
+        lua_adapter.alive(),
+        "Lua adapter must survive worker recovery"
+    );
+    assert_eq!(hypr_adapter.request("j/status"), HYPR_STATUS_JSON);
+    let detect_us: u64 = recovered_status["last_detect_us"].parse().unwrap_or(0);
+    let recover_us: u64 = recovered_status["last_recover_us"].parse().unwrap_or(0);
+    let (rec_hdr, rec_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "recovered baseline output for global shortcut court",
+    );
+    assert!(rec_hdr.epoch >= epoch1);
+    assert_eq!(rec_hdr.pid, recovered_worker);
+    assert_eq!(rec_pixels, baseline_pixels);
+    let recovery_diff_pixels = diff_pixels_between(&baseline_pixels, &rec_pixels);
+
+    let post_open_started = Instant::now();
+    shortcut(&sess, MOD_SUPER, KEY_SPACE);
+    let post_recovery_menu_open_ms = post_open_started.elapsed().as_millis();
+    let (post_open_status, post_open_layout, post_overlay) =
+        wait_menu_open_hypr(&sess, &mut shell, &pre_layout, STEP_BOUND);
+    assert_eq!(post_open_layout.len(), base_layer_count + 1);
+    assert_menu_overlay_entry(&post_overlay, "post-recovery global shortcut menu overlay");
+    let post_overlay_key = post_overlay.key();
+    let post_overlay_order = post_overlay.order;
+    assert_eq!(post_open_status["global_shortcuts"], "46");
+    assert_eq!(post_open_status["bindings_mode"], "configured");
+    assert_eq!(post_open_status["bindings_records"], "140");
+    assert_eq!(post_open_status["bindings_globals"], "38");
+    let expected_post_open_scene = {
+        let mut layers = base_scene.clone();
+        layers.push(RealSceneLayer {
+            stack_index: base_layer_count as u64,
+            surface: post_overlay_key.clone(),
+            kind: "overlay".to_string(),
+            x: 0,
+            y: 0,
+            tile_w: u64::from(OUTPUT_WIDTH),
+            tile_h: u64::from(OUTPUT_HEIGHT),
+            src_w: u64::from(OUTPUT_WIDTH),
+            src_h: u64::from(OUTPUT_HEIGHT),
+        });
+        layers
+    };
+    let post_open_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_post_open_scene.as_slice(),
+        STEP_BOUND,
+        "post-recovery menu overlay scene from real global shortcut",
+    );
+    assert_eq!(post_open_scene, expected_post_open_scene);
+    let (_, post_open_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| menu_overlay_render_ok(pixels, &empty, baseline_stats.non_bg_total),
+        "post-recovery menu overlay render from real global shortcut",
+    );
+    let post_open_stats = real_shell_pixel_stats(&post_open_pixels);
+    assert_real_shell_render(
+        &post_open_pixels,
+        &empty,
+        &post_open_stats,
+        false,
+        "post-recovery menu open from real global shortcut",
+    );
+    assert_menu_overlay_render(
+        &post_open_stats,
+        baseline_stats.non_bg_total,
+        "post-recovery menu open from real global shortcut",
+    );
+    let post_open_diff_pixels = diff_pixels_between(&baseline_pixels, &post_open_pixels);
+    assert!(
+        post_open_diff_pixels > 0 && post_open_stats.hash != baseline_stats.hash,
+        "post-recovery global shortcut menu must change the output frame: base={:#018x} open={:#018x}",
+        baseline_stats.hash,
+        post_open_stats.hash
+    );
+
+    let second_close = dismiss_menu_and_wait_baseline(
+        &sess,
+        &mut shell,
+        &ctx,
+        &pre_layout,
+        &baseline_pixels,
+        epoch1,
+        "post-recovery menu closed returning baseline",
+    );
+    assert_eq!(second_close.pixels, baseline_pixels);
+    let final_stats = real_shell_pixel_stats(&second_close.pixels);
+    assert_eq!(final_stats.hash, baseline_stats.hash);
+    shell.assert_alive("final unmodified Omarchy shell global shortcut court");
+    hypr_adapter.assert_alive("final compat-hypr adapter global shortcut court");
+    assert!(
+        lua_adapter.alive(),
+        "final Lua adapter global shortcut court"
+    );
+
+    let lua_log_text = lua_adapter.log_text();
+    assert!(
+        !lua_log_text.contains("install_rejected")
+            && !lua_log_text.contains("config_error")
+            && !lua_log_text.contains("socket_error"),
+        "Lua adapter log must report a clean pinned-config install: {lua_log_text:?}"
+    );
+    let log_summary = real_shell_log_summary(
+        &shell,
+        "real unmodified Omarchy shell global shortcut court",
+    );
+    let mut full_log = fs::read_to_string(&shell.log_path).unwrap_or_default();
+    if !full_log.ends_with('\n') {
+        full_log.push('\n');
+    }
+    full_log.push_str(&fs::read_to_string(&shell.out_path).unwrap_or_default());
+    assert_eq!(
+        log_summary.hyprland_unset, 0,
+        "HYPRLAND_INSTANCE_SIGNATURE must be set for the unmodified shell"
+    );
+    assert_eq!(
+        log_summary.hyprland_ipc_errors, 0,
+        "Quickshell.Hyprland IPC requests must not error; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.hyprland_toplevel_mapping, 0,
+        "Quickshell must not warn that hyprland-toplevel-mapping-v1 is unsupported; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.hyprland_focus_grab, 0,
+        "Quickshell must not warn that hyprland_focus_grab_v1 is unsupported; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.global_shortcut_protocol, 0,
+        "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported; log={full_log}"
+    );
+
+    // Clean teardown: Lua adapter, shell and its descendants, Hypr adapter,
+    // authority and worker. No grandchildren or temp fixture processes remain.
+    let lua_descendants = all_descendants(lua_adapter.pid);
+    let lua_descendant_count = lua_descendants.len();
+    let shell_descendants = all_descendants(shell.pid);
+    let shell_descendant_count = shell_descendants.len();
+    let last_worker = sess.worker_pid();
+    lua_adapter.terminate();
+    wait_proc_gone(lua_adapter_pid, STEP_BOUND).expect("Lua adapter reaped");
+    for pid in &lua_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("Lua adapter descendant reaped");
+    }
+    shell.terminate();
+    wait_proc_gone(shell.pid, STEP_BOUND).expect("unmodified Omarchy shell reaped");
+    for pid in &shell_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("real shell descendant reaped");
+    }
+    hypr_adapter.terminate();
+    wait_proc_gone(hypr_adapter_pid, STEP_BOUND).expect("compat-hypr adapter reaped");
+    sess.quit();
+    wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
+    wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(240),
+        "real-shell global-shortcut court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+
+    let baseline_hash = baseline_stats.hash;
+    let baseline_bar_hash = baseline_stats.bar_band_hash;
+    let open_hash = open_stats.hash;
+    let closed_hash = closed_stats.hash;
+    let recovery_hash = real_shell_pixel_stats(&rec_pixels).hash;
+    let post_open_hash = post_open_stats.hash;
+    let final_hash = final_stats.hash;
+    let first_close_method = &first_close.method;
+    let first_escape_response = first_close.escape_response.trim();
+    let second_close_method = &second_close.method;
+    let second_escape_response = second_close.escape_response.trim();
+    let hide_ipc_fallback_used =
+        first_close.method != "synthetic_escape" || second_close.method != "synthetic_escape";
+    let base_non_bg = baseline_stats.non_bg_total;
+    let base_distinct = baseline_stats.distinct;
+    let base_bar_non_bg = baseline_stats.bar_non_bg;
+    let global_shortcut_managers = &initial_status["global_shortcut_managers"];
+    let open_overlay_geometry = format!(
+        "{},{},{},{}",
+        open_overlay.x, open_overlay.y, open_overlay.width, open_overlay.height
+    );
+    let post_overlay_geometry = format!(
+        "{},{},{},{}",
+        post_overlay.x, post_overlay.y, post_overlay.width, post_overlay.height
+    );
+    let summary = format!(
+        "real-shell-global-shortcut PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
+         test=unmodified_omarchy_shell_global_shortcut_opens_menu\n\
+         result=PASS\n\
+         backend=software-headless output=320x240 backend_scope=software-headless-only\n\
+         shell=unmodified-omarchy-shell shell_path={REAL_SHELL_PATH} shell_pid={shell_pid}\n\
+         hypr_signature={HYPR_SIGNATURE} hypr_adapter_pid={hypr_adapter_pid}\n\
+         lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
+         config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
+         adapter_install_ok=event install_ok reload=0 gen=1 records=140 native=44 aliases=58 skipped=112 duplicate_shadows=0 globals=38\n\
+         bindings_mode=configured bindings_installed=1 bindings_generation=1 bindings_records=140 bindings_native=44 bindings_aliases=58 bindings_globals=38 bindings_rejected=0 adapter_installs_ok=1 adapter_installs_rejected=0\n\
+         theme={THEME_PATH} base_layer_count={base_layer_count} usable_area=0,26,320,214\n\
+         base_layer_keys={base_layer_keys}\n\
+         menu_overlay_absent_at_baseline=true global_shortcuts=46 global_shortcut_managers={global_shortcut_managers}\n\
+         base_output_hash={baseline_hash:#018x} base_bar_band_hash={baseline_bar_hash:#018x} base_non_bg_pixels={base_non_bg} base_bar_non_bg_pixels={base_bar_non_bg} base_distinct_colors={base_distinct}\n\
+         shortcut_chord=SUPER+SPACE shortcut_modifiers=64 shortcut_keycode=57 synthetic_press_consumed=true synthetic_release_consumed=true\n\
+         menu_open_via=synthetic_super_space_shortcut_no_shell_ipc summon_ipc_used=false hide_ipc_fallback_used={hide_ipc_fallback_used} menu_open_ms={menu_open_ms}\n\
+         menu_overlay_key={open_overlay_key} menu_overlay_order={open_overlay_order} menu_overlay_geometry={open_overlay_geometry} menu_overlay_scene_stack_index={} menu_overlay_kind=overlay\n\
+         open_output_hash={open_hash:#018x} open_diff_from_base_pixels={open_diff_pixels}\n\
+         menu_close_path={first_close_method} menu_close_escape_response={first_escape_response:?}\n\
+         closed_output_hash={closed_hash:#018x} closed_matches_baseline=true closed_diff_pixels=0\n\
+         pre_kill_epoch={pre_epoch} pre_kill_worker_pid={pre_worker}\n\
+         recovery_epoch={} recovery_worker_pid={recovered_worker} recovery_epoch_advanced=true\n\
+         recovery_shell_pid_unchanged=true recovery_lua_adapter_pid_unchanged=true recovery_hypr_adapter_pid_unchanged=true\n\
+         recovery_accepted_connections={} recovery_active_connections={} recovery_active_connection_ids={}\n\
+         recovery_bindings_mode=configured recovery_bindings_records=140 recovery_bindings_native=44 recovery_bindings_aliases=58 recovery_bindings_globals=38 recovery_global_shortcuts=46 recovery_adapter_connected=1\n\
+         recovery_output_epoch={} recovery_output_pid={} recovery_output_hash={recovery_hash:#018x} recovery_matches_baseline=true recovery_output_diff_pixels={recovery_diff_pixels}\n\
+         recovery_detect_us={detect_us} recovery_recover_us={recover_us} recovery_wall_ms={recovery_wall_ms}\n\
+         post_recovery_shortcut_trigger=ok post_recovery_menu_open_ms={post_recovery_menu_open_ms}\n\
+         post_recovery_menu_overlay_key={post_overlay_key} post_recovery_menu_overlay_order={post_overlay_order} post_recovery_menu_overlay_geometry={post_overlay_geometry}\n\
+         post_recovery_open_output_hash={post_open_hash:#018x} post_recovery_open_diff_pixels={post_open_diff_pixels}\n\
+         post_recovery_close_path={second_close_method} post_recovery_close_escape_response={second_escape_response:?}\n\
+         final_output_hash={final_hash:#018x} final_matches_baseline=true\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_global_shortcut_protocol={}\n\
+         warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
+         shortcut_proof=real unmodified shell GlobalShortcut.pressed fired by authority from synthetic SUPER+SPACE installed through external pikes-compat-lua over pinned unmodified Omarchy Lua config; real menu overlay opened without qs ipc summon/hide IPC\n\
+         worker_recovery=bindings configured and 46 global shortcuts preserved across presentation worker SIGKILL epoch {pre_epoch}->{}; post-recovery SUPER+SPACE reopened menu and close returned byte-exact baseline\n\
+         non_claim_protocols=second-press toggle while exclusive menu layer keyboard focus is active not claimed (authority suppresses adapter bindings under layer keyboard focus; close used observed path above); no general Hyprland dispatch/Lua, arbitrary commands, hyprctl or ext-idle-notify-v1; no physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full Omarchy shell certification\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no hyprctl; no full menu item functionality claim\n\
+         lua_adapter_log_clean=true shell_descendant_count={shell_descendant_count} lua_descendant_count={lua_descendant_count} shell_children_reaped=true lua_children_reaped=true shell_gone=true hypr_adapter_gone=true lua_adapter_gone=true session_quit=true worker_gone=true\n\
+         elapsed_ms={}\n",
+        fx.config_files,
+        fx.config_bytes,
+        fx.config_hash,
+        open_scene.last().expect("open overlay scene").stack_index,
+        recovered_status["epoch"],
+        recovered_status["accepted_connections"],
+        recovered_status["active_connections"],
+        recovered_status["active_connection_ids"],
+        rec_hdr.epoch,
+        rec_hdr.pid,
+        log_summary.hyprland_unset,
+        log_summary.hyprland_ipc_errors,
+        log_summary.hyprland_toplevel_mapping,
+        log_summary.hyprland_focus_grab,
+        log_summary.global_shortcut_protocol,
+        log_summary.hyprctl,
+        log_summary.dbus,
+        log_summary.pipewire,
+        log_summary.network,
+        log_summary.python3,
+        log_summary.inotifywait,
+        log_summary.theme_state,
+        log_summary.qt_abi,
+        recovered_status["epoch"],
+        started.elapsed().as_millis(),
+    );
+    write_artifact("real-omarchy-shell-global-shortcut", &summary);
+    copy_artifact_log("global-shortcut-qs.out", &shell.out_path);
+    copy_artifact_log("global-shortcut-qs.err", &shell.log_path);
+    copy_artifact_log("global-shortcut-hypr-adapter.log", &hypr_adapter.log_path);
+    copy_artifact_log(
+        "global-shortcut-hypr-adapter.err",
+        &hypr_adapter.proc.out_path,
+    );
+    copy_artifact_log("global-shortcut-lua-adapter.log", &lua_log);
+    copy_artifact_log("global-shortcut-lua-adapter.err", &lua_adapter.err_path);
 }

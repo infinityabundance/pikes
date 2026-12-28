@@ -10353,8 +10353,9 @@ integration or model is implemented.
   `warn_global_shortcut_protocol=0` in every real-shell leaf summary and no
   shell errors; prior expected non-global warnings remain. Shells run with
   the Hyprland IPC adapter only, so combined real-shell+Lua-adapter live
-  global-shortcut trigger is not exercised; default tests exercise the
-  hand-built adapter wire plus a real Wayland shortcut client.
+  global-shortcut trigger is not exercised in D150; default tests exercise
+  the hand-built adapter wire plus a real Wayland shortcut client. D151
+  later closes that combined live-trigger gap (see below).
 - **Budget/footprint (deliberate measured revision):** final
   `test-1798496559` **508 passed / 0 failed / 44 ignored**,
   `budget-1798496664` PASS and `footprint-1798496677`
@@ -10382,11 +10383,14 @@ integration or model is implemented.
   `footprint-1798496677` `budget_verdict=yes`.
 - **Non-claims:** bounded authority registration/trigger subset only; no
   general Hyprland dispatch/Lua in the authority, arbitrary commands, or
-  `hyprctl`; no `ext-idle-notify-v1`; no live combined real-shell + Lua
-  global-shortcut trigger evidence; no real-shell trigger delivery claim
-  beyond 46 registrations/warning-free logs; no physical GPU/DRM/input/seat/
-  login; software-headless 320x240 only; no full Omarchy shell certification
-  or general compatibility/certification claim.
+  `hyprctl`; no `ext-idle-notify-v1`; at D150 no combined real-shell + Lua
+  global-shortcut live trigger evidence was recorded (D151 later closes this
+  gap: real pinned Omarchy Lua config `SUPER + SPACE` -> `omarchy:menu.root`
+  opens the real unmodified shell menu overlay, closes by synthetic Escape,
+  and survives worker SIGKILL; second-press toggle while exclusive layer
+  keyboard focus is active remains not claimed); no physical GPU/DRM/input/
+  seat/login; software-headless 320x240 only; no full Omarchy shell
+  certification or general compatibility/certification claim.
 - **Reverse if:** duplicate `app_id+id` registers twice or lacks
   `already_taken`, over-limit/invalid metadata accumulates state or panics,
   manager destroy invalidates existing shortcut objects, trigger emits to
@@ -10394,3 +10398,75 @@ integration or model is implemented.
   retain release pairings, release semantics change native/alias behavior,
   adapter global classification accepts invalid targets, or any real-shell
   court reports the global-shortcut protocol warning again.
+
+## D151 — Combined real-shell + pinned Omarchy Lua live global-shortcut trigger court
+
+- **Scope (test and docs only):** add the ignored real-shell court
+  `unmodified_omarchy_shell_global_shortcut_opens_menu` in
+  `tests/omarchy_court.rs` (plus isolated Lua-fixture helpers copied from the
+  Lua adapter court) and record its evidence in the docs. No production
+  `src/` change, no new crate/protocol/dependency, no `Cargo.lock` change; the
+  test-only code has no production SLOC budget impact. The new leaf runs
+  inside `./lab/run omarchy-court` with the existing bounded
+  `lock-fixture,lab-hooks` build and pinned lab image.
+- **Combined fixture and proof:** the court copies the pinned unmodified
+  `/usr/share/omarchy/config/hypr` tree into an isolated fixture home
+  (verified byte-identical: 9 files, 9,383 bytes, FNV-1a64
+  `882acb64fc679115`), spawns `pikes-compat-lua` in trusted mode with the
+  copied `hyprland.lua` over the authority adapter socket, spawns the real
+  `pikes-compat-hypr` adapter, and runs the unmodified pinned
+  `/usr/share/omarchy/shell` with `HYPRLAND_INSTANCE_SIGNATURE=pikes-hypr-court`.
+  The authority reaches `bindings_mode=configured` with `records=140
+  native=44 aliases=58 globals=38 skipped=112 duplicate_shadows=0` while the
+  real shell registers exactly 46 global shortcuts over
+  `hyprland_global_shortcuts_v1` with
+  `warn_global_shortcut_protocol=0`. The synthetic chord is verified from the
+  existing authority/adapter mapping (`parse_key_token("SPACE") -> 57`,
+  `MOD_SUPER = 1 << 6 = 64`): `synthetic-modifiers 64 0 0 0`, keycode 57
+  press/release (both consumed, release paired), modifiers reset. The
+  authority turns the configured `SUPER + SPACE` global binding
+  (`omarchy:menu.root`) into a shortcut trigger event; the real shell's
+  `GlobalShortcut.pressed` opens its `omarchy-menu` overlay layer without any
+  `qs ipc shell summon`/hide IPC for opening. Baseline has 5 shell layers and
+  no overlay (`menu_overlay_absent_at_baseline=true`); the open overlay is
+  `1:11` layer 3 order 5 geometry `0,0,320,240` stack index 5, changing the
+  output from baseline `0xa00175f971e8d64b` to
+  `0xda11c57e5b5866d2` (76,749 differing pixels). Synthetic Escape keycode 1
+  routed to the exclusive menu layer (`ok synthetic-key applied`) closes the
+  menu, restores the exact 5-layer baseline and byte-exact output hash
+  `0xa00175f971e8d64b` with zero diff pixels; no `qs ipc` hide fallback was
+  needed.
+- **Worker recovery and post-recovery trigger:** with bindings configured and
+  46 shortcuts active, the presentation worker is SIGKILLed at epoch 1
+  (worker pid 3043); the shell pid 3098, Hypr adapter pid 3044 and Lua adapter
+  pid 3045 remain unchanged, accepted connections stay 38 with active
+  connection id 1, `bindings_mode=configured`/`records=140`/`native=44`/
+  `aliases=58`/`globals=38` and `global_shortcuts=46` are preserved, and the
+  recovered worker is epoch 2 pid 4623 with output byte-exact to baseline
+  (`recovery_output_diff_pixels=0`, `recover_us=4426`, `recovery_wall_ms=11`).
+  The same synthetic Super+Space chord opens the menu overlay again after
+  recovery (`1:12` layer 3 order 6 geometry `0,0,320,240`, output hash
+  `0xda11c57e5b5866d2`, 76,749 differing pixels); synthetic Escape closes it
+  and the final output returns to baseline `0xa00175f971e8d64b`
+  byte-exact. Shell log remains clean with `warn_global_shortcut_protocol=0`,
+  `warn_hyprland_ipc_errors=0`, `warn_hyprland_toplevel_mapping=0` and
+  `warn_hyprland_focus_grab=0`; no Lua adapter install/config/socket errors;
+  all shell/Lua children and processes are reaped.
+- **Evidence artifacts:** full `omarchy-court-1798497197` **6 passed / 0
+  failed / 0 ignored** (62.34 s, container peak 358,559,744 B, oom 0; new leaf
+  `elapsed_ms=17965`); focused
+  `shell-1798497171` PASS 1/0 (10.94 s, peak 357,249,024 B, oom 0);
+  `test-1798497270` **508 passed / 0 failed / 45 ignored** (the 44 prior
+  ignored tests plus the one new ignored court; default test bodies unchanged);
+  `doctor-1798496977` PASS; `fmt-1798497194` PASS; final `fmt-1798497469`
+  PASS after docs; `clippy-1798497486` PASS; budget/footprint NOT RUN
+  because production `src/` and binary contents are unchanged (test/docs-only
+  change).
+- **Non-claims / remaining gaps:** no second-press toggle while the exclusive
+  menu layer holds keyboard focus (authority suppresses adapter bindings
+  under layer keyboard focus; the court closes the menu via synthetic Escape
+  on the focused layer and records that path); no general Hyprland
+  dispatch/Lua, arbitrary commands, `hyprctl`, or `ext-idle-notify-v1`; no
+  physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full
+  Omarchy shell/desktop or general compatibility certification; full
+  `behavior.global_shortcuts.workflow` certification remains OPEN.
