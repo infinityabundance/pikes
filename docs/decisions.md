@@ -9906,3 +9906,94 @@ integration or model is implemented.
   documented bounds or allocates/emits in steady state without a manager, or
   the support is described beyond the measured real-shell court (including
   claiming bar middle-click or physical/DRM evidence).
+
+## D147 Bounded layer and layer-popup `wl_surface.set_input_region` pointer hit testing
+
+- **Problem:** pointer hit testing ignored `wl_surface.set_input_region`. In the
+  unmodified pinned Omarchy shell court (`0143e63`), the full-screen
+  notifications overlay (layer 3, namespace len 21, geometry `-79,0,399,240`)
+  captured pointer focus at bar coordinates `(198,13)` (`pointer_focus=1:8`
+  instead of bar `1:2`), so a real middle click on the `omarchy.active-window`
+  bar widget could not deliver its `ToplevelManager.close()` path and bar
+  pointer click remained `NOT_RUN`.
+- **Decision:** add bounded pure region state in `src/core/input.rs`
+  (`SurfaceInputRegion`, `InputRegionRect`, `InputRegionOp`,
+  `MAX_INPUT_REGION_RECTS=64`): ordered `Add`/`Subtract` rectangles in
+  surface-local coordinates, positive width/height only (non-positive skipped),
+  deterministic cap at 64 retained rectangles, `None` input region means the
+  default whole surface, `Some(empty)` is fully click-through. `LayerInputSurface`
+  and `LayerPopupInputSurface` carry `Option<SurfaceInputRegion>` and are `Clone`
+  rather than `Copy`; `hit_test_layers` keeps existing layer/popup ranking and
+  stacking unchanged but skips a surface/popup when its mapping rect or effective
+  surface-local input region excludes the point, using `InputRect::to_surface_local`
+  so clipped/mapping origins map correctly. Keyboard focus rules are unchanged
+  (`wl_surface` input region is pointer input only). In
+  `src/session/surface.rs::committed_input_region`, the committed Smithay
+  `SurfaceAttributes.input_region` is converted from `RegionAttributes` preserving
+  ordered add/subtract rectangles; layer surfaces in
+  `src/session/wm.rs::layer_input_surfaces_for` and layer popups in
+  `src/session/surface.rs::layer_popup_input_surfaces_for` carry it into the pure
+  layer hit test. The state-only hierarchy commit early return now calls
+  `sync_layer_input()` so a mapped layer popup's committed region update takes
+  effect without a new buffer or geometry change. Scope is mapped layer surfaces
+  and layer popups; toplevel/hierarchy input regions remain NOT applied and are
+  documented non-claims.
+- **Tests:** pure unit tests in `src/core/input.rs` cover ordered add/subtract,
+  non-positive skipping, the 64-rectangle cap, empty/whole behavior, mapping
+  origins and layer/popup hit-test focus updates. New
+  `tests/input_region.rs` (real Wayland SHM clients) covers empty-region
+  click-through to lower layer/toplevel, add-region hit area, subtract hole,
+  region commits updating pointer focus (empty -> add/subtract -> cleared ->
+  empty), and layer-popup input regions. Test fixtures add
+  `wl_surface.set_input_region`/`wl_region` helpers; no production dependency or
+  `Cargo.lock` change.
+- **Real-shell court:** the blocked branch in
+  `unmodified_omarchy_shell_toplevel_manager_tracks_active_window` now requires
+  bar pointer focus and drives the real shell `ToplevelManager` middle-click
+  close (removed the `NOT_RUN`/`omarchy-close-window` fallback). Focused
+  `shell-1798493150` PASS 1/0 (`elapsed_ms=17352`); full
+  `omarchy-court-1798493272` PASS 4/0 (container 34 s, peak 328,200,192 B, oom
+  0; court `elapsed_ms=17382`, software-headless 320x240, signature
+  `pikes-hypr-court`, 5 base layers/usable `0,26,320,214`): synthetic pointer
+  move to `198,13` yields `pointer_focus=1:2` = `bar_key=1:2` while the
+  notifications panel is `panel_key=1:8` with an empty input region; middle
+  click produces `close_click=PASS`, `close_via=shell-toplevelmanager-middle-click`,
+  `window_b_close_count=1` for window B (`id=3`, `key=34:12`, active slot
+  `141,0,114,26`, `item_width=114`) and returns to window A (`id=2`,
+  `key=25:11`, `item_width=136`); worker SIGKILL epoch 1->2 preserves widget
+  width/bar hash/window with `diff_pixels=0`, `recover_us=5240`, and final
+  hide returns to baseline bar hash. No physical claim.
+- **Budget (no revision):** fresh bounded lab `test-1798493204`
+  **492 passed / 0 failed / 43 ignored**; `budget-1798493308` PASS and
+  `footprint-1798493364` `budget_verdict=yes`: authority **39,688/40,000 SLOC**
+  (43 files, was 39,564; +124; 312 headroom), `src/session/mod.rs` raw lines
+  **6,777/6,800** unchanged, deployment **48,565/49,000 SLOC** (+124, 435
+  headroom), renderer 1,936/1,980, nested 1,214/1,225, adapter 3,466/3,550,
+  client presentation 2,261/2,360 unchanged; authority unstripped
+  **34,643,808/35,650,000 B**, stripped **3,945,336/4,100,000 B**, deployment
+  stripped **5,053,216/5,185,000 B**, Lua adapter **2,074,800/2,500,000 B** and
+  **615,176/1,048,576 B**, Hyprland adapter **1,708,912/1,760,000 B** and
+  **492,704/512,000 B** unchanged; ready RSS budget **4,408/6,144 KiB**,
+  footprint baseline **4,328/6,144 KiB**, idle CPU 0 ns/10,000,000, idle ctx
+  0/20, deps 64 normal/70 all/125 lock packages. All ceilings already covered
+  the growth; no ceiling revision, no code moved/excluded to game counters.
+- **Acceptance:** `doctor-1798493002` PASS; `fmt-1798493388` PASS;
+  `clippy-1798493188` PASS; focused unit tests PASS; focused
+  `shell-1798493078` 2 passed/0 failed (`input_region`), `shell-1798493086` 18
+  passed/0 failed (`layer_shell` 5 + `layer_popups` 13); full
+  `test-1798493204` **492 passed / 0 failed / 43 ignored**;
+  `budget-1798493308` PASS; `footprint-1798493364` `budget_verdict=yes`;
+  focused real-shell `shell-1798493150` PASS 1/0; full
+  `omarchy-court-1798493272` PASS 4/0.
+- **Non-claims:** mapped layer surfaces and layer popups only; toplevel and
+  other hierarchy surface input regions are NOT applied; no keyboard-focus
+  change from input regions; no layer hit-test ranking/stacking change; no
+  physical GPU/DRM/input/seat/login; no full shell certification; other D146
+  gaps (no `parent`/maximize/minimize/geometry/icon/pinned properties, no
+  `hyprland_toplevel_mapping_v1`, no `hyprctl`) remain unchanged.
+- **Reverse if:** input regions alter keyboard focus, layer/popup stacking, or
+  hit testing for surfaces without a committed region; a >64-rectangle region
+  is unbounded or panics; clipping/mapping-origin local coordinates are wrong;
+  popup state-only region commits fail to refresh pointer focus; or the
+  real-shell court claims bar middle-click without observed bar pointer focus
+  and shell `ToplevelManager` close evidence.

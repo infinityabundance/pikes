@@ -5754,6 +5754,7 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
     );
     let base_info = assert_base_layers_with_ipc(&initial_layout, "ToplevelManager shell base");
     let bar_key = base_info.bar.key();
+    let panel_key = base_info.panel.key();
     let base_layout_len = initial_layout.len();
 
     align_away_from_minute_rollover();
@@ -6106,13 +6107,11 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         "settled active-window widget for window B",
     );
 
-    // Attempt a real middle click on the visible ActiveWindow widget. The
-    // shell's full-screen notifications overlay (layer=3, namespace len 21,
-    // geometry -79,0,399,240) wins this authority's layer hit test because the
-    // current layer shelf hit-tests surface geometry and does not apply
-    // wl_surface input regions. Diagnose that honestly rather than forcing a
-    // bar pointer claim; if a future layout/input mapping lets the bar win,
-    // exercise the shell's ToplevelManager.close() click path directly.
+    // Real middle click on the visible ActiveWindow widget. The shell's
+    // full-screen notifications overlay (layer=3, namespace len 21, geometry
+    // -79,0,399,240) sets an empty wl_surface input region, so hit-testing
+    // must skip it and give the bar pointer focus; the widget's
+    // ToplevelManager close path then delivers xdg_toplevel.close.
     let (click_x, click_y) = geom_b.center();
     assert!(
         click_x > 0 && click_x < OUTPUT_WIDTH as i64,
@@ -6126,56 +6125,42 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         &sess,
         &format!("synthetic-pointer-move {click_x} {click_y}"),
     );
+    let expected_bar = bar_key.clone();
     let pointer_status = sess.wait_status(
-        |s| s.get("pointer_focus").is_some_and(|f| f != "-"),
+        |s| s.get("pointer_focus").is_some_and(|f| *f == expected_bar),
         T,
-        "pointer focus after synthetic move onto active-window widget",
+        "bar pointer focus over active-window widget",
     );
     let pointer_focus = pointer_status["pointer_focus"].clone();
-    let (close_click_status, close_via, window_b_close_count) = if pointer_focus == bar_key {
-        ctl_ok(
-            &sess,
-            &format!("synthetic-pointer-button {BTN_MIDDLE} pressed"),
-        );
-        ctl_ok(
-            &sess,
-            &format!("synthetic-pointer-button {BTN_MIDDLE} released"),
-        );
-        client_b
-            .wait_close(T)
-            .expect("window B receives xdg_toplevel.close from ActiveWindow middle click");
-        (
-            "PASS",
-            "shell-toplevelmanager-middle-click",
-            client_b.close_count(),
-        )
-    } else {
-        assert_eq!(
-            pointer_focus,
-            base_info.panel.key(),
-            "expected the topmost notifications overlay layer to own pointer focus over the bar; bar_key={bar_key} geom_b={geom_b:?}"
-        );
-        let close_reply = ctl_ok(&sess, &format!("omarchy-close-window {win_b_id}"));
-        assert_eq!(close_reply.trim(), format!("ok wm-close-window {win_b_id}"));
-        client_b
-            .wait_close(T)
-            .expect("window B receives xdg_toplevel.close via authority close command");
-        (
-            "NOT_RUN",
-            "authority-omarchy-close-window",
-            client_b.close_count(),
-        )
-    };
+    assert_eq!(
+        pointer_focus,
+        bar_key,
+        "bar must own pointer focus over the empty-input-region notifications overlay; panel_key={panel_key} geom_b={geom_b:?} click=({click_x},{click_y})"
+    );
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_MIDDLE} pressed"),
+    );
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_MIDDLE} released"),
+    );
+    client_b
+        .wait_close(T)
+        .expect("window B receives xdg_toplevel.close from ActiveWindow middle click");
+    let close_click_status = "PASS";
+    let close_via = "shell-toplevelmanager-middle-click";
+    let window_b_close_count = client_b.close_count();
     assert_eq!(window_b_close_count, 1, "window B close count");
-    let close_click_note = if close_click_status == "PASS" {
-        "shell ActiveWindow middle click".to_string()
-    } else {
-        format!(
-            "bar pointer blocked by full-screen notifications overlay layer=3 namespace_len=21 geometry=-79,0,399,240; pointer_focus panel key {} beats bar key {}; authority layer hit test does not apply wl_surface input region; close verified via authority omarchy-close-window and default-suite foreign_toplevel court",
-            base_info.panel.key(),
-            bar_key
-        )
-    };
+    let close_click_note =
+        "shell ActiveWindow middle click through bar pointer focus over empty-region notifications overlay";
+    // Move the synthetic pointer off the bar so later bar-band pixel
+    // comparisons are not affected by hover state at the click position.
+    ctl_ok(&sess, "synthetic-pointer-move 200 200");
+    wait_quiet(
+        &sess,
+        "pointer moved off bar after active-window close click",
+    );
 
     // Drop the closed target: the remaining window A becomes active again.
     drop(client_b);
@@ -6453,7 +6438,7 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
          window_b_id={win_b_id} window_b_key={win_b_key} window_b_title={ACTIVE_TITLE_B} window_b_app_id={ACTIVE_APP_B}\n\
          active_b_slot_geometry={},{},{},{} active_b_item_width={} active_b_item_height={}\n\
          active_b_output_hash={:#018x} active_b_bar_band_hash={:#018x} active_b_width_delta_from_a={}\n\
-         pointer_move={click_x},{click_y} pointer_focus={pointer_focus} bar_key={bar_key} close_click={close_click_status} close_via={close_via}\n\
+         pointer_move={click_x},{click_y} pointer_focus={pointer_focus} bar_key={bar_key} panel_key={panel_key} close_click={close_click_status} close_via={close_via}\n\
          close_click_note={close_click_note}\n\
          window_b_close_request=ok window_b_close_count={} remaining_window_a_id={win_a_id} remaining_item_width={} remaining_bar_band_hash={:#018x}\n\
          pre_kill_epoch={pre_epoch} pre_kill_worker_pid={pre_worker} pre_kill_accepted_connections={pre_accepted} pre_kill_active_connections={pre_active} pre_kill_active_connection_ids={pre_ids}\n\

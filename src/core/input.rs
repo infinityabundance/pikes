@@ -58,6 +58,9 @@ pub const MAX_AXIS_VALUE: f64 = 4096.0;
 /// Axis index values matching `wl_pointer.axis`.
 pub const AXIS_VERTICAL: u32 = 0;
 pub const AXIS_HORIZONTAL: u32 = 1;
+/// Maximum ordered add/subtract rectangles retained per committed surface
+/// input region. Rectangles beyond this bound are ignored deterministically.
+pub const MAX_INPUT_REGION_RECTS: usize = 64;
 
 type LayerHitRank = (u32, u64, u8, u64, u64, u64);
 
@@ -72,23 +75,127 @@ pub struct LockInputSurface {
     pub order: u64,
 }
 
+/// Order of one rectangle within a committed `wl_surface.set_input_region`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRegionOp {
+    Add,
+    Subtract,
+}
+
+/// One ordered add/subtract rectangle in surface-local coordinates. Only
+/// positive width and height rectangles are valid; non-positive rectangles
+/// are skipped during region construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputRegionRect {
+    pub op: InputRegionOp,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl InputRegionRect {
+    pub fn new(op: InputRegionOp, x: i32, y: i32, width: i32, height: i32) -> Option<Self> {
+        (width > 0 && height > 0).then_some(Self {
+            op,
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    pub fn add(x: i32, y: i32, width: i32, height: i32) -> Option<Self> {
+        Self::new(InputRegionOp::Add, x, y, width, height)
+    }
+
+    pub fn subtract(x: i32, y: i32, width: i32, height: i32) -> Option<Self> {
+        Self::new(InputRegionOp::Subtract, x, y, width, height)
+    }
+
+    fn contains(&self, x: i32, y: i32) -> bool {
+        if self.width <= 0 || self.height <= 0 {
+            return false;
+        }
+        let x = i64::from(x);
+        let y = i64::from(y);
+        let x0 = i64::from(self.x);
+        let y0 = i64::from(self.y);
+        let x1 = x0.saturating_add(i64::from(self.width));
+        let y1 = y0.saturating_add(i64::from(self.height));
+        x >= x0 && x < x1 && y >= y0 && y < y1
+    }
+}
+
+/// Bounded pure representation of a committed `wl_surface` input region in
+/// surface-local coordinates. Rectangles are evaluated in order: `Add`
+/// includes, `Subtract` excludes. An empty region excludes every point
+/// (fully click-through). `None` at the owning surface means the default
+/// whole-surface region.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceInputRegion {
+    rects: Vec<InputRegionRect>,
+}
+
+impl SurfaceInputRegion {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Build a region from ordered rectangles, skipping non-positive
+    /// dimensions and capping retained rectangles at `MAX_INPUT_REGION_RECTS`.
+    pub fn from_rects<I: IntoIterator<Item = InputRegionRect>>(rects: I) -> Self {
+        let mut out = Vec::new();
+        for rect in rects {
+            if out.len() >= MAX_INPUT_REGION_RECTS {
+                break;
+            }
+            if rect.width <= 0 || rect.height <= 0 {
+                continue;
+            }
+            out.push(rect);
+        }
+        Self { rects: out }
+    }
+
+    pub fn rects(&self) -> &[InputRegionRect] {
+        &self.rects
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    pub fn contains_local(&self, x: i32, y: i32) -> bool {
+        let mut inside = false;
+        for rect in &self.rects {
+            if rect.contains(x, y) {
+                inside = matches!(rect.op, InputRegionOp::Add);
+            }
+        }
+        inside
+    }
+}
+
 /// Pointer/keyboard-relevant geometry and interactivity of one mapped layer
 /// surface. Layers are stored in bottom-to-top stacking order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInputSurface {
     pub surface: SurfaceKey,
     pub rect: InputRect,
+    pub input_region: Option<SurfaceInputRegion>,
     pub layer: LayerKind,
     pub keyboard: KeyboardInteractivity,
     pub order: u64,
 }
 
 /// Pointer-relevant geometry of one mapped popup attached to a layer surface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerPopupInputSurface {
     pub surface: SurfaceKey,
     pub parent: SurfaceKey,
     pub rect: InputRect,
+    pub input_region: Option<SurfaceInputRegion>,
     pub layer: LayerKind,
     pub parent_order: u64,
     pub order: u64,
@@ -864,9 +971,29 @@ impl InputState {
         }
     }
 
+    /// True when output-space `(x, y)` is inside `rect` and, if committed,
+    /// inside its surface-local input region. `None` is the default
+    /// whole-surface region; `Some(empty)` excludes every point.
+    fn region_hit(rect: InputRect, region: &Option<SurfaceInputRegion>, x: i32, y: i32) -> bool {
+        if !rect.contains(x, y) {
+            return false;
+        }
+        match region {
+            None => true,
+            Some(region) => {
+                if region.is_empty() {
+                    return false;
+                }
+                let (local_x, local_y) = rect.to_surface_local(x, y);
+                region.contains_local(local_x, local_y)
+            }
+        }
+    }
+
     /// Topmost mapped layer surface or layer popup containing output-space
-    /// `(x, y)` within the given layer categories. A popup ranks immediately
-    /// above its parent layer surface and below later surfaces in that layer.
+    /// `(x, y)` within the given layer categories and whose effective input
+    /// region includes the point. A popup ranks immediately above its parent
+    /// layer surface and below later surfaces in that layer.
     fn hit_test_layers(&self, x: i32, y: i32, top: bool) -> Option<SurfaceKey> {
         let mut best: Option<(LayerHitRank, SurfaceKey)> = None;
         for layer in &self.layer_surfaces {
@@ -875,7 +1002,7 @@ impl InputState {
             } else {
                 matches!(layer.layer, LayerKind::Background | LayerKind::Bottom)
             };
-            if eligible && layer.rect.contains(x, y) {
+            if eligible && Self::region_hit(layer.rect, &layer.input_region, x, y) {
                 let rank = (
                     layer.layer.as_u32(),
                     layer.order,
@@ -895,7 +1022,7 @@ impl InputState {
             } else {
                 matches!(popup.layer, LayerKind::Background | LayerKind::Bottom)
             };
-            if eligible && popup.rect.contains(x, y) {
+            if eligible && Self::region_hit(popup.rect, &popup.input_region, x, y) {
                 let rank = (
                     popup.layer.as_u32(),
                     popup.parent_order,
@@ -1693,6 +1820,155 @@ mod tests {
         let clipped = mapped.clip(4, 2, 40, 30).unwrap();
         input.map_toplevel(a, clipped).unwrap();
         assert_eq!(input.pointer_local(a), Some((15, 13)));
+    }
+
+    #[test]
+    fn surface_input_region_orders_add_subtract_bounds_and_skips_invalid() {
+        let empty = SurfaceInputRegion::empty();
+        assert!(empty.is_empty());
+        assert!(!empty.contains_local(0, 0));
+
+        let region = SurfaceInputRegion::from_rects([
+            InputRegionRect::add(0, 0, 100, 50).unwrap(),
+            InputRegionRect::subtract(10, 10, 20, 20).unwrap(),
+        ]);
+        assert_eq!(region.rects().len(), 2);
+        assert!(region.contains_local(0, 0));
+        assert!(region.contains_local(99, 49));
+        assert!(!region.contains_local(100, 49));
+        assert!(!region.contains_local(99, 50));
+        assert!(region.contains_local(5, 15));
+        assert!(!region.contains_local(15, 15));
+        assert!(!region.contains_local(29, 29));
+        assert!(region.contains_local(30, 15));
+
+        // Order is significant: a later Add re-includes a subtracted area.
+        let readded = SurfaceInputRegion::from_rects([
+            InputRegionRect::add(0, 0, 40, 40).unwrap(),
+            InputRegionRect::subtract(10, 10, 20, 20).unwrap(),
+            InputRegionRect::add(12, 12, 4, 4).unwrap(),
+        ]);
+        assert!(!readded.contains_local(11, 11));
+        assert!(readded.contains_local(13, 13));
+        assert!(!readded.contains_local(16, 16));
+
+        // Non-positive dimensions are skipped both at construction and when
+        // building from externally constructed rectangles.
+        assert!(InputRegionRect::add(0, 0, 0, 10).is_none());
+        assert!(InputRegionRect::subtract(0, 0, 10, -1).is_none());
+        let skipped = SurfaceInputRegion::from_rects([
+            InputRegionRect {
+                op: InputRegionOp::Add,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 10,
+            },
+            InputRegionRect::add(1, 1, 2, 2).unwrap(),
+        ]);
+        assert_eq!(skipped.rects().len(), 1);
+        assert!(skipped.contains_local(1, 1));
+
+        // Retained rectangles are capped deterministically at the documented
+        // bound; rectangles beyond the cap are ignored.
+        let rects = (0..MAX_INPUT_REGION_RECTS + 8)
+            .map(|i| InputRegionRect::add(i as i32, 0, 1, 1).unwrap());
+        let capped = SurfaceInputRegion::from_rects(rects);
+        assert_eq!(capped.rects().len(), MAX_INPUT_REGION_RECTS);
+        assert!(capped.contains_local((MAX_INPUT_REGION_RECTS - 1) as i32, 0));
+        assert!(!capped.contains_local(MAX_INPUT_REGION_RECTS as i32, 0));
+    }
+
+    #[test]
+    fn layer_and_popup_input_regions_filter_hit_testing_and_update_focus() {
+        let mut input = InputState::new();
+        let toplevel = skey(1, 1);
+        let overlay = skey(1, 2);
+        let popup = skey(1, 3);
+        input
+            .map_toplevel(toplevel, InputRect::new(0, 0, 320, 240))
+            .unwrap();
+        let layer = |surface, rect, input_region| LayerInputSurface {
+            surface,
+            rect,
+            input_region,
+            layer: LayerKind::Overlay,
+            keyboard: KeyboardInteractivity::None,
+            order: 1,
+        };
+
+        // Some(empty) is fully click-through: the lower toplevel wins.
+        let delta = input.sync_layer_surfaces(
+            vec![layer(
+                overlay,
+                InputRect::new(0, 0, 320, 240),
+                Some(SurfaceInputRegion::empty()),
+            )],
+            Vec::new(),
+        );
+        assert_eq!(delta.pointer_enter, None);
+        let delta = input.move_pointer(15, 15).unwrap();
+        assert_eq!(delta.pointer_enter, Some(toplevel));
+        assert_eq!(input.pointer_focus(), Some(toplevel));
+
+        // A committed add region limits the overlay hit area: points inside
+        // hit the overlay, points outside fall through to the toplevel.
+        input.move_pointer(5, 5).unwrap();
+        let region = SurfaceInputRegion::from_rects([
+            InputRegionRect::add(0, 0, 50, 50).unwrap(),
+            InputRegionRect::subtract(10, 10, 10, 10).unwrap(),
+        ]);
+        let delta = input.sync_layer_surfaces(
+            vec![layer(overlay, InputRect::new(0, 0, 320, 240), Some(region))],
+            Vec::new(),
+        );
+        assert_eq!(delta.pointer_leave, Some(toplevel));
+        assert_eq!(delta.pointer_enter, Some(overlay));
+        assert_eq!(input.pointer_focus(), Some(overlay));
+        let delta = input.move_pointer(15, 15).unwrap();
+        assert_eq!(delta.pointer_leave, Some(overlay));
+        assert_eq!(delta.pointer_enter, Some(toplevel));
+        let delta = input.move_pointer(5, 5).unwrap();
+        assert_eq!(delta.pointer_enter, Some(overlay));
+        let delta = input.move_pointer(100, 100).unwrap();
+        assert_eq!(delta.pointer_leave, Some(overlay));
+        assert_eq!(delta.pointer_enter, Some(toplevel));
+
+        // Region coordinates are surface-local relative to the mapping origin.
+        let mapped = InputRect::from_rect_and_origin(20, 30, 40, 20, 10, 8);
+        let local_region =
+            SurfaceInputRegion::from_rects([InputRegionRect::add(12, 10, 4, 4).unwrap()]);
+        input.sync_layer_surfaces(vec![layer(overlay, mapped, Some(local_region))], Vec::new());
+        input.move_pointer(25, 35).unwrap(); // local (15, 13)
+        assert_eq!(input.pointer_focus(), Some(overlay));
+        input.move_pointer(20, 30).unwrap(); // local (10, 8), outside
+        assert_eq!(input.pointer_focus(), Some(toplevel));
+
+        // Layer popup input regions are enforced independently of the parent.
+        let full_parent =
+            SurfaceInputRegion::from_rects([InputRegionRect::add(0, 0, 320, 240).unwrap()]);
+        let popup_region =
+            SurfaceInputRegion::from_rects([InputRegionRect::add(10, 10, 20, 20).unwrap()]);
+        input.sync_layer_surfaces(
+            vec![layer(
+                overlay,
+                InputRect::new(0, 0, 320, 240),
+                Some(full_parent),
+            )],
+            vec![LayerPopupInputSurface {
+                surface: popup,
+                parent: overlay,
+                rect: InputRect::new(100, 100, 50, 50),
+                input_region: Some(popup_region),
+                layer: LayerKind::Overlay,
+                parent_order: 1,
+                order: 2,
+            }],
+        );
+        input.move_pointer(110, 110).unwrap(); // popup local (10, 10)
+        assert_eq!(input.pointer_focus(), Some(popup));
+        input.move_pointer(150, 150).unwrap(); // parent wins outside popup region
+        assert_eq!(input.pointer_focus(), Some(overlay));
     }
 
     #[test]

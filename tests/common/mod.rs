@@ -22,8 +22,8 @@ use rustix::process::{kill_process, Pid, Signal};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
 };
 use wayland_client::{
     delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
@@ -1667,6 +1667,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
 
 delegate_noop!(ClientState: ignore xdg_popup::XdgPopup);
 delegate_noop!(ClientState: ignore xdg_positioner::XdgPositioner);
+delegate_noop!(ClientState: ignore wl_region::WlRegion);
 delegate_noop!(ClientState: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(ClientState: ignore wl_data_source::WlDataSource);
 delegate_noop!(ClientState: ignore wl_data_offer::WlDataOffer);
@@ -3071,6 +3072,43 @@ fn client_anchor_from_bits(bits: u32) -> zwlr_layer_surface_v1::Anchor {
     anchor
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureRegionOp {
+    Add,
+    Subtract,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixtureRegionRect {
+    pub op: FixtureRegionOp,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl FixtureRegionRect {
+    pub fn add(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            op: FixtureRegionOp::Add,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn subtract(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            op: FixtureRegionOp::Subtract,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
 pub struct LayerFixtureClient {
     conn: Connection,
     event_queue: EventQueue<ClientState>,
@@ -3228,6 +3266,34 @@ impl LayerFixtureClient {
     }
 
     pub fn flush(&self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn region(&self, rects: &[FixtureRegionRect]) -> wl_region::WlRegion {
+        let region = self.compositor.create_region(&self.qh, ());
+        for rect in rects {
+            match rect.op {
+                FixtureRegionOp::Add => region.add(rect.x, rect.y, rect.width, rect.height),
+                FixtureRegionOp::Subtract => {
+                    region.subtract(rect.x, rect.y, rect.width, rect.height)
+                }
+            }
+        }
+        region
+    }
+
+    /// Set a wl_surface input region for the next commit. An empty slice sets
+    /// an empty region (fully click-through).
+    pub fn set_input_region(&mut self, rects: &[FixtureRegionRect]) -> Result<(), String> {
+        let region = self.region(rects);
+        self.surface.set_input_region(Some(&region));
+        region.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    /// Reset the wl_surface input region to the protocol default whole surface.
+    pub fn clear_input_region(&mut self) -> Result<(), String> {
+        self.surface.set_input_region(None);
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
     }
 

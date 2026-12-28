@@ -8749,3 +8749,52 @@ accelerated paths.
   source change so `budget`/`footprint` NOT RUN (unchanged D146 measurements
   `test-1798491837` 488/0/42, `budget-1798491965` PASS,
   `footprint-1798491975` `budget_verdict=yes`).
+
+## 57. Bounded layer and layer-popup `wl_surface.set_input_region` pointer hit testing (D147)
+
+- **Scope / boundary.** Implemented for mapped layer surfaces and layer
+  popups only: `LayerInputSurface`/`LayerPopupInputSurface` in
+  `src/core/input.rs` carry `Option<SurfaceInputRegion>` read from Smithay's
+  committed `SurfaceAttributes.input_region` in session layer/popup extraction.
+  Toplevel and other hierarchy surface input regions are **NOT applied**; no
+  new protocol/global, crate or `Cargo.lock` change. Keyboard focus rules are
+  unchanged (the input region is pointer input only), as are layer/popup
+  ranking/stacking and existing pointer focus/motion/leave delta behavior.
+- **Pure region semantics / bounds.** `SurfaceInputRegion` holds at most
+  `MAX_INPUT_REGION_RECTS=64` ordered `InputRegionRect` values with
+  `InputRegionOp::Add`/`Subtract` in surface-local coordinates. Only positive
+  width/height rectangles are retained; non-positive rectangles are skipped.
+  Rectangles beyond the cap are ignored deterministically. `None` means the
+  protocol default whole surface; `Some(empty)` excludes every point (fully
+  click-through). Points are tested by mapping the output-space point through
+  `InputRect::to_surface_local`, honoring clipped/mapping origins for layer
+  popups; hit testing first requires the mapping rectangle to contain the point
+  and then requires the effective surface-local region to include it.
+- **Commit behavior.** `committed_input_region` converts Smithay
+  `RegionAttributes` preserving add/subtract order. Layer buffer/state commits
+  and hierarchy commits call `sync_layer_input()`; the state-only hierarchy
+  commit early return also calls it so a mapped layer popup's committed region
+  update takes effect without a new buffer/geometry change.
+- **Verification.** Pure unit tests in `src/core/input.rs` cover ordered
+  add/subtract, non-positive skipping, the 64-rectangle cap, empty/whole
+  behavior, mapping origins and layer/popup hit-test focus updates. Default
+  `tests/input_region.rs` (2 real Wayland SHM client tests through
+  `common::surface::SurfaceClient`) covers empty-region click-through to a
+  lower layer/toplevel, add-region hit area, subtract hole, region commits
+  updating pointer focus (empty -> add/subtract -> cleared -> empty) and
+  layer-popup input regions; fixtures add `wl_surface.set_input_region`/
+  `wl_region` helpers. Real unmodified Omarchy shell court
+  `unmodified_omarchy_shell_toplevel_manager_tracks_active_window` now requires
+  bar pointer focus and the shell `ToplevelManager` middle-click close:
+  `omarchy-court-1798493272` PASS 4/0, pointer `(198,13)` gives
+  `pointer_focus=1:2`/`bar_key=1:2` over empty-region panel `1:8`,
+  `close_click=PASS`/`close_via=shell-toplevelmanager-middle-click`,
+  `window_b_close_count=1`, worker epoch 1->2 and final baseline preserved.
+  Default `test-1798493204` **492 passed / 0 failed / 43 ignored**;
+  `budget-1798493308` PASS and `footprint-1798493364` `budget_verdict=yes`
+  (authority 39,688/40,000 SLOC, deployment 48,565/49,000 SLOC, stripped
+  3,945,336/4,100,000 B; no ceiling revisions).
+- **Non-claims.** No toplevel/hierarchy input-region support; no keyboard-focus
+  change; no layer ranking/stacking change; no physical GPU/DRM/input/seat/
+  login; no full shell certification; D146 non-claims (`parent`, maximize/
+  minimize/geometry/icon/pinned properties, `hyprctl`) remain unchanged.

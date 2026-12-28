@@ -1420,8 +1420,44 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `footprint-1798491975` `budget_verdict=yes`. See `docs/decisions.md` D146
   and `docs/contracts.md` §56. Test/docs-only follow-up: real unmodified-shell
   `ActiveWindow`/`ToplevelManager` court `omarchy-court-1798492589` PASS 4/0
-  (`omarchy_court.rs` test only; no production SLOC/binary change), default
+  `omarchy-court.rs` test only; no production SLOC/binary change), default
   `test-1798492540` 488 passed/0 failed/43 ignored (new ignored test; prior 42
   +1), `fmt-1798492533`/`clippy-1798492537` PASS; bar middle-click `NOT_RUN`
   because notifications overlay geometry wins layer hit testing; no physical
   claims; budget/footprint not rerun because production `src/` is unchanged.
+
+### D147 measured addition (bounded layer/layer-popup input-region pointer hit testing)
+
+- **Scope:** production `src/core/input.rs` (bounded pure `SurfaceInputRegion`,
+  `InputRegionRect`, `InputRegionOp`, `MAX_INPUT_REGION_RECTS=64`, layer/popup
+  region fields, region-aware hit testing using `to_surface_local`),
+  `src/session/wm.rs` (layer surface extraction reads committed region),
+  `src/session/surface.rs` (`committed_input_region` conversion, popup
+  extraction, state-only hierarchy commit `sync_layer_input`). No new crate,
+  protocol or `Cargo.lock` change; no production budget ceiling revision.
+- **SLOC (within existing ceilings):** fresh bounded lab
+  `budget-1798493308` / `footprint-1798493364`: authority
+  **39,688/40,000 SLOC** in 43 files (was 39,564; +124; 312 headroom),
+  `src/session/mod.rs` raw lines **6,777/6,800** unchanged, renderer
+  **1,936/1,980**, nested presenter **1,214/1,225**, adapter Rust
+  **3,466/3,550**, client presentation **2,261/2,360** unchanged; complete
+  deployment **48,565/49,000 SLOC** (was 48,441; +124; 435 headroom). No code
+  moved or excluded to game counters.
+- **Footprint (within existing ceilings):** unstripped authority
+  **34,643,808/35,650,000 B**, stripped authority **3,945,336/4,100,000 B**,
+  deployment stripped **5,053,216/5,185,000 B**, Lua adapter
+  **2,074,800/2,500,000 B** and **615,176/1,048,576 B**, Hyprland adapter
+  **1,708,912/1,760,000 B** and **492,704/512,000 B** unchanged; ready RSS
+  budget **4,408/6,144 KiB**, footprint baseline **4,328/6,144 KiB**, idle CPU
+  0/10,000,000 ns, ctx 0/20; deps **64 normal / 70 all / 125 lock packages**.
+- **Validation:** `doctor-1798493002` PASS; `fmt-1798493388` PASS;
+  `clippy-1798493188` PASS; focused unit tests PASS; focused
+  `shell-1798493078` 2 passed/0 failed (`input_region`), `shell-1798493086` 18
+  passed/0 failed (`layer_shell` 5 + `layer_popups` 13); `test-1798493204`
+  **492 passed / 0 failed / 43 ignored** (4 new default tests);
+  `budget-1798493308` PASS; `footprint-1798493364` `budget_verdict=yes`;
+  focused real-shell `shell-1798493150` 1 passed/0 failed; full
+  `omarchy-court-1798493272` 4 passed/0 failed (`elapsed_ms=17382`, container
+  peak 328,200,192 B, oom 0, bar `pointer_focus=1:2`, middle-click close
+  `PASS` via shell `ToplevelManager`). See `docs/decisions.md` D147,
+  `docs/evidence.md` D147 and `docs/contracts.md` §57.

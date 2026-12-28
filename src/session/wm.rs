@@ -169,6 +169,7 @@ impl SessionState {
                 out.push(LayerInputSurface {
                     surface: key,
                     rect: InputRect::new(rect.x, rect.y, rect.width, rect.height),
+                    input_region: self.committed_input_region(key),
                     layer: kind,
                     keyboard: surface.state.keyboard_interactivity,
                     order: surface.order,

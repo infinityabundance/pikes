@@ -4,7 +4,7 @@
 //! ordering explicitly, and it tracks pointer/keyboard events for input tests.
 #![allow(dead_code)]
 
-use super::make_memfd;
+use super::{make_memfd, FixtureRegionOp, FixtureRegionRect};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -18,7 +18,7 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-    wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_data_source, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
     wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{
@@ -739,6 +739,7 @@ delegate_noop!(SurfaceState: ignore wl_compositor::WlCompositor);
 delegate_noop!(SurfaceState: ignore wl_surface::WlSurface);
 delegate_noop!(SurfaceState: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(SurfaceState: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
+delegate_noop!(SurfaceState: ignore wl_region::WlRegion);
 delegate_noop!(SurfaceState: ignore wl_shm::WlShm);
 delegate_noop!(SurfaceState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(SurfaceState: ignore wl_subcompositor::WlSubcompositor);
@@ -1681,6 +1682,45 @@ impl SurfaceClient {
             .surface
             .id()
             .protocol_id())
+    }
+
+    /// Set a wl_surface input region for the next commit. An empty slice sets
+    /// an empty region (fully click-through).
+    pub fn set_input_region(
+        &mut self,
+        label: usize,
+        rects: &[FixtureRegionRect],
+    ) -> Result<(), String> {
+        let surface = self
+            .surfaces
+            .get(&label)
+            .ok_or_else(|| format!("surface {label} missing"))?
+            .surface
+            .clone();
+        let region = self.compositor.create_region(&self.qh, ());
+        for rect in rects {
+            match rect.op {
+                FixtureRegionOp::Add => region.add(rect.x, rect.y, rect.width, rect.height),
+                FixtureRegionOp::Subtract => {
+                    region.subtract(rect.x, rect.y, rect.width, rect.height)
+                }
+            }
+        }
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        self.flush()
+    }
+
+    /// Reset the wl_surface input region to the protocol default whole surface.
+    pub fn clear_input_region(&mut self, label: usize) -> Result<(), String> {
+        let surface = self
+            .surfaces
+            .get(&label)
+            .ok_or_else(|| format!("surface {label} missing"))?
+            .surface
+            .clone();
+        surface.set_input_region(None);
+        self.flush()
     }
 
     fn commit_surface(

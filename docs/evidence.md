@@ -10682,3 +10682,67 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   court, no `hyprland_toplevel_mapping_manager_v1`/focus-grab/global-shortcut,
   no `hyprctl`, no DBus/PipeWire/network/audio/tray/PAM/polkit, no physical
   GPU/DRM/input/seat/login; only software-headless 320x240.
+
+### D147 evidence — bounded layer/layer-popup `wl_surface.set_input_region` pointer hit testing
+
+- **Change scope:** production `src/core/input.rs` (pure bounded
+  `SurfaceInputRegion`/`InputRegionRect`/`InputRegionOp`, `MAX_INPUT_REGION_RECTS=64`,
+  layer/popup region fields, region-aware `hit_test_layers` using
+  `to_surface_local`), `src/session/wm.rs`
+  (`layer_input_surfaces_for` reads committed region), `src/session/surface.rs`
+  (`committed_input_region` converts Smithay `SurfaceAttributes.input_region`;
+  `layer_popup_input_surfaces_for` carries it; state-only hierarchy commit
+  early return calls `sync_layer_input()`). Tests: pure unit tests in
+  `src/core/input.rs`; new `tests/input_region.rs` (2 real-client tests);
+  `tests/common/mod.rs` and `tests/common/surface.rs` add
+  `wl_surface.set_input_region`/`wl_region` fixture helpers;
+  `tests/omarchy_court.rs` activates the real bar pointer-focus/middle-click
+  close branch. Scope is mapped layer surfaces and layer popups; toplevel/
+  hierarchy input regions are NOT applied. No new crate or `Cargo.lock` change.
+- **Validation commands and results (bounded lab, sequential):**
+  `./lab/run doctor` → `doctor-1798493002` PASS; `./lab/run fmt` →
+  `fmt-1798493388` PASS; `./lab/run clippy` → `clippy-1798493188` PASS;
+  focused pure unit tests PASS; focused integration
+  `./lab/run shell -- sh -c 'cargo test ... --test input_region ...'` →
+  `shell-1798493078` 2 passed/0 failed; focused `layer_shell` 5 + `layer_popups`
+  13 → `shell-1798493086` 18 passed/0 failed; `./lab/run test` →
+  `test-1798493204` **492 passed / 0 failed / 43 ignored** (4 new default
+  tests: 2 unit + 2 integration; prior 488/0/43); `./lab/run budget` →
+  `budget-1798493308` PASS; `./lab/run footprint` → `footprint-1798493364`
+  `budget_verdict=yes`; focused real-shell
+  `./lab/run shell -- sh -c 'cargo test --features lock-fixture,lab-hooks --test omarchy_court unmodified_omarchy_shell_toplevel_manager_tracks_active_window -- --ignored --test-threads=1 --nocapture'`
+  → `shell-1798493150` **1 passed / 0 failed** (`elapsed_ms=17352`);
+  `./lab/run omarchy-court` → `omarchy-court-1798493272` **4 passed / 0 failed**
+  (33.07 s test, container 34 s, peak 328,200,192 B, oom 0).
+- **Measured budgets/footprint (no revision):** authority **39,688/40,000 SLOC**
+  (43 files, was 39,564; +124; 312 headroom), `src/session/mod.rs` raw
+  **6,777/6,800**, deployment **48,565/49,000 SLOC** (was 48,441; +124; 435
+  headroom), renderer **1,936/1,980**, nested **1,214/1,225**, adapter
+  **3,466/3,550**, client presentation **2,261/2,360**; unstripped authority
+  **34,643,808/35,650,000 B**, stripped authority **3,945,336/4,100,000 B**,
+  deployment stripped **5,053,216/5,185,000 B**, Lua adapter
+  **2,074,800/2,500,000 B** and **615,176/1,048,576 B**, Hyprland adapter
+  **1,708,912/1,760,000 B** and **492,704/512,000 B** unchanged; ready RSS
+  budget **4,408/6,144 KiB**, footprint baseline **4,328/6,144 KiB**, idle CPU
+  0 ns/10,000,000, ctx 0/20; deps **64 normal / 70 all / 125 lock**.
+- **Real-shell evidence (`omarchy-court-1798493272`, software-headless 320x240):**
+  unmodified pinned shell 4.6.3 + `pikes-compat-hypr`, signature
+  `pikes-hypr-court`, 5 base layers/usable `0,26,320,214`; window A
+  `id=2`/`key=25:11` active slot `141,0,64,26`, `item_width=64`; window B
+  `id=3`/`key=34:12` active slot `141,0,114,26`, `item_width=114`; synthetic
+  pointer move to `198,13` gives `pointer_focus=1:2` equal to `bar_key=1:2`
+  with `panel_key=1:8` (full-screen notifications overlay input region empty,
+  skipped by hit test); real middle click yields `close_click=PASS`,
+  `close_via=shell-toplevelmanager-middle-click`, `window_b_close_count=1`
+  (xdg close delivered by the shell's `ToplevelManager.close()` path, no
+  authority `omarchy-close-window` fallback); moving the pointer off the bar
+  keeps later bar-band comparisons stable; remaining window A returns to
+  `item_width=136`; worker SIGKILL epoch 1->2 preserves widget width/bar
+  hash/window and no stale close (`diff_pixels=0`, `recover_us=5240`); final
+  hide returns baseline hashes. No `NOT_RUN` fallback remains in that court.
+- **Non-claims:** mapped layer surfaces/layer popups only (toplevel and other
+  hierarchy input regions NOT applied); keyboard focus and layer/popup
+  ranking/stacking unchanged; no physical GPU/DRM/input/seat/login; no full
+  shell certification; D146 non-claims (`parent`, maximize/minimize/geometry/
+  icon/pinned properties, Hyprland toplevel mapping protocol, `hyprctl`) remain
+  unchanged.

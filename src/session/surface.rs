@@ -7,11 +7,15 @@
 //! only the resulting ordered `Layer` list.
 
 use super::*;
-use crate::core::input::LayerPopupInputSurface;
+use crate::core::input::{
+    InputRegionOp, InputRegionRect, LayerPopupInputSurface, SurfaceInputRegion,
+};
 use crate::core::surface::{
     clamp_window_geometry, popup_geometry, PopupGeometry, Positioner, WindowGeometry,
 };
-use smithay::wayland::compositor::{with_states, SubsurfaceCachedState};
+use smithay::wayland::compositor::{
+    with_states, RectangleKind, SubsurfaceCachedState, SurfaceAttributes,
+};
 use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_surface, xdg_wm_base};
 
 pub(crate) const MAX_HIERARCHY_NODES: usize = 64;
@@ -1623,6 +1627,32 @@ impl SessionState {
         }
     }
 
+    /// Read the committed `wl_surface.set_input_region` for a mapped surface
+    /// and convert its ordered add/subtract rectangles into the bounded pure
+    /// [`SurfaceInputRegion`]. `None` means no region was set (whole surface).
+    /// Non-positive rectangles are skipped and rectangles beyond
+    /// `MAX_INPUT_REGION_RECTS` are ignored deterministically.
+    pub(super) fn committed_input_region(&self, key: SurfaceKey) -> Option<SurfaceInputRegion> {
+        let surface = self.surfaces.get(&key)?;
+        let committed = with_states(surface, |states| {
+            states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .input_region
+                .clone()
+        });
+        committed.map(|region| {
+            SurfaceInputRegion::from_rects(region.rects.into_iter().filter_map(|(kind, rect)| {
+                let op = match kind {
+                    RectangleKind::Add => InputRegionOp::Add,
+                    RectangleKind::Subtract => InputRegionOp::Subtract,
+                };
+                InputRegionRect::new(op, rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
+            }))
+        })
+    }
+
     pub(super) fn layer_popup_input_surfaces_for(
         &self,
         layers: &LayerRegistry,
@@ -1677,6 +1707,7 @@ impl SessionState {
                 surface: *key,
                 parent: root,
                 rect,
+                input_region: self.committed_input_region(*key),
                 layer: layer_surface.state.layer,
                 parent_order: layer_surface.order,
                 order,
@@ -2910,6 +2941,10 @@ impl SessionState {
         if commits.is_empty() && !needs_refresh {
             self.commit_hierarchy_geometry(&root_sid, committed_geometry);
             self.complete_callbacks_now(complete_now);
+            // State-only commits can still change a committed wl_surface
+            // input region (for example a mapped layer popup); refresh layer
+            // input hit-testing even when the scene itself is unchanged.
+            self.sync_layer_input();
             return;
         }
         let mut candidate_wm: Option<Wm> = None;

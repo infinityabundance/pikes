@@ -6,9 +6,10 @@
 > inspection, not live unmodified Omarchy shell execution**. D143/D144 later
 > add bounded live unmodified-shell courts (4 layers; then 5 layers incl dock
 > with the external closed Hyprland IPC adapter) and D146 adds the real-shell
-> `ActiveWindow`/`ToplevelManager` court (`omarchy-court-1798492589` PASS 4/0;
-> bar middle-click `NOT_RUN` due notifications overlay geometry hit-test
-> precedence) recorded in
+> `ActiveWindow`/`ToplevelManager` court (`omarchy-court-1798492589` PASS 4/0)
+> and D147 adds bounded layer/layer-popup `wl_surface` input-region pointer
+> routing (`omarchy-court-1798493272` PASS 4/0; real bar middle-click PASS via
+> shell ToplevelManager, `pointer_focus=1:2`/`bar_key=1:2`, panel `1:8`) recorded in
 > `docs/evidence.md`/`docs/contracts.md`, but full live shell/plugin/config/IPC
 > execution remains **NOT RUN / OPEN**. No source file in the Omarchy fixture
 > was modified. Anything not directly observed in the fixture
@@ -186,8 +187,10 @@ Observed facts (source + Quickshell binary strings):
   required; D146 now implements only the bounded
   `zwlr_foreign_toplevel_manager_v1` v3 authority global with real-shell
   `ActiveWindow`/`ToplevelManager` court evidence
-  (`omarchy-court-1798492589` PASS 4/0; bar middle-click `NOT_RUN` due
-  notifications overlay `1:8` geometry winning over bar `1:2`),
+  (`omarchy-court-1798492589` PASS 4/0; D147 applies committed layer/layer-popup
+  input regions and real bar middle-click PASS via shell ToplevelManager in
+  `omarchy-court-1798493272` with `pointer_focus=1:2`/`bar_key=1:2`, panel
+  `1:8` empty-region overlay skipped),
   `ext_foreign_toplevel_list_v1` remains absent.
 - Capture/screencopy: `ScreencopyView` (`restart-cover.qml:48`); Quickshell
   binary binds `zwlr_screencopy_manager_v1`, `ext_image_copy_capture_manager_v1`,
@@ -468,7 +471,8 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   unmodified-shell courts (4 layers; then 5 layers incl dock with the external
   closed Hyprland IPC adapter subset) and D146 adds a bounded real-shell
   `ActiveWindow`/`ToplevelManager` court (`omarchy-court-1798492589` PASS 4/0;
-  bar middle-click `NOT_RUN`) recorded in `docs/evidence.md`, but they
+  D147 later resolves bar middle-click PASS via shell ToplevelManager in
+  `omarchy-court-1798493272`) recorded in `docs/evidence.md`, but they
   do not make this audit live execution or a full shell/drop-in claim.
 - `scripts/`, `test/` acceptance suites and full theme assets/fonts/icons are
   not in the sparse fixture paths audited; upstream acceptance tests were not
@@ -489,7 +493,8 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   remain pending live shell verification; D146's real-shell court
   `omarchy-court-1798492589` PASS 4/0 covers only bounded authority
   `zwlr_foreign_toplevel_manager_v1` v3 via `ActiveWindow`/`ToplevelManager`
-  (bar middle-click `NOT_RUN`), while D144's external adapter serves only the
+  (D147 resolves bar middle-click PASS via shell ToplevelManager in
+  `omarchy-court-1798493272`), while D144's external adapter serves only the
   closed `.socket.sock`/`.socket2.sock` subset in `docs/contracts.md` §54 and
   there is still no `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
   `hyprland_global_shortcuts_v1` protocol.
@@ -640,9 +645,10 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `inotifywait`=1, theme-state=1, Qt ABI=1 may vary), no `hyprland_toplevel_mapping_v1`/
   mapping/focus-grab/global-shortcut protocols (D146 adds bounded authority
   `zwlr_foreign_toplevel_manager_v1` v3 with real-shell ActiveWindow court
-  `omarchy-court-1798492589` PASS 4/0, bar middle-click `NOT_RUN`), no
-  `startup-cover.sock`, no DBus/PipeWire/services, `bar_pointer_click=NOT_RUN`,
-  no physical GPU/DRM/input/seat/login; `tests/hypr_ipc_adapter.rs` tests raw
+  `omarchy-court-1798492589` PASS 4/0; D147 resolves bar middle-click PASS via
+  shell ToplevelManager in `omarchy-court-1798493272`), no
+  `startup-cover.sock`, no DBus/PipeWire/services (D147 bar pointer/middle-click
+  PASS), no physical GPU/DRM/input/seat/login; `tests/hypr_ipc_adapter.rs` tests raw
   Quickshell-style sockets against the real authority/WM/lock fixture (not
   real Quickshell). Default suite final `test-1798487408` 439 passed/0 failed/
   42 ignored (pre-court `test-1798486467` 439/0/41; earlier
