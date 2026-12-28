@@ -13,21 +13,42 @@ OUT=/lab/out
 GUEST=/lab/guest
 SERIAL="$OUT/serial.log"
 SERIAL_MAX_BYTES=6291456
-SEED="${PIKES_GUEST_NESTED_SEED:-20261225}"
-MAX_SECONDS="${PIKES_GUEST_NESTED_MAX_SECONDS:-420}"
+SEED=""
+MAX_SECONDS=""
+SEED_SET=no
+MAX_SET=no
+TRIALS=""
 MODE=court
 while [ $# -gt 0 ]; do
     case "$1" in
-        --seed) [ $# -ge 2 ] || { echo "--seed requires a value" >&2; exit 2; }; SEED="$2"; shift 2 ;;
-        --max-seconds) [ $# -ge 2 ] || { echo "--max-seconds requires a value" >&2; exit 2; }; MAX_SECONDS="$2"; shift 2 ;;
+        --seed) [ $# -ge 2 ] || { echo "--seed requires a value" >&2; exit 2; }; SEED="$2"; SEED_SET=yes; shift 2 ;;
+        --max-seconds) [ $# -ge 2 ] || { echo "--max-seconds requires a value" >&2; exit 2; }; MAX_SECONDS="$2"; MAX_SET=yes; shift 2 ;;
+        --trials) [ $# -ge 2 ] || { echo "--trials requires a value" >&2; exit 2; }; TRIALS="$2"; shift 2 ;;
         --mode) [ $# -ge 2 ] || { echo "--mode requires a value" >&2; exit 2; }; MODE="$2"; shift 2 ;;
         *) echo "unknown nested-court argument: $1" >&2; exit 2 ;;
     esac
 done
 case "$MODE" in court|bench) ;; *) echo "invalid nested-court mode: $MODE" >&2; exit 2 ;; esac
+if [ "$MODE" = "bench" ]; then
+    [ "$SEED_SET" = "yes" ] || SEED="${PIKES_GUEST_NESTED_BENCH_SEED:-20261225}"
+    [ "$MAX_SET" = "yes" ] || MAX_SECONDS="${PIKES_GUEST_NESTED_BENCH_MAX_SECONDS:-900}"
+    [ -n "$TRIALS" ] || TRIALS="${PIKES_GUEST_NESTED_BENCH_TRIALS:-10}"
+    GUEST_TIMEOUT="${PIKES_GUEST_NESTED_BENCH_TIMEOUT:-1020}"
+else
+    [ "$SEED_SET" = "yes" ] || SEED="${PIKES_GUEST_NESTED_SEED:-20261225}"
+    [ "$MAX_SET" = "yes" ] || MAX_SECONDS="${PIKES_GUEST_NESTED_MAX_SECONDS:-420}"
+    GUEST_TIMEOUT="${PIKES_GUEST_NESTED_TIMEOUT:-600}"
+fi
 for _v in "$SEED" "$MAX_SECONDS"; do
     case "$_v" in ''|*[!0-9]*) echo "nested-court numeric argument expected: $_v" >&2; exit 2 ;; esac
 done
+if [ -n "$TRIALS" ]; then
+    case "$TRIALS" in ''|*[!0-9]*) echo "nested-court numeric argument expected: $TRIALS" >&2; exit 2 ;; esac
+    if [ "$TRIALS" -lt 1 ] || [ "$TRIALS" -gt 64 ]; then
+        echo "nested-court --trials must be in 1..64: $TRIALS" >&2
+        exit 2
+    fi
+fi
 
 log() { printf 'nested-court-inner: %s\n' "$*"; }
 fail() {
@@ -374,7 +395,11 @@ AQSHIM_EOF
     cp -aL /usr/share/dbus-1/. "$HTTP_RUNTIME/share/dbus-1/" 2>/dev/null || true
     cp -aL /etc/dbus-1/. "$HTTP_RUNTIME/etc-dbus-1/" 2>/dev/null || true
 fi
-printf 'seed=%s\nmax_seconds=%s\nmode=%s\n' "$SEED" "$MAX_SECONDS" "$MODE" > "$HTTP_RUNTIME/court-config"
+if [ "$MODE" = "bench" ]; then
+    printf 'seed=%s\nmax_seconds=%s\nmode=%s\ntrials=%s\n' "$SEED" "$MAX_SECONDS" "$MODE" "$TRIALS" > "$HTTP_RUNTIME/court-config"
+else
+    printf 'seed=%s\nmax_seconds=%s\nmode=%s\n' "$SEED" "$MAX_SECONDS" "$MODE" > "$HTTP_RUNTIME/court-config"
+fi
 
 cat > "$HTTP_RUNTIME/pikes" <<'GUEST_EOF'
 #!/bin/sh
@@ -559,8 +584,9 @@ max_arg=$(awk -F= '$1 == "max_seconds" { print $2; exit }' "$R/court-config" 2>/
 mode_arg=$(awk -F= '$1 == "mode" { print $2; exit }' "$R/court-config" 2>/dev/null || echo court)
 case "$mode_arg" in
     bench)
+        trials_arg=$(awk -F= '$1 == "trials" { print $2; exit }' "$R/court-config" 2>/dev/null || echo 10)
         set -- --base /tmp/nested-bench --input-fifo /tmp/nested-input.fifo --input-ready /tmp/nested-input.ready \
-            --seed "$seed_arg" --max-seconds "$max_arg"
+            --seed "$seed_arg" --max-seconds "$max_arg" --trials "$trials_arg"
         if [ -n "$ART_DIR" ]; then
             set -- "$@" --artifacts-dir "$ART_DIR"
         fi
@@ -627,10 +653,10 @@ mkdir -p "$GUEST_OUT" "$HTTP_RUNTIME"
 chmod 0777 "$GUEST_OUT"
 
 rm -f "$SERIAL"
-log "booting QEMU TCG guest (timeout=${PIKES_GUEST_NESTED_TIMEOUT}s) with virtio-gpu 1280x720"
+log "booting QEMU TCG guest (timeout=${GUEST_TIMEOUT}s) with virtio-gpu 1280x720"
 boot_start="$(date +%s)"
 set +e
-timeout -k 3 -s TERM "$PIKES_GUEST_NESTED_TIMEOUT" qemu-system-x86_64 \
+timeout -k 3 -s TERM "$GUEST_TIMEOUT" qemu-system-x86_64 \
     -accel tcg -machine pc -cpu qemu64 -smp "$PIKES_GUEST_CPUS" \
     -m "$PIKES_GUEST_COMPAT_MEMORY" \
     -nodefaults -no-user-config -display none -monitor none \
@@ -659,7 +685,7 @@ binary_sha="$(sha256sum "$HTTP_RUNTIME/pikes-bin" | awk '{print $1}')"
     printf 'dev_kvm=%s\n' "$dev_kvm"
     printf 'guest_memory=%s\n' "$PIKES_GUEST_COMPAT_MEMORY"
     printf 'guest_cpus=%s\n' "$PIKES_GUEST_CPUS"
-    printf 'guest_timeout_s=%s\n' "$PIKES_GUEST_NESTED_TIMEOUT"
+    printf 'guest_timeout_s=%s\n' "$GUEST_TIMEOUT"
     printf 'guest_wall_s=%s\n' "$guest_wall"
     printf 'build_s=%s\n' "$build_s"
     printf 'qemu_exit=%s\n' "$qemu_exit"
@@ -674,14 +700,17 @@ binary_sha="$(sha256sum "$HTTP_RUNTIME/pikes-bin" | awk '{print $1}')"
     printf 'nested_mode=nested-%s\n' "$MODE"
     printf 'nested_seed=%s\n' "$SEED"
     printf 'nested_max_seconds=%s\n' "$MAX_SECONDS"
+    if [ "$MODE" = "bench" ]; then
+        printf 'nested_trials=%s\n' "$TRIALS"
+    fi
     printf 'guest_artifacts=%s\n' "$GUEST_OUT"
 } > "$OUT/guest-metrics.txt"
 
 if [ "$oversize" = "yes" ]; then
     printf 'PIKES-NESTED-CONTAINER: status=SERIAL_OVERSIZE original_bytes=%s cap=%s\n' "$serial_bytes" "$SERIAL_MAX_BYTES"
 fi
-if [ "$qemu_exit" = "124" ] || { [ "$qemu_exit" = "137" ] && [ "$guest_wall" -ge "$PIKES_GUEST_NESTED_TIMEOUT" ]; }; then
-    printf 'PIKES-NESTED-CONTAINER: status=TIMEOUT guest_timeout_s=%s guest_wall_s=%s\n' "$PIKES_GUEST_NESTED_TIMEOUT" "$guest_wall"
+if [ "$qemu_exit" = "124" ] || { [ "$qemu_exit" = "137" ] && [ "$guest_wall" -ge "$GUEST_TIMEOUT" ]; }; then
+    printf 'PIKES-NESTED-CONTAINER: status=TIMEOUT guest_timeout_s=%s guest_wall_s=%s\n' "$GUEST_TIMEOUT" "$guest_wall"
     cat "$OUT/receipt.txt" 2>/dev/null || true
     exit 124
 fi

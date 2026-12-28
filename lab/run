@@ -1904,17 +1904,22 @@ cmd_nested_court() {
 cmd_nested_bench() {
     need_cmd docker; need_cmd awk; need_cmd sha256sum; need_cmd df
     _seed="${PIKES_GUEST_NESTED_BENCH_SEED:-20261225}"
-    _max_seconds="${PIKES_GUEST_NESTED_BENCH_MAX_SECONDS:-600}"
+    _max_seconds="${PIKES_GUEST_NESTED_BENCH_MAX_SECONDS:-900}"
+    _trials="${PIKES_GUEST_NESTED_BENCH_TRIALS:-10}"
     while [ $# -gt 0 ]; do
         case "$1" in
             --seed) [ $# -ge 2 ] || die "--seed requires a value"; _seed="$2"; shift 2 ;;
             --max-seconds) [ $# -ge 2 ] || die "--max-seconds requires a value"; _max_seconds="$2"; shift 2 ;;
+            --trials) [ $# -ge 2 ] || die "--trials requires a value"; _trials="$2"; shift 2 ;;
             *) die "unknown nested-bench option: $1" ;;
         esac
     done
-    for _v in "$_seed" "$_max_seconds"; do
+    for _v in "$_seed" "$_max_seconds" "$_trials"; do
         case "$_v" in ''|*[!0-9]*) die "nested-bench numeric argument expected: $_v" ;; esac
     done
+    if [ "$_trials" -lt 1 ] || [ "$_trials" -gt 64 ]; then
+        die "nested-bench --trials must be in 1..64: $_trials"
+    fi
     require_image; compute_budget; refuse_budget; check_disk
     _rc=0
     verify_compat_image || _rc=$?
@@ -1936,10 +1941,10 @@ cmd_nested_bench() {
         *) log "nested-bench: FAIL: guest artifact verification error rc=$_rc"; return 1 ;;
     esac
     _out="$(artifact_dir nested-bench)"
-    _timeout="${PIKES_NESTED_BENCH_TIMEOUT:-1200}"
+    _timeout="${PIKES_NESTED_BENCH_TIMEOUT:-1500}"
     _status=0
     run_bounded "nested-bench" "$PIKES_COMPAT_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "drm" -- \
-        sh /pikes/lab/nested_court.sh --mode bench --seed "$_seed" --max-seconds "$_max_seconds" || _status=$?
+        sh /pikes/lab/nested_court.sh --mode bench --seed "$_seed" --max-seconds "$_max_seconds" --trials "$_trials" || _status=$?
     _receipt="$_out/receipt.txt"
     if [ -f "$_out/serial.log" ]; then
         grep -a '^PIKES-NESTED' "$_out/serial.log" 2>/dev/null | tr -d '\r' > "$_receipt" || true
@@ -1950,8 +1955,19 @@ cmd_nested_bench() {
     _gm() { awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_out/guest-metrics.txt" 2>/dev/null || true; }
     _nv() { grep -a "^PIKES-NESTED-BENCH: $1=" "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed "s/^[^=]*=//" || true; }
     _result="$(_nv result)"
-    _ref_status="$(grep -a '^PIKES-NESTED-BENCH: reference_result=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[^=]*=status=//' | awk '{print $1}' || true)"
-    _comp_status="$(grep -a '^PIKES-NESTED-BENCH: comparison=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[^=]*=status=//' | awk '{print $1}' || true)"
+    _summary_line="$(grep -a '^PIKES-NESTED-BENCH: summary=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' || true)"
+    _summary_field() {
+        printf '%s\n' "$_summary_line" | awk -v k="$1" '{ for (i = 1; i <= NF; i++) { if (index($i, k "=") == 1) { sub(/^[^=]*=/, "", $i); print $i; exit } } }'
+    }
+    _ref_status="$(_summary_field reference_status)"
+    if [ -z "$_ref_status" ]; then
+        _ref_status="$(grep -a '^PIKES-NESTED-BENCH: reference_result=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[^=]*=status=//' | awk '{print $1}' || true)"
+    fi
+    _comp_status="$(_summary_field comparison_status)"
+    if [ -z "$_comp_status" ]; then
+        _comp_status="$(grep -a '^PIKES-NESTED-BENCH: comparison=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[^=]*=status=//' | awk '{print $1}' || true)"
+    fi
+    _guest_trials="$(_gm nested_trials)"
     _coord_exit="$(grep -a '^PIKES-NESTED: coordinator_exit=' "$_receipt" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[^=]*=//' || true)"
     _qemu_exit="$(_gm qemu_exit)"
     _guest_wall="$(_gm guest_wall_s)"
@@ -1977,7 +1993,7 @@ cmd_nested_bench() {
     elif [ "$(_gm guest_oversize 2>/dev/null || true)" = "yes" ]; then
         _verdict="FAIL"; _reason="serial log exceeded bound"
     else
-        _verdict="PASS"; _reason="nested bench Pikes baseline PASS (reference_status=${_ref_status:-?} comparison_status=${_comp_status:-?}); QEMU TCG guest synthetic parent Hyprland 0.57.2 + uinput + llvmpipe, not physical GPU/input and not native-hardware performance"
+        _verdict="PASS"; _reason="nested bench Pikes baseline PASS (trials=${_guest_trials:-$_trials} reference_status=${_ref_status:-?} comparison_status=${_comp_status:-?}); QEMU TCG guest synthetic parent Hyprland 0.57.2 + uinput + llvmpipe, not physical GPU/input and not native-hardware performance"
     fi
     {
         printf 'verdict=%s\n' "$_verdict"
@@ -1986,6 +2002,7 @@ cmd_nested_bench() {
         printf 'reference_status=%s\n' "${_ref_status:-}"
         printf 'comparison_status=%s\n' "${_comp_status:-}"
         printf 'nested_seed=%s\n' "$_seed"
+        printf 'nested_trials=%s\n' "${_guest_trials:-$_trials}"
         printf 'nested_max_seconds=%s\n' "$_max_seconds"
         printf 'container_exit=%s\n' "$_status"
         printf 'qemu_exit=%s\n' "${_qemu_exit:-}"
@@ -2002,12 +2019,13 @@ cmd_nested_bench() {
         printf 'receipt=%s\n' "$_receipt"
         printf 'bench_receipt=%s\n' "$_bench_receipt"
     } > "$_out/summary.txt"
-    log "nested-bench: result=$_verdict reference_status=${_ref_status:-?} comparison_status=${_comp_status:-?} ($_reason)"
+    log "nested-bench: result=$_verdict trials=${_guest_trials:-$_trials} reference_status=${_ref_status:-?} comparison_status=${_comp_status:-?} ($_reason)"
     log "nested-bench: qemu_version=$(_gm qemu_version); guest_wall=${_guest_wall:-?}s build=${_build_s:-?}s qemu_exit=${_qemu_exit:-?} serial_bytes=${_serial_bytes:-?}"
     log "nested-bench: guest kernel=$(guest_lock_get kernel_release) binary_sha256=${_binary_sha:-?} feature_binary_unstripped=${_feat_unstripped:-?} stripped=${_feat_stripped:-?}"
     if [ -f "$_receipt" ]; then
         log "nested-bench: receipt lines ($(wc -l < "$_receipt")):"
-        grep -aE '^PIKES-NESTED-BENCH: (bench_start|reference_|pikes_|hyprland_|comparison|non_claims|summary|result|metric)' "$_receipt" | head -n 260 || true
+        grep -aE '^PIKES-NESTED-BENCH: (bench_start|trial|reference_|pikes_|hyprland_|comparison|non_claims|summary|result|metric)' "$_receipt" | head -n 400 || true
+        grep -aE '^PIKES-NESTED-BENCH: (aggregate|capability_count)=' "$_receipt" | head -n 200 || true
         grep -aE '^PIKES-NESTED-BENCH: .*(FAIL|ERROR)' "$_receipt" | head -n 60 || true
     fi
     log "nested-bench: artifacts: $_out"
@@ -2976,18 +2994,21 @@ commands:
               authority with real foot/wayland clients, worker kills/recovery,
               inner lock non-parent-security and interactive Lua-binding
               session (synthetic guest only; no host devices/physical GPU)
-  nested-bench [--seed N] [--max-seconds N]
+  nested-bench [--seed N] [--trials N] [--max-seconds N]
               offline bounded QEMU TCG guest nested agent-desktop comparison
               court: same parent Hyprland 0.57.2 + uinput + llvmpipe guest,
               nested Pikes (authority + replaceable nested presenter worker)
               vs nested pinned Hyprland 0.57.2 (Omarchy PR-style minimal Lua
-              desktop); startup/memory RSS+PSS/idle CPU visible+hidden/
-              uinput+target-bound task/hidden placement/worker recovery;
-              reference PASS/COMPARED_QEMU_TCG_SYNTHETIC ratios recorded when
-              nested Hyprland starts (private-namespace swap_nodes DRM
-              device-node binding); reference SKIP/FAIL recorded honestly
-              with exact logs and no fabricated ratios when it cannot start
-              (synthetic guest only; small sample; not native performance)
+              desktop); repeated alternating paired trials (default 10,
+              1..=64) with per-trial isolation, aggregate median/p95/min/max/
+              population-sd/deltas/paired-ratio-plus-ratio-of-medians stats,
+              aggregate visible/hidden RSS+PSS including compositor trees
+              (worker/private-bus included), startup/idle CPU/task/hidden
+              placement/worker recovery, honest wins and losses plus N/N
+              capability counts; reference PASS yields
+              COMPARED_QEMU_TCG_SYNTHETIC when all requested pairs complete,
+              incomplete pairs/reference SKIP/FAIL recorded honestly without
+              fabricated ratios (synthetic guest only; not native performance)
   drm-wb-crash [--case ID] [--case-timeout N] [--case-max-seconds N] [--total-timeout N]
               offline bounded QEMU TCG guest deterministic VKMS writeback
               pending-job failure-boundary reproduction (13 fixed cases, one

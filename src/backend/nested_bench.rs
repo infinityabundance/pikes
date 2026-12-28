@@ -52,7 +52,166 @@ const HIDDEN_DWELL_MS: u64 = 2400;
 const SETTLE_MS: u64 = 500;
 const MAX_TREE_PIDS: usize = 64;
 const NESTED_RUN: &str = "/tmp/nested-run";
-const NON_CLAIMS: &str = "QEMU_TCG_llvmpipe_guest_synthetic_only_not_native_performance;one_unmodified_foot_inner_workload_no_browser_chromium_not_staged;no_physical_GPU_DRM_scanout_input_seat_login;no_Omarchy_shell_or_adapter_in_either_candidate;no_model_token_or_would_be_screenshot_metrics;small_sample_single_guest_run;parent_Hyprland_0.57.2_pinned_reference;Hyprland_inner_input_api_and_recovery_differences_labeled_not_apples_to_apples";
+const NON_CLAIMS: &str = "QEMU_TCG_llvmpipe_guest_synthetic_only_not_native_performance;repeated_paired_trials_same_single_guest_not_hardware;one_unmodified_foot_inner_workload_no_browser_chromium_not_staged;no_physical_GPU_DRM_scanout_input_seat_login;no_Omarchy_shell_or_adapter_in_either_candidate;no_model_token_or_would_be_screenshot_metrics;parent_Hyprland_0.57.2_pinned_reference;Hyprland_inner_input_api_and_recovery_differences_labeled_not_apples_to_apples";
+const DEFAULT_TRIALS: u64 = 10;
+const MAX_TRIALS: u64 = 64;
+const STATS_METHOD: &str = "median=average_of_middle_two_for_even_n;p95=nearest_rank_ceil_0.95n;sd=population_divisor_n;primary_ratio=ratio_of_medians;paired_ratio=per_trial_ratio_when_hyprland_gt_0_median_min_max;zero_denominator=NOT_RUN_denominator_zero";
+const TRIAL_CORE_KEYS: &[&str] = &[
+    "pikes_startup_total_ms",
+    "hyprland_startup_total_ms",
+    "pikes_startup_outer_ms",
+    "hyprland_startup_outer_ms",
+    "pikes_startup_peak_rss_kib",
+    "pikes_startup_peak_pss_kib",
+    "hyprland_startup_peak_rss_kib",
+    "hyprland_startup_peak_pss_kib",
+    "pikes_visible_total_rss_kib",
+    "hyprland_visible_total_rss_kib",
+    "pikes_visible_total_pss_kib",
+    "hyprland_visible_total_pss_kib",
+    "pikes_visible_compositor_rss_kib",
+    "hyprland_visible_compositor_rss_kib",
+    "pikes_visible_compositor_pss_kib",
+    "hyprland_visible_compositor_pss_kib",
+    "pikes_visible_idle_cpu_ms",
+    "hyprland_visible_idle_cpu_ms",
+    "pikes_visible_uinput_task_ms",
+    "hyprland_visible_uinput_task_ms",
+    "pikes_visible_uinput_task_ok",
+    "pikes_visible_control_task_ok",
+    "pikes_hidden_total_rss_kib",
+    "hyprland_hidden_total_rss_kib",
+    "pikes_hidden_total_pss_kib",
+    "hyprland_hidden_total_pss_kib",
+    "pikes_hidden_compositor_rss_kib",
+    "hyprland_hidden_compositor_rss_kib",
+    "pikes_hidden_compositor_pss_kib",
+    "hyprland_hidden_compositor_pss_kib",
+    "pikes_hidden_idle_cpu_ms",
+    "hyprland_hidden_idle_cpu_ms",
+    "pikes_hidden_task_ok",
+    "pikes_hidden_task_ms",
+    "hyprland_hidden_task",
+    "pikes_hidden_stable",
+    "pikes_wrong_target_rejected",
+    "pikes_recovery_status",
+    "pikes_recovery_latest_inner_restored_byte_exact",
+    "pikes_recovery_inner_connection_preserved",
+    "pikes_recovery_hidden_placement_preserved",
+    "hyprland_hidden_focus_unchanged",
+    "hyprland_hidden_focus_stolen",
+    "hyprland_recovery",
+];
+const COMPARISON_METRICS: &[(&str, &str, &str, &str)] = &[
+    (
+        "startup_total",
+        "pikes_startup_total_ms",
+        "hyprland_startup_total_ms",
+        "lower_ms",
+    ),
+    (
+        "startup_outer",
+        "pikes_startup_outer_ms",
+        "hyprland_startup_outer_ms",
+        "lower_ms",
+    ),
+    (
+        "visible_startup_peak_pss",
+        "pikes_startup_peak_pss_kib",
+        "hyprland_startup_peak_pss_kib",
+        "lower_kib",
+    ),
+    (
+        "visible_total_rss",
+        "pikes_visible_total_rss_kib",
+        "hyprland_visible_total_rss_kib",
+        "lower_kib",
+    ),
+    (
+        "visible_total_pss",
+        "pikes_visible_total_pss_kib",
+        "hyprland_visible_total_pss_kib",
+        "lower_kib",
+    ),
+    (
+        "visible_compositor_rss",
+        "pikes_visible_compositor_rss_kib",
+        "hyprland_visible_compositor_rss_kib",
+        "lower_kib",
+    ),
+    (
+        "visible_compositor_pss",
+        "pikes_visible_compositor_pss_kib",
+        "hyprland_visible_compositor_pss_kib",
+        "lower_kib",
+    ),
+    (
+        "visible_idle_cpu_ms",
+        "pikes_visible_idle_cpu_ms",
+        "hyprland_visible_idle_cpu_ms",
+        "lower_ms",
+    ),
+    (
+        "visible_uinput_task_ms",
+        "pikes_visible_uinput_task_ms",
+        "hyprland_visible_uinput_task_ms",
+        "lower_ms",
+    ),
+    (
+        "hidden_total_rss",
+        "pikes_hidden_total_rss_kib",
+        "hyprland_hidden_total_rss_kib",
+        "lower_kib",
+    ),
+    (
+        "hidden_total_pss",
+        "pikes_hidden_total_pss_kib",
+        "hyprland_hidden_total_pss_kib",
+        "lower_kib",
+    ),
+    (
+        "hidden_compositor_rss",
+        "pikes_hidden_compositor_rss_kib",
+        "hyprland_hidden_compositor_rss_kib",
+        "lower_kib",
+    ),
+    (
+        "hidden_compositor_pss",
+        "pikes_hidden_compositor_pss_kib",
+        "hyprland_hidden_compositor_pss_kib",
+        "lower_kib",
+    ),
+    (
+        "hidden_idle_cpu_ms",
+        "pikes_hidden_idle_cpu_ms",
+        "hyprland_hidden_idle_cpu_ms",
+        "lower_ms",
+    ),
+];
+const CAPABILITY_CHECKS: &[(&str, &str)] = &[
+    ("pikes_visible_uinput_task_ok", "yes"),
+    ("pikes_visible_control_task_ok", "yes"),
+    ("pikes_hidden_task_ok", "yes"),
+    ("pikes_hidden_stable", "yes"),
+    ("pikes_hidden_task_parent_focus_unchanged", "yes"),
+    ("pikes_wrong_target_rejected", "yes"),
+    ("pikes_wrong_target_wrong_window_delivery", "no"),
+    ("pikes_wrong_target_proof_unchanged", "yes"),
+    ("pikes_recovery_status", "PASS"),
+    ("pikes_recovery_latest_inner_restored_byte_exact", "yes"),
+    ("pikes_recovery_inner_connection_preserved", "yes"),
+    ("pikes_recovery_no_client_reconnect", "yes"),
+    ("pikes_recovery_hidden_placement_preserved", "yes"),
+    ("hyprland_visible_uinput_task_ok", "yes"),
+    ("hyprland_hidden_focus_unchanged", "yes"),
+    ("hyprland_hidden_focus_stolen", "no"),
+    ("hyprland_hidden_task_parent_focus_unchanged", "yes"),
+    ("hyprland_hidden_alive", "yes"),
+    ("hyprland_hidden_foot_alive", "yes"),
+    ("hyprland_hidden_rule_installed", "yes"),
+    ("hyprland_recovery_outer_window_gone", "yes"),
+    ("hyprland_recovery_inner_session_lost", "yes"),
+];
 
 fn emit(key: &str, value: &str) {
     println!("{PREFIX}: {key}={}", sanitize(value, 900));
@@ -73,6 +232,85 @@ fn check(cond: bool, msg: impl Into<String>) -> Result<(), String> {
     } else {
         Err(msg.into())
     }
+}
+
+#[derive(Clone, Debug)]
+struct StatSet {
+    n: usize,
+    min: f64,
+    max: f64,
+    mean: f64,
+    median: f64,
+    p95: f64,
+    sd: f64,
+}
+
+fn compute_stats(values: &[f64]) -> Option<StatSet> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = sorted.len();
+    let sum: f64 = sorted.iter().sum();
+    let mean = sum / n as f64;
+    let variance = sorted
+        .iter()
+        .map(|v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n as f64;
+    let median = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    };
+    let rank = (95usize.saturating_mul(n)).div_ceil(100).max(1);
+    let p95 = sorted[rank.min(n) - 1];
+    Some(StatSet {
+        n,
+        min: sorted[0],
+        max: sorted[n - 1],
+        mean,
+        median,
+        p95,
+        sd: variance.sqrt(),
+    })
+}
+
+fn fmt_num(value: f64) -> String {
+    if !value.is_finite() {
+        return "NOT_RUN".to_string();
+    }
+    let rounded = value.round();
+    if (value - rounded).abs() < 0.0005 {
+        if rounded == 0.0 {
+            "0".to_string()
+        } else {
+            format!("{rounded:.0}")
+        }
+    } else {
+        format!("{value:.3}")
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TrialRecord {
+    index: usize,
+    order: String,
+    reference_status: String,
+    pikes_status: String,
+    pikes_error: String,
+    metrics: BTreeMap<String, String>,
+}
+
+fn trial_u64(record: &TrialRecord, key: &str) -> Option<u64> {
+    record
+        .metrics
+        .get(key)
+        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 fn sh_quote(value: &str) -> String {
@@ -980,6 +1218,7 @@ struct BenchArgs {
     ready: PathBuf,
     seed: u64,
     max_seconds: u64,
+    trials: u64,
 }
 
 fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
@@ -989,6 +1228,7 @@ fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
     let mut ready: Option<PathBuf> = None;
     let mut seed = 20261225u64;
     let mut max_seconds = 600u64;
+    let mut trials = DEFAULT_TRIALS;
     let mut i = 0usize;
     while i < args.len() {
         let value = |i: &mut usize, flag: &str| -> Result<String, String> {
@@ -1012,9 +1252,19 @@ fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
                     .parse()
                     .map_err(|_| "invalid --max-seconds".to_string())?
             }
+            "--trials" => {
+                trials = value(&mut i, "--trials")?
+                    .parse()
+                    .map_err(|_| "invalid --trials".to_string())?
+            }
             other => return Err(format!("unknown nested-bench argument: {other}")),
         }
         i += 1;
+    }
+    if !(1..=MAX_TRIALS).contains(&trials) {
+        return Err(format!(
+            "--trials must be in 1..={MAX_TRIALS}, got {trials}"
+        ));
     }
     Ok(BenchArgs {
         base: base.unwrap_or_else(|| {
@@ -1025,6 +1275,7 @@ fn parse_args(args: &[String]) -> Result<BenchArgs, String> {
         ready: ready.unwrap_or_else(|| PathBuf::from("/tmp/nested-input.ready")),
         seed,
         max_seconds,
+        trials,
     })
 }
 
@@ -1032,11 +1283,13 @@ struct Bench {
     exe: PathBuf,
     runtime: PathBuf,
     base: PathBuf,
+    trial_base: PathBuf,
     artifacts: Option<PathBuf>,
     fifo: File,
     started: Instant,
     max_seconds: u64,
     seed: u64,
+    trials: u64,
     metrics: BTreeMap<String, String>,
     clk_tck: u64,
     parent_wl: String,
@@ -1056,16 +1309,62 @@ impl Bench {
         self.metrics.insert(key.to_string(), value.into());
     }
 
-    fn get_u64(&self, key: &str) -> Option<u64> {
-        self.metrics.get(key).and_then(|v| v.parse().ok())
-    }
-
     fn expired(&self, what: &str) -> Result<(), String> {
         if self.started.elapsed() >= Duration::from_secs(self.max_seconds) {
             Err(format!("bench max_seconds exceeded before {what}"))
         } else {
             Ok(())
         }
+    }
+
+    fn begin_trial(&mut self, index: usize, total: u64) -> Result<(), String> {
+        let trial_no = index + 1;
+        let dir = self.base.join(format!("trial-{trial_no:02}"));
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("create trial base {}: {e}", dir.display()))?;
+        // Fresh per-trial runtime/socket state and logs; no stale markers or
+        // proof files from a prior trial are reused.
+        let _ = fs::remove_dir_all(NESTED_RUN);
+        let _ = fs::remove_file("/tmp/hypr-nested.log");
+        self.trial_base = dir;
+        let _ = self.parent_focus_workspace(1);
+        emit(
+            "trial_start",
+            &format!(
+                "trial={trial_no}/{total} trial_base={:?} fresh_state=yes",
+                self.trial_base
+            ),
+        );
+        Ok(())
+    }
+
+    fn settle_parent_clean(&mut self, what: &str) {
+        let _ = self.parent_focus_workspace(1);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let any_mapped = self
+                .parent_clients()
+                .map(|clients| clients.iter().any(|w| w.mapped))
+                .unwrap_or(false);
+            if !any_mapped {
+                break;
+            }
+            if Instant::now() >= deadline {
+                emit(
+                    "cleanup",
+                    &format!(
+                        "context={} leftover_parent_mapped_windows=yes wait_ms=6000",
+                        sanitize(what, 160)
+                    ),
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.parent_focus_workspace(1);
     }
 
     // ---- parent Hyprland helpers ----
@@ -1383,7 +1682,13 @@ impl Bench {
         }
     }
 
-    fn write_receipt(&self, status: &str, reason: &str, result_json: &str) {
+    fn write_receipt(
+        &self,
+        status: &str,
+        reason: &str,
+        result_json: &str,
+        trial_records: &[TrialRecord],
+    ) {
         let dir = self.artifacts.clone().unwrap_or_else(|| self.base.clone());
         let _ = fs::create_dir_all(&dir);
         let mut body = String::new();
@@ -1414,9 +1719,92 @@ impl Bench {
             ));
         }
         body.push_str("\n  },\n");
+        body.push_str("  \"trial_records\": [\n");
+        for (idx, record) in trial_records.iter().enumerate() {
+            if idx > 0 {
+                body.push_str(",\n");
+            }
+            body.push_str("    {\n");
+            body.push_str(&format!("      \"trial\": {},\n", record.index));
+            body.push_str(&format!(
+                "      \"order\": \"{}\",\n",
+                json_escape(&record.order)
+            ));
+            body.push_str(&format!(
+                "      \"reference_status\": \"{}\",\n",
+                json_escape(&record.reference_status)
+            ));
+            body.push_str(&format!(
+                "      \"pikes_status\": \"{}\",\n",
+                json_escape(&record.pikes_status)
+            ));
+            body.push_str(&format!(
+                "      \"pikes_error\": \"{}\",\n",
+                json_escape(&sanitize(&record.pikes_error, 500))
+            ));
+            let ref_reason = record
+                .metrics
+                .get("reference_reason")
+                .map(|v| sanitize(v, 500))
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "      \"reference_reason\": \"{}\",\n",
+                json_escape(&ref_reason)
+            ));
+            body.push_str("      \"metrics\": {\n");
+            let mut mfirst = true;
+            for key in TRIAL_CORE_KEYS {
+                let Some(value) = record.metrics.get(*key) else {
+                    continue;
+                };
+                if !mfirst {
+                    body.push_str(",\n");
+                }
+                mfirst = false;
+                body.push_str(&format!(
+                    "        \"{}\": {}",
+                    json_escape(key),
+                    json_scalar(value)
+                ));
+            }
+            body.push_str("\n      }\n    }");
+        }
+        if !trial_records.is_empty() {
+            body.push('\n');
+        }
+        body.push_str("  ],\n");
         body.push_str(&format!("  \"result\": {result_json}\n"));
         body.push_str("}\n");
         let _ = fs::write(dir.join("nested-bench-receipt.json"), body);
+
+        // Bounded per-trial TSV with the same core metrics as the receipt's
+        // compact trial records.
+        let mut tsv = String::from("trial\torder\treference_status\tpikes_status\tpikes_error");
+        for key in TRIAL_CORE_KEYS {
+            tsv.push('\t');
+            tsv.push_str(key);
+        }
+        tsv.push('\n');
+        for record in trial_records {
+            tsv.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}",
+                record.index,
+                sanitize(&record.order, 40),
+                sanitize(&record.reference_status, 40),
+                sanitize(&record.pikes_status, 40),
+                sanitize(&record.pikes_error, 160)
+            ));
+            for key in TRIAL_CORE_KEYS {
+                tsv.push('\t');
+                tsv.push_str(&sanitize(
+                    record.metrics.get(*key).map(String::as_str).unwrap_or(""),
+                    160,
+                ));
+            }
+            tsv.push('\n');
+        }
+        let _ = fs::write(dir.join("nested-bench-trials.tsv"), tsv);
+
         if let Some(artifacts) = &self.artifacts {
             let _ = fs::create_dir_all(artifacts);
             for attempt in 1..=8 {
@@ -1427,6 +1815,21 @@ impl Bench {
                         &artifacts.join(format!("hypr-nested-attempt-{attempt}.log")),
                         32 * 1024,
                     );
+                }
+            }
+            for trial in 1..=self.trials {
+                let trial_dir = self.base.join(format!("trial-{trial:02}"));
+                for attempt in 1..=8 {
+                    let src = trial_dir.join(format!("hypr-nested-attempt-{attempt}.log"));
+                    if src.is_file() {
+                        copy_bounded(
+                            &src,
+                            &artifacts.join(format!(
+                                "trial-{trial:02}-hypr-nested-attempt-{attempt}.log"
+                            )),
+                            32 * 1024,
+                        );
+                    }
                 }
             }
             copy_bounded(
@@ -1636,10 +2039,10 @@ impl Bench {
         log_path: &Path,
         diagnostic: bool,
     ) -> Result<Proc, String> {
-        let hypr_home = self.base.join("hypr-home");
+        let hypr_home = self.trial_base.join("hypr-home");
         let _ = fs::create_dir_all(hypr_home.join(".config"));
         let _ = fs::create_dir_all(hypr_home.join(".cache"));
-        let empty_file = self.base.join("empty-dev-file");
+        let empty_file = self.trial_base.join("empty-dev-file");
         let _ = fs::write(&empty_file, b"");
         let layout = discover_drm_layout();
         let stdout = File::create(log_path).map_err(|e| format!("nested log: {e}"))?;
@@ -2003,6 +2406,7 @@ impl Bench {
             )));
         }
         let _ = fs::remove_dir_all(NESTED_RUN);
+        let _ = fs::remove_file("/tmp/hypr-nested.log");
         fs::create_dir_all(format!("{NESTED_RUN}/hypr"))
             .map_err(|e| ref_unavail(format!("create {NESTED_RUN}: {e}")))?;
         let _ = fs::set_permissions(NESTED_RUN, fs::Permissions::from_mode(0o700));
@@ -2129,7 +2533,7 @@ impl Bench {
                 );
             }
         }
-        let cfg = self.base.join("hypr/desktop.lua");
+        let cfg = self.trial_base.join("hypr/desktop.lua");
         self.write_nested_hypr_config(&cfg).map_err(ref_unavail)?;
         let existing_sigs: BTreeSet<String> = fs::read_dir(format!("{NESTED_RUN}/hypr"))
             .ok()
@@ -2368,7 +2772,8 @@ impl Bench {
                     proc.kill();
                     let _ = fs::copy(
                         &log_path,
-                        self.base.join(format!("hypr-nested-attempt-{attempt}.log")),
+                        self.trial_base
+                            .join(format!("hypr-nested-attempt-{attempt}.log")),
                     );
                     last_reason = format!(
                         "attempt {attempt} ({dbus_mode}/{env_variant}/{mount_mode}, diagnostic={diagnostic}): nested Hyprland started (sig={sig}) but no outer parent window mapped; parent_clients={new_clients}; {summary}"
@@ -2383,7 +2788,8 @@ impl Bench {
                     proc.kill();
                     let _ = fs::copy(
                         &log_path,
-                        self.base.join(format!("hypr-nested-attempt-{attempt}.log")),
+                        self.trial_base
+                            .join(format!("hypr-nested-attempt-{attempt}.log")),
                     );
                     last_reason = format!(
                         "attempt {attempt} ({dbus_mode}/{env_variant}/{mount_mode}, diagnostic=true): diagnostic launch mapped an outer window but is not used for measurement; backend_summary={summary}"
@@ -2407,8 +2813,9 @@ impl Bench {
                 };
                 // Launch real unmodified foot inside nested Hyprland via hyprctl
                 // dispatch exec (Omarchy-style exec path).
-                let foot = FootFixture::create(&self.base, "hypr-foot", "bench-foot", "bench-foot")
-                    .map_err(ref_failed)?;
+                let foot =
+                    FootFixture::create(&self.trial_base, "hypr-foot", "bench-foot", "bench-foot")
+                        .map_err(ref_failed)?;
                 let cmd_str = format!(
                     "env XDG_RUNTIME_DIR={nrun} WAYLAND_DISPLAY={wl} HOME={home} XDG_CONFIG_HOME={config} XDG_CACHE_HOME={cache} TERM=xterm-256color LANG=C.UTF-8 LC_ALL=C.UTF-8 TMPDIR=/tmp/tmp {foot} --app-id {app} --title {title} -o {font} -o pad=0x0 -o csd.preferred=none -w 1280x720 -D {dir} /bin/sh {script}",
                     nrun = sh_quote(NESTED_RUN),
@@ -2505,7 +2912,8 @@ impl Bench {
                     proc.kill();
                     let _ = fs::copy(
                         &log_path,
-                        self.base.join(format!("hypr-nested-attempt-{attempt}.log")),
+                        self.trial_base
+                            .join(format!("hypr-nested-attempt-{attempt}.log")),
                     );
                     last_reason = format!(
                         "attempt {attempt} ({dbus_mode}/{env_variant}/{mount_mode}): nested Hyprland started and outer window mapped but inner foot did not become ready (method={foot_launch_method} dispatch={dispatch_note}); hypr_log_tail={tail}; foot_log_tail={foot_log}"
@@ -2567,7 +2975,8 @@ impl Bench {
                 );
                 let _ = fs::copy(
                     &log_path,
-                    self.base.join(format!("hypr-nested-attempt-{attempt}.log")),
+                    self.trial_base
+                        .join(format!("hypr-nested-attempt-{attempt}.log")),
                 );
                 return Ok(RefCandidate {
                     root: proc,
@@ -2599,7 +3008,8 @@ impl Bench {
             proc.kill();
             let _ = fs::copy(
                 &log_path,
-                self.base.join(format!("hypr-nested-attempt-{attempt}.log")),
+                self.trial_base
+                    .join(format!("hypr-nested-attempt-{attempt}.log")),
             );
             last_reason = format!(
                 "attempt {attempt} ({dbus_mode}/{env_variant}/{mount_mode}, {timeout_s}s): nested Hyprland did not expose a usable instance socket ({exited_note}; hypr_pid={hypr_pid} alive={alive_hypr}); log_tail={tail}"
@@ -2654,7 +3064,18 @@ impl Bench {
         };
         let res = self.measure_reference(&mut cand);
         cand.cleanup();
-        std::thread::sleep(Duration::from_millis(400));
+        let dead_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < dead_deadline {
+            let root_alive = proc_alive(cand.root_pid);
+            let hypr_alive = proc_alive(cand.hypr_pid);
+            let foot_alive = cand.foot_pid != 0 && proc_alive(cand.foot_pid);
+            if !root_alive && !hypr_alive && !foot_alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = fs::remove_dir_all(NESTED_RUN);
+        std::thread::sleep(Duration::from_millis(300));
         match res {
             Ok(()) => {
                 self.set("reference_status", "PASS");
@@ -3139,7 +3560,7 @@ impl Drop for PikesCandidate {
 
 impl Bench {
     fn spawn_pikes_authority(&mut self) -> Result<(Proc, PathBuf, PathBuf), String> {
-        let dir = self.base.join("pikes");
+        let dir = self.trial_base.join("pikes");
         let auth_dir = dir.join("auth");
         fs::create_dir_all(&auth_dir).map_err(|e| format!("mkdir pikes auth: {e}"))?;
         let log_out = dir.join("authority.out");
@@ -3335,7 +3756,7 @@ impl Bench {
         let outer_pid = outer.pid;
         // Spawn real unmodified foot inside the inner Pikes session.
         let foot_a_fx =
-            FootFixture::create(&self.base, "pikes-foot-a", "bench-foot", "bench-foot")?;
+            FootFixture::create(&self.trial_base, "pikes-foot-a", "bench-foot", "bench-foot")?;
         let foot_a = self.spawn_pikes_foot(&auth_dir, &foot_a_fx)?;
         let foot_a_pid = foot_a.pid;
         let roots = vec![authority_pid, foot_a_pid];
@@ -3484,7 +3905,20 @@ impl Bench {
     fn pikes_phase(&mut self) -> Result<(), String> {
         let mut st = self.pikes_setup()?;
         let res = self.pikes_run(&mut st);
+        let authority_pid = st.authority.pid;
+        let foot_a_pid = st.foot_a_pid;
+        let foot_b_pid = st.foot_b_pid;
         st.cleanup();
+        let dead_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < dead_deadline {
+            let any_alive = proc_alive(authority_pid)
+                || proc_alive(foot_a_pid)
+                || (foot_b_pid != 0 && proc_alive(foot_b_pid));
+            if !any_alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         // Wait for the outer window to disappear from the parent.
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -3933,8 +4367,12 @@ impl Bench {
         // ---- Second inner window for wrong-target isolation (after all
         // one-foot memory/CPU measurements so both candidates share the same
         // worker workload window).
-        let foot_b_fx =
-            FootFixture::create(&self.base, "pikes-foot-b", "bench-other", "bench-other")?;
+        let foot_b_fx = FootFixture::create(
+            &self.trial_base,
+            "pikes-foot-b",
+            "bench-other",
+            "bench-other",
+        )?;
         let foot_b = self.spawn_pikes_foot(&auth_dir, &foot_b_fx)?;
         let foot_b_pid = foot_b.pid;
         st.foot_b_pid = foot_b_pid;
@@ -4308,155 +4746,326 @@ impl Bench {
         Ok(())
     }
 
-    fn compute_comparison(&mut self) {
-        let status = self
-            .metrics
-            .get("reference_status")
-            .cloned()
-            .unwrap_or_else(|| "NOT_RUN".to_string());
-        if status != "PASS" {
-            self.set("comparison_status", format!("NOT_RUN_REFERENCE_{status}"));
-            self.set("comparison_ratios", "none_reference_not_available");
-            self.set(
-                "comparison_wins",
-                "pikes_nested_baseline_measured_without_reference_comparison",
+    fn emit_trial_record(record: &TrialRecord) {
+        let m = |k: &str| record.metrics.get(k).map(String::as_str).unwrap_or("NA");
+        emit(
+            "trial",
+            &format!(
+                "index={} order={} reference_status={} pikes_status={} pikes_startup_total_ms={} hyprland_startup_total_ms={} pikes_startup_outer_ms={} hyprland_startup_outer_ms={} pikes_visible_total_pss_kib={} hyprland_visible_total_pss_kib={} pikes_visible_compositor_pss_kib={} hyprland_visible_compositor_pss_kib={} pikes_visible_total_rss_kib={} hyprland_visible_total_rss_kib={} pikes_hidden_total_pss_kib={} hyprland_hidden_total_pss_kib={} pikes_hidden_compositor_pss_kib={} hyprland_hidden_compositor_pss_kib={} pikes_visible_idle_cpu_ms={} hyprland_visible_idle_cpu_ms={} pikes_hidden_idle_cpu_ms={} hyprland_hidden_idle_cpu_ms={} pikes_visible_uinput_task_ms={} hyprland_visible_uinput_task_ms={} pikes_hidden_task_ok={} hyprland_hidden_task={} pikes_recovery_status={} hyprland_recovery={} pikes_error={}",
+                record.index,
+                record.order,
+                record.reference_status,
+                record.pikes_status,
+                m("pikes_startup_total_ms"),
+                m("hyprland_startup_total_ms"),
+                m("pikes_startup_outer_ms"),
+                m("hyprland_startup_outer_ms"),
+                m("pikes_visible_total_pss_kib"),
+                m("hyprland_visible_total_pss_kib"),
+                m("pikes_visible_compositor_pss_kib"),
+                m("hyprland_visible_compositor_pss_kib"),
+                m("pikes_visible_total_rss_kib"),
+                m("hyprland_visible_total_rss_kib"),
+                m("pikes_hidden_total_pss_kib"),
+                m("hyprland_hidden_total_pss_kib"),
+                m("pikes_hidden_compositor_pss_kib"),
+                m("hyprland_hidden_compositor_pss_kib"),
+                m("pikes_visible_idle_cpu_ms"),
+                m("hyprland_visible_idle_cpu_ms"),
+                m("pikes_hidden_idle_cpu_ms"),
+                m("hyprland_hidden_idle_cpu_ms"),
+                m("pikes_visible_uinput_task_ms"),
+                m("hyprland_visible_uinput_task_ms"),
+                m("pikes_hidden_task_ok"),
+                m("hyprland_hidden_task"),
+                m("pikes_recovery_status"),
+                m("hyprland_recovery"),
+                sanitize(&record.pikes_error, 120)
+            ),
+        );
+    }
+
+    fn set_stat_metrics(&mut self, prefix: &str, s: &StatSet) {
+        self.set(&format!("{prefix}_n"), s.n.to_string());
+        self.set(&format!("{prefix}_median"), fmt_num(s.median));
+        self.set(&format!("{prefix}_mean"), fmt_num(s.mean));
+        self.set(&format!("{prefix}_p95"), fmt_num(s.p95));
+        self.set(&format!("{prefix}_min"), fmt_num(s.min));
+        self.set(&format!("{prefix}_max"), fmt_num(s.max));
+        self.set(&format!("{prefix}_sd"), fmt_num(s.sd));
+    }
+
+    fn set_capability_counts_and_notes(&mut self, records: &[TrialRecord]) {
+        let denom = records.len();
+        self.set("capability_denominator", denom.to_string());
+        for (key, expected) in CAPABILITY_CHECKS {
+            let count = records
+                .iter()
+                .filter(|r| r.metrics.get(*key).map(String::as_str) == Some(*expected))
+                .count();
+            let value = format!("{count}/{denom}");
+            self.set(&format!("capability_{key}"), value.clone());
+            emit(
+                "capability_count",
+                &format!("key={key} expected={expected} count={value}"),
             );
+        }
+        let capability_wins = "hidden_target_bound_task_supported_by_pikes_authority_control_v5_vs_Hyprland_NOT_RUN;wrong_target_isolation_not_focused_rejection_and_no_wrong_window_delivery_supported_vs_Hyprland_lacks_equivalent_API;replaceable_presentation_worker_recovery_preserving_inner_session_and_PIDs_supported_vs_Hyprland_compositor_kill_loses_inner_session";
+        let capability_losses = "Hyprland_nested_reference_includes_full_desktop_compositor_stack_while_Pikes_candidate_is_minimal_core_only_no_Omarchy_shell_or_adapter_in_either;Hyprland_launches_via_private_dbus_run_session_which_is_included_in_its_compositor_memory_and_startup;nested_Hyprland_reference_inner_foot_launch_uses_hyprctl_dispatch_chunk_overhead_while_Pikes_spawns_foot_directly";
+        self.set("comparison_capability_wins", capability_wins);
+        self.set("comparison_capability_losses", capability_losses);
+        emit("comparison_capability", &format!("wins={capability_wins}"));
+        emit(
+            "comparison_capability",
+            &format!("losses={capability_losses}"),
+        );
+    }
+
+    fn compute_comparison(&mut self, records: &[TrialRecord], trials: u64) {
+        let requested = trials as usize;
+        let executed = records.len();
+        let ref_pass = records
+            .iter()
+            .filter(|r| r.reference_status == "PASS")
+            .count();
+        let pikes_pass = records.iter().filter(|r| r.pikes_status == "PASS").count();
+        let paired_count = records
+            .iter()
+            .filter(|r| r.reference_status == "PASS" && r.pikes_status == "PASS")
+            .count();
+        self.set("trials_requested", requested.to_string());
+        self.set("trials_completed", executed.to_string());
+        self.set("trials_reference_pass", ref_pass.to_string());
+        self.set("trials_pikes_pass", pikes_pass.to_string());
+        self.set("trials_paired_complete", paired_count.to_string());
+        self.set("comparison_stats_method", STATS_METHOD);
+        self.set_capability_counts_and_notes(records);
+        let pikes_failed = records.iter().any(|r| r.pikes_status != "PASS");
+        if executed != requested
+            || ref_pass != requested
+            || pikes_pass != requested
+            || paired_count != requested
+        {
+            let status = if pikes_failed {
+                "NOT_RUN_PIKES_FAILED"
+            } else {
+                "NOT_RUN_INCOMPLETE_PAIRS"
+            };
+            let reason = format!(
+                "trials_requested={requested} trials_completed={executed} trials_reference_pass={ref_pass} trials_pikes_pass={pikes_pass} trials_paired_complete={paired_count}; no aggregate ratios or numeric wins/losses computed"
+            );
+            self.set("comparison_status", status);
+            self.set("comparison_reason", sanitize(&reason, 500));
+            self.set("comparison_ratios", "none_incomplete_pairs");
+            self.set("comparison_wins_numeric", "none_incomplete_pairs_no_claims");
             self.set(
-                "comparison_losses",
-                "reference_not_available_no_numeric_comparison_claimed",
+                "comparison_losses_numeric",
+                "none_incomplete_pairs_no_claims",
             );
             emit(
                 "comparison",
                 &format!(
-                    "status=NOT_RUN_REFERENCE_{status} reason=reference_candidate_did_not_complete;no_ratios_or_win_loss_claims_computed;pikes_baseline_only"
+                    "status={status} scope=SAME_QEMU_TCG_GUEST_REPEATED_ALTERNATING_TRIALS trials_requested={requested} trials_completed={executed} trials_reference_pass={ref_pass} trials_pikes_pass={pikes_pass} trials_paired_complete={paired_count} reason=no_aggregate_ratio_or_win_loss_claims;see_trial_lines_and_tsv"
                 ),
             );
             return;
         }
+
         let mut ratios = Vec::new();
         let mut wins = Vec::new();
         let mut losses = Vec::new();
-        let pairs: [(&str, &str, &str, &str); 11] = [
-            (
-                "startup_total",
-                "pikes_startup_total_ms",
-                "hyprland_startup_total_ms",
-                "lower_ms",
-            ),
-            (
-                "startup_outer",
-                "pikes_startup_outer_ms",
-                "hyprland_startup_outer_ms",
-                "lower_ms",
-            ),
-            (
-                "visible_total_rss",
-                "pikes_visible_total_rss_kib",
-                "hyprland_visible_total_rss_kib",
-                "lower_kib",
-            ),
-            (
-                "visible_compositor_rss",
-                "pikes_visible_compositor_rss_kib",
-                "hyprland_visible_compositor_rss_kib",
-                "lower_kib",
-            ),
-            (
-                "visible_compositor_pss",
-                "pikes_visible_compositor_pss_kib",
-                "hyprland_visible_compositor_pss_kib",
-                "lower_kib",
-            ),
-            (
-                "visible_idle_cpu_ms",
-                "pikes_visible_idle_cpu_ms",
-                "hyprland_visible_idle_cpu_ms",
-                "lower_ms",
-            ),
-            (
-                "visible_uinput_task_ms",
-                "pikes_visible_uinput_task_ms",
-                "hyprland_visible_uinput_task_ms",
-                "lower_ms",
-            ),
-            (
-                "hidden_total_rss",
-                "pikes_hidden_total_rss_kib",
-                "hyprland_hidden_total_rss_kib",
-                "lower_kib",
-            ),
-            (
-                "hidden_compositor_pss",
-                "pikes_hidden_compositor_pss_kib",
-                "hyprland_hidden_compositor_pss_kib",
-                "lower_kib",
-            ),
-            (
-                "hidden_idle_cpu_ms",
-                "pikes_hidden_idle_cpu_ms",
-                "hyprland_hidden_idle_cpu_ms",
-                "lower_ms",
-            ),
-            (
-                "hidden_total_pss",
-                "pikes_hidden_total_pss_kib",
-                "hyprland_hidden_total_pss_kib",
-                "lower_kib",
-            ),
-        ];
-        for (label, pk, hk, kind) in pairs {
-            let (Some(p), Some(h)) = (self.get_u64(pk), self.get_u64(hk)) else {
+        for (label, pk, hk, kind) in COMPARISON_METRICS {
+            let mut pv = Vec::with_capacity(paired_count);
+            let mut hv = Vec::with_capacity(paired_count);
+            let mut missing = false;
+            for rec in records {
+                if rec.reference_status != "PASS" || rec.pikes_status != "PASS" {
+                    continue;
+                }
+                match (trial_u64(rec, pk), trial_u64(rec, hk)) {
+                    (Some(p), Some(h)) => {
+                        pv.push(p as f64);
+                        hv.push(h as f64);
+                    }
+                    _ => {
+                        missing = true;
+                        break;
+                    }
+                }
+            }
+            if missing || pv.len() != paired_count {
+                self.set(
+                    &format!("aggregate_{label}"),
+                    "NOT_RUN_missing_metric_values",
+                );
                 ratios.push(format!("{label}=NOT_RUN"));
+                emit(
+                    "aggregate",
+                    &format!(
+                        "metric={label} kind={kind} n={} status=NOT_RUN_missing_metric_values",
+                        pv.len()
+                    ),
+                );
+                continue;
+            }
+            let (Some(ps), Some(hs)) = (compute_stats(&pv), compute_stats(&hv)) else {
+                self.set(&format!("aggregate_{label}"), "NOT_RUN_no_samples");
+                ratios.push(format!("{label}=NOT_RUN"));
+                emit(
+                    "aggregate",
+                    &format!("metric={label} kind={kind} n=0 status=NOT_RUN_no_samples"),
+                );
                 continue;
             };
+            let deltas: Vec<f64> = pv.iter().zip(hv.iter()).map(|(p, h)| p - h).collect();
+            let ds = compute_stats(&deltas);
+            let mut ratio_vals = Vec::new();
+            let mut zero_denom = 0usize;
+            for (p, h) in pv.iter().zip(hv.iter()) {
+                if *h > 0.0 {
+                    ratio_vals.push(*p / *h);
+                } else {
+                    zero_denom += 1;
+                }
+            }
+            let rs = compute_stats(&ratio_vals);
+            self.set_stat_metrics(&format!("aggregate_{label}_pikes"), &ps);
+            self.set_stat_metrics(&format!("aggregate_{label}_hyprland"), &hs);
+            let (dm, dmean, dmin, dmax) = match &ds {
+                Some(s) => (
+                    fmt_num(s.median),
+                    fmt_num(s.mean),
+                    fmt_num(s.min),
+                    fmt_num(s.max),
+                ),
+                None => (
+                    "NOT_RUN".to_string(),
+                    "NOT_RUN".to_string(),
+                    "NOT_RUN".to_string(),
+                    "NOT_RUN".to_string(),
+                ),
+            };
+            self.set(&format!("aggregate_{label}_delta_n"), ps.n.to_string());
+            self.set(&format!("aggregate_{label}_delta_median"), dm.clone());
+            self.set(&format!("aggregate_{label}_delta_mean"), dmean.clone());
+            self.set(&format!("aggregate_{label}_delta_min"), dmin.clone());
+            self.set(&format!("aggregate_{label}_delta_max"), dmax.clone());
+            self.set(&format!("delta_pikes_minus_hyprland_{label}"), dm.clone());
+            let (pr_n, pr_med, pr_min, pr_max) = match &rs {
+                Some(r) => (
+                    r.n,
+                    format!("{:.3}", r.median),
+                    format!("{:.3}", r.min),
+                    format!("{:.3}", r.max),
+                ),
+                None => (
+                    0,
+                    "NOT_RUN_denominator_zero".to_string(),
+                    "NOT_RUN_denominator_zero".to_string(),
+                    "NOT_RUN_denominator_zero".to_string(),
+                ),
+            };
             self.set(
-                &format!("delta_pikes_minus_hyprland_{label}"),
-                format!("{}", p as i64 - h as i64),
+                &format!("aggregate_{label}_ratio_paired_n"),
+                pr_n.to_string(),
             );
-            if h == 0 {
+            self.set(
+                &format!("aggregate_{label}_ratio_paired_median"),
+                pr_med.clone(),
+            );
+            self.set(
+                &format!("aggregate_{label}_ratio_paired_min"),
+                pr_min.clone(),
+            );
+            self.set(
+                &format!("aggregate_{label}_ratio_paired_max"),
+                pr_max.clone(),
+            );
+            self.set(
+                &format!("aggregate_{label}_ratio_zero_denom_trials"),
+                zero_denom.to_string(),
+            );
+            let median_ratio = if hs.median > 0.0 {
+                Some(ps.median / hs.median)
+            } else {
+                None
+            };
+            let ratio_of_medians_s = match median_ratio {
+                Some(r) => format!("{r:.3}"),
+                None => "NOT_RUN_denominator_zero".to_string(),
+            };
+            self.set(
+                &format!("aggregate_{label}_ratio_of_medians"),
+                ratio_of_medians_s.clone(),
+            );
+            if hs.median == 0.0 {
                 self.set(
                     &format!("ratio_pikes_hyprland_{label}"),
                     "NOT_RUN_denominator_zero",
                 );
-                ratios.push(format!(
-                    "{label}=pikes:{p} hyprland:{h} ratio:NOT_RUN_denominator_zero {kind}"
-                ));
-                if p > 0 {
+                if ps.median > 0.0 {
                     losses.push(format!(
-                        "{label}(pikes:{p}>hyprland:0,ratio_undefined_denominator_zero)"
+                        "{label}(pikes_median:{}>hyprland_median:0,ratio_undefined_denominator_zero)",
+                        fmt_num(ps.median)
                     ));
                 }
-                continue;
+            } else {
+                self.set(
+                    &format!("ratio_pikes_hyprland_{label}"),
+                    ratio_of_medians_s.clone(),
+                );
+                if let Some(r) = median_ratio {
+                    if ps.median < hs.median {
+                        wins.push(format!("{label}({r:.3}x)"));
+                    } else if ps.median > hs.median {
+                        losses.push(format!("{label}({r:.3}x)"));
+                    }
+                }
             }
-            let ratio = p as f64 / h as f64;
-            self.set(
-                &format!("ratio_pikes_hyprland_{label}"),
-                format!("{ratio:.3}"),
+            ratios.push(format!(
+                "{label}=pikes_median:{} hyprland_median:{} ratio_of_medians:{} {kind}",
+                fmt_num(ps.median),
+                fmt_num(hs.median),
+                ratio_of_medians_s
+            ));
+            emit(
+                "aggregate",
+                &format!(
+                    "metric={label} kind={kind} n={} pikes_median={} pikes_mean={} pikes_p95={} pikes_min={} pikes_max={} pikes_sd={} hyprland_median={} hyprland_mean={} hyprland_p95={} hyprland_min={} hyprland_max={} hyprland_sd={} delta_median={dm} delta_mean={dmean} delta_min={dmin} delta_max={dmax} ratio_of_medians={ratio_of_medians_s} paired_ratio_n={pr_n} paired_ratio_median={pr_med} paired_ratio_min={pr_min} paired_ratio_max={pr_max} zero_denom_trials={zero_denom}",
+                    ps.n,
+                    fmt_num(ps.median),
+                    fmt_num(ps.mean),
+                    fmt_num(ps.p95),
+                    fmt_num(ps.min),
+                    fmt_num(ps.max),
+                    fmt_num(ps.sd),
+                    fmt_num(hs.median),
+                    fmt_num(hs.mean),
+                    fmt_num(hs.p95),
+                    fmt_num(hs.min),
+                    fmt_num(hs.max),
+                    fmt_num(hs.sd),
+                ),
             );
-            let line = format!("{label}=pikes:{p} hyprland:{h} ratio:{ratio:.3} {kind}");
-            ratios.push(line);
-            if p < h {
-                wins.push(format!("{label}({ratio:.3}x)"));
-            } else if p > h {
-                losses.push(format!("{label}({ratio:.3}x)"));
-            }
         }
-        // Qualitative capability differences (never presented as numeric wins).
-        let capability_wins = "hidden_target_bound_task_supported_by_pikes_authority_control_v5_vs_Hyprland_NOT_RUN;wrong_target_isolation_not_focused_rejection_and_no_wrong_window_delivery_supported_vs_Hyprland_lacks_equivalent_API;replaceable_presentation_worker_recovery_preserving_inner_session_and_PIDs_supported_vs_Hyprland_compositor_kill_loses_inner_session";
-        let capability_losses = "Hyprland_nested_reference_includes_full_desktop_compositor_stack_while_Pikes_candidate_is_minimal_core_only_no_Omarchy_shell_or_adapter_in_either;Hyprland_launches_via_private_dbus_run_session_which_is_included_in_its_compositor_memory_and_startup;nested_Hyprland_reference_inner_foot_launch_uses_hyprctl_dispatch_chunk_overhead_while_Pikes_spawns_foot_directly";
+        let wins_s = if wins.is_empty() {
+            "none".to_string()
+        } else {
+            wins.join(";")
+        };
+        let losses_s = if losses.is_empty() {
+            "none".to_string()
+        } else {
+            losses.join(";")
+        };
         self.set("comparison_status", "COMPARED_QEMU_TCG_SYNTHETIC");
         self.set("comparison_ratios", ratios.join(";"));
-        self.set("comparison_wins_numeric", wins.join(";"));
-        self.set("comparison_losses_numeric", losses.join(";"));
-        self.set("comparison_capability_wins", capability_wins);
-        self.set("comparison_capability_losses", capability_losses);
+        self.set("comparison_wins_numeric", wins_s.clone());
+        self.set("comparison_losses_numeric", losses_s.clone());
         emit(
             "comparison",
             &format!(
-                "status=COMPARED_QEMU_TCG_SYNTHETIC scope=SAME_QEMU_TCG_GUEST_SAME_PARENT_HYPRLAND_0.57.2_SAME_UINPUT_LLVMPIPE_SINGLE_INNER_FOOT_SMALL_SAMPLE note=ratios_are_pikes_over_hyprland_synthetic_guest_numbers_not_native_performance ratios={} numeric_wins={} numeric_losses={} capability_wins={capability_wins} capability_losses={capability_losses}",
-                ratios.join(";"),
-                if wins.is_empty() { "none".to_string() } else { wins.join(";") },
-                if losses.is_empty() { "none".to_string() } else { losses.join(";") }
+                "status=COMPARED_QEMU_TCG_SYNTHETIC scope=SAME_QEMU_TCG_GUEST_SAME_PARENT_HYPRLAND_0.57.2_SAME_UINPUT_LLVMPIPE_ONE_INNER_FOOT_REPEATED_ALTERNATING_TRIALS trials_requested={requested} trials_paired_complete={paired_count} order=alternating stats=median_primary_p95_nearest_rank_sd_population ratio=ratio_of_medians note=ratios_are_pikes_over_hyprland_synthetic_guest_numbers_not_native_performance numeric_wins={wins_s} numeric_losses={losses_s}"
             ),
         );
     }
@@ -4474,6 +5083,7 @@ pub fn run_bench_cli(args: &[String]) -> Result<(), String> {
         ready: ready_path,
         seed,
         max_seconds,
+        trials,
     } = parse_args(args)?;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let runtime = exe
@@ -4508,15 +5118,18 @@ pub fn run_bench_cli(args: &[String]) -> Result<(), String> {
             100
         }
     };
+    let trial_base = base.clone();
     let mut bench = Bench {
         exe,
         runtime,
         base,
+        trial_base,
         artifacts,
         fifo,
         started: Instant::now(),
         max_seconds,
         seed,
+        trials,
         metrics: BTreeMap::new(),
         clk_tck,
         parent_wl,
@@ -4547,10 +5160,12 @@ pub fn run_bench_cli(args: &[String]) -> Result<(), String> {
         "nested_browser",
         "NOT_RUN_unavailable_in_compat_guest_layer",
     );
+    bench.set("trials", trials.to_string());
+    bench.set("trials_requested", trials.to_string());
     emit(
         "bench_start",
         &format!(
-            "pid={} seed={seed} max_seconds={max_seconds} parent_display={:?} runtime={:?} artifacts={:?} scope=guest_qemu_tcg_llvmpipe_synthetic_only no_host_devices=yes no_physical_gpu=yes",
+            "pid={} seed={seed} max_seconds={max_seconds} trials={trials} parent_display={:?} runtime={:?} artifacts={:?} scope=guest_qemu_tcg_llvmpipe_synthetic_only no_host_devices=yes no_physical_gpu=yes",
             std::process::id(),
             bench.parent_wl,
             bench.runtime,
@@ -4558,63 +5173,194 @@ pub fn run_bench_cli(args: &[String]) -> Result<(), String> {
         ),
     );
 
-    // Phase 0 / reference: probe and (if feasible) measure nested Hyprland
-    // first, so any reference blockage is visible before the Pikes baseline.
-    bench.reference_phase();
-    bench.expired("pikes phase")?;
-    let pikes_res = bench.pikes_phase();
-    if pikes_res.is_ok() {
-        bench.compute_comparison();
-    } else {
-        bench.set("comparison_status", "NOT_RUN_PIKES_FAILED");
+    let globals = bench.metrics.clone();
+    let mut records: Vec<TrialRecord> = Vec::new();
+    let mut suite_fail: Option<String> = None;
+
+    for idx in 0..(trials as usize) {
+        let trial_no = idx + 1;
+        let reference_first = idx % 2 == 0;
+        let order = if reference_first {
+            "reference_first"
+        } else {
+            "pikes_first"
+        };
+        if let Err(e) = bench.expired(&format!("trial {trial_no}/{trials} start")) {
+            suite_fail = Some(format!(
+                "suite max_seconds exhausted before trial {trial_no}/{trials}: {e}; completed_trials={}",
+                records.len()
+            ));
+            break;
+        }
+        bench.metrics = globals.clone();
+        if let Err(e) = bench.begin_trial(idx, trials) {
+            suite_fail = Some(format!(
+                "trial {trial_no}/{trials} setup failed: {e}; completed_trials={}",
+                records.len()
+            ));
+            break;
+        }
+        let mut reference_timeout: Option<String> = None;
+        let pikes_res: Result<(), String> = if reference_first {
+            bench.reference_phase();
+            bench.settle_parent_clean(&format!("trial {trial_no} after reference"));
+            let res = match bench.expired(&format!("trial {trial_no}/{trials} pikes phase")) {
+                Ok(()) => bench.pikes_phase(),
+                Err(e) => Err(e),
+            };
+            bench.settle_parent_clean(&format!("trial {trial_no} after pikes"));
+            res
+        } else {
+            let res = match bench.expired(&format!("trial {trial_no}/{trials} pikes phase")) {
+                Ok(()) => bench.pikes_phase(),
+                Err(e) => Err(e),
+            };
+            if res.is_ok() {
+                bench.settle_parent_clean(&format!("trial {trial_no} after pikes"));
+                match bench.expired(&format!("trial {trial_no}/{trials} reference phase")) {
+                    Ok(()) => {
+                        bench.reference_phase();
+                        if bench
+                            .metrics
+                            .get("reference_reason")
+                            .is_some_and(|r| r.contains("max_seconds exceeded"))
+                        {
+                            reference_timeout = Some(
+                                "bench max_seconds exceeded during reference phase".to_string(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        bench.set("reference_status", "FAIL");
+                        bench.set(
+                            "reference_reason",
+                            sanitize(&format!("not started: {e}"), 500),
+                        );
+                        reference_timeout = Some(e);
+                    }
+                }
+                bench.settle_parent_clean(&format!("trial {trial_no} after reference"));
+            } else {
+                bench.settle_parent_clean(&format!("trial {trial_no} after failed pikes"));
+            }
+            res
+        };
+        let pikes_status = if pikes_res.is_ok() { "PASS" } else { "FAIL" };
+        let pikes_error = pikes_res
+            .as_ref()
+            .err()
+            .map(|e| sanitize(e, 500))
+            .unwrap_or_default();
+        let trial_metrics: BTreeMap<String, String> = bench
+            .metrics
+            .iter()
+            .filter(|(k, v)| globals.get(*k) != Some(*v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let reference_status = bench
+            .metrics
+            .get("reference_status")
+            .cloned()
+            .unwrap_or_else(|| "NOT_RUN".to_string());
+        let record = TrialRecord {
+            index: trial_no,
+            order: order.to_string(),
+            reference_status,
+            pikes_status: pikes_status.to_string(),
+            pikes_error,
+            metrics: trial_metrics,
+        };
+        Bench::emit_trial_record(&record);
+        records.push(record);
+        bench.metrics = globals.clone();
+        if let Err(e) = pikes_res {
+            suite_fail = Some(format!(
+                "trial {trial_no}/{trials} nested Pikes candidate failed: {e}; completed_trials={}",
+                records.len()
+            ));
+            break;
+        }
+        if let Some(e) = reference_timeout {
+            suite_fail = Some(format!(
+                "suite max_seconds exhausted during trial {trial_no}/{trials} reference phase: {e}; completed_trials={}",
+                records.len()
+            ));
+            break;
+        }
     }
-    let (status, reason) = match &pikes_res {
-        Ok(()) => (
-            "PASS",
-            format!(
-                "nested Pikes baseline measured and nested Hyprland reference status={}; comparison_status={}",
-                bench
-                    .metrics
-                    .get("reference_status")
-                    .cloned()
-                    .unwrap_or_else(|| "NOT_RUN".to_string()),
-                bench
-                    .metrics
-                    .get("comparison_status")
-                    .cloned()
-                    .unwrap_or_else(|| "NOT_RUN".to_string())
-            ),
-        ),
-        Err(e) => ("FAIL", format!("nested Pikes candidate failed: {e}")),
+
+    bench.metrics = globals.clone();
+    let executed = records.len();
+    let ref_pass = records
+        .iter()
+        .filter(|r| r.reference_status == "PASS")
+        .count();
+    let pikes_pass = records.iter().filter(|r| r.pikes_status == "PASS").count();
+    let paired = records
+        .iter()
+        .filter(|r| r.reference_status == "PASS" && r.pikes_status == "PASS")
+        .count();
+    let suite_ref_status = if executed == trials as usize && ref_pass == trials as usize {
+        "PASS"
+    } else if executed == 0 {
+        "NOT_RUN"
+    } else {
+        "INCOMPLETE"
+    };
+    bench.set("reference_status", suite_ref_status);
+    bench.set(
+        "reference_last_status",
+        records
+            .last()
+            .map(|r| r.reference_status.clone())
+            .unwrap_or_else(|| "NOT_RUN".to_string()),
+    );
+    bench.compute_comparison(&records, trials);
+    let comparison_status = bench
+        .metrics
+        .get("comparison_status")
+        .cloned()
+        .unwrap_or_else(|| "NOT_RUN".to_string());
+    let status = if suite_fail.is_some() { "FAIL" } else { "PASS" };
+    let reason = if let Some(err) = &suite_fail {
+        format!("nested bench failed: {err}; comparison_status={comparison_status}")
+    } else {
+        format!(
+            "repeated alternating paired nested trials completed: trials_requested={trials} trials_completed={executed} trials_reference_pass={ref_pass} trials_pikes_pass={pikes_pass} trials_paired_complete={paired}; reference_status={suite_ref_status} comparison_status={comparison_status}"
+        )
     };
     bench.set("status", status);
     bench.set("reason", sanitize(&reason, 500));
-    let result_json = if pikes_res.is_ok() {
-        "{\"pikes\":\"PASS\",\"reference\":\"see metrics.reference_status\",\"comparison\":\"see metrics.comparison_status\"}".to_string()
+    let pikes_label = if executed > 0 && pikes_pass == executed {
+        "PASS"
     } else {
-        "{\"pikes\":\"FAIL\",\"reference\":\"see metrics.reference_status\",\"comparison\":\"NOT_RUN_PIKES_FAILED\"}".to_string()
+        "FAIL"
     };
-    bench.write_receipt(status, &reason, &result_json);
-    if pikes_res.is_ok() {
+    let result_json = format!(
+        "{{\"suite_status\":\"{status}\",\"pikes\":\"{pikes_label}\",\"trials_requested\":{trials},\"trials_completed\":{executed},\"trials_reference_pass\":{ref_pass},\"trials_pikes_pass\":{pikes_pass},\"trials_paired_complete\":{paired},\"reference_status\":\"{suite_ref_status}\",\"comparison_status\":\"{comparison_status}\"}}"
+    );
+    bench.write_receipt(status, &reason, &result_json, &records);
+    let counts = format!(
+        "trials_requested={trials} trials_completed={executed} trials_reference_pass={ref_pass} trials_pikes_pass={pikes_pass} trials_paired_complete={paired} reference_status={suite_ref_status} comparison_status={comparison_status}"
+    );
+    if status == "PASS" {
         emit(
             "summary",
             &format!(
-                "seed={seed} status=PASS pikes_result=PASS reference_status={} comparison_status={} scope=guest_qemu_tcg_llvmpipe_synthetic_only non_claims={}",
-                bench.metrics.get("reference_status").cloned().unwrap_or_default(),
-                bench.metrics.get("comparison_status").cloned().unwrap_or_default(),
-                NON_CLAIMS
+                "seed={seed} status=PASS pikes_result={pikes_label} {counts} scope=guest_qemu_tcg_llvmpipe_synthetic_only non_claims={NON_CLAIMS}"
             ),
         );
         emit("result", "PASS");
+        Ok(())
     } else {
         emit(
             "summary",
-            &format!("seed={seed} status=FAIL reason={}", sanitize(&reason, 300)),
+            &format!(
+                "seed={seed} status=FAIL pikes_result={pikes_label} {counts} reason={}",
+                sanitize(&reason, 300)
+            ),
         );
         emit("result", "FAIL");
-    }
-    match pikes_res {
-        Ok(()) => Ok(()),
-        Err(e) => Err(e),
+        Err(suite_fail.unwrap_or_else(|| reason.clone()))
     }
 }
