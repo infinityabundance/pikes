@@ -1,13 +1,17 @@
 //! Bounded real-toolkit application/agent-workload court (ignored; run via
 //! `./lab/run real-apps-court`).
 //!
-//! Compiles two tiny real Wayland clients offline inside the pinned lab image
-//! (real GTK3 3.24.52 C fixture and real Qt6 6.12.1 Widgets C++ fixture) into a
-//! writable runtime directory and drives them through real Wayland
-//! connections to the production Pikes software-headless authority. The apps
-//! write their own bounded state logs as the independent oracle; Pikes only
-//! observes them through the authorized capture/input primitives and standard
-//! inspect/control queries.
+//! Compiles three tiny real Wayland clients offline inside the pinned lab image
+//! (real GTK3 3.24.52 C fixture, real Qt6 6.12.1 Widgets C++ fixture and a real
+//! GTK3 + gtk-layer-shell 0.10.1 layer-shell bar fixture) into a writable
+//! runtime directory and drives them through real Wayland connections to the
+//! production Pikes software-headless authority. The apps write their own
+//! bounded state logs as the independent oracle; Pikes only observes them
+//! through the authorized capture/input primitives, synthetic layer input and
+//! standard inspect/control queries. The GTK3 + gtk-layer-shell bar exercises
+//! panel menus, a nested submenu, null-buffer popup lifecycle, popup grab
+//! focus/pointer routing and presentation-worker SIGKILL recovery while its
+//! menu and submenu are open.
 //!
 //! Scope: software-headless presentation, real toolkit client processes.
 //! Explicitly NOT Chromium/Firefox/Electron, NOT parent-hidden/nested, NOT
@@ -26,11 +30,13 @@ use common::capture::{
     array_field, assert_capture_error, bool_field, capture_raw, capture_request_json, fnv1a64,
     parse_ppm_p6, str_field, u64_field, CaptureReply,
 };
-use common::{LockFixtureClient, SessionProc};
+use common::{parse_layer_layout, parse_usable_area, LockFixtureClient, SessionProc};
 use pikes::core::control::{
     validate_response_envelope, ControlAction, ControlCommand, InputAction, InspectTarget,
     JsonValue,
 };
+use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use pikes::output::OutputHeader;
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
@@ -41,6 +47,16 @@ const GTK_APP_ID: &str = "pikes-gtk-fixture";
 const QT_APP_ID: &str = "pikes-qt-fixture";
 const GTK_APP_SRC: &str = include_str!("fixtures/gtk_app.c");
 const QT_APP_SRC: &str = include_str!("fixtures/qt_app.cpp");
+const GTK_LAYER_BAR_SRC: &str = include_str!("fixtures/gtk_layer_bar.c");
+const GTK_LAYER_BAR_NAMESPACE_LEN: usize = 19;
+const LAYER_KIND_TOP: u32 = 2;
+const BAR_ANCHORS_TOP_SIDES: u32 = 1 | 4 | 8;
+const KEYBOARD_ON_DEMAND: u32 = 2;
+const KEY_ESC: u32 = 1;
+const BAR_BG_COL: [u8; 4] = [0x40, 0x30, 0x20, 0xFF];
+const BAR_BUTTON_COL: [u8; 4] = [0x32, 0x7D, 0x2E, 0xFF];
+const MENU_BG_COL: [u8; 4] = [0x4F, 0x38, 0x20, 0xFF];
+const ROOT_BG_COL: [u8; 4] = [0x20, 0x18, 0x10, 0xFF];
 
 const BTN_LEFT: u32 = 272;
 const MOD_SHIFT: u32 = 1;
@@ -465,8 +481,11 @@ fn assert_capture_error_in(sess: &SessionProc, window_id: u64, codes: &[&str]) {
 }
 
 fn pkg_version(package: &str) -> String {
+    let packages: Vec<&str> = package.split_whitespace().collect();
+    let mut args = vec!["--modversion"];
+    args.extend(packages.iter().copied());
     let output = Command::new("pkg-config")
-        .args(["--modversion", package])
+        .args(&args)
         .output()
         .unwrap_or_else(|e| panic!("run pkg-config --modversion {package}: {e}"));
     assert!(
@@ -474,12 +493,19 @@ fn pkg_version(package: &str) -> String {
         "pkg-config --modversion {package} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 fn pkg_args(package: &str, mode: &str) -> Vec<String> {
+    let mut args = vec![mode.to_string()];
+    args.extend(package.split_whitespace().map(str::to_string));
     let output = Command::new("pkg-config")
-        .args([mode, package])
+        .args(&args)
         .output()
         .unwrap_or_else(|e| panic!("run pkg-config {mode} {package}: {e}"));
     assert!(
@@ -989,6 +1015,469 @@ fn assert_no_raw_leak(sess: &SessionProc, forbidden: &[&str]) {
             );
         }
     }
+}
+
+fn pixel(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
+    let i = (y * OUTPUT_WIDTH as usize + x) * 4;
+    [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+}
+
+fn region_all(pixels: &[u8], x0: usize, x1: usize, y0: usize, y1: usize, color: [u8; 4]) -> bool {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if pixel(pixels, x, y) != color {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn count_color(pixels: &[u8], x0: usize, x1: usize, y0: usize, y1: usize, color: [u8; 4]) -> usize {
+    let mut count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if pixel(pixels, x, y) == color {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn bar_band_ok(pixels: &[u8]) -> bool {
+    region_all(pixels, 0, 16, 0, 24, BAR_BG_COL)
+        && region_all(pixels, 120, 320, 0, 24, BAR_BG_COL)
+        && count_color(pixels, 16, 116, 0, 24, BAR_BUTTON_COL) >= 800
+}
+
+fn bar_pixels_ok(pixels: &[u8]) -> bool {
+    bar_band_ok(pixels) && region_all(pixels, 0, 320, 24, 240, ROOT_BG_COL)
+}
+
+fn popup_color_ok(pixels: &[u8], layer: &SceneLayerInfo, color: [u8; 4], divisor: usize) -> bool {
+    if layer.x < 0 || layer.y < 0 {
+        return false;
+    }
+    let x0 = layer.x as usize;
+    let y0 = layer.y as usize;
+    let x1 = (layer.x + layer.tile_w as i64).min(i64::from(OUTPUT_WIDTH)) as usize;
+    let y1 = (layer.y + layer.tile_h as i64).min(i64::from(OUTPUT_HEIGHT)) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let area = (x1 - x0) * (y1 - y0);
+    count_color(pixels, x0, x1, y0, y1, color) * divisor >= area
+}
+
+fn wait_output_stable<F: FnMut(&[u8]) -> bool>(
+    sess: &SessionProc,
+    min_epoch: u64,
+    timeout: Duration,
+    mut accept: F,
+    what: &str,
+) -> (OutputHeader, Vec<u8>) {
+    let deadline = Instant::now() + timeout;
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        if quiet {
+            if let Some((header, pixels)) = sess.read_output() {
+                if header.epoch >= min_epoch && header.seq > 0 && accept(&pixels) {
+                    if last.as_ref() == Some(&pixels) {
+                        return (header, pixels);
+                    }
+                    last = Some(pixels);
+                } else {
+                    last = None;
+                }
+            }
+        } else {
+            last = None;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for stable output {what}; status={status:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SceneLayerInfo {
+    stack_index: u64,
+    surface: String,
+    kind: String,
+    x: i64,
+    y: i64,
+    tile_w: u64,
+    tile_h: u64,
+    src_w: u64,
+    src_h: u64,
+    window_id: Option<u64>,
+}
+
+fn scene_layers(sess: &SessionProc) -> Vec<SceneLayerInfo> {
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    array_field(&scene, "layers")
+        .iter()
+        .map(|layer| SceneLayerInfo {
+            stack_index: layer
+                .field("stack_index")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            surface: layer
+                .field("surface")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("-")
+                .to_string(),
+            kind: layer
+                .field("kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("-")
+                .to_string(),
+            x: layer.field("x").and_then(JsonValue::as_i64).unwrap_or(0),
+            y: layer.field("y").and_then(JsonValue::as_i64).unwrap_or(0),
+            tile_w: layer
+                .field("tile_width")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            tile_h: layer
+                .field("tile_height")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            src_w: layer
+                .field("src_width")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            src_h: layer
+                .field("src_height")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            window_id: layer.field("window_id").and_then(JsonValue::as_u64),
+        })
+        .collect()
+}
+
+fn scene_summary(layers: &[SceneLayerInfo]) -> String {
+    layers
+        .iter()
+        .map(|layer| {
+            format!(
+                "stack={}:surface={}:kind={}:rect={},{}:{}x{}:src={}x{}",
+                layer.stack_index,
+                layer.surface,
+                layer.kind,
+                layer.x,
+                layer.y,
+                layer.tile_w,
+                layer.tile_h,
+                layer.src_w,
+                layer.src_h
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn wait_scene_layers<F: FnMut(&[SceneLayerInfo]) -> bool>(
+    sess: &SessionProc,
+    mut pred: F,
+    timeout: Duration,
+    what: &str,
+) -> Vec<SceneLayerInfo> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let layers = scene_layers(sess);
+        if pred(&layers) {
+            return layers;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for scene {what}; layers={}",
+                scene_summary(&layers)
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn parse_key_u32(line: &str, key: &str) -> u32 {
+    let needle = format!("{key}=");
+    line.split_whitespace()
+        .find_map(|token| token.strip_prefix(&needle))
+        .unwrap_or_else(|| panic!("missing {key} in {line:?}"))
+        .parse()
+        .unwrap_or_else(|_| panic!("bad {key} in {line:?}"))
+}
+
+fn parse_key_i32(line: &str, key: &str) -> i32 {
+    let needle = format!("{key}=");
+    line.split_whitespace()
+        .find_map(|token| token.strip_prefix(&needle))
+        .unwrap_or_else(|| panic!("missing {key} in {line:?}"))
+        .parse()
+        .unwrap_or_else(|_| panic!("bad {key} in {line:?}"))
+}
+
+#[derive(Clone, Debug)]
+struct LogAllocation {
+    w: u32,
+    h: u32,
+    items: Vec<(i32, i32, u32, u32)>,
+}
+
+fn parse_alloc_line(line: &str) -> LogAllocation {
+    let w = parse_key_u32(line, "w");
+    let h = parse_key_u32(line, "h");
+    let mut items: Vec<(usize, (i32, i32, u32, u32))> = Vec::new();
+    for token in line.split_whitespace() {
+        let Some(rest) = token.strip_prefix('i') else {
+            continue;
+        };
+        let Some((index_text, coords)) = rest.split_once('=') else {
+            continue;
+        };
+        let Ok(index) = index_text.parse::<usize>() else {
+            continue;
+        };
+        let parts: Vec<&str> = coords.split(',').collect();
+        assert_eq!(parts.len(), 4, "bad item allocation {token:?} in {line:?}");
+        let values: Vec<i32> = parts
+            .iter()
+            .map(|part| {
+                part.parse::<i32>()
+                    .unwrap_or_else(|_| panic!("bad alloc coord {part:?} in {line:?}"))
+            })
+            .collect();
+        assert!(
+            values[0] >= 0 && values[1] >= 0 && values[2] > 0 && values[3] > 0,
+            "invalid item allocation {token:?} in {line:?}"
+        );
+        items.push((
+            index,
+            (values[0], values[1], values[2] as u32, values[3] as u32),
+        ));
+    }
+    items.sort_by_key(|(index, _)| *index);
+    let mut out = Vec::new();
+    for (expected, (index, rect)) in items.into_iter().enumerate() {
+        assert_eq!(index, expected, "non-contiguous item indices in {line:?}");
+        out.push(rect);
+    }
+    LogAllocation { w, h, items: out }
+}
+
+fn format_items(alloc: &LogAllocation) -> String {
+    alloc
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, (x, y, w, h))| format!("i{index}={x},{y},{w},{h}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn wait_log_prefix_count(
+    app: &mut AppProc,
+    prefix: &str,
+    min_count: usize,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let lines: Vec<String> = app
+            .log_text()
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .map(str::to_string)
+            .collect();
+        if lines.len() >= min_count {
+            return lines.last().expect("matching log line").clone();
+        }
+        if !app.alive() {
+            panic!(
+                "app {} exited waiting for {min_count} x prefix {prefix:?}; log={:?} err={:?} out={:?}",
+                app.pid,
+                app.log_text(),
+                app.err_text(),
+                app.out_text()
+            );
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for {min_count} x prefix {prefix:?}; log={:?} err={:?} out={:?}",
+                app.log_text(),
+                app.err_text(),
+                app.out_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn synth_ctl_ok(sess: &SessionProc, command: &str) -> String {
+    let response = sess.ctl(command);
+    assert!(
+        response.starts_with("ok"),
+        "ctl {command:?} failed: {response}"
+    );
+    response
+}
+
+fn synth_move(sess: &SessionProc, x: i32, y: i32) -> String {
+    let response = synth_ctl_ok(sess, &format!("synthetic-pointer-move {x} {y}"));
+    assert!(
+        response.contains("applied"),
+        "synthetic-pointer-move {x} {y} unexpected: {response}"
+    );
+    response
+}
+
+fn synth_button(sess: &SessionProc, button: u32, pressed: bool) -> String {
+    let state = if pressed { "pressed" } else { "released" };
+    synth_ctl_ok(sess, &format!("synthetic-pointer-button {button} {state}"))
+}
+
+fn synth_click(sess: &SessionProc, x: i32, y: i32) {
+    let _ = synth_move(sess, x, y);
+    thread::sleep(Duration::from_millis(10));
+    let press = synth_button(sess, BTN_LEFT, true);
+    assert!(
+        press.contains("applied") || press.contains("consumed"),
+        "button press at ({x},{y}) unexpected: {press}"
+    );
+    thread::sleep(Duration::from_millis(10));
+    let release = synth_button(sess, BTN_LEFT, false);
+    assert!(
+        release.contains("applied") || release.contains("consumed") || release.contains("no-focus"),
+        "button release at ({x},{y}) unexpected: {release}"
+    );
+    thread::sleep(Duration::from_millis(10));
+}
+
+fn synth_key_tap(sess: &SessionProc, keycode: u32) -> String {
+    let press = synth_ctl_ok(sess, &format!("synthetic-key {keycode} pressed"));
+    assert!(
+        press.contains("applied") || press.contains("consumed"),
+        "key press {keycode} unexpected: {press}"
+    );
+    thread::sleep(Duration::from_millis(10));
+    let release = synth_ctl_ok(sess, &format!("synthetic-key {keycode} released"));
+    // A press consumed to dismiss a grabbing popup (Escape) never enters the
+    // held-key set, so its paired release is legitimately ignored.
+    assert!(
+        release.contains("applied")
+            || release.contains("consumed")
+            || release.contains("no-focus")
+            || release.contains("ignored"),
+        "key release {keycode} unexpected: {release}"
+    );
+    press
+}
+
+fn item_center(scene: &SceneLayerInfo, alloc: &LogAllocation, index: usize) -> (i32, i32) {
+    let Some(&(x, y, w, h)) = alloc.items.get(index) else {
+        panic!("missing item {index} in {alloc:?}");
+    };
+    assert!(
+        x >= 0 && y >= 0 && x + w as i32 <= alloc.w as i32 && y + h as i32 <= alloc.h as i32,
+        "item {index} outside menu allocation: alloc={alloc:?}"
+    );
+    let center_x = scene.x + i64::from(x) + i64::from(w) / 2;
+    let center_y = scene.y + i64::from(y) + i64::from(h) / 2;
+    (
+        i32::try_from(center_x).expect("item center x"),
+        i32::try_from(center_y).expect("item center y"),
+    )
+}
+
+fn assert_submenu_constrained(submenu: &SceneLayerInfo, menu: &SceneLayerInfo) {
+    assert!(
+        submenu.x >= 0 && submenu.y >= 0,
+        "submenu outside output origin: {submenu:?}"
+    );
+    assert!(
+        submenu.x + submenu.tile_w as i64 <= i64::from(OUTPUT_WIDTH),
+        "submenu not constrained to output width: menu={menu:?} submenu={submenu:?}"
+    );
+    assert!(
+        submenu.y + submenu.tile_h as i64 <= i64::from(OUTPUT_HEIGHT),
+        "submenu not constrained to output height: menu={menu:?} submenu={submenu:?}"
+    );
+    let raw_right = menu.x + menu.tile_w as i64;
+    assert!(
+        raw_right + submenu.tile_w as i64 > i64::from(OUTPUT_WIDTH),
+        "fixture geometry must require right-edge constraint resolution: menu={menu:?} submenu={submenu:?}"
+    );
+}
+
+fn open_real_menu(
+    sess: &SessionProc,
+    bar: &mut AppProc,
+    bar_key: &str,
+    button_point: (i32, i32),
+    map_count: usize,
+) -> (SceneLayerInfo, LogAllocation) {
+    let _ = synth_move(sess, button_point.0, button_point.1);
+    sess.wait_status(
+        |s| s.get("pointer_focus").is_some_and(|v| v == bar_key),
+        T,
+        "pointer over GTK layer bar Menu button",
+    );
+    synth_click(sess, button_point.0, button_point.1);
+    wait_log_line_count(bar, "menu-mapped", map_count, LOG_T);
+    let geometry_line = wait_log_prefix_count(bar, "menu-geometry ", map_count, LOG_T);
+    let alloc = parse_alloc_line(&geometry_line);
+    assert_eq!(alloc.items.len(), 2, "menu geometry line={geometry_line}");
+    assert!(alloc.w >= 140, "menu width too small: {geometry_line}");
+    let scene = wait_scene_layers(
+        sess,
+        |layers| {
+            layers.len() == 2
+                && layers[0].surface == bar_key
+                && layers[1].surface != bar_key
+                && layers[1].window_id.is_none()
+                && layers[1].stack_index > layers[0].stack_index
+                && layers[1].tile_w == u64::from(alloc.w)
+                && layers[1].tile_h == u64::from(alloc.h)
+        },
+        T,
+        "real GTK layer menu popup scene",
+    );
+    let layer = scene[1].clone();
+    assert!(
+        layer.x >= 0 && layer.y >= 24,
+        "menu popup must drop below the top bar: {layer:?}"
+    );
+    assert!(
+        layer.x + layer.tile_w as i64 <= i64::from(OUTPUT_WIDTH)
+            && layer.y + layer.tile_h as i64 <= i64::from(OUTPUT_HEIGHT),
+        "menu popup outside output: {layer:?}"
+    );
+    let menu_key = layer.surface.clone();
+    sess.wait_status(
+        |s| {
+            s.get("pointer_focus").is_some_and(|v| v == &menu_key)
+                && s.get("keyboard_focus").is_some_and(|v| v == &menu_key)
+        },
+        T,
+        "grabbing menu popup owns pointer/keyboard focus",
+    );
+    wait_quiet(sess, "real GTK layer menu presented");
+    let _ = wait_output_stable(
+        sess,
+        1,
+        T,
+        |pixels| bar_band_ok(pixels) && popup_color_ok(pixels, &layer, MENU_BG_COL, 3),
+        "real GTK layer menu pixels",
+    );
+    (layer, alloc)
 }
 
 fn write_artifact(name: &str, summary: &str) {
@@ -1834,5 +2323,688 @@ fn real_apps_court_matrix_summary() {
     );
     gtk.terminate();
     qt.terminate();
+    sess.quit();
+}
+
+#[ignore = "run via ./lab/run real-apps-court (bounded real GTK3/Qt6 software-headless court)"]
+#[test]
+fn real_gtk_layer_shell_bar_menu_submenu_recovery() {
+    let started = Instant::now();
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+
+    let fixture_dir = sess.runtime_dir.join("fixtures");
+    let bar_bin = compile_fixture(
+        &fixture_dir,
+        "gtk_layer_bar.c",
+        GTK_LAYER_BAR_SRC,
+        "pikes-gtk-layer-bar",
+        "gcc",
+        "gtk-layer-shell-0 gtk+-3.0",
+        &[],
+    );
+    let gtk_version = pkg_version("gtk+-3.0");
+    let gls_version = pkg_version("gtk-layer-shell-0");
+    println!(
+        "real-apps-court: layer-bar toolkits gtk3={gtk_version} gtk-layer-shell={gls_version}"
+    );
+
+    let mut bar = spawn_app(&sess, &bar_bin, "gtk_layer_bar", AppKind::Gtk);
+    wait_log_line(&mut bar, "ready", APP_T);
+
+    // Real layer bar configure/ack/map in the authority layer layout.
+    let deadline = Instant::now() + APP_T;
+    let (bar_status, bar_entry, bar_key) = loop {
+        let status = sess.status();
+        let layout = parse_layer_layout(&status).unwrap_or_default();
+        if status.get("phase").is_some_and(|v| v == "running")
+            && status.get("accepted_connections").is_some_and(|v| v == "1")
+            && status.get("active_connections").is_some_and(|v| v == "1")
+            && layout.len() == 1
+            && parse_usable_area(&status).ok() == Some((0, 24, 320, 216))
+        {
+            let entry = layout[0].clone();
+            // gtk-layer-shell requests width 0 for left+right anchored layer
+            // surfaces (compositor owns the width); the fixture's GTK default
+            // and allocation are 320x24 and Pikes configures 320x24 here.
+            if entry.layer == LAYER_KIND_TOP
+                && entry.anchors == BAR_ANCHORS_TOP_SIDES
+                && entry.req_w == 0
+                && entry.req_h == 24
+                && entry.exclusive_zone == 24
+                && entry.keyboard == KEYBOARD_ON_DEMAND
+                && entry.x == 0
+                && entry.y == 0
+                && entry.width == 320
+                && entry.height == 24
+                && entry.mapped
+                && entry.initial_configured
+                && entry.configured
+                && entry.acked_serial == Some(entry.serial)
+                && entry.namespace_len == GTK_LAYER_BAR_NAMESPACE_LEN
+            {
+                let key = entry.key();
+                break (status, entry, key);
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for real GTK layer bar mapped; status={status:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(bar_status["layer_count"], "1");
+    assert_eq!(bar_status["layer_mapped"], "1");
+    assert_eq!(bar_status["layer_configured"], "1");
+    assert_eq!(bar_status["usable_area"], "0,24,320,216");
+
+    let bar_cfg_line = wait_log_prefix_count(&mut bar, "bar-configured ", 1, LOG_T);
+    assert_eq!(
+        parse_key_u32(&bar_cfg_line, "w"),
+        320,
+        "line={bar_cfg_line}"
+    );
+    assert_eq!(parse_key_u32(&bar_cfg_line, "h"), 24, "line={bar_cfg_line}");
+    let bar_alloc_line = wait_log_prefix_count(&mut bar, "bar-allocation ", 1, LOG_T);
+    assert_eq!(
+        parse_key_u32(&bar_alloc_line, "x"),
+        0,
+        "line={bar_alloc_line}"
+    );
+    assert_eq!(
+        parse_key_u32(&bar_alloc_line, "y"),
+        0,
+        "line={bar_alloc_line}"
+    );
+    assert_eq!(
+        parse_key_u32(&bar_alloc_line, "w"),
+        320,
+        "line={bar_alloc_line}"
+    );
+    assert_eq!(
+        parse_key_u32(&bar_alloc_line, "h"),
+        24,
+        "line={bar_alloc_line}"
+    );
+    let button_alloc_line = wait_log_prefix_count(&mut bar, "button-allocation ", 1, LOG_T);
+    let button_x = parse_key_i32(&button_alloc_line, "x");
+    let button_y = parse_key_i32(&button_alloc_line, "y");
+    let button_w = parse_key_u32(&button_alloc_line, "w");
+    let button_h = parse_key_u32(&button_alloc_line, "h");
+    assert_eq!(
+        (button_x, button_y, button_w, button_h),
+        (16, 0, 100, 24),
+        "button allocation line={button_alloc_line}"
+    );
+    let button_point = (
+        button_x + button_w as i32 / 2,
+        button_y + button_h as i32 / 2,
+    );
+
+    // Independent output-pixel oracle for the bar band and empty root below.
+    let (_, bar_only) = wait_output_stable(&sess, 1, T, bar_pixels_ok, "GTK layer bar pixels");
+    let initial_scene = wait_scene_layers(
+        &sess,
+        |layers| {
+            layers.len() == 1
+                && layers[0].surface == bar_key
+                && layers[0].kind == "top"
+                && layers[0].x == 0
+                && layers[0].y == 0
+                && layers[0].tile_w == 320
+                && layers[0].tile_h == 24
+        },
+        T,
+        "GTK layer bar scene",
+    );
+    let bar_scene_layer = initial_scene[0].clone();
+    bar.assert_alive("initial GTK layer bar map");
+
+    // --- Scenario 1: open menu, open real submenu, activate Sub B ---
+    let (menu_layer, menu_alloc) = open_real_menu(&sess, &mut bar, &bar_key, button_point, 1);
+    let menu_key = menu_layer.surface.clone();
+    let (more_x, more_y) = item_center(&menu_layer, &menu_alloc, 1);
+    let _ = synth_move(&sess, more_x, more_y);
+    thread::sleep(Duration::from_millis(20));
+    synth_click(&sess, more_x, more_y);
+    wait_log_line_count(&mut bar, "submenu-mapped", 1, LOG_T);
+    let submenu_geom_line = wait_log_prefix_count(&mut bar, "submenu-geometry ", 1, LOG_T);
+    let submenu_alloc = parse_alloc_line(&submenu_geom_line);
+    assert_eq!(
+        submenu_alloc.items.len(),
+        2,
+        "submenu geometry line={submenu_geom_line}"
+    );
+    assert!(
+        submenu_alloc.w >= 180,
+        "submenu width too small: {submenu_geom_line}"
+    );
+    let both_scene = wait_scene_layers(
+        &sess,
+        |layers| {
+            layers.len() == 3
+                && layers[0].surface == bar_key
+                && layers[1].surface == menu_key
+                && layers[2].surface != menu_key
+                && layers[2].surface != bar_key
+                && layers[2].window_id.is_none()
+                && layers[2].stack_index > layers[1].stack_index
+                && layers[2].tile_w == u64::from(submenu_alloc.w)
+                && layers[2].tile_h == u64::from(submenu_alloc.h)
+        },
+        T,
+        "real GTK layer submenu popup scene",
+    );
+    let submenu_layer = both_scene[2].clone();
+    let submenu_key = submenu_layer.surface.clone();
+    assert_submenu_constrained(&submenu_layer, &menu_layer);
+    let _ = sess.wait_status(
+        |s| {
+            let pointer = s.get("pointer_focus").map(String::as_str);
+            let keyboard = s.get("keyboard_focus").map(String::as_str);
+            let focused = |focus: Option<&str>| {
+                focus == Some(menu_key.as_str()) || focus == Some(submenu_key.as_str())
+            };
+            focused(pointer) && focused(keyboard) && pointer == keyboard
+        },
+        T,
+        "submenu/popup grab pointer-keyboard focus routing",
+    );
+    wait_quiet(&sess, "real GTK layer submenu presented");
+    let (_, submenu_pixels) = wait_output_stable(
+        &sess,
+        1,
+        T,
+        |pixels| {
+            bar_band_ok(pixels)
+                && popup_color_ok(pixels, &menu_layer, MENU_BG_COL, 4)
+                && popup_color_ok(pixels, &submenu_layer, MENU_BG_COL, 5)
+        },
+        "real GTK layer menu+submenu pixels",
+    );
+    assert_ne!(submenu_pixels, bar_only);
+
+    let (sub_b_x, sub_b_y) = item_center(&submenu_layer, &submenu_alloc, 1);
+    let _ = synth_move(&sess, sub_b_x, sub_b_y);
+    synth_click(&sess, sub_b_x, sub_b_y);
+    wait_log_line(&mut bar, "submenu-activated=sub-b", LOG_T);
+    wait_log_line(&mut bar, "submenu-closed", LOG_T);
+    wait_log_line(&mut bar, "menu-closed", LOG_T);
+    let _ = wait_scene_layers(
+        &sess,
+        |layers| {
+            layers.len() == 1
+                && layers[0].surface == bar_key
+                && layers[0].kind == "top"
+                && layers[0].tile_w == 320
+                && layers[0].tile_h == 24
+        },
+        T,
+        "scene back to layer bar only after submenu activation",
+    );
+    let closed_scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    assert_eq!(u64_field(&closed_scene, "visible_count"), 1);
+    assert_eq!(u64_field(&closed_scene, "retained_count"), 1);
+    assert_eq!(u64_field(&closed_scene, "hidden_retained"), 0);
+    wait_quiet(&sess, "submenu item activation closed popups");
+    let (_, after_submenu_pixels) = wait_output_stable(
+        &sess,
+        1,
+        T,
+        bar_pixels_ok,
+        "bar-only pixels after submenu activation",
+    );
+    assert_eq!(
+        after_submenu_pixels, bar_only,
+        "popup pixels remained after submenu activation"
+    );
+    let reverted = sess.wait_status(
+        |s| {
+            let pointer = s.get("pointer_focus").map(String::as_str);
+            let keyboard = s.get("keyboard_focus").map(String::as_str);
+            keyboard == Some(bar_key.as_str())
+                && pointer != Some(menu_key.as_str())
+                && pointer != Some(submenu_key.as_str())
+        },
+        T,
+        "input reverts to layer bar after menu close",
+    );
+    assert_eq!(reverted["keys_down"], "0");
+    assert_eq!(reverted["modifiers_active"], "0");
+    let _ = synth_move(&sess, 200, 12);
+    let _ = sess.wait_status(
+        |s| {
+            s.get("pointer_focus").is_some_and(|v| v == &bar_key)
+                && s.get("keyboard_focus").is_some_and(|v| v == &bar_key)
+        },
+        T,
+        "pointer focus on layer bar after menu close",
+    );
+    // No popup resurrection over the former popup area or on bar interaction.
+    let mapped_before = log_count(&bar, "menu-mapped");
+    let _ = synth_move(
+        &sess,
+        (menu_layer.x + menu_layer.tile_w as i64 / 2) as i32,
+        (menu_layer.y + menu_layer.tile_h as i64 / 2) as i32,
+    );
+    thread::sleep(Duration::from_millis(80));
+    let _ = synth_move(&sess, 200, 12);
+    synth_click(&sess, 200, 12);
+    wait_quiet(&sess, "layer bar background click");
+    assert_eq!(
+        log_count(&bar, "menu-mapped"),
+        mapped_before,
+        "popup resurrected on bar interaction"
+    );
+    let _ = wait_scene_layers(
+        &sess,
+        |layers| layers.len() == 1 && layers[0].surface == bar_key,
+        T,
+        "scene remains layer bar only after bar interaction",
+    );
+    let (_, after_bar_click_pixels) = wait_output_stable(
+        &sess,
+        1,
+        T,
+        bar_pixels_ok,
+        "bar-only pixels after bar background click",
+    );
+    assert_eq!(after_bar_click_pixels, bar_only);
+
+    // --- Scenario 2: Escape dismissal/null-buffer lifecycle ---
+    let (menu_layer_2, _menu_alloc_2) = open_real_menu(&sess, &mut bar, &bar_key, button_point, 2);
+    let escape_press = synth_key_tap(&sess, KEY_ESC);
+    assert!(
+        escape_press.contains("consumed"),
+        "Escape must dismiss the grabbing layer popup: {escape_press}"
+    );
+    wait_log_line_count(&mut bar, "menu-closed", 2, LOG_T);
+    let _ = wait_scene_layers(
+        &sess,
+        |layers| {
+            layers.len() == 1
+                && layers[0].surface == bar_key
+                && layers[0].kind == "top"
+                && layers[0].tile_w == 320
+                && layers[0].tile_h == 24
+        },
+        T,
+        "scene back to layer bar only after Escape",
+    );
+    wait_quiet(&sess, "Escape dismissed layer menu");
+    let (_, after_escape_pixels) =
+        wait_output_stable(&sess, 1, T, bar_pixels_ok, "bar-only pixels after Escape");
+    assert_eq!(
+        after_escape_pixels, bar_only,
+        "Escape left stale popup pixels"
+    );
+    let after_escape_status = sess.wait_status(
+        |s| {
+            s.get("pointer_focus").is_some_and(|v| v == &bar_key)
+                && s.get("keyboard_focus").is_some_and(|v| v == &bar_key)
+        },
+        T,
+        "focus restored to layer bar after Escape",
+    );
+    assert_ne!(after_escape_status["keyboard_focus"], menu_layer_2.surface);
+    assert_ne!(after_escape_status["pointer_focus"], menu_layer_2.surface);
+    assert_eq!(after_escape_status["keys_down"], "0");
+    assert_eq!(after_escape_status["modifiers_active"], "0");
+
+    // --- Scenario 3: first-level real menu item activation (One) ---
+    let (menu_layer_3, menu_alloc_3) = open_real_menu(&sess, &mut bar, &bar_key, button_point, 3);
+    let (one_x, one_y) = item_center(&menu_layer_3, &menu_alloc_3, 0);
+    let _ = synth_move(&sess, one_x, one_y);
+    synth_click(&sess, one_x, one_y);
+    wait_log_line(&mut bar, "menu-activated=one", LOG_T);
+    wait_log_line_count(&mut bar, "menu-closed", 3, LOG_T);
+    let _ = wait_scene_layers(
+        &sess,
+        |layers| layers.len() == 1 && layers[0].surface == bar_key,
+        T,
+        "scene back to layer bar only after menu item activation",
+    );
+    wait_quiet(&sess, "menu item One activated");
+    let (_, after_one_pixels) = wait_output_stable(
+        &sess,
+        1,
+        T,
+        bar_pixels_ok,
+        "bar-only pixels after menu item activation",
+    );
+    assert_eq!(after_one_pixels, bar_only);
+
+    // --- Scenario 4: outside click consumes press and dismisses popup ---
+    let (_menu_layer_4, _menu_alloc_4) = open_real_menu(&sess, &mut bar, &bar_key, button_point, 4);
+    let _ = synth_move(&sess, 240, 200);
+    thread::sleep(Duration::from_millis(10));
+    let outside_press = synth_button(&sess, BTN_LEFT, true);
+    assert!(
+        outside_press.contains("consumed"),
+        "outside press should be consumed by popup dismissal: {outside_press}"
+    );
+    let _ = synth_button(&sess, BTN_LEFT, false);
+    wait_log_line_count(&mut bar, "menu-closed", 4, LOG_T);
+    let _ = wait_scene_layers(
+        &sess,
+        |layers| layers.len() == 1 && layers[0].surface == bar_key,
+        T,
+        "scene back to layer bar only after outside click",
+    );
+    wait_quiet(&sess, "outside click dismissed layer menu");
+    let (_, after_outside_pixels) = wait_output_stable(
+        &sess,
+        1,
+        T,
+        bar_pixels_ok,
+        "bar-only pixels after outside click",
+    );
+    assert_eq!(after_outside_pixels, bar_only);
+    assert_eq!(log_count(&bar, "menu-mapped"), 4);
+
+    // --- Scenario 5: worker SIGKILL with real submenu open, then recover ---
+    let (menu_layer_5, menu_alloc_5) = open_real_menu(&sess, &mut bar, &bar_key, button_point, 5);
+    let (more5_x, more5_y) = item_center(&menu_layer_5, &menu_alloc_5, 1);
+    let _ = synth_move(&sess, more5_x, more5_y);
+    thread::sleep(Duration::from_millis(20));
+    synth_click(&sess, more5_x, more5_y);
+    wait_log_line_count(&mut bar, "submenu-mapped", 2, LOG_T);
+    let submenu_geom_line_5 = wait_log_prefix_count(&mut bar, "submenu-geometry ", 2, LOG_T);
+    let submenu_alloc_5 = parse_alloc_line(&submenu_geom_line_5);
+    assert_eq!(submenu_alloc_5.items.len(), 2);
+    let pre_kill_scene = wait_scene_layers(
+        &sess,
+        |layers| {
+            layers.len() == 3
+                && layers[0].surface == bar_key
+                && layers[1].surface == menu_layer_5.surface
+                && layers[2].surface != menu_layer_5.surface
+                && layers[2].surface != bar_key
+                && layers[2].window_id.is_none()
+                && layers[2].stack_index > layers[1].stack_index
+                && layers[2].tile_w == u64::from(submenu_alloc_5.w)
+                && layers[2].tile_h == u64::from(submenu_alloc_5.h)
+        },
+        T,
+        "real GTK layer submenu popup scene before worker kill",
+    );
+    let submenu_layer_5 = pre_kill_scene[2].clone();
+    assert_submenu_constrained(&submenu_layer_5, &menu_layer_5);
+    wait_quiet(&sess, "real GTK layer submenu presented before worker kill");
+    let (pre_kill_header, pre_kill_pixels) = wait_output_stable(
+        &sess,
+        1,
+        T,
+        |pixels| {
+            bar_band_ok(pixels)
+                && popup_color_ok(pixels, &menu_layer_5, MENU_BG_COL, 4)
+                && popup_color_ok(pixels, &submenu_layer_5, MENU_BG_COL, 5)
+        },
+        "real GTK layer menu+submenu pixels before worker kill",
+    );
+    let pre_kill_status = sess.status();
+    let epoch_before = sess.epoch();
+    let worker_before = sess.worker_pid();
+    let accepted_before = pre_kill_status["accepted_connections"].clone();
+    let active_before = pre_kill_status["active_connections"].clone();
+    let ids_before = pre_kill_status["active_connection_ids"].clone();
+    let bar_pid = bar.pid;
+    let ready_before = log_count(&bar, "ready");
+    assert_eq!(accepted_before, "1");
+    assert_eq!(active_before, "1");
+    assert_eq!(ready_before, 1);
+
+    sess.kill_worker(Signal::KILL);
+    let recovered_running = sess.wait_epoch_running(epoch_before + 1, T);
+    wait_quiet(&sess, "replacement worker running with open layer submenu");
+    assert_eq!(recovered_running["phase"], "running");
+    bar.assert_alive("worker kill recovery with open layer submenu");
+    assert_eq!(bar.pid, bar_pid, "GTK layer bar process replaced");
+    assert_eq!(
+        log_count(&bar, "ready"),
+        ready_before,
+        "GTK layer bar reconnected/restarted"
+    );
+    let worker_after = sess.worker_pid();
+    assert_ne!(
+        worker_after, worker_before,
+        "worker pid unchanged after SIGKILL"
+    );
+    let status_after = sess.status();
+    assert_eq!(status_after["accepted_connections"], accepted_before);
+    assert_eq!(status_after["active_connections"], active_before);
+    assert_eq!(status_after["active_connection_ids"], ids_before);
+    assert_eq!(status_after["layer_count"], "1");
+    assert_eq!(status_after["layer_mapped"], "1");
+    assert_eq!(status_after["layer_configured"], "1");
+    assert_eq!(status_after["usable_area"], "0,24,320,216");
+    let restored_scene = wait_scene_layers(
+        &sess,
+        |layers| layers == pre_kill_scene.as_slice(),
+        T,
+        "restored layer bar+menu+submenu scene after worker kill",
+    );
+    assert_eq!(restored_scene, pre_kill_scene);
+    let (restored_header, restored_pixels) = wait_output_stable(
+        &sess,
+        epoch_before + 1,
+        T,
+        |pixels| pixels == pre_kill_pixels.as_slice(),
+        "byte-exact restored layer bar+menu+submenu pixels after worker kill",
+    );
+    assert!(restored_header.epoch > pre_kill_header.epoch);
+    assert_eq!(restored_header.epoch, epoch_before + 1);
+    assert_eq!(
+        restored_pixels, pre_kill_pixels,
+        "restored layer popup pixels differ after worker kill"
+    );
+
+    let (recovered_sub_a_x, recovered_sub_a_y) = item_center(&submenu_layer_5, &submenu_alloc_5, 0);
+    let (recovered_sub_b_x, recovered_sub_b_y) = item_center(&submenu_layer_5, &submenu_alloc_5, 1);
+    let sub_a_before = log_count(&bar, "submenu-selected=sub-a");
+    let _ = synth_move(&sess, recovered_sub_a_x, recovered_sub_a_y);
+    wait_log_line_count(&mut bar, "submenu-selected=sub-a", sub_a_before + 1, LOG_T);
+    let _ = synth_move(&sess, recovered_sub_b_x, recovered_sub_b_y);
+    thread::sleep(Duration::from_millis(20));
+    synth_click(&sess, recovered_sub_b_x, recovered_sub_b_y);
+    wait_log_line_count(&mut bar, "submenu-activated=sub-b", 2, LOG_T);
+    wait_log_line_count(&mut bar, "submenu-closed", 2, LOG_T);
+    wait_log_line_count(&mut bar, "menu-closed", 5, LOG_T);
+    let _ = wait_scene_layers(
+        &sess,
+        |layers| {
+            layers.len() == 1
+                && layers[0].surface == bar_key
+                && layers[0].kind == "top"
+                && layers[0].tile_w == 320
+                && layers[0].tile_h == 24
+        },
+        T,
+        "scene back to layer bar only after recovery activation",
+    );
+    wait_quiet(&sess, "submenu item activation after worker recovery");
+    let (_, after_recovery_pixels) = wait_output_stable(
+        &sess,
+        epoch_before + 1,
+        T,
+        bar_pixels_ok,
+        "bar-only pixels after recovery activation",
+    );
+    assert_eq!(
+        after_recovery_pixels, bar_only,
+        "popup pixels remained after recovery activation"
+    );
+    let _ = synth_move(&sess, 200, 12);
+    let final_focus = sess.wait_status(
+        |s| {
+            s.get("pointer_focus").is_some_and(|v| v == &bar_key)
+                && s.get("keyboard_focus").is_some_and(|v| v == &bar_key)
+        },
+        T,
+        "input restored to layer bar after recovery activation",
+    );
+    assert_eq!(final_focus["phase"], "running");
+    assert_eq!(final_focus["keys_down"], "0");
+    assert_eq!(final_focus["modifiers_active"], "0");
+
+    // Bounded fixture log and closure counters.
+    assert_eq!(log_count(&bar, "menu-mapped"), 5);
+    assert_eq!(log_prefix_count(&bar, "menu-geometry "), 5);
+    assert_eq!(log_count(&bar, "submenu-mapped"), 2);
+    assert_eq!(log_prefix_count(&bar, "submenu-geometry "), 2);
+    assert_eq!(log_count(&bar, "menu-button-clicked"), 5);
+    assert_eq!(log_count(&bar, "menu-closed"), 5);
+    assert_eq!(log_count(&bar, "submenu-closed"), 2);
+    assert_eq!(log_count(&bar, "menu-activated=one"), 1);
+    assert_eq!(log_count(&bar, "submenu-activated=sub-b"), 2);
+    assert!(
+        bar.log_text().contains("menu-selected="),
+        "menu select log missing: {:?}",
+        bar.log_text()
+    );
+    assert!(
+        bar.log_text().contains("submenu-selected="),
+        "submenu select log missing: {:?}",
+        bar.log_text()
+    );
+    assert!(
+        bar.log_text().lines().count() < 256,
+        "GTK layer bar log not bounded: {} lines",
+        bar.log_text().lines().count()
+    );
+    let bar_err = bar.err_text();
+    assert!(
+        !bar_err.contains("Protocol error") && !bar_err.contains("Lost connection"),
+        "GTK layer bar stderr: {bar_err}"
+    );
+    assert!(!bar.log_text().contains("layer-init-failed"));
+    bar.assert_alive("final");
+
+    // Truthful status/inspect facts and no raw app metadata/pixel leak.
+    let workspace = inspect_workspace(&sess);
+    assert!(
+        array_field(&workspace, "windows").is_empty(),
+        "layer bar must not appear as a WM window: {workspace:?}"
+    );
+    let scene_raw = sess.control(
+        &ControlCommand::Inspect {
+            target: InspectTarget::Scene,
+        }
+        .render_request_json(),
+    );
+    assert!(!scene_raw.contains("P6\n"));
+    for needle in ["Sub A", "Sub B", "sub-b", "menu-activated=sub-b"] {
+        assert!(
+            !scene_raw.contains(needle),
+            "scene leaked raw app metadata {needle:?}: {scene_raw}"
+        );
+    }
+    assert_no_raw_leak(
+        &sess,
+        &[
+            "Sub A",
+            "Sub B",
+            "menu-activated=sub-b",
+            "submenu-activated=sub-b",
+        ],
+    );
+
+    let elapsed_ms = started.elapsed().as_millis();
+    let mut summary_lines = vec![
+        "test=real_gtk_layer_shell_bar_menu_submenu_recovery".to_string(),
+        "result=PASS".to_string(),
+        "backend=software-headless".to_string(),
+        "scope=real-gtk3-gtk-layer-shell-layer-bar".to_string(),
+        format!("toolkits=gtk3-{gtk_version}+gtk-layer-shell-{gls_version}"),
+        "fixture=unmodified GTK3 gtk-layer-shell layer bar compiled offline with gcc/pkg-config".to_string(),
+        "bar_namespace=pikes-gtk-layer-bar".to_string(),
+        format!(
+            "bar_layout=layer={}:anchors={}:req={}x{}:zone={}:keyboard={}:rect={},{},{}x{}:usable=0,24,320x216",
+            bar_entry.layer,
+            bar_entry.anchors,
+            bar_entry.req_w,
+            bar_entry.req_h,
+            bar_entry.exclusive_zone,
+            bar_entry.keyboard,
+            bar_entry.x,
+            bar_entry.y,
+            bar_entry.width,
+            bar_entry.height
+        ),
+        format!(
+            "bar_scene=surface={}:kind={}:x={}:y={}:tile={}x{}",
+            bar_scene_layer.surface,
+            bar_scene_layer.kind,
+            bar_scene_layer.x,
+            bar_scene_layer.y,
+            bar_scene_layer.tile_w,
+            bar_scene_layer.tile_h
+        ),
+        format!(
+            "menu_scene=surface={}:x={}:y={}:tile={}x{}:stack={}",
+            menu_layer.surface,
+            menu_layer.x,
+            menu_layer.y,
+            menu_layer.tile_w,
+            menu_layer.tile_h,
+            menu_layer.stack_index
+        ),
+        format!(
+            "menu_geometry=w={}:h={}:items={}",
+            menu_alloc.w,
+            menu_alloc.h,
+            format_items(&menu_alloc)
+        ),
+        format!(
+            "submenu_scene=surface={}:x={}:y={}:tile={}x{}:stack={}:constrained=yes",
+            submenu_layer.surface,
+            submenu_layer.x,
+            submenu_layer.y,
+            submenu_layer.tile_w,
+            submenu_layer.tile_h,
+            submenu_layer.stack_index
+        ),
+        format!(
+            "submenu_geometry=w={}:h={}:items={}",
+            submenu_alloc.w,
+            submenu_alloc.h,
+            format_items(&submenu_alloc)
+        ),
+        "activation=menu-activated=one,submenu-activated=sub-b".to_string(),
+        "dismissals=item-activation,escape,outside-click".to_string(),
+        "menu_opens=5:menu_closes=5:submenu_maps=2:submenu_closes=2".to_string(),
+        format!(
+            "worker_recovery=epoch {}->{}:worker_pid {}->{}:accepted_connections={}:active_connections={}:connection_ids={}",
+            epoch_before,
+            restored_header.epoch,
+            worker_before,
+            worker_after,
+            status_after["accepted_connections"],
+            status_after["active_connections"],
+            status_after["active_connection_ids"]
+        ),
+        "recovery_pixels=byte-exact:scene_restored=yes:connection_preserved=yes".to_string(),
+        format!(
+            "input_focus_after_close=pointer={}:keyboard={}",
+            final_focus["pointer_focus"], final_focus["keyboard_focus"]
+        ),
+        "journal_raw_leak=none:workspace_windows=0".to_string(),
+        "chromium=NOT_RUN".to_string(),
+        "firefox=NOT_RUN".to_string(),
+        "electron=NOT_RUN".to_string(),
+        "quickshell_omarchy_shell_menu=NOT_RUN".to_string(),
+        "nested_parent_hidden=NOT_RUN".to_string(),
+        "physical_gpu_presentation=NOT_RUN".to_string(),
+        format!("elapsed_ms={elapsed_ms}"),
+    ];
+    summary_lines.push(String::new());
+    let summary = summary_lines.join("\n");
+    write_artifact("layer-bar", &summary);
+    println!(
+        "real-apps-court: layer-bar PASS backend=software-headless toolkits=gtk3-{gtk_version}+gtk-layer-shell-{gls_version} bar=320x24 zone=24 menus=5 popup_layers=2 recovery_epoch={epoch_before}->{} elapsed_ms={elapsed_ms}",
+        restored_header.epoch
+    );
+    bar.terminate();
     sess.quit();
 }
