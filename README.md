@@ -64,7 +64,7 @@ authority-state/layout/presentation generations, bounded rollback history,
 session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
 `accepted`/`worker_confirmed`/`parent_acknowledged`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
-confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). D133 adds a bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture-client workload court (`./lab/run real-apps-court`, `tests/real_apps_court.rs`, offline-compiled C/C++ fixtures, software-headless; §44) covering form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale targets, lock rejection and log redaction; not Chromium/Firefox/Electron/nested/physical. D134–D135 add an optional pinned real unmodified Chromium 159.0.8154.112 browser layer (`./lab/run browser-image`, explicit network phase; primary/compat pins unchanged) and bounded offline court (`./lab/run browser-court`, `tests/browser_court.rs`, fixed local `file://` page, 320x240 software-headless; §45) covering startup/map/capture, target-bound form fill/submit, native `<select>` popup and custom menu, pinned `wl-paste`/`wl-copy` clipboard, animation, presentation-worker SIGKILL recovery, stale targets, lock rejection and redaction; a minimal bounded same-action selection-serial reuse (max 4) fixes real Chromium primary+clipboard ownership while popup grabs/focus-enter remain strictly single-use; no Firefox/Electron/general browser/GPU/nested/physical claim. Permanent architecture regression budgets
+confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). D133 adds a bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture-client workload court (`./lab/run real-apps-court`, `tests/real_apps_court.rs`, offline-compiled C/C++ fixtures, software-headless; §44) covering form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale targets, lock rejection and log redaction; not Chromium/Firefox/Electron/nested/physical. D134–D135 add an optional pinned real unmodified Chromium 159.0.8154.112 browser layer (`./lab/run browser-image`, explicit network phase; primary/compat pins unchanged) and bounded offline court (`./lab/run browser-court`, `tests/browser_court.rs`, fixed local `file://` page, 320x240 software-headless; §45) covering startup/map/capture, target-bound form fill/submit, native `<select>` popup and custom menu, pinned `wl-paste`/`wl-copy` clipboard, animation, presentation-worker SIGKILL recovery, stale targets, lock rejection and redaction; a minimal bounded same-action selection-serial reuse (max 4) fixes real Chromium primary+clipboard ownership while popup grabs/focus-enter remain strictly single-use; no Firefox/Electron/general browser/GPU/nested/physical claim. D136 adds a separate dedicated 100,000-recovery primitives campaign (`./lab/run primitives-campaign`, `tests/primitives_campaign.rs`; §46) across four new sub-courts (`primitive_input` 30,000, `primitive_capture` 25,000, `primitive_clipboard` 25,000, `primitive_lock_hidden` 20,000) exercising authorized/rejected target-bound input, capture authorization/fd ownership, clipboard serials/ownership, lock/hidden-workspace rejection and state preservation across worker kills; the existing `faults-extended` integrated 100,000 suite is unchanged and separately runnable; headless software-worker synthetic clients only, no physical GPU/DRM/nested/browser claim. Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference and repeated statistical
 performance targets) are documented in `docs/architecture-budget.md` and gated
@@ -2197,7 +2197,7 @@ host. There is no Python anywhere.
 ```sh
 ./lab/run doctor     # verify Docker, cgroup limits, host reserve, pins, isolation
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
-./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (394 passed + 38 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
+./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (394 passed + 39 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
 ./lab/run real-apps-court # D133 bounded offline-compiled real GTK3 3.24.52 + Qt6 6.12.1 fixture workload court (form/popup/clipboard/animation/worker-kill/stale-target/lock/redaction; software-headless; NOT Chromium/Firefox/nested/physical; timeout PIKES_REAL_APPS_COURT_TIMEOUT=420)
 ./lab/run browser-image [--force] # explicit bounded network phase: build/verify optional pinned Chromium 159.0.8154.112 browser layer on the primary image (primary/compat pins unchanged; no Python)
@@ -2220,6 +2220,8 @@ host. There is no Python anywhere.
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default), WM-enabled or integrated new-path suite (release; receipts)
+./lab/run primitives-campaign [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
+                     # dedicated 100,000-recovery primitives campaign (input 30k/capture 25k/clipboard 25k/lock-hidden 20k; new ignored court; release+lab-hooks; receipts; existing faults-extended suites unchanged)
 ./lab/run bench      # release benchmark + microbenchmarks + single/multi-window WM workload courts (17 tests, incl. workload15 large-workspace content/layout + attached adapter CPU)
 ./lab/run oom-court  # disposable 64 MiB cgroup OOM classification court
 ./lab/run reserve-selftest  # budget/headroom formula with mocked small hosts
@@ -2339,7 +2341,27 @@ receipts with per-court counters, WM coverage and integrated new-path hit
 counters under the artifact directory; `--max-seconds` stops after the
 current recovery with an `INCOMPLETE` non-zero receipt, and
 `PIKES_EXTENDED_TIMEOUT=7200` bounds each shard (`--timeout` overrides;
-`--debug` selects the debug profile). `./lab/run image` and
+`--debug` selects the debug profile). `./lab/run primitives-campaign` runs
+the separate dedicated **100,000-recovery** primitives campaign
+(`tests/primitives_campaign.rs`, `#[ignore]`, D136/§46) across four new
+sub-courts exercising the agent/clipboard/lock boundaries: `primitive_input`
+(30,000; authorized target-bound pointer/key actions, seeded rejections with no
+wrong-window delivery, paused-recovery delivery, stable ids/connections),
+`primitive_capture` (25,000; authorized hierarchy capture/fd ownership, stale/
+invalid/locked/hidden/recovering rejections, exact PPM oracle, post-recovery
+new epoch), `primitive_clipboard` (25,000; authorized input serials, focus
+offer refresh, exact fd payload transfer, bounded serial reuse, single-use
+focus-enter, owner disconnect/lock clearing, selection preserved across
+recovery) and `primitive_lock_hidden` (20,000; lock phases rejecting
+input/capture/selection, worker kill while engaging/locked, recovered-frame
+checks, unlock restore with fresh generation/serial, hidden workspace
+separation). Shards partition the 100,000 schedule deterministically
+(`PIKES_PRIMITIVES_SHARD`/`PIKES_PRIMITIVES_SHARDS`) and write
+`primitives-campaign-shard-<S>-of-<N>.json` receipts
+(`PIKES_ARTIFACT_DIR`; `--max-seconds` cap yields `INCOMPLETE` and non-zero exit);
+`PIKES_PRIMITIVES_CAMPAIGN_TIMEOUT=3600` bounds each shard. It uses headless
+software workers and synthetic Wayland clients only (no physical
+GPU/DRM/nested/browser/parent-hidden claim). `./lab/run image` and
 `./lab/run fetch` are the explicit
 limited-network phases;
 execution and tests run offline (`--network=none`) with 4 GiB RAM, zero swap,
@@ -2398,6 +2420,7 @@ tests/
   app_terminal.rs        # ignored M1.1 unmodified foot terminal court (run via ./lab/run app-court)
   real_apps_court.rs     # ignored D133 real GTK3/Qt6 fixture workload court (run via ./lab/run real-apps-court; fixtures gtk_app.c/qt_app.cpp compiled offline in lab)
   browser_court.rs       # ignored D134 real unmodified Chromium workload court (run via ./lab/run browser-court on the optional pinned browser layer; fixture chromium_page.html is a local file:// page)
+  primitives_campaign.rs # ignored D136 dedicated 100,000-recovery primitives campaign (input/capture/clipboard/lock-hidden; run via ./lab/run primitives-campaign; receipts/sharding)
   wm.rs                  # M1.2 minimal WM tiling/focus/workspace/configures/recovery integration tests
   wm_court.rs            # ignored M1.2 real-foot WM + worker-kill recovery court (run via ./lab/run wm-court)
   layer_shell.rs         # M1.3 deterministic SHM layer-shell protocol/stacking/zones/input/backpressure tests

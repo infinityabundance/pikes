@@ -9411,3 +9411,142 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   Chromium console/stderr artifacts contain app-side test page state; Pikes
   status/diagnose/journal/events/control responses stay redacted. Docs edits
   after final code/court runs were documentation-only.
+
+## Record: D136 dedicated extended primitives campaign (100,000 seeded recoveries across input/capture/clipboard/lock-hidden boundaries)
+
+- **Scope:** new ignored integration campaign `tests/primitives_campaign.rs`
+  and `./lab/run primitives-campaign` (contract §46, D136) running exactly
+  **100,000** seeded recoveries, one presentation-worker `SIGKILL`/recovery
+  per iteration, over four new sub-courts: `primitive_input` (30,000),
+  `primitive_capture` (25,000), `primitive_clipboard` (25,000),
+  `primitive_lock_hidden` (20,000). Long-lived session per sub-court; real
+  `SurfaceClient` Wayland clients, real authority path, headless software
+  presentation worker only. Existing `tests/faults_extended.rs` is unchanged.
+- **Lab/lint/format/test commands (serial, bounded, `./lab/run` only):**
+  - `./lab/run doctor` `doctor-1798463853` **PASS**.
+  - `./lab/run clippy` `clippy-1798464024` **PASS** (final; earlier iterations
+    fixed clippy/fmt diagnostics).
+  - `./lab/run fmt` / `fmt-fix` `fmt-1798464022` **PASS** (final).
+  - Bounded smoke `./lab/run primitives-campaign --shards 100 --shard 0
+    --max-seconds 120 --timeout 900` `primitives-campaign-1798464025`
+    **PASS 1,000/1,000** across all four courts (wall 14,857 ms, container
+    peak 318,443,520 B, pids peak 29, `oom_kill=0`; all branch counters hit).
+  - Full campaign, four serial shards
+    `./lab/run primitives-campaign --shards 4 --shard S --timeout 3600`
+    (`S=0..3`):
+    - `primitives-campaign-1798464056` S0/4 **PASS 25,000/25,000**, test wall
+      376,056 ms, container 376 s, peak 76,926,976 B, pids peak 10,
+      `oom_kill=0`.
+    - `primitives-campaign-1798464435` S1/4 **PASS 25,000/25,000**, wall
+      375,675 ms, container 375 s, peak 78,245,888 B, pids peak 10,
+      `oom_kill=0`.
+    - `primitives-campaign-1798464813` S2/4 **PASS 25,000/25,000**, wall
+      378,844 ms, container 379 s, peak 76,918,784 B, pids peak 10,
+      `oom_kill=0`.
+    - `primitives-campaign-1798465195` S3/4 **PASS 25,000/25,000**, wall
+      382,314 ms, container 382 s, peak 78,696,448 B, pids peak 10,
+      `oom_kill=0`.
+    - Union: `expected_recoveries=100,000`, `completed_recoveries=100,000`,
+      `remaining_recoveries=0`, `status=PASS` on all four receipts;
+      `forbidden_frames_total=0`, `reconnect_events_total=0`,
+      `raw_leak_events_total=0`, `wrong_target_events_total=0`,
+      `stale_completion_accepts_total=0`.
+  - `./lab/run test` `test-1798465598` **PASS**: **394 passed, 0 failed,
+    39 ignored** (previous 38 ignored + new ignored `primitives_campaign`).
+  - Existing-suite no-regression smoke `./lab/run faults-extended --suite
+    integrated --shards 100 --shard 0 --max-seconds 120 --timeout 900`
+    `faults-extended-1798465655` **PASS 1,000/1,000**, wall 4,596 ms,
+    `forbidden_frames_total=0` (`tests/faults_extended.rs` unmodified).
+- **Aggregate exercised branches (sum across 4 shards, all PASS):**
+  - `primitive_input`: idle kills 20,579 / active kills 1,880 / paused kills
+    3,796 / pre-ready paused kills 3,745; paused-recovery actions 7,541;
+    post-recovery verified 30,000; stale pre-kill rejects 30,000; authorized
+    pointer clicks 42,250 / keys 8,778 / moves 5,957 / axes 3,015; rejects
+    stale_session 3,045 / stale_layout 3,006 / unknown_window 2,906 /
+    invalid_target 5,878 / not_focused 3,091 / unsupported_version 2,940 /
+    invalid_action 3,078 / invalid_request 2,973; hidden-workspace checks and
+    rejects 3,083; journal redaction checks 118.
+  - `primitive_capture`: idle kills 17,165 / active kills 1,582 / paused kills
+    3,188 / pre-ready paused kills 3,065; captures ok 50,195 (all
+    `fresh_worker`); recovering-worker `capture_unavailable` 6,253; rejects
+    stale_session 6,086 / stale_layout 6,068 / unknown_window 3,451 /
+    window_gone 391 / invalid_target 3,017 / invalid_request 2,998 /
+    unsupported_version 2,989 / locked 390; hidden-workspace captures and
+    hidden input rejects 3,125; no-leak checks 195; stale-completion checks
+    50,000.
+  - `primitive_clipboard`: idle kills 15,617 / active kills 3,176 / paused
+    kills 3,100 / pre-ready paused kills 3,107; serial sets 25,000 (primary
+    sets 25,000); bounded reuse ok 3,126 / over-bound silent rejects 1,563;
+    focus-offer refreshes 24,805; fd payload transfers 3,645 clipboard
+    (1,368 primary) totaling 156,888 exact bytes; wrong-connection rejects
+    1,562 / wrong-seat rejects 196; owner-disconnect clears 196; focus-enter
+    accepts 195 / single-use rejects 195; lock clears 195 / locked set rejects
+    390; preserved across recovery 24,805; post-unlock fresh 195 / stale
+    rejects 195; no-leak checks 98; lock-state preserved 195.
+  - `primitive_lock_hidden`: idle kills 14,999 / paused kills 5,001; lock
+    cycles 20,000; engaging checks 20,000 / locked checks 20,000; kills during
+    engaging 4,032 / locked 15,968; input rejects 35,968; capture rejects
+    35,968; clipboard clears 20,000 / rejects 35,968 / sets 20,000; state
+    preserved 20,000; unlocks 20,000; post-unlock inputs 20,000 / captures
+    20,000 / fresh selection 20,000; stale post-unlock rejects 40,000
+    generation + 20,000 selection; hidden checks/captures/input rejects
+    13,206 (hidden commits 2,053); forbidden-frame checks 26,085; unlock frame
+    checks 20,000.
+- **Per-court shard detail (wall ms; latencies µs p50/p95/p99/max; FD bounds;
+  RSS KiB min–max span/growth):**
+  - S0: input wall 136,362, detect 435/796/1045/1262, recover
+    4108/8486/8649/8889, verify 3662/7665/7874/8103, FD 18–18, RSS
+    5920–7844 (span 1924, growth 748); capture wall 120,779, detect
+    435/786/834/983, recover 1037/2123/2210/2454, verify 596/1343/1579/1749,
+    FD 15–15, RSS 6132–7256 (1124/768); clipboard wall 98,568, detect
+    449/797/856/80240, recover 2117/4309/4571/82083, verify
+    1673/3499/3784/9492, FD 18–18, RSS 6372–8236 (1864/896); lock_hidden wall
+    51,942, detect 457/1140/1554/11821, recover 1227/2321/2774/12626, verify
+    769/1221/1519/6024, FD 18–18, RSS 6368–7460 (1092/288).
+  - S1: input wall 136,247, detect 435/797/1089/8539, recover
+    4103/8480/8672/29454, verify 3660/7662/7880/23646, FD 18–18, RSS
+    6240–7716 (1476/404); capture wall 120,774, detect 434/784/823/1101,
+    recover 1035/2115/2189/2536, verify 594/1332/1433/1719, FD 15–15, RSS
+    6036–7168 (1132/636); clipboard wall 105,504, detect 443/789/840/1219,
+    recover 2106/4257/4520/8985, verify 1667/3463/3754/8095, FD 18–18, RSS
+    6360–8368 (2008/396); lock_hidden wall 57,878, detect 457/1131/1460/9818,
+    recover 1224/2315/2744/11971, verify 768/1263/1533/5378, FD 18–18, RSS
+    6496–7540 (1044/728).
+  - S2: input wall 144,447, detect 441/815/2468/8981, recover
+    4112/8491/9211/44519, verify 3666/7668/7901/37798, FD 18–18, RSS
+    6172–8052 (1880/852); capture wall 121,603, detect 443/803/1545/4550,
+    recover 1052/2168/4718/8191, verify 606/1383/2688/7122, FD 15–15, RSS
+    6132–7280 (1148/200); clipboard wall 106,331, detect 451/800/855/1174,
+    recover 2119/4316/4563/9070, verify 1677/3522/3773/8170, FD 18–18, RSS
+    5956–8184 (2228/808); lock_hidden wall 56,912, detect 460/1155/2952/10868,
+    recover 1228/2349/6278/15160, verify 768/1308/3190/5782, FD 18–18, RSS
+    6344–7392 (1048/120).
+  - S3: input wall 129,905, detect 442/832/2897/8407, recover
+    4114/8518/10679/19979, verify 3666/7681/7961/15225, FD 18–18, RSS
+    6300–8136 (1836/196); capture wall 120,094, detect 443/799/2037/6375,
+    recover 1048/2160/4681/10775, verify 602/1385/2604/9873, FD 15–15, RSS
+    6256–7336 (1080/488); clipboard wall 95,745, detect 456/1086/4257/11412,
+    recover 2135/5496/9219/17319, verify 1686/3665/6993/11788, FD 18–18, RSS
+    6432–8344 (1912/1208); lock_hidden wall 50,753, detect 461/1150/2548/7386,
+    recover 1235/2328/5879/9641, verify 773/1248/2840/7655, FD 18–18, RSS
+    6384–7504 (1120/564).
+  Per-court sub-totals are 7,500 input, 6,250 capture, 6,250 clipboard and
+  5,000 lock_hidden per shard; sum 100,000. The smoke receipt 1,000/1,000 was
+  partitioned 300/250/250/200.
+- **No production change / budget:** the campaign exposed no production
+  correctness or resource-ownership bug; no production code changed and no
+  `lab/budgets.env` ceiling was revised. `./lab/run budget` and
+  `./lab/run footprint` were **NOT RUN** for this docs/test-only campaign; the
+  last measured D135 production values remain authority 37,947/38,600 SLOC
+  (42 files), stripped authority 3,677,928/3,680,000 B, combined stripped
+  deployment 4,293,104/4,300,000 B.
+- **Explicit non-claims:** headless software presentation worker, synthetic
+  Wayland clients (real `SurfaceClient`), real authority path only. No physical
+  GPU/DRM/KMS/scanout/presentation, no physical input/seat/login, no real
+  toolkit or browser process in this campaign (see D133/D134 separately), no
+  accelerated path, no authority-crash/device-loss evidence, not a claim about
+  all crash realisations, and no nested Hyprland parent-hidden `app_id`
+  placement evidence (`./lab/run nested-court` was **NOT RUN** for this
+  campaign; hidden-workspace/target isolation is covered here instead).
+  Paused-restore latencies include the harness hold. Docs edits after the last
+  code/test runs were documentation-only.

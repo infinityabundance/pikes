@@ -8588,3 +8588,80 @@ integration or model is implemented.
   input/clipboard content leaks into Pikes logs/responses. Non-claims: same
   as D134/D133 — software-headless fixed local file page only, no Firefox/
   Electron/general browser compatibility, no nested/physical/GPU evidence.
+
+## D136 — Dedicated extended primitives campaign (100,000 seeded recoveries across input/capture/clipboard/lock-hidden boundaries)
+
+- **Context:** the control-plane v5 agent primitives (`input`, `capture`),
+  bounded clipboard/primary selection and lock/hidden-workspace handling added
+  security/resource-ownership boundaries (authorization/capability checks,
+  stable target identity, session/layout generations, out-of-band capture fd
+  ownership, serial grants, lock clearing and cross-worker preservation) that
+  the existing `tests/faults_extended.rs` integrated 100,000-recovery suite
+  does not continuously exercise. The existing suite mixes older lock/fallback/
+  layer/input-source/Omarchy/mixed courts; weakening or overloading it would
+  blur its semantics and coverage.
+- **Decision:** add a **separate** ignored integration test
+  `tests/primitives_campaign.rs` and `./lab/run primitives-campaign` command
+  that runs exactly 100,000 seeded recoveries (one presentation-worker
+  `SIGKILL`/recovery per iteration, long-lived session per sub-court) across
+  four sub-courts: `primitive_input` (30,000), `primitive_capture` (25,000),
+  `primitive_clipboard` (25,000) and `primitive_lock_hidden` (20,000). The
+  campaign uses existing common fixtures (`SessionProc` with trusted-controller
+  spec, `SurfaceClient`, `capture_raw`/`capture_request_json`,
+  `LockFixtureClient`) and `lab-hooks` faults for paused-restore boundaries.
+  It is deterministically sharded (`PIKES_PRIMITIVES_SHARD`/`SHARDS`),
+  supports `PIKES_PRIMITIVES_MAX_SECONDS` cap with an `INCOMPLETE` non-zero
+  receipt, writes `primitives-campaign-shard-<S>-of-<N>.json`, and records
+  detection time separately from time to the first verified post-recovery
+  operation/frame, post-warmup FD/RSS trends and zero-invariant counters. Add
+  `PIKES_PRIMITIVES_CAMPAIGN_TIMEOUT=3600` to `lab/manifest.env` and
+  `cmd_primitives_campaign` mirroring `cmd_faults_extended` (bounded
+  `--network=none`, user 1000, repo read-only, memory/cpu/pids limits,
+  release+lab-hooks default). `tests/faults_extended.rs` is left unchanged and
+  remains separately runnable (§46 contract).
+- **Why a new campaign rather than extending the integrated suite:** keeps the
+  older suite's proven schedule/counters/tests intact (no semantic drift or
+  weakened assertions), isolates the new security boundaries in one auditable
+  100,000-recovery schedule whose sub-court totals and zero-invariant
+  counters can be checked per shard, and gives the new primitives a clearer
+  focused schedule/mix (authorized + seeded rejection branches in every
+  iteration, explicit hidden-workspace and lock-transition checks).
+- **Result:** full **100,000/100,000** PASS across four serial shards
+  (`primitives-campaign-1798464056`, `1798464435`, `1798464813`,
+  `1798465195`; 25,000 each; wall 376,056/375,675/378,844/382,314 ms; container
+  peaks 76,926,976/78,245,888/76,918,784/78,696,448 B; `oom_kill=0`;
+  pids peak 10) plus a 1,000/1,000 bounded smoke (`primitives-campaign-1798464025`,
+  14,857 ms, peak 318,443,520 B, `oom_kill=0`). All shards returned zero
+  `forbidden_frames`, `reconnect_events`, `raw_leak_events`,
+  `wrong_target_events` and `stale_completion_accepts`; post-warmup FD counts
+  stayed constant (15 capture / 18 other courts) with bounded RSS spans
+  (≤2,228 KiB observed during a shard). Default suite remains green
+  (`test-1798465598`: **394 passed, 0 failed, 39 ignored**; the new ignored
+  test accounts for the +1 ignored). Existing integrated smoke
+  `faults-extended-1798465655` 1,000/1,000 PASS confirms no regression in the
+  untouched suite.
+- **No production change:** the campaign exposed no production correctness or
+  resource-ownership bug. No production source or lab budget ceiling was
+  changed; `./lab/run budget`/`footprint` were not rerun for this test/docs-only
+  change (last measured D135 values remain: authority 37,947/38,600 SLOC,
+  stripped authority 3,677,928/3,680,000 B, deployment 4,293,104/4,300,000 B).
+- **Alternatives rejected:** adding the new courts into
+  `tests/faults_extended.rs` (would risk changing the existing suite's
+  semantics/schedule); a single monolithic non-sharded run (unbounded single
+  command/container time); short-lived sessions/clients per iteration (would
+  dominate runtime and obscure recovery ownership); accepting a smaller
+  bounded count as the final gate; counting only worker exit status or
+  Pikes-only success logs instead of independent client/frame/payload checks;
+  weakening serial/lock/wrong-window invariants to make rejection paths pass.
+- **Non-claims / remaining unverified:** headless software presentation worker,
+  synthetic Wayland clients, real authority path; no physical GPU/DRM/KMS/
+  scanout/presentation, no real toolkit/browser processes (covered separately
+  by `real-apps-court`/`browser-court`), and parent-hidden nested placement
+  remains with `nested-court` (NOT RUN for this campaign; hidden-workspace and
+  target isolation are exercised here). Paused-restore latencies include the
+  harness hold. Not a claim about all crash realisations.
+- **Reverse if:** a shard receipt is missing/mismatched against the 100,000
+  union, any iteration skips the worker kill/recovery or a required rejection
+  boundary, any zero-invariant counter becomes nonzero, FD/RSS trends grow
+  unboundedly, the campaign leaks raw input/clipboard/pixels into Pikes logs,
+  or the new command bypasses the lab's bounded-container/isolation rules.

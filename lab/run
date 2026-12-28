@@ -1096,6 +1096,54 @@ cmd_faults_extended() {
     fi
 }
 
+cmd_primitives_campaign() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _shard="${PIKES_PRIMITIVES_SHARD:-0}"
+    _shards="${PIKES_PRIMITIVES_SHARDS:-1}"
+    _max_seconds="${PIKES_PRIMITIVES_MAX_SECONDS:-0}"
+    _timeout="${PIKES_PRIMITIVES_CAMPAIGN_TIMEOUT:-3600}"
+    _profile="release"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --shard)
+                [ $# -ge 2 ] || die "--shard requires a value"
+                _shard="$2"; shift 2 ;;
+            --shards)
+                [ $# -ge 2 ] || die "--shards requires a value"
+                _shards="$2"; shift 2 ;;
+            --max-seconds)
+                [ $# -ge 2 ] || die "--max-seconds requires a value"
+                _max_seconds="$2"; shift 2 ;;
+            --timeout)
+                [ $# -ge 2 ] || die "--timeout requires a value"
+                _timeout="$2"; shift 2 ;;
+            --debug) _profile="debug"; shift ;;
+            *) die "unknown primitives-campaign option: $1" ;;
+        esac
+    done
+    for _v in "$_shard" "$_shards" "$_max_seconds" "$_timeout"; do
+        case "$_v" in ''|*[!0-9]*) die "primitives-campaign numeric argument expected: $_v" ;; esac
+    done
+    [ "$_shards" -ge 1 ] || die "--shards must be >= 1"
+    [ "$_shard" -lt "$_shards" ] || die "--shard must be in [0, --shards)"
+    _out="$(artifact_dir primitives-campaign)"
+    log "primitives-campaign: shard=$_shard/$_shards max_seconds=$_max_seconds profile=$_profile timeout=${_timeout}s features=lab-hooks"
+    if [ "$_profile" = "release" ]; then
+        run_bounded "primitives-campaign-s${_shard}of${_shards}" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "ro" -- \
+            env PIKES_PRIMITIVES_SHARD="$_shard" PIKES_PRIMITIVES_SHARDS="$_shards" \
+                PIKES_PRIMITIVES_MAX_SECONDS="$_max_seconds" \
+                cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --release --test primitives_campaign -- \
+                --ignored --test-threads=1 --nocapture
+    else
+        run_bounded "primitives-campaign-s${_shard}of${_shards}" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$_timeout" "$_out" "ro" -- \
+            env PIKES_PRIMITIVES_SHARD="$_shard" PIKES_PRIMITIVES_SHARDS="$_shards" \
+                PIKES_PRIMITIVES_MAX_SECONDS="$_max_seconds" \
+                cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --test primitives_campaign -- \
+                --ignored --test-threads=1 --nocapture
+    fi
+}
+
 cmd_fmt() {
     require_image; compute_budget; refuse_budget; check_disk
     _out="$(artifact_dir fmt)"
@@ -2657,6 +2705,7 @@ case "$cmd" in
     perf-court) cmd_perf_court "$@" ;;
     session-fallback-court) cmd_session_fallback_court "$@" ;;
     faults-extended) cmd_faults_extended "$@" ;;
+    primitives-campaign) cmd_primitives_campaign "$@" ;;
     oom-court) cmd_oom_court "$@" ;;
     reserve-selftest) cmd_reserve_selftest "$@" ;;
     bench)   cmd_bench "$@" ;;
@@ -2775,6 +2824,11 @@ commands:
               Omarchy/mixed new-path suite compiled with lab-hooks,accelerated-gl;
               all = legacy headless+WM 200,000; release build by default;
               receipts under lab/artifacts)
+  primitives-campaign [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
+              run a deterministic resumable shard of the dedicated 100,000-recovery
+              primitives campaign (primitive_input 30k, primitive_capture 25k,
+              primitive_clipboard 25k, primitive_lock_hidden 20k) compiled with
+              lab-hooks; release build by default; receipts under lab/artifacts
   oom-court   run a disposable tiny-budget cgroup OOM classification court
   reserve-selftest  test the budget/headroom formula with mocked small hosts
   bench       run the same-backend benchmark suite inside the bounded container

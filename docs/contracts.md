@@ -7552,3 +7552,98 @@ nested evidence.
   test-only rationale, fakes Chromium success from Pikes responses, claims
   Chromium coverage beyond the executed local file-page scenarios, or leaks
   raw input/clipboard/pixels into Pikes logs/responses.
+
+## 46. Dedicated extended primitives campaign (`./lab/run primitives-campaign`, D136)
+
+The dedicated primitives campaign is a separately invoked, `#[ignore]`
+integration target (`tests/primitives_campaign.rs`, `./lab/run
+primitives-campaign`) that runs **100,000** deterministic seeded recoveries
+across four sub-courts exercising the security/resource-ownership boundaries
+added by the control-plane v5 agent primitives and clipboard/lock paths. It is
+not part of `./lab/run test`; the existing `tests/faults_extended.rs` suites
+(including the integrated 100,000-recovery suite) are unchanged and remain
+separately runnable. Each scheduled recovery performs exactly one
+presentation-worker `SIGKILL` and verifies the new epoch/running state, keeping
+a long-lived session per sub-court (not one fresh session per iteration).
+
+### Schedule and sharding
+
+| Sub-court | Recoveries | Focus |
+|---|---:|---|
+| `primitive_input` | 30,000 | two real tiled Wayland clients; authorized target-bound pointer/key actions with truthful `status`/`dispatched`/`dispatched_events`/generation metadata; seeded rejections (`stale_session`, `stale_layout_generation`, `unknown_window`, `invalid_target`, `not_focused`, `unsupported_version`, `invalid_action`, `invalid_request`, hidden-workspace); no wrong-window delivery; worker-independent delivery during paused recovery; stable window/connection ids and accepted connections; post-recovery targeted delivery; post-recovery layout bump proving pre-kill generation-pinned requests reject; journal redaction. |
+| `primitive_capture` | 25,000 | authorized per-window hierarchy capture via out-of-band memfd/`SCM_RIGHTS`; exact PPM oracle, `fresh_worker`/`worker_epoch`, stale session/layout, unknown/destroyed/unmapped/invalid/invalid-request/unsupported-version/locked rejections; hidden-workspace capture with retained hierarchy and hidden input rejection; recovering-worker `capture_unavailable` without fabricated pixels/fd; post-recovery capture with new epoch; no pixel/hash logs; FD/RSS bounds. |
+| `primitive_clipboard` | 25,000 | real clients' `wl_data_device` + primary selection driven by authorized control-plane input serials; focus-change offer refresh; exact fd payload transfers (periodic); bounded same-action serial reuse (`MAX_SELECTION_SERIAL_USES=4`, over-bound silent rejection); wrong-connection/wrong-seat rejections; single-use focus-enter grants; owner disconnect clearing; lock clearing/rejection and post-unlock fresh serial/old-serial stale; selection preservation across worker recovery; no raw payload in Pikes status/diagnose/journal/events. |
+| `primitive_lock_hidden` | 20,000 | trusted lock transitions combined with target-bound input/capture/clipboard rejection in engaging/locked phases; worker kill while engaging/locked (idle or paused restore); lock phase/scene/connection preservation; secure-blank/lock-color recovered-frame checks (forbidden-frame counting); unlock ordinary-frame restore and fresh generation input/capture/selection; stale pre-lock generation/serial rejection; hidden-workspace capture/input separation on an ordinary scene. |
+
+The union totals exactly 100,000 expected recoveries. Sharding is deterministic
+over global schedule indices via `PIKES_PRIMITIVES_SHARD` /
+`PIKES_PRIMITIVES_SHARDS` (default `0`/`1`): each sub-court schedule is
+partitioned by `global_index % shards == shard`, so shard receipts must sum to
+the full schedule. Every recovery is keyed by its global index and a seeded
+`SplitMix64` stream derived from a fixed base seed printed in the receipt.
+`PIKES_PRIMITIVES_MAX_SECONDS` (default `0` = unlimited) stops after the
+current recovery with an `INCOMPLETE` non-zero receipt; `PIKES_PRIMITIVES_CAMPAIGN_TIMEOUT`
+(default 3600) bounds each lab command.
+
+### Receipt
+
+The test writes `primitives-campaign-shard-<S>-of-<N>.json` to
+`PIKES_ARTIFACT_DIR` (the lab command copies it to the run artifact
+directory). Receipt fields: `suite=primitives`, `status` (`PASS`/`FAIL`/
+`INCOMPLETE`), `profile`, `seed_base`, `shard`, `shards`, `max_seconds`,
+`wall_ms`, `campaign_total_recoveries=100000`, `expected_recoveries`,
+`completed_recoveries`, `remaining_recoveries`, zero-invariant totals
+(`forbidden_frames_total`, `reconnect_events_total`, `raw_leak_events_total`,
+`wrong_target_events_total`, `stale_completion_accepts_total`), `non_claims`,
+and per-court blocks with `status`, `expected`, `completed`, `remaining`,
+`sessions`, `wall_ms`, separate latency histograms (`detect_us`,
+`recover_us`, `verify_after_detect_us`; detection time is measured separately
+from time to the first verified post-recovery operation/frame), `trend`
+(post-warmup FD/RSS min/max/span/growth and sample count), and named
+`counters` for every exercised branch. Bounded console summaries use
+`PIKES-PRIMITIVES ...` lines and a final
+`primitives-campaign: suite=primitives shard=S/N status=...` line. Receipts do
+not include raw input payloads, clipboard bytes, keycodes, coordinates or
+pixels.
+
+### Invariants
+
+- Every iteration performs one worker `SIGKILL` (varied idle kill, kill while
+  a commit/capture/input/selection is active, and paused restore where the
+  lab-hooks faults allow) and verifies a new epoch reaching `running`.
+- Authority-owned state is preserved across worker recovery: window ids,
+  client connection ids/`accepted_connections`, focus/layout/workspace state,
+  lock phase, selection ownership/offers. No client reconnects are accepted;
+  `reconnect_events_total` must be 0.
+- Rejections never deliver to the wrong window/client and never fabricate
+  success; authorized responses report truthful status/dispatched/event
+  counts/generations and never claim commit or presentation.
+- Stale pre-kill generation-pinned requests and stale selection serials reject
+  after recovery and after unlock; no stale worker completion is accepted.
+- Lock phases reject target-bound input, capture and selection updates and
+  clear serial grants; unlock restores ordinary input/capture/selection and
+  requires fresh generations/serials. Hidden-workspace capture retains the
+  hierarchy while input to a hidden target rejects without redirection.
+- No raw keycodes/coordinates/clipboard payloads/PPM pixels leak into Pikes
+  status/diagnose/journal/events; `raw_leak_events_total` must be 0.
+- Recovered frames never show forbidden pre-lock or wrong-window content;
+  `forbidden_frames_total` must be 0.
+- Post-warmup FD counts stay bounded (constant per long-lived session) and RSS
+  span/growth stay within recorded per-court bounds; peak FD/RSS and sample
+  counts are recorded.
+- A `PASS` receipt requires `completed_recoveries == expected_recoveries`,
+  `remaining_recoveries == 0`, every court `PASS`, and all zero-invariant
+  counters 0. A `FAIL` fixture assertion or cap-induced `INCOMPLETE` exits
+  non-zero.
+
+### Scope and non-claims
+
+Headless software presentation worker and synthetic Wayland clients against
+the real authority path only. No physical GPU/DRM/KMS/scanout/presentation, no
+real toolkit or browser processes in this campaign (see §44/§45), and no
+parent-hidden placement: the nested Hyprland parent-hidden `app_id` placement
+remains covered separately by `./lab/run nested-court` (not run for this
+campaign unless explicitly recorded); here hidden-workspace/target isolation is
+covered. Paused-restore timings include the harness's deliberate hold. This
+campaign is not evidence about all crash realisations or production
+accelerated paths.
