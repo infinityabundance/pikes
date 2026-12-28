@@ -11,17 +11,20 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::capture::array_field;
 use common::{
     expected_empty_output, expected_solid_scene, parse_layer_layout, parse_usable_area,
     parse_wm_layout, wait_until, LayerLayoutEntry, LockFixtureClient, SessionProc, SolidLayer,
-    WmLayoutEntry,
+    WmFixtureClient, WmLayoutEntry,
 };
 use pikes::core::control::{ControlCommand, InspectTarget, JsonValue};
 use pikes::core::theme::{parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex};
@@ -1980,6 +1983,13 @@ fn qs_ipc_ok(ctx: &RealShellCtx, call_args: &[&str], what: &str) -> QsReply {
 }
 
 fn spawn_real_omarchy_shell(sess: &SessionProc) -> (AppProc, RealShellCtx) {
+    spawn_real_omarchy_shell_with_signature(sess, None)
+}
+
+fn spawn_real_omarchy_shell_with_signature(
+    sess: &SessionProc,
+    hypr_signature: Option<&str>,
+) -> (AppProc, RealShellCtx) {
     assert!(
         Path::new(REAL_SHELL_QML).exists(),
         "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
@@ -1992,6 +2002,9 @@ fn spawn_real_omarchy_shell(sess: &SessionProc) -> (AppProc, RealShellCtx) {
     let mut cmd = Command::new("quickshell");
     cmd.arg("-n").arg("-p").arg(REAL_SHELL_PATH);
     ctx.configure(&mut cmd);
+    if let Some(signature) = hypr_signature {
+        cmd.env("HYPRLAND_INSTANCE_SIGNATURE", signature);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(log_file));
@@ -3655,4 +3668,1922 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
     write_artifact("real-omarchy-shell", &summary);
     copy_artifact_log("qs.out", &shell.out_path);
     copy_artifact_log("qs.err", &shell.log_path);
+}
+
+// ---------------------------------------------------------------------------
+// Unmodified Omarchy shell + external pikes-compat-hypr IPC adapter court
+// ---------------------------------------------------------------------------
+
+const HYPR_SIGNATURE: &str = "pikes-hypr-court";
+const HYPR_STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
+const HYPR_WIN_COL: [u8; 4] = [0x30, 0x60, 0x90, 0xFF];
+const REAL_SHELL_DOCK_NAME_LEN: usize = 12; // "omarchy-dock"
+
+fn hypr_file_mode(path: &Path) -> u32 {
+    fs::metadata(path)
+        .unwrap_or_else(|e| panic!("metadata {}: {e}", path.display()))
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+fn wait_adapter_event_client_count(log_path: &Path, min_count: usize) {
+    let deadline = Instant::now() + T;
+    loop {
+        let log = fs::read_to_string(log_path).unwrap_or_default();
+        let max_count = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("event event_client count="))
+            .filter_map(|value| value.trim().parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        if max_count >= min_count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for compat-hypr event client count >= {min_count}; log={log:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn try_hypr_raw_request(path: &Path, request: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let _ = stream.flush();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+fn hypr_raw_request(path: &Path, request: &str) -> String {
+    try_hypr_raw_request(path, request)
+        .unwrap_or_else(|e| panic!("hypr request to {} failed: {e}", path.display()))
+}
+
+struct HyprAdapterProc {
+    proc: AppProc,
+    socket_dir: PathBuf,
+    request_socket: PathBuf,
+    event_socket: PathBuf,
+    log_path: PathBuf,
+}
+
+impl HyprAdapterProc {
+    fn spawn(sess: &SessionProc, signature: &str) -> Self {
+        let runtime = &sess.runtime_dir;
+        let log_path = runtime.join("compat-hypr.log");
+        let err_path = runtime.join("compat-hypr.err");
+        let err_file = File::create(&err_path).expect("create compat-hypr stderr");
+        let child = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"))
+            .env("XDG_RUNTIME_DIR", runtime)
+            .arg("--runtime-dir")
+            .arg(runtime)
+            .arg("--signature")
+            .arg(signature)
+            .arg("--interval-ms")
+            .arg("20")
+            .arg("--log")
+            .arg(&log_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(err_file))
+            .spawn()
+            .expect("spawn pikes-compat-hypr");
+        let pid = child.id();
+        let proc = AppProc {
+            child,
+            pid,
+            log_path: log_path.clone(),
+            out_path: err_path,
+            reaped: false,
+        };
+        let socket_dir = runtime.join("hypr").join(signature);
+        let request_socket = socket_dir.join(".socket.sock");
+        let event_socket = socket_dir.join(".socket2.sock");
+        let deadline = Instant::now() + T;
+        loop {
+            if request_socket.exists()
+                && event_socket.exists()
+                && UnixStream::connect(&event_socket).is_ok()
+                && try_hypr_raw_request(&request_socket, "j/status").as_deref()
+                    == Ok(HYPR_STATUS_JSON)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for compat-hypr sockets under {}; log={:?}",
+                socket_dir.display(),
+                proc.log_text()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        Self {
+            proc,
+            socket_dir,
+            request_socket,
+            event_socket,
+            log_path,
+        }
+    }
+
+    fn request(&self, request: &str) -> String {
+        hypr_raw_request(&self.request_socket, request)
+    }
+
+    fn dispatch(&self, expression: &str) -> String {
+        self.request(&format!("dispatch {expression}"))
+    }
+
+    fn assert_alive(&mut self, context: &str) {
+        self.proc.assert_alive(context);
+    }
+
+    fn terminate(&mut self) {
+        self.proc.terminate();
+    }
+}
+
+struct HyprEvents {
+    stream: UnixStream,
+    buf: String,
+    lines: Vec<String>,
+    seen: Vec<String>,
+}
+
+impl HyprEvents {
+    fn connect(path: &Path) -> Self {
+        let stream = UnixStream::connect(path)
+            .unwrap_or_else(|e| panic!("connect hypr event socket {}: {e}", path.display()));
+        stream
+            .set_nonblocking(true)
+            .expect("nonblocking hypr event socket");
+        Self {
+            stream,
+            buf: String::new(),
+            lines: Vec::new(),
+            seen: Vec::new(),
+        }
+    }
+
+    fn pump(&mut self) {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    while let Some(pos) = self.buf.find('\n') {
+                        let line = self.buf[..pos].to_string();
+                        self.buf.drain(..=pos);
+                        self.seen.push(line.clone());
+                        self.lines.push(line);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn wait_line<F: FnMut(&str) -> bool>(&mut self, mut pred: F, what: &str) -> String {
+        let deadline = Instant::now() + T;
+        loop {
+            self.pump();
+            if let Some(pos) = self.lines.iter().position(|line| pred(line)) {
+                return self.lines.remove(pos);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for hypr event {what}; pending={:?} seen={:?}",
+                self.lines,
+                self.seen
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_exact(&mut self, expected: &str) {
+        let expected_owned = expected.to_string();
+        let got = self.wait_line(|line| line == expected_owned, expected);
+        assert_eq!(got, expected);
+    }
+}
+
+fn wait_hypr_request<F: FnMut(&str) -> bool>(
+    adapter: &HyprAdapterProc,
+    request: &str,
+    mut pred: F,
+    what: &str,
+) -> String {
+    let deadline = Instant::now() + T;
+    loop {
+        let response = adapter.request(request);
+        if pred(&response) {
+            return response;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for compat-hypr {what}; response={response}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_hypr_request_contains(
+    adapter: &HyprAdapterProc,
+    request: &str,
+    needle: &str,
+    what: &str,
+) -> String {
+    let needle_owned = needle.to_string();
+    wait_hypr_request(
+        adapter,
+        request,
+        |response| response.contains(&needle_owned),
+        what,
+    )
+}
+
+#[derive(Clone, Debug)]
+struct CourtWindow {
+    key: String,
+    workspace: u32,
+    visible: bool,
+    focused: bool,
+    id: u64,
+    floating: bool,
+    fullscreen: bool,
+}
+
+fn parse_court_windows(response: &str) -> Vec<CourtWindow> {
+    let lines: Vec<&str> = response.lines().collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some("ok"),
+        "state header: {response}"
+    );
+    let mut out = Vec::new();
+    let mut index = 1usize;
+    while index < lines.len() {
+        let Some(value) = lines[index].strip_prefix("window=") else {
+            index += 1;
+            continue;
+        };
+        let fields: Vec<&str> = value.split(',').collect();
+        assert_eq!(fields.len(), 10, "window fields: {value:?}");
+        let meta = lines
+            .get(index + 1)
+            .and_then(|line| line.strip_prefix("window_meta="))
+            .unwrap_or_else(|| panic!("window missing window_meta: {response}"));
+        let meta_fields: Vec<&str> = meta.split(',').collect();
+        assert_eq!(meta_fields.len(), 4, "window_meta fields: {meta:?}");
+        assert_eq!(meta_fields[0], fields[0], "window_meta key mismatch");
+        out.push(CourtWindow {
+            key: fields[0].to_string(),
+            workspace: fields[1].parse().expect("window workspace"),
+            visible: fields[7] == "1",
+            focused: fields[6] == "1",
+            id: meta_fields[1].parse().expect("window meta id"),
+            floating: meta_fields[2] == "1",
+            fullscreen: meta_fields[3] == "1",
+        });
+        index += 2;
+    }
+    out
+}
+
+fn omarchy_state_ignoring_shell_layers(response: &str) -> String {
+    response
+        .lines()
+        .filter(|line| !line.starts_with("layers_mapped="))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn wait_court_windows<F: FnMut(&[CourtWindow]) -> bool>(
+    sess: &SessionProc,
+    mut pred: F,
+    what: &str,
+) -> (String, Vec<CourtWindow>) {
+    let deadline = Instant::now() + T;
+    loop {
+        let response = sess.ctl("omarchy-state");
+        assert!(
+            response.starts_with("ok\n"),
+            "omarchy-state failed: {response}"
+        );
+        let windows = parse_court_windows(&response);
+        if pred(&windows) {
+            return (response, windows);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for authority state {what}; state={response}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_real_shell_base_hypr(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    expected_layers: usize,
+    timeout: Duration,
+) -> (BTreeMap<String, String>, Vec<LayerLayoutEntry>) {
+    let deadline = Instant::now() + timeout;
+    let expected_text = expected_layers.to_string();
+    loop {
+        shell.assert_alive("unmodified Omarchy shell startup with Hyprland IPC");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = status.get("active_connections") == Some(&"1".to_string())
+            && status.get("active_connection_ids") == Some(&"1".to_string())
+            && status
+                .get("accepted_connections")
+                .is_some_and(|value| value.parse::<u64>().is_ok_and(|count| count >= 1));
+        let layers_ok = status.get("layer_count") == Some(&expected_text)
+            && status.get("layer_mapped") == Some(&expected_text)
+            && status.get("layer_configured") == Some(&expected_text);
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                // With HYPRLAND_INSTANCE_SIGNATURE set, the shell's boot intro
+                // resolves after its startup-cover socket retries and moves the
+                // notifications surface from Top to Overlay. Wait for that
+                // settled base layout before asserting the exact layout.
+                let panel_settled = layout.len() == expected_layers
+                    && layout.iter().any(|entry| {
+                        entry.layer == 3 && entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                    });
+                if panel_settled
+                    && layout.iter().all(|entry| {
+                        entry.connection == 1
+                            && entry.mapped
+                            && entry.initial_configured
+                            && entry.configured
+                            && entry.acked_serial == Some(entry.serial)
+                    })
+                {
+                    return (status, layout);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy shell base layers with IPC; expected={expected_layers}; status={status:?}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RealShellIpcBaseInfo {
+    bar: LayerLayoutEntry,
+    bottom: LayerLayoutEntry,
+    background: LayerLayoutEntry,
+    panel: LayerLayoutEntry,
+    dock: LayerLayoutEntry,
+}
+
+fn assert_base_layers_with_ipc(layout: &[LayerLayoutEntry], what: &str) -> RealShellIpcBaseInfo {
+    assert_eq!(
+        layout.len(),
+        5,
+        "{what}: expected 4 base layers plus the dock layer: {layout:?}"
+    );
+    for entry in layout {
+        assert_base_layer_common(entry, what);
+    }
+    let orders: BTreeSet<u64> = layout.iter().map(|entry| entry.order).collect();
+    assert_eq!(
+        orders.len(),
+        layout.len(),
+        "{what}: duplicate layer insertion orders in {layout:?}"
+    );
+
+    let bar = find_unique_layer(layout, 2, REAL_SHELL_BAR_NAME_LEN, what).clone();
+    assert_eq!(bar.order, 0, "{what}: bar order");
+    assert_eq!(
+        bar.anchors, REAL_SHELL_ANCHOR_TOP_SIDES,
+        "{what}: bar anchors"
+    );
+    assert_eq!((bar.req_w, bar.req_h), (0, REAL_SHELL_BAR_HEIGHT));
+    assert_eq!(bar.exclusive_zone, REAL_SHELL_BAR_ZONE);
+    assert_eq!(
+        (
+            bar.margin_top,
+            bar.margin_right,
+            bar.margin_bottom,
+            bar.margin_left
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(bar.keyboard, 0);
+    assert_eq!((bar.x, bar.y), (0, 0));
+    assert_eq!(
+        (bar.width, bar.height),
+        (OUTPUT_WIDTH, REAL_SHELL_BAR_HEIGHT)
+    );
+
+    let bottom = find_unique_layer(layout, 1, REAL_SHELL_BOTTOM_NAME_LEN, what).clone();
+    assert_eq!(bottom.order, 1, "{what}: bottom order");
+    assert_eq!(
+        bottom.anchors, REAL_SHELL_ANCHOR_TOP_SIDES,
+        "{what}: bottom anchors"
+    );
+    assert_eq!((bottom.req_w, bottom.req_h), (0, REAL_SHELL_BOTTOM_HEIGHT));
+    assert_eq!(bottom.exclusive_zone, -1);
+    assert_eq!(
+        (
+            bottom.margin_top,
+            bottom.margin_right,
+            bottom.margin_bottom,
+            bottom.margin_left
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(bottom.keyboard, 0);
+    assert_eq!((bottom.x, bottom.y), (0, 0));
+    assert_eq!(
+        (bottom.width, bottom.height),
+        (OUTPUT_WIDTH, REAL_SHELL_BOTTOM_HEIGHT)
+    );
+
+    let background = find_unique_layer(layout, 0, REAL_SHELL_BACKGROUND_NAME_LEN, what).clone();
+    assert_eq!(background.order, 2, "{what}: background order");
+    assert_eq!(background.anchors, REAL_SHELL_ANCHOR_ALL);
+    assert_eq!((background.req_w, background.req_h), (0, 0));
+    assert_eq!(background.exclusive_zone, -1);
+    assert_eq!(
+        (
+            background.margin_top,
+            background.margin_right,
+            background.margin_bottom,
+            background.margin_left
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(background.keyboard, 0);
+    assert_eq!((background.x, background.y), (0, 0));
+    assert_eq!(
+        (background.width, background.height),
+        (OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    );
+
+    let panel = find_unique_layer(layout, 3, REAL_SHELL_PANEL_NAME_LEN, what).clone();
+    assert!(
+        panel.order > background.order,
+        "{what}: panel order {} must follow initial base layers",
+        panel.order
+    );
+    assert_eq!(panel.anchors, REAL_SHELL_ANCHOR_PANEL);
+    assert_eq!((panel.req_w, panel.req_h), (REAL_SHELL_PANEL_REQ_W, 0));
+    assert_eq!(panel.exclusive_zone, -1);
+    assert_eq!(
+        (
+            panel.margin_top,
+            panel.margin_right,
+            panel.margin_bottom,
+            panel.margin_left
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(panel.keyboard, 0);
+    assert_eq!((panel.x, panel.y), (REAL_SHELL_PANEL_X, 0));
+    assert_eq!(
+        (panel.width, panel.height),
+        (REAL_SHELL_PANEL_REQ_W, OUTPUT_HEIGHT)
+    );
+
+    let dock = find_unique_layer(layout, 2, REAL_SHELL_DOCK_NAME_LEN, what).clone();
+    assert!(
+        dock.order > background.order,
+        "{what}: dock order {} must follow initial base layers",
+        dock.order
+    );
+    assert_ne!(
+        panel.order, dock.order,
+        "{what}: panel and dock must occupy distinct top-layer insertion slots"
+    );
+    assert_eq!(dock.anchors, 2 | 4 | 8, "{what}: dock anchors");
+    assert_eq!(
+        (dock.req_w, dock.req_h),
+        (0, 207),
+        "{what}: dock request size"
+    );
+    assert_eq!(dock.exclusive_zone, 0, "{what}: dock exclusive zone");
+    assert_eq!(
+        (
+            dock.margin_top,
+            dock.margin_right,
+            dock.margin_bottom,
+            dock.margin_left
+        ),
+        (0, 0, 0, 0),
+        "{what}: dock margins"
+    );
+    assert_eq!(dock.keyboard, 0, "{what}: dock keyboard interactivity");
+    assert_eq!((dock.x, dock.y), (0, 33), "{what}: dock position");
+    assert_eq!(
+        (dock.width, dock.height),
+        (OUTPUT_WIDTH, 207),
+        "{what}: dock geometry"
+    );
+
+    RealShellIpcBaseInfo {
+        bar,
+        bottom,
+        background,
+        panel,
+        dock,
+    }
+}
+
+fn scene_kind_for_layer(layer: u32) -> &'static str {
+    match layer {
+        0 => "background",
+        1 => "bottom",
+        2 => "top",
+        _ => "overlay",
+    }
+}
+
+fn expected_ipc_base_scene(base: &RealShellIpcBaseInfo) -> Vec<RealSceneLayer> {
+    // Pikes stacks by layer, then authority insertion order within a layer.
+    // The notifications panel moves Top -> Overlay once the boot intro ends,
+    // and the async panel/dock insertion slots can be either 3 or 4.
+    let mut entries: Vec<(u32, u64, RealSceneLayer)> = vec![
+        (
+            base.background.layer,
+            base.background.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.background.key(),
+                kind: scene_kind_for_layer(base.background.layer).to_string(),
+                x: 0,
+                y: 0,
+                tile_w: u64::from(OUTPUT_WIDTH),
+                tile_h: u64::from(OUTPUT_HEIGHT),
+                src_w: u64::from(OUTPUT_WIDTH),
+                src_h: u64::from(OUTPUT_HEIGHT),
+            },
+        ),
+        (
+            base.bottom.layer,
+            base.bottom.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.bottom.key(),
+                kind: scene_kind_for_layer(base.bottom.layer).to_string(),
+                x: 0,
+                y: 0,
+                tile_w: u64::from(OUTPUT_WIDTH),
+                tile_h: u64::from(REAL_SHELL_BOTTOM_HEIGHT),
+                src_w: u64::from(OUTPUT_WIDTH),
+                src_h: u64::from(REAL_SHELL_BOTTOM_HEIGHT),
+            },
+        ),
+        (
+            base.bar.layer,
+            base.bar.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.bar.key(),
+                kind: scene_kind_for_layer(base.bar.layer).to_string(),
+                x: 0,
+                y: 0,
+                tile_w: u64::from(OUTPUT_WIDTH),
+                tile_h: u64::from(REAL_SHELL_BAR_HEIGHT),
+                src_w: u64::from(OUTPUT_WIDTH),
+                src_h: u64::from(REAL_SHELL_BAR_HEIGHT),
+            },
+        ),
+        (
+            base.panel.layer,
+            base.panel.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.panel.key(),
+                kind: scene_kind_for_layer(base.panel.layer).to_string(),
+                x: i64::from(REAL_SHELL_PANEL_X),
+                y: 0,
+                tile_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+                tile_h: u64::from(OUTPUT_HEIGHT),
+                src_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+                src_h: u64::from(OUTPUT_HEIGHT),
+            },
+        ),
+        (
+            base.dock.layer,
+            base.dock.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.dock.key(),
+                kind: scene_kind_for_layer(base.dock.layer).to_string(),
+                x: 0,
+                y: 33,
+                tile_w: u64::from(OUTPUT_WIDTH),
+                tile_h: 207,
+                src_w: u64::from(OUTPUT_WIDTH),
+                src_h: 207,
+            },
+        ),
+    ];
+    entries.sort_by_key(|(layer, order, _)| (*layer, *order));
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, _, mut layer))| {
+            layer.stack_index = index as u64;
+            layer
+        })
+        .collect()
+}
+
+fn wait_menu_open_hypr(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    base_layout: &[LayerLayoutEntry],
+    timeout: Duration,
+) -> (
+    BTreeMap<String, String>,
+    Vec<LayerLayoutEntry>,
+    LayerLayoutEntry,
+) {
+    let deadline = Instant::now() + timeout;
+    let expected_layers = base_layout.len() + 1;
+    let expected_text = expected_layers.to_string();
+    let max_base_order = base_layout
+        .iter()
+        .map(|entry| entry.order)
+        .max()
+        .unwrap_or(0);
+    loop {
+        shell.assert_alive("unmodified Omarchy menu open with Hyprland IPC");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = status.get("active_connections") == Some(&"1".to_string())
+            && status.get("active_connection_ids") == Some(&"1".to_string());
+        let layers_ok = status.get("layer_count") == Some(&expected_text)
+            && status.get("layer_mapped") == Some(&expected_text)
+            && status.get("layer_configured") == Some(&expected_text);
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.len() == expected_layers {
+                    let base_present = base_layout
+                        .iter()
+                        .all(|base_entry| layout.contains(base_entry));
+                    let extras: Vec<&LayerLayoutEntry> = layout
+                        .iter()
+                        .filter(|entry| !base_layout.contains(entry))
+                        .collect();
+                    if base_present && extras.len() == 1 {
+                        let overlay = (*extras[0]).clone();
+                        if menu_overlay_fields_ok(&overlay) && overlay.order > max_base_order {
+                            return (status, layout.clone(), overlay);
+                        }
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy menu overlay with IPC; status={status:?}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_menu_hidden_hypr(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    base_layout: &[LayerLayoutEntry],
+    timeout: Duration,
+) -> BTreeMap<String, String> {
+    let deadline = Instant::now() + timeout;
+    let expected_text = base_layout.len().to_string();
+    loop {
+        shell.assert_alive("unmodified Omarchy menu hide with Hyprland IPC");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = status.get("active_connections") == Some(&"1".to_string())
+            && status.get("active_connection_ids") == Some(&"1".to_string());
+        let layers_ok = status.get("layer_count") == Some(&expected_text)
+            && status.get("layer_mapped") == Some(&expected_text)
+            && status.get("layer_configured") == Some(&expected_text);
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.as_slice() == base_layout {
+                    return status;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy menu to hide with IPC; status={status:?}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn align_away_from_minute_rollover() {
+    let sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        % 60;
+    if sec >= 50 {
+        thread::sleep(Duration::from_secs(61 - sec));
+    }
+}
+
+#[ignore = "run via ./lab/run omarchy-court (requires quickshell 0.3.2, the pinned unmodified Omarchy shell tree and the pikes-compat-hypr binary in the lab image)"]
+#[test]
+fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
+    let started = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    let theme_path = Path::new(THEME_PATH);
+    assert!(
+        theme_path.exists(),
+        "pinned Omarchy theme file missing: {THEME_PATH}"
+    );
+    let empty = expected_empty_output();
+
+    let mut sess = SessionProc::launch_wm_with_theme(theme_path);
+    sess.wait_epoch_running(1, T);
+
+    let mut adapter = HyprAdapterProc::spawn(&sess, HYPR_SIGNATURE);
+    let adapter_pid = adapter.proc.pid;
+    assert_eq!(adapter.request("j/status"), HYPR_STATUS_JSON);
+    let initial_monitors = adapter.request("j/monitors");
+    assert!(initial_monitors.starts_with('[') && initial_monitors.ends_with(']'));
+    assert!(initial_monitors.contains("\"name\":\"HEADLESS-1\""));
+    assert!(initial_monitors.contains("\"width\":320,\"height\":240"));
+    assert!(initial_monitors.contains("\"focused\":true"));
+    assert!(initial_monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(initial_monitors.contains("\"reserved\":[0,0,0,0]"));
+    let initial_workspaces = adapter.request("j/workspaces");
+    assert!(initial_workspaces.starts_with('[') && initial_workspaces.ends_with(']'));
+    assert!(initial_workspaces.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(initial_workspaces.contains("\"windows\":0"));
+    assert_eq!(adapter.request("j/clients"), "[]");
+    assert_eq!(hypr_file_mode(&adapter.socket_dir), 0o700);
+    assert_eq!(
+        hypr_file_mode(adapter.socket_dir.parent().expect("hypr dir")),
+        0o700
+    );
+    assert_eq!(hypr_file_mode(&adapter.request_socket), 0o600);
+    assert_eq!(hypr_file_mode(&adapter.event_socket), 0o600);
+    let mut events = HyprEvents::connect(&adapter.event_socket);
+    wait_adapter_event_client_count(&adapter.log_path, 1);
+
+    let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
+    let (initial_status, initial_layout) =
+        wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    shell.assert_alive("initial unmodified Omarchy shell with Hyprland IPC");
+    let shell_pid = shell.pid;
+    let initial_accepted = initial_status["accepted_connections"].clone();
+    let initial_active = initial_status["active_connections"].clone();
+    let initial_ids = initial_status["active_connection_ids"].clone();
+    assert_eq!(initial_active, "1");
+    assert_eq!(initial_ids, "1");
+    assert_eq!(
+        parse_usable_area(&initial_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    let base_info = assert_base_layers_with_ipc(&initial_layout, "initial IPC shell");
+    let initial_orders: Vec<u64> = {
+        let mut orders: Vec<u64> = initial_layout.iter().map(|entry| entry.order).collect();
+        orders.sort_unstable();
+        orders
+    };
+    assert_eq!(
+        initial_orders,
+        vec![0, 1, 2, 3, 4],
+        "initial IPC shell layer insertion orders"
+    );
+
+    let base_layer_count = initial_layout.len();
+    let expected_base_scene = expected_ipc_base_scene(&base_info);
+    let initial_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_base_scene.as_slice(),
+        STEP_BOUND,
+        "initial layer stack with Hyprland IPC",
+    );
+    assert_eq!(initial_scene, expected_base_scene);
+    events.wait_exact("configreloaded>>");
+
+    // The adapter's monitor reserved area tracks the shell's exclusive zone.
+    let monitors_after_shell = wait_hypr_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"reserved\":[0,26,0,0]",
+        "shell-exclusive monitor reserved area",
+    );
+    assert!(monitors_after_shell.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert_eq!(adapter.request("j/clients"), "[]");
+
+    let ping_reply = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping with IPC");
+    assert_eq!(ping_reply.stdout.trim(), "ok", "shell ping output");
+    let plugins_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "listPlugins"],
+        "shell listPlugins with IPC",
+    );
+    let plugins_value = pikes::core::control::parse_json(&plugins_reply.stdout, 64 * 1024)
+        .expect("parse real shell listPlugins JSON");
+    let plugin_entries = plugins_value
+        .as_array()
+        .expect("real shell listPlugins JSON array");
+    assert!(
+        plugin_entries.len() > 20,
+        "expected >20 plugins, got {}",
+        plugin_entries.len()
+    );
+    let bar_plugin = plugin_entries
+        .iter()
+        .find(|plugin| plugin.field("id").and_then(JsonValue::as_str) == Some("omarchy.bar"))
+        .expect("omarchy.bar plugin present");
+    assert_eq!(
+        bar_plugin.field("enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        bar_plugin.field("active").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let plugin_count = plugin_entries.len();
+
+    align_away_from_minute_rollover();
+    let (_, initial_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| render_with_bar_ok(pixels, &empty),
+        "initial real-shell render with Hyprland IPC",
+    );
+    let initial_stats = real_shell_pixel_stats(&initial_pixels);
+    assert_real_shell_render(
+        &initial_pixels,
+        &empty,
+        &initial_stats,
+        true,
+        "initial unmodified Omarchy shell with Hyprland IPC",
+    );
+
+    assert_eq!(
+        adapter.dispatch("o.workspaces.focus(2, \"HEADLESS-1\")"),
+        "ok"
+    );
+    sess.wait_status(
+        |s| s.get("workspace").is_some_and(|v| v == "2"),
+        T,
+        "authority workspace 2 via shell IPC dispatch",
+    );
+    events.wait_exact("createworkspacev2>>2,2");
+    events.wait_exact("focusedmon>>HEADLESS-1,2");
+    events.wait_exact("workspacev2>>2,2");
+    let monitors_2 = wait_hypr_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"activeWorkspace\":{\"id\":2,\"name\":\"2\"}",
+        "monitor workspace 2",
+    );
+    assert!(monitors_2.contains("\"reserved\":[0,26,0,0]"));
+    let workspaces_2 = wait_hypr_request_contains(
+        &adapter,
+        "j/workspaces",
+        "{\"id\":2,\"name\":\"2\"",
+        "workspace 2 list",
+    );
+    assert!(workspaces_2.contains("\"windows\":0"));
+    assert!(!workspaces_2.contains("{\"id\":1,\"name\":\"1\""));
+    let (_, ws2_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != initial_stats.bar_band_hash
+                && stats.bar_non_bg >= REAL_SHELL_MIN_BAR_PIXELS
+        },
+        "shell bar reaction to workspace 2 IPC",
+    );
+    let ws2_stats = real_shell_pixel_stats(&ws2_pixels);
+    assert_real_shell_render(
+        &ws2_pixels,
+        &empty,
+        &ws2_stats,
+        true,
+        "workspace 2 shell render with IPC",
+    );
+    assert_ne!(ws2_stats.bar_band_hash, initial_stats.bar_band_hash);
+    assert_ne!(ws2_stats.hash, initial_stats.hash);
+    shell.assert_alive("shell workspace 2 reaction");
+
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"1\" })"),
+        "ok"
+    );
+    sess.wait_status(
+        |s| s.get("workspace").is_some_and(|v| v == "1"),
+        T,
+        "authority workspace 1 via shell IPC dispatch",
+    );
+    events.wait_exact("focusedmon>>HEADLESS-1,1");
+    events.wait_exact("workspacev2>>1,1");
+    events.wait_exact("destroyworkspacev2>>2,2");
+    wait_hypr_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}",
+        "monitor back to workspace 1",
+    );
+    wait_hypr_request(
+        &adapter,
+        "j/workspaces",
+        |response| !response.contains("\"id\":2,"),
+        "workspace 2 removed after return to 1",
+    );
+    let (_, baseline_return_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == initial_pixels.as_slice(),
+        "shell output byte-exact return to initial baseline",
+    );
+    assert_eq!(baseline_return_pixels, initial_pixels);
+    assert_eq!(
+        real_shell_pixel_stats(&baseline_return_pixels).hash,
+        initial_stats.hash
+    );
+
+    // Window/client/events through the unmodified shell and adapter.
+    let mut client =
+        WmFixtureClient::connect(&sess.socket_path, true).expect("connect window fixture");
+    client.set_title("pikes-hypr-title");
+    client.set_app_id("pikes.hypr");
+    client
+        .commit_solid(HYPR_WIN_COL, 320, 240, T)
+        .expect("commit window fixture");
+    let (_, win_layout) = wait_wm(
+        &sess,
+        |entries| entries.len() == 1 && entries[0].visible && entries[0].focused,
+        "one visible focused fixture window with shell IPC",
+    );
+    assert_eq!(win_layout[0].workspace, 1);
+    assert_eq!((win_layout[0].x, win_layout[0].y), (0, 26));
+    assert_eq!((win_layout[0].tile_w, win_layout[0].tile_h), (320, 214));
+    assert_eq!((win_layout[0].src_w, win_layout[0].src_h), (320, 240));
+    assert_eq!(
+        (win_layout[0].configured_w, win_layout[0].configured_h),
+        (320, 214)
+    );
+    assert!(win_layout[0].configured_active);
+    let (_, win_meta) = wait_court_windows(
+        &sess,
+        |windows| windows.len() == 1 && windows[0].visible && windows[0].workspace == 1,
+        "one metadata window on workspace 1",
+    );
+    let win_id = win_meta[0].id;
+    let win_key = win_meta[0].key.clone();
+    assert!(win_id > 0);
+    let addr = format!("0x{win_id:x}");
+    assert_eq!(win_layout[0].key(), win_key);
+    events.wait_exact(&format!("openwindow>>{addr},1,pikes.hypr,pikes-hypr-title"));
+    events.wait_exact(&format!("activewindowv2>>{addr}"));
+    let clients = wait_hypr_request_contains(
+        &adapter,
+        "j/clients",
+        &format!("\"address\":\"{addr}\""),
+        "adapter fixture client",
+    );
+    assert!(clients.contains("\"title\":\"pikes-hypr-title\""));
+    assert!(clients.contains("\"class\":\"pikes.hypr\""));
+    assert!(clients.contains("\"workspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(clients.contains(&format!("\"stableId\":\"{win_id}\"")));
+    let workspaces_win = wait_hypr_request_contains(
+        &adapter,
+        "j/workspaces",
+        "\"windows\":1",
+        "workspace 1 occupied",
+    );
+    assert!(workspaces_win.contains("{\"id\":1,\"name\":\"1\""));
+    let (_, win_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels != initial_pixels.as_slice() && render_with_bar_ok(pixels, &empty),
+        "shell renders fixture window",
+    );
+    let win_stats = real_shell_pixel_stats(&win_pixels);
+    assert_real_shell_render(
+        &win_pixels,
+        &empty,
+        &win_stats,
+        true,
+        "fixture window shell render",
+    );
+    assert_ne!(win_stats.hash, initial_stats.hash);
+    let win_diff_pixels = initial_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(win_pixels.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    let win_bar_changed = win_stats.bar_band_hash != initial_stats.bar_band_hash;
+    let win_color_pixels = win_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| **pixel == HYPR_WIN_COL)
+        .count();
+    assert_eq!(
+        win_diff_pixels,
+        (OUTPUT_WIDTH * 214) as usize,
+        "fixture window must replace exactly the tiled usable-area pixels"
+    );
+    assert_eq!(
+        win_color_pixels,
+        (OUTPUT_WIDTH * 214) as usize,
+        "fixture window's solid pixels must fill the tiled usable area"
+    );
+
+    assert_eq!(
+        adapter.dispatch(&format!("hl.dsp.focus({{ window = \"address:{addr}\" }})")),
+        "ok"
+    );
+    let (_, focused_meta) = wait_court_windows(
+        &sess,
+        |windows| windows.len() == 1 && windows[0].id == win_id && windows[0].focused,
+        "fixture window focused via adapter",
+    );
+    assert_eq!(focused_meta[0].id, win_id);
+    let noop_state = omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state"));
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.set_prop({{ prop = \"no_anim\", value = \"1\", window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    assert_eq!(
+        omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state")),
+        noop_state
+    );
+
+    // Move window to workspace 2 following it.
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"2\", follow = true, window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    sess.wait_status(
+        |s| s.get("workspace").is_some_and(|v| v == "2"),
+        T,
+        "authority workspace 2 after follow move",
+    );
+    events.wait_exact("createworkspacev2>>2,2");
+    events.wait_exact("focusedmon>>HEADLESS-1,2");
+    events.wait_exact("workspacev2>>2,2");
+    events.wait_exact(&format!("movewindowv2>>{addr},2,2"));
+    events.wait_exact("destroyworkspacev2>>1,1");
+    let (_, moved_meta) = wait_court_windows(
+        &sess,
+        |windows| windows.len() == 1 && windows[0].workspace == 2 && windows[0].visible,
+        "window follows to workspace 2",
+    );
+    assert_eq!(moved_meta[0].id, win_id);
+    let clients_2 = wait_hypr_request_contains(
+        &adapter,
+        "j/clients",
+        "\"workspace\":{\"id\":2,\"name\":\"2\"}",
+        "client workspace 2",
+    );
+    assert!(clients_2.contains(&format!("\"address\":\"{addr}\"")));
+    let workspaces_moved = wait_hypr_request_contains(
+        &adapter,
+        "j/workspaces",
+        "{\"id\":2,\"name\":\"2\"",
+        "workspace 2 occupied",
+    );
+    assert!(workspaces_moved.contains("\"windows\":1"));
+    assert!(!workspaces_moved.contains("{\"id\":1,\"name\":\"1\""));
+    let (_, moved_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels != win_pixels.as_slice() && render_with_bar_ok(pixels, &empty),
+        "shell output after window follow move",
+    );
+    let moved_stats = real_shell_pixel_stats(&moved_pixels);
+    assert_real_shell_render(
+        &moved_pixels,
+        &empty,
+        &moved_stats,
+        true,
+        "moved window shell render",
+    );
+    assert_ne!(moved_stats.hash, win_stats.hash);
+
+    // Move back to workspace 1 without following: active stays 2 and window hides.
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"1\", follow = false, window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    sess.wait_status(
+        |s| s.get("workspace").is_some_and(|v| v == "2"),
+        T,
+        "authority stays workspace 2 after nofollow move",
+    );
+    events.wait_exact("createworkspacev2>>1,1");
+    events.wait_exact(&format!("movewindowv2>>{addr},1,1"));
+    let (_, back_meta) = wait_court_windows(
+        &sess,
+        |windows| {
+            windows.len() == 1
+                && windows[0].workspace == 1
+                && !windows[0].visible
+                && windows[0].id == win_id
+        },
+        "window moved back to workspace 1 hidden",
+    );
+    assert_eq!(back_meta[0].workspace, 1);
+    let workspaces_back = wait_hypr_request_contains(
+        &adapter,
+        "j/workspaces",
+        "{\"id\":1,\"name\":\"1\"",
+        "workspace 1 occupied while active 2",
+    );
+    assert!(workspaces_back.contains("{\"id\":2,\"name\":\"2\""));
+    assert!(workspaces_back.contains("\"windows\":1"));
+
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"1\" })"),
+        "ok"
+    );
+    sess.wait_status(
+        |s| s.get("workspace").is_some_and(|v| v == "1"),
+        T,
+        "authority workspace 1 after focus dispatch",
+    );
+    events.wait_exact("focusedmon>>HEADLESS-1,1");
+    events.wait_exact("workspacev2>>1,1");
+    wait_court_windows(
+        &sess,
+        |windows| windows.len() == 1 && windows[0].workspace == 1 && windows[0].visible,
+        "window visible again on workspace 1",
+    );
+
+    // Floating, fullscreen toggles and closed request delivery.
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.float({{ action = \"toggle\", window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_court_windows(
+        &sess,
+        |windows| windows.len() == 1 && windows[0].floating && !windows[0].fullscreen,
+        "fixture window floating",
+    );
+    events.wait_exact(&format!("changefloatingmode>>{addr},1"));
+    let floating_state = omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state"));
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.float({{ action = \"off\", window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_court_windows(
+        &sess,
+        |windows| windows.len() == 1 && !windows[0].floating,
+        "fixture window tiled again",
+    );
+    events.wait_exact(&format!("changefloatingmode>>{addr},0"));
+    assert_ne!(
+        omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state")),
+        floating_state
+    );
+
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.fullscreen({{ mode = \"fullscreen\", window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_court_windows(
+        &sess,
+        |windows| windows.len() == 1 && windows[0].fullscreen,
+        "fixture window fullscreen",
+    );
+    events.wait_exact("fullscreen>>1");
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.fullscreen({{ mode = \"fullscreen\", window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_court_windows(
+        &sess,
+        |windows| windows.len() == 1 && !windows[0].fullscreen,
+        "fixture window leaves fullscreen",
+    );
+    events.wait_exact("fullscreen>>0");
+
+    let baseline_before_refusal = omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state"));
+    for expression in [
+        "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-ipc-court-pwned\")".to_string(),
+        "hl.dsp.focus({ workspace = \"special:scratchpad\" })".to_string(),
+        "hl.dsp.focus({ window = \"address:0xdeadbeef\" })".to_string(),
+        "hl.dsp.focus({\nworkspace = \"2\"\n})".to_string(),
+    ] {
+        let response = adapter.dispatch(&expression);
+        assert!(
+            response != "ok" && !response.starts_with("ok"),
+            "dispatch {expression:?} must be refused, got {response:?}"
+        );
+        assert!(response.len() <= 160 && !response.contains('\n'));
+    }
+    assert!(!Path::new("/tmp/pikes-hypr-ipc-court-pwned").exists());
+    assert_eq!(
+        omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state")),
+        baseline_before_refusal
+    );
+    shell.assert_alive("refused dispatch");
+
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.close({{ window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    client.wait_close(T).expect("fixture receives xdg close");
+    assert_eq!(client.close_count(), 1);
+    client.destroy_surface().expect("destroy fixture surface");
+    wait_court_windows(
+        &sess,
+        |windows| windows.is_empty(),
+        "fixture window removed after destroy",
+    );
+    events.wait_exact(&format!("closewindow>>{addr}"));
+    wait_hypr_request(
+        &adapter,
+        "j/clients",
+        |response| response == "[]",
+        "adapter clients empty after close",
+    );
+    wait_hypr_request(
+        &adapter,
+        "j/workspaces",
+        |response| {
+            response.contains("{\"id\":1,\"name\":\"1\"") && response.contains("\"windows\":0")
+        },
+        "workspace 1 empty after close",
+    );
+    drop(client);
+    sess.wait_status(
+        |s| {
+            s.get("active_connections").is_some_and(|v| v == "1")
+                && s.get("active_connection_ids").is_some_and(|v| v == "1")
+        },
+        T,
+        "fixture connection closed",
+    );
+
+    // The fullscreen toggle made the shell's notifications surface step aside
+    // and remap, so re-read the settled base layout before the menu/recovery
+    // stages and compare against this current exact base.
+    let (post_window_status, post_window_layout) =
+        wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    let post_window_layout_text = post_window_status["layer_layout"].clone();
+    let post_window_base =
+        assert_base_layers_with_ipc(&post_window_layout, "post-window IPC shell");
+    let post_window_scene_expected = expected_ipc_base_scene(&post_window_base);
+    let post_window_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == post_window_scene_expected.as_slice(),
+        STEP_BOUND,
+        "post-window base layer stack with Hyprland IPC",
+    );
+    assert_eq!(post_window_scene, post_window_scene_expected);
+    let (_, post_window_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| render_with_bar_ok(pixels, &empty),
+        "post-window base render with Hyprland IPC",
+    );
+    let post_window_stats = real_shell_pixel_stats(&post_window_pixels);
+    assert_real_shell_render(
+        &post_window_pixels,
+        &empty,
+        &post_window_stats,
+        true,
+        "post-window base shell render with Hyprland IPC",
+    );
+
+    // Menu overlay with IPC enabled.
+    let _menu_open = qs_ipc_ok(
+        &ctx,
+        &["shell", "toggle", "omarchy.menu", "{\"menu\":\"root\"}"],
+        "open omarchy.menu with IPC",
+    );
+    let (open_status, open_layout, open_overlay) =
+        wait_menu_open_hypr(&sess, &mut shell, &post_window_layout, STEP_BOUND);
+    assert_eq!(
+        open_status["layer_count"],
+        (base_layer_count + 1).to_string()
+    );
+    assert_menu_overlay_entry(&open_overlay, "menu overlay with Hyprland IPC");
+    let expected_overlay_scene = {
+        let mut layers = post_window_scene.clone();
+        layers.push(RealSceneLayer {
+            stack_index: base_layer_count as u64,
+            surface: open_overlay.key(),
+            kind: "overlay".to_string(),
+            x: 0,
+            y: 0,
+            tile_w: u64::from(OUTPUT_WIDTH),
+            tile_h: u64::from(OUTPUT_HEIGHT),
+            src_w: u64::from(OUTPUT_WIDTH),
+            src_h: u64::from(OUTPUT_HEIGHT),
+        });
+        layers
+    };
+    let open_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_overlay_scene.as_slice(),
+        STEP_BOUND,
+        "menu overlay scene with Hyprland IPC",
+    );
+    assert_eq!(open_scene, expected_overlay_scene);
+    let (_, open_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| menu_overlay_render_ok(pixels, &empty, initial_stats.non_bg_total),
+        "menu overlay render with Hyprland IPC",
+    );
+    let open_stats = real_shell_pixel_stats(&open_pixels);
+    assert_menu_overlay_render(
+        &open_stats,
+        initial_stats.non_bg_total,
+        "menu open with IPC",
+    );
+    shell.assert_alive("menu open with IPC");
+
+    // Presentation worker SIGKILL with IPC + menu open.
+    let pre_status = wait_quiet(&sess, "pre kill quiet with IPC");
+    let pre_epoch: u64 = pre_status["epoch"].parse().expect("pre-kill epoch");
+    let pre_worker: u32 = pre_status["worker_pid"]
+        .parse()
+        .expect("pre-kill worker pid");
+    let pre_accepted = pre_status["accepted_connections"].clone();
+    let pre_active = pre_status["active_connections"].clone();
+    let pre_ids = pre_status["active_connection_ids"].clone();
+    let pre_commits = pre_status["commits"].clone();
+    let pre_scene_gen = pre_status["scene_generation"].clone();
+    assert_eq!(pre_active, "1");
+    assert_eq!(pre_ids, "1");
+    assert_eq!(
+        parse_usable_area(&pre_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    let pre_layout = parse_layer_layout(&pre_status).expect("pre-kill layer layout");
+    assert_eq!(pre_layout.as_slice(), open_layout.as_slice());
+    let pre_scene = real_scene_layers(&sess);
+    assert_eq!(pre_scene, expected_overlay_scene);
+    let (pre_hdr, pre_pixels) = wait_stable_output_with_header(
+        &sess,
+        pre_epoch,
+        STEP_BOUND,
+        |pixels| menu_overlay_render_ok(pixels, &empty, initial_stats.non_bg_total),
+        "pre-kill real-shell output with IPC",
+    );
+    assert_eq!(pre_hdr.epoch, pre_epoch);
+    let pre_stats = real_shell_pixel_stats(&pre_pixels);
+    assert_real_shell_render(
+        &pre_pixels,
+        &empty,
+        &pre_stats,
+        false,
+        "pre-kill menu open with IPC",
+    );
+    assert_menu_overlay_render(
+        &pre_stats,
+        initial_stats.non_bg_total,
+        "pre-kill menu with IPC",
+    );
+
+    sess.kill_worker(Signal::KILL);
+    let epoch1 = pre_epoch + 1;
+    let recovered_status = wait_real_shell_recovered(
+        &sess,
+        &mut shell,
+        &pre_layout,
+        &pre_scene,
+        epoch1,
+        pre_worker,
+        STEP_BOUND,
+    );
+    assert_eq!(recovered_status["epoch"], epoch1.to_string());
+    let recovered_worker: u32 = recovered_status["worker_pid"]
+        .parse()
+        .expect("recovered worker pid");
+    assert_ne!(recovered_worker, pre_worker);
+    let pre_accepted_count: u64 = pre_accepted.parse().expect("pre accepted count");
+    let rec_accepted_count: u64 = recovered_status["accepted_connections"]
+        .parse()
+        .expect("recovered accepted count");
+    assert!(
+        rec_accepted_count >= pre_accepted_count,
+        "accepted_connections must not regress across recovery: pre={pre_accepted_count} recovered={rec_accepted_count}"
+    );
+    assert_eq!(recovered_status["active_connections"], pre_active);
+    assert_eq!(recovered_status["active_connection_ids"], pre_ids);
+    assert_eq!(
+        parse_usable_area(&recovered_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    assert_eq!(shell.pid, shell_pid);
+    shell.assert_alive("post worker recovery with IPC");
+    adapter.assert_alive("post worker recovery with IPC");
+    assert_eq!(adapter.proc.pid, adapter_pid);
+    assert!(proc_alive(shell_pid));
+    assert!(proc_alive(adapter_pid));
+
+    let (rec_hdr, rec_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| menu_overlay_render_ok(pixels, &empty, initial_stats.non_bg_total),
+        "recovered real-shell output with IPC",
+    );
+    assert_eq!(rec_hdr.epoch, epoch1);
+    assert_eq!(rec_hdr.pid, recovered_worker);
+    let rec_stats = real_shell_pixel_stats(&rec_pixels);
+    let diff_pixels = pre_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rec_pixels.as_chunks::<4>().0.iter())
+        .filter(|(before, after)| before != after)
+        .count();
+    assert_eq!(
+        diff_pixels, 0,
+        "recovered output must be byte-exact (pre_hash={:#018x}, rec_hash={:#018x})",
+        pre_stats.hash, rec_stats.hash
+    );
+    assert_eq!(rec_pixels, pre_pixels);
+    let post_status = wait_real_shell_recovered(
+        &sess,
+        &mut shell,
+        &pre_layout,
+        &pre_scene,
+        epoch1,
+        pre_worker,
+        STEP_BOUND,
+    );
+    assert_eq!(post_status["epoch"], epoch1.to_string());
+    let post_accepted_count: u64 = post_status["accepted_connections"]
+        .parse()
+        .expect("post accepted count");
+    assert!(post_accepted_count >= pre_accepted_count);
+    assert_eq!(post_status["active_connections"], "1");
+    assert_eq!(post_status["active_connection_ids"], "1");
+
+    // Adapter and shell survive renderer replacement.
+    assert_eq!(adapter.request("j/status"), HYPR_STATUS_JSON);
+    let monitors_rec = adapter.request("j/monitors");
+    assert!(monitors_rec.contains("\"name\":\"HEADLESS-1\""));
+    assert!(monitors_rec.contains("\"width\":320,\"height\":240"));
+    assert!(monitors_rec.contains("\"focused\":true"));
+    assert!(monitors_rec.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors_rec.contains("\"reserved\":[0,26,0,0]"));
+    let workspaces_rec = adapter.request("j/workspaces");
+    assert!(workspaces_rec.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(workspaces_rec.contains("\"windows\":0"));
+    assert_eq!(adapter.request("j/clients"), "[]");
+    let ping_after = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping after recovery");
+    assert_eq!(ping_after.stdout.trim(), "ok");
+
+    // Hide restored menu, then post-recovery IPC workspace switch reaction.
+    let _hide_after = qs_ipc_ok(
+        &ctx,
+        &["shell", "hide", "omarchy.menu"],
+        "hide omarchy.menu after recovery",
+    );
+    let hidden_after = wait_menu_hidden_hypr(&sess, &mut shell, &post_window_layout, STEP_BOUND);
+    assert_eq!(
+        parse_layer_layout(&hidden_after).unwrap(),
+        post_window_layout
+    );
+    let (_, hidden_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| pixels != rec_pixels.as_slice() && render_with_bar_ok(pixels, &empty),
+        "post-recovery menu hidden output",
+    );
+    let hidden_stats = real_shell_pixel_stats(&hidden_pixels);
+    assert_real_shell_render(
+        &hidden_pixels,
+        &empty,
+        &hidden_stats,
+        true,
+        "post-recovery menu hidden with IPC",
+    );
+
+    assert_eq!(
+        adapter.dispatch("o.workspaces.focus(2, \"HEADLESS-1\")"),
+        "ok"
+    );
+    sess.wait_status(
+        |s| s.get("workspace").is_some_and(|v| v == "2"),
+        T,
+        "post-recovery workspace 2 dispatch",
+    );
+    wait_hypr_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"activeWorkspace\":{\"id\":2,\"name\":\"2\"}",
+        "post-recovery monitor workspace 2",
+    );
+    let (_, rec_ws2_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != hidden_stats.bar_band_hash
+                && stats.bar_non_bg >= REAL_SHELL_MIN_BAR_PIXELS
+        },
+        "post-recovery shell bar reaction to workspace 2",
+    );
+    let rec_ws2_stats = real_shell_pixel_stats(&rec_ws2_pixels);
+    assert_real_shell_render(
+        &rec_ws2_pixels,
+        &empty,
+        &rec_ws2_stats,
+        true,
+        "post-recovery workspace 2 shell render",
+    );
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"1\" })"),
+        "ok"
+    );
+    sess.wait_status(
+        |s| s.get("workspace").is_some_and(|v| v == "1"),
+        T,
+        "post-recovery workspace 1 dispatch",
+    );
+    wait_hypr_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}",
+        "post-recovery monitor workspace 1",
+    );
+    let (_, rec_ws1_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| pixels != rec_ws2_pixels.as_slice() && render_with_bar_ok(pixels, &empty),
+        "post-recovery workspace 1 shell render",
+    );
+    let rec_ws1_stats = real_shell_pixel_stats(&rec_ws1_pixels);
+    assert_real_shell_render(
+        &rec_ws1_pixels,
+        &empty,
+        &rec_ws1_stats,
+        true,
+        "post-recovery workspace 1 shell render",
+    );
+
+    // Real session lock with the unmodified shell and IPC adapter connected:
+    // reads keep answering, dispatch fails closed, and unlocking restores the
+    // shell scene without restarting the shell or adapter.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true)
+        .expect("connect lock fixture beside real shell");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock real shell session");
+    lock.wait_locked(T).expect("locked event beside real shell");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "real shell session locked",
+    );
+    let lock_deadline = Instant::now() + T;
+    loop {
+        let canary = adapter.dispatch("hl.dsp.focus({ monitor = \"HEADLESS-1\" })");
+        if canary == "err locked" {
+            break;
+        }
+        assert_eq!(
+            canary, "ok",
+            "no-op monitor focus must remain harmless until the adapter observes the lock"
+        );
+        assert!(
+            Instant::now() < lock_deadline,
+            "timeout waiting for adapter to observe real-shell lock"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(adapter.request("j/status"), HYPR_STATUS_JSON);
+    let monitors_locked = adapter.request("j/monitors");
+    assert!(monitors_locked.contains("\"name\":\"HEADLESS-1\""));
+    assert!(monitors_locked.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    let workspaces_locked = adapter.request("j/workspaces");
+    assert!(workspaces_locked.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(workspaces_locked.contains("\"windows\":0"));
+    assert_eq!(adapter.request("j/clients"), "[]");
+    let locked_state = omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state"));
+    for expression in [
+        "o.workspaces.focus(2, \"HEADLESS-1\")".to_string(),
+        "hl.dsp.focus({ workspace = \"2\" })".to_string(),
+        "hl.dsp.focus({ monitor = \"HEADLESS-1\" })".to_string(),
+    ] {
+        assert_eq!(
+            adapter.dispatch(&expression),
+            "err locked",
+            "locked dispatch {expression:?} must fail closed"
+        );
+    }
+    assert_eq!(
+        omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state")),
+        locked_state
+    );
+    assert_eq!(sess.status()["workspace"], "1");
+    shell.assert_alive("locked real shell with IPC");
+    adapter.assert_alive("locked compat-hypr adapter");
+    lock.unlock_and_destroy()
+        .expect("unlock real shell session");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+        },
+        T,
+        "real shell session unlocked",
+    );
+    drop(lock);
+    sess.wait_status(
+        |s| {
+            s.get("active_connections").is_some_and(|v| v == "1")
+                && s.get("active_connection_ids").is_some_and(|v| v == "1")
+        },
+        T,
+        "lock fixture connection closed",
+    );
+    let unlocked_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == post_window_scene_expected.as_slice(),
+        STEP_BOUND,
+        "post-unlock shell base scene",
+    );
+    assert_eq!(unlocked_scene, post_window_scene_expected);
+    let ping_unlocked = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping after unlock");
+    assert_eq!(ping_unlocked.stdout.trim(), "ok");
+    shell.assert_alive("post-unlock real shell");
+    adapter.assert_alive("post-unlock compat-hypr adapter");
+
+    // Reopen and hide the menu once more after recovery.
+    let _post_open = qs_ipc_ok(
+        &ctx,
+        &["shell", "toggle", "omarchy.menu", "{\"menu\":\"root\"}"],
+        "post-recovery reopen omarchy.menu with IPC",
+    );
+    let (_, _, post_overlay) =
+        wait_menu_open_hypr(&sess, &mut shell, &post_window_layout, STEP_BOUND);
+    assert_menu_overlay_entry(&post_overlay, "post-recovery menu overlay with IPC");
+    let _post_hide = qs_ipc_ok(
+        &ctx,
+        &["shell", "hide", "omarchy.menu"],
+        "post-recovery hide omarchy.menu with IPC",
+    );
+    let final_hidden = wait_menu_hidden_hypr(&sess, &mut shell, &post_window_layout, STEP_BOUND);
+    assert_eq!(
+        parse_layer_layout(&final_hidden).unwrap(),
+        post_window_layout
+    );
+    assert_eq!(shell.pid, shell_pid);
+    shell.assert_alive("final unmodified Omarchy shell with IPC");
+    adapter.assert_alive("final compat-hypr adapter");
+
+    let log_summary = real_shell_log_summary(
+        &shell,
+        "real unmodified Omarchy shell with external Hyprland IPC adapter",
+    );
+    let mut full_log = fs::read_to_string(&shell.log_path).unwrap_or_default();
+    if !full_log.ends_with('\n') {
+        full_log.push('\n');
+    }
+    full_log.push_str(&fs::read_to_string(&shell.out_path).unwrap_or_default());
+    let lower_log = full_log.to_ascii_lowercase();
+    assert_eq!(
+        log_summary.hyprland_unset, 0,
+        "HYPRLAND_INSTANCE_SIGNATURE must be set for the unmodified shell"
+    );
+    assert_eq!(
+        log_summary.hyprland_ipc_errors, 0,
+        "Quickshell.Hyprland IPC requests must not error with the adapter serving sockets; log={full_log}"
+    );
+    assert_eq!(log_summary.hyprland_missing(), 0);
+    assert!(
+        !lower_log.contains("unable to find hyprland socket"),
+        "shell log must not report a missing hyprland socket; log={full_log}"
+    );
+    let global_shortcut = log_line_count(&full_log, &["globalshortcut", "global shortcut"]);
+    assert!(
+        log_summary.hyprctl > 0,
+        "expected absent-hyprctl warnings to remain; log={full_log}"
+    );
+    assert!(
+        global_shortcut > 0,
+        "expected absent global-shortcut protocol warnings to remain; log={full_log}"
+    );
+    assert!(
+        log_summary.dbus > 0,
+        "expected absent-DBus warnings to remain; log={full_log}"
+    );
+    assert!(
+        log_summary.pipewire > 0,
+        "expected absent-PipeWire warnings to remain; log={full_log}"
+    );
+    assert!(
+        log_summary.network > 0,
+        "expected absent-network backend warnings to remain; log={full_log}"
+    );
+    assert!(
+        log_summary.python3 > 0,
+        "expected absent-python3 warnings to remain; log={full_log}"
+    );
+
+    let adapter_log = fs::read_to_string(&adapter.log_path).unwrap_or_default();
+    assert!(!adapter_log.contains("pikes-hypr-title"));
+    assert!(!adapter_log.contains("pikes.hypr"));
+    assert!(!adapter_log.contains("address:"));
+    let detect_us: u64 = post_status["last_detect_us"].parse().unwrap_or(0);
+    let recover_us: u64 = post_status["last_recover_us"].parse().unwrap_or(0);
+
+    // Clean teardown.
+    let shell_descendants = all_descendants(shell.pid);
+    let descendant_count = shell_descendants.len();
+    let last_worker = sess.worker_pid();
+    shell.terminate();
+    wait_proc_gone(shell.pid, STEP_BOUND).expect("unmodified Omarchy shell reaped");
+    for pid in &shell_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("real shell descendant reaped");
+    }
+    adapter.terminate();
+    wait_proc_gone(adapter_pid, STEP_BOUND).expect("compat-hypr adapter reaped");
+    sess.quit();
+    wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
+    wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(240),
+        "real-shell Hyprland IPC court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+
+    let summary = format!(
+        "real-shell-hyprland-ipc PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
+         test=unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter\n\
+         result=PASS\n\
+         backend=software-headless output=320x240 backend_scope=software-headless-only\n\
+         shell=unmodified-omarchy-shell shell_path={REAL_SHELL_PATH} shell_pid={shell_pid}\n\
+         signature={HYPR_SIGNATURE} adapter_pid={adapter_pid}\n\
+         theme={THEME_PATH}\n\
+         accepted_connections_initial={initial_accepted} active_connections_initial={initial_active} active_connection_ids_initial={initial_ids}\n\
+         base_layer_count={base_layer_count} usable_area=0,26,320,214\n\
+         layer_layout_initial={}\n\
+         scene_initial={}\n\
+         layer_layout_post_window={}\n\
+         scene_post_window={}\n\
+         initial_output_hash={:#018x} initial_bar_band_hash={:#018x} initial_bar_non_bg_pixels={} initial_full_non_bg_pixels={}\n\
+         ipc_ping=ok ipc_plugin_count={plugin_count} ipc_plugin_omarchy_bar_enabled=true ipc_plugin_omarchy_bar_active=true\n\
+         workspace_2_dispatch=ok workspace_2_bar_band_hash={:#018x} workspace_2_output_hash={:#018x}\n\
+         workspace_1_dispatch=ok baseline_return_byte_exact=true baseline_return_hash={:#018x}\n\
+         window_key={win_key} window_id={win_id} window_address={addr}\n\
+         window_output_hash={:#018x} window_bar_band_hash={:#018x} window_bar_changed={win_bar_changed} window_diff_initial_pixels={win_diff_pixels} window_exact_color_pixels={win_color_pixels}\n\
+         window_move_follow=ok window_move_nofollow=ok window_float_toggle=ok window_fullscreen_toggle=ok window_set_prop_noop=ok window_close=ok\n\
+         refusal_exec_cmd=refused refusal_special_workspace=refused refusal_unknown_address=refused refusal_multiline=refused\n\
+         menu_open_with_ipc=ok menu_overlay_key={} menu_hide_with_ipc=ok\n\
+         pre_kill_epoch={pre_epoch} pre_kill_worker_pid={pre_worker} pre_kill_accepted_connections={pre_accepted} pre_kill_output_hash={:#018x}\n\
+         recovery_epoch={epoch1} recovery_worker_pid={recovered_worker} recovery_epoch_advanced=true\n\
+         recovery_shell_pid_unchanged=true recovery_adapter_pid_unchanged=true recovery_adapter_pid={adapter_pid}\n\
+         recovery_accepted_connections={} recovery_active_connections={} recovery_active_connection_ids={}\n\
+         recovery_layout_matches=true recovery_scene_matches=true recovery_output_bytes_exact=true\n\
+         recovery_output_epoch={} recovery_output_pid={} recovery_output_hash={:#018x}\n\
+         recovery_output_diff_pixels={diff_pixels} recovery_commits_before={pre_commits} recovery_commits_after={} recovery_scene_generation_before={pre_scene_gen} recovery_scene_generation_after={}\n\
+         recovery_detect_us={detect_us} recovery_recover_us={recover_us}\n\
+         post_recovery_adapter_requests=ok post_recovery_ping=ok post_recovery_menu_hide=ok post_recovery_workspace_2_dispatch=ok\n\
+         post_recovery_workspace_2_bar_band_hash={:#018x} post_recovery_reopen_menu=ok post_recovery_hide_menu=ok\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} missing_socket_warning=0\n\
+         warn_hyprctl_missing={} warn_global_shortcut_protocol={global_shortcut} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
+         events_seen={}\n\
+         bar_pointer_click=NOT_RUN (no deterministic pointer click coordinate proof in this court; real shell consumed adapter dispatch and rendered bar changes)\n\
+         session_lock_with_real_shell=PASS (LockFixtureClient locked the real shell session; adapter reads answered, dispatch returned err locked, state stayed unchanged; unlock restored the shell scene; shell and adapter PIDs unchanged)\n\
+         non_claim_hyprctl=no hyprctl binary in pinned primary image; hyprctl commands are not implemented or exercised\n\
+         non_claim_protocols=no ToplevelManager/foreign-toplevel/mapping/global-shortcut/focus-grab protocols in Pikes; expected Quickshell warnings remain\n\
+         non_claim_startup_cover=adapter serves only .socket.sock/.socket2.sock; shell startup-cover.sock is absent and the shell logs its bounded QLocalSocket ServerNotFoundError retries\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality in minimal lab container; no python collectors; no physical GPU/DRM/input/seat/login; software-headless only\n\
+         non_claim_menu=menu overlay layer/scene/output observed; full menu item functionality not exercised\n\
+         shell_descendant_count={descendant_count} shell_children_reaped=true shell_gone=true adapter_gone=true session_quit=true\n\
+         elapsed_ms={}\n",
+        initial_status["layer_layout"],
+        scene_summary(&initial_scene),
+        post_window_layout_text,
+        scene_summary(&post_window_scene),
+        initial_stats.hash,
+        initial_stats.bar_band_hash,
+        initial_stats.bar_non_bg,
+        initial_stats.non_bg_total,
+        ws2_stats.bar_band_hash,
+        ws2_stats.hash,
+        initial_stats.hash,
+        win_stats.hash,
+        win_stats.bar_band_hash,
+        open_overlay.key(),
+        pre_stats.hash,
+        recovered_status["accepted_connections"],
+        recovered_status["active_connections"],
+        recovered_status["active_connection_ids"],
+        rec_hdr.epoch,
+        rec_hdr.pid,
+        rec_stats.hash,
+        post_status["commits"],
+        post_status["scene_generation"],
+        rec_ws2_stats.bar_band_hash,
+        log_summary.hyprland_unset,
+        log_summary.hyprland_ipc_errors,
+        log_summary.hyprctl,
+        log_summary.dbus,
+        log_summary.pipewire,
+        log_summary.network,
+        log_summary.python3,
+        log_summary.inotifywait,
+        log_summary.theme_state,
+        log_summary.qt_abi,
+        events.seen.join("|"),
+        started.elapsed().as_millis(),
+    );
+    write_artifact("real-omarchy-shell-hyprland-ipc", &summary);
+    copy_artifact_log("hypr-ipc-qs.out", &shell.out_path);
+    copy_artifact_log("hypr-ipc-qs.err", &shell.log_path);
+    copy_artifact_log("hypr-ipc-adapter.log", &adapter.log_path);
+    copy_artifact_log("hypr-ipc-adapter.err", &adapter.proc.out_path);
 }
